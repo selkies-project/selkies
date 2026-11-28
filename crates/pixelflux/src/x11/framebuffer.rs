@@ -26,16 +26,21 @@
 //! resize moves the screen to a framebuffer of its new size and retires the old one, which
 //! says so in its head and signals the watch; the capture then watches again.
 //!
-//! A session whose encoder takes 8-bit 4:2:0 planes (`X11Pipeline::takes_host_planes`, x264)
-//! skips the copy: each pool surface's planes, NV12 laid out as x264 encodes it in place
-//! (`Nv12Planes`), are brought up to the screen by converting the
-//! rows of tiles they miss straight from the framebuffer, under the same drawing count
-//! ([`FramebufferGrab::convert`]), so the pixels are read once, by the conversion, where a copy
-//! read and wrote them first: a full-screen change at 2560x1600 took 0.85 ms to convert in place
-//! against 1.4 ms to copy and 0.67 ms more to convert. The rows are converted across the region's
-//! whole width, as the planes are row-major. The tiles a surface misses are the same set either
-//! way, so a capture switching between its pixels and its planes (an overlay drawn onto the
-//! pixels comes or goes) starts both over from the whole screen.
+//! A session whose encoder takes 8-bit 4:2:0 planes (`X11Pipeline::host_planes`: x264's NV12,
+//! which it encodes in place, or the planes libvpx copies in) skips the copy: each pool
+//! surface's planes (`HostPlanes`), in the session's layout and matrix, are brought up to the
+//! screen by converting the rows of tiles they miss straight from the framebuffer, under the
+//! same drawing count ([`FramebufferGrab::convert`]), so the pixels are read once, by the
+//! conversion, where a copy read and wrote them first: a full-screen change at 2560x1600 took
+//! 0.85 ms to convert in place against 1.4 ms to copy and 0.67 ms more to convert. The rows are
+//! converted across the region's whole width, as the planes are row-major, so each sample is
+//! the one a conversion of the whole picture gives. The tiles a surface misses are the same set
+//! either way, so a capture switching between its pixels and its planes (an overlay drawn onto
+//! the pixels comes or goes, the session's layout changes) starts both over from the whole
+//! screen. A region the conversion does not take ([`FramebufferGrab::converts`]: an odd edge,
+//! or a display beside another that ends on the framebuffer's last row, whose last row ends
+//! short of a whole stride) leaves a libvpx session on the copy, which reads any region; an
+//! x264 session grabs it through XShm.
 //!
 //! The path is taken only where the server answers the request, the framebuffer is sealed
 //! against shrinking (a mapping a shrink cut short would fault the read), its head agrees with
@@ -53,7 +58,7 @@ use x11rb::protocol::ErrorKind;
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParseFd;
 
-use crate::encoders::software::Nv12Planes;
+use crate::encoders::session::HostPlanes;
 
 const EXTENSION: &str = "SELKIES-FRAMEBUFFER";
 const MAGIC: u32 = 0x4246_4b53;
@@ -521,15 +526,15 @@ impl SharedFramebuffer {
     }
 
     /// Convert the rows of tiles `pending` marks within the region at (`x`, `y`) of `width` x
-    /// `height` to 8-bit 4:2:0 BT.709 limited range in `planes` (the region's top-left at their
-    /// first pixel), as the NV12 x264 encodes in place, across the region's whole width for each
-    /// run of such rows, split into `bands` of rows converted in parallel as the encode thread's
-    /// own conversion is: the conversion reads the screen where the server keeps it, in place of
-    /// copying it out first. False where the conversion refused the geometry.
+    /// `height` into `planes` (the region's top-left at their first pixel), in their layout
+    /// ([`HostPlanes::convert_rows`]), across the region's whole width for each run of such rows,
+    /// split into `bands` of rows converted in parallel as the encode thread's own conversion
+    /// is: the conversion reads the screen where the server keeps it, in place of copying it out
+    /// first. False where the conversion refused the geometry.
     fn convert_tiles(
         &self,
         pending: &[u64],
-        planes: &mut Nv12Planes,
+        planes: &mut HostPlanes,
         (x, y, width, height): (u32, u32, u32, u32),
         bands: usize,
     ) -> bool {
@@ -563,20 +568,12 @@ impl SharedFramebuffer {
             }
             let top = (first * tile).max(y);
             let bottom = (ty * tile).min(y + height);
-            let rows = (bottom - top) as usize;
             let start = top as usize * self.stride + x as usize * 4;
-            let (ys, uvs) = (planes.stride[0], planes.stride[1]);
-            let off = (top - y) as usize;
-            let (luma, chroma) = planes.planes_mut();
-            let converted = crate::encoders::software::convert_to_nv12_mt(
+            let converted = planes.convert_rows(
                 &src[start..],
-                self.stride as u32,
-                width as usize,
-                rows,
-                false,
-                &mut luma[off * ys..],
-                &mut chroma[off / 2 * uvs..],
-                (ys, uvs),
+                self.stride,
+                (top - y) as usize,
+                (bottom - top) as usize,
                 bands,
             );
             if converted.is_err() {
@@ -772,25 +769,28 @@ impl FramebufferGrab {
         false
     }
 
+    /// Whether [`Self::convert`] takes the region at (`x`, `y`) of `width` x `height`: one with
+    /// even edges, within the framebuffer, whose last row does not start inside the
+    /// framebuffer's last row and so end short of a whole stride.
+    pub(crate) fn converts(&self, (x, y, width, height): (u32, u32, u32, u32)) -> bool {
+        x + width <= self.fb.width
+            && y + height <= self.fb.height
+            && (x | y | width | height).is_multiple_of(2)
+            && !(y + height == self.fb.height && x > 0)
+    }
+
     /// [`Self::read`] into the planes of surface `idx` (`planes`) instead of its pixels: the
     /// tiles it misses converted from the screen under the same drawing count, false where no
-    /// whole conversion came in `READ_ATTEMPTS` or the region is not one the planes can hold
-    /// (an odd edge, planes of another size, past the framebuffer, or a last row that starts
-    /// inside it and so ends short of a whole stride).
+    /// whole conversion came in `READ_ATTEMPTS`, or the region is not one the conversion takes
+    /// ([`Self::converts`]) or planes of its size.
     pub(crate) fn convert(
         &mut self,
         idx: usize,
-        planes: &mut Nv12Planes,
+        planes: &mut HostPlanes,
         region: (u32, u32, u32, u32),
         bands: usize,
     ) -> bool {
-        let (x, y, width, height) = region;
-        if x + width > self.fb.width
-            || y + height > self.fb.height
-            || !(x | y | width | height).is_multiple_of(2)
-            || (y + height == self.fb.height && x > 0)
-            || (planes.width, planes.height) != (width as usize, height as usize)
-        {
+        if !self.converts(region) || planes.size() != (region.2 as usize, region.3 as usize) {
             return false;
         }
         self.take();
@@ -833,6 +833,8 @@ impl FramebufferGrab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoders::session::{PlaneLayout, Planes};
+    use crate::encoders::software::Nv12Planes;
 
     /// A framebuffer and watch in anonymous memory, `width` x `height` with `tile`-pixel tiles,
     /// the pixels each their own index.
@@ -1018,22 +1020,26 @@ mod tests {
         let region = (8, 16, 48, 32);
         let expected = converted_copy(&mut FramebufferGrab::new(fake(64, 64, 16), 1), region);
         let mut grab = FramebufferGrab::new(fake(64, 64, 16), 1);
-        let mut planes = Nv12Planes::new(48, 32);
+        let mut planes = HostPlanes::new(PlaneLayout::Nv12, 48, 32);
         assert!(grab.convert(0, &mut planes, region, 2));
-        assert!(planes.planes() == expected.planes());
+        assert!(planes.nv12().unwrap().planes() == expected.planes());
     }
 
     #[test]
     fn a_conversion_takes_only_the_rows_of_tiles_drawn() {
         let mut grab = FramebufferGrab::new(fake(64, 64, 16), 1);
-        let mut planes = Nv12Planes::new(64, 48);
-        assert!(grab.convert(0, &mut planes, (0, 0, 64, 48), 2));
+        let mut host = HostPlanes::new(PlaneLayout::Nv12, 64, 48);
+        assert!(grab.convert(0, &mut host, (0, 0, 64, 48), 2));
+        let HostPlanes::Nv12(planes) = &mut host else {
+            unreachable!()
+        };
         planes.planes_mut().0.fill(0);
         grab.fb
             .watch
             .word64(WATCH_BITS)
             .store(1 << 5, Ordering::Relaxed);
-        assert!(grab.convert(0, &mut planes, (0, 0, 64, 48), 2));
+        assert!(grab.convert(0, &mut host, (0, 0, 64, 48), 2));
+        let planes = host.nv12().unwrap();
         let stride = planes.stride[0];
         for (row, line) in planes.planes().0.chunks(stride).enumerate() {
             assert_eq!(
@@ -1047,7 +1053,7 @@ mod tests {
     #[test]
     fn a_conversion_refuses_what_its_planes_cannot_hold() {
         let mut grab = FramebufferGrab::new(fake(64, 64, 16), 1);
-        let mut planes = Nv12Planes::new(64, 64);
+        let mut planes = HostPlanes::new(PlaneLayout::Nv12, 64, 64);
         assert!(
             !grab.convert(0, &mut planes, (1, 0, 32, 32), 1),
             "an odd edge"
@@ -1060,6 +1066,28 @@ mod tests {
             !grab.convert(0, &mut planes, (0, 0, 80, 32), 1),
             "past the framebuffer"
         );
+    }
+
+    #[test]
+    fn a_conversion_takes_the_regions_converts_names() {
+        let mut grab = FramebufferGrab::new(fake(64, 64, 16), 1);
+        for region in [
+            (0, 0, 64, 64),
+            (8, 16, 48, 32),
+            (0, 32, 64, 32),
+            (1, 0, 32, 32),
+            (8, 0, 32, 64),
+            (32, 32, 32, 32),
+            (0, 0, 80, 32),
+        ] {
+            let (w, h) = (region.2 as usize, region.3 as usize);
+            let mut planes = HostPlanes::new(PlaneLayout::I420 { bt601: false }, w, h);
+            assert_eq!(
+                grab.converts(region),
+                grab.convert(0, &mut planes, region, 1),
+                "{region:?}"
+            );
+        }
     }
 
     #[test]
@@ -1181,5 +1209,155 @@ mod tests {
             .filter(|&t| grab.pending[0][0] >> t & 1 != 0)
             .collect();
         assert_eq!(set, vec![5, 9], "tiles (1,1) and (1,2)");
+    }
+
+    /// Draw the rectangle at (`x`, `y`) of `w` x `h` into the fake framebuffer, each pixel a
+    /// function of its place and of `seed`, and mark the tiles it covers drawn, as the server
+    /// does.
+    fn draw(fb: &SharedFramebuffer, (x, y, w, h): (u32, u32, u32, u32), seed: u32) {
+        for row in y..y + h {
+            for col in x..x + w {
+                let px = u32::from_le_bytes([
+                    (col * 3 + seed * 17) as u8,
+                    (row * 5 + seed * 29) as u8,
+                    ((col ^ row) + seed * 7) as u8,
+                    255,
+                ]);
+                let at = fb.pixel_offset + row as usize * fb.stride + col as usize * 4;
+                fb.framebuffer.word(at).store(px, Ordering::Relaxed);
+            }
+        }
+        for ty in y / fb.tile..(y + h).div_ceil(fb.tile) {
+            for tx in x / fb.tile..(x + w).div_ceil(fb.tile) {
+                let t = (ty * fb.tiles_x + tx) as usize;
+                fb.watch
+                    .word64(WATCH_BITS + t / 64 * 8)
+                    .fetch_or(1 << (t % 64), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The region's pixels as a whole read copies them out, B,G,R,A rows of its width.
+    fn screen(fb: &SharedFramebuffer, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for row in y..y + h {
+            for col in x..x + w {
+                let at = fb.pixel_offset + row as usize * fb.stride + col as usize * 4;
+                out.extend(
+                    fb.framebuffer
+                        .word(at)
+                        .load(Ordering::Relaxed)
+                        .to_le_bytes(),
+                );
+            }
+        }
+        out
+    }
+
+    /// The drawing before each frame of a run: none on the first, whose surfaces miss the whole
+    /// screen, then rectangles of a few tiles, a row, the whole screen, and nothing at all.
+    const DRAWS: [Option<(u32, u32, u32, u32)>; 10] = [
+        None,
+        Some((0, 0, 40, 20)),
+        Some((60, 50, 30, 30)),
+        None,
+        Some((20, 30, 150, 10)),
+        Some((0, 0, 192, 128)),
+        Some((100, 70, 28, 26)),
+        None,
+        Some((33, 17, 5, 5)),
+        Some((150, 90, 42, 38)),
+    ];
+
+    /// Planes converted in place frame after frame, as tiles are drawn and the pool's surfaces
+    /// take turns, hold what converting the whole region a read copies gives, in libvpx's layout
+    /// at either matrix.
+    #[test]
+    fn i420_planes_converted_in_place_match_a_converted_copy_across_the_pool() {
+        let region = (16, 8, 160, 96);
+        for bt601 in [false, true] {
+            let mut grab = FramebufferGrab::new(fake(192, 128, 16), 3);
+            let layout = PlaneLayout::I420 { bt601 };
+            let mut pool: Vec<_> = (0..3).map(|_| HostPlanes::new(layout, 160, 96)).collect();
+            for (n, drawn) in DRAWS.iter().enumerate() {
+                if let Some(rect) = drawn {
+                    draw(&grab.fb, *rect, n as u32);
+                }
+                let idx = n % 3;
+                assert!(grab.convert(idx, &mut pool[idx], region, 3));
+                let mut copy = Planes::new(160, 96, false, 8);
+                copy.convert(&screen(&grab.fb, region), 160 * 4, false, false, bt601, 1)
+                    .unwrap();
+                let got = pool[idx].i420().unwrap();
+                assert!(
+                    got.y == copy.y && got.u == copy.u && got.v == copy.v,
+                    "frame {n}, BT.601 {bt601}"
+                );
+            }
+        }
+    }
+
+    /// A libvpx session handed the planes converted in place codes, packet for packet, the
+    /// stream a session codes from the pixels a whole read copies, VP8 and VP9 alike, as tiles
+    /// are drawn, the pool's surfaces take turns, and the blocks no tile was drawn into go to
+    /// the encoder as constant, as the pipeline hands them over.
+    #[test]
+    fn a_session_codes_planes_converted_in_place_as_it_codes_a_copy() {
+        use crate::CaptureSettings;
+        use crate::encoders::FrameEncoder;
+        use crate::encoders::codec::Codec;
+        use crate::encoders::vpx::VpxEncoder;
+        let region = (16, 8, 160, 96);
+        let (w, h) = (160usize, 96usize);
+        for codec in [Codec::Vp8, Codec::Vp9] {
+            let settings = CaptureSettings {
+                width: w as i32,
+                height: h as i32,
+                target_fps: 30.0,
+                codec,
+                video_crf: 25,
+                use_cpu: true,
+                ..Default::default()
+            };
+            let open = || FrameEncoder::Vpx(VpxEncoder::new(&settings, codec, false).unwrap());
+            let (mut copied, mut in_place) = (open(), open());
+            let layout = in_place.host_planes().expect("the session takes planes");
+            let mut grab = FramebufferGrab::new(fake(192, 128, 16), 3);
+            let mut pool: Vec<_> = (0..3).map(|_| HostPlanes::new(layout, w, h)).collect();
+            for (n, drawn) in DRAWS.iter().chain(&DRAWS).enumerate() {
+                if let Some(rect) = drawn {
+                    draw(&grab.fb, *rect, n as u32);
+                }
+                let idx = n % 3;
+                assert!(grab.convert(idx, &mut pool[idx], region, 3));
+                let changed = grab.changed(region);
+                let constant: Vec<bool> = (0..h.div_ceil(16))
+                    .flat_map(|by| (0..w.div_ceil(16)).map(move |bx| (bx as i32, by as i32)))
+                    .map(|(bx, by)| {
+                        !changed.iter().any(|r| {
+                            r.loc.x < (bx + 1) * 16
+                                && bx * 16 < r.loc.x + r.size.w
+                                && r.loc.y < (by + 1) * 16
+                                && by * 16 < r.loc.y + r.size.h
+                        })
+                    })
+                    .collect();
+                copied.constant_blocks(&constant);
+                in_place.constant_blocks(&constant);
+                let (frame, key) = (n as u64, n == 0);
+                let a = copied
+                    .encode_host(&screen(&grab.fb, region), w * 4, false, frame, 25, key)
+                    .unwrap();
+                let b = in_place
+                    .encode_planes(pool[idx].i420().unwrap(), frame, 25, key)
+                    .unwrap();
+                assert!(
+                    a == b,
+                    "{codec:?} frame {n}: {} and {} bytes",
+                    a.len(),
+                    b.len()
+                );
+            }
+        }
     }
 }

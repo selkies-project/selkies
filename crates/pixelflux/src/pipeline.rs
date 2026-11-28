@@ -11,8 +11,9 @@
 //! identically either way. Keeping the decision logic here, source-agnostic, is what guarantees it.
 
 use crate::CaptureSettings;
+use crate::encoders::session::{HostPlanes, PlaneLayout};
 use crate::encoders::software::{
-    EncodedStripe, Nv12Planes, StripeState, acknowledge_reference, encode_cpu_from, held_input,
+    EncodedStripe, StripeState, acknowledge_reference, encode_cpu_from, held_input,
     invalidate_reference, release_input, stripes_held_still,
 };
 use crate::encoders::{self, Codec, FrameEncoder, FrameSource};
@@ -2187,20 +2188,21 @@ impl X11Pipeline {
     }
 
     /// [`Self::process_reported`] for a frame its capture already converted to the picture the
-    /// session encodes (`planes`, where [`Self::takes_host_planes`]); `argb` is left unread. The
-    /// session reads the picture through the next frame's encode ([`Self::held_input`]).
+    /// session encodes (`planes`, in [`Self::host_planes`]' layout); `argb` is left unread. An
+    /// x264 session reads the picture through the next frame's encode ([`Self::held_input`]);
+    /// libvpx copies it in as it encodes.
     pub fn process_reported_planes(
         &mut self,
         argb: &[u8],
         stride: usize,
-        planes: &Nv12Planes,
+        planes: &HostPlanes,
         changed: &[Rectangle<i32, Physical>],
     ) -> Vec<EncodedStripe> {
         self.process_frame(argb, stride, Some(planes), changed, true)
     }
 
     /// The picture the session still reads after the last frame's encode returned, by its
-    /// [`Nv12Planes::id`], which its owner leaves unchanged until a later encode stops naming it
+    /// [`HostPlanes::id`], which its owner leaves unchanged until a later encode stops naming it
     /// or [`Self::release_input`].
     pub fn held_input(&self) -> Option<*const u8> {
         held_input(&self.stripes)
@@ -2211,14 +2213,19 @@ impl X11Pipeline {
         release_input(&mut self.stripes);
     }
 
-    /// Whether this pipeline encodes 8-bit 4:2:0 pictures a capture converts itself, as NV12
-    /// laid out for x264 (`Nv12Planes`): the x264 session of the CPU path.
-    pub fn takes_host_planes(&self) -> bool {
-        cfg!(feature = "gpl")
-            && self.hw.is_none()
-            && self.settings.codec == Codec::H264
-            && !self.settings.video_fullcolor
-            && encoders::software::h264_bit_depth(&self.settings) == 8
+    /// The 8-bit 4:2:0 picture a capture may convert for this pipeline itself, in the layout its
+    /// session encodes: NV12 laid out for x264 (`Nv12Planes`) for the x264 session of the CPU
+    /// path, the planes libvpx copies in for a libvpx session (`FrameEncoder::host_planes`),
+    /// and none for any other.
+    pub fn host_planes(&self) -> Option<PlaneLayout> {
+        match &self.hw {
+            Some(enc) => enc.host_planes(),
+            None => (cfg!(feature = "gpl")
+                && self.settings.codec == Codec::H264
+                && !self.settings.video_fullcolor
+                && encoders::software::h264_bit_depth(&self.settings) == 8)
+                .then_some(PlaneLayout::Nv12),
+        }
     }
 
     /// [`Self::process_damaged`], or [`Self::process_reported`] where `reported`, from `planes`
@@ -2227,7 +2234,7 @@ impl X11Pipeline {
         &mut self,
         argb: &[u8],
         stride: usize,
-        planes: Option<&Nv12Planes>,
+        planes: Option<&HostPlanes>,
         changed: &[Rectangle<i32, Physical>],
         reported: bool,
     ) -> Vec<EncodedStripe> {
@@ -2367,10 +2374,12 @@ impl X11Pipeline {
                 // beside it (`hash_beside`).
                 let beside = hashed.is_none() && turbo && !reported && self.settings.cleans_up();
                 let mut encode = || {
-                    if d.send {
-                        enc.encode_host(argb, stride, false, fc, d.target_qp, force_idr)
-                    } else {
+                    if !d.send {
                         enc.push_held(fc)
+                    } else if let Some(planes) = planes.and_then(HostPlanes::i420) {
+                        enc.encode_planes(planes, fc, d.target_qp, force_idr)
+                    } else {
+                        enc.encode_host(argb, stride, false, fc, d.target_qp, force_idr)
                     }
                 };
                 let res = if on_device {
@@ -2536,7 +2545,7 @@ impl X11Pipeline {
                 encode_cpu_from(
                     &mut self.stripes,
                     argb,
-                    planes,
+                    planes.and_then(HostPlanes::nv12),
                     width,
                     height,
                     changed,

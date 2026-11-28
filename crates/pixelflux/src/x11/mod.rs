@@ -32,7 +32,7 @@
 
 use std::cell::Cell;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -53,7 +53,8 @@ use crate::pace::{FramePace, TickTrigger};
 
 use crate::CaptureSettings;
 use crate::encoders::overlay::blend_pixel_premultiplied;
-use crate::encoders::software::{EncodedStripe, FrameTiming, Nv12Planes};
+use crate::encoders::session::{HostPlanes, PlaneLayout};
+use crate::encoders::software::{EncodedStripe, FrameTiming};
 use crate::pipeline::X11Pipeline;
 use crate::recording_sink::RecordingSink;
 
@@ -108,10 +109,10 @@ pub struct Controls {
     /// The codec the pipeline streams, as `Codec::id`, once one has been built; the
     /// selection ladder may have demoted the requested one. `u32::MAX` until then.
     pub codec: AtomicU32,
-    /// Whether the pipeline encodes planes the capture converts itself
-    /// (`X11Pipeline::takes_host_planes`), which a capture reading the shared framebuffer then
-    /// converts straight from the screen in place of copying it.
-    pub takes_planes: AtomicBool,
+    /// The planes the pipeline encodes where the capture converts them itself
+    /// (`X11Pipeline::host_planes`, as `PlaneLayout::code`), which a capture reading the shared
+    /// framebuffer then converts straight from the screen in place of copying it.
+    pub host_planes: AtomicU8,
     pub region_dirty: AtomicBool,
     pub region: Mutex<(i32, i32, i32, i32)>,
     /// What this capture streams and how, for `ScreenCapture::stream_info`.
@@ -136,7 +137,7 @@ impl Controls {
             tunables: Mutex::new(None),
             capture_cursor: AtomicBool::new(s.capture_cursor),
             codec: AtomicU32::new(u32::MAX),
-            takes_planes: AtomicBool::new(false),
+            host_planes: AtomicU8::new(0),
             region_dirty: AtomicBool::new(false),
             region: Mutex::new((s.capture_x, s.capture_y, s.width, s.height)),
             report: crate::report::StreamReport::new("x11"),
@@ -829,9 +830,9 @@ struct RawFrame {
     /// rendered GL.
     complete: bool,
     /// The frame's picture where the capture converted it from the shared framebuffer instead of
-    /// copying its pixels (the `Nv12Planes` of the surface's index), which `ptr` then does not
+    /// copying its pixels (the `HostPlanes` of the surface's index), which `ptr` then does not
     /// hold.
-    planes: Option<*const Nv12Planes>,
+    planes: Option<*const HostPlanes>,
 }
 /// `RawFrame` is `Send`: its raw pointer addresses a pooled shm surface that the pool
 /// guarantees is not reused until the encode thread recycles this frame, so the handle is safe to
@@ -1163,8 +1164,8 @@ fn encode_loop<F>(
             pgen = frame.generation;
             if let Some(pl) = &pipeline {
                 controls
-                    .takes_planes
-                    .store(pl.takes_host_planes(), Ordering::Relaxed);
+                    .host_planes
+                    .store(PlaneLayout::code(pl.host_planes()), Ordering::Relaxed);
             }
         }
         let pl = pipeline.as_mut().unwrap();
@@ -1203,7 +1204,7 @@ fn encode_loop<F>(
         let planes = frame
             .planes
             .map(|p| unsafe { &*p })
-            .filter(|_| pl.takes_host_planes());
+            .filter(|p| pl.host_planes() == Some(p.layout()));
         let mut stripes = if let Some(p) = planes {
             pl.process_reported_planes(buf, frame.stride, p, &frame.changed)
         } else if frame.complete {
@@ -1215,7 +1216,7 @@ fn encode_loop<F>(
         controls.codec.store(pl.codec().id(), Ordering::Relaxed);
         let reading = pl.held_input();
         let keep = match reading {
-            Some(id) if planes.map(Nv12Planes::id) == Some(id) => Some((frame.idx, id)),
+            Some(id) if planes.map(HostPlanes::id) == Some(id) => Some((frame.idx, id)),
             Some(id) if held.is_some_and(|(_, h)| h == id) => held,
             _ => None,
         };
@@ -1447,7 +1448,7 @@ where
 ///      than on DAMAGE (`framebuffer`); else, or where no whole read comes, `shm_get_image` of
 ///      the region synchronously (`reply()` waits). A framebuffer a resize retired, or one of a
 ///      server that went away, is watched again on the next grab. Where the encode thread's
-///      pipeline takes 8-bit 4:2:0 planes (`Controls::takes_planes`) and no overlay is drawn,
+///      pipeline takes 8-bit 4:2:0 planes (`Controls::host_planes`) and no overlay is drawn,
 ///      the surface's planes are converted from the shared framebuffer in place of copying its
 ///      pixels (`FramebufferGrab::convert`), and the frame carries them.
 ///    - **Overlays**: composite the XFixes cursor (drawn at its hotspot-offset origin; live-toggleable)
@@ -1563,11 +1564,20 @@ where
 
     // One frame a period and the extras a change in a taken one spends (FramePace::windowed).
     let mut pace = FramePace::windowed();
-    // Each pool surface's planes, where the pipeline takes them (`Controls::takes_planes`), and
-    // whether the last frame was converted into them rather than copied.
-    let csc_bands = crate::encoders::session::h264_fullframe_threads(&rsettings).max(1) as usize;
-    let mut planes_pool: Vec<Nv12Planes> = Vec::new();
+    // Each pool surface's planes, where the pipeline takes them (`Controls::host_planes`), their
+    // layout, and whether the last frame was converted into them rather than copied. They are
+    // converted in as many bands as the session's own conversion runs in.
+    let threads = (
+        crate::encoders::session::h264_fullframe_threads(&rsettings).max(1) as usize,
+        crate::encoders::session::encode_threads(&rsettings).max(1) as usize,
+    );
+    let bands_of = move |layout: PlaneLayout| match layout {
+        PlaneLayout::Nv12 => threads.0,
+        PlaneLayout::I420 { .. } => threads.1,
+    };
+    let mut planes_pool: Vec<HostPlanes> = Vec::new();
     let mut planes_dims = (0u16, 0u16);
+    let mut planes_layout = None;
     let mut planes_mode = false;
     // Frames between root-geometry polls (auto-adjust); ~0.5s at 60fps.
     const GEOMETRY_POLL_FRAMES: i32 = 30;
@@ -1718,20 +1728,34 @@ where
                     damage = RootDamage::create(&conn, root);
                 }
             }
+            let region = (
+                cap_x as u32,
+                cap_y as u32,
+                u32::from(cap_w),
+                u32::from(cap_h),
+            );
             // A session taking planes converts them straight from the shared framebuffer, unless
-            // the cursor or the watermark is drawn onto the pixels; a switch either way leaves the
-            // other form stale, so it starts over from the whole screen.
-            let use_planes = shared.is_some()
-                && controls.takes_planes.load(Ordering::Relaxed)
-                && !controls.capture_cursor.load(Ordering::Relaxed)
-                && !watermark.is_active();
-            let fresh =
-                use_planes && (planes_pool.len() != POOL_N || planes_dims != (cap_w, cap_h));
-            if fresh {
+            // the cursor or the watermark is drawn onto the pixels, or the region is one the
+            // conversion does not take and the session reads the copy as readily (any but
+            // x264's NV12); a switch either way leaves the other form stale, so it starts over
+            // from the whole screen.
+            let converts = shared.as_ref().map(|grab| grab.converts(region));
+            let layout = PlaneLayout::of_code(controls.host_planes.load(Ordering::Relaxed))
+                .filter(|&layout| converts.is_some_and(|c| c || layout == PlaneLayout::Nv12))
+                .filter(|_| {
+                    !controls.capture_cursor.load(Ordering::Relaxed) && !watermark.is_active()
+                });
+            let use_planes = layout.is_some();
+            let fresh = layout.is_some()
+                && (planes_pool.len() != POOL_N
+                    || planes_dims != (cap_w, cap_h)
+                    || planes_layout != layout);
+            if let Some(layout) = layout.filter(|_| fresh) {
                 planes_pool = (0..POOL_N)
-                    .map(|_| Nv12Planes::new(cap_w as usize, cap_h as usize))
+                    .map(|_| HostPlanes::new(layout, cap_w as usize, cap_h as usize))
                     .collect();
                 planes_dims = (cap_w, cap_h);
+                planes_layout = Some(layout);
             }
             if fresh || use_planes != planes_mode {
                 planes_mode = use_planes;
@@ -1742,41 +1766,31 @@ where
             let grab_result = {
                 let surface = &mut surfaces[idx];
                 let stride = surface.stride;
-                let region = (
-                    cap_x as u32,
-                    cap_y as u32,
-                    u32::from(cap_w),
-                    u32::from(cap_h),
-                );
-                match shared.as_mut() {
-                    Some(grab) if use_planes => {
+                match (shared.as_mut(), layout) {
+                    (Some(grab), Some(layout)) => {
                         let planes = &mut planes_pool[idx];
-                        if grab.convert(idx, planes, region, csc_bands) {
+                        let bands = bands_of(layout);
+                        if grab.convert(idx, planes, region, bands) {
                             Ok(())
                         } else {
                             grab_frame(&conn, root, surface, cap_x, cap_y, cap_w, cap_h).and_then(
                                 |()| {
-                                    let strides = (planes.stride[0], planes.stride[1]);
-                                    let (y, uv) = planes.planes_mut();
-                                    crate::encoders::software::convert_to_nv12_mt(
-                                        surface.as_mut_slice(),
-                                        stride as u32,
-                                        cap_w as usize,
-                                        cap_h as usize,
-                                        false,
-                                        y,
-                                        uv,
-                                        strides,
-                                        csc_bands,
-                                    )
-                                    .map_err(|e| format!("convert: {e:?}"))?;
+                                    planes
+                                        .convert_rows(
+                                            surface.as_mut_slice(),
+                                            stride,
+                                            0,
+                                            cap_h as usize,
+                                            bands,
+                                        )
+                                        .map_err(|e| format!("convert: {e}"))?;
                                     grab.grabbed(idx);
                                     Ok(())
                                 },
                             )
                         }
                     }
-                    Some(grab) => {
+                    (Some(grab), None) => {
                         if grab.read(idx, surface.as_mut_slice(), stride, region) {
                             Ok(())
                         } else {
@@ -1784,18 +1798,12 @@ where
                                 .map(|()| grab.grabbed(idx))
                         }
                     }
-                    None => {
+                    (None, _) => {
                         reported = damage.as_ref().and_then(|d| d.take(&conn));
                         grab_frame(&conn, root, surface, cap_x, cap_y, cap_w, cap_h)
                     }
                 }
             };
-            let region = (
-                cap_x as u32,
-                cap_y as u32,
-                u32::from(cap_w),
-                u32::from(cap_h),
-            );
             let mut changed = match (shared.as_mut(), reported.take()) {
                 (Some(grab), _) => grab.changed(region),
                 (None, Some(rects)) => frame_rects(&rects, cap_x, cap_y, cap_w, cap_h),
@@ -1959,7 +1967,7 @@ where
                     captured_ns: crate::wayland::host::now_ns(),
                     changed,
                     complete: shared.is_some(),
-                    planes: use_planes.then(|| &planes_pool[idx] as *const Nv12Planes),
+                    planes: use_planes.then(|| &planes_pool[idx] as *const HostPlanes),
                 },
                 &controls.stop,
             );

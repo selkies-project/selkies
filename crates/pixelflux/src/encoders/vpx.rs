@@ -48,7 +48,9 @@ use super::codec::{
     vp9_is_key, vpx_level,
 };
 use super::reference::{Reference, ReferenceSlots, SlotPlan, SlotRefresh};
-use super::session::{PeakBucket, Pending, Planes, Quality, RateSettings, encode_threads};
+use super::session::{
+    HostFrame, PeakBucket, Pending, PlaneLayout, Planes, Quality, RateSettings, encode_threads,
+};
 use crate::CaptureSettings;
 
 /// The rate target, in kbit/s, a pinned-quantizer session names and never reaches.
@@ -732,6 +734,45 @@ impl VpxEncoder {
         crf: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let frame = HostFrame::Packed {
+            pixels,
+            stride,
+            rgba,
+        };
+        self.encode(frame, frame_number, crf, force_idr)
+    }
+
+    /// The picture a capture may convert for this session itself ([`Self::encode_planes`]):
+    /// the session's own 8-bit 4:2:0 planes at its matrix, where its sides are even, as the
+    /// capture converts pairs of rows.
+    pub fn host_planes(&self) -> Option<PlaneLayout> {
+        let p = &self.planes;
+        (!p.i444 && p.bit_depth == 8 && p.width.is_multiple_of(2) && p.height.is_multiple_of(2))
+            .then_some(PlaneLayout::I420 {
+                bt601: self.codec == Codec::Vp8,
+            })
+    }
+
+    /// [`Self::encode_host`] for a frame its capture converted in [`Self::host_planes`]'
+    /// layout: libvpx copies the picture in as it encodes it, so the planes are free again once
+    /// this returns.
+    pub fn encode_planes(
+        &mut self,
+        planes: &Planes,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.encode(HostFrame::Planes(planes), frame_number, crf, force_idr)
+    }
+
+    fn encode(
+        &mut self,
+        frame: HostFrame<'_>,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         if !self.rate.cbr
             && let Some(q) = self.quality.update(self.codec.quantizer(crf as i32))
         {
@@ -789,7 +830,7 @@ impl VpxEncoder {
             self.refine_roi(Some(r))?;
         }
         let quality = self.last_quality;
-        let mut result = self.encode_frame(pixels, stride, rgba, frame_number, force_idr);
+        let mut result = self.encode_frame(frame, frame_number, force_idr);
         if band.is_some() {
             self.band_roi(None, false)?;
         }
@@ -803,7 +844,7 @@ impl VpxEncoder {
         };
         if let Some(coarser) = retry {
             self.pin_quantizer(coarser)?;
-            result = self.encode_frame(pixels, stride, rgba, frame_number, true);
+            result = self.encode_frame(frame, frame_number, true);
             coded_at = Some(coarser);
         }
         if let (true, Some(crf), Ok(coded)) = (capped, coded_at, &result) {
@@ -896,18 +937,29 @@ impl VpxEncoder {
         Ok(())
     }
 
-    /// Encode one packed host frame at the quantizer the configuration holds.
+    /// Encode one frame at the quantizer the configuration holds.
     fn encode_frame(
         &mut self,
-        pixels: &[u8],
-        stride: usize,
-        rgba: bool,
+        frame: HostFrame<'_>,
         frame_number: u64,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
-        let bt601 = self.codec == Codec::Vp8;
-        self.planes
-            .convert(pixels, stride, rgba, false, bt601, self.threads as usize)?;
+        let [y, u, v] = match frame {
+            HostFrame::Packed {
+                pixels,
+                stride,
+                rgba,
+            } => {
+                let bt601 = self.codec == Codec::Vp8;
+                self.planes
+                    .convert(pixels, stride, rgba, false, bt601, self.threads as usize)?;
+                self.planes.read_pointers()
+            }
+            HostFrame::Planes(planes) if self.planes.same_layout(planes) => planes.read_pointers(),
+            HostFrame::Planes(_) => {
+                return Err("planes of another layout than the session's".into());
+            }
+        };
 
         if force_idr {
             self.references
@@ -991,7 +1043,8 @@ impl VpxEncoder {
             (false, true) => VPX_IMG_FMT_I42016,
             (false, false) => VPX_IMG_FMT_I420,
         };
-        let [y, u, v] = self.planes.pointers();
+        // libvpx only reads the picture it is handed (`vpx_codec_encode` takes it const).
+        let [y, u, v] = [y.cast_mut(), u.cast_mut(), v.cast_mut()];
         unsafe {
             vpx_img_wrap(
                 &mut img,

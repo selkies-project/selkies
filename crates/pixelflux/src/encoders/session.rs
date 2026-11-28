@@ -5,14 +5,15 @@
  */
 
 //! What the full-frame software sessions share: the planar picture a packed host frame is
-//! converted into, at 8 or 10 bits, the constant quantizer that follows the session quality index, the
+//! converted into, at 8 or 10 bits, the picture a capture converts for its session itself
+//! ([`HostPlanes`]), the constant quantizer that follows the session quality index, the
 //! rate-control settings a live change is compared against, and the frames an encoder has
 //! been handed but not yet answered.
 
 use std::collections::VecDeque;
 
 use super::frame_rate::FrameRate;
-use super::software::{convert_to_yuv_mt, convert_to_yuv10_mt};
+use super::software::{Nv12Planes, convert_to_yuv_mt, convert_to_yuv10_mt};
 use super::{QP_HYSTERESIS_LIMIT, vbv_bits};
 use crate::CaptureSettings;
 
@@ -78,6 +79,27 @@ impl Planes {
         }
     }
 
+    /// [`Self::pointers`] for a library that only reads the planes, as libvpx reads a picture it
+    /// is handed.
+    pub fn read_pointers(&self) -> [*const u8; 3] {
+        if self.bit_depth > 8 {
+            [
+                self.y16.as_ptr().cast(),
+                self.u16.as_ptr().cast(),
+                self.v16.as_ptr().cast(),
+            ]
+        } else {
+            [self.y.as_ptr(), self.u.as_ptr(), self.v.as_ptr()]
+        }
+    }
+
+    /// Whether `other` is a picture of the same size, sampling, and depth, laid out as these
+    /// planes are.
+    pub fn same_layout(&self, other: &Planes) -> bool {
+        (self.width, self.height, self.i444, self.bit_depth)
+            == (other.width, other.height, other.i444, other.bit_depth)
+    }
+
     /// The bytes a sample takes.
     pub fn sample_bytes(&self) -> usize {
         if self.bit_depth > 8 { 2 } else { 1 }
@@ -138,6 +160,164 @@ impl Planes {
             (self.width, cw),
         )
     }
+}
+
+/// The picture a capture converts for its session itself ([`HostPlanes`]), as the session
+/// encodes it: an 8-bit 4:2:0 picture at limited range, in the layout and matrix the session's
+/// own conversion gives (`X11Pipeline::host_planes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaneLayout {
+    /// NV12 laid out as x264 encodes it in place ([`Nv12Planes`]), BT.709.
+    Nv12,
+    /// Tightly packed planes ([`Planes`]), as libvpx copies them in: BT.601 where `bt601`
+    /// (VP8, whose bitstream carries no other matrix), else BT.709.
+    I420 { bt601: bool },
+}
+
+impl PlaneLayout {
+    /// `layout` as one byte, for an atomic the capture reads each frame: 0 for none.
+    pub fn code(layout: Option<Self>) -> u8 {
+        match layout {
+            None => 0,
+            Some(Self::Nv12) => 1,
+            Some(Self::I420 { bt601: false }) => 2,
+            Some(Self::I420 { bt601: true }) => 3,
+        }
+    }
+
+    /// The layout [`Self::code`] gave `code`.
+    pub fn of_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Nv12),
+            2 => Some(Self::I420 { bt601: false }),
+            3 => Some(Self::I420 { bt601: true }),
+            _ => None,
+        }
+    }
+}
+
+/// A frame's picture as its capture converted it, in a [`PlaneLayout`], which the capture
+/// brings up to the screen by converting only the rows that changed since the picture last
+/// held it.
+pub enum HostPlanes {
+    Nv12(Nv12Planes),
+    I420 { planes: Planes, bt601: bool },
+}
+
+impl HostPlanes {
+    /// Planes of `layout` for a `width` x `height` picture, both even.
+    pub fn new(layout: PlaneLayout, width: usize, height: usize) -> Self {
+        match layout {
+            PlaneLayout::Nv12 => Self::Nv12(Nv12Planes::new(width, height)),
+            PlaneLayout::I420 { bt601 } => Self::I420 {
+                planes: Planes::new(width, height, false, 8),
+                bt601,
+            },
+        }
+    }
+
+    pub fn layout(&self) -> PlaneLayout {
+        match self {
+            Self::Nv12(_) => PlaneLayout::Nv12,
+            Self::I420 { bt601, .. } => PlaneLayout::I420 { bt601: *bt601 },
+        }
+    }
+
+    /// The picture's width and height.
+    pub fn size(&self) -> (usize, usize) {
+        match self {
+            Self::Nv12(p) => (p.width, p.height),
+            Self::I420 { planes, .. } => (planes.width, planes.height),
+        }
+    }
+
+    /// The address of the first luma sample, which names the picture to a session that reads
+    /// it after its encode returns (`Nv12Planes::id`).
+    pub fn id(&self) -> *const u8 {
+        match self {
+            Self::Nv12(p) => p.id(),
+            Self::I420 { planes, .. } => planes.y.as_ptr(),
+        }
+    }
+
+    pub fn nv12(&self) -> Option<&Nv12Planes> {
+        match self {
+            Self::Nv12(p) => Some(p),
+            Self::I420 { .. } => None,
+        }
+    }
+
+    pub fn i420(&self) -> Option<&Planes> {
+        match self {
+            Self::I420 { planes, .. } => Some(planes),
+            Self::Nv12(_) => None,
+        }
+    }
+
+    /// Convert `rows` rows of packed B,G,R,A pixels (`src`, `src_stride` bytes a row, the
+    /// picture's left edge at its start) into the picture from row `top` on, across its whole
+    /// width, split into `bands` of rows converted in parallel as a session's own conversion
+    /// is. A run of rows starting on an even row converts to the samples a conversion of the
+    /// whole picture gives there, the conversion being per pair of rows.
+    pub fn convert_rows(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        top: usize,
+        rows: usize,
+        bands: usize,
+    ) -> Result<(), String> {
+        let converted = match self {
+            Self::Nv12(planes) => {
+                let (ys, uvs) = (planes.stride[0], planes.stride[1]);
+                let width = planes.width;
+                let (luma, chroma) = planes.planes_mut();
+                super::software::convert_to_nv12_mt(
+                    src,
+                    src_stride as u32,
+                    width,
+                    rows,
+                    false,
+                    &mut luma[top * ys..],
+                    &mut chroma[top / 2 * uvs..],
+                    (ys, uvs),
+                    bands,
+                )
+            }
+            Self::I420 { planes, bt601 } => {
+                let (width, cw) = (planes.width, planes.chroma_width());
+                convert_to_yuv_mt(
+                    src,
+                    src_stride as u32,
+                    width,
+                    rows,
+                    false,
+                    false,
+                    false,
+                    *bt601,
+                    &mut planes.y[top * width..],
+                    &mut planes.u[top / 2 * cw..],
+                    &mut planes.v[top / 2 * cw..],
+                    (width, cw),
+                    bands,
+                )
+            }
+        };
+        converted.map_err(|e| format!("rgb-to-yuv conversion failed: {e:?}"))
+    }
+}
+
+/// A frame a full-frame software session encodes: packed host pixels (`stride` bytes a row,
+/// R,G,B,A where `rgba`, else B,G,R,A), which it converts into its own planes, or a picture its
+/// capture already converted in the session's [`PlaneLayout`], which it reads where it lies.
+#[derive(Clone, Copy)]
+pub enum HostFrame<'a> {
+    Packed {
+        pixels: &'a [u8],
+        stride: usize,
+        rgba: bool,
+    },
+    Planes(&'a Planes),
 }
 
 /// Convert a packed host frame into planes a library owns, at `strides` (luma, chroma) bytes

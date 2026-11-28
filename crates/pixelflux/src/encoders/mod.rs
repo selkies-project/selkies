@@ -1264,6 +1264,31 @@ impl FrameEncoder {
         }
     }
 
+    /// The picture a capture may convert for this session itself, which
+    /// [`Self::encode_planes`] then takes: libvpx's 8-bit 4:2:0 planes; `None` for every other
+    /// session, which converts packed frames itself.
+    pub fn host_planes(&self) -> Option<session::PlaneLayout> {
+        match self {
+            FrameEncoder::Vpx(enc) => enc.host_planes(),
+            _ => None,
+        }
+    }
+
+    /// [`Self::encode_host`] for a frame its capture converted in [`Self::host_planes`]'
+    /// layout.
+    pub fn encode_planes(
+        &mut self,
+        planes: &session::Planes,
+        frame_number: u64,
+        qp: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
+        match self {
+            FrameEncoder::Vpx(enc) => enc.encode_planes(planes, frame_number, qp, force_idr),
+            _ => Err("the session converts its frames itself".into()),
+        }
+    }
+
     /// `encode_host` for rows a client owns and may unmap after the call, as the wl_shm buffer
     /// a Wayland capture encodes as it stands, read through the buffer `owner`: NVENC keeps the
     /// rows of a buffer presented again page-locked at a mapping of their own
