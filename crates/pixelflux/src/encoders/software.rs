@@ -188,7 +188,7 @@ pub(crate) fn convert_to_yuv_mt(
 /// (`convert_to_yuv_mt`): `height / bands` floored to an even number and at least 2, the last band
 /// taking the rest wherever fewer than a band and 2 rows would be left after it. One band where
 /// `bands <= 1` or the image fits one.
-fn band_heights(height: usize, bands: usize) -> Vec<usize> {
+pub(crate) fn band_heights(height: usize, bands: usize) -> Vec<usize> {
     let band_h = ((height / bands.max(1)) & !1).max(2);
     if bands <= 1 || height <= band_h {
         return vec![height];
@@ -224,7 +224,7 @@ const MAX_POOLED_BANDS: usize = 16;
 /// A conversion called on a rayon pool's thread keeps to that pool: the forked child that
 /// `encodes_in_child` probes an encoder in installs one, since a pool built before the fork
 /// has no threads in the child.
-fn on_band_pool<R: Send>(bands: usize, convert: impl FnOnce() -> R + Send) -> R {
+pub(crate) fn on_band_pool<R: Send>(bands: usize, convert: impl FnOnce() -> R + Send) -> R {
     if rayon::current_thread_index().is_some() {
         return convert();
     }

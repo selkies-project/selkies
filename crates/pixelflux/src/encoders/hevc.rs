@@ -22,6 +22,12 @@
 //! planes, analyses every block, and weighs the offsets against adaptive quantization. kvazaar
 //! converts into the picture it allocates and encodes from.
 //!
+//! An 8-bit 4:2:0 session takes the planes a capture converts itself (`host_planes`: the shared
+//! framebuffer's drawn rows, `FramebufferGrab::convert`) where it would convert a packed frame:
+//! they are copied into the picture the library encodes, x265's own layout or kvazaar's, which
+//! keeps x265's reading across encodes to the session's two pictures, and the capture's surface
+//! goes back to its pool once the encode returns.
+//!
 //! The constant quality runs uncapped where a caller asks for a capped one
 //! (`RateSettings::capped`). x265's capped CRF (a VBV at the peak) moves its peak live only
 //! within the level and tier it derives from that peak: `x265_encoder_reconfig` keeps the old
@@ -35,7 +41,9 @@ use std::ffi::CString;
 
 use super::codec::{Codec, VIDEO_HEADER_LEN, h265_frame_type, push_video_header};
 use super::reference::Reference;
-use super::session::{Pending, Planes, Quality, RateSettings, encode_threads};
+use super::session::{
+    HostFrame, Pending, PlaneLayout, Planes, Quality, RateSettings, encode_threads,
+};
 use crate::CaptureSettings;
 
 /// One software HEVC session for one capture.
@@ -275,6 +283,43 @@ impl HevcEncoder {
         crf: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let frame = HostFrame::Packed {
+            pixels,
+            stride,
+            rgba,
+        };
+        self.encode(frame, frame_number, crf, force_idr)
+    }
+
+    /// The picture a capture may convert for this session itself ([`Self::encode_planes`]):
+    /// the session's 8-bit 4:2:0 planes at BT.709, as its own conversion gives, where its sides
+    /// are even, as the capture converts pairs of rows.
+    pub fn host_planes(&self) -> Option<PlaneLayout> {
+        let p = &self.planes;
+        (!p.i444 && p.bit_depth == 8 && p.width.is_multiple_of(2) && p.height.is_multiple_of(2))
+            .then_some(PlaneLayout::I420 { bt601: false })
+    }
+
+    /// [`Self::encode_host`] for a frame its capture converted in [`Self::host_planes`]'
+    /// layout: the planes are copied into the picture the library encodes, where the session
+    /// converts a packed frame, so they are free again once this returns.
+    pub fn encode_planes(
+        &mut self,
+        planes: &Planes,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.encode(HostFrame::Planes(planes), frame_number, crf, force_idr)
+    }
+
+    fn encode(
+        &mut self,
+        frame: HostFrame<'_>,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         if !self.rate.cbr
             && self
                 .quality
@@ -312,9 +357,7 @@ impl HevcEncoder {
             .then_some(self.constant.as_mut_slice());
         let coded = self.backend.encode(
             &mut self.planes,
-            pixels,
-            stride,
-            rgba,
+            frame,
             full_range,
             self.threads as usize,
             pts,
@@ -659,16 +702,14 @@ mod x265 {
             (unsafe { buf.as_mut_ptr().cast::<u8>().add(offset) }, len)
         }
 
-        #[allow(clippy::too_many_arguments)]
-        /// Convert the host frame into the next in-place picture and encode it there.
-        /// `constant` marks the 16x16 blocks x265 codes as skips without analysis.
+        /// Convert the host frame into the next in-place picture, or copy the planes its capture
+        /// converted there, and encode it there. `constant` marks the 16x16 blocks x265 codes as
+        /// skips without analysis.
         #[allow(clippy::too_many_arguments)]
         pub fn encode(
             &mut self,
             planes: &mut Planes,
-            pixels: &[u8],
-            stride: usize,
-            rgba: bool,
+            frame: HostFrame<'_>,
             full_range: bool,
             threads: usize,
             pts: u64,
@@ -690,56 +731,83 @@ mod x265 {
                 self.plane(picture, 1),
                 self.plane(picture, 2),
             ];
-            super::super::session::check_host_frame(pixels, stride, w, h)?;
-            if planes.bit_depth > 8 {
-                let (ys, cs) = (strides.0 / 2, strides.1 / 2);
-                // SAFETY: each plane buffer is x265's own layout for this picture, whose offset of
-                // the first pixel is a whole sample, and holds ys * h and cs * ch samples past it.
-                let (y16, u16, v16) = unsafe {
-                    (
-                        std::slice::from_raw_parts_mut(y.cast::<u16>(), (ys * h).min(ylen / 2)),
-                        std::slice::from_raw_parts_mut(u.cast::<u16>(), (cs * ch).min(ulen / 2)),
-                        std::slice::from_raw_parts_mut(v.cast::<u16>(), (cs * ch).min(vlen / 2)),
-                    )
-                };
-                crate::encoders::software::convert_to_yuv10_mt(
+            // SAFETY: each plane buffer is x265's own layout for this picture, whose offset of the
+            // first pixel is a whole sample, and holds stride * h (luma) and stride * ch (chroma)
+            // bytes past it.
+            let bytes = || unsafe {
+                (
+                    std::slice::from_raw_parts_mut(y, (strides.0 * h).min(ylen)),
+                    std::slice::from_raw_parts_mut(u, (strides.1 * ch).min(ulen)),
+                    std::slice::from_raw_parts_mut(v, (strides.1 * ch).min(vlen)),
+                )
+            };
+            match frame {
+                HostFrame::Planes(src) if planes.same_layout(src) && planes.bit_depth == 8 => {
+                    let (y8, u8s, v8) = bytes();
+                    src.copy_into(y8, u8s, v8, strides, threads)?;
+                }
+                HostFrame::Planes(_) => {
+                    return Err("planes of another layout than the session's".into());
+                }
+                HostFrame::Packed {
                     pixels,
                     stride,
-                    w,
-                    h,
                     rgba,
-                    planes.i444,
-                    full_range,
-                    y16,
-                    u16,
-                    v16,
-                    (ys, cs),
-                    threads,
-                );
-            } else {
-                // SAFETY: as above, with byte samples.
-                let (y8, u8s, v8) = unsafe {
-                    (
-                        std::slice::from_raw_parts_mut(y, (strides.0 * h).min(ylen)),
-                        std::slice::from_raw_parts_mut(u, (strides.1 * ch).min(ulen)),
-                        std::slice::from_raw_parts_mut(v, (strides.1 * ch).min(vlen)),
-                    )
-                };
-                super::super::session::convert_into(
+                } if planes.bit_depth > 8 => {
+                    super::super::session::check_host_frame(pixels, stride, w, h)?;
+                    let (ys, cs) = (strides.0 / 2, strides.1 / 2);
+                    // SAFETY: as above, in samples of two bytes.
+                    let (y16, u16, v16) = unsafe {
+                        (
+                            std::slice::from_raw_parts_mut(y.cast::<u16>(), (ys * h).min(ylen / 2)),
+                            std::slice::from_raw_parts_mut(
+                                u.cast::<u16>(),
+                                (cs * ch).min(ulen / 2),
+                            ),
+                            std::slice::from_raw_parts_mut(
+                                v.cast::<u16>(),
+                                (cs * ch).min(vlen / 2),
+                            ),
+                        )
+                    };
+                    crate::encoders::software::convert_to_yuv10_mt(
+                        pixels,
+                        stride,
+                        w,
+                        h,
+                        rgba,
+                        planes.i444,
+                        full_range,
+                        y16,
+                        u16,
+                        v16,
+                        (ys, cs),
+                        threads,
+                    );
+                }
+                HostFrame::Packed {
                     pixels,
                     stride,
-                    w,
-                    h,
                     rgba,
-                    planes.i444,
-                    full_range,
-                    false,
-                    threads,
-                    y8,
-                    u8s,
-                    v8,
-                    strides,
-                )?;
+                } => {
+                    super::super::session::check_host_frame(pixels, stride, w, h)?;
+                    let (y8, u8s, v8) = bytes();
+                    super::super::session::convert_into(
+                        pixels,
+                        stride,
+                        w,
+                        h,
+                        rgba,
+                        planes.i444,
+                        full_range,
+                        false,
+                        threads,
+                        y8,
+                        u8s,
+                        v8,
+                        strides,
+                    )?;
+                }
             }
             let api = unsafe { &*self.api };
             let mut pic: x265_picture = unsafe { std::mem::zeroed() };
@@ -963,9 +1031,7 @@ mod kvazaar {
         pub fn encode(
             &mut self,
             planes: &mut Planes,
-            pixels: &[u8],
-            stride: usize,
-            rgba: bool,
+            frame: HostFrame<'_>,
             full_range: bool,
             threads: usize,
             pts: u64,
@@ -1019,21 +1085,33 @@ mod kvazaar {
                 let u = std::slice::from_raw_parts_mut(p.u, chroma_stride * h.div_ceil(2));
                 let v = std::slice::from_raw_parts_mut(p.v, chroma_stride * h.div_ceil(2));
                 p.pts = pts as i64;
-                super::super::session::convert_into(
-                    pixels,
-                    stride,
-                    w,
-                    h,
-                    rgba,
-                    false,
-                    full_range,
-                    false,
-                    threads,
-                    y,
-                    u,
-                    v,
-                    (luma_stride, chroma_stride),
-                )
+                match frame {
+                    HostFrame::Planes(src) if planes.same_layout(src) && !planes.i444 => {
+                        src.copy_into(y, u, v, (luma_stride, chroma_stride), threads)
+                    }
+                    HostFrame::Planes(_) => {
+                        Err("planes of another layout than the session's".into())
+                    }
+                    HostFrame::Packed {
+                        pixels,
+                        stride,
+                        rgba,
+                    } => super::super::session::convert_into(
+                        pixels,
+                        stride,
+                        w,
+                        h,
+                        rgba,
+                        false,
+                        full_range,
+                        false,
+                        threads,
+                        y,
+                        u,
+                        v,
+                        (luma_stride, chroma_stride),
+                    ),
+                }
             };
             if let Err(e) = result {
                 unsafe { (api.picture_free.unwrap())(pic) };

@@ -100,6 +100,75 @@ impl Planes {
             == (other.width, other.height, other.i444, other.bit_depth)
     }
 
+    /// Copy the 8-bit picture into planes a library owns at `strides` (luma, chroma) bytes per
+    /// row, where it encodes its own picture from, split into `bands` of rows copied in parallel
+    /// on the conversion's pool, as a session's own conversion into them is.
+    pub fn copy_into(
+        &self,
+        y: &mut [u8],
+        u: &mut [u8],
+        v: &mut [u8],
+        strides: (usize, usize),
+        bands: usize,
+    ) -> Result<(), String> {
+        use rayon::prelude::*;
+        let (w, cw) = (self.width, self.chroma_width());
+        let chroma_rows = |rows: usize| if self.i444 { rows } else { rows.div_ceil(2) };
+        let ch = chroma_rows(self.height);
+        let fits = |len: usize, stride: usize, width: usize, rows: usize| {
+            stride >= width && (rows == 0 || len >= stride * (rows - 1) + width)
+        };
+        if self.bit_depth > 8
+            || !fits(y.len(), strides.0, w, self.height)
+            || !fits(u.len(), strides.1, cw, ch)
+            || !fits(v.len(), strides.1, cw, ch)
+        {
+            return Err("planes that cannot take the picture".into());
+        }
+        let copy = |dst: &mut [u8], src: &[u8], stride: usize, width: usize| {
+            for (d, s) in dst.chunks_mut(stride).zip(src.chunks_exact(width)) {
+                d[..width].copy_from_slice(s);
+            }
+        };
+        // Bands of even rows, so each starts on a chroma row of its own; the last row of a
+        // plane may end short of a whole stride.
+        let mut jobs = Vec::new();
+        let (mut dst, mut src) = ([y, u, v], [&self.y[..], &self.u[..], &self.v[..]]);
+        for h in super::software::band_heights(self.height, bands) {
+            let rows = [h, chroma_rows(h), chroma_rows(h)];
+            let mut band: [(&mut [u8], &[u8]); 3] = Default::default();
+            for p in 0..3 {
+                let (stride, width) = if p == 0 {
+                    (strides.0, w)
+                } else {
+                    (strides.1, cw)
+                };
+                let d = std::mem::take(&mut dst[p]);
+                let (d_band, d_rest) = d.split_at_mut((rows[p] * stride).min(d.len()));
+                let (s_band, s_rest) = src[p].split_at(rows[p] * width);
+                (dst[p], src[p]) = (d_rest, s_rest);
+                band[p] = (d_band, s_band);
+            }
+            jobs.push(band);
+        }
+        let copy_band = |band: [(&mut [u8], &[u8]); 3]| {
+            for (p, (d, s)) in band.into_iter().enumerate() {
+                let (stride, width) = if p == 0 {
+                    (strides.0, w)
+                } else {
+                    (strides.1, cw)
+                };
+                copy(d, s, stride, width);
+            }
+        };
+        if jobs.len() == 1 {
+            jobs.into_iter().for_each(copy_band);
+        } else {
+            super::software::on_band_pool(bands, || jobs.into_par_iter().for_each(copy_band));
+        }
+        Ok(())
+    }
+
     /// The bytes a sample takes.
     pub fn sample_bytes(&self) -> usize {
         if self.bit_depth > 8 { 2 } else { 1 }
@@ -169,8 +238,8 @@ impl Planes {
 pub enum PlaneLayout {
     /// NV12 laid out as x264 encodes it in place ([`Nv12Planes`]), BT.709.
     Nv12,
-    /// Tightly packed planes ([`Planes`]), as libvpx copies them in: BT.601 where `bt601`
-    /// (VP8, whose bitstream carries no other matrix), else BT.709.
+    /// Tightly packed planes ([`Planes`]), as libvpx and the software HEVC session copy them in:
+    /// BT.601 where `bt601` (VP8, whose bitstream carries no other matrix), else BT.709.
     I420 { bt601: bool },
 }
 
