@@ -48,6 +48,7 @@
 //! [`Dispatcher::receive`]: `_gz`, `START_VIDEO`, `STOP_VIDEO`, a viewer's `SETTINGS`, and the
 //! other verbs of its data plane.
 
+pub mod atspi_caret;
 pub mod authority;
 pub mod command;
 pub mod cursor;

@@ -153,7 +153,7 @@ What a session starts with, and hooks around its first and last client.
 
 ## Input
 
-Gamepads, keyboard chords, and the input devices published to the session.
+Gamepads, keyboard chords, the input devices published to the session, and where a page's input method opens.
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -165,6 +165,7 @@ Gamepads, keyboard chords, and the input devices published to the session.
 | `--keyboard-shortcuts`<br>`SELKIES_KEYBOARD_SHORTCUTS` | `true`<br>bool | Let the client keep its own chords (Control+Shift with F, M, X, or G, and Control+Shift+click) instead of passing them to the session. Turn it off where an application in the session binds the same chords; the side menu's buttons still reach every function, and pressing Escape three times still leaves gaming mode. Clients may override per user unless the value is locked. |
 | `--mac-cmd-as-ctrl`<br>`SELKIES_MAC_CMD_AS_CTRL` | `true`<br>bool | Send a macOS client's Command chords as their Control chords, so Cmd+C copies in the remote application the way it does locally. Turn it off where the session's window manager takes Super as its own modifier: remapped, a Cmd+Return bound to open a terminal arrives as Ctrl+Return, and Cmd+C interrupts the foreground program instead of copying. Command then arrives as the Super it physically is. Only macOS clients read it. Clients may override per user unless the value is locked. |
 | `--mac-ctrl-click-as-right-click`<br>`SELKIES_MAC_CTRL_CLICK_AS_RIGHT_CLICK` | `false`<br>bool | Send an Apple client's Control-click as the right click macOS makes of it, with Control released, so the session's context menus open the way the Mac's own do. Off, the press arrives as the hand made it, Control held and the left button, which is what an application that binds Ctrl+click needs; on, a Ctrl+click can no longer be sent from a Mac. A real right click, a pen, and Control+Shift+click keep their meaning either way. Only Apple clients read it. Clients may override per user unless the value is locked. |
+| `--atspi-caret`<br>`SELKIES_ATSPI_CARET` | `false`<br>bool | On an X11 session, read the focused text field's caret off the accessibility bus (AT-SPI), so a page's input method opens its candidates beside the field typed into and follows its caret, as on a Wayland session whose applications run on the capture compositor. It turns the session's accessibility on (org.a11y.Status.IsEnabled) where the server reaches the session bus, under which Qt and Firefox describe themselves too, at a cost in their CPU; GTK 3 reports wherever the session runs an accessibility bus (at-spi2-core), Chromium-based applications only when started with --force-renderer-accessibility, and GTK 4 not at all. Every caret move costs the application, the accessibility bus, and the server a message each: a field moving its caret a thousand times a second, as a terminal printing does, costs about a fifth of a core between them, and a still caret nothing. Off, or for an application that does not report, the composition opens where the page was last clicked. |
 
 ## Clipboard, files, printing, and apps
 

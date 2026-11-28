@@ -47,7 +47,7 @@
  * `apps_state,{json}` (`lib/app-commands.ts`), `auth_success,{json}` /
  * `role_update,{json}`, `resolution,WxH`, `video_declined,mime`,
  * `capture_demand,<subject>,0|1`, the `pointer,` echo trackpad mode asks
- * for with `_pointer_echo,0|1`, and the `caret,` a Wayland session reports to
+ * for with `_pointer_echo,0|1`, and the `caret,` a session reports to
  * place the IME's composition, lib/input.ts).
  *
  * The page hash selects the role: none is the controller, `#shared` a strict

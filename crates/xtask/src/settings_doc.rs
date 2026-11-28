@@ -179,7 +179,7 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Input",
-        lead: "Gamepads, keyboard chords, and the input devices published to the session.",
+        lead: "Gamepads, keyboard chords, the input devices published to the session, and where a page's input method opens.",
         names: &[
             "gamepad_enabled",
             "uinput_gamepad",
@@ -189,6 +189,7 @@ const SECTIONS: &[Section] = &[
             "keyboard_shortcuts",
             "mac_cmd_as_ctrl",
             "mac_ctrl_click_as_right_click",
+            "atspi_caret",
         ],
     },
     Section {

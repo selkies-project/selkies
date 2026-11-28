@@ -734,6 +734,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "atspi_caret",
+        kind: Kind::Bool,
+        default: "False",
+        help: "On an X11 session, read the focused text field's caret off the accessibility bus (AT-SPI), so a page's input method opens its candidates beside the field typed into and follows its caret, as on a Wayland session whose applications run on the capture compositor. It turns the session's accessibility on (org.a11y.Status.IsEnabled) where the server reaches the session bus, under which Qt and Firefox describe themselves too, at a cost in their CPU; GTK 3 reports wherever the session runs an accessibility bus (at-spi2-core), Chromium-based applications only when started with --force-renderer-accessibility, and GTK 4 not at all. Every caret move costs the application, the accessibility bus, and the server a message each: a field moving its caret a thousand times a second, as a terminal printing does, costs about a fifth of a core between them, and a still caret nothing. Off, or for an application that does not report, the composition opens where the page was last clicked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "use_css_scaling",
         kind: Kind::Bool,
         default: "False",
@@ -2967,6 +2981,10 @@ impl Settings {
 
     pub fn mac_ctrl_click_as_right_click(&self) -> BoolSetting {
         self.bool_setting("mac_ctrl_click_as_right_click")
+    }
+
+    pub fn atspi_caret(&self) -> BoolSetting {
+        self.bool_setting("atspi_caret")
     }
 
     pub fn use_css_scaling(&self) -> BoolSetting {

@@ -99,6 +99,9 @@ pub struct InputConfig {
     /// `XKB_DEFAULT_LAYOUT`, `_VARIANT`, `_OPTIONS`, `_MODEL`, and `_RULES` of the deployment,
     /// the base layout a seat starts on and is restored to.
     pub xkb_defaults: [String; 5],
+    /// Whether an X11 session reads the focused text field's caret off the accessibility bus
+    /// (`Settings::atspi_caret`).
+    pub atspi_caret: bool,
 }
 
 impl Default for InputConfig {
@@ -117,6 +120,7 @@ impl Default for InputConfig {
             enable_collab: true,
             secure: false,
             xkb_defaults: Default::default(),
+            atspi_caret: false,
         }
     }
 }
@@ -140,6 +144,7 @@ impl InputConfig {
             secure: !s.master_token().is_empty(),
             xkb_defaults: ["LAYOUT", "VARIANT", "OPTIONS", "MODEL", "RULES"]
                 .map(|n| std::env::var(format!("XKB_DEFAULT_{n}")).unwrap_or_default()),
+            atspi_caret: s.atspi_caret().on,
         }
     }
 }
@@ -438,6 +443,9 @@ impl Dispatcher {
             self.reset_keyboard().await;
         }
         self.start_tasks();
+        if !self.cfg.is_wayland && self.cfg.atspi_caret {
+            self.follow_atspi_caret();
+        }
         if self.cfg.is_wayland {
             self.report_text_caret();
             self.push_wayland_base_layout(false).await;
@@ -457,15 +465,38 @@ impl Dispatcher {
         seat.set_text_caret_sink(Arc::new(
             move |caret: Option<pixelflux::sink::TextCaret>| {
                 if let Some(h) = me.upgrade() {
-                    let message = caret_message(&h.host.display_layouts(), caret);
-                    h.state.lock().caret = Some(message.clone());
-                    h.host.send_system_action(None, &message);
+                    h.tell_caret(caret);
                 }
             },
         ));
     }
 
-    /// The caret message a page joining now needs, once the compositor has reported one: a
+    /// Tell every page where the focused text field's caret is on an X11 session, as the
+    /// applications report it on the accessibility bus ([`super::atspi_caret`]).
+    fn follow_atspi_caret(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        super::atspi_caret::watch(
+            self.cfg.x_display.clone(),
+            || {
+                crate::wm::session_bus_address()
+                    .or_else(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok())
+            },
+            Arc::new(move |caret: Option<pixelflux::sink::TextCaret>| {
+                if let Some(h) = me.upgrade() {
+                    h.tell_caret(caret);
+                }
+            }),
+        );
+    }
+
+    /// Send one caret, or its absence, to every page, and keep it for a page that joins after.
+    fn tell_caret(&self, caret: Option<pixelflux::sink::TextCaret>) {
+        let message = caret_message(&self.host.display_layouts(), caret);
+        self.state.lock().caret = Some(message.clone());
+        self.host.send_system_action(None, &message);
+    }
+
+    /// The caret message a page joining now needs, once the session has reported one: a
     /// page reconnecting after the field lost the focus is told `caret,none`.
     pub fn current_caret(&self) -> Option<String> {
         self.state.lock().caret.clone()

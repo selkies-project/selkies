@@ -193,10 +193,10 @@ pub static SUITES: &[Suite] = &[
     suite("e2e/ime_composition.spec.ts", "e2e", 300),
     suite("e2e/wayland_virtual_keyboard.spec.ts", "e2e", 300),
     Suite {
-        path: "e2e/wayland_text_caret.spec.ts",
+        path: "e2e/text_caret.spec.ts",
         tier: "e2e",
         timeout: 300,
-        selectors: &["ws", "wr", "wm"],
+        selectors: &["ws", "wr", "wm", "x11", "x11-wr"],
         name: None,
     },
     Suite {

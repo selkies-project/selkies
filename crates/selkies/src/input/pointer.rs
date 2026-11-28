@@ -183,9 +183,9 @@ pub fn echo_message(display: &str, x: f64, y: f64, scale: f64, seq: u64) -> Stri
 }
 
 /// The text of one caret message, as the page reads it: `caret,<display>,<x>,<y>,<w>,<h>`, the
-/// cursor rectangle of the text field the Wayland compositor's keyboard focus is in, in the
-/// pixels of the display its top left corner lies on, or `caret,none` once no field reports
-/// one. A page of that display composes its input method's text there.
+/// cursor rectangle of the focused text field (as the Wayland compositor or, on X11, the
+/// accessibility bus reports it), in the pixels of the display its top left corner lies on, or
+/// `caret,none` once no field reports one. A page of that display composes its input method's text there.
 pub fn caret_message(layouts: &Layouts, caret: Option<pixelflux::sink::TextCaret>) -> String {
     let Some(caret) = caret else {
         return "caret,none".to_string();
