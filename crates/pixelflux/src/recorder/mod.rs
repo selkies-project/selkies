@@ -35,15 +35,24 @@
 //! thread of its own: the `OpusHead` declares the track, and each packet's decode time is
 //! its place under its page's granule position, laid onto the recording clock from the first
 //! packet's arrival.
+//!
+//! An MP4 holds one picture size, so a recording is a set of files. Each recorded screen has a
+//! writer of its own, and a writer opens its next file when its screen's picture changes size
+//! (once the new size has held for [`SETTLE`]) or when the screen is destroyed, the next file
+//! starting at the keyframe after. The named path is the first file; the next take
+//! `-2`, `-3` before the extension. On Wayland a recording of every screen
+//! ([`RecordOptions::all_screens`]) adds a writer for each other screen that delivers frames,
+//! named `-display<id>` (`take-display2.mp4`, `take-display2-2.mp4`); views are left out,
+//! the screen they show being recorded already. The first screen's files carry the audio.
 
 pub mod mp4;
 pub mod ogg;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,16 +66,25 @@ use crate::encoders::software::EncodedStripe;
 const QUEUE_CAP: usize = 256;
 
 /// What crosses into the writer: a video frame as its `Arc`-shared encoded payload, the byte
-/// offset where the Annex-B stream starts (past the wire header when present), and the
-/// wall-clock capture time; or an audio packet with its decode time on the 48 kHz clock.
+/// offset where the Annex-B stream starts (past the wire header when present), the
+/// wall-clock capture time, and its screen's lifetime count ([`TapEntry::epoch`]); or an
+/// audio packet with its decode time on the 48 kHz clock.
 enum Tap {
     #[expect(
         clippy::rc_buffer,
         reason = "the encoder's buffer as it hands it over; an `Arc<[u8]>` would copy every frame"
     )]
-    Video(Arc<Vec<u8>>, usize, u64),
+    Video(Arc<Vec<u8>>, usize, u64, u64),
     Audio(Vec<u8>, u64),
 }
+
+/// How long a new picture size has to hold before its screen's file is closed and the next
+/// opened at that size: a window dragged to a new size passes through many, and only the one
+/// it comes to rest at gets a file.
+pub const SETTLE: Duration = Duration::from_secs(1);
+
+/// Frames held at a new size while it settles; past this the size counts as settled.
+const HELD_CAP: usize = 240;
 
 /// Audio packets held before the video's first IDR opens the file: ten seconds of 20 ms
 /// packets, the oldest dropped past that.
@@ -100,6 +118,10 @@ pub struct RecordOptions {
     pub capture: Option<CaptureSettings>,
     /// Unix socket serving an Ogg Opus stream to record as the audio track; empty for none.
     pub audio_socket: String,
+    /// On Wayland, also record every other screen that delivers frames while the recording
+    /// runs, each into files of its own; views are left out. X11 records the root, which
+    /// holds every screen already.
+    pub all_screens: bool,
 }
 
 impl RecordOptions {
@@ -120,6 +142,7 @@ impl RecordOptions {
             backend,
             capture: None,
             audio_socket: std::env::var("PIXELFLUX_RECORD_AUDIO").unwrap_or_default(),
+            all_screens: false,
         }
     }
 
@@ -136,20 +159,15 @@ impl RecordOptions {
     }
 }
 
-/// Live counters shared between the feeding side (delivery threads), the writer thread, and
+/// Live counters shared between the feeding side (delivery threads), the writer threads, and
 /// the status surfaces.
 struct RecShared {
     start: Instant,
     enqueued: AtomicU64,
     dropped: AtomicU64,
     skipped_non_h264: AtomicU64,
-    muxed: AtomicU64,
-    sync_frames: AtomicU64,
-    audio_muxed: AtomicU64,
-    bytes: AtomicU64,
-    width: AtomicU32,
-    height: AtomicU32,
-    last_idr_req_us: AtomicU64,
+    /// Every recorded screen, the first screen first, each with the files it wrote.
+    screens: Mutex<Vec<Arc<ScreenShared>>>,
     error: Mutex<Option<String>>,
 }
 
@@ -160,13 +178,7 @@ impl RecShared {
             enqueued: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             skipped_non_h264: AtomicU64::new(0),
-            muxed: AtomicU64::new(0),
-            sync_frames: AtomicU64::new(0),
-            audio_muxed: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            width: AtomicU32::new(0),
-            height: AtomicU32::new(0),
-            last_idr_req_us: AtomicU64::new(0),
+            screens: Mutex::new(Vec::new()),
             error: Mutex::new(None),
         })
     }
@@ -178,6 +190,40 @@ impl RecShared {
             *g = Some(msg);
         }
     }
+
+    /// Every file written so far, the first screen's first, each screen's in order.
+    fn files(&self) -> Vec<RecordedFile> {
+        self.screens
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s.files.lock().unwrap().clone())
+            .collect()
+    }
+}
+
+/// One recorded screen: the files its writer has opened, the last the one being written.
+struct ScreenShared {
+    display_id: u32,
+    files: Mutex<Vec<RecordedFile>>,
+}
+
+/// One file of a recording.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecordedFile {
+    pub path: String,
+    /// The display id of the screen it holds.
+    pub display_id: u32,
+    /// Where it starts on the recording's clock; its own timeline starts at zero, except the
+    /// first screen's first file, which keeps the recording's.
+    pub start_s: f64,
+    pub frames: u64,
+    pub sync_frames: u64,
+    pub audio_frames: u64,
+    pub bytes: u64,
+    pub duration_s: f64,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Point-in-time view of the recorder, identical across the Python, env, and REST surfaces.
@@ -197,19 +243,60 @@ pub struct RecordingStatus {
     pub width: u32,
     pub height: u32,
     pub error: Option<String>,
+    /// The display id of the first screen, whose files carry the audio.
+    pub display_id: u32,
+    /// Every file written, the first screen's first. `path` is the first of them, the counters
+    /// above their sums, and `width`/`height` the first screen's latest picture.
+    pub files: Vec<RecordedFile>,
 }
 
-/// The wayland-side tap handle consulted by [`wayland_tap`]; cloneable so the delivery
-/// thread can drop the registry lock before doing any work.
+/// One screen's feed in the Wayland tap; cloneable so the delivery thread can drop the
+/// registry lock before doing any work.
 #[derive(Clone)]
-struct WlTap {
-    display_id: u32,
+struct TapEntry {
     tx: SyncSender<Tap>,
-    shared: Arc<RecShared>,
-    /// Standard request-IDR path for attached recordings (`None` when the recorder owns the
-    /// capture and scheduled keyframes ride in its settings).
+    /// Standard request-IDR path for a screen whose capture someone else runs (`None` when
+    /// the recorder owns the capture and scheduled keyframes ride in its settings).
     idr: Option<IdrRequester>,
+    last_idr_req_us: Arc<AtomicU64>,
+    /// Counts the screen's destructions: a frame that carries a newer count than the file
+    /// being written belongs in the next file.
+    epoch: Arc<AtomicU64>,
+}
+
+impl TapEntry {
+    fn new(tx: SyncSender<Tap>, idr: Option<IdrRequester>) -> Self {
+        Self {
+            tx,
+            idr,
+            last_idr_req_us: Arc::new(AtomicU64::new(0)),
+            epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+/// The Wayland recording's screens, consulted by [`wayland_tap`] and the compositor's output
+/// notices.
+struct WlRegistry {
+    shared: Arc<RecShared>,
     keyframe_interval_us: u64,
+    /// The first screen, whose files carry the audio.
+    primary: u32,
+    screens: HashMap<u32, TapEntry>,
+    /// Record every other screen that delivers frames: what a new screen's writer needs.
+    others: Option<OthersCtx>,
+    /// Screens whose writer could not be started, not tried again.
+    refused: HashSet<u32>,
+    /// The recorder's own capture: its display and settings, restarted at a new size when
+    /// the output is resized.
+    own: Option<(u32, CaptureSettings)>,
+    /// Writer threads started for the other screens, joined at stop.
+    writers: Vec<thread::JoinHandle<()>>,
+}
+
+struct OthersCtx {
+    base: String,
+    cmd_tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
 }
 
 /// Sends `ThreadCommand::RequestIdr` for one display over the compositor's command channel.
@@ -245,6 +332,7 @@ struct ActiveRecording {
     path: String,
     backend: &'static str,
     mode_name: &'static str,
+    display_id: u32,
     mode: RecordingMode,
     tx: SyncSender<Tap>,
     shared: Arc<RecShared>,
@@ -258,39 +346,151 @@ static LAST_FINISHED: Mutex<Option<RecordingStatus>> = Mutex::new(None);
 /// Fast idle guard for [`wayland_tap`]: the delivery threads pay one relaxed atomic load
 /// per frame while no recording is armed.
 static WL_TAP_ARMED: AtomicBool = AtomicBool::new(false);
-static WL_TAP: Mutex<Option<WlTap>> = Mutex::new(None);
+static WL_TAP: Mutex<Option<WlRegistry>> = Mutex::new(None);
+/// The compositor's views (outputs cut from another's screen), which a recording of every
+/// screen leaves out.
+static VIEWS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
 /// Delivery-layer feed from the Wayland pipelines (readback encode loop and zero-copy
 /// tick). Near-zero cost when idle; while recording it clones an `Arc` into the bounded
-/// queue and never blocks.
+/// queue and never blocks. A screen new to a recording of every screen gets its writer here.
 pub(crate) fn wayland_tap(display_id: u32, stripes: &[EncodedStripe]) {
     if !WL_TAP_ARMED.load(Ordering::Relaxed) {
         return;
     }
-    let Some(tap) = WL_TAP.lock().unwrap().clone() else {
-        return;
+    let (shared, entry, interval_us) = {
+        let mut guard = WL_TAP.lock().unwrap();
+        let Some(reg) = guard.as_mut() else {
+            return;
+        };
+        let Some(entry) = reg.entry_for(display_id) else {
+            return;
+        };
+        (reg.shared.clone(), entry, reg.keyframe_interval_us)
     };
-    if tap.display_id != display_id {
+    offer_frame(
+        &shared,
+        &entry.tx,
+        entry.epoch.load(Ordering::Relaxed),
+        stripes,
+    );
+    if let Some(ref idr) = entry.idr {
+        pace_idr_requests(&shared, &entry.last_idr_req_us, idr, interval_us);
+    }
+}
+
+impl WlRegistry {
+    /// The feed for `display_id`, starting a writer for a screen new to a recording of every
+    /// screen; `None` for a screen this recording leaves out.
+    fn entry_for(&mut self, display_id: u32) -> Option<TapEntry> {
+        if let Some(e) = self.screens.get(&display_id) {
+            return Some(e.clone());
+        }
+        let others = self.others.as_ref()?;
+        if display_id == self.primary
+            || self.refused.contains(&display_id)
+            || VIEWS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.contains(&display_id))
+        {
+            return None;
+        }
+        let (tx, rx) = sync_channel::<Tap>(QUEUE_CAP);
+        let idr = IdrRequester {
+            tx: others.cmd_tx.clone(),
+            display_id,
+        };
+        let out = ScreenOut {
+            base: others.base.clone(),
+            display: Some(display_id),
+            first: None,
+            audio: None,
+            settle: SETTLE,
+        };
+        let Some(join) = spawn_writer(rx, out, self.shared.clone(), display_id) else {
+            self.refused.insert(display_id);
+            return None;
+        };
+        println!("[recorder] recording display {display_id} too");
+        self.writers.push(join);
+        let entry = TapEntry::new(tx, Some(idr.clone()));
+        self.screens.insert(display_id, entry.clone());
+        // Its stream is mid-GOP: a keyframe opens its file promptly.
+        idr.request();
+        Some(entry)
+    }
+}
+
+/// The compositor added output `id`, a view of another's screen when `view`.
+pub(crate) fn output_created(id: u32, view: bool) {
+    let mut views = VIEWS.lock().unwrap();
+    let views = views.get_or_insert_with(HashSet::new);
+    if view {
+        views.insert(id);
+    } else {
+        views.remove(&id);
+    }
+}
+
+/// The compositor destroyed output `id`: the file its screen is being recorded into is
+/// closed, and the screen's next keyframe, should it come back, opens another.
+pub(crate) fn output_destroyed(id: u32) {
+    if let Some(v) = VIEWS.lock().unwrap().as_mut() {
+        v.remove(&id);
+    }
+    if !WL_TAP_ARMED.load(Ordering::Relaxed) {
         return;
     }
-    offer_frame(&tap.shared, &tap.tx, stripes);
-    if let Some(ref idr) = tap.idr {
-        pace_idr_requests(&tap.shared, idr, tap.keyframe_interval_us);
+    if let Some(reg) = WL_TAP.lock().unwrap().as_ref()
+        && let Some(e) = reg.screens.get(&id)
+    {
+        e.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The compositor resized output `id`: a capture the recorder runs on it restarts at the new
+/// size, unless a streaming client has taken the display over. Runs on the compositor thread;
+/// the restart is queued behind the resize.
+pub(crate) fn output_resized(id: u32, width: i32, height: i32, scale: f64) {
+    if !WL_TAP_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Sent under the lock, so a stop disarming the tap queues its StopCapture behind it.
+    let mut guard = WL_TAP.lock().unwrap();
+    let Some((own_id, settings)) = guard.as_mut().and_then(|r| r.own.as_mut()) else {
+        return;
+    };
+    if *own_id != id || (settings.width, settings.height) == (width, height) {
+        return;
+    }
+    settings.width = width;
+    settings.height = height;
+    settings.scale = scale;
+    if crate::wayland_owners().lock().unwrap().contains_key(&id) {
+        return;
+    }
+    if let Some(tx) = crate::computer_use::wayland_command_sender() {
+        let _ = tx.send(ThreadCommand::StartCapture {
+            display_id: id,
+            callback: None,
+            settings: settings.clone(),
+        });
     }
 }
 
 /// Issue a standard request-IDR when the cadence interval has elapsed. Compare-and-swap on
 /// the last-request stamp so concurrent delivery threads emit one request per interval.
-fn pace_idr_requests(shared: &RecShared, idr: &IdrRequester, interval_us: u64) {
+fn pace_idr_requests(shared: &RecShared, last: &AtomicU64, idr: &IdrRequester, interval_us: u64) {
     if interval_us == 0 {
         return;
     }
     let now = shared.start.elapsed().as_micros() as u64;
-    let last = shared.last_idr_req_us.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= interval_us
-        && shared
-            .last_idr_req_us
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+    let prev = last.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= interval_us
+        && last
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
         idr.request();
@@ -300,7 +500,7 @@ fn pace_idr_requests(shared: &RecShared, idr: &IdrRequester, interval_us: u64) {
 /// Enqueue one delivered frame for muxing. Only H.264 is recordable; JPEG or another codec is
 /// counted and skipped so the surfaces can report a
 /// clear "nothing recordable" error instead of writing a corrupt file.
-fn offer_frame(shared: &RecShared, tx: &SyncSender<Tap>, stripes: &[EncodedStripe]) {
+fn offer_frame(shared: &RecShared, tx: &SyncSender<Tap>, epoch: u64, stripes: &[EncodedStripe]) {
     if stripes.is_empty() {
         return;
     }
@@ -324,7 +524,7 @@ fn offer_frame(shared: &RecShared, tx: &SyncSender<Tap>, stripes: &[EncodedStrip
         return;
     }
     let pts_us = shared.start.elapsed().as_micros() as u64;
-    match tx.try_send(Tap::Video(s.data.clone(), offset, pts_us)) {
+    match tx.try_send(Tap::Video(s.data.clone(), offset, pts_us, epoch)) {
         Ok(()) => {
             shared.enqueued.fetch_add(1, Ordering::Relaxed);
         }
@@ -335,121 +535,351 @@ fn offer_frame(shared: &RecShared, tx: &SyncSender<Tap>, stripes: &[EncodedStrip
     }
 }
 
-/// Writer-thread body: drain the queue, convert Annex-B to AVCC, and mux. Output starts at
-/// the first IDR with parameter sets; earlier frames are discarded and audio packets held.
-/// Runs until every sender is dropped (stop) or a write error occurs, then finalizes the
-/// file and publishes the final status.
+/// Where one screen's writer puts its files.
+struct ScreenOut {
+    /// The recording's named path, which the file names derive from.
+    base: String,
+    /// The screen's display id in its file names; `None` for the first screen.
+    display: Option<u32>,
+    /// The named file, opened at start: the first screen's first file.
+    first: Option<std::fs::File>,
+    audio: Option<mp4::AudioTrackConfig>,
+    settle: Duration,
+}
+
+/// The `index`th file of a screen: the named path itself for the first screen's first, then
+/// `-<index>` and, for another screen, `-display<id>` before the extension.
+fn file_name(base: &str, display: Option<u32>, index: u32) -> String {
+    let dir_end = base.rfind('/').map_or(0, |i| i + 1);
+    let (stem, ext) = match base[dir_end..].rfind('.') {
+        Some(dot) if dot > 0 => base.split_at(dir_end + dot),
+        _ => (base, ""),
+    };
+    let mut name = stem.to_string();
+    if let Some(d) = display {
+        name.push_str(&format!("-display{d}"));
+    }
+    if index > 1 {
+        name.push_str(&format!("-{index}"));
+    }
+    name + ext
+}
+
+/// A file being written: its writer, its entry in the screen's list, the picture size its
+/// header states, where it starts on the recording clock, and the screen lifetime it holds.
+struct OpenFile {
+    writer: mp4::FragmentWriter<std::io::BufWriter<std::fs::File>>,
+    entry: usize,
+    width: u32,
+    height: u32,
+    base_us: u64,
+    epoch: u64,
+}
+
+/// Frames at a new picture size, held while the size settles.
+struct Held {
+    cfg: mp4::TrackConfig,
+    samples: Vec<(Vec<u8>, bool, u64)>,
+    since: Instant,
+}
+
+/// One screen's writer: its files, and the next one's number.
+struct ScreenFiles {
+    out: ScreenOut,
+    screen: Arc<ScreenShared>,
+    next: u32,
+    cur: Option<OpenFile>,
+    early_audio: VecDeque<(Vec<u8>, u64)>,
+}
+
+impl ScreenFiles {
+    /// Open the next file at `cfg`'s picture, its timeline from `pts_us` (from zero for the
+    /// named file), with the audio held for it.
+    fn open(&mut self, cfg: &mp4::TrackConfig, pts_us: u64, epoch: u64) -> Result<(), String> {
+        let (file, path, base_us) = match self.out.first.take() {
+            Some(file) => (file, self.out.base.clone(), 0),
+            None => {
+                let mut tries = 0;
+                loop {
+                    let path = file_name(&self.out.base, self.out.display, self.next);
+                    self.next += 1;
+                    match open_new_recording(&path) {
+                        Ok(file) => break (file, path, pts_us),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1000 => {
+                            tries += 1;
+                        }
+                        Err(e) => return Err(format!("cannot create {path}: {e}")),
+                    }
+                }
+            }
+        };
+        self.next = self.next.max(2);
+        let mut writer = mp4::FragmentWriter::new(std::io::BufWriter::new(file));
+        if let Some(audio) = &self.out.audio {
+            writer = writer.with_audio(audio.clone());
+        }
+        writer
+            .write_init(cfg)
+            .map_err(|e| format!("MP4 init write failed: {e}"))?;
+        let audio_base = audio_ticks(base_us);
+        for (packet, dts) in self.early_audio.drain(..) {
+            if dts >= audio_base {
+                writer
+                    .push_audio(packet, dts - audio_base)
+                    .map_err(|e| format!("MP4 write failed: {e}"))?;
+            }
+        }
+        let mut files = self.screen.files.lock().unwrap();
+        files.push(RecordedFile {
+            path: path.clone(),
+            display_id: self.screen.display_id,
+            start_s: base_us as f64 / 1e6,
+            width: cfg.width,
+            height: cfg.height,
+            ..Default::default()
+        });
+        println!("[recorder] writing {path} ({}x{})", cfg.width, cfg.height);
+        self.cur = Some(OpenFile {
+            writer,
+            entry: files.len() - 1,
+            width: cfg.width,
+            height: cfg.height,
+            base_us,
+            epoch,
+        });
+        Ok(())
+    }
+
+    fn push_video(&mut self, data: Vec<u8>, sync: bool, pts_us: u64) -> Result<(), String> {
+        let Some(f) = self.cur.as_mut() else {
+            return Ok(());
+        };
+        f.writer
+            .push_sample(data, sync, pts_us.saturating_sub(f.base_us))
+            .map_err(|e| format!("MP4 write failed: {e}"))?;
+        self.publish(false);
+        Ok(())
+    }
+
+    fn push_audio(&mut self, packet: Vec<u8>, dts: u64) -> Result<(), String> {
+        let Some(f) = self.cur.as_mut() else {
+            if self.early_audio.len() >= EARLY_AUDIO_CAP {
+                self.early_audio.pop_front();
+            }
+            self.early_audio.push_back((packet, dts));
+            return Ok(());
+        };
+        let audio_base = audio_ticks(f.base_us);
+        if dts < audio_base {
+            return Ok(());
+        }
+        f.writer
+            .push_audio(packet, dts - audio_base)
+            .map_err(|e| format!("MP4 write failed: {e}"))?;
+        self.publish(false);
+        Ok(())
+    }
+
+    /// Copy the open file's counters into its entry. The writer holds one sample back to learn
+    /// its duration, so while the file is open that sample counts as written.
+    fn publish(&self, finished: bool) {
+        let Some(f) = self.cur.as_ref() else {
+            return;
+        };
+        let st = f.writer.stats();
+        let mut files = self.screen.files.lock().unwrap();
+        let e = &mut files[f.entry];
+        e.frames = st.samples + u64::from(!finished);
+        e.sync_frames = st.sync_samples;
+        e.audio_frames = st.audio_samples;
+        e.bytes = st.bytes;
+        e.duration_s = st.duration_us as f64 / 1e6;
+    }
+
+    /// Finish the open file, if any.
+    fn close(&mut self) -> Result<(), String> {
+        let Some(f) = self.cur.take() else {
+            return Ok(());
+        };
+        let entry = f.entry;
+        let st = f
+            .writer
+            .finish()
+            .map_err(|e| format!("MP4 finalize failed: {e}"))?;
+        let mut files = self.screen.files.lock().unwrap();
+        let e = &mut files[entry];
+        e.frames = st.samples;
+        e.sync_frames = st.sync_samples;
+        e.audio_frames = st.audio_samples;
+        e.bytes = st.bytes;
+        e.duration_s = st.duration_us as f64 / 1e6;
+        println!(
+            "[recorder] finished {}: {} frames ({} sync), {} audio packets, {:.2}s, {} bytes",
+            e.path, e.frames, e.sync_frames, e.audio_frames, e.duration_s, e.bytes
+        );
+        Ok(())
+    }
+
+    /// Close the open file and open the next at the held size, its frames first.
+    fn commit(&mut self, held: Held, epoch: u64) -> Result<(), String> {
+        self.close()?;
+        let Some(&(_, _, first_pts)) = held.samples.first() else {
+            return Ok(());
+        };
+        self.open(&held.cfg, first_pts, epoch)?;
+        for (data, sync, pts_us) in held.samples {
+            self.push_video(data, sync, pts_us)?;
+        }
+        Ok(())
+    }
+}
+
+/// A recording-clock time in microseconds on the audio track's 48 kHz clock.
+fn audio_ticks(us: u64) -> u64 {
+    us * u64::from(mp4::OPUS_TIMESCALE) / 1_000_000
+}
+
+/// Start a screen's writer thread and list the screen; `None` when the thread does not start.
+fn spawn_writer(
+    rx: Receiver<Tap>,
+    out: ScreenOut,
+    shared: Arc<RecShared>,
+    display_id: u32,
+) -> Option<thread::JoinHandle<()>> {
+    let screen = Arc::new(ScreenShared {
+        display_id,
+        files: Mutex::new(Vec::new()),
+    });
+    let first = out.display.is_none();
+    let join = thread::Builder::new()
+        .name(format!("pf-recorder-{display_id}"))
+        .spawn({
+            let (shared, screen) = (shared.clone(), screen.clone());
+            move || writer_thread(rx, out, shared, screen)
+        })
+        .map_err(|e| eprintln!("[recorder] failed to spawn a writer for display {display_id}: {e}"))
+        .ok()?;
+    let mut screens = shared.screens.lock().unwrap();
+    // The first screen leads the list, however late its writer starts.
+    if first {
+        screens.insert(0, screen);
+    } else {
+        screens.push(screen);
+    }
+    Some(join)
+}
+
+/// Writer-thread body for one screen: drain the queue, convert Annex-B to AVCC, and mux.
+/// A file starts at an IDR with parameter sets; earlier frames are discarded and audio packets
+/// held. A keyframe at another picture size holds its frames until the size has settled, then
+/// the file is closed and the next opened with them; a frame from a newer lifetime of the
+/// screen closes the file, and the next keyframe opens another. Runs until every sender is
+/// dropped (stop) or a write error occurs, then finishes the open file.
 fn writer_thread(
     rx: Receiver<Tap>,
-    file: std::fs::File,
-    path: String,
-    backend: &'static str,
-    mode_name: &'static str,
-    audio: Option<mp4::AudioTrackConfig>,
+    out: ScreenOut,
     shared: Arc<RecShared>,
+    screen: Arc<ScreenShared>,
 ) {
-    let mut writer = mp4::FragmentWriter::new(std::io::BufWriter::new(file));
-    if let Some(cfg) = audio {
-        writer = writer.with_audio(cfg);
-    }
-    let mut builder = mp4::H264SampleBuilder::new();
-    let mut early_audio: VecDeque<(Vec<u8>, u64)> = VecDeque::new();
-
-    'recv: for item in rx.iter() {
-        let (buf, offset, pts_us) = match item {
-            Tap::Video(buf, offset, pts_us) => (buf, offset, pts_us),
-            Tap::Audio(packet, dts) => {
-                if !writer.init_written() {
-                    if early_audio.len() >= EARLY_AUDIO_CAP {
-                        early_audio.pop_front();
-                    }
-                    early_audio.push_back((packet, dts));
-                } else if let Err(e) = writer.push_audio(packet, dts) {
-                    shared.set_error(format!("MP4 write failed: {e}"));
-                    break 'recv;
-                }
-                shared
-                    .audio_muxed
-                    .store(writer.stats().audio_samples, Ordering::Relaxed);
-                continue;
-            }
-        };
-        let Some(sample) = builder.build_sample(&buf[offset..]) else {
-            continue;
-        };
-        if !writer.init_written() {
-            if !sample.sync || !builder.have_parameter_sets() {
-                continue;
-            }
-            let Some(cfg) = builder.track_config() else {
-                shared.set_error("failed to parse H.264 SPS for MP4 init".to_string());
-                break 'recv;
-            };
-            shared.width.store(cfg.width, Ordering::Relaxed);
-            shared.height.store(cfg.height, Ordering::Relaxed);
-            if let Err(e) = writer.write_init(&cfg) {
-                shared.set_error(format!("MP4 init write failed: {e}"));
-                break 'recv;
-            }
-            for (packet, dts) in early_audio.drain(..) {
-                if let Err(e) = writer.push_audio(packet, dts) {
-                    shared.set_error(format!("MP4 write failed: {e}"));
-                    break 'recv;
-                }
-            }
-        }
-        if let Err(e) = writer.push_sample(sample.data, sample.sync, pts_us) {
-            shared.set_error(format!("MP4 write failed: {e}"));
-            break 'recv;
-        }
-        let st = writer.stats();
-        // The writer always holds one sample back to learn its duration, so it counts as muxed.
-        shared.muxed.store(st.samples + 1, Ordering::Relaxed);
-        shared.sync_frames.store(st.sync_samples, Ordering::Relaxed);
-        shared.bytes.store(st.bytes, Ordering::Relaxed);
-    }
-
-    let final_stats = match writer.finish() {
-        Ok(st) => st,
-        Err(e) => {
-            shared.set_error(format!("MP4 finalize failed: {e}"));
-            mp4::Mp4Stats::default()
-        }
+    let settle = out.settle;
+    let mut files = ScreenFiles {
+        out,
+        screen,
+        next: 1,
+        cur: None,
+        early_audio: VecDeque::new(),
     };
-    if final_stats.samples == 0 {
+    let mut builder = mp4::H264SampleBuilder::new();
+    let mut held: Option<Held> = None;
+    let mut epoch = 0u64;
+    let result: Result<(), String> = (|| {
+        loop {
+            let item = match held.as_ref() {
+                Some(h) => match rx.recv_timeout(settle.saturating_sub(h.since.elapsed())) {
+                    Ok(item) => Some(item),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                None => match rx.recv() {
+                    Ok(item) => Some(item),
+                    Err(_) => break,
+                },
+            };
+            if held.as_ref().is_some_and(|h| h.since.elapsed() >= settle) {
+                files.commit(held.take().unwrap(), epoch)?;
+            }
+            let (buf, offset, pts_us, frame_epoch) = match item {
+                None => continue,
+                Some(Tap::Audio(packet, dts)) => {
+                    files.push_audio(packet, dts)?;
+                    continue;
+                }
+                Some(Tap::Video(buf, offset, pts_us, frame_epoch)) => {
+                    (buf, offset, pts_us, frame_epoch)
+                }
+            };
+            if frame_epoch != epoch {
+                // The screen was destroyed since: what it shows next goes in the next file.
+                epoch = frame_epoch;
+                held = None;
+                files.close()?;
+            }
+            let Some(sample) = builder.build_sample(&buf[offset..]) else {
+                continue;
+            };
+            if sample.sync && builder.have_parameter_sets() {
+                let Some(cfg) = builder.track_config() else {
+                    return Err("failed to parse H.264 SPS for MP4 init".to_string());
+                };
+                let size = (cfg.width, cfg.height);
+                match files.cur.as_ref() {
+                    None => {
+                        held = None;
+                        files.open(&cfg, pts_us, epoch)?;
+                    }
+                    Some(f) if (f.width, f.height) == size => held = None,
+                    Some(_) => {
+                        if held
+                            .as_ref()
+                            .is_none_or(|h| (h.cfg.width, h.cfg.height) != size)
+                        {
+                            held = Some(Held {
+                                cfg,
+                                samples: Vec::new(),
+                                since: Instant::now(),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(h) = held.as_mut() {
+                h.samples.push((sample.data, sample.sync, pts_us));
+                if h.samples.len() >= HELD_CAP || h.since.elapsed() >= settle {
+                    files.commit(held.take().unwrap(), epoch)?;
+                }
+                continue;
+            }
+            files.push_video(sample.data, sample.sync, pts_us)?;
+        }
+        if let Some(h) = held.take() {
+            files.commit(h, epoch)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        shared.set_error(e);
+    }
+    if let Err(e) = files.close() {
+        shared.set_error(e);
+    }
+    if files.out.first.take().is_some() {
         shared.set_error(
             "no recordable H.264 frames received (the session must produce a single \
              full-frame H.264 stream; JPEG and the other codecs cannot be recorded)"
                 .to_string(),
         );
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&files.out.base);
     }
-    let status = RecordingStatus {
-        active: false,
-        path,
-        backend,
-        mode: mode_name,
-        frames: final_stats.samples,
-        sync_frames: final_stats.sync_samples,
-        audio_frames: final_stats.audio_samples,
-        dropped: shared.dropped.load(Ordering::Relaxed),
-        skipped_non_h264: shared.skipped_non_h264.load(Ordering::Relaxed),
-        bytes: final_stats.bytes,
-        duration_s: final_stats.duration_us as f64 / 1e6,
-        width: shared.width.load(Ordering::Relaxed),
-        height: shared.height.load(Ordering::Relaxed),
-        error: shared.error.lock().unwrap().clone(),
-    };
-    println!(
-        "[recorder] finished {}: {} frames ({} sync), {} audio packets, {:.2}s, {} bytes",
-        status.path,
-        status.frames,
-        status.sync_frames,
-        status.audio_frames,
-        status.duration_s,
-        status.bytes
-    );
-    *LAST_FINISHED.lock().unwrap() = Some(status);
 }
 
 /// Connect to the audio sink within a moment and read its headers: the reader positioned
@@ -634,6 +1064,39 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         }
     };
 
+    // A Wayland capture of the recorder's own is sized before the file is created, so a
+    // display the compositor does not have leaves none.
+    let own = match (backend, &wl_tx) {
+        (PreferredBackend::Wayland, Some(cmd_tx))
+            if !crate::wayland_alive()
+                .lock()
+                .unwrap()
+                .contains(&opts.display_id) =>
+        {
+            let display_id = opts.display_id;
+            let mut settings = own_capture_settings(&opts)?;
+            // A capture sized from its output follows the output's resizes.
+            let follow = settings.width <= 0 || settings.height <= 0;
+            if follow {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                cmd_tx
+                    .send(ThreadCommand::ListOutputs { reply: reply_tx })
+                    .map_err(|_| "wayland compositor is not accepting commands".to_string())?;
+                let outputs = reply_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| "wayland compositor did not report its outputs".to_string())?;
+                let out = outputs
+                    .iter()
+                    .find(|o| o.0 == display_id)
+                    .ok_or_else(|| format!("no wayland output with display id {display_id}"))?;
+                settings.width = out.3;
+                settings.height = out.4;
+                settings.scale = out.5;
+            }
+            Some((settings, follow))
+        }
+        _ => None,
+    };
     let file = open_recording(&opts.path)?;
     let shared = RecShared::new();
     let (tx, rx) = sync_channel::<Tap>(QUEUE_CAP);
@@ -653,79 +1116,84 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         PreferredBackend::Wayland => {
             let cmd_tx = wl_tx.unwrap();
             let display_id = opts.display_id;
-            let attached = crate::wayland_alive().lock().unwrap().contains(&display_id);
-            if attached {
-                *WL_TAP.lock().unwrap() = Some(WlTap {
-                    display_id,
-                    tx: tx.clone(),
-                    shared: shared.clone(),
-                    idr: Some(IdrRequester {
+            let registry = |entry: TapEntry, own: Option<(u32, CaptureSettings)>| WlRegistry {
+                shared: shared.clone(),
+                keyframe_interval_us: (opts.effective_keyframe_s() * 1e6) as u64,
+                primary: display_id,
+                screens: HashMap::from([(display_id, entry)]),
+                others: opts.all_screens.then(|| OthersCtx {
+                    base: opts.path.clone(),
+                    cmd_tx: cmd_tx.clone(),
+                }),
+                refused: HashSet::new(),
+                own,
+                writers: Vec::new(),
+            };
+            let mode = match own {
+                None => {
+                    let idr = IdrRequester {
                         tx: cmd_tx.clone(),
                         display_id,
-                    }),
-                    keyframe_interval_us: (opts.effective_keyframe_s() * 1e6) as u64,
-                });
-                WL_TAP_ARMED.store(true, Ordering::Relaxed);
-                // The stream is mid-GOP: a standard request-IDR gives the file its first
-                // decodable frame promptly.
-                let _ = cmd_tx.send(ThreadCommand::RequestIdr { display_id });
-                (RecordingMode::WaylandAttached, "attached", "wayland")
-            } else {
-                let mut settings = own_capture_settings(&opts)?;
-                if settings.width <= 0 || settings.height <= 0 {
-                    let (reply_tx, reply_rx) = mpsc::channel();
+                    };
+                    arm_tap(registry(TapEntry::new(tx.clone(), Some(idr)), None));
+                    // The stream is mid-GOP: a standard request-IDR gives the file its first
+                    // decodable frame promptly.
+                    let _ = cmd_tx.send(ThreadCommand::RequestIdr { display_id });
+                    (RecordingMode::WaylandAttached, "attached", "wayland")
+                }
+                Some((settings, follow)) => {
+                    arm_tap(registry(
+                        TapEntry::new(tx.clone(), None),
+                        follow.then(|| (display_id, settings.clone())),
+                    ));
                     cmd_tx
-                        .send(ThreadCommand::ListOutputs { reply: reply_tx })
-                        .map_err(|_| "wayland compositor is not accepting commands".to_string())?;
-                    let outputs = reply_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .map_err(|_| "wayland compositor did not report its outputs".to_string())?;
-                    let out = outputs
-                        .iter()
-                        .find(|o| o.0 == display_id)
-                        .ok_or_else(|| format!("no wayland output with display id {display_id}"))?;
-                    settings.width = out.3;
-                    settings.height = out.4;
-                    settings.scale = out.5;
-                }
-                *WL_TAP.lock().unwrap() = Some(WlTap {
-                    display_id,
-                    tx: tx.clone(),
-                    shared: shared.clone(),
-                    idr: None,
-                    keyframe_interval_us: 0,
-                });
-                WL_TAP_ARMED.store(true, Ordering::Relaxed);
-                cmd_tx
-                    .send(ThreadCommand::StartCapture {
-                        display_id,
-                        callback: None,
-                        settings,
-                    })
-                    .map_err(|_| {
-                        disarm_tap();
-                        "wayland compositor is not accepting commands".to_string()
-                    })?;
-                // StartCapture has no reply; liveness shows up in the alive set.
-                let deadline = Instant::now() + Duration::from_secs(3);
-                loop {
-                    if crate::wayland_alive().lock().unwrap().contains(&display_id) {
-                        break;
+                        .send(ThreadCommand::StartCapture {
+                            display_id,
+                            callback: None,
+                            settings,
+                        })
+                        .map_err(|_| {
+                            disarm_tap();
+                            "wayland compositor is not accepting commands".to_string()
+                        })?;
+                    // StartCapture has no reply; liveness shows up in the alive set.
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        if crate::wayland_alive().lock().unwrap().contains(&display_id) {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            disarm_tap();
+                            return Err(format!(
+                                "wayland capture on display {display_id} failed to start"
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(20));
                     }
-                    if Instant::now() >= deadline {
-                        disarm_tap();
-                        return Err(format!(
-                            "wayland capture on display {display_id} failed to start"
-                        ));
-                    }
-                    thread::sleep(Duration::from_millis(20));
+                    (
+                        RecordingMode::WaylandOwn { display_id },
+                        "own-capture",
+                        "wayland",
+                    )
                 }
-                (
-                    RecordingMode::WaylandOwn { display_id },
-                    "own-capture",
-                    "wayland",
-                )
+            };
+            // The other screens streaming already: a still one sends nothing until asked for
+            // the keyframe its file opens on.
+            if opts.all_screens {
+                let mut live: Vec<u32> = crate::wayland_alive()
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .collect();
+                live.sort_unstable();
+                if let Some(reg) = WL_TAP.lock().unwrap().as_mut() {
+                    for id in live {
+                        let _ = reg.entry_for(id);
+                    }
+                }
             }
+            mode
         }
         PreferredBackend::X11 => {
             let settings = own_capture_settings(&opts)?;
@@ -739,7 +1207,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
             let feed_shared = shared.clone();
             let join = thread::spawn(move || {
                 let on_frame = move |stripes: Vec<EncodedStripe>| {
-                    offer_frame(&feed_shared, &feed_tx, &stripes);
+                    offer_frame(&feed_shared, &feed_tx, 0, &stripes);
                 };
                 if let Err(e) = crate::x11::run_capture(settings, cap_controls, etid_tx, on_frame) {
                     eprintln!("[recorder] x11 capture error: {e}");
@@ -787,54 +1255,100 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         }
         None => (None, None),
     };
-    let writer = {
-        let shared = shared.clone();
-        let path = opts.path.clone();
-        thread::Builder::new()
-            .name("pf-recorder".to_string())
-            .spawn(move || {
-                writer_thread(rx, file, path, backend_name, mode_name, audio_cfg, shared)
-            })
-            .map_err(|e| format!("failed to spawn recorder writer thread: {e}"))?
+    let out = ScreenOut {
+        base: opts.path.clone(),
+        display: None,
+        first: Some(file),
+        audio: audio_cfg,
+        settle: SETTLE,
+    };
+    let Some(writer) = spawn_writer(rx, out, shared.clone(), opts.display_id) else {
+        disarm_tap();
+        return Err("failed to spawn recorder writer thread".to_string());
     };
 
     println!(
         "[recorder] recording to {} ({} {})",
         opts.path, backend_name, mode_name
     );
-    let status = RecordingStatus {
-        active: true,
-        path: opts.path.clone(),
-        backend: backend_name,
-        mode: mode_name,
-        frames: 0,
-        sync_frames: 0,
-        audio_frames: 0,
-        dropped: 0,
-        skipped_non_h264: 0,
-        bytes: 0,
-        duration_s: 0.0,
-        width: 0,
-        height: 0,
-        error: None,
-    };
-    *guard = Some(ActiveRecording {
+    let active = ActiveRecording {
         path: opts.path,
         backend: backend_name,
         mode_name,
+        display_id: opts.display_id,
         mode,
         tx,
         shared,
         writer,
         audio_stop,
         audio,
-    });
+    };
+    let status = active.status(true);
+    *guard = Some(active);
     Ok(status)
 }
 
-fn disarm_tap() {
+impl ActiveRecording {
+    fn status(&self, active: bool) -> RecordingStatus {
+        assemble_status(
+            &self.path,
+            self.backend,
+            self.mode_name,
+            self.display_id,
+            &self.shared,
+            active,
+        )
+    }
+}
+
+/// A recording's status from its screens' files: live (`active`), or final once every writer
+/// has finished.
+fn assemble_status(
+    path: &str,
+    backend: &'static str,
+    mode: &'static str,
+    display_id: u32,
+    shared: &RecShared,
+    active: bool,
+) -> RecordingStatus {
+    let files = shared.files();
+    let sum = |f: fn(&RecordedFile) -> u64| files.iter().map(f).sum::<u64>();
+    let latest = files.iter().rev().find(|f| f.display_id == display_id);
+    RecordingStatus {
+        active,
+        path: path.to_string(),
+        backend,
+        mode,
+        frames: sum(|f| f.frames),
+        sync_frames: sum(|f| f.sync_frames),
+        audio_frames: sum(|f| f.audio_frames),
+        dropped: shared.dropped.load(Ordering::Relaxed),
+        skipped_non_h264: shared.skipped_non_h264.load(Ordering::Relaxed),
+        bytes: sum(|f| f.bytes),
+        duration_s: if active {
+            shared.start.elapsed().as_secs_f64()
+        } else {
+            files
+                .iter()
+                .map(|f| f.start_s + f.duration_s)
+                .fold(0.0, f64::max)
+        },
+        width: latest.map_or(0, |f| f.width),
+        height: latest.map_or(0, |f| f.height),
+        error: shared.error.lock().unwrap().clone(),
+        display_id,
+        files,
+    }
+}
+
+fn arm_tap(registry: WlRegistry) {
+    *WL_TAP.lock().unwrap() = Some(registry);
+    WL_TAP_ARMED.store(true, Ordering::Relaxed);
+}
+
+fn disarm_tap() -> Option<WlRegistry> {
     WL_TAP_ARMED.store(false, Ordering::Relaxed);
-    *WL_TAP.lock().unwrap() = None;
+    WL_TAP.lock().unwrap().take()
 }
 
 /// Stop the active recording, finalize the MP4, and return the final status. Errors when no
@@ -845,8 +1359,20 @@ pub fn stop() -> Result<RecordingStatus, String> {
         .unwrap()
         .take()
         .ok_or_else(|| "no recording is active".to_string())?;
-    disarm_tap();
-    match active.mode {
+    let registry = disarm_tap();
+    let ActiveRecording {
+        path,
+        backend,
+        mode_name,
+        display_id: first_display,
+        mode,
+        tx,
+        shared,
+        writer,
+        audio_stop,
+        audio,
+    } = active;
+    match mode {
         RecordingMode::X11Own { controls, join } => {
             controls.stop.store(true, Ordering::Relaxed);
             let _ = join.join();
@@ -877,17 +1403,22 @@ pub fn stop() -> Result<RecordingStatus, String> {
     }
     // The audio thread holds a sender of its own: it goes first, so the writer's queue
     // closes once the last packet is in.
-    active.audio_stop.store(true, Ordering::Relaxed);
-    if let Some(join) = active.audio {
+    audio_stop.store(true, Ordering::Relaxed);
+    if let Some(join) = audio {
         let _ = join.join();
     }
-    drop(active.tx);
-    let _ = active.writer.join();
-    let finished = LAST_FINISHED
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| format!("recording of {} produced no final status", active.path))?;
+    drop(tx);
+    // The other screens' writers finish once the registry's senders are gone.
+    let others = registry.map_or_else(Vec::new, |r| {
+        drop(r.screens);
+        r.writers
+    });
+    let _ = writer.join();
+    for join in others {
+        let _ = join.join();
+    }
+    let finished = assemble_status(&path, backend, mode_name, first_display, &shared, false);
+    *LAST_FINISHED.lock().unwrap() = Some(finished.clone());
     match finished.error {
         Some(ref e) => Err(e.clone()),
         None => Ok(finished),
@@ -899,22 +1430,7 @@ pub fn stop() -> Result<RecordingStatus, String> {
 pub fn status() -> Option<RecordingStatus> {
     let guard = ACTIVE.lock().unwrap();
     if let Some(a) = guard.as_ref() {
-        return Some(RecordingStatus {
-            active: true,
-            path: a.path.clone(),
-            backend: a.backend,
-            mode: a.mode_name,
-            frames: a.shared.muxed.load(Ordering::Relaxed),
-            sync_frames: a.shared.sync_frames.load(Ordering::Relaxed),
-            audio_frames: a.shared.audio_muxed.load(Ordering::Relaxed),
-            dropped: a.shared.dropped.load(Ordering::Relaxed),
-            skipped_non_h264: a.shared.skipped_non_h264.load(Ordering::Relaxed),
-            bytes: a.shared.bytes.load(Ordering::Relaxed),
-            duration_s: a.shared.start.elapsed().as_secs_f64(),
-            width: a.shared.width.load(Ordering::Relaxed),
-            height: a.shared.height.load(Ordering::Relaxed),
-            error: a.shared.error.lock().unwrap().clone(),
-        });
+        return Some(a.status(true));
     }
     drop(guard);
     LAST_FINISHED.lock().unwrap().clone()
@@ -998,6 +1514,25 @@ pub fn status_to_json(s: &RecordingStatus) -> serde_json::Value {
         "width": s.width,
         "height": s.height,
         "error": s.error,
+        "display": s.display_id,
+        "files": s.files.iter().map(file_to_json).collect::<Vec<_>>(),
+    })
+}
+
+/// One file of a status in the JSON shape the REST endpoints share; `display` is its screen's
+/// display id.
+pub fn file_to_json(f: &RecordedFile) -> serde_json::Value {
+    serde_json::json!({
+        "path": f.path,
+        "display": f.display_id,
+        "start_s": f.start_s,
+        "frames": f.frames,
+        "sync_frames": f.sync_frames,
+        "audio_frames": f.audio_frames,
+        "bytes": f.bytes,
+        "duration_s": f.duration_s,
+        "width": f.width,
+        "height": f.height,
     })
 }
 
@@ -1025,10 +1560,22 @@ fn open_recording(path: &str) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
+/// Create a file the caller did not name, next to the one it did: a new file only, never one
+/// already there nor through a link, readable by its owner alone.
+fn open_new_recording(path: &str) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::Path;
 
     /// The recording opens only into a file of this user's alone: a new one, or one of its
     /// own made private, never through a link nor into a file that has another name too.
@@ -1058,6 +1605,273 @@ mod tests {
         assert!(open_recording(&p("link.mp4")).is_err());
         std::fs::hard_link(dir.join("own.mp4"), dir.join("second-name.mp4")).unwrap();
         assert!(open_recording(&p("second-name.mp4")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // x264 SPS NALs, as in the mp4 tests: 640x360, 1284x722, 1920x1080.
+    const SPS_640X360: &str = "6742c01ed900a02ff970110000030001000003003c0f162e48";
+    const SPS_1284X722: &str = "67640020acd9405105de788c0440000003004000000f03c60c6580";
+    const SPS_1920X1080: &str = "67f40028919b280f0044fc4e0220000003002000000781e30632c0";
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// An Annex-B access unit: a keyframe with its parameter sets, or a predicted frame.
+    fn access_unit(sps: Option<&str>) -> Vec<u8> {
+        let mut v = Vec::new();
+        if let Some(sps) = sps {
+            v.extend_from_slice(&[0, 0, 0, 1]);
+            v.extend(hex(sps));
+            v.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80]);
+            v.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00]);
+        } else {
+            v.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x00]);
+        }
+        v
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pf-record-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    /// A keyframe at `sps` and `frames - 1` predicted frames, 10 ms apart from `*pts`.
+    fn feed(tx: &SyncSender<Tap>, sps: &str, frames: usize, pts: &mut u64, epoch: u64) {
+        for i in 0..frames {
+            let au = access_unit((i == 0).then_some(sps));
+            tx.send(Tap::Video(Arc::new(au), 0, *pts, epoch)).unwrap();
+            *pts += 10_000;
+        }
+    }
+
+    /// One screen's writer fed by `body`; its files once it has finished.
+    fn record(
+        base: &std::path::Path,
+        display: Option<u32>,
+        settle: Duration,
+        body: impl FnOnce(&SyncSender<Tap>),
+    ) -> (Arc<RecShared>, Vec<RecordedFile>) {
+        let path = base.to_string_lossy().into_owned();
+        let out = ScreenOut {
+            first: display.is_none().then(|| open_recording(&path).unwrap()),
+            base: path,
+            display,
+            audio: Some(mp4::AudioTrackConfig {
+                sample_entry: Vec::new(),
+            }),
+            settle,
+        };
+        let shared = RecShared::new();
+        let (tx, rx) = sync_channel::<Tap>(QUEUE_CAP);
+        let join = spawn_writer(rx, out, shared.clone(), display.unwrap_or(0)).unwrap();
+        body(&tx);
+        drop(tx);
+        join.join().unwrap();
+        let files = shared.files();
+        (shared, files)
+    }
+
+    /// The named path is the first file, the next number `-2`, `-3`, and another screen's
+    /// files carry its display id, each before the extension.
+    #[test]
+    fn file_names_follow_the_named_path() {
+        assert_eq!(file_name("/r/take.mp4", None, 1), "/r/take.mp4");
+        assert_eq!(file_name("/r/take.mp4", None, 2), "/r/take-2.mp4");
+        assert_eq!(file_name("/r/take.mp4", Some(2), 1), "/r/take-display2.mp4");
+        assert_eq!(
+            file_name("/r/take.mp4", Some(2), 3),
+            "/r/take-display2-3.mp4"
+        );
+        assert_eq!(file_name("/r.d/take", None, 2), "/r.d/take-2");
+        assert_eq!(file_name("/r/.take", None, 2), "/r/.take-2");
+    }
+
+    /// A keyframe at a new picture size closes the file and opens the next at that size once
+    /// it settles; the next file skips a name already taken and leaves that file alone, starts
+    /// its own timeline at its first frame, and takes the audio from there on.
+    #[test]
+    fn a_new_picture_size_opens_the_next_file() {
+        let dir = scratch("resize");
+        std::fs::write(dir.join("take-2.mp4"), b"keep").unwrap();
+        let (shared, files) = record(&dir.join("take.mp4"), None, Duration::ZERO, |tx| {
+            let mut pts = 0;
+            feed(tx, SPS_640X360, 5, &mut pts, 0);
+            // A keyframe at the same size stays in the file.
+            feed(tx, SPS_640X360, 5, &mut pts, 0);
+            feed(tx, SPS_1284X722, 4, &mut pts, 0);
+            for i in 0..3u64 {
+                tx.send(Tap::Audio(vec![0xf8, 0, 0], audio_ticks(pts) + i * 960))
+                    .unwrap();
+            }
+            feed(tx, SPS_1284X722, 2, &mut pts, 0);
+        });
+        assert_eq!(shared.error.lock().unwrap().clone(), None);
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let summary: Vec<_> = files
+            .iter()
+            .map(|f| (f.path.clone(), f.width, f.height, f.frames, f.audio_frames))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (p("take.mp4"), 640, 360, 10, 0),
+                (p("take-3.mp4"), 1284, 722, 6, 3),
+            ]
+        );
+        assert_eq!(files[0].start_s, 0.0);
+        assert!(
+            (files[1].start_s - 0.1).abs() < 1e-9,
+            "{}",
+            files[1].start_s
+        );
+        // Its own timeline: video to 60 ms, the audio from 40 ms to 100 ms.
+        assert!(
+            (files[1].duration_s - 0.1).abs() < 1e-6,
+            "{}",
+            files[1].duration_s
+        );
+        assert_eq!(std::fs::read(dir.join("take-2.mp4")).unwrap(), b"keep");
+        for f in &files {
+            let head = std::fs::read(&f.path).unwrap();
+            assert_eq!(&head[4..8], b"ftyp", "{}", f.path);
+            assert_eq!(head.len() as u64, f.bytes, "{}", f.path);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Sizes a drag passes through get no file: only the one it rests at does, and a size that
+    /// comes back to the file's own before settling opens none.
+    #[test]
+    fn a_drag_through_sizes_settles_into_one_file() {
+        let dir = scratch("drag");
+        let settle = Duration::from_millis(300);
+        let (_, files) = record(&dir.join("take.mp4"), None, settle, |tx| {
+            let mut pts = 0;
+            feed(tx, SPS_640X360, 3, &mut pts, 0);
+            feed(tx, SPS_1284X722, 3, &mut pts, 0);
+            feed(tx, SPS_640X360, 3, &mut pts, 0);
+            std::thread::sleep(settle * 2);
+            feed(tx, SPS_1284X722, 3, &mut pts, 0);
+            feed(tx, SPS_1920X1080, 3, &mut pts, 0);
+            // A still screen sends nothing more: the size settles on the clock.
+            std::thread::sleep(settle * 2);
+            feed(tx, SPS_1920X1080, 2, &mut pts, 0);
+        });
+        let sizes: Vec<_> = files
+            .iter()
+            .map(|f| (f.width, f.height, f.frames))
+            .collect();
+        assert_eq!(sizes, [(640, 360, 6), (1920, 1080, 5)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A screen destroyed and created again at the same size goes on in a new file.
+    #[test]
+    fn a_screen_created_again_gets_a_new_file() {
+        let dir = scratch("recreate");
+        let (shared, files) = record(&dir.join("take.mp4"), Some(2), Duration::ZERO, |tx| {
+            let mut pts = 0;
+            feed(tx, SPS_640X360, 3, &mut pts, 0);
+            // Frames of the old lifetime still queued keep their file.
+            feed(tx, SPS_640X360, 2, &mut pts, 0);
+            tx.send(Tap::Video(Arc::new(access_unit(None)), 0, pts, 1))
+                .unwrap();
+            pts += 10_000;
+            feed(tx, SPS_640X360, 3, &mut pts, 1);
+        });
+        assert_eq!(shared.error.lock().unwrap().clone(), None);
+        let names: Vec<_> = files
+            .iter()
+            .map(|f| (Path::new(&f.path).file_name().unwrap().to_owned(), f.frames))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("take-display2.mp4".into(), 5),
+                ("take-display2-2.mp4".into(), 3)
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A screen that sends nothing recordable leaves no file and no error; the first screen
+    /// that does is the recording's error, its named file removed.
+    #[test]
+    fn only_the_first_screen_must_record_something() {
+        let dir = scratch("empty");
+        let (shared, files) = record(&dir.join("take.mp4"), Some(2), Duration::ZERO, |_| {});
+        assert!(files.is_empty() && shared.error.lock().unwrap().is_none());
+        let (shared, files) = record(&dir.join("take.mp4"), None, Duration::ZERO, |_| {});
+        assert!(files.is_empty() && shared.error.lock().unwrap().is_some());
+        assert!(!dir.join("take.mp4").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Recording every screen: the first screen's frames go to its own writer, another screen
+    /// gets a writer of its own on its first frame, and a view of a screen gets none.
+    #[test]
+    fn every_screen_routes_to_a_writer_of_its_own() {
+        let dir = scratch("route");
+        let base = dir.join("take.mp4").to_string_lossy().into_owned();
+        let shared = RecShared::new();
+        let (tx, rx) = sync_channel::<Tap>(QUEUE_CAP);
+        let out = ScreenOut {
+            base: base.clone(),
+            display: None,
+            first: Some(open_recording(&base).unwrap()),
+            audio: None,
+            settle: SETTLE,
+        };
+        let first = spawn_writer(rx, out, shared.clone(), 0).unwrap();
+        let (cmd_tx, cmd_rx) = smithay::reexports::calloop::channel::channel::<ThreadCommand>();
+        let mut reg = WlRegistry {
+            shared: shared.clone(),
+            keyframe_interval_us: 0,
+            primary: 0,
+            screens: HashMap::from([(0, TapEntry::new(tx, None))]),
+            others: Some(OthersCtx {
+                base: base.clone(),
+                cmd_tx,
+            }),
+            refused: HashSet::new(),
+            own: None,
+            writers: Vec::new(),
+        };
+        output_created(9_101, true);
+        assert!(reg.entry_for(9_101).is_none(), "a view gets no writer");
+        let mut pts = 0;
+        for id in [0, 7] {
+            let entry = reg.entry_for(id).unwrap();
+            feed(&entry.tx, SPS_640X360, 4, &mut pts, 0);
+        }
+        let asked: Vec<u32> = std::iter::from_fn(|| match cmd_rx.try_recv() {
+            Ok(ThreadCommand::RequestIdr { display_id }) => Some(display_id),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(asked, [7], "the new screen is asked for a keyframe");
+        let WlRegistry {
+            screens, writers, ..
+        } = reg;
+        drop(screens);
+        first.join().unwrap();
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        let files: Vec<_> = shared
+            .files()
+            .iter()
+            .map(|f| (f.display_id, f.path.clone(), f.frames))
+            .collect();
+        assert_eq!(
+            files,
+            [(0, base.clone(), 4), (7, file_name(&base, Some(7), 1), 4)]
+        );
+        output_destroyed(9_101);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

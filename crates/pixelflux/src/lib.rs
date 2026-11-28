@@ -6337,6 +6337,7 @@ fn create_output_on(
         target_seeded: false,
         content_hold_until: None,
     });
+    crate::recorder::output_created(id, false);
     // A nested session opens one host toplevel per screen and the extras wait
     // parked until a display exists for them: hand the newest waiting window to
     // the new output. Windows stacked on an output rather than parked — anything
@@ -6530,6 +6531,7 @@ fn destroy_output_on(state: &mut AppState, id: u32) -> bool {
         .pending_screenshots
         .fail_display(id, "Screenshot output was removed");
     stop_capture_on_display(state, id);
+    crate::recorder::output_destroyed(id);
     if let Some(host) = state.host.as_ref() {
         host.idle_output(id);
     }
@@ -6794,6 +6796,7 @@ fn resize_output_on(state: &mut AppState, id: u32, width: i32, height: i32, scal
     layer_map_for_output(&output).arrange();
     wayland::wm::mark_dirty(state);
     println!("[Wayland] Output {id} resized to {width}x{height} scale {scale:.2}.");
+    crate::recorder::output_resized(id, width, height, scale);
     wayland::wm::outputs_changed(state);
     wayland::xwm::publish_workarea(state);
     true
@@ -6885,6 +6888,7 @@ fn create_view_on(
         target_seeded: false,
         content_hold_until: None,
     });
+    crate::recorder::output_created(id, true);
     true
 }
 
@@ -11188,6 +11192,25 @@ pub fn start_recording(
         opts.fps = 0.0;
         opts.bitrate_kbps = 0;
         opts.capture = Some(rs);
+    }
+    crate::recorder::start(opts).map_err(Error::Capture)
+}
+
+/// Start the built-in MP4 recorder on `path` with the capture the `PIXELFLUX_RECORD_*`
+/// environment describes, on display `display_id` alone when given; without one, every screen
+/// on Wayland, each into files of its own, the environment's display carrying the audio.
+pub fn start_recording_screens(
+    path: String,
+    display_id: Option<u32>,
+    audio_socket: &str,
+) -> Result<crate::recorder::RecordingStatus, Error> {
+    let mut opts = crate::recorder::RecordOptions::from_env(path);
+    if !audio_socket.is_empty() {
+        opts.audio_socket = audio_socket.to_string();
+    }
+    match display_id {
+        Some(id) => opts.display_id = id,
+        None => opts.all_screens = true,
     }
     crate::recorder::start(opts).map_err(Error::Capture)
 }

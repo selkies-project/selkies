@@ -1927,6 +1927,23 @@ fn recording_status_dict(
     d.set_item("width", s.width)?;
     d.set_item("height", s.height)?;
     d.set_item("error", s.error.as_deref())?;
+    d.set_item("display", s.display_id)?;
+    let files = pyo3::types::PyList::empty(py);
+    for f in &s.files {
+        let fd = pyo3::types::PyDict::new(py);
+        fd.set_item("path", &f.path)?;
+        fd.set_item("display", f.display_id)?;
+        fd.set_item("start_s", f.start_s)?;
+        fd.set_item("frames", f.frames)?;
+        fd.set_item("sync_frames", f.sync_frames)?;
+        fd.set_item("audio_frames", f.audio_frames)?;
+        fd.set_item("bytes", f.bytes)?;
+        fd.set_item("duration_s", f.duration_s)?;
+        fd.set_item("width", f.width)?;
+        fd.set_item("height", f.height)?;
+        files.append(fd)?;
+    }
+    d.set_item("files", files)?;
     Ok(d.into_any().unbind())
 }
 

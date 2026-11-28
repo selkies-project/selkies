@@ -497,6 +497,8 @@ For convenience, the extension ships its own fragmented-MP4 muxer (no `avformat`
 
 `start_recording(path, settings=None, audio_socket="")` adds an Opus audio track when `audio_socket` (or `PIXELFLUX_RECORD_AUDIO`) names a Unix socket serving an Ogg Opus stream, such as [pcmflux](../pcmflux)'s `output_socket`: the recorder connects, keeps the packets as they are, and places them by their granule positions against the video clock, so the file is muxed without a decode or re-encode. `recording_status()` counts them as `audio_frames`.
 
+An MP4 holds one picture size, so a recording can be more files than one, all listed in the status's `files` (`path`, `display`, `start_s`, the counters, `width`, `height`); its top-level `path` is the first and its counters their sums. A screen's next file opens when its picture changes size, once the new size has held for a second, and when the screen's output is destroyed and created again, named with `-2`, `-3` before the extension; a capture the recorder runs on a Wayland output it sized from that output restarts at the output's new size. `start_recording_screens(path, display_id, audio_socket)` from Rust records `display_id` alone, or, with `None`, every Wayland screen that delivers frames, each other screen into files named `-display<id>` before the extension; views are left out, and the first screen's files carry the audio.
+
 ## Screenshots
 
 `screenshot_png(display=0)` returns a PNG of one display, the same image the Computer-Use server serves: the in-process Wayland compositor's output when one runs, else the root of the X server named by `DISPLAY`. It needs no running capture. Wayland preserves the current compositor or host capture cursor policy; the X11 screenshot draws the cursor into the image.

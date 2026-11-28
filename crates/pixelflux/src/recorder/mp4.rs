@@ -299,6 +299,7 @@ pub struct TrackConfig {
 }
 
 /// The audio track's `stsd` sample entry.
+#[derive(Clone)]
 pub struct AudioTrackConfig {
     pub sample_entry: Vec<u8>,
 }
