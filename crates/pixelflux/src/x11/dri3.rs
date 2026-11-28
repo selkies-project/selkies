@@ -1256,6 +1256,9 @@ where
         }
         if controls.rate_dirty.swap(false, Ordering::Acquire) {
             gpu.settings.video_bitrate_kbps = controls.bitrate_kbps.load(Ordering::Relaxed);
+            if gpu.settings.video_cbr_mode {
+                state.rate_rose(gpu.settings.video_bitrate_kbps);
+            }
             gpu.settings.video_vbv_multiplier =
                 f64::from(controls.vbv_mult_milli.load(Ordering::Relaxed)) / 1000.0;
             gpu.settings.target_fps =

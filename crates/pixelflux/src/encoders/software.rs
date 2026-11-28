@@ -1776,6 +1776,11 @@ pub struct StripeState {
     pub sweep_held: bool,
     pub cleanup_debt: f64,
     pub cleanup_paced: bool,
+    /// The highest rate a cleanup through the rate control ran at since its region was last
+    /// due one, 0 for any other cleanup, and whether it runs again for a rate that rose well past
+    /// that (`StripeState::rate_rose`).
+    pub cleanup_kbps: i32,
+    pub rate_rerun: bool,
     #[cfg(feature = "gpl")]
     pub h264_encoder: Option<H264EncoderWrapper>,
     #[cfg(not(feature = "gpl"))]
@@ -2652,18 +2657,23 @@ pub fn encode_cpu_from(
                 stripe_state.h264_burst_frames_remaining = 0;
             }
         }
+        // A cleanup through the rate control that ended at a lower rate runs again
+        // (`StripeState::rate_rose`).
+        let rerun = std::mem::take(&mut stripe_state.rate_rerun) && video && converges && !is_dirty;
+        send_this_stripe |= rerun;
         // Whether this frame is the cleanup's or its burst's, which a refresh leaves alone.
-        let mut cleaning = cleanup != Cleanup::None;
+        let mut cleaning = cleanup != Cleanup::None || rerun;
         if is_dirty {
             stripe_state.h264_burst_frames_remaining = 0;
         } else if video
             && converges
-            && (cleanup != Cleanup::None || (force_idr && video_burst > 0 && armed))
+            && (cleanup != Cleanup::None || rerun || (force_idr && video_burst > 0 && armed))
         {
             // Neither encoder has a refresh after its rate control: it refines for as long as it
             // gains, x264 at 0.5 Mbit/s at 8 fps 1.7 dB a second still at 10 s, and OpenH264 at
             // 1080p first waits out seconds of frame skip after the frame that changed the page.
             stripe_state.h264_burst_frames_remaining = crate::pipeline::refine_frames(settings);
+            stripe_state.cleanup_kbps = video_bitrate;
             stripe_state.burst_held = false;
             stripe_state.idle_frames = 0;
             stripe_state.fine_frames = 0;

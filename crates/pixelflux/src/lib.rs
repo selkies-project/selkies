@@ -1762,6 +1762,12 @@ fn wayland_encode_loop<B: WlPayload>(
         settings.video_link_kbps = cfg.controls.link_kbps.load(Ordering::Relaxed);
         if cfg.controls.rate_dirty.swap(false, Ordering::Acquire) {
             settings.video_bitrate_kbps = cfg.controls.bitrate_kbps.load(Ordering::Relaxed);
+            if settings.video_cbr_mode {
+                hw_state.rate_rose(settings.video_bitrate_kbps);
+                stripes
+                    .iter_mut()
+                    .for_each(|st| st.rate_rose(settings.video_bitrate_kbps));
+            }
             settings.video_vbv_multiplier =
                 f64::from(cfg.controls.vbv_mult_milli.load(Ordering::Relaxed)) / 1000.0;
             let fps = f64::from_bits(cfg.controls.fps_bits.load(Ordering::Relaxed));
