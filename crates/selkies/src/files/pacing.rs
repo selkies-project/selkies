@@ -154,7 +154,11 @@ pub fn upload_window(rate_bps: f64, floor_s: f64, mss: u32) -> u32 {
 /// back (`SO_BUF_LOCK`, Linux 5.14) would keep the connection's later requests at that
 /// size, and its sockets are left alone ([`Window::of`]); and past what the kernel lets a
 /// process size a buffer to (`net.core.rmem_max`), which a fast path with a long round trip
-/// needs, the socket is the kernel's again, clamp and all, until the allowance fits.
+/// needs, the window is held at that limit, and the upload moves no faster than the limit
+/// over its round trip. Handing the socket back to the kernel there would let the upload
+/// stand the client's first hop full beside the session, or, where the clamp found at its
+/// first piece is small, stall it at that clamp: the kernel raises a clamp only as its
+/// tuning grows the buffer, and does not grow one already past what the clamp lets through.
 struct Window {
     fd: RawFd,
     mss: u32,
@@ -217,30 +221,36 @@ impl Window {
     }
 
     /// Advertise no more than `window` bytes from here on, moved where that differs from
-    /// the window set by an eighth or more.
+    /// the window set by an eighth or more, and no more than the most the kernel sizes a
+    /// buffer for once it has refused one.
     fn hold(&mut self, window: u32) {
         let window = if self.set > 0 && window.abs_diff(self.set) < self.set / 8 {
             self.set
         } else {
             window
         };
-        let wanted = libc::c_int::try_from(window).unwrap_or(libc::c_int::MAX);
-        let fits = self.most.is_none_or(|most| wanted <= most);
-        if fits && (window != self.set || !self.held) {
+        let mut wanted = libc::c_int::try_from(window).unwrap_or(libc::c_int::MAX);
+        wanted = self.most.map_or(wanted, |most| wanted.min(most));
+        if wanted > 0 && (window != self.set || !self.held) {
             // The kernel keeps twice what it is asked for, for its own bookkeeping, and no
-            // more than its limit for a process: short of twice, the buffer cannot be the
-            // window, and that limit is not asked past again.
+            // more than its limit for a process: short of twice, the buffer is that limit,
+            // which holds the window there and is not asked past again. A buffer the kernel
+            // would not size at all leaves the socket the kernel's.
             let kept = set_socket_option(self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF, wanted)
                 .then(|| socket_option(self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF))
                 .flatten();
-            if kept.is_some_and(|kept| kept >= wanted.saturating_mul(2)) {
-                self.held = true;
-            } else {
-                self.most = Some(kept.unwrap_or(0) / 2);
-                self.loosen();
+            match kept {
+                Some(kept) if kept >= wanted.saturating_mul(2) => self.held = true,
+                Some(kept) if kept > 1 => {
+                    wanted = kept / 2;
+                    self.most = Some(wanted);
+                    self.held = true;
+                }
+                _ => {
+                    self.most = Some(0);
+                    self.loosen();
+                }
             }
-        } else if !fits && self.held {
-            self.loosen();
         }
         if self.held
             && socket_option(self.fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP) != Some(wanted)
@@ -1836,37 +1846,44 @@ mod tests {
         ));
         gauge.follow(1_500_000.0);
         assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(window));
-        // Past what the kernel lets a process size a buffer to, the socket is the kernel's
-        // again, its clamp as found, and is not asked again while the allowance stays there.
-        gauge.follow(1e12);
-        assert_eq!(locked(), Some(0));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(was.0));
-        let left = buffer();
+        // The most the kernel lets a process size a buffer to (`net.core.rmem_max`), read off
+        // a socket of its own: a container's view of the sysctl may not hold it.
+        let most = {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket");
+            assert!(set_socket_option(
+                probe.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                libc::c_int::MAX
+            ));
+            socket_option(probe.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF).expect("a size") / 2
+        };
+        // Past it, the window is held at it, clamp and buffer, however far past the allowance
+        // goes, and the kernel's tuning moving the clamp is undone at the next piece.
+        let far = 4.0 * f64::from(most) / own;
+        gauge.follow(far);
+        assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
+        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(most));
         assert!(set_socket_option(
             fd,
             libc::IPPROTO_TCP,
             libc::TCP_WINDOW_CLAMP,
             8 << 20
         ));
-        gauge.follow(2e12);
-        assert_eq!((locked(), buffer()), (Some(0), left));
-        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(8 << 20));
-        // An allowance that fits again is held again.
+        gauge.follow(2.0 * far);
+        assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
+        assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(most));
+        // An allowance that fits again is held at its own window.
         gauge.follow(750_000.0);
         assert_eq!(locked(), Some(SOCK_RCVBUF_LOCK));
         assert_eq!(buffer(), 2 * first);
         assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(first));
-        // An allowance past it again hands the socket back where the last hold sized it.
-        gauge.follow(2e12);
-        assert_eq!((locked(), buffer()), (Some(0), 2 * first));
+        // An allowance past it again is held at the limit again.
+        gauge.follow(2.0 * far);
+        assert_eq!((locked(), buffer()), (Some(SOCK_RCVBUF_LOCK), 2 * most));
         // Given back: the buffer as it was, or as large as a process may size one, the
         // kernel sizing it again, and the clamp as it was found.
         gauge.release_window();
-        let most: libc::c_int = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
-            .expect("the kernel's limit")
-            .trim()
-            .parse()
-            .expect("a size");
         assert_eq!(locked(), Some(0));
         assert_eq!(buffer(), 2 * (was.1 / 2).min(most));
         assert_eq!(tcp(libc::TCP_WINDOW_CLAMP), Some(was.0));
