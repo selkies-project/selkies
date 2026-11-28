@@ -27,7 +27,7 @@
 //! says so in its head and signals the watch; the capture then watches again.
 //!
 //! A session whose encoder takes 8-bit 4:2:0 planes (`X11Pipeline::host_planes`: x264's NV12,
-//! which it encodes in place, or the planes libvpx and SVT-AV1 copy in) skips the copy: each pool
+//! which it encodes in place, or the planes libvpx copies in) skips the copy: each pool
 //! surface's planes (`HostPlanes`), in the session's layout and matrix, are brought up to the
 //! screen by converting the rows of tiles they miss straight from the framebuffer, under the
 //! same drawing count ([`FramebufferGrab::convert`]), so the pixels are read once, by the
@@ -39,8 +39,8 @@
 //! the pixels comes or goes, the session's layout changes) starts both over from the whole
 //! screen. A region the conversion does not take ([`FramebufferGrab::converts`]: an odd edge,
 //! or a display beside another that ends on the framebuffer's last row, whose last row ends
-//! short of a whole stride) leaves a libvpx or SVT-AV1 session on the copy, which reads any
-//! region; an x264 session grabs it through XShm.
+//! short of a whole stride) leaves a libvpx session on the copy, which reads any region; an
+//! x264 session grabs it through XShm.
 //!
 //! The path is taken only where the server answers the request, the framebuffer is sealed
 //! against shrinking (a mapping a shrink cut short would fault the read), its head agrees with
@@ -1297,20 +1297,19 @@ mod tests {
         }
     }
 
-    /// A libvpx or SVT-AV1 session handed the planes converted in place codes, packet for
-    /// packet, the stream a session codes from the pixels a whole read copies, VP8, VP9, and AV1
-    /// alike, as tiles are drawn, the pool's surfaces take turns, and the blocks no tile was
-    /// drawn into go to the encoder as constant, as the pipeline hands them over.
+    /// A libvpx session handed the planes converted in place codes, packet for packet, the
+    /// stream a session codes from the pixels a whole read copies, VP8 and VP9 alike, as tiles
+    /// are drawn, the pool's surfaces take turns, and the blocks no tile was drawn into go to
+    /// the encoder as constant, as the pipeline hands them over.
     #[test]
     fn a_session_codes_planes_converted_in_place_as_it_codes_a_copy() {
         use crate::CaptureSettings;
         use crate::encoders::FrameEncoder;
         use crate::encoders::codec::Codec;
-        use crate::encoders::svtav1::SvtAv1Encoder;
         use crate::encoders::vpx::VpxEncoder;
         let region = (16, 8, 160, 96);
         let (w, h) = (160usize, 96usize);
-        for codec in [Codec::Vp8, Codec::Vp9, Codec::Av1] {
+        for codec in [Codec::Vp8, Codec::Vp9] {
             let settings = CaptureSettings {
                 width: w as i32,
                 height: h as i32,
@@ -1320,10 +1319,7 @@ mod tests {
                 use_cpu: true,
                 ..Default::default()
             };
-            let open = || match codec {
-                Codec::Av1 => FrameEncoder::Av1(SvtAv1Encoder::new(&settings, false).unwrap()),
-                _ => FrameEncoder::Vpx(VpxEncoder::new(&settings, codec, false).unwrap()),
-            };
+            let open = || FrameEncoder::Vpx(VpxEncoder::new(&settings, codec, false).unwrap());
             let (mut copied, mut in_place) = (open(), open());
             let layout = in_place.host_planes().expect("the session takes planes");
             let mut grab = FramebufferGrab::new(fake(192, 128, 16), 3);
