@@ -16,8 +16,15 @@
 //   its stop reports the frames and bytes written, and both are on the audit
 //   trail; a screenshot is a PNG the size of the display, on the trail too
 //   with the role that took it. Over websockets the block also runs the
-//   view-only credential against every endpoint.
-// wayland: the same screenshot and recording against the Wayland backend.
+//   view-only credential against every endpoint, and a recording across a
+//   resize of the desktop goes on in a second file at the new size.
+// wayland: the same screenshot and recording against the Wayland backend;
+//   then a second display opened while a recording runs gets files of its
+//   own, the primary's picture resized mid-recording opens its next file at
+//   the new size, and every file is on the status and the stop's audit
+//   entry; a recording started with the second display up records it from
+//   the start, a body's display records that one alone, and a display the
+//   compositor does not have is a 404 that leaves no file.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, openSync, readSync, closeSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -260,6 +267,130 @@ async function recordingRound(res: Checks, label: string, collector: Collector, 
         shot !== undefined && shot.display === 'primary' && shot.size_bytes === png.length && shot.role === 'controller', shots.slice(-1));
 }
 
+/** A recording file's entry as the status lists it. */
+interface FileEntry {
+    path: string;
+    display: string;
+    frames: number;
+    width: number;
+    height: number;
+}
+
+function fileEntries(status: Fields | null): FileEntry[] {
+    const list = status?.files;
+    return Array.isArray(list) ? list.map(fields).map((f) => ({
+        path: stringOr(f.path) ?? '', display: stringOr(f.display) ?? '', frames: numberOr(f.frames) ?? 0,
+        width: numberOr(f.width) ?? 0, height: numberOr(f.height) ?? 0,
+    })) : [];
+}
+
+/** How many frames ffprobe decodes from a file's video track, or null without ffprobe. */
+function probeFrames(path: string): number | null {
+    if (!onPath('ffprobe')) return null;
+    const out = (spawnSync('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0',
+        '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', path], { encoding: 'utf8', timeout: 120_000 }).stdout ?? '').trim();
+    return /^\d+$/.test(out) ? Number(out) : -1;
+}
+
+/**
+ * A recording while a second display streams: each display records into
+ * files of its own, a resize of the primary's picture opens its next file
+ * at the new size once the size has settled, and the stop lists every file.
+ */
+async function screensRound(res: Checks, host: Host, page: Page, collector: Collector): Promise<Page> {
+    const [startStatus, started] = await api('POST', '/api/recording', { path: 'screens.mp4' });
+    res.check('wayland: a recording starts', startStatus === 200 && started?.active === true, [startStatus, started]);
+    // The second display opens once the recording runs, as the issue's steps do.
+    const second = await page.context().newPage();
+    await second.goto(`${base}/#display2`, { waitUntil: 'load' });
+    res.check('wayland: a second display streams', await host.saw("Capture started for 'display2'", 45));
+    await sleep(4000);
+    const [, live] = await api('GET', '/api/recording');
+    const growing = fileEntries(live);
+    res.check('wayland: the status lists a growing file for each display',
+        growing.some((f) => f.display === 'primary' && f.frames > 0) && growing.some((f) => f.display === 'display2' && f.frames > 0), growing);
+    const before = growing.find((f) => f.display === 'primary');
+    await page.setViewportSize({ width: 1024, height: 640 });
+    await sleep(6000);
+    const [stopStatus, final] = await api('DELETE', '/api/recording');
+    const files = fileEntries(final);
+    res.check("wayland: the primary's files lead the list", files[0]?.display === 'primary', files.map((f) => f.display));
+    const primary = files.filter((f) => f.display === 'primary');
+    const display2 = files.filter((f) => f.display === 'display2');
+    // The resize moves display2 over, which recreates its output: its next file.
+    res.check('wayland: the stop lists the primary in two files, the second at the new size, and display2 in its own',
+        stopStatus === 200 && primary.length === 2 && display2.length >= 1
+        && basename(primary[0].path) === 'screens.mp4' && basename(primary[1].path) === 'screens-2.mp4'
+        && display2.every((f, i) => basename(f.path) === (i === 0 ? 'screens-display2.mp4' : `screens-display2-${i + 1}.mp4`))
+        && before !== undefined && primary[0].width === before.width && primary[1].width !== before.width,
+        files.map((f) => [basename(f.path), f.display, f.width, f.height, f.frames]));
+    res.check('wayland: the top-level path is the named file and the counters are the files\' sums',
+        final?.path === join(FILES_DIR, 'screens.mp4') && numberOr(final?.frames) === files.reduce((n, f) => n + f.frames, 0), final?.path);
+    for (const f of files) {
+        const boxes = existsSync(f.path) ? mp4Boxes(f.path) : [];
+        const probed = probeFrames(f.path);
+        res.check(`wayland: ${basename(f.path)} is a fragmented MP4 whose every frame decodes`,
+            boxes[0] === 'ftyp' && boxes[1] === 'moov' && boxes.includes('moof') && (probed === null || probed === f.frames),
+            [boxes.slice(0, 3), probed, f.frames]);
+    }
+    const stop = (await collector.waitFor('recording.stop', 2)).at(-1);
+    const audited = Array.isArray(stop?.files) ? stop.files.map(fields) : [];
+    res.check('wayland: the stop\'s audit entry lists every file',
+        audited.length === files.length && audited.every((a, i) => a.filename === files[i]?.path && a.display === files[i]?.display), audited);
+    return second;
+}
+
+/**
+ * With display2 streaming: a recording started then has display2's file
+ * growing too, a body naming display2 records it alone into the named path,
+ * and a display the compositor does not have is not found, its file never
+ * created.
+ */
+async function displayRound(res: Checks): Promise<void> {
+    await api('POST', '/api/recording', { path: 'both.mp4' });
+    await sleep(3000);
+    const [, final] = await api('DELETE', '/api/recording');
+    const both = fileEntries(final);
+    res.check('wayland: a recording started with display2 up records it from the start',
+        both.some((f) => f.display === 'primary' && f.frames > 0) && both.some((f) => f.display === 'display2' && f.frames > 0),
+        both.map((f) => [basename(f.path), f.display, f.frames]));
+    const [startStatus] = await api('POST', '/api/recording', { path: 'only2.mp4', display: 'display2' });
+    await sleep(3000);
+    const [, only] = await api('DELETE', '/api/recording');
+    const alone = fileEntries(only);
+    res.check('wayland: a body naming display2 records it alone into the named path',
+        startStatus === 200 && only?.display === 'display2' && alone.length === 1 && alone[0].display === 'display2'
+        && basename(alone[0].path) === 'only2.mp4' && alone[0].frames > 0,
+        [startStatus, alone.map((f) => [basename(f.path), f.display, f.frames])]);
+    const [missing] = await api('POST', '/api/recording', { path: 'nine.mp4', display: 'display9' });
+    res.check('wayland: a display the compositor does not have is not found, and no file is left',
+        missing === 404 && !existsSync(join(FILES_DIR, 'nine.mp4')), missing);
+}
+
+/**
+ * A recording across a resize of the desktop: the picture at the new size
+ * goes on in the next file, named after the first, and every frame of both
+ * decodes.
+ */
+async function resizeRound(res: Checks, label: string, page: Page): Promise<void> {
+    const [startStatus] = await api('POST', '/api/recording', { path: 'resized.mp4' });
+    await sleep(3000);
+    await page.setViewportSize({ width: 1024, height: 640 });
+    await sleep(6000);
+    const [stopStatus, final] = await api('DELETE', '/api/recording');
+    const files = fileEntries(final);
+    res.check(`${label}: a resize mid-recording goes on in a second file at the new size`,
+        startStatus === 200 && stopStatus === 200 && files.length === 2
+        && basename(files[0].path) === 'resized.mp4' && basename(files[1].path) === 'resized-2.mp4'
+        && files[0].width === 1280 && files[1].width === 1024 && files.every((f) => f.frames > 0),
+        files.map((f) => [basename(f.path), f.width, f.height, f.frames]));
+    for (const f of files) {
+        const probed = probeFrames(f.path);
+        res.check(`${label}: every frame of ${basename(f.path)} decodes`, probed === null || probed === f.frames, [probed, f.frames]);
+    }
+    await page.setViewportSize({ width: 1280, height: 720 });
+}
+
 function freshFiles(): void {
     rmSync(FILES_DIR, { recursive: true, force: true });
     mkdirSync(FILES_DIR, { recursive: true });
@@ -297,6 +428,7 @@ async function transportBlock(res: Checks, host: Host, mode: string): Promise<vo
         const [unknown] = await request('DELETE', '/api/sessions/nope');
         res.check('an unknown session is not found', unknown === 404, unknown);
         await recordingRound(res, mode, collector, await host.rootSize());
+        if (mode === 'websockets') await resizeRound(res, mode, owner);
         await viewer.context().close();
         await owner.context().close();
     } finally {
@@ -349,6 +481,9 @@ async function waylandBlock(res: Checks, host: Host): Promise<void> {
             await recordingRound(res, 'wayland', collector, null);
             const [status] = await request('GET', '/api/screenshot?display=display9');
             res.check('an output the compositor does not have is not found', status === 404, status);
+            const second = await screensRound(res, host, page, collector);
+            await displayRound(res);
+            await second.close();
         } finally {
             await browser.close();
         }
