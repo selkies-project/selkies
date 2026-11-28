@@ -128,16 +128,17 @@ class Probe {
     }
 
     /**
-     * Give its window the X input focus, once it is mapped.
+     * Have the window manager activate its window, as a taskbar does (`_NET_ACTIVE_WINDOW`),
+     * once it is mapped.
      * @param display The X display.
-     * @returns Whether the window was found and focused.
+     * @returns Whether the window was found and made active.
      */
-    async focus(display: string): Promise<boolean> {
+    async activate(display: string): Promise<boolean> {
         const pid = this.child.pid;
         if (pid === undefined) return false;
         for (const until = Date.now() + 10_000; Date.now() < until; await sleep(100)) {
             const id = spawnSync('xdotool', ['search', '--onlyvisible', '--pid', String(pid)], { encoding: 'utf8', env: { ...process.env, DISPLAY: display } }).stdout?.trim().split('\n').pop();
-            if (id) return spawnSync('xdotool', ['windowfocus', '--sync', id], { env: { ...process.env, DISPLAY: display }, timeout: 5000 }).status === 0;
+            if (id) return spawnSync('xdotool', ['windowactivate', '--sync', id], { env: { ...process.env, DISPLAY: display }, timeout: 5000 }).status === 0;
         }
         return false;
     }
@@ -367,14 +368,13 @@ async function run(res: Checks, host: Host, mode: string, wm: boolean, x11: bool
         if (bus) {
             res.check('the page holds the caret while the entry has the focus', Boolean(await serverCaret(late)));
             other = new Probe(bus, `${label}-inaccessible`, true, false);
-            // Focused directly rather than left to the window manager, which may keep the
-            // focus where it was.
-            res.check('a window that is no accessible application takes the focus', await other.focus(bus.display) && await other.wait((l) => l.kind === 'ready', 10));
+            // The window manager gives a window that maps the focus.
+            res.check('a window that is no accessible application takes the focus', await other.wait((l) => l.kind === 'ready', 10));
             let held: unknown = true;
             for (const until = Date.now() + 5000; held && Date.now() < until; await sleep(100)) held = await serverCaret(late);
             res.check('the caret is withdrawn as the entry loses the focus', held === null, held);
             const back = probe.lines.length;
-            res.check('the entry takes the focus back', await probe.focus(bus.display) && await probe.wait((l) => l.kind === 'ready', 10, back));
+            res.check('the entry takes the focus back', await probe.activate(bus.display) && await probe.wait((l) => l.kind === 'ready', 10, back));
             let again: number[] | null = null;
             for (const until = Date.now() + 5000; Date.now() < until; await sleep(100)) {
                 if (await serverCaret(late)) {

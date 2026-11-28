@@ -107,6 +107,7 @@ x11rb::atom_manager! {
         _NET_WM_USER_TIME_WINDOW,
         _NET_WM_ICON,
         _NET_WM_ICON_GEOMETRY,
+        _SELKIES_WM_TIMESTAMP,
     }
 }
 

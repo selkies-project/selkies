@@ -1,0 +1,417 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The X11 manager gives the input focus to the window it makes active.
+//!
+//! Runs the manager on an Xvfb of its own and maps two windows in turn from a client that
+//! answers `WM_TAKE_FOCUS` as GTK does: a `SetInputFocus` of its own with the message's time, a
+//! moment after the message. The first window maps under the pointer, so the manager handles a
+//! crossing event stamped before the client's answer. A click then focuses the first window,
+//! an activation through `_NET_ACTIVE_WINDOW` the second, and a click the manager reads behind
+//! a third window's mapping the first again. Each window has to hold the X
+//! input focus once `_NET_ACTIVE_WINDOW` names it; the server ignores a `SetInputFocus` stamped
+//! before the last focus change, which leaves the keys with a window that is no longer active.
+
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use selkies_wm::config::Policy;
+use selkies_wm::session::{SessionControl, SessionEnv, SessionPolicy};
+use x11rb::connection::Connection;
+use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{
+    self, AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, InputFocus, PropMode,
+    Window, WindowClass,
+};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+x11rb::atom_manager! {
+    Atoms: AtomsCookie {
+        WM_PROTOCOLS,
+        WM_TAKE_FOCUS,
+        _NET_ACTIVE_WINDOW,
+        _NET_SUPPORTING_WM_CHECK,
+    }
+}
+
+const WIDTH: u16 = 1024;
+const HEIGHT: u16 = 768;
+
+/// A throwaway X server, stopped when the test ends.
+struct Xvfb(Child);
+
+impl Drop for Xvfb {
+    /// Ended with SIGTERM, on which it removes its lock and socket, so its display number is
+    /// free for the next run.
+    fn drop(&mut self) {
+        if let Ok(pid) = i32::try_from(self.0.id()) {
+            // SAFETY: kill has no memory preconditions; the pid is our own unreaped child.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The process holding display `number`'s lock, if one does.
+fn lock_holder(number: u32) -> Option<i32> {
+    std::fs::read_to_string(format!("/tmp/.X{number}-lock"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// `Xvfb` on PATH, on a display number no running server holds, and its display name. A lock
+/// whose process is gone is the server's to clear; a number another server takes first is
+/// passed over, as the lock names that server rather than this one.
+fn xvfb() -> (Xvfb, String) {
+    // SAFETY: kill with signal 0 only checks that the process exists.
+    let held = |number| lock_holder(number).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+    for number in (160..250).filter(|n| !held(*n)).take(8) {
+        let display = format!(":{number}");
+        let child = Command::new("Xvfb")
+            .args([
+                display.as_str(),
+                "-screen",
+                "0",
+                &format!("{WIDTH}x{HEIGHT}x24"),
+                "-nolisten",
+                "tcp",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Xvfb on PATH");
+        let mut server = Xvfb(child);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && matches!(server.0.try_wait(), Ok(None)) {
+            if x11rb::connect(Some(&display)).is_ok() {
+                if lock_holder(number) == i32::try_from(server.0.id()).ok() {
+                    return (server, display);
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    panic!("no display number from 160 yielded an Xvfb of this test's own");
+}
+
+/// A client of its own with toplevels that take the focus as GTK's do.
+struct Client {
+    conn: RustConnection,
+    root: Window,
+    atoms: Atoms,
+}
+
+impl Client {
+    fn connect(display: &str) -> Client {
+        let (conn, screen) = x11rb::connect(Some(display)).expect("connect");
+        let root = conn.setup().roots[screen].root;
+        let atoms = Atoms::new(&conn).expect("atoms").reply().expect("atoms");
+        Client { conn, root, atoms }
+    }
+
+    /// A toplevel of `width` x `height` that takes the focus (the input hint) and asks for
+    /// `WM_TAKE_FOCUS`, mapped.
+    fn map(&self, name: &str, width: u16, height: u16) -> Window {
+        let window = self.map_unflushed(name, None, width, height);
+        self.conn.flush().expect("flush");
+        window
+    }
+
+    /// The same, at `at` where given (a position the user chose, which the manager keeps), its
+    /// requests left unflushed.
+    fn map_unflushed(&self, name: &str, at: Option<(i16, i16)>, width: u16, height: u16) -> Window {
+        let window = self.conn.generate_id().expect("id");
+        let (x, y) = at.unwrap_or((0, 0));
+        self.conn
+            .create_window(
+                0,
+                window,
+                self.root,
+                x,
+                y,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .background_pixel(0x00ff_ffff)
+                    .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE),
+            )
+            .expect("create");
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                name.as_bytes(),
+            )
+            .expect("name");
+        // WM_HINTS: InputHint, input true.
+        self.conn
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &[1, 1, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .expect("hints");
+        self.conn
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                self.atoms.WM_PROTOCOLS,
+                AtomEnum::ATOM,
+                &[self.atoms.WM_TAKE_FOCUS],
+            )
+            .expect("protocols");
+        if let Some((x, y)) = at {
+            let mut hints = WmSizeHints::new();
+            hints.position = Some((
+                WmSizeHintsSpecification::UserSpecified,
+                i32::from(x),
+                i32::from(y),
+            ));
+            hints.set_normal_hints(&self.conn, window).expect("normal hints");
+        }
+        self.conn.map_window(window).expect("map");
+        window
+    }
+
+    /// Answer what reached the client: a `WM_TAKE_FOCUS` with the client's own `SetInputFocus`
+    /// at the message's time, a moment after it, as a client busy with its own mapping does.
+    fn answer(&self) {
+        while let Some(event) = self.conn.poll_for_event().expect("events") {
+            if let Event::ClientMessage(message) = event {
+                let data = message.data.as_data32();
+                if message.type_ == self.atoms.WM_PROTOCOLS && data[0] == self.atoms.WM_TAKE_FOCUS {
+                    thread::sleep(Duration::from_millis(30));
+                    let _ = self
+                        .conn
+                        .set_input_focus(InputFocus::PARENT, message.window, data[1]);
+                    let _ = self.conn.flush();
+                }
+            }
+        }
+    }
+
+    fn input_focus(&self) -> Window {
+        self.conn
+            .get_input_focus()
+            .expect("focus")
+            .reply()
+            .expect("focus")
+            .focus
+    }
+
+    fn root_window(&self, atom: u32) -> Option<Window> {
+        self.conn
+            .get_property(false, self.root, atom, AtomEnum::WINDOW, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?
+            .value32()?
+            .next()
+    }
+
+    fn active(&self) -> Option<Window> {
+        self.root_window(self.atoms._NET_ACTIVE_WINDOW)
+    }
+
+    /// The frame the manager put `window` in, as the root's child: its rectangle.
+    fn frame(&self, window: Window) -> (i32, i32, i32, i32) {
+        let frame = self
+            .conn
+            .query_tree(window)
+            .expect("tree")
+            .reply()
+            .expect("tree")
+            .parent;
+        let g = self
+            .conn
+            .get_geometry(frame)
+            .expect("geometry")
+            .reply()
+            .expect("geometry");
+        (
+            i32::from(g.x),
+            i32::from(g.y),
+            i32::from(g.width),
+            i32::from(g.height),
+        )
+    }
+
+    /// A point on `window` that `over`'s frame leaves uncovered, in the root's coordinates.
+    fn uncovered(&self, window: Window, over: Window) -> (i32, i32) {
+        let (x, y, w, h) = self.frame(window);
+        let (ox, oy, ow, oh) = self.frame(over);
+        [
+            (x + 20, y + h - 20),
+            (x + w - 20, y + h - 20),
+            (x + 20, y + 40),
+            (x + w - 20, y + 40),
+        ]
+        .into_iter()
+        .find(|&(px, py)| px < ox || px >= ox + ow || py < oy || py >= oy + oh)
+        .expect("a part of the window the other leaves uncovered")
+    }
+
+    /// A press and release of the first button at `x`, `y` on the root, as the server injects one.
+    fn click(&self, x: i32, y: i32) {
+        let (x, y) = (x as i16, y as i16);
+        for (kind, detail) in [
+            (xproto::MOTION_NOTIFY_EVENT, 0),
+            (xproto::BUTTON_PRESS_EVENT, 1),
+            (xproto::BUTTON_RELEASE_EVENT, 1),
+        ] {
+            self.conn
+                .xtest_fake_input(kind, detail, x11rb::CURRENT_TIME, self.root, x, y, 0)
+                .expect("fake input");
+        }
+        self.conn.flush().expect("flush");
+    }
+
+    /// Activate `window` as a pager or a taskbar does, with no time of its own.
+    fn activate(&self, window: Window) {
+        let activate = ClientMessageEvent::new(
+            32,
+            window,
+            self.atoms._NET_ACTIVE_WINDOW,
+            [2, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        self.conn
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                activate,
+            )
+            .expect("activate");
+        self.conn.flush().expect("flush");
+    }
+
+    /// Wait for `window` to be the active window, then for it to hold the input focus.
+    fn holds_focus(&self, window: Window, what: &str) {
+        assert!(
+            self.until(Duration::from_secs(5), |c| c.active() == Some(window)),
+            "{what} {window:#x} was not made active: {:?} is",
+            self.active()
+        );
+        assert!(
+            self.until(Duration::from_secs(2), |c| c.input_focus() == window),
+            "{what} {window:#x} is active without the input focus, which {:#x} holds",
+            self.input_focus()
+        );
+    }
+
+    /// Answer the client's messages until `done` holds or `timeout` passes; whether it held.
+    fn until(&self, timeout: Duration, done: impl Fn(&Client) -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.answer();
+            if done(self) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn a_window_made_active_holds_the_input_focus() {
+    let (_server, display) = xvfb();
+    let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(&display))));
+    let control = SessionControl::new(SessionPolicy {
+        desktop: false,
+        locked: true,
+        switch: false,
+        maximize: false,
+        keep_maximized: false,
+        restart_app: false,
+        shell: String::new(),
+        wm: Policy::default(),
+    });
+    let manager = selkies_wm::x11::spawn(&display, env, control).expect("the manager starts");
+    let client = Client::connect(&display);
+    let check = client.atoms._NET_SUPPORTING_WM_CHECK;
+    assert!(
+        client.until(Duration::from_secs(10), |c| c.root_window(check).is_some()),
+        "the manager never named its check window"
+    );
+    // Nothing has moved the pointer, which stands at the screen's middle, where the first
+    // window maps.
+    let first = client.map("first", WIDTH - 40, HEIGHT - 80);
+    client.holds_focus(first, "the first window, mapped");
+    let under = client
+        .conn
+        .query_pointer(client.root)
+        .expect("pointer")
+        .reply()
+        .expect("pointer");
+    assert_ne!(
+        under.child,
+        x11rb::NONE,
+        "the first window did not map under the pointer"
+    );
+
+    let second = client.map("second", 400, 300);
+    client.holds_focus(second, "the second window, mapped");
+
+    // A click on the first window where the second does not cover it.
+    let spot = client.uncovered(first, second);
+    client.click(spot.0, spot.1);
+    client.holds_focus(first, "the first window, clicked");
+
+    client.activate(second);
+    client.holds_focus(second, "the second window, activated");
+
+    // A click sent with a window's mapping: the manager focuses the new window, stamped with a
+    // read of the server's time later than the click, and then the clicked one.
+    let spot = client.uncovered(first, second);
+    let at = (
+        if spot.0 < i32::from(WIDTH) / 2 {
+            WIDTH as i16 - 180
+        } else {
+            20
+        },
+        if spot.1 < i32::from(HEIGHT) / 2 {
+            HEIGHT as i16 - 160
+        } else {
+            40
+        },
+    );
+    let third = client.map_unflushed("third", Some(at), 160, 120);
+    client.click(spot.0, spot.1);
+    assert!(
+        client.until(Duration::from_secs(5), |c| c
+            .active()
+            .is_some_and(|a| a != second)),
+        "the third window's mapping and the click were not taken"
+    );
+    client.holds_focus(first, "the first window, clicked behind a mapping");
+    assert_ne!(client.input_focus(), third);
+    manager.stop();
+}

@@ -49,7 +49,7 @@
 pub mod frame;
 pub mod props;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -67,7 +67,7 @@ use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
-    GrabMode, InputFocus, ModMask, SetMode, StackMode, Window, WindowClass,
+    GrabMode, InputFocus, ModMask, PropMode, SetMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::{Event as XEvent, shape, shape::ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
@@ -386,6 +386,14 @@ pub struct Manager {
     outputs: Vec<OutputInfo>,
     wake_at: Option<Instant>,
     last_time: u32,
+    /// The time the event being handled carries; `CurrentTime` while handling one that carries
+    /// none, and outside events.
+    event_time: u32,
+    /// Events read while waiting for the server's time ([`Manager::server_time`]), handled
+    /// ahead of any read after them.
+    deferred: VecDeque<XEvent>,
+    /// The stamp of the last focus the manager set, `CurrentTime` before the first.
+    focus_time: u32,
     focus: Option<WindowId>,
     shell: Option<ShellSupervisor>,
     running: Arc<AtomicBool>,
@@ -685,6 +693,9 @@ impl Manager {
             outputs: Vec::new(),
             wake_at: None,
             last_time: x11rb::CURRENT_TIME,
+            event_time: x11rb::CURRENT_TIME,
+            deferred: VecDeque::new(),
+            focus_time: x11rb::CURRENT_TIME,
             focus: None,
             shell: None,
             running,
@@ -839,7 +850,11 @@ impl Manager {
             self.answer_queries();
             let mut handled = false;
             loop {
-                match self.conn.poll_for_event() {
+                let next = match self.deferred.pop_front() {
+                    Some(event) => Ok(Some(event)),
+                    None => self.conn.poll_for_event(),
+                };
+                match next {
                     Ok(Some(event)) => {
                         handled = true;
                         self.handle(event);
@@ -1872,21 +1887,72 @@ impl Manager {
         );
     }
 
+    /// The server's time now, from the `PropertyNotify` of a zero-length append to a property of
+    /// the check window (ICCCM 2.1); the time of the last event seen where the connection fails.
+    fn server_time(&mut self) -> u32 {
+        let Ok(appended) = self.conn.change_property(
+            PropMode::APPEND,
+            self.check_window,
+            self.atoms._SELKIES_WM_TIMESTAMP,
+            AtomEnum::INTEGER,
+            32,
+            0,
+            &[],
+        ) else {
+            return self.last_time;
+        };
+        // An error reaches the event queue with the request's sequence number's low half.
+        let sequence = appended.sequence_number() as u16;
+        drop(appended);
+        if self.conn.flush().is_err() {
+            return self.last_time;
+        }
+        loop {
+            match self.conn.wait_for_event() {
+                Ok(XEvent::PropertyNotify(e))
+                    if e.window == self.check_window && e.atom == self.atoms._SELKIES_WM_TIMESTAMP =>
+                {
+                    return e.time;
+                }
+                Ok(XEvent::Error(e)) if e.sequence == sequence => return self.last_time,
+                Ok(event) => self.deferred.push_back(event),
+                Err(_) => return self.last_time,
+            }
+        }
+    }
+
+    /// Focus a window, or the pointer's root for none, stamped with the time of the input event
+    /// that caused it or, where none did (a window mapping, an activation from elsewhere), the
+    /// server's time, and never older than the manager's last focus, which an input event
+    /// handled after a later read of the server's time would be. The server ignores a
+    /// `SetInputFocus` stamped before its last focus change, which a client's own moves on (GTK
+    /// answers `WM_TAKE_FOCUS` with one), so an older stamp leaves the input focus where it was
+    /// while `_NET_ACTIVE_WINDOW` names the new window.
     fn set_focus(&mut self, id: Option<WindowId>) {
         let previous = self.focus;
         self.focus = id;
+        let time = match self.event_time {
+            x11rb::CURRENT_TIME => self.server_time(),
+            time => time,
+        };
+        // X timestamps wrap; the later of two is the one less than half the range ahead.
+        let time = if self.focus_time != x11rb::CURRENT_TIME
+            && self.focus_time.wrapping_sub(time).cast_signed() > 0
+        {
+            self.focus_time
+        } else {
+            time
+        };
+        self.focus_time = time;
         match id.and_then(|id| self.by_id.get(&id).copied()) {
             Some(window) => {
                 let take_focus = self
                     .clients
                     .get(&window)
                     .is_some_and(|c| c.protocols.contains(&self.atoms.WM_TAKE_FOCUS));
-                let _ = self
-                    .conn
-                    .set_input_focus(InputFocus::PARENT, window, self.last_time);
+                let _ = self.conn.set_input_focus(InputFocus::PARENT, window, time);
                 if take_focus {
-                    self.props()
-                        .send_protocol(window, self.atoms.WM_TAKE_FOCUS, self.last_time);
+                    self.props().send_protocol(window, self.atoms.WM_TAKE_FOCUS, time);
                 }
                 self.props().set32(
                     self.root,
@@ -1898,7 +1964,7 @@ impl Manager {
             None => {
                 let _ = self
                     .conn
-                    .set_input_focus(InputFocus::POINTER_ROOT, self.root, self.last_time);
+                    .set_input_focus(InputFocus::POINTER_ROOT, self.root, time);
                 self.props()
                     .set32(self.root, self.atoms._NET_ACTIVE_WINDOW, AtomEnum::WINDOW, &[0]);
             }
@@ -2004,6 +2070,18 @@ impl Manager {
     // ---- events ----------------------------------------------------------------------------------
 
     fn handle(&mut self, event: XEvent) {
+        self.event_time = match &event {
+            XEvent::ButtonPress(e) | XEvent::ButtonRelease(e) => e.time,
+            XEvent::MotionNotify(e) => e.time,
+            XEvent::EnterNotify(e) | XEvent::LeaveNotify(e) => e.time,
+            XEvent::KeyPress(e) | XEvent::KeyRelease(e) => e.time,
+            _ => x11rb::CURRENT_TIME,
+        };
+        self.handle_event(event);
+        self.event_time = x11rb::CURRENT_TIME;
+    }
+
+    fn handle_event(&mut self, event: XEvent) {
         match event {
             XEvent::MapRequest(e) => {
                 if self.clients.contains_key(&e.window) {
