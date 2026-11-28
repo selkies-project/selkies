@@ -431,9 +431,9 @@ imports each dmabuf in place through the same `encode_dmabuf` the Wayland zero-c
 the general path otherwise, which reads the screen in place where the server shares its framebuffer
 (`x11/framebuffer.rs`: the images' Xvfb holding the screen in system memory offers SELKIES-FRAMEBUFFER, a
 read-only memfd of the screen, a watch of the tiles drawn into it, and an eventfd, so a frame copies only
-the tiles its pool surface misses, or for an 8-bit 4:2:0 x264 or libvpx session with no overlay drawn converts
+the tiles its pool surface misses, or for an 8-bit 4:2:0 x264, libvpx, or SVT-AV1 session with no overlay drawn converts
 the rows of them straight into the surface's planes in the session's layout (`HostPlanes`: NV12, which x264
-encodes in place, or the planes libvpx copies in; `FramebufferGrab::convert`), waits on no request, and is decided on those tiles and the overlays drawn onto it
+encodes in place, or the planes libvpx and SVT-AV1 copy in; `FramebufferGrab::convert`), waits on no request, and is decided on those tiles and the overlays drawn onto it
 with no content hash, `X11Pipeline::process_reported`) and through XShm and XDamage on every other
 server. Each zero-copy backend is declined -- with one line saying why --
 for a codec its engine does not serve, software encoding, a server or device that does not qualify

@@ -2190,7 +2190,7 @@ impl X11Pipeline {
     /// [`Self::process_reported`] for a frame its capture already converted to the picture the
     /// session encodes (`planes`, in [`Self::host_planes`]' layout); `argb` is left unread. An
     /// x264 session reads the picture through the next frame's encode ([`Self::held_input`]);
-    /// libvpx copies it in as it encodes.
+    /// libvpx and SVT-AV1 copy it in as they encode.
     pub fn process_reported_planes(
         &mut self,
         argb: &[u8],
@@ -2215,8 +2215,8 @@ impl X11Pipeline {
 
     /// The 8-bit 4:2:0 picture a capture may convert for this pipeline itself, in the layout its
     /// session encodes: NV12 laid out for x264 (`Nv12Planes`) for the x264 session of the CPU
-    /// path, the planes libvpx copies in for a libvpx session (`FrameEncoder::host_planes`),
-    /// and none for any other.
+    /// path, the planes libvpx and SVT-AV1 copy in for their sessions
+    /// (`FrameEncoder::host_planes`), and none for any other.
     pub fn host_planes(&self) -> Option<PlaneLayout> {
         match &self.hw {
             Some(enc) => enc.host_planes(),
