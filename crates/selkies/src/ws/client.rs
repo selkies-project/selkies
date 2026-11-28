@@ -659,7 +659,7 @@ impl Client {
     /// over: whether the writer paced the path within `span` seconds, and whether the path
     /// has room for the frame now (`Flight::would_clear`).
     pub fn bulk_pacing(&self, span: f64, len: usize) -> (bool, bool) {
-        let flight = self.flight.lock();
+        let mut flight = self.flight.lock();
         let at = now();
         (flight.paced_within(at, span), flight.would_clear(at, len))
     }

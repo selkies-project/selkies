@@ -64,8 +64,9 @@
 //!   delivered when it was last paced, while it has shown no more since: a stream cut to
 //!   the rate of a narrowed path keeps its pace behind a queue of its own, a key frame's,
 //!   which is no longer way round;
-//! - with a bulk frame that asks after none did for `FLIGHT_RATE_WINDOW_S` and finds none in
-//!   flight (the stream had stopped);
+//! - with a bulk frame that asks after none did for `FLIGHT_RATE_WINDOW_S`, nor was refused
+//!   room (`would_clear`), and finds none in flight (the stream had stopped): frames their
+//!   sender leaves out are a stream that runs, behind a frame still crossing;
 //! - after `FLIGHT_PACED_MAX_S` on end, the least round trip of the stretch becoming the
 //!   floor;
 //! - once the page's last stamp is `FLIGHT_DISTRUST_S` old.
@@ -227,6 +228,8 @@ pub struct Flight {
     /// When a bulk frame last asked to go, and the bound it asked under.
     asked_at: f64,
     bound: f64,
+    /// When a sender was last told the paced path had no room for a bulk frame.
+    refused_at: f64,
     /// The arrivals the page told of: of each stamp, the last frame its count passed.
     arrivals: VecDeque<Arrival>,
     /// Delivery rates the arrivals showed, in bytes a second, with when.
@@ -603,7 +606,7 @@ impl Flight {
     /// waiting behind it with its sender, which only a paced path's answer turns on. The
     /// lateness is the page's word (`note_stamp`): with no stamp to say, every frame goes.
     pub fn clear(&mut self, now: f64, bound: f64, more: bool) -> bool {
-        let idle = now - self.asked_at > FLIGHT_RATE_WINDOW_S;
+        let idle = now - self.asked_at.max(self.refused_at) > FLIGHT_RATE_WINDOW_S;
         self.asked_at = now;
         self.bound = bound;
         if !self.trusted {
@@ -690,14 +693,19 @@ impl Flight {
     /// answer, with the frame itself counted in what must fit. A frame the writer already
     /// holds goes behind what fits, whatever its size; one that is yet to be handed over,
     /// a key frame as often as not where the encoder predicts no further back, goes when
-    /// the path holds it on time too.
-    pub fn would_clear(&self, now: f64, len: usize) -> bool {
-        !self.trusted
+    /// the path holds it on time too. A frame refused asks as one handed over does: the
+    /// stream runs, though no frame of it reaches the writer while one crosses.
+    pub fn would_clear(&mut self, now: f64, len: usize) -> bool {
+        let room = !self.trusted
             || !self.paced
             || self.mark(now).is_none()
             || self.delivered >= self.bulk_written
             || self.out.is_empty()
-            || self.fits(now, len)
+            || self.fits(now, len);
+        if !room {
+            self.refused_at = now;
+        }
+        room
     }
 
     /// What a round trip may run past the floor and the bound on this path without being
@@ -1399,6 +1407,65 @@ mod tests {
         assert!(
             paced[2] < 0.5 && gone[2] < 20 && sent[2] > 280,
             "and wide again it takes them all: {paced:?} {gone:?} {sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_paced_path_its_sender_leaves_frames_out_of_stays_paced_as_it_drains() {
+        // A path narrowed to 187.5 kB a second is paced, its sender (`ws::relay`) leaving
+        // out the frames it has no room for. A key frame the writer held goes, two thirds of
+        // a second of the path, and every frame that comes while it crosses is left out,
+        // none asking the writer to go. The first that finds it crossed, those left out
+        // behind it, finds the path as narrow as it was: it stays paced, and what stands
+        // in it is the bound and a frame at the most.
+        const FRAME: usize = 12_800;
+        const KEY: usize = 125_000;
+        const TOLD: f64 = 0.25;
+        let mut flight = Flight::default();
+        let mut path = Path::new(2_500_000.0, 0.02);
+        let (mut due, mut now) = (10.0, 10.0);
+        let mut left_out = f64::NEG_INFINITY;
+        let mut holding: Option<usize> = None;
+        let mut key = true;
+        let (mut unpaced, mut worst) = (false, 0.0f64);
+        while now < 18.0 {
+            path.rate = if now < 12.0 { 2_500_000.0 } else { 187_500.0 };
+            path.deliver(&mut flight, now);
+            let more = now - left_out <= TOLD;
+            if let Some(len) = holding
+                && flight.clear(now, FLIGHT_LATE_S, more)
+            {
+                path.write(&mut flight, len, now, true);
+                holding = None;
+            }
+            if now >= due {
+                due += 1.0 / 60.0;
+                if key && now >= 14.0 && holding.is_none() {
+                    key = false;
+                    holding = Some(KEY);
+                } else if holding.is_some() || (flight.paced() && !flight.would_clear(now, FRAME)) {
+                    left_out = now;
+                } else if flight.clear(now, FLIGHT_LATE_S, more) {
+                    path.write(&mut flight, FRAME, now, true);
+                } else {
+                    holding = Some(FRAME);
+                }
+            }
+            if ((now * 1000.0).round() as u64).is_multiple_of(10) {
+                path.write(&mut flight, 160, now, false);
+            }
+            if now > 13.0 && !flight.paced() {
+                unpaced = true;
+            }
+            if now > 15.5 {
+                worst = worst.max(path.free_at - now);
+            }
+            now += 0.001;
+        }
+        assert!(!unpaced, "paced through the narrow stretch");
+        assert!(
+            worst < FLIGHT_LATE_S + 1.5 * FRAME as f64 / 187_500.0,
+            "the path holds the bound and a frame at the most: {worst}"
         );
     }
 
