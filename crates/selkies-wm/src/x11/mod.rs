@@ -1300,12 +1300,13 @@ impl Manager {
         let viewable = attributes.map_state == xproto::MapState::VIEWABLE;
         let id = self.next_id;
         self.next_id += 1;
-        let rect = self.to_logical(Rect::new(
+        let pixels = Rect::new(
             i32::from(geometry.x),
             i32::from(geometry.y),
             i32::from(geometry.width),
             i32::from(geometry.height),
-        ));
+        );
+        let rect = self.to_logical(pixels);
         let props = self.props();
         let parent = props.transient_for(window).and_then(|p| self.id_of(p));
         let pointer = self
@@ -1326,13 +1327,9 @@ impl Manager {
         let protocols = props.protocols(window);
         let strut = props.strut(window);
         let background = self.conn.setup().roots[self.screen].black_pixel;
-        let Ok(frame) = FrameWindow::create(
-            &self.conn,
-            &self.visual,
-            self.to_pixels(rect),
-            Extents::default(),
-            background,
-        ) else {
+        // Shape detection compares against the client's current pixel size before its first resize.
+        let Ok(frame) = FrameWindow::create(&self.conn, &self.visual, pixels, Extents::default(), background)
+        else {
             return;
         };
         self.stack_new_frame(frame.window);
