@@ -61,6 +61,26 @@ fn manual_size_tool(_prog: &str, args: &[String]) -> i32 {
     0
 }
 
+/// `selkies start-framerate [server arguments]`: the frame rate the stream starts at, resolved
+/// as `manual-size` resolves its size, or nothing where none is set or it is zero; an image
+/// whose X server has a refresh rate of its own starts it at this one.
+fn start_framerate_tool(_prog: &str, args: &[String]) -> i32 {
+    let resolved = Settings::parse(args, &|name| std::env::var(name).ok());
+    if let Some(rate) = start_framerate(&resolved) {
+        println!("{rate}");
+    }
+    0
+}
+
+/// The frame rate `settings` names for the stream to start at, in whole frames a second.
+fn start_framerate(settings: &Settings) -> Option<u32> {
+    let rate = settings
+        .range_default("framerate")
+        .filter(|_| settings.was_provided("framerate"))?
+        .as_f64();
+    (rate >= 1.0).then(|| rate.round() as u32)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
@@ -87,6 +107,7 @@ fn main() -> ExitCode {
     selkies::commands::install_tool("gpu-probe", gpu_probe_tool);
     selkies::commands::install_tool("resize", resize_tool);
     selkies::commands::install_tool("manual-size", manual_size_tool);
+    selkies::commands::install_tool("start-framerate", start_framerate_tool);
     if let Some(status) = selkies::commands::run(&std::env::args().collect::<Vec<_>>()) {
         return ExitCode::from(status.clamp(0, 255) as u8);
     }
@@ -123,5 +144,29 @@ fn main() -> ExitCode {
             error!(target: "main", "Error in main: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_start_framerate_is_the_one_that_was_set() {
+        let of = |value: Option<&str>| {
+            let settings = Settings::parse(&[], &|name| {
+                value
+                    .filter(|_| name == "SELKIES_FRAMERATE")
+                    .map(str::to_owned)
+            });
+            start_framerate(&settings)
+        };
+        assert_eq!(of(None), None);
+        assert_eq!(of(Some("120")), Some(120));
+        assert_eq!(of(Some("30,8-240")), Some(30));
+        assert_eq!(of(Some("144-144")), Some(144));
+        let args = ["--framerate=90".to_string()];
+        let settings = Settings::parse(&args, &|_| None);
+        assert_eq!(start_framerate(&settings), Some(90));
     }
 }

@@ -46,6 +46,10 @@ pub const COMMANDS: &[Command] = &[
         summary: "print the WxH a manual resolution locks the stream to, given the server's arguments",
     },
     Command {
+        name: "start-framerate",
+        summary: "print the frame rate set for the stream to start at, given the server's arguments",
+    },
+    Command {
         name: "gpu-probe",
         summary: "report the GPU a session renders and encodes on",
     },
