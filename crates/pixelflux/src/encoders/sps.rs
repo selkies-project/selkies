@@ -774,17 +774,21 @@ mod dpb {
             })
         }
 
-        fn ue(&mut self) -> u32 {
+        fn ue(&mut self) -> Option<u32> {
             let mut zeros = 0;
             while self.bits(1) == 0 && zeros < 32 {
                 zeros += 1;
             }
-            (1 << zeros) - 1 + self.bits(zeros)
+            if zeros == 32 {
+                return None;
+            }
+            Some((1 << zeros) - 1 + self.bits(zeros))
         }
 
-        fn se(&mut self) -> i32 {
-            let k = self.ue() as i32;
-            if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) }
+        fn se(&mut self) -> Option<i32> {
+            let k = i64::from(self.ue()?);
+            let value = if k % 2 == 1 { (k + 1) / 2 } else { -k / 2 };
+            i32::try_from(value).ok()
         }
     }
 
@@ -808,18 +812,18 @@ mod dpb {
         };
         let profile = r.bits(8);
         r.bits(16);
-        r.ue();
+        r.ue()?;
         let mut chroma = 1;
         if matches!(
             profile,
             100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
         ) {
-            chroma = r.ue();
+            chroma = r.ue()?;
             if chroma == 3 {
                 r.bits(1);
             }
-            r.ue();
-            r.ue();
+            r.ue()?;
+            r.ue()?;
             r.bits(1);
             if r.bits(1) == 1 {
                 for list in 0..(if chroma == 3 { 12 } else { 8 }) {
@@ -827,7 +831,8 @@ mod dpb {
                         let (mut last, mut next) = (8i32, 8i32);
                         for _ in 0..(if list < 6 { 16 } else { 64 }) {
                             if next != 0 {
-                                next = (last + r.se()).rem_euclid(256);
+                                let delta = i64::from(last) + i64::from(r.se()?);
+                                next = i32::try_from(delta.rem_euclid(256)).ok()?;
                             }
                             if next != 0 {
                                 last = next;
@@ -837,22 +842,23 @@ mod dpb {
                 }
             }
         }
-        let log2_max_frame_num = r.ue() + 4;
-        match r.ue() {
+        // H.264 allows at most 16 frame-number bits.
+        let log2_max_frame_num = r.ue()?.checked_add(4).filter(|log2| *log2 <= 16)?;
+        match r.ue()? {
             0 => {
-                r.ue();
+                r.ue()?;
             }
             1 => {
                 r.bits(1);
-                r.se();
-                r.se();
-                for _ in 0..r.ue() {
-                    r.se();
+                r.se()?;
+                r.se()?;
+                for _ in 0..r.ue()? {
+                    r.se()?;
                 }
             }
             _ => {}
         }
-        Some((log2_max_frame_num, r.ue(), chroma))
+        Some((log2_max_frame_num, r.ue()?, chroma))
     }
 
     /// How many values `frame_num` takes before it wraps, from the first SPS of an Annex-B
@@ -871,6 +877,18 @@ mod dpb {
     #[cfg(test)]
     pub fn h264_chroma_format_idc(stream: &[u8]) -> Option<u32> {
         h264_sps(stream).map(|(_, _, chroma)| chroma)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_overlong_exp_golomb_prefix_is_rejected() {
+            let mut stream = vec![0, 0, 0, 1, 0x67, 0x2c];
+            stream.extend_from_slice(&crate::encoders::sps::fixtures::VCE_SPS[1..]);
+            assert_eq!(h264_frame_num_range(&stream), None);
+        }
     }
 }
 
