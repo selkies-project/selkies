@@ -48,7 +48,7 @@ pub(crate) fn red_blocks(payload: &[u8], primary_ts: i64) -> Option<(Blocks, usi
             return None;
         }
         if lens[k] > 0 {
-            frames[nf] = (primary_ts - offs[k], i, lens[k]);
+            frames[nf] = (primary_ts.wrapping_sub(offs[k]), i, lens[k]);
             nf += 1;
         }
         i += lens[k];
@@ -83,6 +83,17 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(blocks[0], (10_000 - 960, 5, 3));
         assert_eq!(blocks[1], (10_000, 8, 2));
+    }
+
+    #[test]
+    fn timestamps_wrap_at_the_signed_boundary() {
+        let mut p = header(960, 1).to_vec();
+        p.push(111);
+        p.extend_from_slice(&[7, 9]);
+        let (blocks, n) = red_blocks(&p, i64::MIN).expect("a boundary timestamp");
+        assert_eq!(n, 2);
+        assert_eq!(blocks[0].0, i64::MIN.wrapping_sub(960));
+        assert_eq!(blocks[1].0, i64::MIN);
     }
 
     #[test]
