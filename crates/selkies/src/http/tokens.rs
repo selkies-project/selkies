@@ -281,12 +281,8 @@ impl TokenTable {
             log::info!(target: "ws", "Configuration gate is now open. WebSocket server will accept connections.");
         }
         let hooks: Vec<Arc<dyn ReconcileHook>> = self.0.hooks.lock().clone();
-        if !hooks.is_empty() {
-            tokio::spawn(async move {
-                for hook in hooks {
-                    hook.reconcile().await;
-                }
-            });
+        for hook in hooks {
+            tokio::spawn(async move { hook.reconcile().await });
         }
     }
 
