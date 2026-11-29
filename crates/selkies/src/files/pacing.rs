@@ -868,6 +868,8 @@ struct PacerState {
     drained: f64,
     drains: VecDeque<(f64, f64)>,
     used_bps: Option<f64>,
+    /// `used_bps` at the verdict before.
+    last_used_bps: Option<f64>,
     /// Whether the transfers paused for longer than that window since the last reading: they
     /// have not shown the allowance filled, whatever they showed before the pause.
     paused: bool,
@@ -908,6 +910,7 @@ impl TransferPacer {
     /// it within a quarter of that rate.
     const USED_SECONDS: f64 = 0.25;
     const FILLED: f64 = 0.8;
+    const CLIMBING: f64 = 1.1;
     /// The queue an allowance at the path's rate stands, in microseconds: the chunk budget
     /// its window and its bursts carry over the round trip ([`TRANSFER_CHUNK_DELAY_BUDGET`]).
     /// An unfilled allowance with a deeper one behind a clear verdict is over the path's rate,
@@ -940,6 +943,7 @@ impl TransferPacer {
                 drained: 0.0,
                 drains: VecDeque::new(),
                 used_bps: None,
+                last_used_bps: None,
                 paused: false,
             }),
         }
@@ -1144,7 +1148,10 @@ impl TransferPacer {
     /// fifths where the round trip stands more than [`TransferPacer::STANDING_US`] over its
     /// floor, and ends slow start: the path holds them under the allowance, and the excess
     /// stands in it under what a verdict cuts for, 22.6 kB behind a 6 Mbit/s uplink where slow
-    /// start left 16.8 Mbit/s. With less standing it is the sender that fell short, as in a
+    /// start left 16.8 Mbit/s. A reading more than [`TransferPacer::CLIMBING`] times the
+    /// verdict before's is of transfers still filling the last doubling, not of what the path
+    /// carries, and the allowance holds until it levels off: brought down on one, the first
+    /// cut after starts that much lower. With less standing it is the sender that fell short, as in a
     /// transfer's first moments, and the allowance holds.
     ///
     /// `share_bps` is what a congested verdict takes the allowance to, where there is one
@@ -1160,6 +1167,8 @@ impl TransferPacer {
         share_bps: Option<f64>,
     ) {
         let mut s = self.inner.lock();
+        let used = s.used_bps;
+        let last_used = std::mem::replace(&mut s.last_used_bps, used);
         if congested {
             s.slow_start = false;
             let now = monotonic();
@@ -1233,7 +1242,8 @@ impl TransferPacer {
             return;
         }
         if let Some(used) = s.used_bps.filter(|used| *used < Self::FILLED * s.rate_bps) {
-            if inflation_us.is_some_and(|i| i > Self::STANDING_US) {
+            let level = last_used.is_some_and(|last| used <= last * Self::CLIMBING);
+            if level && inflation_us.is_some_and(|i| i > Self::STANDING_US) {
                 s.rate_bps = (used / Self::FILLED).max(Self::RATE_FLOOR);
                 s.slow_start = false;
             }
@@ -1700,6 +1710,25 @@ mod tests {
             pacer.gauge_backoff(false, true, 0.65, DEFAULT_STEP, inflation);
             assert_eq!(pacer.rate_bps(), 2_000_000.0, "{inflation:?}");
         }
+    }
+
+    #[test]
+    fn an_allowance_transfers_are_still_climbing_into_is_not_brought_down() {
+        // A 100 Mbit/s uplink's slow start: the last doubling's reading half again over the
+        // one before, the hop's queue just forming behind it.
+        let pacer = TransferPacer::adaptive();
+        set_rate(&pacer, 33_500_000.0);
+        pacer.inner.lock().slow_start = true;
+        set_used(&pacer, 15_100_000.0);
+        pacer.gauge_backoff(false, true, 0.65, DEFAULT_STEP, Some(0));
+        set_used(&pacer, 23_700_000.0);
+        pacer.gauge_backoff(false, true, 0.65, DEFAULT_STEP, Some(20_000));
+        assert_eq!(pacer.rate_bps(), 33_500_000.0);
+        assert!(pacer.inner.lock().slow_start);
+        // Level at the next verdict, it is what the path carries.
+        pacer.gauge_backoff(false, true, 0.65, DEFAULT_STEP, Some(20_000));
+        assert!((pacer.rate_bps() - 23_700_000.0 / 0.8).abs() < 1.0);
+        assert!(!pacer.inner.lock().slow_start);
     }
 
     #[tokio::test]
