@@ -90,6 +90,7 @@ fn xvfb() -> (Xvfb, String) {
                 "-screen",
                 "0",
                 &format!("{WIDTH}x{HEIGHT}x24"),
+                "-noreset",
                 "-nolisten",
                 "tcp",
             ])
@@ -340,10 +341,9 @@ impl Client {
     }
 }
 
-#[test]
-fn a_window_made_active_holds_the_input_focus() {
-    let (_server, display) = xvfb();
-    let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(&display))));
+/// Start a manager on the test display after its root resources have been set.
+fn start_manager(display: &str, client: &Client) -> selkies_wm::x11::ManagerHandle {
+    let env = Arc::new(Mutex::new(SessionEnv::new(None, Some(display))));
     let control = SessionControl::new(SessionPolicy {
         desktop: false,
         locked: true,
@@ -354,13 +354,20 @@ fn a_window_made_active_holds_the_input_focus() {
         shell: String::new(),
         wm: Policy::default(),
     });
-    let manager = selkies_wm::x11::spawn(&display, env, control).expect("the manager starts");
-    let client = Client::connect(&display);
+    let manager = selkies_wm::x11::spawn(display, env, control).expect("the manager starts");
     let check = client.atoms._NET_SUPPORTING_WM_CHECK;
     assert!(
         client.until(Duration::from_secs(10), |c| c.root_window(check).is_some()),
         "the manager never named its check window"
     );
+    manager
+}
+
+#[test]
+fn a_window_made_active_holds_the_input_focus() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
     // Nothing has moved the pointer, which stands at the screen's middle, where the first
     // window maps.
     let first = client.map("first", WIDTH - 40, HEIGHT - 80);
@@ -413,5 +420,52 @@ fn a_window_made_active_holds_the_input_focus() {
     );
     client.holds_focus(first, "the first window, clicked behind a mapping");
     assert_ne!(client.input_focus(), third);
+    manager.stop();
+}
+
+/// A window mapped with an odd pixel height at scale two accepts pointer input below
+/// its original size after it grows.
+#[test]
+fn the_frame_accepts_pointer_input_in_the_grown_client_area() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    client
+        .conn
+        .change_property8(
+            PropMode::REPLACE,
+            client.root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            b"Xft.dpi: 168\n",
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    let manager = start_manager(&display, &client);
+    let popup = client.map("popup", 490, 215);
+    client.holds_focus(popup, "the popup");
+    client
+        .conn
+        .configure_window(popup, &xproto::ConfigureWindowAux::new().height(492))
+        .unwrap();
+    assert!(client.until(Duration::from_secs(3), |c| {
+        c.conn.get_geometry(popup).unwrap().reply().unwrap().height == 492
+    }));
+    client
+        .conn
+        .warp_pointer(x11rb::NONE, popup, 0, 0, 0, 0, 200, 320)
+        .unwrap();
+    let frame = client.conn.query_tree(popup).unwrap().reply().unwrap().parent;
+    assert!(
+        client.until(Duration::from_secs(2), |c| c
+            .conn
+            .query_pointer(c.root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .child
+            == frame),
+        "clicks in the grown area pass through the frame"
+    );
     manager.stop();
 }
