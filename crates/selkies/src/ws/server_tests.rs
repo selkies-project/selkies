@@ -1415,6 +1415,41 @@ async fn an_owner_gone_for_good_promotes_the_page_beside_it() {
 }
 
 #[tokio::test]
+async fn a_revoked_page_is_heard_no_more_though_its_socket_stays_open() {
+    let rig = Rig::new();
+    let entry = |role: &str| TokenEntry {
+        role: role.into(),
+        slot: Json::Null,
+    };
+    *rig.tokens.table.lock() = Some(vec![
+        ("gone".into(), entry("controller")),
+        ("demoted".into(), entry("controller")),
+        ("watching".into(), entry("guest")),
+    ]);
+    let mut pages = Vec::new();
+    for token in ["gone", "demoted", "watching"] {
+        rig.service.st.lock().last_connections.clear();
+        pages.push(rig.connect(token, "", None).await.unwrap());
+    }
+    *rig.tokens.table.lock() = Some(vec![
+        ("demoted".into(), entry("viewer")),
+        ("watching".into(), entry("guest")),
+    ]);
+    rig.service.reconcile_clients().await;
+    assert!(
+        !pages[2].client().revoked(),
+        "a role that reads as a viewer's is unchanged"
+    );
+    rig.input.messages.lock().clear();
+    for page in &mut pages[..2] {
+        page.say("kd,97").await;
+        let _ = page.conn.handle_binary(gzip_frame(b"kd,98")).await;
+        assert_eq!(page.client().close_code(), Some(4002));
+    }
+    assert!(rig.input.messages.lock().is_empty());
+}
+
+#[tokio::test]
 async fn a_token_table_change_reaches_live_sockets() {
     let rig = Rig::new();
     let table = |entries: Vec<(&str, TokenEntry)>| {

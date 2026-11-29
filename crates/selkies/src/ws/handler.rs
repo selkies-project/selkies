@@ -235,6 +235,7 @@ async fn run_socket(
         let mut last_heard = now();
         let mut ping_out: Option<f64> = None;
         let mut beat = tokio::time::interval(Duration::from_secs_f64(1.0));
+        let mut revoked_at: Option<f64> = None;
         loop {
             let message = tokio::select! {
                 message = stream.next() => message,
@@ -248,6 +249,14 @@ async fn run_socket(
                 _ = beat.tick() => {
                     client.keep_transfer_floor();
                     let at = now();
+                    // Time for its close frame to arrive; one that leaves it unanswered would
+                    // keep its display and slots.
+                    if client.revoked()
+                        && at - *revoked_at.get_or_insert(at) >= BOUNDED_SEND_SECONDS
+                    {
+                        client.abort();
+                        break;
+                    }
                     if ping_out.is_some_and(|sent| at - sent >= HEARTBEAT_ANSWER_S && last_heard < sent) {
                         client.set_closed(Some(1006));
                         client.abort();
@@ -524,6 +533,9 @@ impl Connection {
     /// One binary frame, typed by its first byte. A `0x05` is gzip-wrapped control text inflated
     /// into a text message, so the dispatch, permission checks included, sees it as such.
     pub(crate) async fn handle_binary(&mut self, data: Bytes) -> Flow {
+        if self.client.revoked() {
+            return Flow::Continue(());
+        }
         let Some(opcode) = data.first().copied() else {
             return Flow::Continue(());
         };
@@ -589,6 +601,9 @@ impl Connection {
 
     /// One text message, in the dispatch order the module docs give.
     pub(crate) async fn handle_text(&mut self, message: &str) -> Flow {
+        if self.client.revoked() {
+            return Flow::Continue(());
+        }
         if message == "_gz,1" {
             // Echoed so the client gzips its own large sends too.
             self.client.set_gz();

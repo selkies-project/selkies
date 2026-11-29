@@ -333,6 +333,8 @@ pub struct Client {
     tx: mpsc::UnboundedSender<Outgoing>,
     queued: AtomicUsize,
     closed: AtomicBool,
+    /// Its token lost the role it connected with; see [`Client::revoke`].
+    revoked: AtomicBool,
     aborted: AtomicBool,
     abort_tx: watch::Sender<bool>,
     close_code: Mutex<Option<u16>>,
@@ -406,6 +408,7 @@ impl Client {
             tx,
             queued: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             abort_tx,
             close_code: Mutex::new(None),
@@ -464,6 +467,17 @@ impl Client {
     /// When the page last sent anything.
     pub fn heard_at(&self) -> f64 {
         f64::from_bits(self.heard_at.load(Ordering::Relaxed))
+    }
+
+    /// Drop everything the page sends from here on. Its close frame waits behind what is queued,
+    /// and a page may leave it unanswered; neither keeps the page's access open.
+    pub fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    /// Whether the page's messages are dropped.
+    pub fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
     }
 
     /// Whether the socket is closed, closing, or aborted.
@@ -1051,7 +1065,8 @@ pub async fn run_writer<S>(
             let _ = done.send(Err(SendError::Closed));
         }
     }
-    let _ = sink.close().await;
+    // The close waits for the peer's own, which it may never send.
+    let _ = tokio::time::timeout(Duration::from_secs_f64(SEND_STALL_SECONDS), sink.close()).await;
 }
 
 /// Send one text to one client: gzipped

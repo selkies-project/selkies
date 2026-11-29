@@ -2023,8 +2023,25 @@ impl WsService {
     /// vanished or whose role changed is closed 4002, a slot-only change is pushed as
     /// `ROLE_UPDATE` with the lost slots released, and every surviving tokened socket is
     /// re-sent `MK_ACCESS`, with a cursor for the holder.
+    ///
+    /// Every socket to be closed is marked revoked before the first one is waited on, so what
+    /// its page still sends is dropped however long another socket's close takes.
     pub async fn reconcile_clients(&self) {
-        for client in self.clients() {
+        let clients = self.clients();
+        for client in &clients {
+            let perms = client.perms();
+            let Some(token) = perms.token.as_deref() else {
+                continue;
+            };
+            let holds_role =
+                self.deps.tokens.lookup(token).is_some_and(|entry| {
+                    (entry.role == "controller") == (perms.role == "controller")
+                });
+            if !holds_role {
+                client.revoke();
+            }
+        }
+        for client in clients {
             if client.closed() {
                 continue;
             }

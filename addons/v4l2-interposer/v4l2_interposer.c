@@ -85,6 +85,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
+#include <poll.h>
 
 /* Only glibc has separate large-file entry points. musl's off_t is always
  * 64-bit and its headers alias the names, so defining the *64 variants there
@@ -2085,10 +2086,13 @@ static void fill_pix_format(wc_handle_t *h, struct v4l2_pix_format *pix) {
     pix->colorspace = is_compressed_fourcc(h->cfg.fourcc) ? V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_SMPTE170M;
 }
 
+/* How often a DQBUF waiting on a silent source looks for a STREAMOFF or close. */
+#define DQBUF_RECHECK_MS 100
+
 /* Self-locking: the blocking doorbell wait must not hold handles_mutex, or a
  * concurrent STREAMOFF/close on another thread (the usual way to interrupt a
  * blocked DQBUF) would deadlock. State is inspected and mutated under the lock;
- * the lock is dropped for the recv() wait and the handle re-looked-up after. */
+ * the lock is dropped for the bounded poll() wait and the handle re-looked-up after. */
 static int handle_dqbuf(int fd, struct v4l2_buffer *b) {
     for (;;) {
         pthread_mutex_lock(&handles_mutex);
@@ -2156,15 +2160,12 @@ static int handle_dqbuf(int fd, struct v4l2_buffer *b) {
             errno = EAGAIN;
             return -1;
         }
-        unsigned char tmp[64];
-        ssize_t got = recv(sockfd, tmp, sizeof(tmp), 0);
-        if (got <= 0) {
-            if (got < 0 && errno == EINTR) {
-                continue;
-            }
-            if (got == 0) {
-                errno = ENODEV;
-            }
+        struct pollfd wait = { .fd = sockfd, .events = POLLIN };
+        if (poll(&wait, 1, DQBUF_RECHECK_MS) < 0 && errno != EINTR) {
+            return -1;
+        }
+        if ((wait.revents & POLLERR) && !(wait.revents & POLLIN)) {
+            errno = EIO;
             return -1;
         }
     }
