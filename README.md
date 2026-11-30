@@ -41,14 +41,4 @@ Other ways to run it:
 
 **[Read the Documentation](https://docs.selkies.io/) for the rest.** The [Settings Reference](https://docs.selkies.io/settings) lists every current setting. [Licensing](https://docs.selkies.io/licensing) inventories the third-party components of an installation, with their licenses and where the GPL pieces come from.
 
-Security scanning is provided by [Snyk](https://snyk.io/?utm_source=open-source&utm_medium=pg-ptr&utm_campaign=ref-2501-osp&utm_content=pg-cta). This project is fuzz-tested by Google's [OSS-Fuzz](https://github.com/google/oss-fuzz). This project is tested with BrowserStack. Automated reviews are provided by [Pullfrog](https://pullfrog.com). Internal resources [Powered by DartNode](https://dartnode.com "Powered by DartNode - Free VPS for Open Source").
-
-## Sponsors
-
-<a href="https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=selkies-project">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://codspeed.io/codspeed-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="https://codspeed.io/codspeed-logo-light.svg">
-    <img alt="CodSpeed logo" src="https://codspeed.io/codspeed-logo-light.svg" width="400">
-  </picture>
-</a>
+Security scanning is provided by [Snyk](https://snyk.io/?utm_source=open-source&utm_medium=pg-ptr&utm_campaign=ref-2501-osp&utm_content=pg-cta). This project is fuzz-tested by Google's [OSS-Fuzz](https://github.com/google/oss-fuzz). This project is tested with BrowserStack. Continuous benchmarking is sponsored by <a href="https://codspeed.io/?utm_source=oss-sponsorship&utm_medium=selkies-project"><picture><source media="(prefers-color-scheme: dark)" srcset="https://codspeed.io/codspeed-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="https://codspeed.io/codspeed-logo-light.svg"><img alt="CodSpeed logo" src="https://codspeed.io/codspeed-logo-light.svg" width="100" align="middle"></picture></a>. Automated reviews are provided by [Pullfrog](https://pullfrog.com). Internal resources [Powered by DartNode](https://dartnode.com "Powered by DartNode - Free VPS for Open Source").
