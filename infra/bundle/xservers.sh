@@ -255,6 +255,16 @@ Libs.private: -ldl -lpthread
 Cflags: -I\${includedir}
 EOF
 
+# EGL for its version and headers alone: the servers reach it through libepoxy
+# too, and the private requirements of a distribution's egl.pc would put its
+# static X libraries on their link line.
+egl_version="$(PKG_CONFIG_PATH='' pkg-config --modversion egl 2> /dev/null || echo 1.5)"
+cat > "${DEPS}/lib/pkgconfig/egl.pc" <<EOF
+Name: egl
+Description: EGL through libepoxy
+Version: ${egl_version}
+EOF
+
 # libglvnd's EGL and GL front ends, reading the vendor files the host's drivers
 # install under /etc and /usr/share, each finding the others beside it
 mkdir -p "${TREE}/lib/selkies"
