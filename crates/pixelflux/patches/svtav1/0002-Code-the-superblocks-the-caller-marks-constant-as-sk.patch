@@ -17,6 +17,10 @@ under a constant rate, is left to it: that path refreshes a still picture at a f
 which a map would hold at its old one and let the rate control's quantizer fall until a frame
 coded whole came out at many times the budget.
 
+So is a superblock the picture's edge cuts: where the picture ends at or before its middle, the
+format has no 64x64 block for it and the light path, held to 64x64, coded nothing there, which
+left a stream a decoder refuses or a reference picture with a part never written.
+
 At a constant quantizer a still 1920x1080 frame took 1.08 ms on six logical processors where it
 took 1.70, and 1.13 on one where it took 2.00; at 2560x1600 1.88 against 2.86 and 2.90 against
 4.78; a 256x256 change beside marked blocks 3.28 against 3.88 and 3.70 against 4.83 at 1080p.
@@ -24,7 +28,7 @@ A still frame codes to 21 bytes where it coded to 22, a frame with the change to
 coded to 36199, and a frame of a scroll, which marks nothing, the same stream bit for bit.
 ---
  Source/API/EbSvtAv1.h                  |  6 +++++
- Source/Lib/Codec/enc_dec_process.c     | 20 +++++++++++++++-
+ Source/Lib/Codec/enc_dec_process.c     | 22 +++++++++++++++++-
  Source/Lib/Codec/md_process.h          |  3 +++
  Source/Lib/Codec/motion_estimation.c   | 13 +++++++----
  Source/Lib/Codec/pcs.c                 | 19 +++++++++++++++
@@ -32,7 +36,7 @@ coded to 36199, and a frame of a scroll, which marks nothing, the same stream bi
  Source/Lib/Codec/product_coding_loop.c | 18 +++++++++++----
  Source/Lib/Globals/enc_handle.c        | 32 +++++++++++++++++++++-----
  Source/Lib/Globals/enc_handle.h        |  3 +++
- 9 files changed, 104 insertions(+), 17 deletions(-)
+ 9 files changed, 106 insertions(+), 17 deletions(-)
 
 diff --git a/Source/API/EbSvtAv1.h b/Source/API/EbSvtAv1.h
 index 6f96676..fe1b468 100644
@@ -52,10 +56,10 @@ index 6f96676..fe1b468 100644
  
  typedef struct EbComponentType {
 diff --git a/Source/Lib/Codec/enc_dec_process.c b/Source/Lib/Codec/enc_dec_process.c
-index a94fea1..765612f 100644
+index a94fea1..ca224bf 100644
 --- a/Source/Lib/Codec/enc_dec_process.c
 +++ b/Source/Lib/Codec/enc_dec_process.c
-@@ -2949,6 +2949,19 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2949,6 +2949,21 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                                             (scs->super_block_size == 64 || ed_ctx->md_ctx->max_block_size == 64)) ||
                          (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_32x32 &&
                           ed_ctx->md_ctx->max_block_size == 32);
@@ -63,10 +67,12 @@ index a94fea1..765612f 100644
 +                    // skip, is the frame before's: the light PD1 path codes it as one 64x64 GLOBALMV
 +                    // skip with no partition pass, candidate search, or transform. A superblock the
 +                    // regular path codes (a cyclic-refresh or base-layer one) is left to it, since a
-+                    // picture coded whole at a finer quantizer there is what that path is for.
++                    // picture coded whole at a finer quantizer there is what that path is for. So is
++                    // one the picture's edge cuts, which may not be coded as one 64x64 block.
 +                    md_ctx->constant_sb = md_ctx->lpd1_ctrls.pd1_level > REGULAR_PD1 && pcs->slice_type != I_SLICE &&
 +                        !scs->allintra && md_ctx->hbd_md == 0 && md_ctx->disallow_4x4 &&
-+                        scs->super_block_size == 64 && pcs->ppcs->input_ptr->constant_blocks_skip &&
++                        scs->super_block_size == 64 && pcs->ppcs->b64_geom[sb_index].is_complete_b64 &&
++                        pcs->ppcs->input_ptr->constant_blocks_skip &&
 +                        svt_aom_constant_blocks_cover(pcs->ppcs, sb_origin_x, sb_origin_y, 64, 64);
 +                    if (md_ctx->constant_sb) {
 +                        skip_pd_pass_0          = true;
@@ -75,7 +81,7 @@ index a94fea1..765612f 100644
                      if (scs->allintra) {
                          pd0_detector_allintra(pcs, md_ctx);
                      } else {
-@@ -3027,7 +3040,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3027,7 +3042,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      ed_ctx->md_ctx->pd_pass = PD_PASS_1;
                      // This classifier is used for the case PD0 is bypassed and for pd0_level 2
                      // where the cnt_nz_coeff is not derived @ PD0
@@ -84,7 +90,7 @@ index a94fea1..765612f 100644
                          lpd1_detector_skip_pd0(pcs, md_ctx, pic_width_in_sb);
                      }
  
-@@ -3050,6 +3063,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3050,6 +3065,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      } else {
                          svt_aom_sig_deriv_enc_dec_default(pcs, ed_ctx->md_ctx);
                      }

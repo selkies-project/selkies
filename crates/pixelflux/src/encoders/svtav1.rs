@@ -36,9 +36,10 @@
 //! buffer last held the picture, into the buffers it codes from, bit for bit the stream of a
 //! whole copy (the copy of a still 1080p frame took 0.011 ms on the calling thread where it took
 //! 0.22, and at 2560x1600 0.025 where it took 0.52), and at a constant quantizer codes a 64x64
-//! superblock of them as a zero-motion skip with no motion search, partition pass, candidate
-//! search, or transform (a still 1080p frame took 1.08 ms on six logical processors where it
-//! took 1.70, and at 2560x1600 1.88 where it took 2.86). A constant rate takes the copy alone:
+//! superblock of them, where the picture's edge does not cut it, as a zero-motion skip with no
+//! motion search, partition pass, candidate search, or transform (a still 1080p frame took
+//! 1.08 ms on six logical processors where it took 1.70, and at 2560x1600 1.88 where it took
+//! 2.86). A constant rate takes the copy alone:
 //! its refresh of a still picture at a finer quantizer runs through the blocks a map would hold,
 //! and holding them let its quantizer fall until a frame coded whole came out at many times
 //! the budget. An SVT-AV1 a distribution packages copies every picture whole and analyses every
@@ -901,6 +902,90 @@ mod tests {
             distance < 0.5,
             "the pictures differ by {distance} luma levels on average"
         );
+    }
+
+    /// A still screen whose size cuts superblocks, then a change in the cut ones: the skip leaves
+    /// a superblock the picture's edge cuts to the mode decision, which codes it in blocks the
+    /// format has there. Every frame decodes, and the last picture's luma is as close to the one
+    /// coded without the map, over the rows the edge cuts, as two encodes of a page are.
+    #[test]
+    #[cfg(svtav1_constant_blocks_skip)]
+    fn constant_blocks_at_a_cut_edge_decode_to_the_picture() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        for (w, h) in [(160usize, 96usize), (1280, 720), (1440, 900), (1920, 1080)] {
+            let settings = CaptureSettings {
+                width: w as i32,
+                height: h as i32,
+                target_fps: 30.0,
+                codec: Codec::Av1,
+                video_crf: 25,
+                ..Default::default()
+            };
+            let mut bgra = vec![0u8; w * h * 4];
+            for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i % w, i / w);
+                let text = (x / 7 + y / 11) % 3 == 0 && x % 7 < 5 && y % 11 < 8;
+                px.copy_from_slice(if text {
+                    &[30, 60, 200, 255]
+                } else {
+                    &[225, 235, 215, 255]
+                });
+            }
+            let cols = w.div_ceil(16);
+            let mut plain = SvtAv1Encoder::new(&settings, false).expect("session");
+            let mut mapped = SvtAv1Encoder::new(&settings, false).expect("session");
+            let mut plain_dec = VideoDecoder::new(Codec::Av1).expect("decoder");
+            let mut mapped_dec = VideoDecoder::new(Codec::Av1).expect("decoder");
+            for n in 0..14u64 {
+                // Ten still frames, then a mark in the last rows that each frame redraws
+                let changes = n >= 10;
+                if changes {
+                    for y in h - 10..h - 2 {
+                        for x in 0..48 {
+                            let on = (x + y * 3 + n as usize) % 5 < 2;
+                            let at = (y * w + x) * 4;
+                            let mark = if on { [20, 20, 20] } else { [250, 200, 90] };
+                            bgra[at..at + 3].copy_from_slice(&mark);
+                        }
+                    }
+                }
+                let constant: Vec<bool> = (0..h.div_ceil(16))
+                    .flat_map(|by| (0..cols).map(move |bx| (bx, by)))
+                    .map(|(bx, by)| n > 0 && !(changes && bx < 3 && (by + 1) * 16 > h - 10))
+                    .collect();
+                mapped.constant_blocks(&constant);
+                let a = plain
+                    .encode_host(&bgra, w * 4, false, n, 25, n == 0)
+                    .expect("encode");
+                let b = mapped
+                    .encode_host(&bgra, w * 4, false, n, 25, n == 0)
+                    .expect("encode");
+                assert!(plain_dec.decode(&a[VIDEO_HEADER_LEN..]).expect("decode"));
+                let decoded = mapped_dec.decode(&b[VIDEO_HEADER_LEN..]);
+                assert!(
+                    matches!(decoded, Ok(true)),
+                    "{w}x{h} frame {n}: {decoded:?}"
+                );
+            }
+            let (pa, pb) = (
+                plain_dec.frame().expect("picture"),
+                mapped_dec.frame().expect("picture"),
+            );
+            let edge = h / 64 * 64;
+            let distance = (edge..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|(x, y)| pa.y[y * pa.y_stride + x].abs_diff(pb.y[y * pb.y_stride + x]))
+                .fold((0u64, 0u8), |(sum, max), d| {
+                    (sum + u64::from(d), max.max(d))
+                });
+            let average = distance.0 as f64 / (w * (h - edge)) as f64;
+            assert!(
+                average < 1.0 && distance.1 < 60,
+                "{w}x{h}: the rows the edge cuts differ by {average:.2} luma levels on average \
+                 and {} at most",
+                distance.1
+            );
+        }
     }
 
     /// A box that changes every frame beside blocks marked constant, at a size no superblock
