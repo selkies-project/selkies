@@ -123,7 +123,7 @@ fi
 # own_archives <meson build directory>: every archive its link lines name was
 # built here, none of it the build image's, but for the C library's own
 own_archives() {
-    foreign="$(tr ' =' '\n\n' < "$1/build.ninja" | grep -E '^/.*\.a$' | sort -u \
+    foreign="$(grep -oE '[^ =]+' "$1/build.ninja" | grep -E '^/.*\.a$' | sort -u \
         | grep -vF "${BUILD}/" | grep -vE '/lib(c|m|dl|pthread|rt|util)\.a$' || true)"
     [ -z "${foreign}" ] || { echo "$1 links ${foreign}" >&2; return 1; }
 }
