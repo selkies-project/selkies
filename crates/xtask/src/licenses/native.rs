@@ -76,7 +76,8 @@ pub const NATIVE: &[Native] = &[
             license: "BSD-2-Clause (OpenH264), GPL-3.0-or-later WITH GCC-exception-3.1 \
                       (libstdc++)",
             how: "compiled from the source vendored in the crate and linked statically, through \
-                  pixelflux, libstdc++ as a shared library; full-frame software H.264 of the \
+                  pixelflux, libstdc++ statically too in the release bundles and as a shared \
+                  library in other builds; full-frame software H.264 of the \
                   non-GPL build and the virtual camera's H.264 decoder",
         }),
         wheel: Some(Text {
@@ -329,11 +330,12 @@ pub const NATIVE: &[Native] = &[
         rank: Rank::Weak,
         copyleft_features: &[],
         server: Some(Text {
-            library: "C runtime: glibc and libgcc_s, or musl in the musl builds",
+            library: "C runtime: glibc, or musl in the musl builds, and GCC's unwinder",
             license: "LGPL-2.1-or-later (glibc), GPL-3.0-or-later WITH GCC-exception-3.1 \
-                      (libgcc_s), MIT (musl)",
-            how: "linked shared libraries (glibc, libgcc_s) or statically (musl), as for every \
-                  program",
+                      (the unwinder), MIT (musl)",
+            how: "linked shared libraries, as for every program, with the unwinder linked \
+                  statically (libgcc_eh) in the release bundles and shared (libgcc_s) in \
+                  other builds",
         }),
         wheel: Some(Text {
             library: "C runtime (glibc, or musl on musllinux wheels)",

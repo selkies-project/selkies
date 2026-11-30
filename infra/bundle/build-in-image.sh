@@ -23,12 +23,12 @@
 # Every program finds its libraries through a run path relative to itself
 # ($ORIGIN), a RUNPATH rather than an RPATH, so it binds that program's own
 # lookups alone and never the libraries a host's GPU driver loads into the same
-# process. What only the host can supply stays the host's: glibc, libstdc++ and
-# libgcc_s, which every glibc distribution installs (musl's are carried, since
-# Alpine installs neither), the graphics stack (libgbm is reached through
-# gbm-loader.c, the rest is loaded at run time), and libasound, by which an
-# application loads the ALSA modules. The X servers carry nothing of their own
-# at all.
+# process. What only the host can supply stays the host's: its C library, the
+# graphics stack (libgbm is reached through gbm-loader.c, the rest is loaded at
+# run time), and libasound, by which an application loads the ALSA modules.
+# The server and the shell link the C++ runtime and the unwinder in from the
+# compiler's own archives and export none of either, so a driver's C++ code
+# binds the host's. The X servers carry nothing of their own at all.
 #
 # Runs inside the bundle's toolchain image (infra/bundle/Dockerfile, which
 # infra/bundle/build.sh picks), whose C library is the bundle's floor, and takes
@@ -44,9 +44,8 @@
 # libcrypt (cups.sh) are built from the releases
 # their scripts pin, as everything else the toolchain holds, and a library that
 # belongs to a package of the image's distribution, or that the image built
-# itself under /usr/local, fails the build, so nothing a distribution released
-# is carried but musl's C++ runtime, which comes with its compiler; the server,
-# the shell, and the interposers are built from this tree, the codecs taken
+# itself under /usr/local, fails the build, so no library file a distribution
+# released is carried; the server, the shell, and the interposers are built from this tree, the codecs taken
 # from SELKIES_CODECS where set, else from the toolchain.
 #
 # The bundle's wheel, `cargo xtask wheel`'s repackaging of it, is written beside it.
@@ -101,8 +100,19 @@ export LIBRARY_PATH="${STATIC}:${LIBRARY_PATH}"
 # The build image's own link names would be found first on the search path the
 # crates' build scripts add; this image is thrown away with them
 rm -f /usr/lib64/libgbm.so /usr/lib64/libpixman-1.so /usr/lib/libgbm.so /usr/lib/libpixman-1.so
+# The C++ runtime and the unwinder, from the compiler's archives: -lstdc++ and
+# the standard library's -lgcc_s find these before the shared ones
+RUNTIME="${BUILD}/static-runtime"
+mkdir -p "${RUNTIME}"
+for archive in libstdc++.a libgcc_eh.a libgcc.a; do
+    path="$(g++ -print-file-name="${archive}")"
+    [ -f "${path}" ] || { echo "the compiler has no ${archive}" >&2; exit 1; }
+    ln -sf "$(readlink -f "${path}")" "${RUNTIME}/${archive}"
+done
+echo "INPUT(${RUNTIME}/libgcc_eh.a ${RUNTIME}/libgcc.a)" > "${RUNTIME}/libgcc_s.so"
+export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-L native=${RUNTIME}"
 # The server's libraries beside it, as a RUNPATH binding its own lookups alone
-export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-Wl,--enable-new-dtags -C link-arg=-Wl,-rpath,\$ORIGIN/../lib/selkies"
+export RUSTFLAGS="${RUSTFLAGS} -C link-arg=-Wl,--enable-new-dtags -C link-arg=-Wl,-rpath,\$ORIGIN/../lib/selkies"
 if [ "$(cat "${BUILD}/target/.toolchain-key" 2> /dev/null)" != "${KEY}" ]; then
     mkdir -p "${BUILD}/target"
     find "${BUILD}/target" -mindepth 1 -delete
@@ -218,12 +228,11 @@ if echo 'int main(void){return 0;}' | gcc -m32 -x c - -o /dev/null 2> /dev/null;
     build_interposers _32 -m32
 fi
 
-# The libraries every program and module links, but for the C library's, glibc's
-# C++ runtime, and the graphics stack, each copied once under its soname: the
-# ones this build and the toolchain made (libcrypt.so.1 is cups.sh's libxcrypt,
-# in the tree already), never one a package of the image's distribution owns
-# or the image built itself under /usr/local (manylinux2014's libcrypt), but
-# for musl's C++ runtime, which comes with the distribution's compiler.
+# The libraries every program and module links, but for the C library's and
+# the graphics stack, each copied once under its soname: the ones this build
+# and the toolchain made (libcrypt.so.1 is cups.sh's libxcrypt, in the tree
+# already), never one a package of the image's distribution owns or the image
+# built itself under /usr/local (manylinux2014's libcrypt).
 provider() {
     case "$1" in
         /usr/local/*) echo "the builder image's own build" ;;
@@ -237,9 +246,7 @@ provider() {
     esac
     return 0
 }
-CXX_RUNTIME='|gcc_s|stdc\+\+'
-[ "${LIBC}" = gnu ] || CXX_RUNTIME=''
-HOST_LIBS="^(ld-linux.*|ld-musl.*|libc\\.musl.*|linux-vdso|lib(c|m|dl|pthread|rt|resolv|util|mvec|anl|nsl|BrokenLocale${CXX_RUNTIME})|libasound|lib(GL|GLX|GLdispatch|OpenGL|EGL|GLESv[12]_CM|GLESv2|gbm|drm|vulkan|va|va-drm|va-x11|va-wayland|cuda|nvidia-.*))\\.so"
+HOST_LIBS="^(ld-linux.*|ld-musl.*|libc\\.musl.*|linux-vdso|lib(c|m|dl|pthread|rt|resolv|util|mvec|anl|nsl|BrokenLocale)|libasound|lib(GL|GLX|GLdispatch|OpenGL|EGL|GLESv[12]_CM|GLESv2|gbm|drm|vulkan|va|va-drm|va-x11|va-wayland|cuda|nvidia-.*))\\.so"
 LIBDIR="${TREE}/lib/selkies"
 queue="$(find "${TREE}/bin" "${TREE}/libexec" "${LIBDIR}/pulse/modules" "${LIBDIR}/alsa-lib" -type f \
     -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print)"
@@ -255,7 +262,7 @@ while [ -n "${queue}" ]; do
             case "${path}" in */pulseaudio/modules/*) dest="${LIBDIR}/pulse/modules/${soname}" ;; esac
             [ -e "${dest}" ] && continue
             from="$(provider "$(readlink -f "${path}")")"
-            if [ -n "${from}" ] && ! echo "${soname}" | grep -qE '^lib(stdc\+\+|gcc_s)\.so'; then
+            if [ -n "${from}" ]; then
                 echo "${elf} links ${path}, from ${from}" >&2
                 exit 1
             fi
@@ -312,6 +319,16 @@ if find "${LIBDIR}" -name 'libxcb*' | grep -q . \
     echo "the bundle carries or exports libxcb" >&2
     exit 1
 fi
+# The server and the shell link no C++ runtime or unwinder but the ones inside
+# them, and export neither: a host's GPU driver would bind an exported one
+for bin in selkies selkies-desktop; do
+    if readelf -d "${TREE}/bin/${bin}" | grep -F '(NEEDED)' | grep -qE 'lib(stdc\+\+|gcc_s)\.so' \
+        || nm -D --defined-only "${TREE}/bin/${bin}" \
+            | grep -qE ' (_ZS|_ZNS|_ZNKS|_ZT[ISV]|__cxa_|__gxx_|_Unwind_|__(de)?register_frame)'; then
+        echo "bin/${bin} links or exports a C++ runtime or unwinder" >&2
+        exit 1
+    fi
+done
 "${TREE}/bin/selkies" --version
 readelf -d "${TREE}/bin/selkies" | grep -E 'NEEDED|RUNPATH'
 

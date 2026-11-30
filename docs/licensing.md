@@ -90,7 +90,7 @@ contains the crate: the default GPL one, or the non-GPL one with pixelflux's
 | Native library | Crate | License | Category | Build | How used |
 | --- | --- | --- | --- | --- | --- |
 | libvpx, SVT-AV1, dav1d, and libde265 in every build; libx264 and x265 in the GPL build, kvazaar in the non-GPL one | `codec-sys` | BSD-3-Clause (libvpx, kvazaar; SVT-AV1 with the Alliance for Open Media patent license), BSD-2-Clause (dav1d), LGPL-3.0-or-later (libde265), GPL-2.0-or-later (libx264, x265) | weak copyleft (copyleft in the GPL build) | both | linked shared libraries, through pixelflux; the software H.264 (GPL build), HEVC, VP8, VP9, and AV1 encoders and the virtual camera's decoders |
-| Cisco OpenH264, and libstdc++ for its C++ | `openh264-sys2` | BSD-2-Clause (OpenH264), GPL-3.0-or-later WITH GCC-exception-3.1 (libstdc++) | permissive | both | compiled from the source vendored in the crate and linked statically, through pixelflux, libstdc++ as a shared library; full-frame software H.264 of the non-GPL build and the virtual camera's H.264 decoder |
+| Cisco OpenH264, and libstdc++ for its C++ | `openh264-sys2` | BSD-2-Clause (OpenH264), GPL-3.0-or-later WITH GCC-exception-3.1 (libstdc++) | permissive | both | compiled from the source vendored in the crate and linked statically, through pixelflux, libstdc++ statically too in the release bundles and as a shared library in other builds; full-frame software H.264 of the non-GPL build and the virtual camera's H.264 decoder |
 | libjpeg-turbo | `turbojpeg-sys` | IJG AND BSD-3-Clause AND Zlib | permissive | both | compiled from the source vendored in the crate and linked statically, through pixelflux; JPEG |
 | libva, libva-drm | `va-sys` | MIT | permissive | both | `dlopen` at run time through pixelflux, never linked; VA-API encoding |
 | NVENC, NvFBC, and the CUDA driver (`libnvidia-encode.so.1`, `libnvidia-fbc.so.1`, `libcuda.so.1`) | `nvcodec-sys` | proprietary (NVIDIA driver); the vendored headers MIT | permissive | both | `dlopen` at run time through pixelflux, never linked or shipped |
@@ -107,7 +107,7 @@ contains the crate: the default GPL one, or the non-GPL one with pixelflux's
 | AWS-LC | `aws-lc-sys` | ISC AND Apache-2.0 AND MIT AND BSD-3-Clause | permissive | both | compiled from the source vendored in the crate and linked statically; the HTTPS server's, the WebRTC stack's, and outgoing requests' cryptography (`aws-lc-rs`) |
 | NVML (`libnvidia-ml.so.1`) | `nvml-wrapper-sys` | proprietary (NVIDIA driver) | permissive | both | `dlopen` at run time when present, never linked or shipped; GPU statistics |
 | Linux kernel ABI (no library) | `linux-raw-sys` | GPL-2.0-only WITH Linux-syscall-note (the kernel's UAPI headers) | permissive | both | syscall numbers and structures as Rust constants (rustix) |
-| C runtime: glibc and libgcc_s, or musl in the musl builds | `libc` | LGPL-2.1-or-later (glibc), GPL-3.0-or-later WITH GCC-exception-3.1 (libgcc_s), MIT (musl) | weak copyleft | both | linked shared libraries (glibc, libgcc_s) or statically (musl), as for every program |
+| C runtime: glibc, or musl in the musl builds, and GCC's unwinder | `libc` | LGPL-2.1-or-later (glibc), GPL-3.0-or-later WITH GCC-exception-3.1 (the unwinder), MIT (musl) | weak copyleft | both | linked shared libraries, as for every program, with the unwinder linked statically (libgcc_eh) in the release bundles and shared (libgcc_s) in other builds |
 | the driver and desktop libraries above that are opened at run time | `libloading` | MIT and proprietary | permissive | both | `dlopen`, never linked |
 
 <!-- check-licenses:end native-libraries -->
@@ -166,11 +166,12 @@ program or library under its own license, unmodified but for the patches named:
 | libxcrypt (glibc bundles) | LGPL-2.1-or-later | `lib/selkies/libcrypt.so.1`, built from the pinned release, which the CUPS scheduler links |
 | NVIDIA egl-x11 (glibc bundles) | Apache-2.0 | `lib/selkies/egl-x11`, built from the pinned release, for the images, which install it where a driver's EGL looks |
 | Inter | SIL Open Font License 1.1 | `share/selkies/fonts`, with its license beside it |
-| libstdc++ and libgcc_s (musl bundles) | GPL-3.0 with the GCC Runtime Library Exception | the build image distribution's, under `lib/selkies` |
+| libstdc++ and libgcc_eh | GPL-3.0 with the GCC Runtime Library Exception | the compiler's own archives in the build image, linked statically, both into the server and libgcc_eh alone into the shell |
 
-Each is dynamically linked or a program of its own, or linked into a library
-that is (libsndfile into `libpulsecommon`), so each can be replaced in place, as
-the LGPL asks of the libraries under it.
+Each but the GCC runtime, whose exception covers it, is dynamically linked or a
+program of its own, or linked into a library or program that is (libsndfile
+into `libpulsecommon`), so the LGPL's libraries can be replaced in place, as it
+asks.
 
 ## Vendored code
 
@@ -269,7 +270,7 @@ With pixelflux's `openh264` feature in place of `gpl`: Selkies, pixelflux,
 pcmflux, and the web client under the weak copyleft of MPL-2.0, the permissive
 crates above, and the LGPL libraries they load (libpulse through pcmflux and
 `libpulse-binding`, glibc, libde265 through pixelflux). Nothing
-GPL but the GCC runtime (libgcc_s, and libstdc++ for OpenH264), whose runtime
+GPL but the GCC runtime (libgcc, and libstdc++ for OpenH264), whose runtime
 library exception covers the program linking it, and nothing that reaches
 beyond its own files. The WebRTC stack
 packetizes pixelflux/pcmflux output and brings in no media library of its own.

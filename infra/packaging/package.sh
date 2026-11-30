@@ -111,7 +111,7 @@ Version: $(tilde_version "${VERSION}")-1
 Architecture: ${DEB_ARCH}
 Maintainer: Selkies Project <pypi@linuxserver.io>
 Installed-Size: $(du -sk "${ROOT}" | cut -f1)
-Depends: libc6 (>= ${GLIBC}), libstdc++6, libgcc-s1 | libgcc1
+Depends: libc6 (>= ${GLIBC}), libgcc-s1 | libgcc1
 Recommends: libgbm1, libegl1
 Section: net
 Priority: optional
@@ -130,7 +130,7 @@ Release: 1
 Summary: ${SUMMARY}
 License: MPL-2.0
 URL: ${URL}
-Requires: glibc >= ${GLIBC}, libstdc++, libgcc
+Requires: glibc >= ${GLIBC}, libgcc
 Recommends: mesa-libgbm, mesa-libEGL
 AutoReqProv: no
 ${RPM_PAYLOAD}
