@@ -53,7 +53,7 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
 use super::confine::WalkError;
-use super::pacing::{TRANSFER_MIN_GAUGED_BYTES, monotonic, pace_gauged};
+use super::pacing::{SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged};
 use super::{ChunkState, FilesState, RequestAuth, json_error, strerror};
 use crate::http::listen::ConnInfo;
 
@@ -139,6 +139,16 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
         .get::<ConnInfo>()
         .and_then(|conn| conn.fd);
     let headers = request.headers().clone();
+    // A proxy's connection is not its clients' path, nor one client's alone.
+    let proxied = ["forwarded", "via", "x-forwarded-for", "x-real-ip"]
+        .iter()
+        .any(|name| headers.contains_key(*name));
+    let small = request
+        .extensions()
+        .get::<Arc<SmallUploads>>()
+        .filter(|_| !proxied)
+        .cloned();
+    let small = small.as_deref();
     let rel = headers
         .get("x-upload-path")
         .map(|v| {
@@ -259,7 +269,7 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
     let Some(upload_id) = upload_id else {
         let staging = staging_leaf_name();
         let written = match stream_upload_body(
-            &state, &auth, socket, declared, body, &staging, &parent_fd, false,
+            &state, &auth, socket, small, declared, body, &staging, &parent_fd, false,
         )
         .await
         {
@@ -351,6 +361,7 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
         &state,
         &auth,
         socket,
+        small,
         declared,
         body,
         &part_leaf,
@@ -450,7 +461,8 @@ fn expire_stale_chunked_uploads(state: &FilesState) {
 /// request's `socket`'s, where the connection is TCP, and a gauged upload holds it to the
 /// window its allowance warrants (`UplinkGauge::windowed`): left to the kernel it is
 /// megabytes, all of them the sender's to fill the client's first hop with. A transfer below
-/// `TRANSFER_MIN_GAUGED_BYTES` skips the gauge, as does one with no gauge-able session socket;
+/// `TRANSFER_MIN_GAUGED_BYTES` skips the gauge unless the connection's earlier ones found a slow
+/// path (`SmallUploads`, none behind a proxy), as does one with no gauge-able session socket;
 /// a gauge whose sockets all vanish mid-transfer stops pacing, since the session it protected
 /// is gone. The chunks arrive as the HTTP stack delivers them, often hundreds of KiB at once,
 /// so a gauged chunk is paced in pieces with a verdict for each ([`pace_gauged`]).
@@ -462,6 +474,7 @@ async fn stream_upload_body(
     state: &Arc<FilesState>,
     auth: &RequestAuth,
     socket: Option<RawFd>,
+    small: Option<&SmallUploads>,
     declared: Option<u64>,
     body: Body,
     leaf: &str,
@@ -472,13 +485,6 @@ async fn stream_upload_body(
         .transfer_cap
         .active()
         .then(|| state.transfer_cap.clone());
-    let mut gauge = if declared.is_some_and(|d| d >= TRANSFER_MIN_GAUGED_BYTES) {
-        state
-            .session_gauge(auth)
-            .map(|gauge| gauge.for_upload().windowed(socket))
-    } else {
-        None
-    };
     let mut flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     flags |= if append {
         OFlag::O_APPEND
@@ -499,6 +505,19 @@ async fn stream_upload_body(
     .map_err(|e| e.to_string())?;
     let std_file = std::fs::File::from(raw);
     let mut file = tokio::fs::File::from_std(std_file);
+    // Past everything that can fail before the body: an upload that takes the connection's
+    // held window reaches the end below, where it is given back or kept.
+    let large = declared.is_some_and(|d| d >= TRANSFER_MIN_GAUGED_BYTES);
+    let mut path = small.and_then(|s| s.begin(&auth.session_tokens, declared.is_some() && !large));
+    let session = || state.session_gauge(auth).map(UplinkGauge::for_upload);
+    let (mut gauge, mut watch) = match (&mut path, declared) {
+        _ if large => (session().map(|gauge| gauge.windowed(socket)), None),
+        (Some(path), Some(declared)) => path.start(session(), socket, declared),
+        _ => (None, None),
+    };
+    let pacer = path
+        .as_ref()
+        .map_or_else(|| state.upload_pacer.clone(), |path| path.pacer.clone());
     let mut written = 0u64;
     let mut stream = body.into_data_stream();
     let streamed = async {
@@ -514,9 +533,12 @@ async fn stream_upload_body(
                 cap.pace(chunk.len()).await;
             }
             if let Some(g) = &mut gauge
-                && !pace_gauged(&state.upload_pacer, g, chunk.len()).await
+                && !pace_gauged(&pacer, g, chunk.len()).await
             {
                 gauge = None;
+            }
+            if let Some(watch) = &mut watch {
+                watch.moved(chunk.len());
             }
             file.write_all(&chunk).await.map_err(|e| e.to_string())?;
             written += chunk.len() as u64;
@@ -525,7 +547,13 @@ async fn stream_upload_body(
     }
     .await;
     // The connection outlives an upload that failed as it does one that finished, and takes
-    // its window back either way.
+    // its window back either way, unless the next small upload is to be held to it.
+    if let (Some(small), Some(mut path)) = (small, path) {
+        if streamed.is_ok() {
+            path.finish(gauge.take(), watch, socket);
+        }
+        small.keep(path);
+    }
     if let Some(gauge) = &mut gauge {
         gauge.release_window();
     }
@@ -602,6 +630,7 @@ mod tests {
             &state,
             &auth,
             Some(fd),
+            None,
             Some(TRANSFER_MIN_GAUGED_BYTES),
             Body::from_stream(pieces),
             "big.bin",
@@ -619,6 +648,71 @@ mod tests {
             socket_option(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP),
             clamp
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A window held for a connection's next small upload outlives one whose file cannot be
+    /// opened, and is given back after one that fails in its body.
+    #[tokio::test]
+    async fn a_failed_small_upload_loses_no_held_window() {
+        use std::os::fd::AsRawFd;
+        let root = super::super::testing::scratch("selkies-upload-small-window");
+        let state = super::super::testing::state(&root, Arc::default());
+        state.set_hooks(super::super::Hooks {
+            sessions: Some(super::super::testing::AnsweringSessions::new()),
+            ..super::super::Hooks::default()
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (far, _) = listener.accept().unwrap();
+        let fd = far.as_raw_fd();
+        let uploads = SmallUploads::held(fd);
+        let auth = RequestAuth {
+            viewer_ceiling: false,
+            origin_allowed: true,
+            session_tokens: Vec::new(),
+            remote: None,
+        };
+        let dir_fd = Arc::new(OwnedFd::from(std::fs::File::open(&root).unwrap()));
+        let upload = |leaf: &'static str, declared: u64| {
+            let body = Body::from(vec![0u8; 64 * 1024]);
+            let (state, auth, dir_fd, uploads) = (&state, &auth, &dir_fd, &uploads);
+            async move {
+                stream_upload_body(
+                    state,
+                    auth,
+                    Some(fd),
+                    Some(uploads),
+                    Some(declared),
+                    body,
+                    leaf,
+                    dir_fd,
+                    false,
+                )
+                .await
+            }
+        };
+        std::fs::write(root.join("taken.bin"), b"").unwrap();
+        assert!(upload("taken.bin", 64 * 1024).await.is_err());
+        assert!(sized(fd), "the window is still held for the next upload");
+        uploads.release();
+        assert!(!sized(fd), "and the connection can still give it back");
+
+        let uploads = SmallUploads::held(fd);
+        let streamed = stream_upload_body(
+            &state,
+            &auth,
+            Some(fd),
+            Some(&uploads),
+            Some(1024),
+            Body::from(vec![0u8; 64 * 1024]),
+            "over.bin",
+            &dir_fd,
+            false,
+        )
+        .await;
+        assert!(streamed.is_err());
+        assert!(!sized(fd), "a failed upload gives it back");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

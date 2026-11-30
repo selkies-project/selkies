@@ -734,12 +734,18 @@ async fn serve_http<I>(
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let uploads = Arc::new(crate::files::pacing::SmallUploads::default());
     let service =
         hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
             let router = router.clone();
+            let uploads = uploads.clone();
             async move {
                 let mut request = request.map(Body::new);
+                if request.headers().contains_key(hyper::header::UPGRADE) {
+                    uploads.release();
+                }
                 request.extensions_mut().insert(info);
+                request.extensions_mut().insert(uploads);
                 router.oneshot(request).await
             }
         });

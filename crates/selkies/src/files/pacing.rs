@@ -80,6 +80,13 @@
 //! acknowledged and advertises, and a kernel left to itself advertises megabytes, which a
 //! paused read takes megabytes to close and a read at the path's rate never closes at all.
 //!
+//! A small upload ([`TRANSFER_MIN_GAUGED_BYTES`]) is too short to find its path's rate, so
+//! what the small uploads of a connection find is kept for the ones after them
+//! ([`SmallUploads`]): one that runs slowly behind a queue is learned from, and the next are
+//! paced at that rate, their connection's window held from one to the next. Between uploads
+//! a released window would be offered whole again, and the kernel takes back nothing it has
+//! offered, so each upload would stand it in the client's first hop.
+//!
 //! Ping payloads are per-session counters; the pong echoes its ping's payload
 //! (RFC 6455), so [`UplinkClock::note_pong`] matches replies to send times and stray pongs
 //! fall through unmatched. A ping failure drops that socket from the gauge; a gauge with no
@@ -217,6 +224,26 @@ impl Window {
         }
         let us = u32::from_ne_bytes(info[TCPI_MIN_RTT..].try_into().ok()?);
         (us != u32::MAX).then(|| f64::from(us) / 1e6)
+    }
+
+    /// The window the socket last advertised (`tcpi_rcv_wnd`, Linux 6.2), or `None` where
+    /// the kernel does not tell it. It stays over the window held until what was advertised
+    /// before the hold has been used up.
+    fn offered(&self) -> Option<u32> {
+        let mut info = [0u8; 236];
+        let mut len: libc::socklen_t = 236;
+        // SAFETY: getsockopt writes at most `len` bytes into the buffer it is given.
+        let done = unsafe {
+            libc::getsockopt(
+                self.fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        (done == 0 && len >= 236)
+            .then(|| u32::from_ne_bytes([info[232], info[233], info[234], info[235]]))
     }
 
     /// Advertise no more than `window` bytes from here on, moved where that differs from
@@ -367,6 +394,7 @@ pub async fn pace_gauged(pacer: &TransferPacer, gauge: &mut UplinkGauge, nbytes:
             return false;
         }
         gauge.follow(pacer.rate_bps());
+        let verdict = gauge.past_old_window(verdict);
         let piece = rest.min(gauged_chunk_size(pacer));
         let share = gauge.share_bps(piece);
         // Until its share can be read a download beside its session's stream has moved next
@@ -379,6 +407,165 @@ pub async fn pace_gauged(pacer: &TransferPacer, gauge: &mut UplinkGauge, nbytes:
         rest -= piece;
     }
     true
+}
+
+/// A gauge read beside a transfer that nothing paces: what it moved, in how long, and
+/// whether a queue stood behind it, for [`TransferPacer::paces_small`].
+pub struct TransferWatch {
+    gauge: UplinkGauge,
+    began: Option<f64>,
+    moved: u64,
+    queued: bool,
+}
+
+impl TransferWatch {
+    pub fn new(gauge: UplinkGauge) -> TransferWatch {
+        TransferWatch {
+            gauge,
+            began: None,
+            moved: 0,
+            queued: false,
+        }
+    }
+
+    /// Count a piece as it arrives. The first starts the clock, and is not timed by it.
+    pub fn moved(&mut self, nbytes: usize) {
+        self.queued |= self.gauge.sample() == Some(true);
+        if self.began.is_none() {
+            self.began = Some(monotonic());
+        } else {
+            self.moved += nbytes as u64;
+        }
+    }
+
+    /// Give `pacer` what the whole transfer showed.
+    fn finish(self, pacer: &TransferPacer) -> UplinkGauge {
+        if let Some(began) = self.began {
+            pacer.learn(self.moved, monotonic() - began, self.queued);
+        }
+        self.gauge
+    }
+}
+
+/// What a connection's small uploads have found of its path, from one to the next. It lives
+/// and ends with the connection, so a descriptor used again by another one carries nothing
+/// over, and one user's slow path paces no one else's uploads.
+#[derive(Default)]
+pub struct SmallUploads(Mutex<Option<SmallPath>>);
+
+/// The path of one session's small uploads on a connection ([`SmallUploads`]).
+pub struct SmallPath {
+    /// The session tokens the uploads carried: a connection can change hands behind a proxy.
+    tokens: Vec<String>,
+    pub pacer: Arc<TransferPacer>,
+    window: Option<Window>,
+}
+
+impl SmallUploads {
+    /// Take the path for an upload that carries `tokens`, small or not (`small`), its window
+    /// given back unless the upload is to be paced under it.
+    pub fn begin(&self, tokens: &[String], small: bool) -> Option<SmallPath> {
+        let mut path = self.0.lock().take();
+        if let Some(found) = &mut path
+            && (!small || found.tokens != tokens || !found.pacer.paces_small())
+        {
+            found.release();
+        }
+        small.then(|| {
+            path.filter(|found| found.tokens == tokens)
+                .unwrap_or_else(|| SmallPath {
+                    tokens: tokens.to_vec(),
+                    pacer: Arc::new(TransferPacer::adaptive()),
+                    window: None,
+                })
+        })
+    }
+
+    /// Keep the path an upload leaves for the connection's next one.
+    pub fn keep(&self, path: SmallPath) {
+        *self.0.lock() = Some(path);
+    }
+
+    /// A connection whose small uploads without a token found a slow path, `fd`'s window held.
+    #[cfg(test)]
+    pub(crate) fn held(fd: RawFd) -> SmallUploads {
+        let uploads = SmallUploads::default();
+        let mut path = uploads.begin(&[], true).expect("small");
+        path.pacer.learn(3_000_000, 4.0, true);
+        let mut window = Window::of(fd).expect("a TCP socket");
+        window.hold(100_000);
+        path.window = Some(window);
+        uploads.keep(path);
+        uploads
+    }
+
+    /// Give back a window held for the next upload: the connection is another protocol's.
+    pub fn release(&self) {
+        if let Some(path) = self.0.lock().as_mut() {
+            path.release();
+        }
+    }
+}
+
+impl SmallPath {
+    fn release(&mut self) {
+        if let Some(mut window) = self.window.take() {
+            window.release();
+        }
+    }
+
+    /// How an upload of `declared` bytes on `socket` runs: paced by the first of the two, or
+    /// only watched by the second, where the kernel tells the window it has offered. A cut
+    /// for what was offered before a hold would slow the uploads and not its queue, and the
+    /// kernel's report is what tells the two apart.
+    pub fn start(
+        &mut self,
+        session: Option<UplinkGauge>,
+        socket: Option<RawFd>,
+        declared: u64,
+    ) -> (Option<UplinkGauge>, Option<TransferWatch>) {
+        let window = self
+            .window
+            .take()
+            .or_else(|| socket.and_then(Window::of))
+            .filter(|window| window.offered().is_some());
+        match (session, window) {
+            (Some(session), Some(window)) if self.pacer.paces_small() => {
+                self.pacer.settle();
+                (Some(session.settling(window)), None)
+            }
+            (session, window) => {
+                if let Some(mut window) = window {
+                    window.release();
+                    if declared > TransferPacer::WATCHED_BYTES {
+                        return (None, session.map(TransferWatch::new));
+                    }
+                }
+                (None, None)
+            }
+        }
+    }
+
+    /// Take what an upload that ended well found: its held window, or where it was only
+    /// watched and found the path slow, the window the next upload is held to.
+    pub fn finish(
+        &mut self,
+        gauge: Option<UplinkGauge>,
+        watch: Option<TransferWatch>,
+        socket: Option<RawFd>,
+    ) {
+        self.window = match (gauge, watch) {
+            (Some(mut gauge), _) => gauge.window.take(),
+            (None, Some(watch)) => {
+                let mut gauge = watch.finish(&self.pacer).windowed(socket);
+                if self.pacer.paces_small() {
+                    gauge.follow(self.pacer.rate_bps());
+                }
+                gauge.window.take()
+            }
+            (None, None) => None,
+        };
+    }
 }
 
 /// A session socket the gauge can ping: the transport implements it over the socket's writer.
@@ -628,6 +815,11 @@ pub struct UplinkGauge {
     /// Where the gauge is an upload's on a TCP socket ([`UplinkGauge::windowed`]): that
     /// socket's window.
     window: Option<Window>,
+    /// Whether the gauge is a small upload's, paced at a rate learned from earlier ones
+    /// ([`UplinkGauge::past_old_window`]).
+    settles: bool,
+    /// Until when a small upload's queue may be of the window offered before its hold.
+    stale: Option<f64>,
 }
 
 impl UplinkGauge {
@@ -638,6 +830,8 @@ impl UplinkGauge {
     pub const FLOOR_PING_INTERVAL: f64 = 10.0;
     /// The excess over the floor that reads as congestion.
     pub const INFLATION_US: u32 = 25_000;
+    /// The longest a small upload's queue is taken for the old window's once that is used up.
+    const DRAIN_SECONDS: f64 = 2.0;
     /// The width of one floor bucket.
     pub const FLOOR_BUCKET_SECONDS: f64 = 60.0;
     /// How many buckets the floor remembers.
@@ -664,6 +858,8 @@ impl UplinkGauge {
             unread: false,
             upload: false,
             window: None,
+            settles: false,
+            stale: None,
         }
     }
 
@@ -710,6 +906,37 @@ impl UplinkGauge {
             .reduce(f64::max)
             .unwrap_or(0.0);
         window.hold(upload_window(rate_bps, round_trip, window.mss));
+    }
+
+    /// The gauge of a small upload paced at a learned rate, its socket's `window` held.
+    #[must_use]
+    fn settling(mut self, window: Window) -> Self {
+        self.window = Some(window);
+        self.settles = true;
+        self
+    }
+
+    /// A small upload's verdict, congested only where a cut can help. While more than twice
+    /// the held window is still offered, and for up to [`UplinkGauge::DRAIN_SECONDS`] until
+    /// a clear verdict follows, the queue is of bytes sent under the old window, which a cut
+    /// does not call back. And the held window bounds its own queue: an allowance a fifth
+    /// over the path's rate stands about [`UplinkGauge::INFLATION_US`] there, so a small
+    /// upload is cut from twice that.
+    fn past_old_window(&mut self, verdict: Option<bool>) -> Option<bool> {
+        let Some(window) = self.window.as_ref().filter(|w| self.settles && w.held) else {
+            return verdict;
+        };
+        let now = monotonic();
+        if window
+            .offered()
+            .is_some_and(|o| o > window.set.saturating_mul(2))
+        {
+            self.stale = Some(now + Self::DRAIN_SECONDS);
+        } else if verdict == Some(false) || self.stale.is_some_and(|until| now > until) {
+            self.stale = None;
+        }
+        let mild = self.inflation_us < 2 * Self::INFLATION_US;
+        verdict.filter(|congested| !congested || (self.stale.is_none() && !mild))
     }
 
     /// Give the upload's socket its window back as it was found, the upload over or no
@@ -870,6 +1097,8 @@ struct PacerState {
     used_bps: Option<f64>,
     /// `used_bps` at the verdict before.
     last_used_bps: Option<f64>,
+    /// A queue was read behind the transfers since their last restart.
+    queued: bool,
     /// Whether the transfers paused for longer than that window since the last reading: they
     /// have not shown the allowance filled, whatever they showed before the pause.
     paused: bool,
@@ -911,6 +1140,12 @@ impl TransferPacer {
     const USED_SECONDS: f64 = 0.25;
     const FILLED: f64 = 0.8;
     const CLIMBING: f64 = 1.1;
+    /// The rate a path is slow under, in bytes a second: a small transfer fills it for
+    /// seconds, and everything else sent over it waits meanwhile.
+    const SLOW_BPS: f64 = 2_500_000.0;
+    /// The least a watched transfer moves, and the least it takes, for its rate to count.
+    pub const WATCHED_BYTES: u64 = 512 * 1024;
+    const WATCHED_SECONDS: f64 = 0.5;
     /// The queue an allowance at the path's rate stands, in microseconds: the chunk budget
     /// its window and its bursts carry over the round trip ([`TRANSFER_CHUNK_DELAY_BUDGET`]).
     /// An unfilled allowance with a deeper one behind a clear verdict is over the path's rate,
@@ -944,6 +1179,7 @@ impl TransferPacer {
                 drains: VecDeque::new(),
                 used_bps: None,
                 last_used_bps: None,
+                queued: false,
                 paused: false,
             }),
         }
@@ -1065,12 +1301,62 @@ impl TransferPacer {
         let idle = now - s.ts;
         if idle > Self::RESTART_SECONDS {
             s.slow_start = true;
+            s.queued = false;
         }
         if idle > Self::USED_SECONDS && (s.used_bps.is_some() || !s.drains.is_empty()) {
             s.paused = idle < Self::RESTART_SECONDS && s.used_bps.is_some();
             s.drains.clear();
             s.used_bps = None;
         }
+    }
+
+    /// Whether a transfer too small to find the path's rate is paced at the allowance in
+    /// force: the transfers of the last [`TransferPacer::RESTART_SECONDS`] read a queue on a
+    /// slow path, so the allowance is near its rate and needs no ramp.
+    pub fn paces_small(&self) -> bool {
+        let s = self.inner.lock();
+        self.adaptive
+            && s.queued
+            && s.rate_bps < Self::SLOW_BPS
+            && monotonic() - s.ts < Self::RESTART_SECONDS
+    }
+
+    /// Hold the allowance as a cut does, for a small transfer about to be paced. What its
+    /// sender has out before its first piece is held is a queue from before the pacing, over
+    /// in the hold; cut for it, the transfer would end before its allowance was back.
+    pub fn settle(&self) {
+        let mut s = self.inner.lock();
+        if !s.congested {
+            s.congested = true;
+            s.probe_ceiling = Some(s.rate_bps.max(2.0 * Self::RATE_FLOOR));
+        }
+        s.hold_until = monotonic() + Self::HOLD_SECONDS;
+        s.aligned = true;
+    }
+
+    /// Take the path's rate from a transfer nothing paced, `moved` bytes in `seconds`, where
+    /// it read a queue (`queued`). Without one the sender may be what was slow, and a paced
+    /// transfer of the last [`TransferPacer::RESTART_SECONDS`] knows the path better.
+    fn learn(&self, moved: u64, seconds: f64, queued: bool) {
+        if !queued || moved < Self::WATCHED_BYTES || seconds < Self::WATCHED_SECONDS {
+            return;
+        }
+        let rate = moved as f64 / seconds;
+        let now = monotonic();
+        let mut s = self.inner.lock();
+        if rate >= Self::SLOW_BPS * Self::FILLED
+            || (s.drained > 0.0 && now - s.ts < Self::RESTART_SECONDS)
+        {
+            return;
+        }
+        Self::note_pause(&mut s, now);
+        s.rate_bps = (rate / Self::FILLED).max(Self::RATE_FLOOR);
+        s.slow_start = false;
+        s.queued = true;
+        s.congested = false;
+        s.probe_ceiling = None;
+        s.tokens = 0.0;
+        s.ts = now;
     }
 
     /// Drain `nbytes` from the token bucket; the overdraw to sleep off, if any.
@@ -1171,6 +1457,7 @@ impl TransferPacer {
         let last_used = std::mem::replace(&mut s.last_used_bps, used);
         if congested {
             s.slow_start = false;
+            s.queued = true;
             let now = monotonic();
             let draining =
                 matches!((inflation_us, s.last_inflation_us), (Some(i), Some(l)) if i < l);
@@ -1710,6 +1997,146 @@ mod tests {
             pacer.gauge_backoff(false, true, 0.65, DEFAULT_STEP, inflation);
             assert_eq!(pacer.rate_bps(), 2_000_000.0, "{inflation:?}");
         }
+    }
+
+    /// A loopback connection, its accepted side's descriptor first.
+    fn connection() -> (RawFd, std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = std::net::TcpStream::connect(listener.local_addr().expect("address"));
+        let (accepted, _) = listener.accept().expect("accept");
+        (
+            std::os::fd::AsRawFd::as_raw_fd(&accepted),
+            accepted,
+            client.expect("connect"),
+        )
+    }
+
+    /// Whether the process holds the socket's receive buffer.
+    fn locked(fd: RawFd) -> bool {
+        socket_option(fd, libc::SOL_SOCKET, SO_BUF_LOCK).expect("a socket") & SOCK_RCVBUF_LOCK != 0
+    }
+
+    /// A window held for a connection's next small upload stays only for the same session's,
+    /// and only while its path is still known to be slow.
+    #[test]
+    fn a_held_window_is_kept_for_the_same_sessions_small_uploads_alone() {
+        let (fd, _accepted, _client) = connection();
+        let tokens = |name: &str| vec![name.to_string()];
+        let uploads = SmallUploads::default();
+        let hold = || {
+            let mut path = uploads.begin(&tokens("a"), true).expect("small");
+            if !path.pacer.paces_small() {
+                path.pacer.learn(3_000_000, 4.0, true);
+            }
+            let mut window = Window::of(fd).expect("a TCP socket");
+            window.hold(100_000);
+            path.window = Some(window);
+            uploads.keep(path);
+            assert!(locked(fd));
+        };
+        hold();
+        let path = uploads.begin(&tokens("a"), true).expect("small");
+        assert!(
+            path.window.is_some() && locked(fd),
+            "the same session's next"
+        );
+        uploads.keep(path);
+        let other = uploads.begin(&tokens("b"), true).expect("small");
+        assert!(!locked(fd), "another session's");
+        assert!(!other.pacer.paces_small(), "another session's path");
+        hold();
+        assert!(uploads.begin(&tokens("a"), false).is_none());
+        assert!(!locked(fd), "a large one, or one of no declared size");
+        hold();
+        uploads.release();
+        assert!(!locked(fd), "another protocol's connection");
+        hold();
+        let path = uploads.begin(&tokens("a"), true).expect("small");
+        path.pacer.inner.lock().ts -= TransferPacer::RESTART_SECONDS;
+        uploads.keep(path);
+        uploads.begin(&tokens("a"), true);
+        assert!(!locked(fd), "a path found slow too long ago");
+    }
+
+    /// A small upload with no session to gauge gives a window held for it back.
+    #[test]
+    fn a_small_upload_without_a_session_gives_its_window_back() {
+        let (fd, _accepted, _client) = connection();
+        let uploads = SmallUploads::default();
+        let mut path = uploads.begin(&[], true).expect("small");
+        path.pacer.learn(3_000_000, 4.0, true);
+        let mut window = Window::of(fd).expect("a TCP socket");
+        window.hold(100_000);
+        path.window = Some(window);
+        let (gauge, watch) = path.start(None, Some(fd), 3_000_000);
+        assert!(gauge.is_none() && watch.is_none() && !locked(fd));
+    }
+
+    /// A small upload is cut for a queue neither of the window offered before its hold nor
+    /// within what the held window stands by itself.
+    #[test]
+    fn a_small_upload_is_cut_only_for_a_queue_a_cut_can_drain() {
+        let (fd, _accepted, _client) = connection();
+        let mut window = Window::of(fd).expect("a TCP socket");
+        let Some(offered) = window.offered() else {
+            eprintln!("this kernel does not report the window it offers (Linux 6.2)");
+            return;
+        };
+        window.held = true;
+        window.set = offered;
+        let mut gauge = UplinkGauge::new([]).settling(window);
+        gauge.inflation_us = 2 * UplinkGauge::INFLATION_US - 1;
+        assert_eq!(gauge.past_old_window(Some(true)), None, "the window's own");
+        gauge.inflation_us = 2 * UplinkGauge::INFLATION_US;
+        assert_eq!(gauge.past_old_window(Some(true)), Some(true));
+        let set = |gauge: &mut UplinkGauge, set| gauge.window.as_mut().expect("held").set = set;
+        set(&mut gauge, offered / 4);
+        assert_eq!(gauge.past_old_window(Some(true)), None, "the old window's");
+        assert_eq!(gauge.past_old_window(Some(false)), Some(false));
+        set(&mut gauge, offered);
+        assert_eq!(gauge.past_old_window(Some(true)), None, "until it is clear");
+        assert_eq!(gauge.past_old_window(Some(false)), Some(false));
+        assert_eq!(gauge.past_old_window(Some(true)), Some(true));
+    }
+
+    #[test]
+    fn small_transfers_are_paced_only_behind_a_queue_on_a_slow_path() {
+        let slow = 750_000.0;
+        let learned = |moved: u64, seconds: f64, queued: bool| {
+            let pacer = TransferPacer::adaptive();
+            pacer.learn(moved, seconds, queued);
+            (pacer.paces_small(), pacer.rate_bps())
+        };
+        assert!(!TransferPacer::adaptive().paces_small(), "nothing was read");
+        assert_eq!(learned(3_000_000, 4.0, true), (true, slow / 0.8));
+        assert!(!learned(3_000_000, 4.0, false).0, "a slow sender");
+        assert!(!learned(3_000_000, 0.6, true).0, "a fast path");
+        assert!(!learned(400_000, 1.0, true).0, "too little to tell");
+        assert!(!learned(600_000, 0.4, true).0, "too short to tell");
+        // What paced transfers found lately stands over a watched one's rate, and is
+        // forgotten with them.
+        let pacer = TransferPacer::adaptive();
+        assert!(pacer.bucket(1).is_none());
+        pacer.gauge_backoff(true, false, 0.65, DEFAULT_STEP, Some(40_000));
+        assert!(pacer.paces_small());
+        let found = pacer.rate_bps();
+        pacer.learn(3_000_000, 4.0, true);
+        assert_eq!(pacer.rate_bps(), found);
+        pacer.inner.lock().ts -= TransferPacer::RESTART_SECONDS;
+        assert!(!pacer.paces_small());
+        // The queue a small transfer starts behind is not cut for; one still there past the
+        // hold is.
+        let pacer = TransferPacer::adaptive();
+        pacer.learn(3_000_000, 4.0, true);
+        let learned = pacer.rate_bps();
+        pacer.settle();
+        for _ in 0..4 {
+            pacer.gauge_backoff(true, false, 0.65, DEFAULT_STEP, Some(1_400_000));
+        }
+        assert_eq!(pacer.rate_bps(), learned);
+        release_hold(&pacer);
+        pacer.gauge_backoff(true, false, 0.65, DEFAULT_STEP, Some(1_400_000));
+        assert!(pacer.rate_bps() < learned);
     }
 
     #[test]
