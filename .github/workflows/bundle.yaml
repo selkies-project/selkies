@@ -1,8 +1,9 @@
 name: Bundle
 # One target's release media, from its bundle down: the Selkies bundle
 # selkies-<version>-<arch>-linux-<gnu|musl>.tar.gz for a C library and an
-# architecture (infra/bundle/build.sh), the wheel the same build repackages
-# from it (cargo xtask wheel), and, where `packages` is set, the native packages
+# architecture (infra/bundle/build.sh), the wheel and the single-file executable
+# selkies-<version>-<arch>[-musl] the same build repackages from it (cargo xtask
+# wheel and executable), and, where `packages` is set, the native packages
 # (infra/packaging/package.sh) and, on glibc, the AppImage
 # (infra/appimage/build.sh) repackaged from it too. Each bundle is built in the
 # builder image of its platform, whose C library is its floor
@@ -19,8 +20,9 @@ name: Bundle
 # nothing it carries is installed: a current one and one at its platform's
 # floor, CentOS 7 for manylinux_2_17 and AlmaLinux 8 for manylinux_2_28. Each
 # package is checked in pristine containers of the distributions its format
-# serves (scripts/ci/verify-package.sh), and the AppImage on the floor's host
-# (scripts/ci/verify-appimage.sh).
+# serves (scripts/ci/verify-package.sh), and the executable
+# (scripts/ci/verify-executable.sh and verify-standalone.sh) and the AppImage
+# (scripts/ci/verify-appimage.sh) on the floor's host.
 # The web client every target embeds is the caller's `bundle-web-client`.
 on:
   workflow_call:
@@ -132,6 +134,23 @@ jobs:
               grep -q "Print queue Selkies listening" /tmp/log'
             echo "::endgroup::"
           done
+      - name: Run the executable on a bare host at the floor
+        env:
+          HOST: ${{ steps.platform.outputs.floor_host }}
+          EXECUTABLE: selkies-${{ inputs.package_version }}-${{ inputs.arch }}${{ inputs.libc == 'musl' && '-musl' || '' }}
+        run: |
+          case "${HOST}" in
+            alpine:*) setup='apk add --no-cache -q curl' ;;
+            *) setup=true ;;
+          esac
+          [ -f "out/${EXECUTABLE}" ] || { echo "::error::no ${EXECUTABLE} in out"; ls -la out; exit 1; }
+          # Sessions on X11, then a bare run, the desktop on the Wayland backend
+          for check in verify-executable verify-standalone; do
+            docker run --rm --tmpfs /noexec:noexec,mode=1777 \
+              -v "${GITHUB_WORKSPACE}/out:/out:ro" \
+              -v "${GITHUB_WORKSPACE}/scripts/ci:/ci:ro" \
+              "${HOST}" sh -c "${setup} && sh /ci/${check}.sh /out/${EXECUTABLE}"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundle-${{ inputs.libc }}-${{ inputs.arch }}
@@ -146,6 +165,13 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: executable-${{ inputs.libc }}-${{ inputs.arch }}
+          path: out/selkies-*-${{ inputs.arch }}${{ inputs.libc == 'musl' && '-musl' || '' }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
 
   package:
     name: ${{ matrix.kind.name }} (${{ inputs.arch }})

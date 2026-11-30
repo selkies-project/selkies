@@ -51,14 +51,14 @@ pub fn run(args: &[String]) -> Result<bool, String> {
 
 /// What a bundle's file name says: its version, architecture, and C library.
 #[derive(Debug, PartialEq)]
-struct Bundle {
-    name: String,
-    version: String,
-    arch: String,
-    libc: String,
+pub(crate) struct Bundle {
+    pub name: String,
+    pub version: String,
+    pub arch: String,
+    pub libc: String,
 }
 
-fn parse_name(file_name: &str) -> Result<Bundle, String> {
+pub(crate) fn parse_name(file_name: &str) -> Result<Bundle, String> {
     let name = [".tar.gz", ".tgz"]
         .iter()
         .find_map(|suffix| file_name.strip_suffix(suffix))
@@ -203,7 +203,7 @@ fn entry_points(project: &toml::Table) -> Result<String, String> {
 /// Every file under `root` as (path under it, path on disk), in path order, links followed;
 /// a link to a directory is skipped, as one a wheel cannot carry, and one out of `root` fails,
 /// as does an empty directory, which would be missing from what only files are put into.
-fn bundle_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+pub(crate) fn bundle_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let canonical_root = root
         .canonicalize()
         .map_err(|e| format!("{}: {e}", root.display()))?;
@@ -259,7 +259,7 @@ fn bundle_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 /// A bundle file's mode as the wheel stores it: readable and writable by its owner, executable
 /// by group and others only where by its owner, and writable by no one else, with no set-id or
 /// sticky bit.
-fn stored_mode(mode: u32) -> u32 {
+pub(crate) fn stored_mode(mode: u32) -> u32 {
     let mut mode = mode & 0o755;
     if mode & 0o100 == 0 {
         mode &= !0o111;

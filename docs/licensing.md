@@ -142,8 +142,8 @@ Selkies and keep their own licenses.
 
 ## The bundle
 
-The release bundle, and the wheels, native packages, and AppImage repackaged
-from it, carry the programs a session runs beside the server, each a separate
+The release bundle, and the wheels, single-file executables, native packages,
+and AppImage repackaged from it, carry the programs a session runs beside the server, each a separate
 program or library under its own license, unmodified but for the patches named:
 
 | Component | License | How it is carried |

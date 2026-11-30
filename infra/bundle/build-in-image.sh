@@ -50,7 +50,8 @@
 # released is carried; the server, the shell, and the interposers are built from this tree, the codecs taken
 # from SELKIES_CODECS where set, else from the toolchain.
 #
-# The bundle's wheel, `cargo xtask wheel`'s repackaging of it, is written beside it.
+# The bundle's wheel and its single-file executable, `cargo xtask wheel`'s and
+# `cargo xtask executable`'s repackagings of it, are written beside it.
 #
 # Usage: build-in-image.sh <out-dir>   (dist/web built; SELKIES_VERSION stamps)
 set -eux
@@ -352,6 +353,24 @@ tar -C "${BUILD}/bundle" -czf "${OUT}/${NAME}.tar.gz" "${NAME}"
 # musl with the C runtime linked dynamically, as server.sh builds there
 XTASK_RUSTFLAGS=""
 [ "${LIBC}" = gnu ] || XTASK_RUSTFLAGS="-C target-feature=-crt-static"
-RUSTUP_HOME="${RUSTUP_HOME:-/opt/rust/rustup}" RUSTFLAGS="${XTASK_RUSTFLAGS}" CARGO_TARGET_DIR="${BUILD}/target" \
-    "${CARGO_HOME:-/opt/rust/cargo}/bin/cargo" run --quiet --locked --manifest-path "${REPO}/Cargo.toml" -p xtask -- wheel "${OUT}/${NAME}.tar.gz" "${OUT}"
-ls -la "${OUT}/${NAME}.tar.gz" "${OUT}"/*.whl
+xtask() {
+    RUSTUP_HOME="${RUSTUP_HOME:-/opt/rust/rustup}" RUSTFLAGS="${XTASK_RUSTFLAGS}" CARGO_TARGET_DIR="${BUILD}/target" \
+        "${CARGO_HOME:-/opt/rust/cargo}/bin/cargo" run --quiet --locked --manifest-path "${REPO}/Cargo.toml" -p xtask -- "$@"
+}
+xtask wheel "${OUT}/${NAME}.tar.gz" "${OUT}"
+# The bundle as one file (crates/xtask/src/executable.rs), around a server with
+# no run path: the one the bundle's has would name a directory beside wherever
+# the file is, which can be another user's to write to. What it unpacks and
+# becomes is the bundle itself, its server's run path included
+install -m755 "${TREE}/bin/selkies" "${BUILD}/selkies-alone"
+patchelf --remove-rpath "${BUILD}/selkies-alone"
+EXECUTABLE="$(xtask executable "${OUT}/${NAME}.tar.gz" "${BUILD}/selkies-alone" "${OUT}")"
+if readelf -d "${EXECUTABLE}" | grep -E "RPATH|RUNPATH"; then
+    echo "${EXECUTABLE} has a run path" >&2
+    exit 1
+fi
+[ "$("${EXECUTABLE}" --version)" = "$("${TREE}/bin/selkies" --version)" ]
+UNPACKED="$(mktemp -d)"
+XDG_STATE_HOME="${UNPACKED}" "${EXECUTABLE}" session --help > /dev/null
+diff -r "${TREE}" "${UNPACKED}"/selkies/bundle/*
+ls -la "${OUT}/${NAME}.tar.gz" "${OUT}"/*.whl "${EXECUTABLE}"

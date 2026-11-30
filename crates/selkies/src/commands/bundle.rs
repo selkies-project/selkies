@@ -18,6 +18,9 @@
 //!   session's applications preload
 //! - `share/selkies/`: the xkb data and the buses' configuration
 //!
+//! A single-file executable unpacks this tree, its `bin/selkies` included, and becomes that
+//! server before anything else ([`super::carried`]), so nothing here differs for it.
+//!
 //! The launcher takes each program from the bundle where the bundle has it and from the host
 //! otherwise ([`Bundle::program`]), passing the bundled one the paths its compiled-in defaults
 //! do not reach. It names each by its full path rather than putting `libexec` on the session's
