@@ -376,7 +376,8 @@ impl Props<'_> {
     }
 
     /// Everything the policy is told about a client window, `geometry` its current root-relative
-    /// geometry and `parent` the policy id of the window it is transient for.
+    /// geometry and `parent` the policy id of the window it is transient for. The second value
+    /// marks a client that accepts a focus offer but must set the keyboard focus itself.
     pub fn window_info(
         &self,
         window: Window,
@@ -384,7 +385,8 @@ impl Props<'_> {
         geometry: Rect,
         parent: Option<u32>,
         output: u32,
-    ) -> WindowInfo {
+        take_focus: bool,
+    ) -> (WindowInfo, bool) {
         let (instance, class) = self.class(window);
         let transient = self.transient_for(window).is_some();
         let (hints, position_set) = self.normal_hints(window);
@@ -397,7 +399,7 @@ impl Props<'_> {
             window_type,
             WindowType::Normal | WindowType::Dialog | WindowType::Utility | WindowType::Toolbar
         );
-        WindowInfo {
+        let info = WindowInfo {
             id,
             kind: Some(WindowKind::X11 {
                 override_redirect: false,
@@ -422,8 +424,9 @@ impl Props<'_> {
             wants_maximized: has(a._NET_WM_STATE_MAXIMIZED_HORZ) || has(a._NET_WM_STATE_MAXIMIZED_VERT),
             wants_minimized: wm_hints.initially_iconic || has(a._NET_WM_STATE_HIDDEN),
             skip_taskbar: has(a._NET_WM_STATE_SKIP_TASKBAR),
-            accepts_focus: wm_hints.input || self.protocols(window).contains(&a.WM_TAKE_FOCUS),
-        }
+            accepts_focus: wm_hints.input || take_focus,
+        };
+        (info, !wm_hints.input && take_focus)
     }
 
     /// Set a 32-bit property.

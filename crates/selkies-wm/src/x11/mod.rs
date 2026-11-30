@@ -365,6 +365,15 @@ impl Drop for ManagerHandle {
     }
 }
 
+/// The focus transfer still awaiting confirmation from the X server.
+#[derive(Clone, Copy)]
+enum FocusHandoff {
+    /// The client offered focus may accept in one of its windows.
+    Offered(WindowId),
+    /// Once accepted, the client can give focus back to the previous active window.
+    ReturnTo(WindowId),
+}
+
 /// The window manager on an X server.
 pub struct Manager {
     conn: RustConnection,
@@ -395,6 +404,7 @@ pub struct Manager {
     /// The stamp of the last focus the manager set, `CurrentTime` before the first.
     focus_time: u32,
     focus: Option<WindowId>,
+    focus_handoff: Option<FocusHandoff>,
     shell: Option<ShellSupervisor>,
     running: Arc<AtomicBool>,
     /// Frames shown plainly for an effect, with the client rectangle they return to.
@@ -697,6 +707,7 @@ impl Manager {
             deferred: VecDeque::new(),
             focus_time: x11rb::CURRENT_TIME,
             focus: None,
+            focus_handoff: None,
             shell: None,
             running,
             effects: HashMap::new(),
@@ -777,14 +788,20 @@ impl Manager {
         }
     }
 
-    /// Everything the engine is told about a client, its hints in logical units.
-    fn client_info(&self, window: Window, id: WindowId, rect: Rect) -> pixelflux::wm::WindowInfo {
+    /// Update the policy's metadata and X11 focus model after a client property changes.
+    fn update_client_info(&mut self, window: Window, id: WindowId, rect: Rect) {
         let output = self.output_at(rect.x, rect.y);
         let props = self.props();
         let parent = props.transient_for(window).and_then(|p| self.id_of(p));
-        let mut info = props.window_info(window, id, rect, parent, output);
+        let protocols = props.protocols(window);
+        let take_focus = protocols.contains(&self.atoms.WM_TAKE_FOCUS);
+        let (mut info, focus_via_protocol) = props.window_info(window, id, rect, parent, output, take_focus);
         info.hints = self.logical_hints(info.hints);
-        info
+        if let Some(client) = self.clients.get_mut(&window) {
+            client.protocols = protocols;
+        }
+        self.engine.set_x11_focus_via_protocol(id, focus_via_protocol);
+        self.dispatch(Event::Changed(info));
     }
 
     /// Read the scale again after the resource database changed; when it moved, every client
@@ -817,8 +834,7 @@ impl Manager {
                 continue;
             };
             let rect = self.to_logical(pixels);
-            let info = self.client_info(window, id, rect);
-            self.dispatch(Event::Changed(info));
+            self.update_client_info(window, id, rect);
             self.dispatch(Event::Request {
                 id,
                 request: Request::Geometry(rect),
@@ -940,6 +956,11 @@ impl Manager {
 
     /// Run one engine event and carry its commands out.
     fn dispatch(&mut self, event: Event) -> Verdict {
+        if let Event::Removed { id } = event
+            && matches!(self.focus_handoff, Some(FocusHandoff::Offered(w) | FocusHandoff::ReturnTo(w)) if w == id)
+        {
+            self.focus_handoff = None;
+        }
         let mut out = Vec::new();
         let verdict = self.engine.handle(event, &mut out);
         for command in out {
@@ -1322,9 +1343,10 @@ impl Manager {
             })
             .unwrap_or((0, 0));
         let output = self.output_at(pointer.0, pointer.1);
-        let mut info = props.window_info(window, id, rect, parent, output);
-        info.hints = self.logical_hints(info.hints);
         let protocols = props.protocols(window);
+        let take_focus = protocols.contains(&self.atoms.WM_TAKE_FOCUS);
+        let (mut info, focus_via_protocol) = props.window_info(window, id, rect, parent, output, take_focus);
+        info.hints = self.logical_hints(info.hints);
         let strut = props.strut(window);
         let background = self.conn.setup().roots[self.screen].black_pixel;
         // Shape detection compares against the client's current pixel size before its first resize.
@@ -1370,6 +1392,7 @@ impl Manager {
         }
         log::debug!(target: "wm", "window {id} ({}) managed: {}x{} at {},{}", info.app_id, rect.w, rect.h, rect.x, rect.y);
         self.dispatch(Event::Added(info));
+        self.engine.set_x11_focus_via_protocol(id, focus_via_protocol);
         self.publish_icon_geometry(window, id);
         let rect = self.clients.get(&window).map(|c| c.rect).unwrap_or(rect);
         let minimized = self.clients.get(&window).is_some_and(|c| c.states.minimized);
@@ -1926,8 +1949,6 @@ impl Manager {
     /// answers `WM_TAKE_FOCUS` with one), so an older stamp leaves the input focus where it was
     /// while `_NET_ACTIVE_WINDOW` names the new window.
     fn set_focus(&mut self, id: Option<WindowId>) {
-        let previous = self.focus;
-        self.focus = id;
         let time = match self.event_time {
             x11rb::CURRENT_TIME => self.server_time(),
             time => time,
@@ -1941,34 +1962,81 @@ impl Manager {
             time
         };
         self.focus_time = time;
+        self.focus_handoff = None;
         match id.and_then(|id| self.by_id.get(&id).copied()) {
             Some(window) => {
                 let take_focus = self
                     .clients
                     .get(&window)
                     .is_some_and(|c| c.protocols.contains(&self.atoms.WM_TAKE_FOCUS));
+                if id.is_some_and(|id| self.engine.x11_focus_via_protocol(id)) {
+                    self.focus_handoff = id.map(FocusHandoff::Offered);
+                    // ICCCM globally active clients choose their own focus window.
+                    self.props().send_protocol(window, self.atoms.WM_TAKE_FOCUS, time);
+                    return;
+                }
                 let _ = self.conn.set_input_focus(InputFocus::PARENT, window, time);
                 if take_focus {
                     self.props().send_protocol(window, self.atoms.WM_TAKE_FOCUS, time);
                 }
-                self.props().set32(
-                    self.root,
-                    self.atoms._NET_ACTIVE_WINDOW,
-                    AtomEnum::WINDOW,
-                    &[window],
-                );
             }
             None => {
                 let _ = self
                     .conn
                     .set_input_focus(InputFocus::POINTER_ROOT, self.root, time);
-                self.props()
-                    .set32(self.root, self.atoms._NET_ACTIVE_WINDOW, AtomEnum::WINDOW, &[0]);
             }
         }
+        self.publish_focus(id);
+    }
+
+    /// Publish focus after a direct focus request or a client has taken the offered focus.
+    fn publish_focus(&mut self, id: Option<WindowId>) {
+        let previous = self.focus;
+        self.focus = id;
+        let window = id.and_then(|id| self.by_id.get(&id).copied()).unwrap_or(0);
+        self.props().set32(
+            self.root,
+            self.atoms._NET_ACTIVE_WINDOW,
+            AtomEnum::WINDOW,
+            &[window],
+        );
         for changed in [previous, id].into_iter().flatten() {
             if let Some(window) = self.by_id.get(&changed).copied() {
                 self.publish_states(window);
+            }
+        }
+    }
+
+    /// Read the current focus before accepting a queued FocusIn as a client handoff.
+    fn confirm_client_focus(&mut self, window: Window) {
+        let Some(id) = self.id_of(window) else { return };
+        if self.focus == Some(id) {
+            return;
+        }
+        let next = match self.focus_handoff {
+            Some(FocusHandoff::Offered(_)) => self.focus.map(FocusHandoff::ReturnTo),
+            Some(FocusHandoff::ReturnTo(owner)) if owner == id => None,
+            _ => return,
+        };
+        let Some(reply) = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok()) else {
+            return;
+        };
+        let mut focused = reply.focus;
+        while focused != window {
+            if focused <= 1 || focused == self.root {
+                return;
+            }
+            let Some(tree) = self.conn.query_tree(focused).ok().and_then(|c| c.reply().ok()) else {
+                return;
+            };
+            focused = tree.parent;
+        }
+        let mut out = Vec::new();
+        if self.engine.confirm_x11_focus(id, &mut out) {
+            self.focus_handoff = next;
+            self.publish_focus(Some(id));
+            for command in out {
+                self.apply(command);
             }
         }
     }
@@ -2133,6 +2201,21 @@ impl Manager {
             XEvent::ConfigureRequest(e) => self.configure_request(e),
             XEvent::PropertyNotify(e) => self.property_notify(e),
             XEvent::ClientMessage(e) => self.client_message(e),
+            XEvent::FocusIn(e)
+                if e.response_type & 0x80 == 0
+                    && matches!(
+                        e.mode,
+                        xproto::NotifyMode::NORMAL | xproto::NotifyMode::WHILE_GRABBED
+                    )
+                    && !matches!(
+                        e.detail,
+                        xproto::NotifyDetail::POINTER
+                            | xproto::NotifyDetail::POINTER_ROOT
+                            | xproto::NotifyDetail::NONE
+                    ) =>
+            {
+                self.confirm_client_focus(e.event);
+            }
             XEvent::ButtonPress(e) => {
                 self.last_time = e.time;
                 self.button(
@@ -2419,6 +2502,7 @@ impl Manager {
         };
         let a = self.atoms;
         let id = client.id;
+        let rect = client.rect;
         if e.atom == a._NET_WM_STRUT || e.atom == a._NET_WM_STRUT_PARTIAL {
             let strut = self.props().strut(e.window);
             if let Some(client) = self.clients.get_mut(&e.window) {
@@ -2431,18 +2515,12 @@ impl Manager {
             self.publish_icon_geometry(e.window, id);
             return;
         }
-        if e.atom == a.WM_PROTOCOLS {
-            let protocols = self.props().protocols(e.window);
-            if let Some(client) = self.clients.get_mut(&e.window) {
-                client.protocols = protocols;
-            }
-            return;
-        }
         if [
             a.WM_NAME,
             a._NET_WM_NAME,
             a.WM_CLASS,
             a.WM_HINTS,
+            a.WM_PROTOCOLS,
             a.WM_NORMAL_HINTS,
             a.WM_TRANSIENT_FOR,
             a._NET_WM_WINDOW_TYPE,
@@ -2450,8 +2528,7 @@ impl Manager {
         ]
         .contains(&e.atom)
         {
-            let info = self.client_info(e.window, id, client.rect);
-            self.dispatch(Event::Changed(info));
+            self.update_client_info(e.window, id, rect);
         }
     }
 
