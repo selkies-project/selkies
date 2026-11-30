@@ -167,16 +167,7 @@ impl Client {
                 name.as_bytes(),
             )
             .expect("name");
-        // WM_HINTS: InputHint, input true.
-        self.conn
-            .change_property32(
-                PropMode::REPLACE,
-                window,
-                AtomEnum::WM_HINTS,
-                AtomEnum::WM_HINTS,
-                &[1, 1, 0, 0, 0, 0, 0, 0, 0],
-            )
-            .expect("hints");
+        self.set_input_hint(window, true);
         self.conn
             .change_property32(
                 PropMode::REPLACE,
@@ -197,6 +188,37 @@ impl Client {
         }
         self.conn.map_window(window).expect("map");
         window
+    }
+
+    fn set_input_hint(&self, window: Window, input: bool) {
+        self.conn
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &[1, u32::from(input), 0, 0, 0, 0, 0, 0, 0],
+            )
+            .expect("hints");
+    }
+
+    /// Read the offer without accepting it, leaving the client's focus decision to the test.
+    fn focus_offer(&self, window: Window) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match self.conn.poll_for_event().expect("event") {
+                Some(Event::ClientMessage(message))
+                    if message.window == window
+                        && message.type_ == self.atoms.WM_PROTOCOLS
+                        && message.data.as_data32()[0] == self.atoms.WM_TAKE_FOCUS =>
+                {
+                    return message.data.as_data32()[1];
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+                _ => {}
+            }
+        }
+        panic!("no WM_TAKE_FOCUS offer for {window:#x}");
     }
 
     /// Answer what reached the client: a `WM_TAKE_FOCUS` with the client's own `SetInputFocus`
@@ -420,6 +442,76 @@ fn a_window_made_active_holds_the_input_focus() {
     );
     client.holds_focus(first, "the first window, clicked behind a mapping");
     assert_ne!(client.input_focus(), third);
+    manager.stop();
+}
+
+#[test]
+fn activation_uses_one_snapshot_of_the_focus_protocols() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let popup = client.map("popup", 320, 200);
+    client.holds_focus(popup, "initial popup");
+    client
+        .conn
+        .delete_property(popup, client.atoms.WM_PROTOCOLS)
+        .unwrap();
+    let owner = client.map("owner", 400, 300);
+    client.holds_focus(owner, "owner");
+
+    // Queue activation between the two notifications. Both properties are set when the
+    // manager reads them, but it has only handled the first notification when it activates.
+    client.conn.grab_server().unwrap();
+    client.set_input_hint(popup, false);
+    client.activate(popup);
+    client
+        .conn
+        .change_property32(
+            PropMode::REPLACE,
+            popup,
+            client.atoms.WM_PROTOCOLS,
+            AtomEnum::ATOM,
+            &[client.atoms.WM_TAKE_FOCUS],
+        )
+        .unwrap();
+    client.conn.ungrab_server().unwrap();
+    client.conn.flush().unwrap();
+
+    client.focus_offer(popup);
+    assert_eq!(client.input_focus(), owner);
+    assert_eq!(client.active(), Some(owner));
+    manager.stop();
+}
+
+#[test]
+fn a_client_can_accept_a_focus_offer_after_changing_hints_or_in_another_window() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let popup = client.map("popup", 320, 200);
+    client.holds_focus(popup, "initial popup");
+    let sibling = client.map("sibling", 320, 200);
+    client.holds_focus(sibling, "sibling");
+    let owner = client.map("owner", 400, 300);
+    client.holds_focus(owner, "owner");
+
+    for target in [popup, sibling] {
+        client.set_input_hint(popup, false);
+        client.activate(popup);
+        let time = client.focus_offer(popup);
+        assert_eq!(client.input_focus(), owner);
+        if target == popup {
+            client.set_input_hint(popup, true);
+        }
+        client
+            .conn
+            .set_input_focus(InputFocus::PARENT, target, time)
+            .unwrap();
+        client.conn.flush().unwrap();
+        client.holds_focus(target, "client's chosen window");
+        client.activate(owner);
+        client.holds_focus(owner, "owner reactivated");
+    }
     manager.stop();
 }
 

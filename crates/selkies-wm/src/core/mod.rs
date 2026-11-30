@@ -289,6 +289,8 @@ struct Win {
     attention: bool,
     skip_taskbar: bool,
     focusable: bool,
+    /// Whether X11 must ask the client to take focus and wait for it to do so.
+    x11_focus_via_protocol: bool,
     /// The last configure sent, so an unchanged one is not sent again.
     sent: Option<(Rect, States)>,
     frame_key: Option<FrameKey>,
@@ -302,6 +304,19 @@ struct Win {
 }
 
 impl Win {
+    fn accepts_focus(info: &WindowInfo) -> bool {
+        info.accepts_focus
+            && !matches!(
+                info.window_type,
+                WindowType::Dock
+                    | WindowType::Desktop
+                    | WindowType::Notification
+                    | WindowType::Tooltip
+                    | WindowType::Splash
+                    | WindowType::Dnd
+            )
+    }
+
     fn kind_layer(&self, focused: bool) -> Layer {
         if self.fullscreen && focused {
             return Layer::Fullscreen;
@@ -922,16 +937,8 @@ impl Engine {
             decorated: true,
             attention: false,
             skip_taskbar: info.skip_taskbar || rule.as_ref().and_then(|r| r.skip_taskbar).unwrap_or(false),
-            focusable: info.accepts_focus
-                && !matches!(
-                    info.window_type,
-                    WindowType::Dock
-                        | WindowType::Desktop
-                        | WindowType::Notification
-                        | WindowType::Tooltip
-                        | WindowType::Splash
-                        | WindowType::Dnd
-                ),
+            focusable: Win::accepts_focus(&info),
+            x11_focus_via_protocol: false,
             sent: None,
             frame_key: None,
             output,
@@ -1275,6 +1282,9 @@ impl Engine {
         let Some(win) = self.windows.get_mut(&id) else {
             return;
         };
+        if self.backend == Backend::X11 {
+            win.focusable = Win::accepts_focus(&info);
+        }
         let was = std::mem::replace(&mut win.info, info);
         let (decoration_changed, parent_changed) = {
             let win = &self.windows[&id];
@@ -2553,6 +2563,27 @@ impl Engine {
         current
     }
 
+    pub(crate) fn set_x11_focus_via_protocol(&mut self, id: WindowId, via_protocol: bool) {
+        if let Some(win) = self.windows.get_mut(&id) {
+            win.x11_focus_via_protocol = via_protocol;
+        }
+    }
+
+    pub(crate) fn x11_focus_via_protocol(&self, id: WindowId) -> bool {
+        self.win(id).is_some_and(|win| win.x11_focus_via_protocol)
+    }
+
+    /// Commit a focus handoff observed by the X11 backend without issuing another request.
+    pub(crate) fn confirm_x11_focus(&mut self, id: WindowId, out: &mut Vec<Command>) -> bool {
+        if self.focus == Some(id) || !self.win(id).is_some_and(|win| win.shown() && win.focusable) {
+            return false;
+        }
+        self.record_focus(Some(id));
+        self.tell_bar_edge();
+        out.append(&mut self.out);
+        true
+    }
+
     fn set_focus(&mut self, id: Option<WindowId>) {
         let id = id
             .map(|i| self.focus_target(i))
@@ -2570,9 +2601,21 @@ impl Engine {
             }
             return;
         }
+        if let Some(id) = id.filter(|id| self.x11_focus_via_protocol(*id)) {
+            if self.focus.is_none() {
+                self.out.push(Command::Focus(None));
+            }
+            self.out.push(Command::Focus(Some(id)));
+            self.raise(id);
+            return;
+        }
+        self.out.push(Command::Focus(id));
+        self.record_focus(id);
+    }
+
+    fn record_focus(&mut self, id: Option<WindowId>) {
         let previous = self.focus;
         self.focus = id;
-        self.out.push(Command::Focus(id));
         if let Some(prev) = previous {
             self.configure(prev);
             self.render_frame(prev);
@@ -6073,6 +6116,37 @@ mod tests {
             &mut out,
         );
         out
+    }
+
+    #[test]
+    fn x11_focus_offer_preserves_the_active_window_until_the_client_takes_focus() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        open(&mut engine, 1, 600, 400);
+        let mut out = Vec::new();
+        engine.handle(Event::Added(info(2)), &mut out);
+        engine.set_x11_focus_via_protocol(2, true);
+        out.clear();
+        engine.handle(
+            Event::Mapped {
+                id: 2,
+                size: Size { w: 300, h: 200 },
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|c| matches!(c, Command::Focus(Some(2)))));
+        assert_eq!(engine.focus, Some(1));
+        assert_eq!(engine.mru, [1]);
+
+        out.clear();
+        assert!(engine.confirm_x11_focus(2, &mut out));
+        assert_eq!(engine.focus, Some(2));
+        assert_eq!(engine.mru, [2, 1]);
+        assert!(out.iter().any(|c| matches!(
+            c,
+            Command::Configure { id: 2, states, .. } if states.activated
+        )));
+        assert!(!out.iter().any(|c| matches!(c, Command::Focus(_))));
     }
 
     /// A new window is placed in the workarea below its frame, framed, focused, and stacked on
