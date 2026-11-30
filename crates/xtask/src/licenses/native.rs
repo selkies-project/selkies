@@ -270,8 +270,9 @@ pub const NATIVE: &[Native] = &[
         server: Some(Text {
             library: "libpulse",
             license: "LGPL-2.1-or-later",
-            how: "linked shared library, replaceable; the sound-server control plane \
-                  (`libpulse-binding`) and pcmflux's capture",
+            how: "shared library, replaceable, opened at run time in the release bundles \
+                  (`infra/bundle/pulse-loader.c`) and linked in other builds; the sound-server \
+                  control plane (`libpulse-binding`) and pcmflux's capture",
         }),
         wheel: None,
     },

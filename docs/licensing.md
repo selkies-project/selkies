@@ -102,7 +102,7 @@ contains the crate: the default GPL one, or the non-GPL one with pixelflux's
 | libinput | `input-sys` | MIT | permissive | both | in the graph through smithay's libinput backend, which pixelflux does not use; nothing is linked |
 | libudev (systemd) | `libudev-sys` | LGPL-2.1-or-later | weak copyleft | both | in the graph through smithay's udev backend, which pixelflux does not use; nothing is linked |
 | libxkbcommon | `xkbcommon` | MIT | permissive | both | linked shared library; keymaps, in the server and in pixelflux |
-| libpulse | `libpulse-sys` | LGPL-2.1-or-later | weak copyleft | both | linked shared library, replaceable; the sound-server control plane (`libpulse-binding`) and pcmflux's capture |
+| libpulse | `libpulse-sys` | LGPL-2.1-or-later | weak copyleft | both | shared library, replaceable, opened at run time in the release bundles (`infra/bundle/pulse-loader.c`) and linked in other builds; the sound-server control plane (`libpulse-binding`) and pcmflux's capture |
 | libopus | `opusic-sys` | BSD-3-Clause | permissive | both | compiled from the source bundled in the crate and linked statically, through pcmflux; Opus |
 | AWS-LC | `aws-lc-sys` | ISC AND Apache-2.0 AND MIT AND BSD-3-Clause | permissive | both | compiled from the source vendored in the crate and linked statically; the HTTPS server's, the WebRTC stack's, and outgoing requests' cryptography (`aws-lc-rs`) |
 | NVML (`libnvidia-ml.so.1`) | `nvml-wrapper-sys` | proprietary (NVIDIA driver) | permissive | both | `dlopen` at run time when present, never linked or shipped; GPU statistics |

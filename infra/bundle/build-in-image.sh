@@ -28,7 +28,9 @@
 # run time), and libasound, by which an application loads the ALSA modules.
 # The server and the shell link the C++ runtime and the unwinder in from the
 # compiler's own archives and export none of either, so a driver's C++ code
-# binds the host's. The X servers carry nothing of their own at all.
+# binds the host's. They need the C library alone to start: the server opens
+# the bundle's libpulse when it first needs it (pulse-loader.c). The X servers
+# carry nothing of their own at all.
 #
 # Runs inside the bundle's toolchain image (infra/bundle/Dockerfile, which
 # infra/bundle/build.sh picks), whose C library is the bundle's floor, and takes
@@ -86,8 +88,8 @@ export PATH="/opt/python/cp312-cp312/bin:${PATH}"
 
 
 # The server links the libgbm loader and pixman from the archives the X servers
-# were built with: -lgbm and -lpixman-1 find a directory holding only the
-# archive first, so neither is a library the host has to have
+# were built with, and the libpulse loader: -lgbm, -lpixman-1, and -lpulse find
+# a directory holding only the archive first, so the server needs none to start
 if [ -z "${SELKIES_CODECS:-}" ]; then
     [ -f "${TOOLCHAIN}/codecs/env.sh" ] \
         || "${REPO}/infra/packaging/codecs.sh" "${TOOLCHAIN}/codecs" "${REPO}/crates/pixelflux"
@@ -96,10 +98,13 @@ fi
 STATIC="${BUILD}/static-link"
 mkdir -p "${STATIC}"
 cp "${TOOLCHAIN}/xservers/deps/lib/libgbm.a" "${TOOLCHAIN}/xservers/deps/lib/libpixman-1.a" "${STATIC}/"
+cc -O2 -fPIC -Wall -Werror -c "${REPO}/infra/bundle/pulse-loader.c" -o "${BUILD}/pulse-loader.o"
+ar rcs "${STATIC}/libpulse.a" "${BUILD}/pulse-loader.o"
 export LIBRARY_PATH="${STATIC}:${LIBRARY_PATH}"
 # The build image's own link names would be found first on the search path the
 # crates' build scripts add; this image is thrown away with them
-rm -f /usr/lib64/libgbm.so /usr/lib64/libpixman-1.so /usr/lib/libgbm.so /usr/lib/libpixman-1.so
+rm -f /usr/lib64/libgbm.so /usr/lib64/libpixman-1.so /usr/lib64/libpulse.so \
+    /usr/lib/libgbm.so /usr/lib/libpixman-1.so /usr/lib/libpulse.so
 # The C++ runtime and the unwinder, from the compiler's archives: -lstdc++ and
 # the standard library's -lgcc_s find these before the shared ones
 RUNTIME="${BUILD}/static-runtime"
@@ -319,13 +324,17 @@ if find "${LIBDIR}" -name 'libxcb*' | grep -q . \
     echo "the bundle carries or exports libxcb" >&2
     exit 1
 fi
-# The server and the shell link no C++ runtime or unwinder but the ones inside
-# them, and export neither: a host's GPU driver would bind an exported one
+# The server and the shell need the C library alone to start, and export nothing
+# of the C++ runtime or the unwinder inside them: a host's GPU driver would bind
+# an exported one. The libpulse the server opens is in the bundle.
+test -f "${LIBDIR}/libpulse.so.0"
 for bin in selkies selkies-desktop; do
-    if readelf -d "${TREE}/bin/${bin}" | grep -F '(NEEDED)' | grep -qE 'lib(stdc\+\+|gcc_s)\.so' \
-        || nm -D --defined-only "${TREE}/bin/${bin}" \
+    other="$(readelf -d "${TREE}/bin/${bin}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' \
+        | grep -vxE 'lib(c|m|dl|pthread|rt)\.so\.[0-9]+|ld-linux[-a-z0-9_]*\.so\.[0-9]+|(ld|libc)\.musl-[a-z0-9_]+\.so\.1' || true)"
+    [ -z "${other}" ] || { echo "bin/${bin} links ${other}" >&2; exit 1; }
+    if nm -D --defined-only "${TREE}/bin/${bin}" \
             | grep -qE ' (_ZS|_ZNS|_ZNKS|_ZT[ISV]|__cxa_|__gxx_|_Unwind_|__(de)?register_frame)'; then
-        echo "bin/${bin} links or exports a C++ runtime or unwinder" >&2
+        echo "bin/${bin} exports a C++ runtime or unwinder" >&2
         exit 1
     fi
 done
