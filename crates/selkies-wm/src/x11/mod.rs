@@ -365,6 +365,15 @@ impl Drop for ManagerHandle {
     }
 }
 
+/// The focus transfer still awaiting confirmation from the X server.
+#[derive(Clone, Copy)]
+enum FocusHandoff {
+    /// The client offered focus may accept in one of its windows.
+    Offered(WindowId),
+    /// Once accepted, the client can give focus back to the previous active window.
+    ReturnTo(WindowId),
+}
+
 /// The window manager on an X server.
 pub struct Manager {
     conn: RustConnection,
@@ -395,8 +404,7 @@ pub struct Manager {
     /// The stamp of the last focus the manager set, `CurrentTime` before the first.
     focus_time: u32,
     focus: Option<WindowId>,
-    /// The client offered WM_TAKE_FOCUS, until focus leaves it or the manager supersedes the offer.
-    focus_offer: Option<WindowId>,
+    focus_handoff: Option<FocusHandoff>,
     shell: Option<ShellSupervisor>,
     running: Arc<AtomicBool>,
     /// Frames shown plainly for an effect, with the client rectangle they return to.
@@ -699,7 +707,7 @@ impl Manager {
             deferred: VecDeque::new(),
             focus_time: x11rb::CURRENT_TIME,
             focus: None,
-            focus_offer: None,
+            focus_handoff: None,
             shell: None,
             running,
             effects: HashMap::new(),
@@ -948,6 +956,11 @@ impl Manager {
 
     /// Run one engine event and carry its commands out.
     fn dispatch(&mut self, event: Event) -> Verdict {
+        if let Event::Removed { id } = event
+            && matches!(self.focus_handoff, Some(FocusHandoff::Offered(w) | FocusHandoff::ReturnTo(w)) if w == id)
+        {
+            self.focus_handoff = None;
+        }
         let mut out = Vec::new();
         let verdict = self.engine.handle(event, &mut out);
         for command in out {
@@ -1451,9 +1464,6 @@ impl Manager {
             return;
         };
         let _ = self.conn.shape_select_input(window, false);
-        if self.focus_offer == Some(client.id) {
-            self.focus_offer = None;
-        }
         self.by_id.remove(&client.id);
         self.effects.remove(&client.id);
         let at = client.frame.client;
@@ -1952,7 +1962,7 @@ impl Manager {
             time
         };
         self.focus_time = time;
-        self.focus_offer = None;
+        self.focus_handoff = None;
         match id.and_then(|id| self.by_id.get(&id).copied()) {
             Some(window) => {
                 let take_focus = self
@@ -1960,7 +1970,7 @@ impl Manager {
                     .get(&window)
                     .is_some_and(|c| c.protocols.contains(&self.atoms.WM_TAKE_FOCUS));
                 if id.is_some_and(|id| self.engine.x11_focus_via_protocol(id)) {
-                    self.focus_offer = id;
+                    self.focus_handoff = id.map(FocusHandoff::Offered);
                     // ICCCM globally active clients choose their own focus window.
                     self.props().send_protocol(window, self.atoms.WM_TAKE_FOCUS, time);
                     return;
@@ -2000,9 +2010,14 @@ impl Manager {
     /// Read the current focus before accepting a queued FocusIn as a client handoff.
     fn confirm_client_focus(&mut self, window: Window) {
         let Some(id) = self.id_of(window) else { return };
-        if self.focus == Some(id) || self.focus_offer.is_none() {
+        if self.focus == Some(id) {
             return;
         }
+        let next = match self.focus_handoff {
+            Some(FocusHandoff::Offered(_)) => self.focus.map(FocusHandoff::ReturnTo),
+            Some(FocusHandoff::ReturnTo(owner)) if owner == id => None,
+            _ => return,
+        };
         let Some(reply) = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok()) else {
             return;
         };
@@ -2018,9 +2033,7 @@ impl Manager {
         }
         let mut out = Vec::new();
         if self.engine.confirm_x11_focus(id, &mut out) {
-            if self.focus_offer != Some(id) {
-                self.focus_offer = None;
-            }
+            self.focus_handoff = next;
             self.publish_focus(Some(id));
             for command in out {
                 self.apply(command);

@@ -515,6 +515,48 @@ fn a_client_can_accept_a_focus_offer_after_changing_hints_or_in_another_window()
     manager.stop();
 }
 
+/// An accepted offer allows the popup to return focus to its previous owner exactly once.
+#[test]
+fn a_completed_focus_offer_only_allows_a_return_to_the_previous_window() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let other = client.map("other", 300, 200);
+    client.holds_focus(other, "other window");
+    let popup = client.map("popup", 320, 200);
+    client.holds_focus(popup, "initial popup");
+    let owner = client.map("owner", 400, 300);
+    client.holds_focus(owner, "owner");
+    client.set_input_hint(popup, false);
+    client.activate(popup);
+    let time = client.focus_offer(popup);
+
+    let move_focus = |window| {
+        client
+            .conn
+            .set_input_focus(InputFocus::PARENT, window, time)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(client.input_focus(), window);
+    };
+    move_focus(popup);
+    client.holds_focus(popup, "accepted popup");
+    move_focus(other);
+    assert!(
+        !client.until(Duration::from_millis(300), |c| c.active() != Some(popup)),
+        "a third window was published on the completed offer"
+    );
+    move_focus(owner);
+    client.holds_focus(owner, "owner after the popup returned focus");
+    move_focus(popup);
+    assert!(
+        !client.until(Duration::from_millis(300), |c| c.active() != Some(owner)),
+        "returning focus opened another handoff"
+    );
+    manager.stop();
+}
+
 /// A window mapped with an odd pixel height at scale two accepts pointer input below
 /// its original size after it grows.
 #[test]
