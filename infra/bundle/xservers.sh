@@ -70,17 +70,18 @@ export CFLAGS="-O2 -fPIC" CXXFLAGS="-O2 -fPIC"
 export ACLOCAL_PATH="${DEPS}/share/aclocal"
 
 # fetch <url> <sha256>: the source, unpacked under src/, its directory printed
+# Each step returns its failure: busybox's sh does not exit on one inside $(...)
 fetch() {
     name="$(basename "$1")"
     if [ ! -f "${CACHE}/${name}" ]; then
-        curl -fsSL --retry 5 --connect-timeout 30 -o "${CACHE}/${name}.part" "$1"
-        mv "${CACHE}/${name}.part" "${CACHE}/${name}"
+        curl -fsSL --retry 5 --connect-timeout 30 -o "${CACHE}/${name}.part" "$1" || return 1
+        mv "${CACHE}/${name}.part" "${CACHE}/${name}" || return 1
     fi
-    echo "$2  ${CACHE}/${name}" | sha256sum -c - >&2
+    echo "$2  ${CACHE}/${name}" | sha256sum -c - >&2 || return 1
     dir="${BUILD}/src/${3:-$(echo "${name}" | sed -E 's/\.tar\.(gz|xz)$//')}"
     rm -rf "${dir}"
     mkdir -p "${dir}"
-    tar -xf "${CACHE}/${name}" -C "${dir}" --strip-components=1
+    tar -xf "${CACHE}/${name}" -C "${dir}" --strip-components=1 || return 1
     echo "${dir}"
 }
 
@@ -169,7 +170,7 @@ d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libxshmfence-1.3.
 autotools "${d}"
 # FreeType, through which libXfont2 opens the scalable core fonts (Type1, TrueType)
 # a distribution installs for the X11 applications that ask for them
-d="$(fetch https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz \
+d="$(fetch https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz \
     0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289)"
 autotools "${d}" --with-zlib=yes --with-bzip2=no --with-png=no --with-harfbuzz=no --with-brotli=no
 d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libfontenc-1.1.8.tar.xz \
