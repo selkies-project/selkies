@@ -356,6 +356,13 @@ const BLINK_LINUX_NOTCH_PX = 120;
 /** The finest step Blink on Linux is taken to report a wheel in: an eighth of its notch. */
 const BLINK_WHEEL_STEP_PX = 15;
 
+/**
+ * How far from whole a count of Blink's wheel steps may be. At a fractional
+ * scale Blink divides a whole step by the scale with rounding, so 15 px comes
+ * as 15.000000357627878 at 167 %. A touchpad's fractions are far larger.
+ */
+const BLINK_WHEEL_STEP_TOLERANCE = 1e-4;
+
 /** The legacy `wheelDelta` of one wheel notch (`_webKitGtkWheelNotches`). */
 const LEGACY_WHEEL_DELTA_PER_NOTCH = 120;
 
@@ -5306,12 +5313,16 @@ export class Input {
      * Linux: a notch there is `BLINK_LINUX_NOTCH_PX`, a high-resolution wheel
      * reports it in steps of `BLINK_WHEEL_STEP_PX` or a multiple (15 px for a
      * wheel of eighth steps, 30 for one of quarters), and a touchpad's axis
-     * unit is 12 px, which leaves its deltas fractions of a pixel.
+     * unit is 12 px, which leaves its deltas fractions of a pixel. A step is
+     * whole to within `BLINK_WHEEL_STEP_TOLERANCE`.
      * @param delta
      * @returns
      */
     _isBlinkWheelStep(delta: number): boolean {
-        return this._isLinuxBlink() && Number.isInteger(delta) && delta % BLINK_WHEEL_STEP_PX === 0;
+        if (!this._isLinuxBlink()) return false;
+        const steps = delta / BLINK_WHEEL_STEP_PX;
+        const whole = Math.round(steps);
+        return delta === 0 || (whole !== 0 && Math.abs(steps - whole) < BLINK_WHEEL_STEP_TOLERANCE);
     }
 
     /**
@@ -5511,7 +5522,7 @@ export class Input {
         // DOM_DELTA_PIXEL
         if (magnitude < this._smallestDeltaY) { this._smallestDeltaY = magnitude; }
         if (this._isBlinkWheelStep(deltaY) && !(this._wheelClassified && this._allowThreshold)) {
-            return magnitude / BLINK_LINUX_NOTCH_PX;
+            return Math.round(Math.abs(deltaY) / BLINK_WHEEL_STEP_PX) * BLINK_WHEEL_STEP_PX / BLINK_LINUX_NOTCH_PX;
         }
         if (this._allowThreshold) {
             return magnitude / 100;

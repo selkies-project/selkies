@@ -196,6 +196,27 @@ for (const finger of [true, false]) {
           fingers(sent).filter((m) => m !== 'sfe').length === flick.length && pulses(sent).length === 0,
           JSON.stringify(sent));
 }
+// At a fractional scale (167 %) Chromium's whole steps come with a rounding error,
+// 15.000000357627878 for 15, and one the other way falls under the whole number.
+for (const [side, error] of [['over', 2.3841858e-8], ['under', -2.3841858e-8]] as const) {
+    for (const finger of [true, false]) {
+        const session = finger ? 'finger scroll' : 'no finger scroll';
+        const { input, sent } = makeInput(finger);
+        for (const d of [...BLINK_HIRES_FIRST, ...Array.from({ length: 4 }, () => BLINK_HIRES_NEXT).flat()]) wheel(input, d * (1 + error), { ms: 12 });
+        advance(300);
+        check(`Blink on Linux at 167 %, ${session}: a high-resolution wheel's steps just ${side} whole are a notch each`,
+              downs(sent) === 5 && fingers(sent).length === 0, JSON.stringify(sent));
+    }
+}
+{
+    const { input, sent } = makeInput(true);
+    const stroke = [0.001, 5.250000125169757, 10.546875, 15.796875, 10.546875, 5.250000125169757];
+    for (const d of stroke) wheel(input, d);
+    advance(300);
+    check('Blink on Linux at 167 %: a touchpad\'s pixels stay a finger\'s',
+          fingers(sent).filter((m) => m !== 'sfe').length === stroke.length && pulses(sent).length === 0,
+          JSON.stringify(sent));
+}
 setPlatform(...MAC_BLINK);
 {
     const { input, sent } = makeInput(true);
