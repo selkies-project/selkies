@@ -201,7 +201,8 @@ fn entry_points(project: &toml::Table) -> Result<String, String> {
 }
 
 /// Every file under `root` as (path under it, path on disk), in path order, links followed;
-/// a link to a directory is skipped, as one a wheel cannot carry, and one out of `root` fails.
+/// a link to a directory is skipped, as one a wheel cannot carry, and one out of `root` fails,
+/// as does an empty directory, which would be missing from what only files are put into.
 fn bundle_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let canonical_root = root
         .canonicalize()
@@ -209,9 +210,11 @@ fn bundle_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut files = Vec::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
+        let mut empty = true;
         for entry in
             fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?
         {
+            empty = false;
             let path = entry
                 .map_err(|e| format!("{}: {e}", directory.display()))?
                 .path();
@@ -235,6 +238,9 @@ fn bundle_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
                 return Err(format!("{}: a link out of the bundle", relative.display()));
             }
             files.push((relative, path));
+        }
+        if empty {
+            return Err(format!("{}: an empty directory", directory.display()));
         }
     }
     files.sort();
@@ -445,6 +451,22 @@ mod tests {
 
     /// A bundle of a script, a library behind a link, and a data file builds a wheel that
     /// installs each where the bundle has it, with its mode, and records each.
+    #[test]
+    fn an_empty_directory_is_refused() {
+        let scratch = Scratch::new("selkies-wheel-empty").unwrap();
+        let filter = scratch.0.join("lib/cups/filter");
+        fs::create_dir_all(&filter).unwrap();
+        let refused = bundle_files(&scratch.0).unwrap_err();
+        assert!(
+            refused.ends_with("lib/cups/filter: an empty directory"),
+            "{refused}"
+        );
+        fs::write(filter.join("README"), "").unwrap();
+        let files = bundle_files(&scratch.0).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "lib/cups/filter/README");
+    }
+
     #[test]
     fn a_bundle_becomes_scripts_and_data_under_one_prefix() {
         let scratch = Scratch::new("selkies-wheel-test").expect("scratch");

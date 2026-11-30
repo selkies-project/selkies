@@ -83,6 +83,10 @@ export PATH="/opt/python/cp312-cp312/bin:${PATH}"
 
 "${REPO}/infra/bundle/xservers.sh" "${TREE}"
 "${REPO}/infra/bundle/cups.sh" "${TREE}"
+# The server takes a scheduler whose filter directory is there, and a wheel
+# carries files alone
+echo "The print queue's filters go here; the scheduler needs none for PDF." \
+    > "${TREE}/libexec/selkies/cups/lib/cups/filter/README"
 "${REPO}/infra/bundle/dbus.sh" "${TOOLCHAIN}/dbus"
 "${REPO}/infra/bundle/alsa-pulse.sh" "${TOOLCHAIN}/alsa-pulse"
 

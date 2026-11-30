@@ -8,7 +8,8 @@
 # no login of its own: with no password set it has to refuse to start, saying
 # how to name one, before any of its session comes up. Given a password file, it
 # has to say where it is, serve HTTPS on localhost:8080 behind that login,
-# refuse a request without it, and keep its desktop shell running: on a host
+# refuse a request without it, start its print queue, and keep its desktop
+# shell running: on a host
 # with nothing installed but the wheel, a shell that cannot find a font or a
 # library exits and is restarted, which the log shows. Where localhost resolves
 # to ::1 the entry page is moved to 127.0.0.1 before the login, which curl
@@ -92,4 +93,9 @@ grep -qF "selkies-desktop started" "${LOG}" || fail "the desktop shell never sta
 if grep -qE "selkies-desktop exited|panicked" "${LOG}"; then
     fail "the desktop shell exited"
 fi
+for _ in $(seq 1 30); do
+    grep -qF "Print queue Selkies listening" "${LOG}" && break
+    sleep 1
+done
+grep -qF "Print queue Selkies listening" "${LOG}" || fail "the print queue never started"
 echo "a bare selkies refuses a login with no password, and serves its desktop at ${URL} behind the one it is given"
