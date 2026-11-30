@@ -16,11 +16,11 @@
 //! [`SpoolWatcher`] reads inotify on the spool from a thread of its own: a document renamed
 //! into place or closed after being written there is whole at that event; one that only
 //! appears is announced once it has sat unopened for [`SETTLE_SECONDS`], which is what tells
-//! it apart from a file still being written. [`PrintQueue`] runs a copy of the installed
-//! `cupsd` under the runtime directory with its whole state there, so nothing under `/etc/cups`
-//! is touched and no privilege is needed; applications reach it with `CUPS_SERVER` set to its
-//! socket. The scheduler is the release bundle's where Selkies runs from one
-//! ([`crate::commands::bundle`]), else the host's. The queue takes PDF, which a document has
+//! it apart from a file still being written. [`PrintQueue`] runs `cupsd` with its whole state
+//! under the runtime directory, so nothing under `/etc/cups` is touched and no privilege is
+//! needed; applications reach it with `CUPS_SERVER` set to its socket. The scheduler is the
+//! release bundle's, run in place, where Selkies runs from one ([`crate::commands::bundle`]),
+//! else a copy of the host's under the runtime directory. The queue takes PDF, which a document has
 //! become by the time it reaches the backend: where the scheduler's tree has `pdftopdf`, from
 //! cups-filters, every format it converts arrives through it as the host's CUPS would print
 //! it, and where it has none, as in the bundle, a PDF goes to the backend as it was printed
@@ -434,6 +434,13 @@ impl PrintQueue {
         ))
     }
 
+    /// Whether the scheduler at `cupsd` runs where it is: the one under `bundle`, the release
+    /// bundle's `libexec`. No distribution confines that path, and the program finds the
+    /// libraries the bundle carries only relative to where it stands.
+    fn runs_in_place(cupsd: &Path, bundle: Option<&Path>) -> bool {
+        bundle.is_some_and(|libexec| cupsd.starts_with(libexec))
+    }
+
     /// [`PrintQueue::programs`] over an explicit search path.
     pub fn programs_on(path: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
         let cupsd = which_in(path, "cupsd", AccessFlags::X_OK)?;
@@ -554,11 +561,12 @@ impl PrintQueue {
 
     /// Start the scheduler; `false` where CUPS is not installed or the queue did not come up.
     ///
-    /// The scheduler runs as a copy of the program: a distribution confines the system
+    /// A host's scheduler runs as a copy of the program: a distribution confines the system
     /// scheduler, by its path, to the system's directories and backends, which a queue under
     /// the runtime directory has neither of. The copy is renamed into place, which a scheduler
     /// still running the old copy (left by a server that died without stopping it) never
-    /// blocks the way writing over its program would.
+    /// blocks the way writing over its program would. The bundle's runs in place
+    /// ([`PrintQueue::runs_in_place`]).
     pub async fn start(&mut self) -> bool {
         let Some((cupsd, server_bin, data_dir)) = Self::programs() else {
             match Self::locked_scheduler() {
@@ -574,9 +582,18 @@ impl PrintQueue {
             }
             return false;
         };
-        let program = self.root.join("cupsd");
+        let bundle = crate::commands::bundle::Bundle::locate().map(|b| b.libexec());
+        let in_place = Self::runs_in_place(&cupsd, bundle.as_deref());
+        let program = if in_place {
+            cupsd.clone()
+        } else {
+            self.root.join("cupsd")
+        };
         let staged = self.root.join("cupsd.new");
         let prepared = self.prepare(&server_bin, &data_dir).and_then(|_| {
+            if in_place {
+                return Ok(());
+            }
             std::fs::copy(&cupsd, &staged)?;
             std::fs::rename(&staged, &program)
         });
@@ -865,6 +882,21 @@ mod tests {
         );
         watcher.stop();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The bundle's scheduler runs where it stands; a host's is copied, beside a bundle or not.
+    #[test]
+    fn only_the_bundles_scheduler_runs_in_place() {
+        let bundle = Path::new("/opt/selkies-2.4.0/libexec/selkies");
+        let bundled = bundle.join("cups/sbin/cupsd");
+        let host = Path::new("/usr/sbin/cupsd");
+        assert!(PrintQueue::runs_in_place(&bundled, Some(bundle)));
+        assert!(!PrintQueue::runs_in_place(host, Some(bundle)));
+        assert!(!PrintQueue::runs_in_place(host, None));
+        assert!(!PrintQueue::runs_in_place(
+            Path::new("/opt/selkies-2.4.0/libexec/selkies-other/cups/sbin/cupsd"),
+            Some(bundle)
+        ));
     }
 
     #[test]

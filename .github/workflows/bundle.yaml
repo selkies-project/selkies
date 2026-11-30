@@ -93,9 +93,10 @@ jobs:
         # Nothing the bundle carries is installed on a host: every program it
         # carries and every sound server module has to resolve what it links,
         # at the versions it needs, the session's buses, sound server, and X
-        # server are the bundle's, and its server has to answer
+        # server are the bundle's, its server has to answer, and its print
+        # queue has to come up (Fedora ships no libcrypt.so.1 by default)
         env:
-          HOSTS: ${{ inputs.libc == 'musl' && steps.platform.outputs.floor_host || format('debian:stable-slim {0}', steps.platform.outputs.floor_host) }}
+          HOSTS: ${{ inputs.libc == 'musl' && steps.platform.outputs.floor_host || format('debian:stable-slim fedora:43 {0}', steps.platform.outputs.floor_host) }}
         run: |
           mkdir -p unpacked && tar -C unpacked -xzf out/selkies-*.tar.gz
           for host in ${HOSTS}; do
@@ -103,6 +104,7 @@ jobs:
             case "${host}" in
               alpine:*) setup='apk add --no-cache -q bash curl procps' ;;
               debian:*) setup='apt-get update -qq > /dev/null && apt-get install -y -qq curl procps > /dev/null' ;;
+              fedora:*) setup='dnf install -y -q util-linux > /dev/null' ;;
               *) setup=true ;;
             esac
             scripts/ci/retry.sh 5 60 docker pull "${host}"
@@ -121,8 +123,13 @@ jobs:
                 curl -fs http://127.0.0.1:8080/api/health > /dev/null && break
                 sleep 1
               done
+              for _ in $(seq 1 30); do
+                grep -q "Print queue Selkies listening" /tmp/log && break
+                sleep 1
+              done
               cat /tmp/log
-              curl -fs http://127.0.0.1:8080/api/health'
+              curl -fs http://127.0.0.1:8080/api/health
+              grep -q "Print queue Selkies listening" /tmp/log'
             echo "::endgroup::"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

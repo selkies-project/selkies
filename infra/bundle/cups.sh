@@ -16,11 +16,11 @@
 #
 # On glibc the scheduler links libxcrypt's libcrypt.so.1, built from the release
 # pinned here with glibc's interface and put in the tree's lib/selkies, rather
-# than the builder image's libcrypt. The print queue runs a copy of cupsd
-# outside the bundle, which its run path does not reach, so crypt is bound to
-# the symbol version libcrypt.so.1 keeps for glibc compatibility, which glibc's
-# own libcrypt and libxcrypt's compatible builds export alike: the copy runs
-# against whichever libcrypt.so.1 a host has.
+# than the builder image's libcrypt. The print queue runs cupsd where it stands
+# in the bundle, where its run path reaches that library, so a host needs no
+# libcrypt.so.1. crypt is bound to the symbol version libcrypt.so.1 keeps for
+# glibc compatibility, which glibc's own libcrypt and libxcrypt's compatible
+# builds export alike.
 #
 # Runs inside the bundle's build image after xservers.sh, whose static zlib it
 # links, once into the bundle's toolchain image (infra/bundle/Dockerfile) under
