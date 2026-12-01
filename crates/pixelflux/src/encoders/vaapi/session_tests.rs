@@ -1368,6 +1368,11 @@ fn a_failed_get_image_leaves_no_leaked_image() {
         );
     });
 }
+
+/// Where the driver offers no way to carry the pattern the color probe needs -- no image of
+/// its surfaces and none it will create -- the session keeps declaring the color it asked
+/// for, and the stream carries that. A dmabuf session opens with no upload path of its own,
+/// so it is only the probe the driver here refuses.
 #[test]
 fn a_color_probe_the_driver_cannot_serve_leaves_the_asked_color_declared() {
     let mut refusing = Driver::generous();
