@@ -3685,6 +3685,84 @@ mod tests {
         assert_eq!(slices, wanted);
     }
 
+    /// On a VA-API device (`cargo test vaapi_color_patches -- --ignored --nocapture`): flat
+    /// patches of (191,0,0), (0,191,0) and (0,0,191) encode and decode back to their raw
+    /// Y, Cb and Cr, so the chroma as well as the luma can be checked against the BT.601
+    /// full-range values (57/96/224, 112/65/48, 22/224/112). The probe reads only luma,
+    /// so this is what decides whether its matrix is right.
+    #[test]
+    #[ignore]
+    fn vaapi_color_patches_are_bt601_full_range() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        let (w, h) = (960usize, 256usize);
+        let settings = CaptureSettings {
+            width: w as i32,
+            height: h as i32,
+            codec: Codec::H264,
+            omit_stripe_headers: true,
+            ..Default::default()
+        };
+        let mut enc = match VaapiEncoder::new(&settings, Codec::H264, Input::Host { rgba: false }) {
+            Ok(enc) => enc,
+            Err(e) => {
+                println!("H264: {e}");
+                return;
+            }
+        };
+        println!("H264 on {}, full range: {}", enc.vendor(), enc.is_full_range());
+        let band = w / 3;
+        let mut frame = vec![0u8; w * h * 4];
+        for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = i % w;
+            let (r, g, b) = if x < band {
+                (191u8, 0u8, 0u8)
+            } else if x < 2 * band {
+                (0u8, 191u8, 0u8)
+            } else {
+                (0u8, 0u8, 191u8)
+            };
+            // BGRA byte order.
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+            px[3] = 0xff;
+        }
+        let out = enc
+            .encode_host(&frame, w * 4, false, 0, 25, true)
+            .expect("encode");
+        let mut dec = VideoDecoder::new(Codec::H264).expect("decoder");
+        assert!(dec.decode(&out).expect("decode"));
+        let pic = dec.frame().expect("frame");
+        let names = ["red", "green", "blue"];
+        let expected = [(57i32, 96i32, 224i32), (112, 65, 48), (22, 224, 112)];
+        for (k, name) in names.iter().enumerate() {
+            let x0 = k * band + band / 4;
+            let x1 = k * band + 3 * band / 4;
+            let (mut ya, mut ua, mut va, mut n) = (0i64, 0i64, 0i64, 0i64);
+            for yy in 0..h {
+                for x in x0..x1 {
+                    let i = yy * pic.y_stride + x;
+                    ya += i64::from(pic.y[i]);
+                    let ci = (yy / 2) * (pic.uv_stride) + (x / 2);
+                    ua += i64::from(pic.u[ci]);
+                    va += i64::from(pic.v[ci]);
+                    n += 1;
+                }
+            }
+            let (y, u, v) = (ya / n, ua / n, va / n);
+            let (ey, eu, ev) = expected[k];
+            println!(
+                "{name}: Y={y} Cb={u} Cr={v}  (expected {ey}/{eu}/{ev})"
+            );
+            assert!(
+                (y - i64::from(ey)).abs() <= 4
+                    && (u - i64::from(eu)).abs() <= 4
+                    && (v - i64::from(ev)).abs() <= 4,
+                "{name}: measured ({y},{u},{v}) vs expected ({ey},{eu},{ev})"
+            );
+        }
+    }
+
     /// On a VA-API device (`cargo test vaapi_declares_the_color_zero_copy -- --ignored --nocapture`):
     /// the probe on a session that takes dmabufs, so the zero-copy import path is exercised:
     /// the probe creates its own surface and converts through the same video processor, and the
