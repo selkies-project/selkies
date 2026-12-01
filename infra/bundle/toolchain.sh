@@ -48,6 +48,7 @@ REPOSITORY="${SELKIES_TOOLCHAIN_REPOSITORY:-ghcr.io/selkies-project/selkies/bund
 
 files() {
     printf '%s\n' infra/bundle/Dockerfile infra/bundle/toolchain.sh infra/bundle/deps.sh \
+        scripts/ci/fetch.sh \
         infra/packaging/portable-deps.sh crates/pcmflux/scripts/build-libpulse.sh \
         infra/packaging/rust.sh infra/packaging/xkbcommon.sh infra/bundle/pipewire.sh \
         infra/bundle/egl-x11.sh infra/bundle/dbus.sh infra/bundle/alsa-pulse.sh \

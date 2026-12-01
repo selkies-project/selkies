@@ -34,6 +34,7 @@ FROM quay.io/pypa/musllinux_1_2_aarch64:2026.11.21-1@sha256:83734eadb0172f639c75
 
 FROM ${TARGET} AS tools
 ENV SELKIES_TOOLCHAIN="/opt/selkies-toolchain" RUSTUP_HOME="/opt/rust/rustup" CARGO_HOME="/opt/rust/cargo"
+COPY scripts/ci/fetch.sh /toolchain/scripts/ci/
 COPY infra/packaging/portable-deps.sh /toolchain/infra/packaging/
 COPY crates/pcmflux/scripts/build-libpulse.sh /toolchain/crates/pcmflux/scripts/
 COPY infra/bundle/deps.sh /toolchain/infra/bundle/

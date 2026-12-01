@@ -6,8 +6,9 @@
 # Download a URL, waiting as long as the server asks when it rate-limits.
 #
 # curl retries 429 and 5xx by itself and honors their Retry-After, but GitHub
-# reports a secondary rate limit as 403, which curl treats as a hard failure.
-# This loop reads Retry-After off that response and sleeps for it, falling back
+# reports a secondary rate limit as 403, and a release download whose signed
+# address has expired as 618, which curl treats as hard failures. Each attempt
+# starts over from the URL, so it is given a new address. This loop reads Retry-After off that response and sleeps for it, falling back
 # to a widening delay when the header is absent.
 #
 # A SHA-256, where given, is what the download has to hash to: a file that does
@@ -26,7 +27,7 @@ BACKOFF="${FETCH_BACKOFF:-30}"
 attempt=1
 while :; do
     headers="$(mktemp)"
-    if curl -fsSL --retry 3 --retry-max-time 120 -D "${headers}" -o "${OUT}" "${URL}"; then
+    if curl -fsSL --retry 3 --retry-max-time 120 --connect-timeout 30 -D "${headers}" -o "${OUT}" "${URL}"; then
         rm -f "${headers}"
         [ -z "${SHA256}" ] && exit 0
         actual="$(sha256sum "${OUT}" | cut -d' ' -f1)"

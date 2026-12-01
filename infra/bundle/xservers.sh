@@ -74,7 +74,7 @@ export ACLOCAL_PATH="${DEPS}/share/aclocal"
 fetch() {
     name="$(basename "$1")"
     if [ ! -f "${CACHE}/${name}" ]; then
-        curl -fsSL --retry 5 --connect-timeout 30 -o "${CACHE}/${name}.part" "$1" || return 1
+        sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" || return 1
         mv "${CACHE}/${name}.part" "${CACHE}/${name}" || return 1
     fi
     echo "$2  ${CACHE}/${name}" | sha256sum -c - >&2 || return 1

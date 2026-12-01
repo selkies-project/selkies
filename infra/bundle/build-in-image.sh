@@ -150,8 +150,8 @@ install -m644 "${REPO}/docs/assets/logo/mark-512x512.png" "${TREE}/share/selkies
 CACHE="${SELKIES_SOURCE_CACHE:-${BUILD}/sources}"
 mkdir -p "${CACHE}" "${TREE}/share/selkies/fonts"
 if [ ! -f "${CACHE}/Inter-4.1.zip" ]; then
-    curl -fsSL --retry 5 --connect-timeout 30 -o "${CACHE}/Inter-4.1.zip.part" \
-        https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip
+    sh "${REPO}/scripts/ci/fetch.sh" \
+        https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip "${CACHE}/Inter-4.1.zip.part"
     mv "${CACHE}/Inter-4.1.zip.part" "${CACHE}/Inter-4.1.zip"
 fi
 echo "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e  ${CACHE}/Inter-4.1.zip" \

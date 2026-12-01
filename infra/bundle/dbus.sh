@@ -26,11 +26,12 @@ DBUS_SHA256="d08b05526c2cb7966a5fb79210d6112b1aca3d135f315c1b302e14b4b0297dac"
 EXPAT_VERSION="2.10.0"
 EXPAT_SHA256="c624ba2998fc65df1163a49641ff3f9ab73138b11641d92c86bee0fb01b1bc7f"
 WORK="$(mktemp -d)"
+REPO="$(dirname "$(readlink -f "$0")")/../.."
 export PATH="/opt/python/cp312-cp312/bin:${PATH}"
 
 # fetch <url> <sha256> <dir>: the archive checked and unpacked into <dir>
 fetch() {
-    curl -fsSL --retry 8 --retry-delay 30 --connect-timeout 30 -o "${WORK}/archive.tar.xz" "$1"
+    sh "${REPO}/scripts/ci/fetch.sh" "$1" "${WORK}/archive.tar.xz"
     echo "$2  ${WORK}/archive.tar.xz" | sha256sum -c -
     mkdir -p "$3"
     tar -xf "${WORK}/archive.tar.xz" -C "$3" --strip-components=1
