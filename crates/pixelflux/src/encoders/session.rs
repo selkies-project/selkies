@@ -238,8 +238,9 @@ impl Planes {
 pub enum PlaneLayout {
     /// NV12 laid out as x264 encodes it in place ([`Nv12Planes`]), BT.709.
     Nv12,
-    /// Tightly packed planes ([`Planes`]), as libvpx and the software HEVC session copy them in:
-    /// BT.601 where `bt601` (VP8, whose bitstream carries no other matrix), else BT.709.
+    /// Tightly packed planes ([`Planes`]), as libvpx, the software HEVC session, and SVT-AV1
+    /// copy them in: BT.601 where `bt601` (VP8, whose bitstream carries no other matrix), else
+    /// BT.709.
     I420 { bt601: bool },
 }
 

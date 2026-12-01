@@ -62,7 +62,9 @@ use super::codec::{
     push_video_header, vpx_level,
 };
 use super::reference::{Reference, ReferenceSlots, SlotPlan, SlotRefresh};
-use super::session::{PeakOffset, Pending, Planes, Quality, RateSettings, encode_threads};
+use super::session::{
+    HostFrame, PeakOffset, Pending, PlaneLayout, Planes, Quality, RateSettings, encode_threads,
+};
 use crate::CaptureSettings;
 
 /// The lowest quantizer level the real-time mode runs at. Below three the library faults, and
@@ -598,6 +600,43 @@ impl SvtAv1Encoder {
         crf: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let frame = HostFrame::Packed {
+            pixels,
+            stride,
+            rgba,
+        };
+        self.encode(frame, frame_number, crf, force_idr)
+    }
+
+    /// The picture a capture may convert for this session itself ([`Self::encode_planes`]):
+    /// the session's own 8-bit 4:2:0 planes, where its sides are even, as the capture converts
+    /// pairs of rows.
+    pub fn host_planes(&self) -> Option<PlaneLayout> {
+        let p = &self.planes;
+        (!p.i444 && p.bit_depth == 8 && p.width.is_multiple_of(2) && p.height.is_multiple_of(2))
+            .then_some(PlaneLayout::I420 { bt601: false })
+    }
+
+    /// [`Self::encode_host`] for a frame its capture converted in [`Self::host_planes`]'
+    /// layout: the library copies the picture in on the calling thread as it is sent, so the
+    /// planes are free again once this returns.
+    pub fn encode_planes(
+        &mut self,
+        planes: &Planes,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.encode(HostFrame::Planes(planes), frame_number, crf, force_idr)
+    }
+
+    fn encode(
+        &mut self,
+        frame: HostFrame<'_>,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         let forces = self.peak.is_some() && self.bound_since_open;
         let quality_changed = !self.rate.cbr
             && !forces
@@ -611,8 +650,23 @@ impl SvtAv1Encoder {
         if quality_changed || (force_idr && !self.fresh && KEYFRAME_BY_REOPEN) {
             self.open()?;
         }
-        self.planes
-            .convert(pixels, stride, rgba, false, false, self.threads as usize)?;
+        let converted = match frame {
+            HostFrame::Packed {
+                pixels,
+                stride,
+                rgba,
+            } => {
+                self.planes
+                    .convert(pixels, stride, rgba, false, false, self.threads as usize)?;
+                None
+            }
+            HostFrame::Planes(planes) if self.planes.same_layout(planes) => {
+                Some(planes.read_pointers())
+            }
+            HostFrame::Planes(_) => {
+                return Err("planes of another layout than the session's".into());
+            }
+        };
         let pts = self.next_pts;
         if force_idr && let Some(references) = &mut self.references {
             references.owe_key(crate::report::KeyFrameCause::Requested);
@@ -728,7 +782,18 @@ impl SvtAv1Encoder {
         }
         let held = self.held.take().is_some();
         let sent = self.events;
+        // The library only reads the picture, and copies it before the call returns: the
+        // header names the session's own planes again at once, which a drain at close sends.
+        if let Some([y, u, v]) = converted {
+            let io = &mut self.input.1;
+            (io.luma, io.cb, io.cr) = (y.cast_mut(), u.cast_mut(), v.cast_mut());
+        }
         let code = unsafe { send_picture(self.handle, &mut self.input.0, sent) };
+        if converted.is_some() {
+            let [y, u, v] = self.planes.pointers();
+            let io = &mut self.input.1;
+            (io.luma, io.cb, io.cr) = (y, u, v);
+        }
         self.constant.clear();
         if code != EB_ErrorNone {
             return Err(error("SVT-AV1 refused the frame", code));
