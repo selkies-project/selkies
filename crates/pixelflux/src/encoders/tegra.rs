@@ -1586,6 +1586,12 @@ impl TegraEncoder {
         false
     }
 
+    /// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code point
+    /// (1 = BT.709, 6 = BT.601). Tegra converts with the BT.709 matrix.
+    pub fn color_matrix(&self) -> u8 {
+        1
+    }
+
     /// Apply a live bitrate change. The control is writable while streaming on this path, unlike
     /// the same change through the vendor GStreamer element, which the driver accepts and ignores.
     pub fn reconfigure_rate(&mut self, settings: &CaptureSettings) -> Result<(), String> {

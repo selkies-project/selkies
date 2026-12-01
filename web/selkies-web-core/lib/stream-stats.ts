@@ -59,6 +59,8 @@ export interface StreamInfo {
   bit_depth?: number;
   /** Whether the stream is encoded full range. */
   full_range?: boolean;
+  /** The matrix coefficients the stream was converted with (1 = BT.709, 6 = BT.601). */
+  color_matrix?: number;
   striped: boolean;
   gpu: string;
   driver: string;

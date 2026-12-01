@@ -935,6 +935,13 @@ impl V4l2M2mEncoder {
         self.signal().is_some_and(|signal| signal.full_range)
     }
 
+    /// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code point
+    /// (1 = BT.709, 6 = BT.601): the device's own conversion where it declares one, else
+    /// BT.601 for the Raspberry Pi firmware and BT.709 everywhere else.
+    pub fn color_matrix(&self) -> u8 {
+        self.signal().map(|signal| signal.matrix).unwrap_or(1)
+    }
+
     /// Learn what the first sequence parameter set says, and write one into every later set when
     /// the device said nothing and its conversion is on record; then hold every set to a reorder
     /// bound of zero. Only H.264 carries either here: an H.265 set names its own reordering, and

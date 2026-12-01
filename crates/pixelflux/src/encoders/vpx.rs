@@ -471,6 +471,17 @@ impl VpxEncoder {
         false
     }
 
+    /// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code point
+    /// (1 = BT.709, 6 = BT.601): VP8 is held to BT.601, the only value its bitstream can
+    /// name, and VP9 to BT.709.
+    pub fn color_matrix(&self) -> u8 {
+        if self.codec == Codec::Vp8 {
+            6
+        } else {
+            1
+        }
+    }
+
     /// The frame the last encoded frame predicted from.
     pub fn last_reference(&self) -> Reference {
         self.last_reference
