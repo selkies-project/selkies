@@ -823,7 +823,9 @@ so no frame is converted on a CPU core.
 The desktop source is sRGB, which shares BT.709's primaries and transfer function, so every
 session converts with the **BT.709 matrix** and declares it: the software encoders' host
 conversion, the VA-API convert (`scale_vaapi`), and NVENC's GPU kernel, at limited range for
-4:2:0 and full range for the software 4:4:4 sessions (x264, x265). Chroma sits at the center of
+4:2:0 and full range for the software 4:4:4 sessions (x264, x265). Intel's i965 VA-API driver
+converts to BT.601 whatever it is asked for, at limited range on Sandy Bridge and full range on
+later parts, so its H.264, H.265, and AV1 sessions declare that. Chroma sits at the center of
 each 2x2 block — the average of all four pixels — so the color a subpixel-antialiased glyph
 edge carries cancels instead of tinting the chroma plane.
 

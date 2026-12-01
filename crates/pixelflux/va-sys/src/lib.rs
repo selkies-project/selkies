@@ -121,15 +121,6 @@ pub struct VaApi {
         c_uint,
     ) -> VAStatus,
     pub vaDeriveImage: unsafe extern "C" fn(VADisplay, VASurfaceID, *mut VAImage) -> VAStatus,
-    pub vaGetImage: unsafe extern "C" fn(
-        VADisplay,
-        VASurfaceID,
-        c_int,
-        c_int,
-        c_uint,
-        c_uint,
-        VAImageID,
-    ) -> VAStatus,
     pub vaQueryVideoProcPipelineCaps: unsafe extern "C" fn(
         VADisplay,
         VAContextID,
@@ -211,7 +202,6 @@ impl Libva {
             vaDestroyImage: sym!(va, vaDestroyImage),
             vaPutImage: sym!(va, vaPutImage),
             vaDeriveImage: sym!(va, vaDeriveImage),
-            vaGetImage: sym!(va, vaGetImage),
             vaQueryVideoProcPipelineCaps: sym!(va, vaQueryVideoProcPipelineCaps),
             vaGetDisplayDRM: sym!(drm, vaGetDisplayDRM),
         };

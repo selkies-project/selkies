@@ -1205,7 +1205,7 @@ impl FrameEncoder {
 
     /// Whether the session signals full range: a software 4:4:4 of x264's kind, the V4L2 M2M
     /// sessions whose firmware converts at full range and offers no way to ask for another,
-    /// and the VA-API sessions whose video processor was measured producing full range.
+    /// and the VA-API sessions on a driver whose fixed conversion is full range.
     pub fn is_full_range(&self) -> bool {
         each!(self, enc => enc.is_full_range())
     }
@@ -3503,10 +3503,9 @@ pub fn session_capped(encoder: Option<&FrameEncoder>, settings: &CaptureSettings
 }
 
 /// Whether a session signals full range: a software 4:4:4 session of x264's kind, which the
-/// CPU path (`None`) is whenever it carries 4:4:4, or a device that was measured converting
-/// at full range -- in fixed function, or a VA-API video processor that ignores the
-/// colorimetry it is handed. The one answer every description of a session reads, so no two
-/// of them can disagree.
+/// CPU path (`None`) is whenever it carries 4:4:4, or a device that converts at a range it
+/// chose, in fixed function or in a VA-API driver that ignores the color it is handed. The one
+/// answer every description of a session reads, so no two of them can disagree.
 pub fn session_full_range(encoder: Option<&FrameEncoder>, settings: &CaptureSettings) -> bool {
     match encoder {
         Some(enc) => enc.is_full_range(),

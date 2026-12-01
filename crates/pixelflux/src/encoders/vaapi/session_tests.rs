@@ -261,23 +261,17 @@ fn a_key_frame_carries_the_sequence_and_a_delta_does_not() {
                 "{codec:?}"
             );
             mock::with(|d| {
-                let probe = !matches!(codec, Codec::Vp8 | Codec::Vp9);
-                let (convert, encode) = if probe { (1, 2) } else { (0, 1) };
-                assert_eq!(
-                    d.pictures.len(),
-                    if probe { 3 } else { 2 },
-                    "{codec:?}: the color probe, a convert, and an encode"
-                );
+                assert_eq!(d.pictures.len(), 2, "{codec:?}: a convert and an encode");
                 assert_ne!(
-                    d.pictures[convert].0, d.pictures[encode].0,
+                    d.pictures[0].0, d.pictures[1].0,
                     "the convert and the encode render on their own contexts"
                 );
                 assert!(
-                    d.contexts[1].1.contains(&d.pictures[convert].1),
+                    d.contexts[1].1.contains(&d.pictures[0].1),
                     "the convert targets the converted surface"
                 );
                 assert!(
-                    d.contexts[0].1.contains(&d.pictures[encode].1),
+                    d.contexts[0].1.contains(&d.pictures[1].1),
                     "the encode targets a reconstruction surface"
                 );
                 assert_eq!(
@@ -358,8 +352,7 @@ fn a_key_frame_carries_the_sequence_and_a_delta_does_not() {
                 "{codec:?}"
             );
             mock::with(|d| {
-                let probe = !matches!(codec, Codec::Vp8 | Codec::Vp9);
-                assert_eq!(d.pictures.len(), if probe { 5 } else { 4 });
+                assert_eq!(d.pictures.len(), 4);
                 assert!(
                     d.last_buffers(VAEncSequenceParameterBufferType).is_empty(),
                     "{codec:?}: a delta repeats no sequence"
@@ -1211,11 +1204,7 @@ fn the_video_processor_is_told_the_declared_color() {
         let mut enc = session(codec, false);
         encode(&mut enc, 0, true);
         mock::with(|d| {
-            let convert = if matches!(codec, Codec::Vp8 | Codec::Vp9) {
-                &d.pictures[0]
-            } else {
-                &d.pictures[1]
-            };
+            let convert = &d.pictures[0];
             let bytes = &d.buffers[convert.2[0]];
             assert_eq!(bytes.1, VAProcPipelineParameterBufferType);
             let p: VAProcPipelineParameterBuffer =
@@ -1268,141 +1257,91 @@ fn the_video_processor_is_told_the_declared_color() {
     });
 }
 
-/// The session declares the color its video processor was measured to produce. A driver
-/// that keeps a conversion of its own whatever colorimetry it is handed -- the shape of
-/// Intel's frozen i965, which Haswell and everything before Skylake run, its BT.601 at full
-/// range -- has the H.264 sequence parameter set say that color in its VUI, where the
-/// picture it hands the decoder is what makes the stream's contrast, and the report the
-/// stream settings carry say full range. A driver that honors the ask keeps declaring what
-/// it was asked for.
-#[test]
-fn the_stream_declares_the_color_the_video_processor_produced() {
-    mock::reset(Driver::generous());
-    let mut enc = session(Codec::H264, false);
-    assert!(
-        !enc.is_full_range(),
-        "a driver that honors the ask converts at limited range"
-    );
-    let first = encode(&mut enc, 0, true);
-    let stream = &first[VIDEO_HEADER_LEN..];
-    assert_eq!(
-        read_color(
-            crate::encoders::codec::annexb_nals(stream)
-                .find(|n| n[0] & 0x1f == 7)
-                .unwrap()
-        ),
-        Some(ColorSignal::BT709_LIMITED)
-    );
-    let mut ignoring = Driver::generous();
-    ignoring.vpp_ignores_color = true;
-    mock::reset(ignoring);
-    let mut enc = session(Codec::H264, false);
-    assert!(
-        enc.is_full_range(),
-        "a driver with a conversion of its own is declared at what it produces"
-    );
-    let first = encode(&mut enc, 0, true);
-    let stream = &first[VIDEO_HEADER_LEN..];
-    assert_eq!(
-        read_color(
-            crate::encoders::codec::annexb_nals(stream)
-                .find(|n| n[0] & 0x1f == 7)
-                .unwrap()
-        ),
-        Some(ColorSignal {
-            full_range: true,
-            primaries: 1,
-            transfer: 1,
-            matrix: 6,
-        }),
-        "the VUI names the conversion the stream actually carries"
-    );
+/// Whether `fields`, each a width in bits and a value, follow one another anywhere in `bytes`.
+fn holds(bytes: &[u8], fields: &[(u32, u32)]) -> bool {
+    let len: u32 = fields.iter().map(|f| f.0).sum();
+    (0..=bytes.len() * 8 - len as usize).any(|pos| {
+        let mut r = Reader { bytes, pos };
+        fields.iter().all(|&(width, value)| r.u(width) == value)
+    })
 }
 
-/// A conversion recognized in part leaves the declaration as it was asked for: applying the
-/// range without the matrix, or the matrix without the range, would mix a measured value with
-/// a requested one. The driver ignores the color it is handed in both cases, so the half that
-/// is recognized is not the one that was asked for.
+/// A session declares the color its driver converts to, in its headers, its reported range, and
+/// what it asks the video processor for alike: i965's BT.601, at limited range on Sandy Bridge
+/// and full range on later parts, and BT.709 at limited range on every other driver. iHD stays at
+/// BT.709 even where its vendor string names a part i965 also drives, which a check of the part
+/// alone would miss: iHD's own string names none. VP8 and VP9 keep their color on i965.
 #[test]
-fn a_partly_recognized_conversion_leaves_the_declaration_unchanged() {
-    for range_known in [true, false] {
-        let mut driver = Driver::generous();
-        driver.vpp_ignores_color = true;
-        driver.vpp_matrix_unknown = range_known;
-        driver.vpp_range_unknown = !range_known;
-        mock::reset(driver);
-        let mut enc = session(Codec::H264, false);
-        assert!(!enc.is_full_range(), "range recognized: {range_known}");
-        let first = encode(&mut enc, 0, true);
-        let stream = &first[VIDEO_HEADER_LEN..];
-        assert_eq!(
-            read_color(
-                crate::encoders::codec::annexb_nals(stream)
-                    .find(|n| n[0] & 0x1f == 7)
-                    .unwrap()
-            ),
-            Some(ColorSignal::BT709_LIMITED),
-            "range recognized: {range_known}"
-        );
-    }
-}
-
-/// A `vaGetImage` that fails after `vaCreateImage` succeeded must not leave the created
-/// image behind: `converted_luma` destroys it on that path, so a session whose conversion
-/// could not be read back holds only the upload image it keeps for its frames.
-#[test]
-fn a_failed_get_image_leaves_no_leaked_image() {
-    let mut unreadable = Driver::generous();
-    unreadable.derive = false;
-    unreadable.get_image_fails = true;
-    mock::reset(unreadable);
-    let enc = open(Codec::H264, &settings(Codec::H264, false));
-    assert!(enc.is_ok(), "the unreadable conversion is not fatal");
-    let enc = enc.unwrap();
-    assert!(!enc.is_full_range());
-    mock::with(|d| {
-        assert_eq!(
-            d.created_images.len(),
+fn a_session_declares_the_color_its_driver_converts_to() {
+    for (vendor, matrix, full) in [
+        (
+            c"Intel i965 driver for Intel(R) Sandybridge Desktop - 2.4.1",
+            6,
+            false,
+        ),
+        (c"Intel i965 driver for Intel(R) Haswell - 2.4.1", 6, true),
+        (c"Intel i965 driver for Intel(R) Kaby Lake - 2.4.1", 6, true),
+        (
+            c"Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()",
             1,
-            "only the session's upload image remains; the probe's read-back image was freed"
-        );
-    });
-}
-
-/// Where the driver offers no way to carry the pattern the color probe needs -- no image of
-/// its surfaces and none it will create -- the session keeps declaring the color it asked
-/// for, and the stream carries that. A dmabuf session opens with no upload path of its own,
-/// so it is only the probe the driver here refuses.
-#[test]
-fn a_color_probe_the_driver_cannot_serve_leaves_the_asked_color_declared() {
-    let mut refusing = Driver::generous();
-    refusing.vpp_ignores_color = true;
-    refusing.derive = false;
-    refusing.image_fails = true;
-    mock::reset(refusing);
-    let mut enc = VaapiEncoder::on_device(
-        device(),
-        &settings(Codec::H264, false),
-        Codec::H264,
-        Input::Dmabuf,
-    )
-    .unwrap();
-    assert!(
-        !enc.is_full_range(),
-        "the conversion could not be read back, so the ask stands"
-    );
-    let out = enc
-        .encode_dmabuf(&tiled_dmabuf(0x0100_0000_0000_0002), 0, 25, true)
-        .unwrap();
-    let stream = &out[VIDEO_HEADER_LEN..];
-    assert_eq!(
-        read_color(
-            crate::encoders::codec::annexb_nals(stream)
-                .find(|n| n[0] & 0x1f == 7)
-                .unwrap()
+            false,
         ),
-        Some(ColorSignal::BT709_LIMITED)
-    );
+        (
+            c"Intel iHD driver for Intel(R) Broadwell - 25.2.3",
+            1,
+            false,
+        ),
+        (
+            c"Mesa Gallium driver for AMD Radeon Pro VII (radeonsi, vega20)",
+            1,
+            false,
+        ),
+    ] {
+        for codec in [Codec::H264, Codec::H265, Codec::Av1, Codec::Vp8, Codec::Vp9] {
+            let what = format!("{codec:?} on {vendor:?}");
+            let (matrix, full) = match codec {
+                Codec::Vp8 => (6, false),
+                Codec::Vp9 => (1, false),
+                _ => (matrix, full),
+            };
+            let mut driver = Driver::generous();
+            driver.vendor = Some(vendor);
+            mock::reset(driver);
+            let mut enc = session(codec, false);
+            encode(&mut enc, 0, true);
+            assert_eq!(enc.is_full_range(), full, "{what}");
+            mock::with(|d| {
+                let bytes = &d.buffers[d.pictures[0].2[0]].2;
+                let p: VAProcPipelineParameterBuffer =
+                    unsafe { ptr::read_unaligned(bytes.as_ptr() as *const _) };
+                let asked = p.output_color_properties;
+                let range = if full {
+                    VA_SOURCE_RANGE_FULL
+                } else {
+                    VA_SOURCE_RANGE_REDUCED
+                };
+                assert_eq!(
+                    (asked.matrix_coefficients, asked.color_range),
+                    (matrix, range as u8),
+                    "{what}"
+                );
+                let (range, code) = ((1, u32::from(full)), (8, u32::from(matrix)));
+                let fields = match codec {
+                    Codec::H264 | Codec::H265 => {
+                        vec![(3, 5), range, (1, 1), (8, 1), (8, 1), code]
+                    }
+                    Codec::Av1 => vec![(1, 1), (8, 1), (8, 1), code, range],
+                    _ => return,
+                };
+                let (_, sequence) = d
+                    .last_packed()
+                    .into_iter()
+                    .find(|p| p.0 == VAEncPackedHeaderSequence)
+                    .unwrap_or_else(|| panic!("{what}: no sequence header"));
+                assert!(holds(&sequence, &fields), "{what}");
+            });
+        }
+    }
 }
 
 /// A still screen's cleanup frame capped at `bytes` (`VaapiEncoder::cap`) is coded at the rate
@@ -1518,8 +1457,8 @@ fn host_frames_upload_through_the_derived_image_or_a_put() {
         assert_eq!(d.puts, 0);
         assert_eq!(
             d.images.len(),
-            6,
-            "the session's derive probe, the color probe's three, and one derived image per frame"
+            3,
+            "the derive probe and one derived image per frame"
         );
     });
     let mut copying = Driver::generous();
@@ -1529,12 +1468,8 @@ fn host_frames_upload_through_the_derived_image_or_a_put() {
     encode(&mut enc, 0, true);
     encode(&mut enc, 1, false);
     mock::with(|d| {
-        assert_eq!(d.puts, 3, "the color probe's pattern and one put per frame");
-        assert_eq!(
-            d.images.len(),
-            3,
-            "the session's upload image, the color probe's two"
-        );
+        assert_eq!(d.puts, 2);
+        assert_eq!(d.images.len(), 1, "one image created and put twice");
     });
 }
 
@@ -1854,11 +1789,10 @@ fn the_video_processor_writes_the_picture_unscaled() {
             "the surfaces align to whole macroblocks"
         );
         let whole = Some((0, 0, w as u16, h as u16));
-        let probe = Some((0, 0, 24, 16));
         assert_eq!(
             d.regions,
-            [(probe, probe), (whole, whole)],
-            "the color probe's pattern, then the source and output rectangles"
+            [(whole, whole)],
+            "the source and output rectangles"
         );
     });
 }
