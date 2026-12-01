@@ -2751,7 +2751,7 @@ impl VaapiEncoder {
                 let luma = self
                     .converted_luma(PROBE_WIDTH as usize)
                     .ok_or("the converted surface cannot be read back")?;
-                let (black, white, red) = (luma[0], luma[8], luma[16]);
+                let (black, white, red) = (luma[4], luma[12], luma[20]);
                 Ok::<(Option<bool>, Option<u8>), String>(measured_signal(black, white, red))
             })();
             self.device.destroy_surfaces(&mut [host.surface]);
@@ -2762,15 +2762,17 @@ impl VaapiEncoder {
             }
             result
         })();
+        if matches!(self.codec, Codec::Vp8 | Codec::Vp9) {
+            // VP8 and VP9 leave the driver's own in-band headers alone and their out-of-band
+            // declaration stays as asked (see AGENTS.md); the measurement is discarded, so the
+            // report and the RTP extension never disagree with it.
+            return;
+        }
         match measured {
-            Ok((full_range, matrix)) => {
+            Ok((Some(full_range), Some(matrix))) => {
                 let mut declared = self.declared;
-                if let Some(full_range) = full_range {
-                    declared.full_range = full_range;
-                }
-                if let Some(matrix) = matrix {
-                    declared.matrix = matrix;
-                }
+                declared.full_range = full_range;
+                declared.matrix = matrix;
                 if declared != self.declared {
                     self.declared = declared;
                     crate::log::debug!(
@@ -2788,6 +2790,9 @@ impl VaapiEncoder {
                     );
                 }
             }
+            Ok(_) => crate::log::debug!(
+                "[vaapi] The video processor's conversion was only partly recognized; the stream declares the color it was asked for."
+            ),
             Err(e) => crate::log::debug!(
                 "[vaapi] The video processor's conversion could not be measured ({e}); the stream declares the color it was asked for."
             ),
@@ -2808,7 +2813,7 @@ impl VaapiEncoder {
         {
             let mut format = image_format(&self.device, self.fourcc)?;
             let mut copied: VAImage = unsafe { std::mem::zeroed() };
-            let got = unsafe {
+            if unsafe {
                 (api.vaCreateImage)(
                     display,
                     &mut format,
@@ -2816,19 +2821,23 @@ impl VaapiEncoder {
                     self.surface_height as c_int,
                     &mut copied,
                 )
-            } == VA_STATUS_SUCCESS as VAStatus
-                && unsafe {
-                    (api.vaGetImage)(
-                        display,
-                        self.converted[0],
-                        0,
-                        0,
-                        width,
-                        self.surface_height,
-                        copied.image_id,
-                    )
-                } == VA_STATUS_SUCCESS as VAStatus;
+            } != VA_STATUS_SUCCESS as VAStatus
+            {
+                return None;
+            }
+            let got = unsafe {
+                (api.vaGetImage)(
+                    display,
+                    self.converted[0],
+                    0,
+                    0,
+                    width,
+                    self.surface_height,
+                    copied.image_id,
+                )
+            } == VA_STATUS_SUCCESS as VAStatus;
             if !got {
+                unsafe { (api.vaDestroyImage)(display, copied.image_id) };
                 return None;
             }
             image = copied;
@@ -2840,10 +2849,12 @@ impl VaapiEncoder {
             {
                 return None;
             }
+            let row_offset = image.offsets[0] as usize
+                + (PROBE_HEIGHT as usize / 2) * (image.pitches[0] as usize);
             let row = unsafe {
                 std::slice::from_raw_parts(
-                    (address as *const u8).add(image.offsets[0] as usize),
-                    image.pitches[0] as usize * image.height as usize,
+                    (address as *const u8).add(row_offset),
+                    image.pitches[0] as usize,
                 )
             };
             let samples = match image.format.fourcc {
@@ -3282,13 +3293,16 @@ const PROBE_HEIGHT: u32 = 16;
 /// patches nothing else holds still, so a conversion nobody recognizes changes nothing.
 fn probe_pattern() -> Vec<u8> {
     let mut pattern = vec![0u8; PROBE_WIDTH as usize * PROBE_HEIGHT as usize * 4];
-    for x in 0..PROBE_WIDTH as usize {
-        let (r, g, b) = match x {
-            0..8 => (0, 0, 0),
-            8..16 => (255, 255, 255),
-            _ => (255, 0, 0),
-        };
-        pattern[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+    for y in 0..PROBE_HEIGHT as usize {
+        for x in 0..PROBE_WIDTH as usize {
+            let (r, g, b) = match x {
+                0..8 => (0, 0, 0),
+                8..16 => (255, 255, 255),
+                _ => (255, 0, 0),
+            };
+            let i = (y * PROBE_WIDTH as usize + x) * 4;
+            pattern[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+        }
     }
     pattern
 }

@@ -42,6 +42,12 @@ pub(crate) struct Driver {
     /// Whether the video processor keeps a conversion of its own, BT.601 at full range,
     /// whatever colorimetry a conversion is handed, as Intel's frozen i965 does.
     pub vpp_ignores_color: bool,
+    /// A conversion whose range cannot be recognized: a small shift of every luma sample
+    /// that leaves the matrix where it is but moves black and white out of their windows.
+    pub vpp_range_unknown: bool,
+    /// A conversion whose matrix cannot be recognized: the red patch's luma is shifted out
+    /// of its window while the range stays recognizable.
+    pub vpp_matrix_unknown: bool,
     pub configs: Vec<(VAProfile, VAEntrypoint, Vec<VAConfigAttrib>)>,
     /// Each surface as `(id, rt_format, width, height, fourcc)`.
     pub surfaces: Vec<(u32, u32, u32, u32, u32)>,
@@ -707,6 +713,8 @@ fn convert(d: &mut Driver, params: VAProcPipelineParameterBuffer, target: VASurf
     };
     let (pitch, offsets) = layout(fourcc, tw as usize, th as usize);
     let y_plane = offsets[0];
+    let range_unknown = d.vpp_range_unknown;
+    let matrix_unknown = d.vpp_matrix_unknown;
     let source = d.pixels.remove(&params.surface).unwrap_or_default();
     let Some(pixels) = d.pixels.get_mut(&target) else {
         d.pixels.insert(params.surface, source);
@@ -721,6 +729,16 @@ fn convert(d: &mut Driver, params: VAProcPipelineParameterBuffer, target: VASurf
                 f32::from(source[at + 2]),
             );
             let luma = kr * r + kg * g + kb * b;
+            let luma = if range_unknown {
+                (luma + 5.0).min(255.0)
+            } else {
+                luma
+            };
+            let luma = if matrix_unknown && r > 200.0 && g < 50.0 && b < 50.0 {
+                (luma + 40.0).min(255.0)
+            } else {
+                luma
+            };
             let sample = if full {
                 luma.round().clamp(0.0, 255.0)
             } else {

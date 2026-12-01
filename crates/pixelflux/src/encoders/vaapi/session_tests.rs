@@ -1208,7 +1208,11 @@ fn the_video_processor_is_told_the_declared_color() {
         let mut enc = session(codec, false);
         encode(&mut enc, 0, true);
         mock::with(|d| {
-            let convert = &d.pictures[1];
+            let convert = if matches!(codec, Codec::Vp8 | Codec::Vp9) {
+                &d.pictures[0]
+            } else {
+                &d.pictures[1]
+            };
             let bytes = &d.buffers[convert.2[0]];
             assert_eq!(bytes.1, VAProcPipelineParameterBufferType);
             let p: VAProcPipelineParameterBuffer =
@@ -1251,7 +1255,7 @@ fn the_video_processor_is_told_the_declared_color() {
     let mut enc = session(Codec::Vp8, false);
     encode(&mut enc, 0, true);
     mock::with(|d| {
-        let bytes = &d.buffers[d.pictures[1].2[0]];
+        let bytes = &d.buffers[d.pictures[0].2[0]];
         let p: VAProcPipelineParameterBuffer =
             unsafe { ptr::read_unaligned(bytes.2.as_ptr() as *const _) };
         assert_eq!(
@@ -1312,10 +1316,47 @@ fn the_stream_declares_the_color_the_video_processor_produced() {
     );
 }
 
-/// Where the driver offers no way to carry the pattern the color probe needs -- no image of
-/// its surfaces and none it will create -- the session keeps declaring the color it asked
-/// for, and the stream carries that. A dmabuf session opens with no upload path of its own,
-/// so it is only the probe the driver here refuses.
+/// A conversion whose matrix cannot be recognized leaves the declaration as it was: the range
+/// is measured but the matrix is not, and applying one without the other would mix a measured
+/// value with a requested one, which is what the comments promise never happens.
+#[test]
+fn a_partly_recognized_conversion_leaves_the_declaration_unchanged() {
+    // Range recognizable, matrix not: the red patch is shifted out of its window while black
+    // and white stay where they are.
+    let mut range_only = Driver::generous();
+    range_only.vpp_matrix_unknown = true;
+    mock::reset(range_only);
+    let mut enc = session(Codec::H264, false);
+    assert!(!enc.is_full_range());
+    let first = encode(&mut enc, 0, true);
+    let stream = &first[VIDEO_HEADER_LEN..];
+    assert_eq!(
+        read_color(
+            crate::encoders::codec::annexb_nals(stream)
+                .find(|n| n[0] & 0x1f == 7)
+                .unwrap()
+        ),
+        Some(ColorSignal::BT709_LIMITED)
+    );
+
+    // Matrix recognizable, range not: every sample is shifted a little, which moves black out
+    // of its window while the red patch stays in its.
+    let mut matrix_only = Driver::generous();
+    matrix_only.vpp_range_unknown = true;
+    mock::reset(matrix_only);
+    let mut enc = session(Codec::H264, false);
+    assert!(!enc.is_full_range());
+    let first = encode(&mut enc, 0, true);
+    let stream = &first[VIDEO_HEADER_LEN..];
+    assert_eq!(
+        read_color(
+            crate::encoders::codec::annexb_nals(stream)
+                .find(|n| n[0] & 0x1f == 7)
+                .unwrap()
+        ),
+        Some(ColorSignal::BT709_LIMITED)
+    );
+}
 #[test]
 fn a_color_probe_the_driver_cannot_serve_leaves_the_asked_color_declared() {
     let mut refusing = Driver::generous();
