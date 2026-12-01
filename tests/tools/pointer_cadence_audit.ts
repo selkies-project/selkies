@@ -110,9 +110,11 @@ function makeInput(): { input: Input; sent: Sent } {
 }
 
 const motion = (sent: Sent): Sent => sent.filter(([, m]) => m.startsWith('m,') || m.startsWith('m2,'));
+/** The x of every motion message, in order. */
+const positions = (sent: Sent): string => motion(sent).map(([, m]) => m.split(',')[1]).join(',');
 const move = (type: string, x: number, extra: StandIn<PointerEvent> = {}): PointerEvent => standIn<PointerEvent>({
     type, target: element, clientX: x, clientY: 300, screenX: x, screenY: 300,
-    buttons: 0, pointerType: 'mouse', movementX: 0, movementY: 0, timeStamp: now, ...extra,
+    buttons: 0, pointerType: 'mouse', pointerId: 1, movementX: 0, movementY: 0, timeStamp: now, ...extra,
 });
 
 // --- a sample after a pause goes out as it arrives --------------------------
@@ -291,25 +293,39 @@ function penStroke(input: Input, sent: Sent): { perSecond: number; err: number; 
 }
 
 // --- a drag in a frame follows the frame's own coordinates ------------------
-// Chromium gives pointerrawupdate in a frame the top-level page's client
-// coordinates and the right screen ones, while pointermove has the frame's
-// own: here the frame sits 400 px into its parent. Each frame of motion is a
-// raw update, then the pointermove and the mousemove of the same position.
-function frameDrag(offset: number | ((x: number) => number)): { xs: number[]; atOnce: number } {
-    const shift = typeof offset === 'number' ? (): number => offset : offset;
+/** An input whose page is in a frame. */
+function makeFrameInput(): { input: Input; sent: Sent } {
     Object.defineProperty(win, 'top', { value: {}, configurable: true });
-    const { input, sent } = makeInput();
+    const made = makeInput();
     Reflect.deleteProperty(win, 'top');
-    input.buttonMask = 1;
     advance(100);
+    return made;
+}
+
+/**
+ * Moves a mouse across a frame. Chromium gives `pointerrawupdate` in a frame
+ * the top-level page's client coordinates and the right screen ones, while
+ * `pointermove` has the frame's own. Each frame of motion is a raw update,
+ * then the `pointermove` and the `mousemove` of the same position.
+ * @param offset How far the raw updates are misplaced, or that by position.
+ * @param farbled Whether an event's screen coordinates are derived from its client ones, as Brave does.
+ * @param buttons The buttons held, 0 to hover.
+ * @returns The positions sent, and how many of them a raw update sent.
+ */
+function frameDrag(offset: number | ((x: number) => number), farbled = false, buttons = 1): { xs: number[]; atOnce: number } {
+    const shift = typeof offset === 'number' ? (): number => offset : offset;
+    const { input, sent } = makeFrameInput();
+    input.buttonMask = buttons;
     let atOnce = 0;
     for (let x = 100; x < 400; x += 10) {
         advance(16);
         const before = motion(sent).length;
-        input._handleRawPointerUpdate(move('pointerrawupdate', x + shift(x), { screenX: x + 410, buttons: 1 }));
+        const screen = (clientX: number): number => (farbled ? clientX + 5 : x + 410);
+        input._handleRawPointerUpdate(move('pointerrawupdate', x + shift(x),
+            { screenX: screen(x + shift(x)), buttons }));
         if (motion(sent).length > before) atOnce++;
-        input._checkRawPositions(move('pointermove', x, { screenX: x + 410, buttons: 1 }));
-        input._mouseButtonMovement(move('mousemove', x, { screenX: x + 410, buttons: 1 }));
+        input._checkRawPositions(move('pointermove', x, { screenX: screen(x), buttons }));
+        input._mouseButtonMovement(move('mousemove', x, { screenX: screen(x), buttons }));
     }
     advance(50);
     return { xs: motion(sent).map(([, m]) => Number(m.split(',')[1])), atOnce };
@@ -320,16 +336,19 @@ function frameDrag(offset: number | ((x: number) => number)): { xs: number[]; at
           shifted.xs.length === 30 && shifted.xs.every((x, i) => x === 100 + 10 * i),
           shifted.xs.join(','));
     check('and goes out from the frame-aligned events', shifted.atOnce === 0, `${shifted.atOnce} raw sends`);
-    Object.defineProperty(win, 'top', { value: {}, configurable: true });
-    const { input, sent } = makeInput();
-    Reflect.deleteProperty(win, 'top');
+    for (const buttons of [0, 1]) {
+        const farbled = frameDrag(400, true, buttons);
+        check(`${buttons ? 'a drag' : 'hovering'} stays there where screen coordinates follow the client ones`,
+              farbled.atOnce === 0 && farbled.xs.length === 30 && farbled.xs.every((x, i) => x === 100 + 10 * i),
+              farbled.xs.join(','));
+    }
+    const { input, sent } = makeFrameInput();
     page.pointerLockElement = element;
-    advance(100);
     let locked = 0;
     for (let i = 0; i < 10; i++) {
         advance(16);
         const before = motion(sent).length;
-        input._handleRawPointerUpdate(move('pointerrawupdate', 900, { screenX: 510, movementX: 4 }));
+        input._handleRawPointerUpdate(move('pointerrawupdate', 100, { screenX: 510, movementX: 4 }));
         if (motion(sent).length > before) locked++;
         input._checkRawPositions(move('pointermove', 100, { screenX: 510, movementX: 4 }));
         input._mouseButtonMovement(move('mousemove', 100, { screenX: 510, movementX: 4 }));
@@ -339,16 +358,21 @@ function frameDrag(offset: number | ((x: number) => number)): { xs: number[]; at
     const travel = motion(sent).reduce((sum, [, m]) => sum + Number(m.split(',')[1]), 0);
     check('under pointer lock a frame takes raw movement at once, each delta once',
           locked === 10 && travel === 40, `${locked} of 10 raw sends, ${travel} of 40 px`);
+    sent.length = 0;
+    input._handleRawPointerUpdate(move('pointerrawupdate', 510));
+    advance(10);
+    input._checkRawPositions(move('pointermove', 115));
+    input._mouseButtonMovement(move('mousemove', 115));
+    advance(50);
+    check('and once it ends, its frozen positions have not vouched for the raw ones',
+          positions(sent) === '115', positions(sent));
     const moved = frameDrag((x) => (x < 250 ? 0 : 400));
     const last = moved.xs.at(-1);
     check('a frame that moves mid-drag corrects the one misplaced raw update in the same frame',
           moved.xs.filter((x) => x > 400).length === 1 && last === 390, moved.xs.join(','));
     {
-        Object.defineProperty(win, 'top', { value: {}, configurable: true });
-        const { input, sent } = makeInput();
-        Reflect.deleteProperty(win, 'top');
+        const { input, sent } = makeFrameInput();
         input.buttonMask = 1;
-        advance(100);
         for (let frame = 0; frame < 10; frame++) {
             const t0 = now;
             const samples = [0, 1, 2, 3].map((k) => move('pointermove', 100 + frame * 40 + k * 10,
@@ -357,7 +381,7 @@ function frameDrag(offset: number | ((x: number) => number)): { xs: number[]; at
             last.getCoalescedEvents = () => samples;
             advance(16);
             input._handleRawPointerUpdate(move('pointerrawupdate', last.clientX + 400,
-                { screenX: last.screenX, buttons: 1 }));
+                { screenX: last.screenX, buttons: 1, timeStamp: last.timeStamp }));
             input._checkRawPositions(last);
             input._mouseButtonMovement(move('mousemove', last.clientX, { screenX: last.screenX, buttons: 1 }));
         }
@@ -370,6 +394,180 @@ function frameDrag(offset: number | ((x: number) => number)): { xs: number[]; at
     check('a frame whose raw updates agree with it takes them after the first move',
           placed.atOnce === 29 && placed.xs.every((x, i) => i === 0 || x > placed.xs[i - 1]),
           `${placed.atOnce} of 29 raw sends, ${placed.xs.join(',')}`);
+}
+
+// --- raw updates and moves in a frame that report different samples ---------
+{
+    type Sample = [x: number, at: number];
+    /** A mouse event of the last of `samples`, which coalesced the others. */
+    const merged = (type: string, samples: Sample[], extra: StandIn<PointerEvent> = {}): PointerEvent => {
+        const events = samples.map(([x, timeStamp]) => move(type, x, { buttons: 1, timeStamp, ...extra }));
+        const last = samples[samples.length - 1];
+        return move(type, last[0], { buttons: 1, timeStamp: last[1], getCoalescedEvents: () => events, ...extra });
+    };
+    const raw = (input: Input, samples: Sample[], extra?: StandIn<PointerEvent>): void => {
+        input._handleRawPointerUpdate(merged('pointerrawupdate', samples, extra));
+        advance(5);
+    };
+    const moved = (input: Input, samples: Sample[]): void => {
+        const event = merged('pointermove', samples);
+        input._checkRawPositions(event);
+        input._mouseButtonMovement(move('mousemove', event.clientX, { buttons: 1, timeStamp: event.timeStamp }));
+        advance(5);
+    };
+    /** A frame's input in a drag, its raw updates trusted unless `trusted` is false. */
+    const dragging = (trusted = true): { input: Input; sent: Sent; t: number } => {
+        const { input, sent } = makeFrameInput();
+        input.buttonMask = 1;
+        if (trusted) {
+            raw(input, [[100, now]]);
+            moved(input, [[100, now - 5]]);
+        }
+        advance(50);
+        sent.length = 0;
+        return { input, sent, t: now };
+    };
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[600, t]]);
+        moved(input, [[200, t], [210, t + 4], [220, t + 8]]);
+        raw(input, [[610, t + 4], [620, t + 8]]);
+        raw(input, [[630, t + 12]]);
+        check('a raw update is held to its own sample among those a later move coalesced',
+              positions(sent) === '600,200,210,220' && input._rawPositions === false, positions(sent));
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[200, t]]);
+        moved(input, [[200, t], [210, t + 4]]);
+        raw(input, [[610, t + 4]]);
+        check('and one misplaced after its move gives way to the move\'s position',
+              positions(sent) === '200,210' && input._rawPositions === false, positions(sent));
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[600, t]]);
+        raw(input, [[610, t + 4]]);
+        moved(input, [[200, t], [210, t + 4]]);
+        check('a move that finds several misplaced sends all it coalesced',
+              positions(sent) === '600,610,200,210', positions(sent));
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[600, t]]);
+        raw(input, [[610, t + 4]]);
+        moved(input, [[200, t]]);
+        check('a move older than the last raw update is held to the one of its own time',
+              positions(sent) === '600,610,200' && input._rawPositions === false, positions(sent));
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[110, t]]);
+        moved(input, [[110, t], [120, t + 4]]);
+        raw(input, [[520, t + 4]], { buttons: 0 });
+        check('unless the buttons have changed since', positions(sent) === '110' && input.buttonMask === 1,
+              `${positions(sent)}, mask ${input.buttonMask}`);
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[600, t]]);
+        moved(input, [[190, t - 5]]);
+        moved(input, [[200, t]]);
+        check('a raw update newer than one move is kept for the next',
+              positions(sent) === '600,200' && input._rawPositions === false, positions(sent));
+    }
+    for (const other of [false, true]) {
+        const { input, sent, t } = dragging();
+        moved(input, [[110, t]]);
+        moved(input, [[120, t + 16]]);
+        if (other) raw(input, [[300, t]], { pointerId: 2, pointerType: 'touch' });
+        raw(input, [[510, t]]);
+        check(`raw updates a whole move behind are held to their own${other ? ', whatever another pointer does' : ''}`,
+              positions(sent) === '110,120,120' && input._rawPositions === false, positions(sent));
+    }
+    {
+        const { input, t } = dragging(false);
+        page.pointerLockElement = element;
+        raw(input, [[110, t]]);
+        page.pointerLockElement = null;
+        moved(input, [[110, t]]);
+        check('a raw update under pointer lock is never compared', input._rawPositions === null,
+              `${input._rawPositions}`);
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[110, t]]);
+        moved(input, [[110, t], [120, t + 4]]);
+        moved(input, [[130, t + 8], [140, t + 12]]);
+        check('where they agree, the moves leave their motion to the raw updates', input._rawPositions === true,
+              `${input._rawPositions}`);
+        raw(input, [[120, t + 4], [130, t + 8], [140, t + 12]]);
+        check('whose late arrival loses none of it', positions(sent).startsWith('110,') &&
+              ['120', '130', '140'].every((x) => positions(sent).split(',').includes(x)), positions(sent));
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[110, t]]);
+        moved(input, [[110, t], [120, t + 4], [130, t + 4]]);
+        raw(input, [[120, t + 4]]);
+        raw(input, [[130, t + 4]]);
+        check('a late raw update is held to every sample of its rounded time',
+              positions(sent) === '110,120,130' && input._rawPositions === true, positions(sent));
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[110, t]]);
+        raw(input, [[120, t]]);
+        moved(input, [[110, t]]);
+        check('and so is a move, which never steps back',
+              positions(sent) === '110,120' && input._rawPositions === true, positions(sent));
+    }
+    {
+        const { input, sent, t } = dragging();
+        for (const x of [110, 120, 130]) raw(input, [[x, t]]);
+        moved(input, [[110, t], [120, t], [130, t], [140, t]]);
+        raw(input, [[140, t]]);
+        check('samples that share a rounded time neither refuse raw positions nor go out twice',
+              positions(sent) === '110,120,130,140' && input._rawPositions === true, positions(sent));
+    }
+    {
+        const { input, t } = dragging(false);
+        raw(input, [[510, t]]);
+        moved(input, [[110, t], [510, t]]);
+        check('nor do they vouch for them', input._rawPositions === null, `${input._rawPositions}`);
+    }
+    {
+        const { input, sent, t } = dragging(false);
+        raw(input, [[110, t], [120, t + 4], [130, t + 8], [140, t + 12]]);
+        moved(input, [[110, t], [120, t + 4], [130, t + 8], [140, t + 12]]);
+        check('the move that first vouches for raw positions keeps the ones it coalesced',
+              positions(sent) === '110,120,130,140' && input._rawPositions === true, positions(sent));
+    }
+    {
+        const { input, sent, t } = dragging(false);
+        raw(input, [[110, t]]);
+        moved(input, [[110, t], [120, t + 4], [130, t + 8]]);
+        raw(input, [[120, t + 4]]);
+        raw(input, [[120, t + 4], [130, t + 8], [140, t + 12]]);
+        check('and late raw updates send none of them again',
+              positions(sent) === '110,120,130,140' && input._rawPositions === true, positions(sent));
+    }
+    for (const [what, other] of [['another time', { timeStamp: -1 }], ['another pointer', { pointerId: 2 }]] as const) {
+        const { input } = dragging();
+        raw(input, [[600, now]], other);
+        input._checkRawPositions(move('pointermove', 200, { timeStamp: now - 5 }));
+        check(`a raw update of ${what} decides nothing`, input._rawPositions === true, `${input._rawPositions}`);
+    }
+    {
+        const { input, sent, t } = dragging();
+        raw(input, [[600, t]], { pointerType: 'pen' });
+        const event = move('pointermove', 200, { pointerType: 'pen', buttons: 1, timeStamp: t });
+        input._checkRawPositions(event);
+        input._handlePointerMove(event);
+        advance(50);
+        check("a pen's misplaced raw update is corrected by the move of its sample",
+              positions(sent) === '600,200', positions(sent));
+    }
 }
 
 // --- a trackpad scroll's notch goes out with the event that completes it --
