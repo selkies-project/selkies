@@ -36,11 +36,10 @@
 //! buffer last held the picture, into the buffers it codes from, bit for bit the stream of a
 //! whole copy (the copy of a still 1080p frame took 0.011 ms on the calling thread where it took
 //! 0.22, and at 2560x1600 0.025 where it took 0.52), and at a constant quantizer codes a 64x64
-//! superblock of them, where the picture's edge does not cut it, as a zero-motion skip with no
-//! motion search, partition pass, candidate search, or transform (a still 1080p frame took
-//! 1.08 ms on six logical processors where it took 1.70, and at 2560x1600 1.88 where it took
-//! 2.86). A constant rate takes the copy alone:
-//! its refresh of a still picture at a finer quantizer runs through the blocks a map would hold,
+//! superblock of them, where the picture's edge does not cut it and they have been constant
+//! since the picture it predicts from, as a zero-motion skip with no motion search, partition
+//! pass, candidate search, or transform (a still 2560x1600 frame took 1.88 ms on six logical
+//! processors where it took 2.86). A constant rate takes the copy alone: its refresh of a still picture at a finer quantizer runs through the blocks a map would hold,
 //! and holding them let its quantizer fall until a frame coded whole came out at many times
 //! the budget. An SVT-AV1 a distribution packages copies every picture whole and analyses every
 //! superblock.
@@ -472,8 +471,9 @@ impl SvtAv1Encoder {
     /// since its buffer last held the picture, into the buffers it codes from
     /// (`EbBufferHeaderType.constant_blocks`), and at a constant quantizer codes a superblock
     /// of them as a zero-motion skip without analysis (`constant_blocks_skip`), which only a
-    /// session that names no references takes, since only there does every frame predict from
-    /// the one before (a loss is answered with a key frame). A constant rate
+    /// session that names no references takes (a loss is answered with a key frame there), and
+    /// only once the superblock's blocks have been constant since the picture it copies, which a
+    /// layered structure does not always make the frame before. A constant rate
     /// leaves its mode decision to find the skips: its refresh of a still picture at a finer
     /// quantizer runs through the blocks a map would hold. An empty slice marks none.
     pub fn constant_blocks(&mut self, constant: &[bool]) {
@@ -985,6 +985,58 @@ mod tests {
                  and {} at most",
                 distance.1
             );
+        }
+    }
+
+    /// A mark that appears in whole superblocks, holds still a frame, and is then marked constant,
+    /// as the ledger marks it once it is still and clean: the layered structure predicts some
+    /// frames from pictures older than the mark, and the skip has to wait until the blocks have
+    /// been constant since the picture it copies. Every frame decodes to the mark, not to what
+    /// was there before it.
+    #[test]
+    #[cfg(svtav1_constant_blocks_skip)]
+    fn constant_blocks_never_bring_back_what_changed() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        let (w, h) = (320usize, 256usize);
+        let settings = CaptureSettings {
+            width: w as i32,
+            height: h as i32,
+            target_fps: 30.0,
+            codec: Codec::Av1,
+            video_crf: 25,
+            ..Default::default()
+        };
+        let cols = w / 16;
+        // Every phase of the structure, so the mark lands on each layer
+        for appears in 8..16u64 {
+            let mut bgra = vec![220u8; w * h * 4];
+            let mut enc = SvtAv1Encoder::new(&settings, false).expect("session");
+            let mut dec = VideoDecoder::new(Codec::Av1).expect("decoder");
+            for n in 0..appears + 10 {
+                if n == appears {
+                    for y in 72..120 {
+                        bgra[(y * w + 72) * 4..(y * w + 120) * 4].fill(20);
+                    }
+                }
+                let constant: Vec<bool> = (0..h / 16)
+                    .flat_map(|by| (0..cols).map(move |bx| (bx, by)))
+                    .map(|(bx, by)| {
+                        let marked = (4..8).contains(&bx) && (4..8).contains(&by);
+                        n > 0 && !(marked && (n == appears || n == appears + 1))
+                    })
+                    .collect();
+                enc.constant_blocks(&constant);
+                let out = enc
+                    .encode_host(&bgra, w * 4, false, n, 25, n == 0)
+                    .expect("encode");
+                assert!(dec.decode(&out[VIDEO_HEADER_LEN..]).expect("decode"));
+                let got = dec.frame().expect("picture");
+                let luma = got.y[96 * got.y_stride + 96];
+                assert!(
+                    if n < appears { luma > 160 } else { luma < 90 },
+                    "the mark of frame {appears} decodes as luma {luma} in frame {n}"
+                );
+            }
         }
     }
 

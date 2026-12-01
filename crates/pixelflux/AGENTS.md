@@ -325,8 +325,11 @@ held the picture, into the buffers it codes from, bit for bit the stream of a wh
 frame took 0.011 ms on the calling thread where it took 0.22, and at 2560x1600 0.025 where it took 0.52); at a
 constant quantizer the session asks as well (`constant_blocks_skip`) that a 64x64 superblock of them be coded as a
 zero-motion skip with no motion search, partition pass, candidate search, or transform, through the library's own
-light mode decision (a still 1080p frame took 1.08 ms on six logical processors where it took 1.70, and at 2560x1600
-1.88 where it took 2.86). A constant rate takes the copy alone: SVT-AV1's refresh of a still picture at a finer
+light mode decision (a still 2560x1600 frame took 1.88 ms on six logical processors where it took 2.86). The skip
+copies list 0's first reference, which a layered structure does not always make the frame before, so the library
+counts the pictures in a row each block has been constant for and skips a superblock only where every count reaches
+back to that picture; one the picture's edge cuts is never skipped, since the format may have no 64x64 block there. A
+constant rate takes the copy alone: SVT-AV1's refresh of a still picture at a finer
 quantizer runs through the blocks a map would hold, and holding them let its quantizer fall until a frame coded whole
 came out at many times the budget.
 The crate's `Cargo.toml` is the one place the version lives: `setup.py` reads it, spelling a semver pre-release
