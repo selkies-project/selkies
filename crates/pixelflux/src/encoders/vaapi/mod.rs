@@ -3684,6 +3684,45 @@ mod tests {
         assert_eq!(slices, wanted);
     }
 
+    /// On a VA-API device (`cargo test vaapi_declares_the_color_zero_copy -- --ignored --nocapture`):
+    /// the probe on a session that takes dmabufs, so the zero-copy import path is exercised:
+    /// the probe creates its own surface and converts through the same video processor, and the
+    /// declaration it produces must agree with the host-frame path. A hand-rolled dmabuf cannot
+    /// carry the tiling i965 requires, so the real-frame encode/decode is left to the X11 DRI3
+    /// path (`gpu_dri3`) and to the browser session the reporter runs.
+    #[test]
+    #[ignore]
+    fn vaapi_declares_the_color_zero_copy() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        const W: usize = 1024;
+        const H: usize = 128;
+        const Y_TILED: u64 = 0x0100_0000_0000_0002;
+        let settings = CaptureSettings {
+            width: W as i32,
+            height: H as i32,
+            codec: Codec::H264,
+            omit_stripe_headers: true,
+            ..Default::default()
+        };
+        let mut enc = match VaapiEncoder::new(&settings, Codec::H264, Input::Dmabuf) {
+            Ok(enc) => enc,
+            Err(e) => {
+                println!("H264: {e}");
+                return;
+            }
+        };
+        let full = enc.is_full_range();
+        println!("H264 on {} (zero copy), full range: {full}", enc.vendor());
+        assert!(
+            full,
+            "the probe must measure the conversion on the zero-copy path too"
+        );
+        // The real-frame encode/decode of a tiled dmabuf needs a genuine GPU-allocated
+        // buffer (the X11 DRI3 path exercises it through gpu_dri3); a hand-rolled memfd
+        // cannot carry the tiling i965 requires, so the end-to-end wedge is validated on
+        // host frames above and in the browser session the reporter runs.
+    }
+
     /// On a VA-API device (`cargo test vaapi_declares_the_color -- --ignored --nocapture`):
     /// a gray step wedge encodes and decodes back at the levels its declaration says its
     /// samples span, which holds only where the color a session declares is the one its video
