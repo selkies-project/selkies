@@ -2731,6 +2731,13 @@ impl VaapiEncoder {
     /// comes back is what the session's frames will carry; where the driver offers no way to
     /// read the conversion back, the session keeps declaring what it asked for, as before.
     fn probe_color(&mut self) {
+        if matches!(self.codec, Codec::Vp8 | Codec::Vp9) {
+            // VP8 and VP9 leave the driver's own in-band headers alone and their out-of-band
+            // declaration stays as asked (see AGENTS.md); the probe does not run for them, so
+            // no conversion is spent on a measurement that would be discarded and the report
+            // and the RTP extension never disagree with the declaration.
+            return;
+        }
         let measured = (|| {
             let host = HostUpload::new(&self.device, VA_FOURCC_RGBA, PROBE_WIDTH, PROBE_HEIGHT)?;
             let result = (|| {
@@ -2762,12 +2769,6 @@ impl VaapiEncoder {
             }
             result
         })();
-        if matches!(self.codec, Codec::Vp8 | Codec::Vp9) {
-            // VP8 and VP9 leave the driver's own in-band headers alone and their out-of-band
-            // declaration stays as asked (see AGENTS.md); the measurement is discarded, so the
-            // report and the RTP extension never disagree with it.
-            return;
-        }
         match measured {
             Ok((Some(full_range), Some(matrix))) => {
                 let mut declared = self.declared;
@@ -3693,18 +3694,14 @@ mod tests {
     #[test]
     #[ignore]
     fn vaapi_declares_the_color_zero_copy() {
-        use crate::webcam::decode::{Decoder as _, VideoDecoder};
-        const W: usize = 1024;
-        const H: usize = 128;
-        const Y_TILED: u64 = 0x0100_0000_0000_0002;
         let settings = CaptureSettings {
-            width: W as i32,
-            height: H as i32,
+            width: 1024,
+            height: 128,
             codec: Codec::H264,
             omit_stripe_headers: true,
             ..Default::default()
         };
-        let mut enc = match VaapiEncoder::new(&settings, Codec::H264, Input::Dmabuf) {
+        let enc = match VaapiEncoder::new(&settings, Codec::H264, Input::Dmabuf) {
             Ok(enc) => enc,
             Err(e) => {
                 println!("H264: {e}");

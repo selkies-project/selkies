@@ -261,21 +261,23 @@ fn a_key_frame_carries_the_sequence_and_a_delta_does_not() {
                 "{codec:?}"
             );
             mock::with(|d| {
+                let probe = !matches!(codec, Codec::Vp8 | Codec::Vp9);
+                let (convert, encode) = if probe { (1, 2) } else { (0, 1) };
                 assert_eq!(
                     d.pictures.len(),
-                    3,
+                    if probe { 3 } else { 2 },
                     "{codec:?}: the color probe, a convert, and an encode"
                 );
                 assert_ne!(
-                    d.pictures[1].0, d.pictures[2].0,
+                    d.pictures[convert].0, d.pictures[encode].0,
                     "the convert and the encode render on their own contexts"
                 );
                 assert!(
-                    d.contexts[1].1.contains(&d.pictures[1].1),
+                    d.contexts[1].1.contains(&d.pictures[convert].1),
                     "the convert targets the converted surface"
                 );
                 assert!(
-                    d.contexts[0].1.contains(&d.pictures[2].1),
+                    d.contexts[0].1.contains(&d.pictures[encode].1),
                     "the encode targets a reconstruction surface"
                 );
                 assert_eq!(
@@ -356,7 +358,8 @@ fn a_key_frame_carries_the_sequence_and_a_delta_does_not() {
                 "{codec:?}"
             );
             mock::with(|d| {
-                assert_eq!(d.pictures.len(), 5);
+                let probe = !matches!(codec, Codec::Vp8 | Codec::Vp9);
+                assert_eq!(d.pictures.len(), if probe { 5 } else { 4 });
                 assert!(
                     d.last_buffers(VAEncSequenceParameterBufferType).is_empty(),
                     "{codec:?}: a delta repeats no sequence"
@@ -1357,6 +1360,10 @@ fn a_partly_recognized_conversion_leaves_the_declaration_unchanged() {
         Some(ColorSignal::BT709_LIMITED)
     );
 }
+/// Where the driver offers no way to carry the pattern the color probe needs -- no image of
+/// its surfaces and none it will create -- the session keeps declaring the color it asked
+/// for, and the stream carries that. A dmabuf session opens with no upload path of its own,
+/// so it is only the probe the driver here refuses.
 #[test]
 fn a_color_probe_the_driver_cannot_serve_leaves_the_asked_color_declared() {
     let mut refusing = Driver::generous();
