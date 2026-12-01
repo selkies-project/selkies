@@ -27,12 +27,11 @@
 //! says so in its head and signals the watch; the capture then watches again.
 //!
 //! A session whose encoder takes 8-bit 4:2:0 planes (`X11Pipeline::host_planes`: x264's NV12,
-//! which it encodes in place, or the planes libvpx and the software HEVC session copy in) skips
-//! the copy: each pool surface's planes (`HostPlanes`), in the session's layout and matrix, are
-//! brought up to the screen by converting the rows of tiles they miss straight from the
-//! framebuffer, under the same drawing count ([`FramebufferGrab::convert`]), so the pixels are
-//! read once, by the
-//! conversion, where a copy read and wrote them first: a full-screen change at 2560x1600 took
+//! which it encodes in place, or the planes libvpx, the software HEVC session, and SVT-AV1 copy
+//! in) skips the copy: each pool surface's planes (`HostPlanes`), in the session's layout and
+//! matrix, are brought up to the screen by converting the rows of tiles they miss straight from
+//! the framebuffer, under the same drawing count ([`FramebufferGrab::convert`]), so the pixels
+//! are read once, by the conversion, where a copy read and wrote them first: a full-screen change at 2560x1600 took
 //! 0.85 ms to convert in place against 1.4 ms to copy and 0.67 ms more to convert. The rows are
 //! converted across the region's whole width, as the planes are row-major, so each sample is
 //! the one a conversion of the whole picture gives. The tiles a surface misses are the same set
@@ -40,8 +39,8 @@
 //! the pixels comes or goes, the session's layout changes) starts both over from the whole
 //! screen. A region the conversion does not take ([`FramebufferGrab::converts`]: an odd edge,
 //! or a display beside another that ends on the framebuffer's last row, whose last row ends
-//! short of a whole stride) leaves a libvpx or software HEVC session on the copy, which reads
-//! any region; an x264 session grabs it through XShm.
+//! short of a whole stride) leaves a libvpx, software HEVC, or SVT-AV1 session on the copy,
+//! which reads any region; an x264 session grabs it through XShm.
 //!
 //! The path is taken only where the server answers the request, the framebuffer is sealed
 //! against shrinking (a mapping a shrink cut short would fault the read), its head agrees with
@@ -1298,20 +1297,22 @@ mod tests {
         }
     }
 
-    /// A libvpx or software HEVC session handed the planes converted in place codes, packet for
-    /// packet, the stream a session codes from the pixels a whole read copies, VP8, VP9, and
-    /// H.265 alike, as tiles are drawn, the pool's surfaces take turns, and the blocks no tile
-    /// was drawn into go to the encoder as constant, as the pipeline hands them over.
+    /// A libvpx, software HEVC, or SVT-AV1 session handed the planes converted in place codes,
+    /// packet for packet, the stream a session codes from the pixels a whole read copies, VP8,
+    /// VP9, H.265, and AV1 alike, as tiles are drawn, the pool's surfaces take turns, and the
+    /// blocks no tile was drawn into go to the encoder as constant, as the pipeline hands them
+    /// over.
     #[test]
     fn a_session_codes_planes_converted_in_place_as_it_codes_a_copy() {
         use crate::CaptureSettings;
         use crate::encoders::FrameEncoder;
         use crate::encoders::codec::Codec;
         use crate::encoders::hevc::HevcEncoder;
+        use crate::encoders::svtav1::SvtAv1Encoder;
         use crate::encoders::vpx::VpxEncoder;
         let region = (16, 8, 160, 96);
         let (w, h) = (160usize, 96usize);
-        for codec in [Codec::Vp8, Codec::Vp9, Codec::H265] {
+        for codec in [Codec::Vp8, Codec::Vp9, Codec::H265, Codec::Av1] {
             let settings = CaptureSettings {
                 width: w as i32,
                 height: h as i32,
@@ -1323,6 +1324,7 @@ mod tests {
             };
             let open = || match codec {
                 Codec::H265 => FrameEncoder::Hevc(HevcEncoder::new(&settings, false).unwrap()),
+                Codec::Av1 => FrameEncoder::Av1(SvtAv1Encoder::new(&settings, false).unwrap()),
                 _ => FrameEncoder::Vpx(VpxEncoder::new(&settings, codec, false).unwrap()),
             };
             let (mut copied, mut in_place) = (open(), open());

@@ -18,6 +18,7 @@
 //!   generated tables of `docs/licensing.md` to them, and with `--crate` audits pixelflux's
 //!   own graph, as its wheels build it ([`licenses`]);
 //! - `wheel` repackages a release bundle as the selkies wheel of its platform ([`wheel`]);
+//! - `executable` makes a release bundle one file that runs on its own ([`executable`]);
 //! - `suites` runs the test suites, by tier, expression and shard ([`suites`]).
 //!
 //! The sources are read as text and the crate graph through `cargo metadata`, so the tool
@@ -26,6 +27,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod executable;
 mod file_index;
 mod licenses;
 mod logo_assets;
@@ -69,11 +71,13 @@ fn main() -> ExitCode {
         "logo-assets" => check_flag(&args).and_then(logo_assets::run),
         "licenses" => licenses::run(&args),
         "wheel" => wheel::run(&args),
+        "executable" => executable::run(&args),
         "suites" => suites::main(&args),
         _ => Err(
             "usage: cargo xtask settings-doc [--check] | file-index [--check] | logo-assets [--check] | licenses \
                   [--crate DIR] [--write | --markdown] [--set gpl|non-gpl] [--metadata FILE] \
-                  [--target TRIPLE] [--page FILE] [--quiet] | wheel <bundle.tar.gz> <out-dir> | suites [--tier T]... \
+                  [--target TRIPLE] [--page FILE] [--quiet] | wheel <bundle.tar.gz> <out-dir> | \
+                  executable <bundle.tar.gz> <selkies> <out-dir> | suites [--tier T]... \
                   [--match EXPR] [--shard K/N] [--junit FILE] [--list]"
                 .into(),
         ),

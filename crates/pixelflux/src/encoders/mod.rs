@@ -1266,12 +1266,14 @@ impl FrameEncoder {
     }
 
     /// The picture a capture may convert for this session itself, which
-    /// [`Self::encode_planes`] then takes: the 8-bit 4:2:0 planes libvpx and the software HEVC
-    /// session copy in; `None` for every other session, which converts packed frames itself.
+    /// [`Self::encode_planes`] then takes: the 8-bit 4:2:0 planes libvpx, the software HEVC
+    /// session, and SVT-AV1 copy in; `None` for every other session, which converts packed
+    /// frames itself.
     pub fn host_planes(&self) -> Option<session::PlaneLayout> {
         match self {
             FrameEncoder::Vpx(enc) => enc.host_planes(),
             FrameEncoder::Hevc(enc) => enc.host_planes(),
+            FrameEncoder::Av1(enc) => enc.host_planes(),
             _ => None,
         }
     }
@@ -1288,6 +1290,7 @@ impl FrameEncoder {
         match self {
             FrameEncoder::Vpx(enc) => enc.encode_planes(planes, frame_number, qp, force_idr),
             FrameEncoder::Hevc(enc) => enc.encode_planes(planes, frame_number, qp, force_idr),
+            FrameEncoder::Av1(enc) => enc.encode_planes(planes, frame_number, qp, force_idr),
             _ => Err("the session converts its frames itself".into()),
         }
     }

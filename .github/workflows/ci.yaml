@@ -484,10 +484,10 @@ jobs:
           pattern: "{pixelflux,pcmflux}-wheels-*"
           path: pre-release-artifacts/
           merge-multiple: true
-      - name: Download the bundles, native packages, and AppImages
+      - name: Download the bundles, executables, native packages, and AppImages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "{bundle-glibc,bundle-musl,deb,rpm,apk,arch,appimage}-*"
+          pattern: "{bundle-glibc,bundle-musl,executable,deb,rpm,apk,arch,appimage}-*"
           path: pre-release-artifacts/
           merge-multiple: true
       - name: Collect the pre-release files
@@ -498,7 +498,7 @@ jobs:
           # Every kind of media, so a pattern that matched nothing fails here
           # rather than publishing a pre-release without it
           for want in '*-linux-gnu.tar.gz' '*-linux-musl.tar.gz' '*.whl' '*.deb' '*.rpm' '*.apk' \
-              '*.pkg.tar.zst' '*.AppImage'; do
+              '*.pkg.tar.zst' '*.AppImage' '*-x86_64' '*-aarch64' '*-x86_64-musl' '*-aarch64-musl'; do
             # shellcheck disable=SC2086  # want is the media glob expanded above
             ls pre-release/$want > /dev/null 2>&1 || { echo "::error::no ${want} in the run's artifacts"; exit 1; }
           done

@@ -17,22 +17,33 @@ under a constant rate, is left to it: that path refreshes a still picture at a f
 which a map would hold at its old one and let the rate control's quantizer fall until a frame
 coded whole came out at many times the budget.
 
-At a constant quantizer a still 1920x1080 frame took 1.08 ms on six logical processors where it
-took 1.70, and 1.13 on one where it took 2.00; at 2560x1600 1.88 against 2.86 and 2.90 against
-4.78; a 256x256 change beside marked blocks 3.28 against 3.88 and 3.70 against 4.83 at 1080p.
-A still frame codes to 21 bytes where it coded to 22, a frame with the change to 36220 where it
-coded to 36199, and a frame of a scroll, which marks nothing, the same stream bit for bit.
+So is a superblock the picture's edge cuts: where the picture ends at or before its middle, the
+format has no 64x64 block for it and the light path, held to 64x64, coded nothing there, which
+left a stream a decoder refuses or a reference picture with a part never written.
+
+The skip copies list 0's first reference, which is the frame before only in a flat structure:
+the layered one a session takes otherwise predicts every second frame, or every fourth, from
+older ones, and a block that changed since came back as it was. So the library counts, per
+block, the pictures in a row the caller marked it constant, and takes the skip, and motion
+estimation's bypass, only where every block's count reaches back to that reference. A picture
+without a map ends every block's count.
+
+At a constant quantizer a still 2560x1600 frame, which no edge cuts, took 1.88 ms on six logical
+processors where it took 2.86, and 2.90 on one where it took 4.78. At 1920x1080 the edge cuts the
+last of 17 superblock rows, and a still frame took 2.33 ms on six (of a busier host) where it took
+2.80, and codes to 46 bytes where it coded to 34. A frame of a scroll, which marks nothing, is the
+same stream bit for bit.
 ---
- Source/API/EbSvtAv1.h                  |  6 +++++
- Source/Lib/Codec/enc_dec_process.c     | 20 +++++++++++++++-
- Source/Lib/Codec/md_process.h          |  3 +++
- Source/Lib/Codec/motion_estimation.c   | 13 +++++++----
- Source/Lib/Codec/pcs.c                 | 19 +++++++++++++++
- Source/Lib/Codec/pcs.h                 |  7 +++++-
- Source/Lib/Codec/product_coding_loop.c | 18 +++++++++++----
- Source/Lib/Globals/enc_handle.c        | 32 +++++++++++++++++++++-----
- Source/Lib/Globals/enc_handle.h        |  3 +++
- 9 files changed, 104 insertions(+), 17 deletions(-)
+ Source/API/EbSvtAv1.h                  |  6 ++++
+ Source/Lib/Codec/enc_dec_process.c     | 23 ++++++++++++++-
+ Source/Lib/Codec/md_process.h          |  3 ++
+ Source/Lib/Codec/motion_estimation.c   | 13 ++++++---
+ Source/Lib/Codec/pcs.c                 | 24 ++++++++++++++++
+ Source/Lib/Codec/pcs.h                 |  8 +++++-
+ Source/Lib/Codec/product_coding_loop.c | 18 ++++++++----
+ Source/Lib/Globals/enc_handle.c        | 40 ++++++++++++++++++++++----
+ Source/Lib/Globals/enc_handle.h        |  5 ++++
+ 9 files changed, 123 insertions(+), 17 deletions(-)
 
 diff --git a/Source/API/EbSvtAv1.h b/Source/API/EbSvtAv1.h
 index 6f96676..fe1b468 100644
@@ -52,21 +63,24 @@ index 6f96676..fe1b468 100644
  
  typedef struct EbComponentType {
 diff --git a/Source/Lib/Codec/enc_dec_process.c b/Source/Lib/Codec/enc_dec_process.c
-index a94fea1..765612f 100644
+index a94fea1..b1adb06 100644
 --- a/Source/Lib/Codec/enc_dec_process.c
 +++ b/Source/Lib/Codec/enc_dec_process.c
-@@ -2949,6 +2949,19 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -2949,6 +2949,22 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                                             (scs->super_block_size == 64 || ed_ctx->md_ctx->max_block_size == 64)) ||
                          (ed_ctx->md_ctx->depth_removal_ctrls.disallow_below_32x32 &&
                           ed_ctx->md_ctx->max_block_size == 32);
-+                    // A superblock the caller's constant-block map covers, and asks to have coded as a
-+                    // skip, is the frame before's: the light PD1 path codes it as one 64x64 GLOBALMV
-+                    // skip with no partition pass, candidate search, or transform. A superblock the
-+                    // regular path codes (a cyclic-refresh or base-layer one) is left to it, since a
-+                    // picture coded whole at a finer quantizer there is what that path is for.
++                    // A superblock the caller's constant-block maps have covered since list 0's first
++                    // reference, and asks to have coded as a skip, is that picture's: the light PD1
++                    // path codes it as one 64x64 GLOBALMV skip with no partition pass, candidate
++                    // search, or transform. A superblock the regular path codes (a cyclic-refresh or
++                    // base-layer one) is left to it, since a picture coded whole at a finer quantizer
++                    // there is what that path is for. So is one the picture's edge cuts, which may
++                    // not be coded as one 64x64 block.
 +                    md_ctx->constant_sb = md_ctx->lpd1_ctrls.pd1_level > REGULAR_PD1 && pcs->slice_type != I_SLICE &&
 +                        !scs->allintra && md_ctx->hbd_md == 0 && md_ctx->disallow_4x4 &&
-+                        scs->super_block_size == 64 && pcs->ppcs->input_ptr->constant_blocks_skip &&
++                        scs->super_block_size == 64 && pcs->ppcs->b64_geom[sb_index].is_complete_b64 &&
++                        pcs->ppcs->input_ptr->constant_blocks_skip &&
 +                        svt_aom_constant_blocks_cover(pcs->ppcs, sb_origin_x, sb_origin_y, 64, 64);
 +                    if (md_ctx->constant_sb) {
 +                        skip_pd_pass_0          = true;
@@ -75,7 +89,7 @@ index a94fea1..765612f 100644
                      if (scs->allintra) {
                          pd0_detector_allintra(pcs, md_ctx);
                      } else {
-@@ -3027,7 +3040,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3027,7 +3043,7 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      ed_ctx->md_ctx->pd_pass = PD_PASS_1;
                      // This classifier is used for the case PD0 is bypassed and for pd0_level 2
                      // where the cnt_nz_coeff is not derived @ PD0
@@ -84,7 +98,7 @@ index a94fea1..765612f 100644
                          lpd1_detector_skip_pd0(pcs, md_ctx, pic_width_in_sb);
                      }
  
-@@ -3050,6 +3063,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
+@@ -3050,6 +3066,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                      } else {
                          svt_aom_sig_deriv_enc_dec_default(pcs, ed_ctx->md_ctx);
                      }
@@ -111,7 +125,7 @@ index b67cc89..2109192 100644
      // GLOBALMV-bypass classifier. Reset to UINT32_MAX per SB via a single memset; PD0 storage
      // sites overwrite per block. UINT32_MAX => "not available" => bypass declines (safe fallback).
 diff --git a/Source/Lib/Codec/motion_estimation.c b/Source/Lib/Codec/motion_estimation.c
-index 88eba13..1e1ff19 100644
+index 88eba13..d066d80 100644
 --- a/Source/Lib/Codec/motion_estimation.c
 +++ b/Source/Lib/Codec/motion_estimation.c
 @@ -2830,8 +2830,8 @@ static INLINE void init_me_hme_data(MeContext* me_ctx) {
@@ -130,7 +144,7 @@ index 88eba13..1e1ff19 100644
                                           me_ctx->b64_width,
                                           me_ctx->b64_height);
 -    if ((uint64_t)l0r0_raw * 64 * 64 >= (uint64_t)me_ctx->me_static_b64_th * me_ctx->b64_width * me_ctx->b64_height) {
-+    // A block the caller marks constant is the frame before's: its zero-motion SAD is kept for
++    // A block the caller has marked constant since this reference is its own: its zero-motion SAD is kept for
 +    // the consumers that read it, and the search is skipped whatever it measures.
 +    if (!constant &&
 +        (uint64_t)l0r0_raw * 64 * 64 >= (uint64_t)me_ctx->me_static_b64_th * me_ctx->b64_width * me_ctx->b64_height) {
@@ -149,10 +163,10 @@ index 88eba13..1e1ff19 100644
          hme_b64(pcs, b64_origin_x, b64_origin_y, me_ctx, input_ptr);
  
 diff --git a/Source/Lib/Codec/pcs.c b/Source/Lib/Codec/pcs.c
-index b8a63a0..a4b39b5 100644
+index b8a63a0..5edfc6a 100644
 --- a/Source/Lib/Codec/pcs.c
 +++ b/Source/Lib/Codec/pcs.c
-@@ -1581,3 +1581,22 @@ EbErrorType svt_aom_me_creator(EbPtr* object_dbl_ptr, EbPtr object_init_data_ptr
+@@ -1581,3 +1581,27 @@ EbErrorType svt_aom_me_creator(EbPtr* object_dbl_ptr, EbPtr object_init_data_ptr
  
      return EB_ErrorNone;
  }
@@ -160,7 +174,12 @@ index b8a63a0..a4b39b5 100644
 +bool svt_aom_constant_blocks_cover(const PictureParentControlSet* ppcs, uint32_t x, uint32_t y, uint32_t w,
 +                                   uint32_t h) {
 +    const uint8_t* map = ppcs->input_ptr ? ppcs->input_ptr->constant_blocks : NULL;
-+    if (!map || !ppcs->enhanced_pic)
++    if (!map || !ppcs->enhanced_pic || ppcs->slice_type == I_SLICE)
++        return false;
++    // The skip copies list 0's first reference, which in a layered structure is not always the
++    // frame before: the blocks have to have been constant since that picture.
++    const uint64_t back = ppcs->picture_number - ppcs->ref_pic_poc_array[REF_LIST_0][0];
++    if (back == 0 || back > 255)
 +        return false;
 +    const uint32_t width  = ppcs->enhanced_pic->width - ppcs->scs->max_input_pad_right;
 +    const uint32_t height = ppcs->enhanced_pic->height - ppcs->scs->max_input_pad_bottom;
@@ -171,12 +190,12 @@ index b8a63a0..a4b39b5 100644
 +    const uint32_t y1   = MIN(y + h, height);
 +    for (uint32_t by = y >> 4; by < (y1 + 15) >> 4; by++)
 +        for (uint32_t bx = x >> 4; bx < (x1 + 15) >> 4; bx++)
-+            if (!map[by * cols + bx])
++            if (map[by * cols + bx] < back)
 +                return false;
 +    return true;
 +}
 diff --git a/Source/Lib/Codec/pcs.h b/Source/Lib/Codec/pcs.h
-index decbb25..d6641d9 100644
+index decbb25..febdfbb 100644
 --- a/Source/Lib/Codec/pcs.h
 +++ b/Source/Lib/Codec/pcs.h
 @@ -793,7 +793,7 @@ typedef struct PictureParentControlSet {
@@ -188,12 +207,13 @@ index decbb25..d6641d9 100644
      uint8_t             log2_tile_rows;
      uint8_t             log2_tile_cols;
      uint8_t             log2_sb_size;
-@@ -1293,6 +1293,11 @@ EbErrorType alloc_sb_geoms(SbGeom** geom, int width, int height);
+@@ -1293,6 +1293,12 @@ EbErrorType alloc_sb_geoms(SbGeom** geom, int width, int height);
  void        free_sb_geoms(SbGeom* geom);
  void        copy_sb_geoms(SbGeom* dst_geom, SbGeom* src_geom, uint16_t width, uint16_t height);
  
 +/* Whether every 16x16 block of the picture under the rectangle at (x, y) of w x h luma samples,
-+ * clipped to the picture, is one the caller's constant-block map marks (false without a map). */
++ * clipped to the picture, is one the caller's constant-block maps have marked in every picture
++ * since list 0's first reference (false without a map). */
 +bool svt_aom_constant_blocks_cover(const PictureParentControlSet* ppcs, uint32_t x, uint32_t y, uint32_t w,
 +                                   uint32_t h);
 +
@@ -258,10 +278,10 @@ index 785a04a..35043b1 100644
      }
  
 diff --git a/Source/Lib/Globals/enc_handle.c b/Source/Lib/Globals/enc_handle.c
-index 119dc17..8d3eb36 100644
+index 119dc17..0023fda 100644
 --- a/Source/Lib/Globals/enc_handle.c
 +++ b/Source/Lib/Globals/enc_handle.c
-@@ -966,10 +966,16 @@ static void free_stale_maps(EbEncHandle* enc_handle_ptr) {
+@@ -966,10 +966,18 @@ static void free_stale_maps(EbEncHandle* enc_handle_ptr) {
          for (uint32_t i = 0; i < enc_handle_ptr->input_buffer_resource_ptr->object_total_count; i++)
              free(enc_handle_ptr->in_stale[i]);
      }
@@ -272,13 +292,15 @@ index 119dc17..8d3eb36 100644
      free(enc_handle_ptr->y8b_stale);
      free(enc_handle_ptr->in_stale);
 +    free(enc_handle_ptr->in_constant);
++    free(enc_handle_ptr->constant_runs);
      enc_handle_ptr->y8b_stale    = NULL;
      enc_handle_ptr->in_stale     = NULL;
 +    enc_handle_ptr->in_constant  = NULL;
++    enc_handle_ptr->constant_runs = NULL;
      enc_handle_ptr->stale_blocks = 0;
  }
  
-@@ -5320,14 +5326,15 @@ static int pool_index(const EbSystemResource* res, const EbObjectWrapper* wrappe
+@@ -5320,14 +5328,16 @@ static int pool_index(const EbSystemResource* res, const EbObjectWrapper* wrappe
  /* Size the stale maps for pictures of `blocks` 16x16 blocks, every block of every buffer stale
   * where they did not already fit. Returns false where they could not be allocated. */
  static bool size_stale_maps(EbEncHandle* h, uint32_t blocks) {
@@ -292,11 +314,12 @@ index 119dc17..8d3eb36 100644
      h->in_stale              = (uint8_t**)calloc(in_count, sizeof(uint8_t*));
 -    if (!h->y8b_stale || !h->in_stale) {
 +    h->in_constant           = (uint8_t**)calloc(in_count, sizeof(uint8_t*));
-+    if (!h->y8b_stale || !h->in_stale || !h->in_constant) {
++    h->constant_runs         = (uint8_t*)calloc(blocks, 1);
++    if (!h->y8b_stale || !h->in_stale || !h->in_constant || !h->constant_runs) {
          free_stale_maps(h);
          return false;
      }
-@@ -5340,8 +5347,9 @@ static bool size_stale_maps(EbEncHandle* h, uint32_t blocks) {
+@@ -5340,8 +5350,9 @@ static bool size_stale_maps(EbEncHandle* h, uint32_t blocks) {
          memset(h->y8b_stale[i], 1, blocks);
      }
      for (uint32_t i = 0; i < in_count; i++) {
@@ -308,7 +331,7 @@ index 119dc17..8d3eb36 100644
              free_stale_maps(h);
              return false;
          }
-@@ -5987,8 +5995,20 @@ EB_API EbErrorType svt_av1_enc_send_picture(EbComponentType* svt_enc_component,
+@@ -5987,8 +5998,25 @@ EB_API EbErrorType svt_av1_enc_send_picture(EbComponentType* svt_enc_component,
      const uint8_t* constant = app_hdr->p_buffer != NULL && HEADER_HAS(app_hdr, constant_blocks)
          ? app_hdr->constant_blocks
          : NULL;
@@ -317,14 +340,19 @@ index 119dc17..8d3eb36 100644
 +    const bool     mapped   = constant && y8b_idx >= 0 && in_idx >= 0 &&
 +        size_stale_maps(enc_handle_ptr, mb_cols * mb_rows);
 +    const bool partial = mapped && !is_16bit_input && !scs->first_pass_downsample;
-+    // The processes behind read the map from the library's own copy, since the caller's
-+    // may be gone by the time they run.
++    // The processes behind read the counts of pictures each block has been constant for from
++    // the library's own copy, since the caller's map may be gone by the time they run and the
++    // counts by then those of a later picture. A picture without a map ends every block's run.
 +    if (mapped) {
-+        memcpy(enc_handle_ptr->in_constant[in_idx], constant, mb_cols * mb_rows);
++        uint8_t* runs = enc_handle_ptr->constant_runs;
++        for (uint32_t b = 0; b < mb_cols * mb_rows; b++) runs[b] = constant[b] ? MIN(runs[b] + 1, 255) : 0;
++        memcpy(enc_handle_ptr->in_constant[in_idx], runs, mb_cols * mb_rows);
 +        lib_reg_hdr->constant_blocks      = enc_handle_ptr->in_constant[in_idx];
 +        lib_reg_hdr->constant_blocks_skip = HEADER_HAS(app_hdr, constant_blocks_skip) ? app_hdr->constant_blocks_skip
 +                                                                                       : 0;
 +    } else {
++        if (enc_handle_ptr->constant_runs)
++            memset(enc_handle_ptr->constant_runs, 0, enc_handle_ptr->stale_blocks);
 +        lib_reg_hdr->constant_blocks      = NULL;
 +        lib_reg_hdr->constant_blocks_skip = 0;
 +    }
@@ -332,15 +360,17 @@ index 119dc17..8d3eb36 100644
      const uint8_t* copy_chroma = NULL;
      if (enc_handle_ptr->stale_blocks == mb_cols * mb_rows) {
 diff --git a/Source/Lib/Globals/enc_handle.h b/Source/Lib/Globals/enc_handle.h
-index a1fddf8..67a4462 100644
+index a1fddf8..e489405 100644
 --- a/Source/Lib/Globals/enc_handle.h
 +++ b/Source/Lib/Globals/enc_handle.h
-@@ -134,6 +134,9 @@ struct _EbEncHandle {
+@@ -134,6 +134,11 @@ struct _EbEncHandle {
      // constant-block map copies besides the blocks the map leaves changed.
      uint8_t** y8b_stale;
      uint8_t** in_stale;
-+    // Per pooled input buffer, the library's copy of the picture's constant-block map, which
-+    // its header points at (EbBufferHeaderType.constant_blocks) for the processes behind.
++    // Per 16x16 block, how many pictures in a row up to the last the caller marked it constant,
++    // at most 255; and per pooled input buffer, those counts as of its picture, which its header
++    // points at (EbBufferHeaderType.constant_blocks) for the processes behind.
++    uint8_t*  constant_runs;
 +    uint8_t** in_constant;
      uint32_t  stale_blocks;
  

@@ -141,7 +141,11 @@
   (`commands/standalone.rs`); every local account reaches the loopback addresses, so the login stays on, and the
   program carries no password of its own: it refuses to start until the user sets one, as the server does.
   `--basic-auth-password-file` reads the password from a file at startup, so it is in neither the environment nor
-  the command line another local account can read; the file's own mode is its access control. The screen is no account's to map: Xvfb starts without `-shmem`, whose
+  the command line another local account can read; the file's own mode is its access control. The single-file
+  executable (`commands/carried.rs`) has no run path, since one would name a directory beside wherever the file was
+  put. It unpacks its bundle and executes the server there only in a directory, and one within it, that the user owns
+  and no one else can write to, in the state home or, where programs cannot run from there, the temporary directory;
+  the tree is renamed into place whole, and its server has to match its SHA-256 digest before that. The screen is no account's to map: Xvfb starts without `-shmem`, whose
   segment any local account could read and write, and shares its framebuffer (`SELKIES-FRAMEBUFFER`) only with a
   local X client that may read the root, read-only.
 

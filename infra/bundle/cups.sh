@@ -39,13 +39,14 @@ SHA256=ab4d9cd7f3e58060091d2b24972223d6401675f11c49b65abf4f6ef31dea22ff
 XCRYPT_VERSION=4.5.2
 XCRYPT_SHA256=71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071
 OUT="${TREE}/libexec/selkies/cups"
+REPO="$(dirname "$(readlink -f "$0")")/../.."
 mkdir -p "${BUILD}" "${CACHE}"
 
 if [ ! -f "${BUILD}/stage/.complete" ]; then
 name="cups-${VERSION}-source.tar.gz"
 if [ ! -f "${CACHE}/${name}" ]; then
-    curl -fsSL --retry 5 --connect-timeout 30 -o "${CACHE}/${name}.part" \
-        "https://github.com/OpenPrinting/cups/releases/download/v${VERSION}/${name}"
+    sh "${REPO}/scripts/ci/fetch.sh" \
+        "https://github.com/OpenPrinting/cups/releases/download/v${VERSION}/${name}" "${CACHE}/${name}.part"
     mv "${CACHE}/${name}.part" "${CACHE}/${name}"
 fi
 echo "${SHA256}  ${CACHE}/${name}" | sha256sum -c -
@@ -53,14 +54,15 @@ rm -rf "${BUILD}/src" "${BUILD}/stage"
 mkdir -p "${BUILD}/src"
 tar -xzf "${CACHE}/${name}" -C "${BUILD}/src" --strip-components=1
 # A build without DNS-SD lacks the local-queue fields the enumeration fills
-patch -d "${BUILD}/src" -p1 < "$(dirname "$(readlink -f "$0")")/patches/cups/without-dnssd.patch"
+patch -d "${BUILD}/src" -p1 < "${REPO}/infra/bundle/patches/cups/without-dnssd.patch"
 CRYPT_LIBS=""
 CRYPT_CPPFLAGS=""
 if ! ldd --version 2>&1 | grep -qi musl; then
     xcrypt="libxcrypt-${XCRYPT_VERSION}.tar.xz"
     if [ ! -f "${CACHE}/${xcrypt}" ]; then
-        curl -fsSL --retry 5 --connect-timeout 30 -o "${CACHE}/${xcrypt}.part" \
-            "https://github.com/besser82/libxcrypt/releases/download/v${XCRYPT_VERSION}/${xcrypt}"
+        sh "${REPO}/scripts/ci/fetch.sh" \
+            "https://github.com/besser82/libxcrypt/releases/download/v${XCRYPT_VERSION}/${xcrypt}" \
+            "${CACHE}/${xcrypt}.part"
         mv "${CACHE}/${xcrypt}.part" "${CACHE}/${xcrypt}"
     fi
     echo "${XCRYPT_SHA256}  ${CACHE}/${xcrypt}" | sha256sum -c -

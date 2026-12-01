@@ -16,6 +16,8 @@
 //! `selkies --help` lists the commands after the server's options ([`help_epilog`]).
 
 pub mod bundle;
+pub mod carried;
+pub mod payload;
 pub mod session;
 pub mod session_gpu;
 pub mod sessions;

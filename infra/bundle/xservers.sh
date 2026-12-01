@@ -74,7 +74,7 @@ export ACLOCAL_PATH="${DEPS}/share/aclocal"
 fetch() {
     name="$(basename "$1")"
     if [ ! -f "${CACHE}/${name}" ]; then
-        curl -fsSL --retry 5 --connect-timeout 30 -o "${CACHE}/${name}.part" "$1" || return 1
+        sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" || return 1
         mv "${CACHE}/${name}.part" "${CACHE}/${name}" || return 1
     fi
     echo "$2  ${CACHE}/${name}" | sha256sum -c - >&2 || return 1
@@ -119,6 +119,14 @@ if [ -d "${BUILT}" ]; then
     cp -a "${BUILT}/share/selkies/xkb" "${TREE}/share/selkies/xkb"
     exit 0
 fi
+
+# own_archives <meson build directory>: every archive its link lines name was
+# built here, none of it the build image's, but for the C library's own
+own_archives() {
+    foreign="$(grep -oE '[^ =]+' "$1/build.ninja" | grep -E '^/.*\.a$' | sort -u \
+        | grep -vF "${BUILD}/" | grep -vE '/lib(c|m|dl|pthread|rt|util)\.a$' || true)"
+    [ -z "${foreign}" ] || { echo "$1 links ${foreign}" >&2; return 1; }
+}
 
 # The static dependencies, once per build directory: a rerun after a failure in
 # the servers below starts from them.
@@ -352,6 +360,7 @@ CFLAGS="${CFLAGS}${MEMFD_CFLAGS}" LDFLAGS="${RUNPATH_FLAGS}${MEMFD_LDFLAGS}" mes
     --buildtype=release -Dprefer_static=true --wrap-mode=nodownload ${XKB_ARGS} -Dxvfb=false \
     -Dglamor=true -Ddri3=true -Dglx=true -Dxwayland_ei=false \
     -Dlibdecor=false -Dsecure-rpc=false -Dsystemd_notify=false -Ddocs-pdf=false -Dxcsecurity=true
+own_archives "${d}/build"
 ninja -C "${d}/build" hw/xwayland/Xwayland
 install -Dm755 "${d}/build/hw/xwayland/Xwayland" "${TREE}/libexec/selkies/Xwayland"
 
@@ -368,6 +377,7 @@ CFLAGS="${CFLAGS}${MEMFD_CFLAGS}" LDFLAGS="${RUNPATH_FLAGS}${MEMFD_LDFLAGS}" mes
     -Dxorg=false -Dxnest=false -Dxephyr=false -Dxwin=false -Dxquartz=false -Dxfbdev=false \
     -Dudev=false -Dudev_kms=false -Dsystemd_logind=false -Dseatd_libseat=false -Dpciaccess=false \
     -Dtests=false
+own_archives "${d}/build"
 ninja -C "${d}/build" hw/vfb/Xvfb
 install -Dm755 "${d}/build/hw/vfb/Xvfb" "${TREE}/libexec/selkies/Xvfb"
 usage="$("${TREE}/libexec/selkies/Xvfb" -help 2>&1 || true)"

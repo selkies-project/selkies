@@ -349,6 +349,8 @@ const DELIVERED: &[(&str, &str)] = &[
         "a pcmflux musllinux wheel",
         "pcmflux-2.0.0rc0-cp311-abi3-musllinux_1_2_x86_64.whl",
     ),
+    ("a glibc executable", "selkies-2.0.0rc0-x86_64"),
+    ("a musl executable", "selkies-2.0.0rc0-aarch64-musl"),
     ("the AppImage", "selkies-2.0.0rc0-x86_64.AppImage"),
     ("the deb", "selkies-2.0.0rc0-amd64.deb"),
     ("the rpm", "selkies-2.0.0rc0-x86_64.rpm"),

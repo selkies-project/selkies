@@ -509,6 +509,28 @@ const PINCH_NOTCH_RATIO = 1.14;
 const PINCH_STEP_MAX_PX = 40;
 
 /**
+ * The samples a pointer event reports, oldest first: those it coalesced, its
+ * own the last of them, or the event itself where the engine lists none.
+ * @param event
+ * @returns
+ */
+function _samplesOf(event: PointerEvent): PointerEvent[] {
+    const samples = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : [];
+    return samples.length > 0 ? samples : [event];
+}
+
+/**
+ * The events without those of one event's pointer that are older than it.
+ * @param events
+ * @param than
+ * @returns
+ */
+function _dropOlder(events: PointerEvent[], than: PointerEvent): PointerEvent[] {
+    return events.length === 0 ? events : events.filter((event: PointerEvent): boolean =>
+        event.pointerId !== than.pointerId || event.timeStamp >= than.timeStamp);
+}
+
+/**
  * A `MouseEvent.buttons` bitmask in the wire's numbering, which counts buttons
  * the way `MouseEvent.button` does. The two orders disagree on the middle and
  * secondary buttons alone, so those two bits swap and the rest pass through.
@@ -1861,8 +1883,10 @@ export class Input {
     _lastMotionSend!: number;
     _rawMotionSeen!: boolean;
     _rawPositions!: boolean | null;
-    _rawAnchorX!: number;
-    _rawAnchorY!: number;
+    _framed!: boolean;
+    _rawEvents!: PointerEvent[];
+    _frameEvents!: PointerEvent[];
+    _frameSentTime!: number;
     onmenuhotkey!: (() => void) | null;
     gamingMode!: boolean;
     _fullscreenKeyboardLock!: boolean;
@@ -2026,15 +2050,20 @@ export class Input {
         this._lastMotionSend = -Infinity;
         /** Whether a `pointerrawupdate` has sent motion the next frame-aligned move event also reports. */
         this._rawMotionSeen = false;
+        /** Whether the page is in a frame. */
+        this._framed = window.self !== window.top;
         /**
          * Whether `pointerrawupdate` positions are taken: always in a top-level
          * page, and in a frame while the engine shows them right there
          * (`_checkRawPositions`), null until it has.
          */
-        this._rawPositions = window.self === window.top ? true : null;
-        /** Where the last raw sample puts the viewport on the screen, for that check. */
-        this._rawAnchorX = NaN;
-        this._rawAnchorY = NaN;
+        this._rawPositions = this._framed ? null : true;
+        /** In a frame, the raw updates outside pointer lock no older than their pointer's last `pointermove`, for that check. */
+        this._rawEvents = [];
+        /** Likewise the `pointermove`s no older than their pointer's last raw update. */
+        this._frameEvents = [];
+        /** The time of the last `pointermove` in a frame whose motion the frame-aligned events carried. */
+        this._frameSentTime = NaN;
         this.onmenuhotkey = null;
         this.gamingMode = false;
         /** The browser holds the keys for this fullscreen (`_gamingFullscreenOptions`). */
@@ -3706,52 +3735,103 @@ export class Input {
      * only in a secure context, and elsewhere those events carry the motion
      * as before. Its movement already sums what it coalesced, and a held
      * button's coalesced positions go out as well (`_sendCoalescedContact`).
-     * Its position is noted for `_checkRawPositions`, and taken only while
-     * that check holds.
+     * In a frame its position is taken only while `_checkRawPositions` holds.
+     * One that comes after the `pointermove` of its sample is compared before
+     * it is sent: found misplaced, it gives way to the position of its
+     * pointer's last `pointermove`, unless the buttons have changed since.
+     * One older than the last motion the frame-aligned events carried is
+     * dropped.
      * @param event
      */
     _handleRawPointerUpdate(event: PointerEvent): void {
-        this._rawAnchorX = event.screenX - event.clientX;
-        this._rawAnchorY = event.screenY - event.clientY;
-        if (this._rawPositions !== true && !this._isStreamLocked()) return;
+        const locked = this._isStreamLocked();
+        if (this._framed && !locked) {
+            this._rawEvents.push(event);
+            const frame = this._frameEvents.filter(
+                (move: PointerEvent): boolean => move.pointerId === event.pointerId).at(-1);
+            const trusted = this._rawPositions === true;
+            if (frame) this._judgeRawPositions(event.pointerId);
+            this._frameEvents = _dropOlder(this._frameEvents, event);
+            if (frame && trusted && !this._rawPositions) {
+                this._rawMotionSeen = false;
+                this._frameSentTime = frame.timeStamp;
+                if (frame.pointerType !== 'touch' && frame.buttons === event.buttons) {
+                    this._mouseButtonMovement(frame);
+                }
+                return;
+            }
+            if (event.timeStamp < this._frameSentTime) return;
+        }
+        if (this._rawPositions !== true && !locked) return;
         if (event.pointerType === 'touch') {
             this._trackpadRawUpdate(event);
             return;
         }
         if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
         this._rawMotionSeen = true;
-        this._sendCoalescedContact(event);
+        this._sendCoalescedContact(event, this._frameSentTime);
         this._mouseButtonMovement(event);
     }
 
     /**
      * Holds `pointerrawupdate` positions in a frame to what the engine shows:
-     * Chromium reports their client coordinates there in the top-level page's
-     * viewport and their screen coordinates rightly, while `pointermove`
-     * reports both in the frame's own, so a held drag would leap by the
-     * frame's offset in its parent, and a trackpad finger with it. The two
-     * events therefore disagree on where the viewport sits on the screen
-     * (`screenX - clientX`) by exactly that offset, where an engine reporting
-     * both rightly has them agree to the rounding of its screen coordinates.
-     * Raw positions are taken while the last raw sample agreed with the
-     * latest `pointermove`, re-decided on each, since the frame can move;
-     * otherwise the frame-aligned events carry the motion, the first of them
-     * sent even after a raw update went out, since that update was the one
-     * found misplaced, and a held drag's positions the `pointermove`
-     * coalesced go out from it as they would from the raw update
-     * (`_sendCoalescedContact`). A top-level page
-     * takes them without the check, and so does pointer lock anywhere, which
-     * sends only the raw movement, never misreported.
+     * Chromium reports their client coordinates there, coalesced ones too, in
+     * the top-level page's viewport, while `pointermove` reports them in the
+     * frame's own, so the pointer would sit off by the frame's offset in that
+     * page between presses, and a held drag and a trackpad finger would leap
+     * by it. Screen coordinates take no part: Brave derives each event's from
+     * its own client coordinates against fingerprinting, so there the
+     * misplaced ones agree. Raw positions are taken once a sample both events
+     * report agrees (`_judgeRawPositions`), and until one does not, since the
+     * frame can move; otherwise the frame-aligned events carry the motion, the
+     * first of them sent even after a raw update went out, since that update
+     * was the one found misplaced, and a held drag's positions the
+     * `pointermove` coalesced go out from it as they would from the raw update
+     * (`_sendCoalescedContact`). The `pointermove` that first bears raw
+     * positions out carries its own motion as well, since no raw update sent
+     * it. This listens in the capture phase, ahead of the element's pen
+     * handler, which needs the decision. A top-level page takes raw positions
+     * without the check, and so does pointer lock anywhere, which sends only
+     * the raw movement, never misreported: both events repeat one frozen
+     * position there, so neither is compared.
      * @param event A `pointermove` on the frame's window.
      */
     _checkRawPositions(event: PointerEvent): void {
-        if (!Number.isFinite(this._rawAnchorX)) return;
-        this._rawPositions = Math.abs(event.screenX - event.clientX - this._rawAnchorX) < 1 &&
-            Math.abs(event.screenY - event.clientY - this._rawAnchorY) < 1;
-        if (this._rawPositions || this._isStreamLocked()) return;
+        if (this._isStreamLocked()) return;
+        const trusted = this._rawPositions === true;
+        this._frameEvents.push(event);
+        this._judgeRawPositions(event.pointerId);
+        this._rawEvents = _dropOlder(this._rawEvents, event);
+        if (trusted && this._rawPositions) return;
         // The raw update just sent may be the misplaced one: let this frame's mousemove correct it.
         this._rawMotionSeen = false;
+        this._frameSentTime = event.timeStamp;
         if (event.pointerType === 'mouse') this._sendCoalescedContact(event);
+    }
+
+    /**
+     * Decides `_rawPositions` by the newest sample time the kept
+     * `pointermove`s and raw updates of one pointer share: a sample has one
+     * time in both, and on a busy page thread either event may have coalesced
+     * the other's sample with newer ones, so all of each are looked at. Where
+     * they share none, the decision stands. Engines round the time, so where several samples
+     * share it, two in one place may be different samples and leave the
+     * decision as it is, while none in one place refuses raw positions.
+     * @param pointerId
+     */
+    _judgeRawPositions(pointerId: number): void {
+        const samples = (events: PointerEvent[]): PointerEvent[] =>
+            events.filter((event: PointerEvent): boolean => event.pointerId === pointerId).flatMap(_samplesOf);
+        const raws = samples(this._rawEvents), moves = samples(this._frameEvents);
+        const rawTimes = new Set(raws.map((raw: PointerEvent): number => raw.timeStamp));
+        const shared = moves.filter((sample: PointerEvent): boolean => rawTimes.has(sample.timeStamp)).at(-1);
+        if (!shared) return;
+        const atThatTime = (sample: PointerEvent): boolean => sample.timeStamp === shared.timeStamp;
+        const rawThen = raws.filter(atThatTime), movesThen = moves.filter(atThatTime);
+        const agrees = movesThen.some((sample: PointerEvent): boolean =>
+            rawThen.some((raw: PointerEvent): boolean => Math.abs(raw.clientX - sample.clientX) < 1 &&
+                Math.abs(raw.clientY - sample.clientY) < 1));
+        if (!agrees || (rawThen.length === 1 && movesThen.length === 1)) this._rawPositions = agrees;
     }
 
     /**
@@ -3764,8 +3844,9 @@ export class Input {
      * already, their own time bounds their rate, and a spacing they started
      * would hold back the event's own position, the newest.
      * @param event
+     * @param after The time up to which samples have been sent already, NaN for none.
      */
-    _sendCoalescedContact(event: PointerEvent): void {
+    _sendCoalescedContact(event: PointerEvent, after: number = NaN): void {
         if (event.buttons === 0 || typeof event.getCoalescedEvents !== 'function' ||
             this._isStreamLocked()) {
             return;
@@ -3775,7 +3856,7 @@ export class Input {
         this._moveFlushScheduled = true;
         let last = -Infinity;
         for (let i = 0; i + 1 < samples.length; i++) {
-            if (samples[i].timeStamp - last < MOTION_SEND_INTERVAL_MS) continue;
+            if (samples[i].timeStamp <= after || samples[i].timeStamp - last < MOTION_SEND_INTERVAL_MS) continue;
             last = samples[i].timeStamp;
             this._mouseButtonMovement(samples[i]);
             this._flushCoalescedMouseMove();
@@ -6205,8 +6286,8 @@ export class Input {
         this.listeners_context.push(addListener(this.element, 'mousedown', this._mouseButtonMovement, this));
         if ('onpointerrawupdate' in window) {
             this.listeners_context.push(addListener(window, 'pointerrawupdate', this._handleRawPointerUpdate, this));
-            if (window.self !== window.top) {
-                this.listeners_context.push(addListener(window, 'pointermove', this._checkRawPositions, this));
+            if (this._framed) {
+                this.listeners_context.push(addListener(window, 'pointermove', this._checkRawPositions, this, true));
             }
         }
         this.listeners_context.push(addListener(window, 'mousemove', this._mouseButtonMovement, this));
@@ -6291,6 +6372,10 @@ export class Input {
         // A queued move must not send after detach; the scheduled flush then no-ops.
         this._pendingMove = null;
         this._rawMotionSeen = false;
+        this._rawPositions = this._framed ? null : true;
+        this._rawEvents = [];
+        this._frameEvents = [];
+        this._frameSentTime = NaN;
         this._endFingerScroll();
         this._relCarryX = 0;
         this._relCarryY = 0;

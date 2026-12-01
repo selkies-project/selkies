@@ -328,8 +328,11 @@ held the picture, into the buffers it codes from, bit for bit the stream of a wh
 frame took 0.011 ms on the calling thread where it took 0.22, and at 2560x1600 0.025 where it took 0.52); at a
 constant quantizer the session asks as well (`constant_blocks_skip`) that a 64x64 superblock of them be coded as a
 zero-motion skip with no motion search, partition pass, candidate search, or transform, through the library's own
-light mode decision (a still 1080p frame took 1.08 ms on six logical processors where it took 1.70, and at 2560x1600
-1.88 where it took 2.86). A constant rate takes the copy alone: SVT-AV1's refresh of a still picture at a finer
+light mode decision (a still 2560x1600 frame took 1.88 ms on six logical processors where it took 2.86). The skip
+copies list 0's first reference, which a layered structure does not always make the frame before, so the library
+counts the pictures in a row each block has been constant for and skips a superblock only where every count reaches
+back to that picture; one the picture's edge cuts is never skipped, since the format may have no 64x64 block there. A
+constant rate takes the copy alone: SVT-AV1's refresh of a still picture at a finer
 quantizer runs through the blocks a map would hold, and holding them let its quantizer fall until a frame coded whole
 came out at many times the budget.
 The crate's `Cargo.toml` is the one place the version lives: `setup.py` reads it, spelling a semver pre-release
@@ -434,9 +437,9 @@ imports each dmabuf in place through the same `encode_dmabuf` the Wayland zero-c
 the general path otherwise, which reads the screen in place where the server shares its framebuffer
 (`x11/framebuffer.rs`: the images' Xvfb holding the screen in system memory offers SELKIES-FRAMEBUFFER, a
 read-only memfd of the screen, a watch of the tiles drawn into it, and an eventfd, so a frame copies only
-the tiles its pool surface misses, or for an 8-bit 4:2:0 x264, libvpx, or software HEVC session with no overlay drawn converts
+the tiles its pool surface misses, or for an 8-bit 4:2:0 x264, libvpx, software HEVC, or SVT-AV1 session with no overlay drawn converts
 the rows of them straight into the surface's planes in the session's layout (`HostPlanes`: NV12, which x264
-encodes in place, or the planes libvpx and the HEVC session copy in; `FramebufferGrab::convert`), waits on no request, and is decided on those tiles and the overlays drawn onto it
+encodes in place, or the planes libvpx, the HEVC session, and SVT-AV1 copy in; `FramebufferGrab::convert`), waits on no request, and is decided on those tiles and the overlays drawn onto it
 with no content hash, `X11Pipeline::process_reported`) and through XShm and XDamage on every other
 server. Each zero-copy backend is declined -- with one line saying why --
 for a codec its engine does not serve, software encoding, a server or device that does not qualify

@@ -1,9 +1,9 @@
 ---
 title: Native Install
-description: Install Selkies as a wheel, a package, an AppImage, or the bundle, and run its own desktop or attach it to a display you already run.
+description: Install Selkies as a wheel, a package, an AppImage, a single file, or the bundle, and run its own desktop or attach it to a display you already run.
 ---
 
-Selkies also ships outside a container: the bundle, a directory you unpack anywhere, and the same bundle repackaged as the wheel (`pip install selkies`), native packages, and an AppImage. Each brings the whole session with it: the server and its desktop shell, XLibre's Xvfb with Selkies' patches, Xwayland, `xkbcomp` and the xkb data, PulseAudio, `dbus-daemon`, the CUPS scheduler the print queue runs, the GPU front end (libglvnd, on glibc), a UI font, and the interposers. A host provides its C library (glibc 2.17 or newer on x86_64 and 2.28 or newer on aarch64, or musl 1.2), the kernel, and, for the GPU, its driver: the driver's own libraries, `libgbm` among them, which a desktop machine already has. Every block below uses the release version, which is the release's tag, so paste this line first (set `SELKIES_VERSION` yourself for a release other than the latest):
+Selkies also ships outside a container: the bundle, a directory you unpack anywhere, and the same bundle repackaged as the wheel (`pip install selkies`), native packages, an AppImage, and a single executable file. Each brings the whole session with it: the server and its desktop shell, XLibre's Xvfb with Selkies' patches, Xwayland, `xkbcomp` and the xkb data, PulseAudio, `dbus-daemon`, the CUPS scheduler the print queue runs, the GPU front end (libglvnd, on glibc), a UI font, and the interposers. A host provides its C library (glibc 2.17 or newer on x86_64 and 2.28 or newer on aarch64, or musl 1.2), the kernel, and, for the GPU, its driver: the driver's own libraries, `libgbm` among them, which a desktop machine already has. Every block below uses the release version, which is the release's tag, so paste this line first (set `SELKIES_VERSION` yourself for a release other than the latest):
 
 ```bash
 export SELKIES_VERSION="$(curl -fsSL "https://api.github.com/repos/selkies-project/selkies/releases/latest" | jq -r '.tag_name')"
@@ -85,6 +85,19 @@ Given `session` as its first argument, it runs a whole session with the desktop 
 ```
 
 `--public` accepts connections on every interface, IPv4 and IPv6; without it, Selkies listens on the loopback addresses only (`127.0.0.1,::1`), for a session reached through SSH port forwarding or a reverse proxy on the same machine. `--addr=` names particular addresses to listen on instead, and is not given together with `--public`.
+
+## The single file
+
+`selkies-<version>-<architecture>` is the glibc bundle as one executable, for glibc 2.17 or newer on x86_64 and 2.28 or newer on aarch64, and `selkies-<version>-<architecture>-musl` is the musl one, for musl 1.2 (Alpine). It needs nothing but the C library to start, and takes the same arguments as `selkies` in the bundle, so run with no arguments it is [your own desktop in a browser](#your-own-desktop-in-a-browser):
+
+```bash
+EXE="selkies-${SELKIES_VERSION}-$(uname -m)"   # add -musl on Alpine
+curl -O -fsSL "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/${EXE}"
+chmod +x "./${EXE}"
+"./${EXE}"
+```
+
+The first command it runs other than `--version` and `--help` unpacks the bundle, about 120 MB, to `~/.local/state/selkies/bundle` (under `XDG_STATE_HOME` where that is set), in a directory only you can write to that every later start of the same release uses, and it goes on as the `selkies` unpacked there. Anything that records which `selkies` it runs, such as Jupyter's configuration, therefore names the unpacked one. Where programs cannot run from there, because it is mounted `noexec` for example, it goes to `selkies-bundle-<uid>` in `TMPDIR` (or `/tmp`). Where neither can hold it, `selkies` says so and goes on with the host's programs and libraries alone. Each release has a directory of its own, and none is removed on its own, since a session may still run from it: delete those of releases you no longer run.
 
 ## The bundle
 
@@ -281,6 +294,6 @@ Please read [**WebRTC and Firewall Issues**](firewall.md).
 
 ### Install an unreleased build
 
-Every commit to `main` that passes its suites is published as a pre-release named after its short commit hash on the [Releases](https://github.com/selkies-project/selkies/releases) page, carrying the same media a release does, so an unreleased commit installs exactly like the released one above. **Nothing here needs Docker®.** Take the wheel, the `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`, or the AppImage from that pre-release and check it against its `SHA256SUMS`; [`gh release download`](https://cli.github.com/manual/gh_release_download) fetches them from a shell instead (`gh release download <hash> -R selkies-project/selkies -p '*.AppImage'`). A pre-release is never marked as the latest release, so the steps above keep installing the newest tagged one.
+Every commit to `main` that passes its suites is published as a pre-release named after its short commit hash on the [Releases](https://github.com/selkies-project/selkies/releases) page, carrying the same media a release does, so an unreleased commit installs exactly like the released one above. **Nothing here needs Docker®.** Take the wheel, the `.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`, the AppImage, or the single file from that pre-release and check it against its `SHA256SUMS`; [`gh release download`](https://cli.github.com/manual/gh_release_download) fetches them from a shell instead (`gh release download <hash> -R selkies-project/selkies -p '*.AppImage'`). A pre-release is never marked as the latest release, so the steps above keep installing the newest tagged one.
 
 The container images are published to `ghcr.io` rather than attached to the run, as `ghcr.io/selkies-project/selkies/base:main-ubuntu26.04` and `desktop:main-ubuntu26.04` (and the `debiantrixie` flavor of each), which every push moves onto the new build. Run one as the [Desktop Container](components/desktop-image.md) shows, or name it in a `FROM` line to build your own desktop on it — [Container Customization](development.md#container-customization) covers that. Replace `main` with `latest` in any of these tags for the newest release instead of the newest commit.

@@ -28,7 +28,9 @@
 # run time), and libasound, by which an application loads the ALSA modules.
 # The server and the shell link the C++ runtime and the unwinder in from the
 # compiler's own archives and export none of either, so a driver's C++ code
-# binds the host's. The X servers carry nothing of their own at all.
+# binds the host's. They need the C library alone to start: the server opens
+# the bundle's libpulse when it first needs it (pulse-loader.c). The X servers
+# carry nothing of their own at all.
 #
 # Runs inside the bundle's toolchain image (infra/bundle/Dockerfile, which
 # infra/bundle/build.sh picks), whose C library is the bundle's floor, and takes
@@ -48,7 +50,8 @@
 # released is carried; the server, the shell, and the interposers are built from this tree, the codecs taken
 # from SELKIES_CODECS where set, else from the toolchain.
 #
-# The bundle's wheel, `cargo xtask wheel`'s repackaging of it, is written beside it.
+# The bundle's wheel and its single-file executable, `cargo xtask wheel`'s and
+# `cargo xtask executable`'s repackagings of it, are written beside it.
 #
 # Usage: build-in-image.sh <out-dir>   (dist/web built; SELKIES_VERSION stamps)
 set -eux
@@ -81,13 +84,17 @@ export PATH="/opt/python/cp312-cp312/bin:${PATH}"
 
 "${REPO}/infra/bundle/xservers.sh" "${TREE}"
 "${REPO}/infra/bundle/cups.sh" "${TREE}"
+# The server takes a scheduler whose filter directory is there, and a wheel
+# carries files alone
+echo "The print queue's filters go here; the scheduler needs none for PDF." \
+    > "${TREE}/libexec/selkies/cups/lib/cups/filter/README"
 "${REPO}/infra/bundle/dbus.sh" "${TOOLCHAIN}/dbus"
 "${REPO}/infra/bundle/alsa-pulse.sh" "${TOOLCHAIN}/alsa-pulse"
 
 
 # The server links the libgbm loader and pixman from the archives the X servers
-# were built with: -lgbm and -lpixman-1 find a directory holding only the
-# archive first, so neither is a library the host has to have
+# were built with, and the libpulse loader: -lgbm, -lpixman-1, and -lpulse find
+# a directory holding only the archive first, so the server needs none to start
 if [ -z "${SELKIES_CODECS:-}" ]; then
     [ -f "${TOOLCHAIN}/codecs/env.sh" ] \
         || "${REPO}/infra/packaging/codecs.sh" "${TOOLCHAIN}/codecs" "${REPO}/crates/pixelflux"
@@ -96,10 +103,13 @@ fi
 STATIC="${BUILD}/static-link"
 mkdir -p "${STATIC}"
 cp "${TOOLCHAIN}/xservers/deps/lib/libgbm.a" "${TOOLCHAIN}/xservers/deps/lib/libpixman-1.a" "${STATIC}/"
+cc -O2 -fPIC -Wall -Werror -c "${REPO}/infra/bundle/pulse-loader.c" -o "${BUILD}/pulse-loader.o"
+ar rcs "${STATIC}/libpulse.a" "${BUILD}/pulse-loader.o"
 export LIBRARY_PATH="${STATIC}:${LIBRARY_PATH}"
 # The build image's own link names would be found first on the search path the
 # crates' build scripts add; this image is thrown away with them
-rm -f /usr/lib64/libgbm.so /usr/lib64/libpixman-1.so /usr/lib/libgbm.so /usr/lib/libpixman-1.so
+rm -f /usr/lib64/libgbm.so /usr/lib64/libpixman-1.so /usr/lib64/libpulse.so \
+    /usr/lib/libgbm.so /usr/lib/libpixman-1.so /usr/lib/libpulse.so
 # The C++ runtime and the unwinder, from the compiler's archives: -lstdc++ and
 # the standard library's -lgcc_s find these before the shared ones
 RUNTIME="${BUILD}/static-runtime"
@@ -140,8 +150,8 @@ install -m644 "${REPO}/docs/assets/logo/mark-512x512.png" "${TREE}/share/selkies
 CACHE="${SELKIES_SOURCE_CACHE:-${BUILD}/sources}"
 mkdir -p "${CACHE}" "${TREE}/share/selkies/fonts"
 if [ ! -f "${CACHE}/Inter-4.1.zip" ]; then
-    curl -fsSL --retry 5 --connect-timeout 30 -o "${CACHE}/Inter-4.1.zip.part" \
-        https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip
+    sh "${REPO}/scripts/ci/fetch.sh" \
+        https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip "${CACHE}/Inter-4.1.zip.part"
     mv "${CACHE}/Inter-4.1.zip.part" "${CACHE}/Inter-4.1.zip"
 fi
 echo "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e  ${CACHE}/Inter-4.1.zip" \
@@ -319,13 +329,17 @@ if find "${LIBDIR}" -name 'libxcb*' | grep -q . \
     echo "the bundle carries or exports libxcb" >&2
     exit 1
 fi
-# The server and the shell link no C++ runtime or unwinder but the ones inside
-# them, and export neither: a host's GPU driver would bind an exported one
+# The server and the shell need the C library alone to start, and export nothing
+# of the C++ runtime or the unwinder inside them: a host's GPU driver would bind
+# an exported one. The libpulse the server opens is in the bundle.
+test -f "${LIBDIR}/libpulse.so.0"
 for bin in selkies selkies-desktop; do
-    if readelf -d "${TREE}/bin/${bin}" | grep -F '(NEEDED)' | grep -qE 'lib(stdc\+\+|gcc_s)\.so' \
-        || nm -D --defined-only "${TREE}/bin/${bin}" \
+    other="$(readelf -d "${TREE}/bin/${bin}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' \
+        | grep -vxE 'lib(c|m|dl|pthread|rt)\.so\.[0-9]+|ld-linux[-a-z0-9_]*\.so\.[0-9]+|(ld|libc)\.musl-[a-z0-9_]+\.so\.1' || true)"
+    [ -z "${other}" ] || { echo "bin/${bin} links ${other}" >&2; exit 1; }
+    if nm -D --defined-only "${TREE}/bin/${bin}" \
             | grep -qE ' (_ZS|_ZNS|_ZNKS|_ZT[ISV]|__cxa_|__gxx_|_Unwind_|__(de)?register_frame)'; then
-        echo "bin/${bin} links or exports a C++ runtime or unwinder" >&2
+        echo "bin/${bin} exports a C++ runtime or unwinder" >&2
         exit 1
     fi
 done
@@ -339,6 +353,24 @@ tar -C "${BUILD}/bundle" -czf "${OUT}/${NAME}.tar.gz" "${NAME}"
 # musl with the C runtime linked dynamically, as server.sh builds there
 XTASK_RUSTFLAGS=""
 [ "${LIBC}" = gnu ] || XTASK_RUSTFLAGS="-C target-feature=-crt-static"
-RUSTUP_HOME="${RUSTUP_HOME:-/opt/rust/rustup}" RUSTFLAGS="${XTASK_RUSTFLAGS}" CARGO_TARGET_DIR="${BUILD}/target" \
-    "${CARGO_HOME:-/opt/rust/cargo}/bin/cargo" run --quiet --locked --manifest-path "${REPO}/Cargo.toml" -p xtask -- wheel "${OUT}/${NAME}.tar.gz" "${OUT}"
-ls -la "${OUT}/${NAME}.tar.gz" "${OUT}"/*.whl
+xtask() {
+    RUSTUP_HOME="${RUSTUP_HOME:-/opt/rust/rustup}" RUSTFLAGS="${XTASK_RUSTFLAGS}" CARGO_TARGET_DIR="${BUILD}/target" \
+        "${CARGO_HOME:-/opt/rust/cargo}/bin/cargo" run --quiet --locked --manifest-path "${REPO}/Cargo.toml" -p xtask -- "$@"
+}
+xtask wheel "${OUT}/${NAME}.tar.gz" "${OUT}"
+# The bundle as one file (crates/xtask/src/executable.rs), around a server with
+# no run path: the one the bundle's has would name a directory beside wherever
+# the file is, which can be another user's to write to. What it unpacks and
+# becomes is the bundle itself, its server's run path included
+install -m755 "${TREE}/bin/selkies" "${BUILD}/selkies-alone"
+patchelf --remove-rpath "${BUILD}/selkies-alone"
+EXECUTABLE="$(xtask executable "${OUT}/${NAME}.tar.gz" "${BUILD}/selkies-alone" "${OUT}")"
+if readelf -d "${EXECUTABLE}" | grep -E "RPATH|RUNPATH"; then
+    echo "${EXECUTABLE} has a run path" >&2
+    exit 1
+fi
+[ "$("${EXECUTABLE}" --version)" = "$("${TREE}/bin/selkies" --version)" ]
+UNPACKED="$(mktemp -d)"
+XDG_STATE_HOME="${UNPACKED}" "${EXECUTABLE}" session --help > /dev/null
+diff -r "${TREE}" "${UNPACKED}"/selkies/bundle/*
+ls -la "${OUT}/${NAME}.tar.gz" "${OUT}"/*.whl "${EXECUTABLE}"
