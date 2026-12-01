@@ -1257,6 +1257,93 @@ fn the_video_processor_is_told_the_declared_color() {
     });
 }
 
+/// Whether `fields`, each a width in bits and a value, follow one another anywhere in `bytes`.
+fn holds(bytes: &[u8], fields: &[(u32, u32)]) -> bool {
+    let len: u32 = fields.iter().map(|f| f.0).sum();
+    (0..=bytes.len() * 8 - len as usize).any(|pos| {
+        let mut r = Reader { bytes, pos };
+        fields.iter().all(|&(width, value)| r.u(width) == value)
+    })
+}
+
+/// A session declares the color its driver converts to, in its headers, its reported range, and
+/// what it asks the video processor for alike: i965's BT.601, at limited range on Sandy Bridge
+/// and full range on later parts, and BT.709 at limited range on every other driver. iHD stays at
+/// BT.709 even where its vendor string names a part i965 also drives, which a check of the part
+/// alone would miss: iHD's own string names none. VP8 and VP9 keep their color on i965.
+#[test]
+fn a_session_declares_the_color_its_driver_converts_to() {
+    for (vendor, matrix, full) in [
+        (
+            c"Intel i965 driver for Intel(R) Sandybridge Desktop - 2.4.1",
+            6,
+            false,
+        ),
+        (c"Intel i965 driver for Intel(R) Haswell - 2.4.1", 6, true),
+        (c"Intel i965 driver for Intel(R) Kaby Lake - 2.4.1", 6, true),
+        (
+            c"Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()",
+            1,
+            false,
+        ),
+        (
+            c"Intel iHD driver for Intel(R) Broadwell - 25.2.3",
+            1,
+            false,
+        ),
+        (
+            c"Mesa Gallium driver for AMD Radeon Pro VII (radeonsi, vega20)",
+            1,
+            false,
+        ),
+    ] {
+        for codec in [Codec::H264, Codec::H265, Codec::Av1, Codec::Vp8, Codec::Vp9] {
+            let what = format!("{codec:?} on {vendor:?}");
+            let (matrix, full) = match codec {
+                Codec::Vp8 => (6, false),
+                Codec::Vp9 => (1, false),
+                _ => (matrix, full),
+            };
+            let mut driver = Driver::generous();
+            driver.vendor = Some(vendor);
+            mock::reset(driver);
+            let mut enc = session(codec, false);
+            encode(&mut enc, 0, true);
+            assert_eq!(enc.is_full_range(), full, "{what}");
+            mock::with(|d| {
+                let bytes = &d.buffers[d.pictures[0].2[0]].2;
+                let p: VAProcPipelineParameterBuffer =
+                    unsafe { ptr::read_unaligned(bytes.as_ptr() as *const _) };
+                let asked = p.output_color_properties;
+                let range = if full {
+                    VA_SOURCE_RANGE_FULL
+                } else {
+                    VA_SOURCE_RANGE_REDUCED
+                };
+                assert_eq!(
+                    (asked.matrix_coefficients, asked.color_range),
+                    (matrix, range as u8),
+                    "{what}"
+                );
+                let (range, code) = ((1, u32::from(full)), (8, u32::from(matrix)));
+                let fields = match codec {
+                    Codec::H264 | Codec::H265 => {
+                        vec![(3, 5), range, (1, 1), (8, 1), (8, 1), code]
+                    }
+                    Codec::Av1 => vec![(1, 1), (8, 1), (8, 1), code, range],
+                    _ => return,
+                };
+                let (_, sequence) = d
+                    .last_packed()
+                    .into_iter()
+                    .find(|p| p.0 == VAEncPackedHeaderSequence)
+                    .unwrap_or_else(|| panic!("{what}: no sequence header"));
+                assert!(holds(&sequence, &fields), "{what}");
+            });
+        }
+    }
+}
+
 /// A still screen's cleanup frame capped at `bytes` (`VaapiEncoder::cap`) is coded at the rate
 /// that spends them in the cleanup's frame time, its buffer the session's in time, with the
 /// picture and no new sequence; the frame after goes back to the session's rate, and the one

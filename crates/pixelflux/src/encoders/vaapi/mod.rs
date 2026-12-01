@@ -27,8 +27,10 @@
 //! configuration, until one survives the surface pool, the convert, and the codec open. Every
 //! session converts with the BT.709 matrix the sRGB source's own primaries and transfer belong
 //! to, at limited range, and declares it; VP8 is held to BT.601, the only matrix its bitstream
-//! can name. libva itself is loaded at run time, so the host's copy serves the driver it was
-//! built for, and a test can put its own functions behind the same table.
+//! can name, and Intel's i965 converts to a BT.601 of its own, which its H.264, H.265, and AV1
+//! sessions declare (`declared_color`). libva itself is loaded at run time, so the host's copy
+//! serves the driver it was built for, and a test can put its own functions behind the same
+//! table.
 //!
 //! The constant quantizer runs uncapped where a caller asks for a capped one
 //! (`RateSettings::capped`): the rate-control mode is fixed with the session's configuration
@@ -66,7 +68,7 @@ use super::reference::{
     ReferenceWindow, SlotPlan,
 };
 use super::session::{RateSettings, check_host_frame};
-use super::sps::{NoReorder, h264_frame_num_range};
+use super::sps::{ColorSignal, NoReorder, h264_frame_num_range};
 use crate::CaptureSettings;
 
 /// The slices an H.264 or HEVC picture is cut into, a decoder threading a frame across them.
@@ -1128,6 +1130,8 @@ pub struct VaapiEncoder {
     vpp_context: VAContextID,
     /// The color standard the video processor is told to convert from and to.
     vpp_standards: (VAProcColorStandardType, VAProcColorStandardType),
+    /// The color the session declares and asks its video processor for (`declared_color`).
+    color: ColorDescription,
     negotiated: Negotiated,
     fourcc: u32,
     rt_format: u32,
@@ -1455,6 +1459,7 @@ impl VaapiEncoder {
             vpp_config: VA_INVALID_ID,
             vpp_context: VA_INVALID_ID,
             vpp_standards: (VAProcColorStandardNone, VAProcColorStandardNone),
+            color: declared_color(&device.vendor, codec),
             negotiated: Negotiated {
                 profile,
                 entrypoint,
@@ -1556,22 +1561,27 @@ impl VaapiEncoder {
             }
             _ => None,
         };
+        let color = me.color.signal();
         match &mut arm {
             Arm::H264(a) => a.configure(
                 &me.negotiated,
                 me.surface_width,
                 me.surface_height,
                 slices.unwrap(),
+                color,
             ),
             Arm::H265(a) => a.configure(
                 &me.negotiated,
                 me.surface_width,
                 me.surface_height,
                 slices.unwrap(),
+                color,
             ),
             Arm::Vp8(a) => a.configure(&me.negotiated),
             Arm::Vp9(a) => a.configure(&me.negotiated),
-            Arm::Av1(a) => a.configure(&me.negotiated, me.surface_width, me.surface_height)?,
+            Arm::Av1(a) => {
+                a.configure(&me.negotiated, me.surface_width, me.surface_height, color)?
+            }
         }
         me.arm = arm;
         me.references = me.arm.tracks_references(packed).then(|| match me.arm {
@@ -1762,7 +1772,7 @@ impl VaapiEncoder {
             standards(caps.output_color_standards, caps.num_output_color_standards);
         self.vpp_standards = (
             color_standard(&input_standards, ColorDescription::SRGB_SOURCE),
-            color_standard(&output_standards, self.declared_color()),
+            color_standard(&output_standards, self.color),
         );
         self.imports_prime2 = device
             .memory_types(self.vpp_config)
@@ -1816,19 +1826,6 @@ impl VaapiEncoder {
         Ok(())
     }
 
-    /// The color the session declares: BT.709, whose primaries and transfer the sRGB desktop
-    /// source already carries, at limited range; VP8 is held to BT.601, the only matrix its
-    /// keyframe header's one color-space bit can name.
-    fn declared_color(&self) -> ColorDescription {
-        ColorDescription {
-            primaries: 1,
-            transfer: 1,
-            matrix: if self.codec == Codec::Vp8 { 6 } else { 1 },
-            full_range: false,
-            rgb: false,
-        }
-    }
-
     pub fn codec(&self) -> Codec {
         self.codec
     }
@@ -1848,9 +1845,9 @@ impl VaapiEncoder {
         fourcc_name(self.fourcc)
     }
 
-    /// A hardware session converts at limited range.
+    /// Whether the session declares full range (`declared_color`).
     pub fn is_full_range(&self) -> bool {
-        false
+        self.color.full_range
     }
 
     /// The driver behind the session, as libva names it.
@@ -1933,24 +1930,30 @@ impl VaapiEncoder {
         self.negotiated.max_qp = self
             .codec
             .hardware_quantizer_bound(self.device.hardware(), rate.max_qp);
+        let color = self.color.signal();
         match &mut self.arm {
             Arm::H264(a) => a.configure(
                 &self.negotiated,
                 self.surface_width,
                 self.surface_height,
                 a.slices(),
+                color,
             ),
             Arm::H265(a) => a.configure(
                 &self.negotiated,
                 self.surface_width,
                 self.surface_height,
                 a.slices(),
+                color,
             ),
             Arm::Vp8(a) => a.configure(&self.negotiated),
             Arm::Vp9(a) => a.configure(&self.negotiated),
-            Arm::Av1(a) => {
-                a.configure(&self.negotiated, self.surface_width, self.surface_height)?
-            }
+            Arm::Av1(a) => a.configure(
+                &self.negotiated,
+                self.surface_width,
+                self.surface_height,
+                color,
+            )?,
         }
         if !target_only || self.arm.level() > self.declared_level {
             self.sequence_start = true;
@@ -2601,7 +2604,6 @@ impl VaapiEncoder {
             width: self.negotiated.width as u16,
             height: self.negotiated.height as u16,
         };
-        let declared = self.declared_color();
         let mut params: VAProcPipelineParameterBuffer = unsafe { std::mem::zeroed() };
         params.surface = source;
         params.surface_region = &region;
@@ -2614,7 +2616,7 @@ impl VaapiEncoder {
         params.surface_color_standard = self.vpp_standards.0;
         params.output_color_standard = self.vpp_standards.1;
         params.input_color_properties = ColorDescription::SRGB_SOURCE.properties();
-        params.output_color_properties = declared.properties();
+        params.output_color_properties = self.color.properties();
         let buffer = self.device.create_buffer(
             self.vpp_context,
             VAProcPipelineParameterBufferType,
@@ -3025,6 +3027,16 @@ impl ColorDescription {
         rgb: true,
     };
 
+    /// The color as a stream's headers declare it.
+    fn signal(self) -> ColorSignal {
+        ColorSignal {
+            full_range: self.full_range,
+            primaries: self.primaries,
+            transfer: self.transfer,
+            matrix: self.matrix,
+        }
+    }
+
     fn properties(self) -> VAProcColorProperties {
         VAProcColorProperties {
             chroma_sample_location: (VA_CHROMA_SITING_VERTICAL_CENTER
@@ -3039,6 +3051,33 @@ impl ColorDescription {
             matrix_coefficients: self.matrix,
             reserved: [0; 3],
         }
+    }
+}
+
+/// The color a `codec` session on the driver `vendor` names declares, which its headers, its
+/// reported range, and what its video processor is asked for all read: BT.709, whose primaries
+/// and transfer the sRGB desktop source already carries, at limited range. VP8 is held to
+/// BT.601, the only matrix its keyframe header's one color-space bit can name.
+///
+/// Intel's i965 reads none of the color a conversion is handed: the BT.601 coefficients are
+/// constants of its RGB to NV12 shaders, so H.264, H.265, and AV1 declare what those produce,
+/// limited range on Sandy Bridge and full range on every later part. Haswell's was measured (an
+/// HD 4400 on 2.4.1, luma and chroma); Sandy Bridge's, Ivy Bridge's, Bay Trail's, Broadwell's,
+/// CherryView's, and Skylake's and later come from the shaders of 2.4.1, the driver's last
+/// release, and how browsers show BT.601 at limited range, Sandy Bridge's, is untested. VP8
+/// and VP9 keep theirs, which the RTP color-space extension fixes for each codec.
+///
+/// The driver is named rather than the part, since Broadwell and later also run iHD, which
+/// converts to what it is asked for, and rather than measured, since reading a conversion back
+/// would slow every session's open, a resize's included, on drivers that do as they are asked.
+fn declared_color(vendor: &str, codec: Codec) -> ColorDescription {
+    let fixed = vendor.contains("i965") && !matches!(codec, Codec::Vp8 | Codec::Vp9);
+    ColorDescription {
+        primaries: 1,
+        transfer: 1,
+        matrix: if fixed || codec == Codec::Vp8 { 6 } else { 1 },
+        full_range: fixed && !vendor.contains("Sandybridge"),
+        rgb: false,
     }
 }
 
@@ -3395,6 +3434,162 @@ mod tests {
             SLICES as usize
         };
         assert_eq!(slices, wanted);
+    }
+
+    /// On a VA-API device (`cargo test vaapi_color_patches -- --ignored --nocapture`): flat red,
+    /// green, and blue patches decode to the Y, Cb, and Cr the declared matrix and range give
+    /// them, so the chroma holds the matrix as well as the luma does, whatever the driver.
+    #[test]
+    #[ignore]
+    fn vaapi_color_patches_hold_the_declared_color() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        let (w, h) = (1280usize, 256usize);
+        let settings = CaptureSettings {
+            width: w as i32,
+            height: h as i32,
+            codec: Codec::H264,
+            omit_stripe_headers: true,
+            ..Default::default()
+        };
+        let mut enc = match VaapiEncoder::new(&settings, Codec::H264, Input::Host { rgba: false }) {
+            Ok(enc) => enc,
+            Err(e) => {
+                println!("H264: {e}");
+                return;
+            }
+        };
+        println!(
+            "H264 on {}, full range: {}",
+            enc.vendor(),
+            enc.is_full_range()
+        );
+        let band = w / 3;
+        let mut frame = vec![0u8; w * h * 4];
+        for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = i % w;
+            let (r, g, b) = if x < band {
+                (191u8, 0u8, 0u8)
+            } else if x < 2 * band {
+                (0u8, 191u8, 0u8)
+            } else {
+                (0u8, 0u8, 191u8)
+            };
+            px.copy_from_slice(&[b, g, r, 0xff]);
+        }
+        let out = enc
+            .encode_host(&frame, w * 4, false, 0, 25, true)
+            .expect("encode");
+        let mut dec = VideoDecoder::new(Codec::H264).expect("decoder");
+        assert!(dec.decode(&out).expect("decode"));
+        let pic = dec.frame().expect("frame");
+        let names = ["red", "green", "blue"];
+        let declared = enc.color;
+        let (kr, kb) = if declared.matrix == 6 {
+            (0.299, 0.114)
+        } else {
+            (0.2126, 0.0722)
+        };
+        let expected = [(191.0, 0.0, 0.0), (0.0, 191.0, 0.0), (0.0, 0.0, 191.0)].map(
+            |(r, g, b): (f64, f64, f64)| {
+                let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+                let (cb, cr) = ((b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr)));
+                let (offset, luma, chroma) = if declared.full_range {
+                    (0.0, 1.0, 1.0)
+                } else {
+                    (16.0, 219.0 / 255.0, 224.0 / 255.0)
+                };
+                (
+                    (offset + y * luma).round() as i64,
+                    (128.0 + cb * chroma).round() as i64,
+                    (128.0 + cr * chroma).round() as i64,
+                )
+            },
+        );
+        for (k, name) in names.iter().enumerate() {
+            let x0 = k * band + band / 4;
+            let x1 = k * band + 3 * band / 4;
+            let (mut ya, mut ua, mut va, mut n) = (0i64, 0i64, 0i64, 0i64);
+            for yy in 0..h {
+                for x in x0..x1 {
+                    let i = yy * pic.y_stride + x;
+                    ya += i64::from(pic.y[i]);
+                    let ci = (yy / 2) * (pic.uv_stride) + (x / 2);
+                    ua += i64::from(pic.u[ci]);
+                    va += i64::from(pic.v[ci]);
+                    n += 1;
+                }
+            }
+            let (y, u, v) = (ya / n, ua / n, va / n);
+            let (ey, eu, ev) = expected[k];
+            println!("{name}: Y={y} Cb={u} Cr={v}  (expected {ey}/{eu}/{ev})");
+            assert!(
+                (y - ey).abs() <= 4 && (u - eu).abs() <= 4 && (v - ev).abs() <= 4,
+                "{name}: measured ({y},{u},{v}) vs expected ({ey},{eu},{ev})"
+            );
+        }
+    }
+
+    /// On a VA-API device (`cargo test vaapi_declares_the_color -- --ignored --nocapture`): a
+    /// gray step wedge decodes to the levels the declared range gives it, and the decoder reads
+    /// that range from the stream. No matrix moves a gray, so the range alone is checked.
+    #[test]
+    #[ignore]
+    fn vaapi_declares_the_color_the_video_processor_produces() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        let (w, h) = (1024usize, 128usize);
+        let settings = CaptureSettings {
+            width: w as i32,
+            height: h as i32,
+            codec: Codec::H264,
+            omit_stripe_headers: true,
+            ..Default::default()
+        };
+        let mut enc = match VaapiEncoder::new(&settings, Codec::H264, Input::Host { rgba: false }) {
+            Ok(enc) => enc,
+            Err(e) => {
+                println!("H264: {e}");
+                return;
+            }
+        };
+        let full = enc.is_full_range();
+        println!("H264 on {}, full range: {full}", enc.vendor());
+        let steps = 16usize;
+        let band = w / steps;
+        let mut frame = vec![0u8; w * h * 4];
+        for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let level = ((i % w) / band * 255 / (steps - 1)) as u8;
+            px[..3].fill(level);
+            px[3] = 0xff;
+        }
+        let out = enc
+            .encode_host(&frame, w * 4, false, 0, 25, true)
+            .expect("encode");
+        let mut dec = VideoDecoder::new(Codec::H264).expect("decoder");
+        assert!(dec.decode(&out).expect("decode"));
+        let pic = dec.frame().expect("frame");
+        assert_eq!(
+            pic.full_range, full,
+            "the VUI the decoder read names the range the session declared"
+        );
+        for step in 0..steps {
+            let level = (step * 255 / (steps - 1)) as f64;
+            let expected = if full {
+                level
+            } else {
+                16.0 + level * 219.0 / 255.0
+            };
+            let decoded: f64 = (0..h)
+                .flat_map(|y| (0..band).map(move |x| y * pic.y_stride + x + step * band))
+                .map(|i| f64::from(pic.y[i]))
+                .sum::<f64>()
+                / (band * h) as f64;
+            assert!(
+                (decoded - expected).abs() <= 8.0,
+                "step {step} drawn {level} decoded {decoded:.1} against {expected:.1}: the \
+                 samples the decoder gets must span the range the stream declares"
+            );
+            println!("step {step}: drawn {level}, decoded {decoded:.1}, expected {expected:.1}");
+        }
     }
 
     /// A 1280x720 BGRA picture that moves: a bar crossing 12 pixels a frame, a checkerboard band

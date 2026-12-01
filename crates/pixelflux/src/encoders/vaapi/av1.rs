@@ -19,6 +19,7 @@ use va_sys::*;
 use super::super::bits::BitWriter;
 use super::super::codec::av1_level;
 use super::super::reference::REFERENCE_FRAMES;
+use super::super::sps::ColorSignal;
 use super::{Buffers, Frame, Negotiated};
 
 const OBU_SEQUENCE_HEADER: u64 = 1;
@@ -207,13 +208,14 @@ impl Arm {
         Err(format!("no uniform AV1 tiling of {width}x{height}"))
     }
 
-    /// The stream's sequence: its level from the ladder, its tiling, and the sequence header
-    /// OBU the key frames carry.
+    /// The stream's sequence: its level from the ladder, its tiling, the `color` the session
+    /// declares in its color config, and the sequence header OBU the key frames carry.
     pub(super) fn configure(
         &mut self,
         n: &Negotiated,
         surface_width: u32,
         surface_height: u32,
+        color: ColorSignal,
     ) -> Result<(), String> {
         self.tiles = Self::tiles(n.width, n.height)?;
         let tiles = self.tiles.cols * self.tiles.rows;
@@ -270,10 +272,10 @@ impl Arm {
         w.flag(n.bit_depth == 10);
         w.flag(false);
         w.flag(true);
-        w.u(8, 1);
-        w.u(8, 1);
-        w.u(8, 1);
-        w.flag(false);
+        w.u(8, u64::from(color.primaries));
+        w.u(8, u64::from(color.transfer));
+        w.u(8, u64::from(color.matrix));
+        w.flag(color.full_range);
         w.u(2, 0);
         w.flag(false);
         w.flag(false);

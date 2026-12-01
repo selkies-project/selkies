@@ -225,8 +225,11 @@ configuration nor the RTP color-space extension and inverts the other matrix. A 
 converts in fixed function is the other exception, and only where it is probed and found to
 discard the colorimetry it is handed: that session declares the matrix and range the firmware
 produced rather than the one asked for, and one that honors the fields converts BT.709 limited
-like every other. What a session says of itself therefore comes from `session_full_range`, never
-from whether its encoder is hardware, so no two descriptions of one session can disagree. Chroma sits at
+like every other. So is VA-API on Intel's i965, whose shaders convert to BT.601 whatever it is
+asked for: H.264, H.265, and AV1 declare that, named by the driver rather than probed at every
+open (`declared_color` in `encoders/vaapi/mod.rs`). What a session says of itself therefore
+comes from `session_full_range`, never from whether its encoder is hardware, so no two
+descriptions of one session can disagree. Chroma sits at
 the center of each 2x2 block, which NVENC's own conversion does not: it weights the two columns
 of a block 3:1 (its matrix follows what the session declares, measured on Volta and Pascal, so
 only the siting is at stake). A 4:2:0 session therefore converts with `ChromaConvert`, a PTX

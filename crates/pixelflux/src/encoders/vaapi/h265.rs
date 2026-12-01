@@ -19,6 +19,7 @@ use va_sys::*;
 
 use super::super::bits::{BitWriter, nal_unit};
 use super::super::codec::{h265_level, h265_tier};
+use super::super::sps::ColorSignal;
 use super::{Buffers, Frame, Negotiated};
 
 const LOG2_MAX_POC_LSB_MINUS4: u32 = 8;
@@ -223,14 +224,16 @@ impl Arm {
     }
 
     /// The stream's sequence: level and tier from the ladder, the level never below the one
-    /// the decoded picture buffer was sized for, the picture in coding tree blocks, and the
-    /// VPS, SPS, and PPS the key frames carry.
+    /// the decoded picture buffer was sized for, the picture in coding tree blocks, the
+    /// `color` the session declares in the SPS's VUI, and the VPS, SPS, and PPS the key frames
+    /// carry.
     pub(super) fn configure(
         &mut self,
         n: &Negotiated,
         surface_width: u32,
         surface_height: u32,
         slices: (u32, u32),
+        color: ColorSignal,
     ) {
         let t = self.tools;
         self.ctb_width = surface_width.div_ceil(t.ctu_size);
@@ -339,11 +342,11 @@ impl Arm {
         w.flag(false);
         w.flag(true);
         w.u(3, 5);
-        w.flag(false);
+        w.flag(color.full_range);
         w.flag(true);
-        w.u(8, 1);
-        w.u(8, 1);
-        w.u(8, 1);
+        w.u(8, u64::from(color.primaries));
+        w.u(8, u64::from(color.transfer));
+        w.u(8, u64::from(color.matrix));
         w.flag(false);
         w.flag(false);
         w.flag(false);
