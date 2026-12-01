@@ -3686,13 +3686,13 @@ mod tests {
     }
 
     /// On a VA-API device (`cargo test vaapi_color_patches -- --ignored --nocapture`): flat
-    /// patches of (191,0,0), (0,191,0) and (0,0,191) encode and decode back to their raw
-    /// Y, Cb and Cr, so the chroma as well as the luma can be checked against the BT.601
-    /// full-range values (57/96/224, 112/65/48, 22/224/112). The probe reads only luma,
-    /// so this is what decides whether its matrix is right.
+    /// patches of (191,0,0), (0,191,0), and (0,0,191) encode and decode back to the Y, Cb, and
+    /// Cr that the matrix and range the session declares give them. The probe reads luma alone,
+    /// so this is what holds its matrix to the chroma, on any driver: BT.601 at full range on
+    /// Intel's i965, BT.709 at limited range where the driver honors the ask.
     #[test]
     #[ignore]
-    fn vaapi_color_patches_are_bt601_full_range() {
+    fn vaapi_color_patches_hold_the_declared_color() {
         use crate::webcam::decode::{Decoder as _, VideoDecoder};
         let (w, h) = (960usize, 256usize);
         let settings = CaptureSettings {
@@ -3709,7 +3709,11 @@ mod tests {
                 return;
             }
         };
-        println!("H264 on {}, full range: {}", enc.vendor(), enc.is_full_range());
+        println!(
+            "H264 on {}, full range: {}",
+            enc.vendor(),
+            enc.is_full_range()
+        );
         let band = w / 3;
         let mut frame = vec![0u8; w * h * 4];
         for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -3734,7 +3738,28 @@ mod tests {
         assert!(dec.decode(&out).expect("decode"));
         let pic = dec.frame().expect("frame");
         let names = ["red", "green", "blue"];
-        let expected = [(57i32, 96i32, 224i32), (112, 65, 48), (22, 224, 112)];
+        let declared = enc.color();
+        let (kr, kb) = if declared.matrix == 6 {
+            (0.299, 0.114)
+        } else {
+            (0.2126, 0.0722)
+        };
+        let expected = [(191.0, 0.0, 0.0), (0.0, 191.0, 0.0), (0.0, 0.0, 191.0)].map(
+            |(r, g, b): (f64, f64, f64)| {
+                let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+                let (cb, cr) = ((b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr)));
+                let (offset, luma, chroma) = if declared.full_range {
+                    (0.0, 1.0, 1.0)
+                } else {
+                    (16.0, 219.0 / 255.0, 224.0 / 255.0)
+                };
+                (
+                    (offset + y * luma).round() as i64,
+                    (128.0 + cb * chroma).round() as i64,
+                    (128.0 + cr * chroma).round() as i64,
+                )
+            },
+        );
         for (k, name) in names.iter().enumerate() {
             let x0 = k * band + band / 4;
             let x1 = k * band + 3 * band / 4;
@@ -3751,24 +3776,18 @@ mod tests {
             }
             let (y, u, v) = (ya / n, ua / n, va / n);
             let (ey, eu, ev) = expected[k];
-            println!(
-                "{name}: Y={y} Cb={u} Cr={v}  (expected {ey}/{eu}/{ev})"
-            );
+            println!("{name}: Y={y} Cb={u} Cr={v}  (expected {ey}/{eu}/{ev})");
             assert!(
-                (y - i64::from(ey)).abs() <= 4
-                    && (u - i64::from(eu)).abs() <= 4
-                    && (v - i64::from(ev)).abs() <= 4,
+                (y - ey).abs() <= 4 && (u - eu).abs() <= 4 && (v - ev).abs() <= 4,
                 "{name}: measured ({y},{u},{v}) vs expected ({ey},{eu},{ev})"
             );
         }
     }
 
-    /// On a VA-API device (`cargo test vaapi_declares_the_color_zero_copy -- --ignored --nocapture`):
-    /// the probe on a session that takes dmabufs, so the zero-copy import path is exercised:
-    /// the probe creates its own surface and converts through the same video processor, and the
-    /// declaration it produces must agree with the host-frame path. A hand-rolled dmabuf cannot
-    /// carry the tiling i965 requires, so the real-frame encode/decode is left to the X11 DRI3
-    /// path (`gpu_dri3`) and to the browser session the reporter runs.
+    /// On a VA-API device (`cargo test vaapi_declares_the_color_zero_copy -- --ignored
+    /// --nocapture`): a session that takes dmabufs declares the matrix and range one that takes
+    /// host frames does, as both measure the same video processor. This opens the sessions and
+    /// checks what the probe declared; it imports no frame.
     #[test]
     #[ignore]
     fn vaapi_declares_the_color_zero_copy() {
@@ -3779,23 +3798,21 @@ mod tests {
             omit_stripe_headers: true,
             ..Default::default()
         };
-        let enc = match VaapiEncoder::new(&settings, Codec::H264, Input::Dmabuf) {
-            Ok(enc) => enc,
-            Err(e) => {
+        let open = |input| VaapiEncoder::new(&settings, Codec::H264, input);
+        let (host, zero_copy) = match (open(Input::Host { rgba: false }), open(Input::Dmabuf)) {
+            (Ok(host), Ok(zero_copy)) => (host, zero_copy),
+            (Err(e), _) | (_, Err(e)) => {
                 println!("H264: {e}");
                 return;
             }
         };
-        let full = enc.is_full_range();
-        println!("H264 on {} (zero copy), full range: {full}", enc.vendor());
-        assert!(
-            full,
-            "the probe must measure the conversion on the zero-copy path too"
+        println!(
+            "H264 on {}: {:?} from host frames, {:?} from dmabufs",
+            host.vendor(),
+            host.color(),
+            zero_copy.color()
         );
-        // The real-frame encode/decode of a tiled dmabuf needs a genuine GPU-allocated
-        // buffer (the X11 DRI3 path exercises it through gpu_dri3); a hand-rolled memfd
-        // cannot carry the tiling i965 requires, so the end-to-end wedge is validated on
-        // host frames above and in the browser session the reporter runs.
+        assert!(zero_copy.color() == host.color());
     }
 
     /// On a VA-API device (`cargo test vaapi_declares_the_color -- --ignored --nocapture`):

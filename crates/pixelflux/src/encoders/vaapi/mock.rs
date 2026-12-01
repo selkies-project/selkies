@@ -42,8 +42,8 @@ pub(crate) struct Driver {
     /// Whether the video processor keeps a conversion of its own, BT.601 at full range,
     /// whatever colorimetry a conversion is handed, as Intel's frozen i965 does.
     pub vpp_ignores_color: bool,
-    /// A conversion whose range cannot be recognized: a small shift of every luma sample
-    /// that leaves the matrix where it is but moves black and white out of their windows.
+    /// A conversion whose range cannot be recognized: black is lifted out of its windows at
+    /// either range, and everything else, the red patch with it, is left where it is.
     pub vpp_range_unknown: bool,
     /// A conversion whose matrix cannot be recognized: the red patch's luma is shifted out
     /// of its window while the range stays recognizable.
@@ -729,8 +729,8 @@ fn convert(d: &mut Driver, params: VAProcPipelineParameterBuffer, target: VASurf
                 f32::from(source[at + 2]),
             );
             let luma = kr * r + kg * g + kb * b;
-            let luma = if range_unknown {
-                (luma + 5.0).min(255.0)
+            let luma = if range_unknown && r < 50.0 && g < 50.0 && b < 50.0 {
+                luma + 60.0
             } else {
                 luma
             };
