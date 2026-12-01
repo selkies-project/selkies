@@ -1347,10 +1347,27 @@ fn a_partly_recognized_conversion_leaves_the_declaration_unchanged() {
     }
 }
 
-/// Where the driver offers no way to carry the pattern the color probe needs -- no image of
-/// its surfaces and none it will create -- the session keeps declaring the color it asked
-/// for, and the stream carries that. A dmabuf session opens with no upload path of its own,
-/// so it is only the probe the driver here refuses.
+/// A `vaGetImage` that fails after `vaCreateImage` succeeded must not leave the created
+/// image behind: `converted_luma` destroys it on that path, so a session whose conversion
+/// could not be read back holds only the upload image it keeps for its frames.
+#[test]
+fn a_failed_get_image_leaves_no_leaked_image() {
+    let mut unreadable = Driver::generous();
+    unreadable.derive = false;
+    unreadable.get_image_fails = true;
+    mock::reset(unreadable);
+    let enc = open(Codec::H264, &settings(Codec::H264, false));
+    assert!(enc.is_ok(), "the unreadable conversion is not fatal");
+    let enc = enc.unwrap();
+    assert!(!enc.is_full_range());
+    mock::with(|d| {
+        assert_eq!(
+            d.created_images.len(),
+            1,
+            "only the session's upload image remains; the probe's read-back image was freed"
+        );
+    });
+}
 #[test]
 fn a_color_probe_the_driver_cannot_serve_leaves_the_asked_color_declared() {
     let mut refusing = Driver::generous();

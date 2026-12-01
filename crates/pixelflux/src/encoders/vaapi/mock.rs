@@ -37,6 +37,9 @@ pub(crate) struct Driver {
     pub derive: bool,
     /// Whether `vaCreateImage` refuses.
     pub image_fails: bool,
+    /// Whether `vaGetImage` refuses, so a surface whose derived image cannot be had and
+    /// whose `vaCreateImage` succeeded still cannot be read back.
+    pub get_image_fails: bool,
     /// The pipeline color standards the video processor lists.
     pub color_standards: Vec<VAProcColorStandardType>,
     /// Whether the video processor keeps a conversion of its own, BT.601 at full range,
@@ -932,6 +935,9 @@ unsafe extern "C" fn get_image(
     _height: c_uint,
     image: VAImageID,
 ) -> VAStatus {
+    if with(|d| d.get_image_fails) {
+        return VA_STATUS_ERROR_OPERATION_FAILED as VAStatus;
+    }
     with(|d| {
         let Some(owned) = d.created_images.get(&image).copied() else {
             return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
