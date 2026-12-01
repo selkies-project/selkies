@@ -225,7 +225,12 @@ configuration nor the RTP color-space extension and inverts the other matrix. A 
 converts in fixed function is the other exception, and only where it is probed and found to
 discard the colorimetry it is handed: that session declares the matrix and range the firmware
 produced rather than the one asked for, and one that honors the fields converts BT.709 limited
-like every other. What a session says of itself therefore comes from `session_full_range`, never
+like every other. A VA-API session's own video processor is probed the same way at open
+(`probe_color`): a pattern it converts and the session reads back says what the driver really
+produces, so a driver that discards the colorimetry it is handed — Intel's frozen i965, which
+Haswell and everything before Skylake run, converts BT.601 at full range whatever the
+properties and standards name — has its stream declare that in every sequence header and every
+report, and one that honors the fields keeps BT.709 limited. What a session says of itself therefore comes from `session_full_range`, never
 from whether its encoder is hardware, so no two descriptions of one session can disagree. Chroma sits at
 the center of each 2x2 block, which NVENC's own conversion does not: it weights the two columns
 of a block 3:1 (its matrix follows what the session declares, measured on Volta and Pascal, so

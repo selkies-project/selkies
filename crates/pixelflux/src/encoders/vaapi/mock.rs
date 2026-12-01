@@ -9,6 +9,7 @@
 //! the driver-facing sequence of a session is checked where no VA-API device exists.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr;
 
@@ -38,8 +39,17 @@ pub(crate) struct Driver {
     pub image_fails: bool,
     /// The pipeline color standards the video processor lists.
     pub color_standards: Vec<VAProcColorStandardType>,
+    /// Whether the video processor keeps a conversion of its own, BT.601 at full range,
+    /// whatever colorimetry a conversion is handed, as Intel's frozen i965 does.
+    pub vpp_ignores_color: bool,
     pub configs: Vec<(VAProfile, VAEntrypoint, Vec<VAConfigAttrib>)>,
-    pub surfaces: Vec<(u32, u32, u32, u32)>,
+    /// Each surface as `(id, rt_format, width, height, fourcc)`.
+    pub surfaces: Vec<(u32, u32, u32, u32, u32)>,
+    /// The pixels of each surface, laid out as its format keeps them.
+    pub pixels: HashMap<VASurfaceID, Vec<u8>>,
+    /// The surface each derived image's buffer reads and writes, so an upload through a
+    /// derived image reaches the surface's own pixels.
+    pub image_alias: HashMap<VABufferID, VASurfaceID>,
     pub contexts: Vec<(VAConfigID, Vec<VASurfaceID>)>,
     /// Every buffer created: its context, type, and bytes.
     pub buffers: Vec<(VAContextID, VABufferType, Vec<u8>)>,
@@ -50,6 +60,9 @@ pub(crate) struct Driver {
     pub coded: Option<Vec<u8>>,
     /// The buffers of the images created or derived so far.
     pub images: Vec<VABufferID>,
+    /// The images the driver created, by id, so `vaPutImage` and `vaGetImage` find their
+    /// buffers.
+    pub created_images: HashMap<VAImageID, VAImage>,
     /// How many images were put onto surfaces.
     pub puts: u32,
     /// The source and output rectangles of every video-processing buffer, None for a null one.
@@ -427,7 +440,10 @@ unsafe extern "C" fn create_config(
     VA_STATUS_SUCCESS as VAStatus
 }
 
-unsafe extern "C" fn destroy_id(_dpy: VADisplay, _id: u32) -> VAStatus {
+unsafe extern "C" fn destroy_id(_dpy: VADisplay, id: u32) -> VAStatus {
+    with(|d| {
+        d.created_images.remove(&id);
+    });
     VA_STATUS_SUCCESS as VAStatus
 }
 
@@ -490,10 +506,13 @@ unsafe extern "C" fn create_surfaces(
         }
         for i in 0..count as usize {
             let id = d.id();
-            d.surfaces.push((id, rt_format, width, height));
+            d.surfaces.push((id, rt_format, width, height, fourcc));
+            d.pixels.insert(
+                id,
+                vec![0u8; surface_bytes(fourcc, width as usize, height as usize)],
+            );
             *out.add(i) = id;
         }
-        let _ = fourcc;
         VA_STATUS_SUCCESS as VAStatus
     })
 }
@@ -505,7 +524,11 @@ unsafe extern "C" fn destroy_surfaces(
 ) -> VAStatus {
     with(|d| {
         d.destroyed
-            .extend((0..count as usize).map(|i| unsafe { *list.add(i) }))
+            .extend((0..count as usize).map(|i| unsafe { *list.add(i) }));
+        for i in 0..count as usize {
+            let id = unsafe { *list.add(i) };
+            d.pixels.remove(&id);
+        }
     });
     VA_STATUS_SUCCESS as VAStatus
 }
@@ -566,7 +589,11 @@ unsafe extern "C" fn map_buffer(
     with(|d| unsafe {
         let index = (id - 0x1000) as usize;
         let kind = d.buffers[index].1;
-        if kind == VAEncCodedBufferType {
+        if let Some(&surface) = d.image_alias.get(&id) {
+            if let Some(pixels) = d.pixels.get_mut(&surface) {
+                *out = pixels.as_mut_ptr() as *mut c_void;
+            }
+        } else if kind == VAEncCodedBufferType {
             d.coded_out = d.coded.clone().unwrap_or_else(|| d.coded_picture());
             d.segment = VACodedBufferSegment {
                 size: d.coded_out.len() as u32,
@@ -618,10 +645,110 @@ unsafe extern "C" fn render_picture(
 unsafe extern "C" fn end_picture(_dpy: VADisplay, _context: VAContextID) -> VAStatus {
     with(|d| {
         if let Some(p) = d.in_picture.take() {
-            d.pictures.push(p);
+            let (context, target, indices) = p;
+            let pipeline = indices
+                .iter()
+                .rev()
+                .find(|&&i| d.buffers[i].1 == VAProcPipelineParameterBufferType)
+                .copied();
+            if let Some(i) = pipeline {
+                let params: VAProcPipelineParameterBuffer =
+                    unsafe { ptr::read_unaligned(d.buffers[i].2.as_ptr() as *const _) };
+                convert(d, params, target);
+            }
+            d.pictures.push((context, target, indices));
         }
     });
     VA_STATUS_SUCCESS as VAStatus
+}
+
+/// The stood-in video processor: converts the pipeline's RGBA source onto `target`'s
+/// surface, the luma the matrix the conversion names produces at the range it names -- or,
+/// where the driver keeps a conversion of its own, BT.601 at full range whatever it was
+/// handed. The chroma is left zero; nothing the stand-in serves reads it.
+fn convert(d: &mut Driver, params: VAProcPipelineParameterBuffer, target: VASurfaceID) {
+    let dims = |id: VASurfaceID| {
+        d.surfaces
+            .iter()
+            .find(|s| s.0 == id)
+            .map(|s| (s.2, s.3, s.4))
+    };
+    let Some((sw, sh, _)) = dims(params.surface) else {
+        return;
+    };
+    let Some((tw, th, fourcc)) = dims(target) else {
+        return;
+    };
+    if !d.pixels.contains_key(&params.surface) || !d.pixels.contains_key(&target) {
+        return;
+    }
+    let rect = |r: *const VARectangle| unsafe {
+        r.as_ref().map_or((sw as usize, sh as usize), |r| {
+            (r.width as usize, r.height as usize)
+        })
+    };
+    let (w, h) = rect(params.surface_region);
+    let (w, h) = (
+        w.min(sw as usize).min(tw as usize),
+        h.min(sh as usize).min(th as usize),
+    );
+    let (matrix, full) = if d.vpp_ignores_color {
+        (6u8, true)
+    } else {
+        (
+            params.output_color_properties.matrix_coefficients,
+            u32::from(params.output_color_properties.color_range) == VA_SOURCE_RANGE_FULL,
+        )
+    };
+    let (kr, kg, kb) = if matrix == 1 {
+        (0.2126f32, 0.7152, 0.0722)
+    } else {
+        (0.299, 0.587, 0.114)
+    };
+    let (pitch, offsets) = layout(fourcc, tw as usize, th as usize);
+    let y_plane = offsets[0];
+    let source = d.pixels.remove(&params.surface).unwrap_or_default();
+    let Some(pixels) = d.pixels.get_mut(&target) else {
+        d.pixels.insert(params.surface, source);
+        return;
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y * sw as usize + x) * 4;
+            let (r, g, b) = (
+                f32::from(source[at]),
+                f32::from(source[at + 1]),
+                f32::from(source[at + 2]),
+            );
+            let luma = kr * r + kg * g + kb * b;
+            let sample = if full {
+                luma.round().clamp(0.0, 255.0)
+            } else {
+                (16.0 + 219.0 * luma / 255.0).round().clamp(0.0, 255.0)
+            } as u16;
+            match fourcc {
+                VA_FOURCC_P010 => {
+                    let at = y_plane + y * pitch + x * 2;
+                    pixels[at] = 0;
+                    pixels[at + 1] = sample as u8;
+                }
+                VA_FOURCC_XYUV => pixels[y_plane + y * pitch + x * 4 + 2] = sample as u8,
+                VA_FOURCC_Y410 => {
+                    let at = y_plane + y * pitch + x * 4;
+                    let packed = (u32::from_le_bytes([
+                        pixels[at],
+                        pixels[at + 1],
+                        pixels[at + 2],
+                        pixels[at + 3],
+                    ]) & !0xff_000)
+                        | (u32::from(sample) << 12);
+                    pixels[at..at + 4].copy_from_slice(&packed.to_le_bytes());
+                }
+                _ => pixels[y_plane + y * pitch + x] = sample as u8,
+            }
+        }
+    }
+    d.pixels.insert(params.surface, source);
 }
 
 unsafe extern "C" fn sync_surface(_dpy: VADisplay, _surface: VASurfaceID) -> VAStatus {
@@ -648,9 +775,39 @@ unsafe extern "C" fn query_image_formats(
     VA_STATUS_SUCCESS as VAStatus
 }
 
-/// An image over one of the driver's own byte buffers, four bytes a pixel.
+/// The pitch and the plane offsets of `width` by `height` samples in `fourcc`, the layout the
+/// stood-in driver keeps every surface and image of that format in.
+fn layout(fourcc: u32, width: usize, height: usize) -> (usize, Vec<usize>) {
+    match fourcc {
+        VA_FOURCC_NV12 => (width, vec![0, width * height]),
+        VA_FOURCC_P010 => (width * 2, vec![0, width * height * 2]),
+        VA_FOURCC_444P => (width, vec![0, width * height, 2 * width * height]),
+        _ => (width * 4, vec![0]),
+    }
+}
+
+/// The bytes a surface of `fourcc` and this size takes.
+fn surface_bytes(fourcc: u32, width: usize, height: usize) -> usize {
+    match fourcc {
+        VA_FOURCC_NV12 => width * height * 3 / 2,
+        VA_FOURCC_P010 | VA_FOURCC_444P => width * height * 3,
+        _ => width * height * 4,
+    }
+}
+
+/// An image over one of the driver's own byte buffers, laid out as `fourcc` keeps it.
 fn image(width: c_int, height: c_int, fourcc: u32) -> VAImage {
-    let bytes = vec![0u8; (width * height * 4) as usize];
+    image_over(
+        width,
+        height,
+        fourcc,
+        vec![0u8; surface_bytes(fourcc, width as usize, height as usize)],
+    )
+}
+
+/// An image over `bytes`, a created image's own buffer, or none where the image stands in for
+/// a surface's own memory and its buffer aliases the surface's pixels (`map_buffer`).
+fn image_over(width: c_int, height: c_int, fourcc: u32, bytes: Vec<u8>) -> VAImage {
     let (id, buf) = with(|d| {
         d.buffers.push((0, VAImageBufferType, bytes));
         let buf = d.buffers.len() as u32 - 1 + 0x1000;
@@ -658,13 +815,17 @@ fn image(width: c_int, height: c_int, fourcc: u32) -> VAImage {
         (d.id(), buf)
     });
     let mut image: VAImage = unsafe { std::mem::zeroed() };
+    let (pitch, offsets) = layout(fourcc, width as usize, height as usize);
     image.image_id = id;
     image.format.fourcc = fourcc;
     image.buf = buf;
     image.width = width as u16;
     image.height = height as u16;
-    image.num_planes = 1;
-    image.pitches[0] = (width * 4) as u32;
+    image.num_planes = offsets.len() as u32;
+    for (i, &offset) in offsets.iter().enumerate() {
+        image.pitches[i] = pitch as u32;
+        image.offsets[i] = offset as u32;
+    }
     image
 }
 
@@ -678,7 +839,11 @@ unsafe extern "C" fn create_image(
     if with(|d| d.image_fails) {
         return VA_STATUS_ERROR_OPERATION_FAILED as VAStatus;
     }
-    unsafe { *out = image(width, height, (*format).fourcc) };
+    let image = image(width, height, unsafe { (*format).fourcc });
+    with(|d| {
+        d.created_images.insert(image.image_id, image);
+    });
+    unsafe { *out = image };
     VA_STATUS_SUCCESS as VAStatus
 }
 
@@ -693,24 +858,28 @@ unsafe extern "C" fn derive_image(
             d.surfaces
                 .iter()
                 .find(|s| s.0 == surface)
-                .map(|s| (s.2, s.3)),
+                .map(|s| (s.2, s.3, s.4)),
         )
     });
-    let Some((w, h)) = size else {
+    let Some((w, h, fourcc)) = size else {
         return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
     };
     if !derive {
         return VA_STATUS_ERROR_OPERATION_FAILED as VAStatus;
     }
-    unsafe { *out = image(w as c_int, h as c_int, VA_FOURCC_BGRA) };
+    let image = image_over(w as c_int, h as c_int, fourcc, Vec::new());
+    with(|d| {
+        d.image_alias.insert(image.buf, surface);
+    });
+    unsafe { *out = image };
     VA_STATUS_SUCCESS as VAStatus
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn put_image(
     _dpy: VADisplay,
-    _surface: VASurfaceID,
-    _image: VAImageID,
+    surface: VASurfaceID,
+    image: VAImageID,
     _sx: c_int,
     _sy: c_int,
     _sw: c_uint,
@@ -720,8 +889,43 @@ unsafe extern "C" fn put_image(
     _dw: c_uint,
     _dh: c_uint,
 ) -> VAStatus {
-    with(|d| d.puts += 1);
-    VA_STATUS_SUCCESS as VAStatus
+    with(|d| {
+        d.puts += 1;
+        let Some(owned) = d.created_images.get(&image).copied() else {
+            return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
+        };
+        let index = (owned.buf - 0x1000) as usize;
+        let Some(pixels) = d.pixels.get_mut(&surface) else {
+            return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
+        };
+        let bytes = &d.buffers[index].2;
+        let n = pixels.len().min(bytes.len());
+        pixels[..n].copy_from_slice(&bytes[..n]);
+        VA_STATUS_SUCCESS as VAStatus
+    })
+}
+
+unsafe extern "C" fn get_image(
+    _dpy: VADisplay,
+    surface: VASurfaceID,
+    _x: c_int,
+    _y: c_int,
+    _width: c_uint,
+    _height: c_uint,
+    image: VAImageID,
+) -> VAStatus {
+    with(|d| {
+        let Some(owned) = d.created_images.get(&image).copied() else {
+            return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
+        };
+        let Some(source) = d.pixels.get(&surface) else {
+            return VA_STATUS_ERROR_INVALID_PARAMETER as VAStatus;
+        };
+        let index = (owned.buf - 0x1000) as usize;
+        let n = d.buffers[index].2.len().min(source.len());
+        d.buffers[index].2[..n].copy_from_slice(&source[..n]);
+        VA_STATUS_SUCCESS as VAStatus
+    })
 }
 
 unsafe extern "C" fn pipeline_caps(
@@ -788,6 +992,7 @@ pub(crate) fn api() -> VaApi {
         vaCreateImage: create_image,
         vaDestroyImage: destroy_id,
         vaPutImage: put_image,
+        vaGetImage: get_image,
         vaDeriveImage: derive_image,
         vaQueryVideoProcPipelineCaps: pipeline_caps,
         vaGetDisplayDRM: get_display,

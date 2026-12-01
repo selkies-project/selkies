@@ -66,7 +66,7 @@ use super::reference::{
     ReferenceWindow, SlotPlan,
 };
 use super::session::{RateSettings, check_host_frame};
-use super::sps::{NoReorder, h264_frame_num_range};
+use super::sps::{ColorSignal, NoReorder, h264_frame_num_range};
 use crate::CaptureSettings;
 
 /// The slices an H.264 or HEVC picture is cut into, a decoder threading a frame across them.
@@ -1068,6 +1068,131 @@ struct HostUpload {
     image: Option<VAImage>,
 }
 
+impl HostUpload {
+    /// The upload path onto a `width` by `height` RGB surface of `fourcc`: the surface's own
+    /// image where the driver derives one of the same layout, else an image of the driver's
+    /// own formats, kept for every upload.
+    fn new(device: &Device, fourcc: u32, width: u32, height: u32) -> Result<Self, String> {
+        let api = device.api;
+        let surface = device.create_surfaces(VA_RT_FORMAT_RGB32, fourcc, width, height, 1)?[0];
+        let mut derived: VAImage = unsafe { std::mem::zeroed() };
+        let derive = unsafe { (api.vaDeriveImage)(device.display, surface, &mut derived) }
+            == VA_STATUS_SUCCESS as VAStatus
+            && {
+                let same = derived.format.fourcc == fourcc;
+                unsafe { (api.vaDestroyImage)(device.display, derived.image_id) };
+                same
+            };
+        let image = if derive {
+            None
+        } else {
+            let built = (|| {
+                let mut format = image_format(device, fourcc).ok_or_else(|| {
+                    format!(
+                        "this VA-API driver has no {} image format",
+                        fourcc_name(fourcc)
+                    )
+                })?;
+                let mut image: VAImage = unsafe { std::mem::zeroed() };
+                device.check(
+                    unsafe {
+                        (api.vaCreateImage)(
+                            device.display,
+                            &mut format,
+                            width as c_int,
+                            height as c_int,
+                            &mut image,
+                        )
+                    },
+                    "vaCreateImage",
+                )?;
+                Ok(image)
+            })();
+            match built {
+                Ok(image) => Some(image),
+                Err(e) => {
+                    device.destroy_surfaces(&mut [surface]);
+                    return Err(e);
+                }
+            }
+        };
+        Ok(Self {
+            surface,
+            fourcc,
+            derive,
+            image,
+        })
+    }
+
+    /// Copy `height` rows of `width` RGBA pixels (`stride` bytes apart in `pixels`) onto the
+    /// surface: mapped into its derived image where the driver derives one, else into the
+    /// image the driver copies in.
+    fn fill(
+        &self,
+        device: &Device,
+        pixels: &[u8],
+        stride: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<(), String> {
+        let api = device.api;
+        let display = device.display;
+        unsafe {
+            let mut image: VAImage = std::mem::zeroed();
+            if self.derive {
+                device.check(
+                    (api.vaDeriveImage)(display, self.surface, &mut image),
+                    "vaDeriveImage",
+                )?;
+            } else {
+                image = self.image.unwrap();
+            }
+            let mut address: *mut c_void = ptr::null_mut();
+            let mapped = device.check(
+                (api.vaMapBuffer)(display, image.buf, &mut address),
+                "vaMapBuffer",
+            );
+            if let Err(e) = mapped {
+                if self.derive {
+                    (api.vaDestroyImage)(display, image.image_id);
+                }
+                return Err(e);
+            }
+            let pitch = image.pitches[0] as usize;
+            let dst = (address as *mut u8).add(image.offsets[0] as usize);
+            for row in 0..height {
+                ptr::copy_nonoverlapping(
+                    pixels.as_ptr().add(row * stride),
+                    dst.add(row * pitch),
+                    width * 4,
+                );
+            }
+            (api.vaUnmapBuffer)(display, image.buf);
+            if self.derive {
+                (api.vaDestroyImage)(display, image.image_id);
+            } else {
+                device.check(
+                    (api.vaPutImage)(
+                        display,
+                        self.surface,
+                        image.image_id,
+                        0,
+                        0,
+                        width as c_uint,
+                        height as c_uint,
+                        0,
+                        0,
+                        width as c_uint,
+                        height as c_uint,
+                    ),
+                    "vaPutImage",
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The dmabuf imports a zero-copy session keeps, past the few buffers any capture cycles.
 const DMABUF_IMPORTS: usize = 8;
 
@@ -1128,6 +1253,12 @@ pub struct VaapiEncoder {
     vpp_context: VAContextID,
     /// The color standard the video processor is told to convert from and to.
     vpp_standards: (VAProcColorStandardType, VAProcColorStandardType),
+    /// The color the session declares, which every description of its stream reads: the one the
+    /// video processor was asked for until its conversion is measured, then the one it produced.
+    /// A driver that discards the colorimetry it is handed -- Intel's frozen i965 converts at
+    /// full range whatever the properties say -- would otherwise be declared limited range, and
+    /// a decoder expanding full-range samples the stream calls 16-235 crushes its highlights.
+    declared: ColorSignal,
     negotiated: Negotiated,
     fourcc: u32,
     rt_format: u32,
@@ -1388,7 +1519,7 @@ impl VaapiEncoder {
         let unit_qp_deltas = codec == Codec::H265
             && device.hardware() == Hardware::VaapiIntel
             && entrypoint == VAEntrypointEncSlice;
-        let mut arm = match codec {
+        let arm = match codec {
             Codec::H264 => Arm::H264(Box::new(h264::Arm::new(profile))),
             Codec::H265 => Arm::H265(h265::Arm::new(
                 profile,
@@ -1455,6 +1586,7 @@ impl VaapiEncoder {
             vpp_config: VA_INVALID_ID,
             vpp_context: VA_INVALID_ID,
             vpp_standards: (VAProcColorStandardNone, VAProcColorStandardNone),
+            declared: Self::asked_color(codec).signal(),
             negotiated: Negotiated {
                 profile,
                 entrypoint,
@@ -1556,23 +1688,6 @@ impl VaapiEncoder {
             }
             _ => None,
         };
-        match &mut arm {
-            Arm::H264(a) => a.configure(
-                &me.negotiated,
-                me.surface_width,
-                me.surface_height,
-                slices.unwrap(),
-            ),
-            Arm::H265(a) => a.configure(
-                &me.negotiated,
-                me.surface_width,
-                me.surface_height,
-                slices.unwrap(),
-            ),
-            Arm::Vp8(a) => a.configure(&me.negotiated),
-            Arm::Vp9(a) => a.configure(&me.negotiated),
-            Arm::Av1(a) => a.configure(&me.negotiated, me.surface_width, me.surface_height)?,
-        }
         me.arm = arm;
         me.references = me.arm.tracks_references(packed).then(|| match me.arm {
             Arm::Vp8(_) => References::Slots(ReferenceSlots::new()),
@@ -1638,6 +1753,29 @@ impl VaapiEncoder {
             coded_buffer_size(me.surface_width, me.surface_height),
         )?;
         me.open_vpp(device, input)?;
+        me.probe_color();
+        let color = me.color();
+        match &mut me.arm {
+            Arm::H264(a) => a.configure(
+                &me.negotiated,
+                me.surface_width,
+                me.surface_height,
+                slices.unwrap(),
+                color,
+            ),
+            Arm::H265(a) => a.configure(
+                &me.negotiated,
+                me.surface_width,
+                me.surface_height,
+                slices.unwrap(),
+                color,
+            ),
+            Arm::Vp8(a) => a.configure(&me.negotiated),
+            Arm::Vp9(a) => a.configure(&me.negotiated),
+            Arm::Av1(a) => {
+                a.configure(&me.negotiated, me.surface_width, me.surface_height, color)?
+            }
+        }
         Ok(me)
     }
 }
@@ -1762,71 +1900,41 @@ impl VaapiEncoder {
             standards(caps.output_color_standards, caps.num_output_color_standards);
         self.vpp_standards = (
             color_standard(&input_standards, ColorDescription::SRGB_SOURCE),
-            color_standard(&output_standards, self.declared_color()),
+            color_standard(&output_standards, Self::asked_color(self.codec)),
         );
         self.imports_prime2 = device
             .memory_types(self.vpp_config)
             .is_none_or(|types| types & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 != 0);
         if let Input::Host { rgba } = input {
             let fourcc = if rgba { VA_FOURCC_RGBA } else { VA_FOURCC_BGRA };
-            let surface = device.create_surfaces(
-                VA_RT_FORMAT_RGB32,
+            self.host = Some(HostUpload::new(
+                device,
                 fourcc,
                 self.negotiated.width,
                 self.negotiated.height,
-                1,
-            )?[0];
-            let mut derived: VAImage = unsafe { std::mem::zeroed() };
-            let derive = unsafe { (api.vaDeriveImage)(device.display, surface, &mut derived) }
-                == VA_STATUS_SUCCESS as VAStatus
-                && {
-                    let same = derived.format.fourcc == fourcc;
-                    unsafe { (api.vaDestroyImage)(device.display, derived.image_id) };
-                    same
-                };
-            let host = self.host.insert(HostUpload {
-                surface,
-                fourcc,
-                derive,
-                image: None,
-            });
-            if !derive {
-                let mut format = image_format(device, fourcc).ok_or_else(|| {
-                    format!(
-                        "this VA-API driver has no {} image format",
-                        fourcc_name(fourcc)
-                    )
-                })?;
-                let mut image: VAImage = unsafe { std::mem::zeroed() };
-                device.check(
-                    unsafe {
-                        (api.vaCreateImage)(
-                            device.display,
-                            &mut format,
-                            self.negotiated.width as c_int,
-                            self.negotiated.height as c_int,
-                            &mut image,
-                        )
-                    },
-                    "vaCreateImage",
-                )?;
-                host.image = Some(image);
-            }
+            )?);
         }
         Ok(())
     }
 
-    /// The color the session declares: BT.709, whose primaries and transfer the sRGB desktop
-    /// source already carries, at limited range; VP8 is held to BT.601, the only matrix its
-    /// keyframe header's one color-space bit can name.
-    fn declared_color(&self) -> ColorDescription {
+    /// The color the video processor is asked to convert to: BT.709, whose primaries and
+    /// transfer the sRGB source already carries, at limited range; VP8 is held to BT.601, the
+    /// only matrix its keyframe header's one color-space bit can name.
+    fn asked_color(codec: Codec) -> ColorDescription {
         ColorDescription {
             primaries: 1,
             transfer: 1,
-            matrix: if self.codec == Codec::Vp8 { 6 } else { 1 },
+            matrix: if codec == Codec::Vp8 { 6 } else { 1 },
             full_range: false,
             rgb: false,
         }
+    }
+
+    /// The color the session declares: what the video processor was measured to produce, or
+    /// what it was asked for where the measurement could not be read. The one answer every
+    /// description of the stream reads, so no two of them can disagree.
+    fn color(&self) -> ColorSignal {
+        self.declared
     }
 
     pub fn codec(&self) -> Codec {
@@ -1848,9 +1956,10 @@ impl VaapiEncoder {
         fourcc_name(self.fourcc)
     }
 
-    /// A hardware session converts at limited range.
+    /// Whether the session's samples span the full range: what the video processor was
+    /// measured to produce, or limited range where it was never asked otherwise.
     pub fn is_full_range(&self) -> bool {
-        false
+        self.declared.full_range
     }
 
     /// The driver behind the session, as libva names it.
@@ -1933,24 +2042,30 @@ impl VaapiEncoder {
         self.negotiated.max_qp = self
             .codec
             .hardware_quantizer_bound(self.device.hardware(), rate.max_qp);
+        let color = self.color();
         match &mut self.arm {
             Arm::H264(a) => a.configure(
                 &self.negotiated,
                 self.surface_width,
                 self.surface_height,
                 a.slices(),
+                color,
             ),
             Arm::H265(a) => a.configure(
                 &self.negotiated,
                 self.surface_width,
                 self.surface_height,
                 a.slices(),
+                color,
             ),
             Arm::Vp8(a) => a.configure(&self.negotiated),
             Arm::Vp9(a) => a.configure(&self.negotiated),
-            Arm::Av1(a) => {
-                a.configure(&self.negotiated, self.surface_width, self.surface_height)?
-            }
+            Arm::Av1(a) => a.configure(
+                &self.negotiated,
+                self.surface_width,
+                self.surface_height,
+                color,
+            )?,
         }
         if !target_only || self.arm.level() > self.declared_level {
             self.sequence_start = true;
@@ -2311,60 +2426,7 @@ impl VaapiEncoder {
         );
         check_host_frame(pixels, stride, width, height)?;
         let host = self.host.as_ref().ok_or("no host upload surface")?;
-        let api = self.device.api;
-        let display = self.device.display;
-        unsafe {
-            let mut image: VAImage = std::mem::zeroed();
-            if host.derive {
-                self.device.check(
-                    (api.vaDeriveImage)(display, host.surface, &mut image),
-                    "vaDeriveImage",
-                )?;
-            } else {
-                image = host.image.unwrap();
-            }
-            let mut address: *mut c_void = ptr::null_mut();
-            let mapped = self.device.check(
-                (api.vaMapBuffer)(display, image.buf, &mut address),
-                "vaMapBuffer",
-            );
-            if let Err(e) = mapped {
-                if host.derive {
-                    (api.vaDestroyImage)(display, image.image_id);
-                }
-                return Err(e);
-            }
-            let pitch = image.pitches[0] as usize;
-            let dst = (address as *mut u8).add(image.offsets[0] as usize);
-            for row in 0..height {
-                ptr::copy_nonoverlapping(
-                    pixels.as_ptr().add(row * stride),
-                    dst.add(row * pitch),
-                    width * 4,
-                );
-            }
-            (api.vaUnmapBuffer)(display, image.buf);
-            if host.derive {
-                (api.vaDestroyImage)(display, image.image_id);
-            } else {
-                self.device.check(
-                    (api.vaPutImage)(
-                        display,
-                        host.surface,
-                        image.image_id,
-                        0,
-                        0,
-                        width as c_uint,
-                        height as c_uint,
-                        0,
-                        0,
-                        width as c_uint,
-                        height as c_uint,
-                    ),
-                    "vaPutImage",
-                )?;
-            }
-        }
+        host.fill(&self.device, pixels, stride, width, height)?;
         let surface = host.surface;
         self.encode_surface(surface, frame_number, crf, force_idr)
     }
@@ -2593,15 +2655,27 @@ impl VaapiEncoder {
     /// block, which is where the software convert puts it. The picture lands unscaled at the
     /// origin of the aligned surface, whose margin past it the stream crops.
     fn convert(&mut self, source: VASurfaceID) -> Result<(), String> {
+        self.convert_region(source, self.negotiated.width, self.negotiated.height)
+    }
+
+    /// The same video-processing pass [`convert`](Self::convert) runs, over a `width` by
+    /// `height` region at the origin: the conversion a session's frames take, asked of the
+    /// driver exactly as they ask it, over an arbitrary source.
+    fn convert_region(
+        &mut self,
+        source: VASurfaceID,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
         let api = self.device.api;
         let display = self.device.display;
         let region = VARectangle {
             x: 0,
             y: 0,
-            width: self.negotiated.width as u16,
-            height: self.negotiated.height as u16,
+            width: width as u16,
+            height: height as u16,
         };
-        let declared = self.declared_color();
+        let declared = Self::asked_color(self.codec);
         let mut params: VAProcPipelineParameterBuffer = unsafe { std::mem::zeroed() };
         params.surface = source;
         params.surface_region = &region;
@@ -2645,6 +2719,151 @@ impl VaapiEncoder {
         })();
         unsafe { (api.vaDestroyBuffer)(display, buffer) };
         result
+    }
+
+    /// Measure what the video processor converts to, once at session open, and declare that
+    /// in place of what it was asked for: a driver can discard the colorimetry its conversion
+    /// is handed -- Intel's frozen i965, which Haswell and everything before Skylake run, keeps
+    /// a conversion of its own whatever the properties and standards name -- and a stream that
+    /// declares the color it asked for then decodes crushed, everything past the range the
+    /// declaration names collapsed to its edge. The pattern reaches the driver as a frame
+    /// does, along the same video-processing pass and the same color properties, so what
+    /// comes back is what the session's frames will carry; where the driver offers no way to
+    /// read the conversion back, the session keeps declaring what it asked for, as before.
+    fn probe_color(&mut self) {
+        let measured = (|| {
+            let host = HostUpload::new(&self.device, VA_FOURCC_RGBA, PROBE_WIDTH, PROBE_HEIGHT)?;
+            let result = (|| {
+                host.fill(
+                    &self.device,
+                    &probe_pattern(),
+                    PROBE_WIDTH as usize * 4,
+                    PROBE_WIDTH as usize,
+                    PROBE_HEIGHT as usize,
+                )?;
+                self.convert_region(host.surface, PROBE_WIDTH, PROBE_HEIGHT)?;
+                self.device.check(
+                    unsafe {
+                        (self.device.api.vaSyncSurface)(self.device.display, self.converted[0])
+                    },
+                    "vaSyncSurface (color probe)",
+                )?;
+                let luma = self
+                    .converted_luma(PROBE_WIDTH as usize)
+                    .ok_or("the converted surface cannot be read back")?;
+                let (black, white, red) = (luma[0], luma[8], luma[16]);
+                Ok::<(Option<bool>, Option<u8>), String>(measured_signal(black, white, red))
+            })();
+            self.device.destroy_surfaces(&mut [host.surface]);
+            if let Some(image) = host.image {
+                unsafe {
+                    (self.device.api.vaDestroyImage)(self.device.display, image.image_id);
+                }
+            }
+            result
+        })();
+        match measured {
+            Ok((full_range, matrix)) => {
+                let mut declared = self.declared;
+                if let Some(full_range) = full_range {
+                    declared.full_range = full_range;
+                }
+                if let Some(matrix) = matrix {
+                    declared.matrix = matrix;
+                }
+                if declared != self.declared {
+                    self.declared = declared;
+                    crate::log::debug!(
+                        "[vaapi] The video processor converts {} at {} range; the stream declares it.",
+                        if declared.matrix == 6 {
+                            "BT.601"
+                        } else {
+                            "BT.709"
+                        },
+                        if declared.full_range {
+                            "full"
+                        } else {
+                            "limited"
+                        }
+                    );
+                }
+            }
+            Err(e) => crate::log::debug!(
+                "[vaapi] The video processor's conversion could not be measured ({e}); the stream declares the color it was asked for."
+            ),
+        }
+    }
+
+    /// The first `count` luma samples of the converted surface's first row: read through the
+    /// surface's own image where the driver derives one, else through a `vaGetImage` copy.
+    /// None where the driver offers neither or keeps the surface in a format with no luma to
+    /// read.
+    fn converted_luma(&self, count: usize) -> Option<Vec<u8>> {
+        let api = self.device.api;
+        let display = self.device.display;
+        let width = self.surface_width;
+        let mut image: VAImage = unsafe { std::mem::zeroed() };
+        if unsafe { (api.vaDeriveImage)(display, self.converted[0], &mut image) }
+            != VA_STATUS_SUCCESS as VAStatus
+        {
+            let mut format = image_format(&self.device, self.fourcc)?;
+            let mut copied: VAImage = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                (api.vaCreateImage)(
+                    display,
+                    &mut format,
+                    width as c_int,
+                    self.surface_height as c_int,
+                    &mut copied,
+                )
+            } == VA_STATUS_SUCCESS as VAStatus
+                && unsafe {
+                    (api.vaGetImage)(
+                        display,
+                        self.converted[0],
+                        0,
+                        0,
+                        width,
+                        self.surface_height,
+                        copied.image_id,
+                    )
+                } == VA_STATUS_SUCCESS as VAStatus;
+            if !got {
+                return None;
+            }
+            image = copied;
+        }
+        let read = (|| {
+            let mut address: *mut c_void = ptr::null_mut();
+            if unsafe { (api.vaMapBuffer)(display, image.buf, &mut address) }
+                != VA_STATUS_SUCCESS as VAStatus
+            {
+                return None;
+            }
+            let row = unsafe {
+                std::slice::from_raw_parts(
+                    (address as *const u8).add(image.offsets[0] as usize),
+                    image.pitches[0] as usize * image.height as usize,
+                )
+            };
+            let samples = match image.format.fourcc {
+                VA_FOURCC_NV12 | VA_FOURCC_444P => {
+                    row.get(..count).map(<[u8]>::to_vec).unwrap_or_default()
+                }
+                VA_FOURCC_P010 => row.chunks(2).take(count).map(|p| p[1]).collect(),
+                VA_FOURCC_XYUV => row.chunks(4).take(count).map(|p| p[2]).collect(),
+                VA_FOURCC_Y410 => row
+                    .chunks(4)
+                    .take(count)
+                    .map(|p| ((u32::from_le_bytes([p[0], p[1], p[2], p[3]]) >> 12) & 0xff) as u8)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            unsafe { (api.vaUnmapBuffer)(display, image.buf) };
+            (samples.len() == count).then_some(samples)
+        })();
+        unsafe { (api.vaDestroyImage)(display, image.image_id) };
+        read
     }
 
     /// Encode the picture on `source`: convert it, then issue the frame with its parameter
@@ -3025,6 +3244,17 @@ impl ColorDescription {
         rgb: true,
     };
 
+    /// The same color as a stream's declaration of it, the `ColorSignal` the sequence headers
+    /// and the report carry.
+    fn signal(self) -> ColorSignal {
+        ColorSignal {
+            full_range: self.full_range,
+            primaries: self.primaries,
+            transfer: self.transfer,
+            matrix: self.matrix,
+        }
+    }
+
     fn properties(self) -> VAProcColorProperties {
         VAProcColorProperties {
             chroma_sample_location: (VA_CHROMA_SITING_VERTICAL_CENTER
@@ -3040,6 +3270,49 @@ impl ColorDescription {
             reserved: [0; 3],
         }
     }
+}
+
+/// The width and height of the pattern the session's conversion is measured with, RGB pixels.
+const PROBE_WIDTH: u32 = 24;
+const PROBE_HEIGHT: u32 = 16;
+
+/// The RGB pattern the session's conversion is measured with: a black, a white, and a red
+/// patch of eight pixels along its first row. Black against white names the range the driver
+/// produced, the weights either matrix gives red leaving every pair of them apart, and the
+/// patches nothing else holds still, so a conversion nobody recognizes changes nothing.
+fn probe_pattern() -> Vec<u8> {
+    let mut pattern = vec![0u8; PROBE_WIDTH as usize * PROBE_HEIGHT as usize * 4];
+    for x in 0..PROBE_WIDTH as usize {
+        let (r, g, b) = match x {
+            0..8 => (0, 0, 0),
+            8..16 => (255, 255, 255),
+            _ => (255, 0, 0),
+        };
+        pattern[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+    }
+    pattern
+}
+
+/// The color the measured luma of the pattern's patches names: the range from its black and
+/// white, the matrix from its red, each inside the window the values every matrix at every
+/// range leave between them -- BT.709 red 63 at limited range, 54 at full; BT.601 81 and 76 --
+/// so a driver that rounds its own way still lands inside and a conversion nobody recognizes
+/// changes nothing. The matrix of a picture says what its decoder colors it with; the range,
+/// what it maps the samples through.
+fn measured_signal(black: u8, white: u8, red: u8) -> (Option<bool>, Option<u8>) {
+    let full_range = if white >= 248 && black <= 8 {
+        Some(true)
+    } else if (228..=242).contains(&white) && (12..=20).contains(&black) {
+        Some(false)
+    } else {
+        None
+    };
+    let matrix = match red {
+        48..=70 => Some(1),
+        72..=86 => Some(6),
+        _ => None,
+    };
+    (full_range, matrix)
 }
 
 /// The color standard a video processor is told for `wanted`: the explicit one where the
@@ -3395,6 +3668,76 @@ mod tests {
             SLICES as usize
         };
         assert_eq!(slices, wanted);
+    }
+
+    /// On a VA-API device (`cargo test vaapi_declares_the_color -- --ignored --nocapture`):
+    /// a gray step wedge encodes and decodes back at the levels its declaration says its
+    /// samples span, which holds only where the color a session declares is the one its video
+    /// processor produced. A driver that honors the ask converts at limited range and the
+    /// samples arrive as 16 to 235; a driver with a conversion of its own -- Intel's frozen
+    /// i965, BT.601 at full range -- produces samples the limited range a declaration of the
+    /// ask names cannot hold, darkest and brightest alike more than eight levels off. Gray is
+    /// also the one picture no matrix can color differently, so the wedge measures the range
+    /// alone, and the decoder reads the declaration back out of the VUI, so the check is
+    /// end to end.
+    #[test]
+    #[ignore]
+    fn vaapi_declares_the_color_the_video_processor_produces() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        let (w, h) = (1024usize, 128usize);
+        let settings = CaptureSettings {
+            width: w as i32,
+            height: h as i32,
+            codec: Codec::H264,
+            omit_stripe_headers: true,
+            ..Default::default()
+        };
+        let mut enc = match VaapiEncoder::new(&settings, Codec::H264, Input::Host { rgba: false }) {
+            Ok(enc) => enc,
+            Err(e) => {
+                println!("H264: {e}");
+                return;
+            }
+        };
+        let full = enc.is_full_range();
+        println!("H264 on {}, full range: {full}", enc.vendor());
+        let steps = 16usize;
+        let band = w / steps;
+        let mut frame = vec![0u8; w * h * 4];
+        for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let level = ((i % w) / band * 255 / (steps - 1)) as u8;
+            px[..3].fill(level);
+            px[3] = 0xff;
+        }
+        let out = enc
+            .encode_host(&frame, w * 4, false, 0, 25, true)
+            .expect("encode");
+        let mut dec = VideoDecoder::new(Codec::H264).expect("decoder");
+        assert!(dec.decode(&out).expect("decode"));
+        let pic = dec.frame().expect("frame");
+        assert_eq!(
+            pic.full_range, full,
+            "the VUI the decoder read names the range the session declared"
+        );
+        for step in 0..steps {
+            let level = (step * 255 / (steps - 1)) as f64;
+            let expected = if full {
+                level
+            } else {
+                16.0 + level * 219.0 / 255.0
+            };
+            let decoded: f64 = (0..h)
+                .flat_map(|y| (0..band).map(move |x| y * pic.y_stride + x + step * band))
+                .map(|i| f64::from(pic.y[i]))
+                .sum::<f64>()
+                / (band * h) as f64;
+            assert!(
+                (decoded - expected).abs() <= 8.0,
+                "step {step} drawn {level} decoded {decoded:.1} against {expected:.1}: the \
+                 samples the decoder gets must span the range the stream declares"
+            );
+            println!("step {step}: drawn {level}, decoded {decoded:.1}, expected {expected:.1}");
+        }
     }
 
     /// A 1280x720 BGRA picture that moves: a bar crossing 12 pixels a frame, a checkerboard band
