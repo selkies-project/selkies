@@ -2171,11 +2171,9 @@ pub(crate) fn log_stream_settings(
     );
     let fullcolor = encoders::session_fullcolor(video_encoder, settings);
     let full_range = encoders::session_full_range(video_encoder, settings);
-    let color_matrix = encoders::session_color_matrix(video_encoder, settings);
     let capped = encoders::session_capped(video_encoder, settings);
     log_stream_settings_of(
         tag, settings, n_stripes, backend, fixed_rate, holds, capped, fullcolor, full_range,
-        color_matrix,
     );
     report::bit_depth(encoders::session_bit_depth(video_encoder, settings));
     report::capped(capped);
@@ -2197,9 +2195,8 @@ pub(crate) fn log_stream_settings_of(
     capped: bool,
     fullcolor: bool,
     full_range: bool,
-    color_matrix: u8,
 ) {
-    report::stream(settings, n_stripes, backend, fullcolor, full_range, color_matrix);
+    report::stream(settings, n_stripes, backend, fullcolor, full_range);
     println!(
         "{}",
         stream_settings_line(

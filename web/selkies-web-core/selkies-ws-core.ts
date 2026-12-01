@@ -1174,7 +1174,6 @@ const SOFTWARE_DECODE_SETTLE_MS = 3000;
 let softwareDecodeSince = preferSoftwareDecode ? 0 : Number.NEGATIVE_INFINITY;
 /** Whether the session converted at full range, as its own `stream_info` says. */
 let sessionFullRange = false;
-let sessionColorMatrix = 1;
 /**
  * Take the range a session converted at from its report and hand it to every
  * decoder: no engine reads it out of an H.264 bitstream, so one that is not
@@ -1183,12 +1182,10 @@ let sessionColorMatrix = 1;
  */
 const noteSessionRange = (info: StreamInfo | null): void => {
   const full = !!(info && info.full_range);
-  const matrix = (info && typeof info.color_matrix === 'number' && info.color_matrix !== 0) ? info.color_matrix : 1;
-  if (full === sessionFullRange && matrix === sessionColorMatrix) return;
+  if (full === sessionFullRange) return;
   sessionFullRange = full;
-  sessionColorMatrix = matrix;
   if (videoWorker) {
-    try { videoWorker.postMessage({ type: 'wireHints', fullRange: full, matrix: matrix }); } catch (e) { /* respawns fresh */ }
+    try { videoWorker.postMessage({ type: 'wireHints', fullRange: full }); } catch (e) { /* respawns fresh */ }
   }
 };
 /**
@@ -2313,7 +2310,7 @@ function configureDecoder(codec, w, h, software, description) {
     const cfg = { codec: codec, codedWidth: w, codedHeight: h, optimizeForLatency: true };
     if (software) cfg.hardwareAcceleration = 'prefer-software';
     if (description) cfg.description = description;
-    cfg.colorSpace = decoderColorSpace(codec, wireFullRange, wireMatrix);
+    cfg.colorSpace = decoderColorSpace(codec, wireFullRange);
     dec.configure(cfg);
     decConfig = cfg;
     probeHardware(codec, w, h);
@@ -2352,7 +2349,6 @@ let wireCodec = null, wireW = 0, wireH = 0, wireHint = null, wireSoftware = fals
 // with: a decoder outlives the report that names the range, so a change has to
 // reach it as a reconfigure rather than only the next configure.
 let wireFullRange = false, wireRange = false;
-let wireMatrix = 1;
 // H.264 as this engine takes it: Annex B as sent, or length-prefixed NAL units
 // behind the key frame's avcC description where Annex B is refused.
 let wireAvcc = false, wireDesc = null;
@@ -2604,7 +2600,6 @@ self.onmessage = (e) => {
     wireChromium = !!m.chromium;
     wireAvcc = !!m.avcc;
     wireFullRange = !!m.fullRange;
-    if (m.matrix !== undefined) wireMatrix = m.matrix;
     // Another socket: the last one's port is let go, its frames stale, and the
     // counts start over under the page's generation for this wiring.
     if (wirePort && wirePort !== m.port) wirePort.onmessage = null;
@@ -2663,10 +2658,6 @@ self.onmessage = (e) => {
     if (m.fullRange !== undefined && !!m.fullRange !== wireFullRange) {
       wireFullRange = !!m.fullRange;
       if (dec) sendNeedKey('color_range');
-    }
-    if (m.matrix !== undefined && m.matrix !== wireMatrix) {
-      wireMatrix = m.matrix;
-      if (dec) sendNeedKey('color_matrix');
     }
     if (m.chromium !== undefined) wireChromium = !!m.chromium;
     if (m.avcc !== undefined) wireAvcc = !!m.avcc;
@@ -8461,7 +8452,7 @@ class WorkerWebSocket {
                     codedWidth: stripeWidth,
                     codedHeight: stripeHeight,
                     optimizeForLatency: true,
-                    colorSpace: decoderColorSpace(dynamicCodec, sessionFullRange, sessionColorMatrix),
+                    colorSpace: decoderColorSpace(dynamicCodec, sessionFullRange),
                     ...(description ? { description } : {})
                 });
                 pageDecode.config = decoderConfig;

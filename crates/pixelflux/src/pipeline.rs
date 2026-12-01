@@ -1942,7 +1942,6 @@ impl X11Pipeline {
                 .map(|enc| (enc.backend_name(), enc.is_hardware())),
             encoders::session_fullcolor(self.hw.as_ref(), &self.settings),
             encoders::session_full_range(self.hw.as_ref(), &self.settings),
-            encoders::session_color_matrix(self.hw.as_ref(), &self.settings),
         );
         crate::report::bit_depth(encoders::session_bit_depth(
             self.hw.as_ref(),

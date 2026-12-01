@@ -1962,12 +1962,6 @@ impl VaapiEncoder {
         self.declared.full_range
     }
 
-    /// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code point
-    /// (1 = BT.709, 6 = BT.601): what the video processor was measured to produce.
-    pub fn color_matrix(&self) -> u8 {
-        self.declared.matrix
-    }
-
     /// The driver behind the session, as libva names it.
     pub fn vendor(&self) -> &str {
         &self.device.vendor

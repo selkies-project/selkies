@@ -174,7 +174,6 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     map.insert("fullcolor".into(), json!(info.fullcolor));
     map.insert("bit_depth".into(), json!(info.bit_depth));
     map.insert("full_range".into(), json!(info.full_range));
-    map.insert("color_matrix".into(), json!(if info.color_matrix == 0 { 1 } else { info.color_matrix }));
     map.insert("capped".into(), json!(info.capped));
     map.insert("striped".into(), json!(info.stripes > 1));
     map.insert("gpu".into(), json!(info.gpu));

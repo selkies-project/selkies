@@ -421,12 +421,6 @@ impl SvtAv1Encoder {
         false
     }
 
-    /// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code point
-    /// (1 = BT.709, 6 = BT.601). SVT-AV1 converts with the BT.709 matrix.
-    pub fn color_matrix(&self) -> u8 {
-        1
-    }
-
     pub fn last_reference(&self) -> Reference {
         if self.references.is_some() {
             self.last_reference

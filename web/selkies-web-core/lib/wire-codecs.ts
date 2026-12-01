@@ -434,16 +434,14 @@ export const codecStringFor = (codec: string, keyframe: Uint8Array | null, width
  * session converted with, the one value its bitstream can name, because Firefox
  * reads that bit and ignores this; VP9 is told BT.709 because Chromium's
  * decoder does not read the matrix from the frame header.
-/**
  * @param codec The wire codec name or WebCodecs codec string.
  * @param fullRange Whether the session converted at full range.
- * @param matrix The matrix coefficients the session converted with (1 = BT.709, 6 = BT.601).
  * @returns
  */
-export const decoderColorSpace = (codec: string, fullRange = false, matrix = 1): VideoColorSpaceInit => {
+export const decoderColorSpace = (codec: string, fullRange = false): VideoColorSpaceInit => {
   const vp8 = codec === 'vp8';
-  const m = vp8 ? 'smpte170m' : (matrix === 6 ? 'smpte170m' : 'bt709');
-  return { primaries: 'bt709', transfer: 'bt709', matrix: m, fullRange: !vp8 && !!fullRange };
+  const matrix = vp8 ? 'smpte170m' : 'bt709';
+  return { primaries: 'bt709', transfer: 'bt709', matrix, fullRange: !vp8 && !!fullRange };
 };
 
 /**

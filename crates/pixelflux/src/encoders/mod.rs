@@ -1210,12 +1210,6 @@ impl FrameEncoder {
         each!(self, enc => enc.is_full_range())
     }
 
-    /// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code point
-    /// (1 = BT.709, 6 = BT.601).
-    pub fn color_matrix(&self) -> u8 {
-        each!(self, enc => enc.color_matrix())
-    }
-
     /// Apply a live bitrate / VBV / frame-rate change. `Err` means the session lost its codec
     /// context and has to be rebuilt.
     pub fn reconfigure_rate(&mut self, settings: &CaptureSettings) -> Result<(), String> {
@@ -3517,22 +3511,6 @@ pub fn session_full_range(encoder: Option<&FrameEncoder>, settings: &CaptureSett
     match encoder {
         Some(enc) => enc.is_full_range(),
         None => session_fullcolor(None, settings),
-    }
-}
-
-/// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code point
-/// (1 = BT.709, 6 = BT.601): the hardware session's own, or BT.709 for the software path
-/// (BT.601 where it is VP8, the only value its bitstream can name).
-pub fn session_color_matrix(encoder: Option<&FrameEncoder>, settings: &CaptureSettings) -> u8 {
-    match encoder {
-        Some(enc) => enc.color_matrix(),
-        None => {
-            if settings.codec == Codec::Vp8 {
-                6
-            } else {
-                1
-            }
-        }
     }
 }
 

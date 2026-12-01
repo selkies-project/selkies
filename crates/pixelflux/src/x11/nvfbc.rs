@@ -943,7 +943,6 @@ fn open(settings: &CaptureSettings) -> Option<GpuCapture> {
         encoder.capped(),
         encoder.is_fullcolor(),
         false,
-        1,
     );
     crate::report::bit_depth(encoder.bit_depth());
     crate::report::capped(encoder.capped());

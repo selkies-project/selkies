@@ -54,10 +54,6 @@ pub struct StreamInfo {
     pub fullcolor: bool,
     pub bit_depth: u32,
     pub full_range: bool,
-    /// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code
-    /// point (1 = BT.709, 6 = BT.601). Zero reads as BT.709, the value every session
-    /// that does not report one already declares.
-    pub color_matrix: u8,
     pub stripes: usize,
     pub gpu: String,
     pub driver: String,
@@ -349,7 +345,6 @@ pub fn stream(
     backend: Option<(&str, bool)>,
     fullcolor: bool,
     full_range: bool,
-    color_matrix: u8,
 ) {
     record(|info| {
         let (name, hardware) = match backend {
@@ -370,7 +365,6 @@ pub fn stream(
         info.fullcolor = fullcolor;
         info.bit_depth = 8;
         info.full_range = full_range;
-        info.color_matrix = if color_matrix == 0 { 1 } else { color_matrix };
         info.stripes = stripes;
     });
 }

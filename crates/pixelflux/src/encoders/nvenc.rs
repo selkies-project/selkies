@@ -3234,12 +3234,6 @@ impl NvencEncoder {
         false
     }
 
-    /// The matrix coefficients the session converted with, as the ISO/IEC 23091-2 code point
-    /// (1 = BT.709, 6 = BT.601). NVENC converts with the BT.709 matrix.
-    pub fn color_matrix(&self) -> u8 {
-        1
-    }
-
     /// Whether the session negotiated 4:4:4 chroma.
     pub fn is_fullcolor(&self) -> bool {
         self.fullcolor
