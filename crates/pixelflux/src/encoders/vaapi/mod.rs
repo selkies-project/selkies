@@ -3982,21 +3982,18 @@ mod tests {
     }
 
     /// On a VA-API device (`cargo test vaapi_ -- --ignored --nocapture`, its render node in
-    /// `PIXELFLUX_TEST_RENDER_NODE`): a zero-copy session keeps its import of each recurring
-    /// dmabuf (`dmabuf_surface`), so a buffer repainted between frames, with another buffer's
-    /// frames in between, decodes to what was painted last, never to the picture it held when
-    /// it was first imported.
+    /// `PIXELFLUX_TEST_RENDER_NODE`, else the one the session opens): a zero-copy session keeps
+    /// its import of each recurring dmabuf (`dmabuf_surface`), so a buffer repainted between
+    /// frames, with another buffer's frames in between, decodes to what was painted last, never
+    /// to the picture it held when it was first imported.
     #[test]
     #[ignore]
     fn vaapi_dmabuf_import_follows_the_buffer() {
         use crate::encoders::nvenc::gpu_tests::{
-            assert_painted, block_rect, decoded_means, gpu_render, paint_dmabuf, painted_dmabuf,
+            assert_painted, block_rect, decoded_means, gpu_render_on, paint_dmabuf, painted_dmabuf,
         };
         use crate::webcam::decode::VideoDecoder;
         let (w, h) = (1280u32, 720u32);
-        let Some((gbm, mut renderer)) = gpu_render() else {
-            return;
-        };
         let settings = CaptureSettings {
             width: w as i32,
             height: h as i32,
@@ -4004,6 +4001,14 @@ mod tests {
             target_fps: 60.0,
             video_crf: 25,
             ..Default::default()
+        };
+        let Some((gbm, mut renderer)) = gpu_render_on(|| {
+            format!(
+                "/dev/dri/renderD{}",
+                128 + settings.encode_node_index.max(0)
+            )
+        }) else {
+            return;
         };
         let mut enc = VaapiEncoder::new(&settings, Codec::H264, Input::Dmabuf)
             .expect("a zero-copy VA-API H.264 session");

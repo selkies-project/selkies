@@ -9669,10 +9669,22 @@ pub(crate) mod gpu_tests {
         gbm::Device<std::fs::File>,
         smithay::backend::renderer::gles::GlesRenderer,
     )> {
+        gpu_render_on(|| {
+            crate::auto_select_render_node(Some("nvidia")).expect("no NVIDIA render node")
+        })
+    }
+
+    /// [`gpu_render`] on the render node `PIXELFLUX_TEST_RENDER_NODE` names, else on
+    /// `fallback`'s.
+    pub(crate) fn gpu_render_on(
+        fallback: impl FnOnce() -> String,
+    ) -> Option<(
+        gbm::Device<std::fs::File>,
+        smithay::backend::renderer::gles::GlesRenderer,
+    )> {
         let node = std::env::var("PIXELFLUX_TEST_RENDER_NODE")
             .ok()
-            .or_else(|| crate::auto_select_render_node(Some("nvidia")))
-            .expect("no NVIDIA render node");
+            .unwrap_or_else(fallback);
         let (gbm, renderer) =
             crate::gpu_render_init(std::path::Path::new(&node)).expect("GPU render init");
         let bo = gbm.create_buffer_object::<()>(
