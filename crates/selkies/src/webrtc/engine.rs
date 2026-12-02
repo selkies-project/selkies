@@ -1511,6 +1511,22 @@ impl RtcEngine {
                 },
             )
         };
+        // The role a peer signaled with stands only while its token still names it: a token
+        // revoked or given another role disconnects the peer, but on a task of its own, and a
+        // message read before that runs is held to the table as it is now.
+        if let Some(token) = token.as_deref().filter(|t| !t.is_empty())
+            && self.tokens.is_secure()
+        {
+            let controller = client_type == ClientType::Controller;
+            let current = self
+                .tokens
+                .lookup(token)
+                .is_some_and(|entry| (entry.role == "controller") == controller);
+            if !current {
+                debug!(target: "webrtc", "Dropping a message from peer {peer_id}: its token no longer names its role");
+                return;
+            }
+        }
         let msg = match message_text(message) {
             Ok(text) => text,
             Err(MessageRefused::Undecodable) => {

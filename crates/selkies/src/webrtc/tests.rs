@@ -2428,6 +2428,41 @@ async fn gates_secure_mode_reads_the_live_table() {
         1,
         "an mk handoff strips it at the next message"
     );
+    *tokens.mk.lock() = None;
+    *tokens.table.lock() = Some(vec![(
+        "tok".to_string(),
+        crate::ws::host::TokenEntry {
+            role: "viewer".into(),
+            slot: Json::Null,
+        },
+    )]);
+    engine
+        .on_input_channel_message(Message::Text("vb,1".into()), ChannelKind::Input, "c2")
+        .await;
+    *tokens.table.lock() = Some(Vec::new());
+    engine
+        .on_input_channel_message(Message::Text("vb,1".into()), ChannelKind::Input, "c2")
+        .await;
+    assert_eq!(
+        host.messages.lock().len(),
+        1,
+        "a token made a viewer's or revoked carries no controller verb before reconciling"
+    );
+    *tokens.table.lock() = Some(vec![(
+        "tok".to_string(),
+        crate::ws::host::TokenEntry {
+            role: "controller".into(),
+            slot: Json::Null,
+        },
+    )]);
+    engine
+        .on_input_channel_message(Message::Text("vb,1".into()), ChannelKind::Input, "c2")
+        .await;
+    assert_eq!(
+        host.messages.lock().len(),
+        2,
+        "the token restored, it passes again"
+    );
     engine.stop_all_rtc_connections().await;
 }
 
