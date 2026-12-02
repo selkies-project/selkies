@@ -30,9 +30,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use aws_lc_rs::digest;
 use nix::sys::statvfs::{FsFlags, statvfs};
@@ -55,12 +53,7 @@ pub fn become_unpacked() {
     let why = match archive.unpacked(&stores(|name| std::env::var(name).ok())) {
         Ok(root) => {
             let server = root.join(SERVER);
-            let mut args = std::env::args_os();
-            let mut command = Command::new(&server);
-            if let Some(name) = args.next() {
-                command.arg0(name);
-            }
-            let failed = command.args(args).exec();
+            let failed = exec_file(&server);
             format!("{}: {failed}", server.display())
         }
         Err(why) => why,
@@ -70,6 +63,48 @@ pub fn become_unpacked() {
          host's programs and libraries alone, which the Wayland backend and sound then need; \
          XDG_STATE_HOME names another place to unpack it to"
     );
+}
+
+/// Execute the program `path` names in place of this one, with the same arguments and environment,
+/// by the descriptor of the file opened here (`fexecve`) rather than by its path, so what runs is
+/// the file of the tree that was checked, even where a name on the way is changed meanwhile. Both
+/// C libraries' loaders find `$ORIGIN` from `/proc/self/exe`, so the bundle's libraries are found
+/// as before. The signal mask and `SIGPIPE` are reset as `Command` resets them. Returns only on
+/// failure.
+fn exec_file(path: &Path) -> io::Error {
+    use nix::sys::signal::{SigHandler, SigSet, SigmaskHow, Signal, signal, sigprocmask};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) => return e,
+    };
+    let text = |bytes: Vec<u8>| CString::new(bytes).map_err(io::Error::other);
+    let args: io::Result<Vec<CString>> = std::env::args_os().map(|a| text(a.into_vec())).collect();
+    let env: io::Result<Vec<CString>> = std::env::vars_os()
+        .map(|(name, value)| {
+            let mut entry = name.into_vec();
+            entry.push(b'=');
+            entry.extend(value.into_vec());
+            text(entry)
+        })
+        .collect();
+    let (args, env) = match (args, env) {
+        (Ok(args), Ok(env)) => (args, env),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    // SAFETY: the default disposition, set just before this process is replaced.
+    let _ = unsafe { signal(Signal::SIGPIPE, SigHandler::SigDfl) };
+    let _ = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None);
+    match nix::unistd::fexecve(&file, &args, &env) {
+        Ok(never) => match never {},
+        Err(e) => io::Error::from(e),
+    }
 }
 
 /// Where a tree can go, in order: the user's state home, then the temporary directory.
