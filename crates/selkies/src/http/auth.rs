@@ -340,6 +340,11 @@ fn split_authority(authority: &str) -> (String, bool) {
 /// A forwarded `Host` without a port (nginx's `proxy_set_header Host $host`, as the bundled
 /// config does) is matched by hostname: a browser Origin carries any non-default port, so a
 /// strict comparison would reject every same-origin connection reached via an explicit port.
+/// The hostname alone also matches a page on another port of the same host, a different origin
+/// whose browser sends the session's cookies all the same, so where the browser says how the
+/// request relates to the page that made it (`Sec-Fetch-Site`, which no page can set), only a
+/// `same-origin` request passes by hostname; a browser that sends no such header is matched as
+/// before.
 pub fn is_origin_allowed(headers: &HeaderMap, allowed_origins: &str) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
@@ -371,7 +376,11 @@ pub fn is_origin_allowed(headers: &HeaderMap, allowed_origins: &str) -> bool {
     }
     let (origin_host, _) = split_authority(origin_netloc);
     let (host_name, host_has_port) = split_authority(host);
-    !host_has_port && !origin_host.is_empty() && origin_host == host_name
+    let fetched_from = headers.get("sec-fetch-site").map(header_text);
+    !host_has_port
+        && !origin_host.is_empty()
+        && origin_host == host_name
+        && fetched_from.is_none_or(|site| site == Some("same-origin"))
 }
 
 /// Whether a browser sent this request for another site's page.
@@ -782,6 +791,21 @@ mod tests {
             is_origin_allowed(&h, ""),
             "a port-stripping proxy matches by hostname"
         );
+        let mut same_origin = h;
+        same_origin.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(
+            is_origin_allowed(&same_origin, ""),
+            "the page's own request still matches by hostname"
+        );
+        for site in ["same-site", "cross-site"] {
+            let mut other_port =
+                headers(&[("origin", "http://127.0.0.1:9000"), ("host", "127.0.0.1")]);
+            other_port.insert("sec-fetch-site", HeaderValue::from_static(site));
+            assert!(
+                !is_origin_allowed(&other_port, ""),
+                "a page on another port of the host ({site}) is not matched by hostname"
+            );
+        }
         let h = headers(&[("origin", "http://127.0.0.1"), ("host", "127.0.0.1:8080")]);
         assert!(
             !is_origin_allowed(&h, ""),
