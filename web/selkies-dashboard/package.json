@@ -46,6 +46,7 @@
     "vite-plugin-minify": "^3.0.0"
   },
   "overrides": {
+    "html-minifier-next": "^9.1.2",
     "minimatch": "^11.0.1"
   }
 }

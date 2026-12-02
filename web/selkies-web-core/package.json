@@ -23,5 +23,8 @@
   },
   "devDependencies": {
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "html-minifier-next": "^9.1.2"
   }
 }
