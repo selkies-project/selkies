@@ -7,8 +7,30 @@
 import path from "path"
 import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
-import { defineConfig, loadEnv, type ConfigEnv } from "vite"
-import { ViteMinifyPlugin } from "vite-plugin-minify"
+import { minify } from "html-minifier-next"
+import { defineConfig, loadEnv, type ConfigEnv, type Plugin } from "vite"
+
+// The built pages' HTML, minified after every other transform
+function minifyHtml(): Plugin {
+  return {
+    name: "minify-html",
+    apply: "build",
+    transformIndexHtml: {
+      order: "post",
+      handler: (html) =>
+        minify(html, {
+          removeComments: true,
+          collapseWhitespace: true,
+          collapseBooleanAttributes: true,
+          removeAttributeQuotes: false,
+          removeEmptyAttributes: true,
+          minifyCSS: true,
+          minifyJS: true,
+          minifyURLs: true,
+        }),
+    },
+  }
+}
 
 // https://vite.dev/config/
 export default ({ mode }: ConfigEnv) => {
@@ -19,7 +41,7 @@ export default ({ mode }: ConfigEnv) => {
   return defineConfig({
     // Relative asset URLs so the dist works when served under a subfolder prefix.
     base: '',
-    plugins: [react(), tailwindcss(), ViteMinifyPlugin()],
+    plugins: [react(), tailwindcss(), minifyHtml()],
     resolve: {
       alias: {
         "@": path.resolve(import.meta.dirname, "./src"),

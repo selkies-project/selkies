@@ -6,7 +6,29 @@
 
 import { readFileSync } from 'node:fs';
 import { defineConfig, transformWithOxc, type Plugin } from 'vite';
-import { ViteMinifyPlugin } from 'vite-plugin-minify';
+import { minify } from 'html-minifier-next';
+
+// The built pages' HTML, minified after every other transform
+function minifyHtml(): Plugin {
+  return {
+    name: 'minify-html',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'post',
+      handler: (html) =>
+        minify(html, {
+          removeComments: true,
+          collapseWhitespace: true,
+          collapseBooleanAttributes: true,
+          removeAttributeQuotes: false,
+          removeEmptyAttributes: true,
+          minifyCSS: true,
+          minifyJS: true,
+          minifyURLs: true,
+        }),
+    },
+  };
+}
 
 // selkies-ws-core.ts inlines three lib modules into Blob workers by source
 // (`?raw`): a bundler rename would leave the stringified copy's bindings
@@ -101,7 +123,7 @@ export default defineConfig({
     allowedHosts: process.env.SELKIES_VITE_HOST ? true : undefined,
   },
   plugins: [
-    ViteMinifyPlugin(),
+    minifyHtml(),
     opusWasm(),
     stripRawTs(),
     restartOnChange(['selkies-core.ts', 'lib/**', 'selkies-version.txt']),

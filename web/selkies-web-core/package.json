@@ -17,14 +17,11 @@
   "author": "Selkies",
   "license": "MPL-2.0",
   "dependencies": {
+    "html-minifier-next": "^9.1.2",
     "libopus-wasm": "^0.4.1",
-    "vite": "^8.3.8",
-    "vite-plugin-minify": "^3.0.0"
+    "vite": "^8.3.8"
   },
   "devDependencies": {
     "typescript": "^7.0.2"
-  },
-  "overrides": {
-    "html-minifier-next": "^9.1.2"
   }
 }

@@ -210,9 +210,9 @@ records:
 
 | Addon | Package | License |
 | --- | --- | --- |
+| `web/selkies-web-core` | `html-minifier-next` | MIT |
 | `web/selkies-web-core` | `libopus-wasm` | MIT |
 | `web/selkies-web-core` | `vite` | MIT |
-| `web/selkies-web-core` | `vite-plugin-minify` | MIT |
 | `web/selkies-dashboard` | `@base-ui/react` | MIT |
 | `web/selkies-dashboard` | `@fontsource-variable/inter` | OFL-1.1 |
 | `web/selkies-dashboard` | `@tailwindcss/vite` | MIT |
