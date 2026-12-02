@@ -110,7 +110,7 @@ const HOMES: &[(&str, &str, &str)] = &[
 
 /// `dir` where it is absolute and names no parent, as the XDG Base Directory specification
 /// takes a path in its variables.
-fn usable(dir: PathBuf) -> Option<PathBuf> {
+pub(crate) fn usable(dir: PathBuf) -> Option<PathBuf> {
     (dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir)).then_some(dir)
 }
 

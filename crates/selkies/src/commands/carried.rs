@@ -81,11 +81,11 @@ fn stores(get: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     let state = state
         .as_deref()
         .and_then(Path::parent)
-        .filter(|selkies| selkies.is_absolute())
+        .and_then(|selkies| quarantine::usable(selkies.to_path_buf()))
         .map(|selkies| selkies.join("bundle"));
     let temporary = get("TMPDIR")
         .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
+        .and_then(quarantine::usable)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join(format!("selkies-bundle-{}", nix::unistd::geteuid()));
     state.into_iter().chain([temporary]).collect()
@@ -469,5 +469,33 @@ mod tests {
         let homeless = stores(|_| None);
         assert_eq!(homeless.len(), 1);
         assert!(homeless[0].starts_with("/tmp"), "{homeless:?}");
+    }
+
+    #[test]
+    fn a_store_is_never_a_path_that_names_a_parent() {
+        let climbing = stores(|name| match name {
+            QUARANTINE_VAR => Some("/s/../t/selkies/quarantine".to_string()),
+            "TMPDIR" => Some("/var/../tmp2".to_string()),
+            _ => None,
+        });
+        assert_eq!(climbing.len(), 1, "{climbing:?}");
+        assert_eq!(
+            climbing[0].parent(),
+            Some(Path::new("/tmp")),
+            "{climbing:?}"
+        );
+        let relative = stores(|name| (name == "TMPDIR").then(|| "tmp2".to_string()));
+        assert_eq!(
+            relative[0].parent(),
+            Some(Path::new("/tmp")),
+            "{relative:?}"
+        );
+        let plain = stores(|name| match name {
+            QUARANTINE_VAR => Some("/s/selkies/quarantine".to_string()),
+            "TMPDIR" => Some("/var/tmp2".to_string()),
+            _ => None,
+        });
+        assert_eq!(plain[0], Path::new("/s/selkies/bundle"));
+        assert_eq!(plain[1].parent(), Some(Path::new("/var/tmp2")), "{plain:?}");
     }
 }
