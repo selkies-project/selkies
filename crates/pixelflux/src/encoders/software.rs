@@ -909,11 +909,20 @@ impl H264EncoderWrapper {
             })
             .unwrap();
             codec_sys::x264::x264_param_apply_profile(&mut param, profile.as_ptr());
-            // A patched x264 applies the per-block offsets as given (`patches/x264`); an
-            // unpatched one weighs them against its adaptive quantization.
+            // A patched x264 applies the per-block offsets as given (`patches/x264`). An
+            // unpatched one ignores them under `ultrafast`, which turns adaptive quantization
+            // off: the ledger's refinement then did nothing, and a capped CRF's refresh coded its
+            // waiting blocks too, 9 times past the peak's room. Adaptive quantization at a
+            // strength next to none applies them as given there, for its variance pass (some 4
+            // to 6 percent of a 720p encode); its strength of zero would turn it off again.
             #[cfg(x264_qp_offsets)]
             {
                 param.rc.b_qp_offsets = 1;
+            }
+            #[cfg(not(x264_qp_offsets))]
+            {
+                param.rc.i_aq_mode = codec_sys::x264::X264_AQ_VARIANCE as i32;
+                param.rc.f_aq_strength = 1e-3;
             }
             param.analyse.b_mb_info = 1;
             param.analyse.i_me_method = codec_sys::x264::X264_ME_UMH as i32;
