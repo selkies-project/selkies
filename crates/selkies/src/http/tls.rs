@@ -20,7 +20,7 @@
 //! carried forward.
 //!
 //! The listener never restarts for a new certificate: rustls asks [`CertResolver`] for the
-//! key on every handshake, and [`watch_and_reload`] polls the files' mtimes every
+//! key on every handshake, and [`watch_and_reload`] polls the files' stat every
 //! `cert_reload_interval` seconds, loads the new pair on a blocking thread before anything
 //! changes, and swaps it in, so a bad certificate never takes the server offline and a good
 //! one serves the next handshake with no window in which nothing listens.
@@ -51,7 +51,7 @@ pub struct TlsConfig {
     pub cert: String,
     /// The configured key path; empty means the key sits in the certificate file.
     pub key: String,
-    /// Seconds between mtime polls; 0 disables reloading.
+    /// Seconds between polls of the pair's stat; 0 disables reloading.
     pub reload_interval: i64,
 }
 
@@ -410,10 +410,18 @@ pub fn build(cfg: &TlsConfig) -> Result<Option<Tls>, TlsError> {
     }))
 }
 
-/// The most recent modification time of the pair being served, in seconds; falls back to the
-/// generated pair so the watcher is not blind to it when the configured path holds nothing,
-/// and 0 when there is none.
-pub fn cert_mtime(cfg: &TlsConfig) -> f64 {
+/// The stat of one file of the pair: its device, inode, size, and modification and status-change
+/// times, `None` where it cannot be read.
+type FileStamp = (PathBuf, Option<(u64, u64, u64, i64, i64, i64, i64)>);
+
+/// What the reload watcher compares between polls: the stat of the certificate and of its key,
+/// falling back to the generated pair so the watcher is not blind to it when the configured path
+/// holds nothing, and `None` when there is no pair. Any difference is a change, not only a newer
+/// mtime: a renewed pair copied in with its times kept (`cp -p`, `rsync -t`, a restored backup)
+/// can be older than the one it replaces, and its status-change time, which nothing sets back,
+/// still moves.
+pub fn pair_stamp(cfg: &TlsConfig) -> Option<Vec<FileStamp>> {
+    use std::os::unix::fs::MetadataExt;
     let (mut cert, mut key) = configured_certs(cfg);
     if cert.is_none() {
         for (candidate_cert, candidate_key) in self_signed_candidates(cfg) {
@@ -424,23 +432,28 @@ pub fn cert_mtime(cfg: &TlsConfig) -> f64 {
             }
         }
     }
-    let Some(cert) = cert else { return 0.0 };
-    let mtime = |path: &Path| -> f64 {
-        fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0)
+    let stamp = |path: PathBuf| -> FileStamp {
+        let meta = fs::metadata(&path).ok().map(|m| {
+            (
+                m.dev(),
+                m.ino(),
+                m.size(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        });
+        (path, meta)
     };
-    let key_mtime = key.as_deref().map(mtime).unwrap_or(0.0);
-    mtime(&cert).max(key_mtime)
+    let cert = cert?;
+    Some(std::iter::once(cert).chain(key).map(stamp).collect())
 }
 
-/// Poll the pair's mtimes and swap a changed pair into the resolver.
+/// Poll the pair's stat and swap a changed pair into the resolver.
 ///
 /// The new key is loaded before anything changes so a bad certificate never takes the server
-/// offline, and the recorded mtime advances only once the swap happened, so a failed reload is
+/// offline, and the recorded stat moves only once the swap happened, so a failed reload is
 /// retried on the next poll. Both the stat and the load run off the runtime's workers: they
 /// read files that may sit on a network mount, while the session is streaming.
 pub async fn watch_and_reload(tls: Arc<Tls>, cfg: TlsConfig) {
@@ -450,22 +463,21 @@ pub async fn watch_and_reload(tls: Arc<Tls>, cfg: TlsConfig) {
     }
     let interval = Duration::from_secs(cfg.reload_interval as u64);
     let stat_cfg = cfg.clone();
-    let mut last_mtime = tokio::task::spawn_blocking(move || cert_mtime(&stat_cfg))
-        .await
-        .unwrap_or(0.0);
-    log::debug!(target: "server", "Certificate reload watcher started (interval={}s, initial mtime={last_mtime:.0})",
-                cfg.reload_interval);
+    let Ok(mut last) = tokio::task::spawn_blocking(move || pair_stamp(&stat_cfg)).await else {
+        return;
+    };
+    log::debug!(target: "server", "Certificate reload watcher started (interval={}s)", cfg.reload_interval);
     loop {
         tokio::time::sleep(interval).await;
         let stat_cfg = cfg.clone();
-        let new_mtime = match tokio::task::spawn_blocking(move || cert_mtime(&stat_cfg)).await {
-            Ok(mtime) => mtime,
+        let now = match tokio::task::spawn_blocking(move || pair_stamp(&stat_cfg)).await {
+            Ok(stamp) => stamp,
             Err(_) => return,
         };
-        if new_mtime <= last_mtime {
+        if now.is_none() || now == last {
             continue;
         }
-        log::info!(target: "server", "Certificate change detected (mtime {last_mtime:.0} -> {new_mtime:.0}), reloading…");
+        log::info!(target: "server", "Certificate change detected, reloading…");
         let load_cfg = cfg.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             let (cert, key) = resolve_pair(&load_cfg)?;
@@ -475,7 +487,7 @@ pub async fn watch_and_reload(tls: Arc<Tls>, cfg: TlsConfig) {
         match loaded {
             Ok(Ok((key, cert))) => {
                 tls.resolver.swap(key);
-                last_mtime = new_mtime;
+                last = now;
                 log::info!(target: "server", "Serving the reloaded certificate from {}", cert.display());
             }
             Ok(Err(exc)) => {
@@ -842,7 +854,7 @@ mod tests {
             "a second start reuses the fallback pair rather than minting one"
         );
         assert!(
-            cert_mtime(&blocked_cfg) > 0.0,
+            pair_stamp(&blocked_cfg).is_some(),
             "the reload watcher sees the pair actually being served"
         );
 
@@ -899,8 +911,32 @@ mod tests {
                 break;
             }
         }
-        watcher.abort();
         assert!(swapped, "a changed pair is served after the next poll");
+
+        // A renewed pair whose times are older than the served one's, as `cp -p` leaves it.
+        let before = tls.resolver.current.read().clone();
+        fs::remove_file(&cert).unwrap();
+        fs::remove_file(&key).unwrap();
+        make_self_signed_cert(&cfg(&cert, &key)).unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        for path in [&cert, &key] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        let mut swapped = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !Arc::ptr_eq(&before, &tls.resolver.current.read()) {
+                swapped = true;
+                break;
+            }
+        }
+        watcher.abort();
+        assert!(swapped, "a pair older than the one served is served too");
         let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700));
         let _ = fs::remove_dir_all(&work);
     }
