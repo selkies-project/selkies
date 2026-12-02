@@ -227,16 +227,22 @@ be() {
 fingerprints() {
     keys="${WORK}/key.bin"
     if grep -a -q -- '-----BEGIN PGP' "$1"; then
-        # The armor's base64 between its header lines' blank line and the
-        # checksum line (=XXXX).
+        # Every armored block's base64, between its header lines' blank line
+        # and the checksum line (=XXXX), one block a line: the file is kept
+        # whole, so a key in a later block is fingerprinted as the first is.
+        # A block with no end makes the file unreadable.
         awk '
-            !started { if ($0 ~ /^-----BEGIN PGP/) { started = 1; headers = 1 } next }
-            /^-----END PGP/ { exit }
+            !inside { if ($0 ~ /^-----BEGIN PGP/) { inside = 1; headers = 1 } next }
+            /^-----END PGP/ { inside = 0; printf "\n"; next }
             headers { if ($0 !~ /[^ \t\r]/) headers = 0; next }
             /^=/ { next }
             { gsub(/[ \t\r]/, ""); printf "%s", $0 }
-        ' "$1" > "${WORK}/key.b64"
-        base64 -d < "${WORK}/key.b64" > "${keys}" 2> /dev/null || return 1
+            END { if (inside) exit 1 }
+        ' "$1" > "${WORK}/key.b64" || return 1
+        : > "${keys}"
+        while read -r block; do
+            printf '%s\n' "${block}" | base64 -d >> "${keys}" 2> /dev/null || return 1
+        done < "${WORK}/key.b64"
     else
         cp "$1" "${keys}"
     fi
