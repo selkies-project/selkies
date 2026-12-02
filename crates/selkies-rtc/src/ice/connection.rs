@@ -34,7 +34,7 @@
 //! registered on a shared socket as the request leaves, so an answer from an address the mux has
 //! not learned yet still finds this connection.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -71,6 +71,12 @@ const GATHER_TIMEOUT: Duration = Duration::from_secs(5);
 const SRFLX_RTO: Duration = Duration::from_millis(500);
 /// Early checks kept for replay at `start`.
 const MAX_EARLY_CHECKS: usize = 64;
+/// The most source addresses a connection holds as authenticated. A peer reaches it from a
+/// few: a host address per interface and family, a reflexive one, a relay, and each NAT
+/// rebinding. Past this the address checked least recently, other than the selected path's,
+/// is forgotten along with its route on a shared socket, so a peer (or a replayed check from
+/// spoofed sources) cannot grow the set for the connection's whole life.
+const MAX_AUTHENTICATED: usize = 64;
 /// How long a request's transaction stays registered on a shared socket, past the longest
 /// retransmission schedule of a check.
 const TRANSACTION_MEMORY: Duration = Duration::from_secs(40);
@@ -142,6 +148,12 @@ impl LocalPoint {
         }
     }
 
+    fn forget_peer(&self, peer: SocketAddr) {
+        if let Sender::Mux(attachment) = &self.sender {
+            attachment.forget_peer(peer);
+        }
+    }
+
     fn expect_response(&self, tid: [u8; 12], names_peer: bool) {
         if let Sender::Mux(attachment) = &self.sender {
             attachment.expect_response(tid, names_peer);
@@ -194,7 +206,7 @@ pub struct IceConnection {
     lookups: Vec<JoinHandle<()>>,
     lookups_out: usize,
     outstanding: VecDeque<(Instant, usize, [u8; 12])>,
-    authenticated: HashSet<SocketAddr>,
+    authenticated: HashMap<SocketAddr, Instant>,
     early: Vec<Packet>,
     deferred: Vec<Inbound>,
     started: bool,
@@ -265,7 +277,7 @@ impl IceConnection {
             lookups: Vec::new(),
             lookups_out: 0,
             outstanding: VecDeque::new(),
-            authenticated: HashSet::new(),
+            authenticated: HashMap::new(),
             early: Vec::new(),
             deferred: Vec::new(),
             started: false,
@@ -886,7 +898,7 @@ impl IceConnection {
             return None;
         };
         if !stun::is_stun(&packet.data) {
-            if !self.authenticated.contains(&packet.peer) {
+            if !self.authenticated.contains_key(&packet.peer) {
                 debug!(target: "ice.agent", "{} dropped {} bytes from unauthenticated {}", self.name, packet.data.len(), packet.peer);
                 return None;
             }
@@ -921,7 +933,7 @@ impl IceConnection {
                     return None;
                 }
                 self.last_received = packet.now;
-                self.authenticated.insert(packet.peer);
+                self.authenticate(packet.peer, packet.now);
                 point.learn_peer(packet.peer);
                 if !self.started {
                     if self.agent.is_lite() && stun::has(&message, stun::attrs::ATTR_ICE_CONTROLLED)
@@ -962,7 +974,7 @@ impl IceConnection {
                 }
                 self.points[local_index].forget_response(&message.transaction_id.0);
                 self.last_received = packet.now;
-                self.authenticated.insert(packet.peer);
+                self.authenticate(packet.peer, packet.now);
                 self.points[local_index].learn_peer(packet.peer);
                 let at = Arrival {
                     index: local_index,
@@ -991,6 +1003,41 @@ impl IceConnection {
     }
 
     /// Advance the agent's clock.
+    /// How many source addresses are held as authenticated, and whether `peer` is one.
+    #[cfg(test)]
+    pub(crate) fn authenticated_sources(&self, peer: SocketAddr) -> (usize, bool) {
+        (
+            self.authenticated.len(),
+            self.authenticated.contains_key(&peer),
+        )
+    }
+
+    /// Hold `peer` as authenticated, checked at `now`, forgetting the address checked least
+    /// recently past `MAX_AUTHENTICATED`; the selected path's is never the one forgotten.
+    fn authenticate(&mut self, peer: SocketAddr, now: Instant) {
+        if self.authenticated.insert(peer, now).is_some()
+            || self.authenticated.len() <= MAX_AUTHENTICATED
+        {
+            return;
+        }
+        let selected = self
+            .agent
+            .selected_pair()
+            .and_then(|(_, remote)| remote.addr());
+        let stale = self
+            .authenticated
+            .iter()
+            .filter(|(addr, _)| **addr != peer && Some(**addr) != selected)
+            .min_by_key(|(_, at)| **at)
+            .map(|(addr, _)| *addr);
+        if let Some(stale) = stale {
+            self.authenticated.remove(&stale);
+            for point in &self.points {
+                point.forget_peer(stale);
+            }
+        }
+    }
+
     pub fn handle_timeout(&mut self, now: Instant) {
         if self.closed {
             return;

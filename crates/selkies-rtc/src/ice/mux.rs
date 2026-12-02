@@ -882,6 +882,15 @@ impl Attachment {
         }
     }
 
+    /// Stop routing `addr` here, where it was learned as this connection's peer.
+    pub fn forget_peer(&self, addr: SocketAddr) {
+        let addr = normalize(addr);
+        let mut table = self.table();
+        if table.by_addr.get(&addr).map(|r| r.id) == Some(self.id) {
+            table.by_addr.remove(&addr);
+        }
+    }
+
     /// Whether `addr` is learned as this connection's peer.
     pub fn knows_peer(&self, addr: SocketAddr) -> bool {
         self.table().by_addr.get(&normalize(addr)).map(|r| r.id) == Some(self.id)

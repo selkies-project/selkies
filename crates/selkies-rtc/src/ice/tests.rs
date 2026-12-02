@@ -462,6 +462,42 @@ async fn lite_with_fake_peer(timings: LiteTimings) -> (Harness, FakePeer) {
     (server, peer)
 }
 
+/// Checks from more source addresses than a connection holds leave it holding its bound, the
+/// selected path's address among them.
+#[tokio::test]
+async fn authenticated_sources_are_bounded_and_keep_the_selected_path() {
+    let (mut server, peer) = lite_with_fake_peer(LiteTimings::default()).await;
+    let addr = server_addr(&server);
+    let selected = peer.socket.local_addr().unwrap();
+    let mut sources = Vec::new();
+    for _ in 0..70 {
+        let socket = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+        let request = stun::binding_request(
+            &peer.server_ufrag,
+            &peer.ufrag,
+            candidate_priority(1, CandidateType::Prflx, 65535),
+            Role::Controlling(12345),
+            false,
+            &peer.server_pwd,
+        )
+        .unwrap();
+        socket.send_to(&request.raw, addr).await.unwrap();
+        sources.push(socket);
+    }
+    server.run_for(Duration::from_millis(500)).await;
+    let (held, keeps_selected) = server.conn.authenticated_sources(selected);
+    assert_eq!(held, 64, "the connection holds its bound of sources");
+    assert!(
+        keeps_selected,
+        "the selected path's address is never the one forgotten"
+    );
+    let newest = sources.last().unwrap().local_addr().unwrap();
+    assert!(
+        server.conn.authenticated_sources(newest).1,
+        "the newest source is held"
+    );
+}
+
 const CONSENT_INTERVAL: Duration = Duration::from_millis(200);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(2);
 
