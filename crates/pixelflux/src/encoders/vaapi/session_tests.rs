@@ -4,6 +4,7 @@
 
 use super::mock::{self, Driver};
 use super::*;
+use crate::encoders::bits::timing_fields;
 use crate::encoders::codec::{FRAME_DELTA, FRAME_KEY, parse_video_type};
 use crate::encoders::sps::fixtures::{VCE_SPS, assert_no_reorder};
 use crate::encoders::sps::{
@@ -210,14 +211,20 @@ fn the_frame_rate_reaches_every_codec_as_its_fraction() {
                     Codec::H264 => {
                         let s: VAEncSequenceParameterBufferH264 =
                             d.last_param(VAEncSequenceParameterBufferType).unwrap();
+                        let timing = timing_fields(den, 2 * u64::from(num));
+                        assert_eq!(
+                            u64::from(timing.1) * u64::from(den),
+                            2 * u64::from(num) * u64::from(timing.0),
+                            "{num}/{den}: the same rate"
+                        );
                         assert_eq!(
                             (s.num_units_in_tick, s.time_scale),
                             (den, 2 * num),
-                            "{num}/{den}"
+                            "{num}/{den}: the driver's rate is the one negotiated"
                         );
                         assert_eq!(
                             h264_timing(&headers()),
-                            Some((den, 2 * num)),
+                            Some(timing),
                             "{num}/{den}: the packed SPS"
                         );
                     }
@@ -237,7 +244,11 @@ fn the_frame_rate_reaches_every_codec_as_its_fraction() {
                         r.u(6);
                         r.ue();
                         assert_eq!(r.u(1), 1, "vps_timing_info_present_flag");
-                        assert_eq!((r.u(32), r.u(32)), (den, num), "{num}/{den}: the VPS");
+                        assert_eq!(
+                            (r.u(32), r.u(32)),
+                            timing_fields(den, u64::from(num)),
+                            "{num}/{den}: the VPS"
+                        );
                     }
                     _ => {}
                 }

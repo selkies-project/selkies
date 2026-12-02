@@ -119,6 +119,54 @@ pub fn escape(rbsp: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The `num_units_in_tick` and `time_scale` a packed H.264 or HEVC header writes for a rate of
+/// `scale / units` ticks a second: both multiplied by the least factor that leaves them as
+/// Mesa's VA frontend can read them back.
+///
+/// Mesa (radeonsi's frontend among others) reads a packed header again, and each time its reader
+/// refills it looks for the emulation prevention byte (`00 00 03`) from the bit it stands at,
+/// not from a byte boundary, over windows of 8, 16, then 24 bits: a field that starts with six
+/// or more zero bits and then two set ones, or 22 zero bits and two set ones anywhere, reads as
+/// one, the reader drops a byte of the field, and the parse runs past the header's end into an
+/// Exp-Golomb read that never ends, the encoder's thread spinning in `vaRenderPicture`. Mesa
+/// 25.0 does it for an H.264 `time_scale` from 0xC000 to 0xFFFF after a `num_units_in_tick`
+/// under 1024, 25559/920 fps for one. So each field either starts with fewer than six zero bits
+/// or has `10` for its highest two, and no 22 zero bits stand in a row among them, between the
+/// set flag before them and as many as eight zero bits after. The rate the fields name is the
+/// same whatever the factor.
+pub fn timing_fields(units: u32, scale: u64) -> (u32, u32) {
+    let field = |value: u64| {
+        let zeros = 32 - (64 - value.leading_zeros());
+        value != 0 && (zeros < 6 || (zeros <= 30 && value >> (30 - zeros) & 1 == 0))
+    };
+    let runs = |units: u64, scale: u64| {
+        // The flag, the two fields, and eight bits after them that may all be zero.
+        let bits = (1u128 << 72) | (u128::from(units) << 40) | (u128::from(scale) << 8);
+        let mut run = 0;
+        for at in (0..73).rev() {
+            if bits >> at & 1 == 0 {
+                run += 1;
+                if run >= 22 {
+                    return false;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        true
+    };
+    let limit = u64::from(u32::MAX);
+    let mut factor = 1u64;
+    while u64::from(units) * factor <= limit && scale * factor <= limit {
+        let (u, s) = (u64::from(units) * factor, scale * factor);
+        if field(u) && field(s) && runs(u, s) {
+            return (u as u32, s as u32);
+        }
+        factor += 1;
+    }
+    (units, scale.min(limit) as u32)
+}
+
 /// One Annex-B NAL unit: a four-byte start code, the header bytes, and the escaped payload.
 pub fn nal_unit(header: &[u8], rbsp: &[u8]) -> Vec<u8> {
     let mut out = vec![0, 0, 0, 1];
@@ -220,6 +268,57 @@ mod tests {
         assert_eq!(
             nal_unit(&[0x67], &[0, 0, 2]),
             vec![0, 0, 0, 1, 0x67, 0, 0, 3, 2]
+        );
+    }
+
+    /// The rates whose H.264 timing left Mesa's reader spinning (selkies#574) are written as
+    /// the same rate in fields it reads back, and a rate it read already is left as it was.
+    #[test]
+    fn timing_fields_name_the_same_rate_in_a_form_mesa_reads() {
+        for (units, scale) in [
+            (920u32, 51118u64),
+            (994, 52002),
+            (992, 56250),
+            (875, 50354),
+            (963, 55420),
+        ] {
+            let (u, s) = timing_fields(units, scale);
+            assert_ne!(
+                (u, s),
+                (units, scale as u32),
+                "{scale}/{units} is rewritten"
+            );
+            assert_eq!(
+                u64::from(s) * u64::from(units),
+                scale * u64::from(u),
+                "{scale}/{units}"
+            );
+        }
+        for (units, scale) in [
+            (1u32, 60u64),
+            (1001, 60000),
+            (1001, 120000),
+            (1, 288),
+            (1, 2),
+        ] {
+            let (u, s) = timing_fields(units, scale);
+            assert_eq!(
+                u64::from(s) * u64::from(units),
+                scale * u64::from(u),
+                "{scale}/{units}"
+            );
+            for field in [u, s] {
+                let zeros = field.leading_zeros();
+                assert!(
+                    zeros < 6 || (zeros <= 30 && field >> (30 - zeros) & 1 == 0),
+                    "{scale}/{units}: {field:#x}"
+                );
+            }
+        }
+        assert_eq!(
+            timing_fields(1 << 26, 1 << 27),
+            (1 << 26, 1 << 27),
+            "no factor where none is needed"
         );
     }
 }

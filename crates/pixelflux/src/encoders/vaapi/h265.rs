@@ -17,7 +17,7 @@
 
 use va_sys::*;
 
-use super::super::bits::{BitWriter, nal_unit};
+use super::super::bits::{BitWriter, nal_unit, timing_fields};
 use super::super::codec::{h265_level, h265_tier};
 use super::super::sps::ColorSignal;
 use super::{Buffers, Frame, Negotiated};
@@ -281,8 +281,9 @@ impl Arm {
         w.u(6, 0);
         w.ue(0);
         w.flag(true);
-        w.u(32, u64::from(n.fps.den));
-        w.u(32, u64::from(n.fps.num));
+        let (units, scale) = timing_fields(n.fps.den, u64::from(n.fps.num));
+        w.u(32, u64::from(units));
+        w.u(32, u64::from(scale));
         w.flag(true);
         w.ue(0);
         w.ue(0);
@@ -353,8 +354,9 @@ impl Arm {
         w.flag(false);
         w.flag(false);
         w.flag(true);
-        w.u(32, u64::from(n.fps.den));
-        w.u(32, u64::from(n.fps.num));
+        let (units, scale) = timing_fields(n.fps.den, u64::from(n.fps.num));
+        w.u(32, u64::from(units));
+        w.u(32, u64::from(scale));
         w.flag(true);
         w.ue(0);
         w.flag(false);
