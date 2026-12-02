@@ -52,9 +52,8 @@ pub fn become_unpacked() {
     };
     let why = match archive.unpacked(&stores(|name| std::env::var(name).ok())) {
         Ok(root) => {
-            let server = root.join(SERVER);
-            let failed = exec_file(&server);
-            format!("{}: {failed}", server.display())
+            let failed = exec_server(&root);
+            format!("{}: {failed}", root.join(SERVER).display())
         }
         Err(why) => why,
     };
@@ -65,22 +64,47 @@ pub fn become_unpacked() {
     );
 }
 
-/// Execute the program `path` names in place of this one, with the same arguments and environment,
-/// by the descriptor of the file opened here (`fexecve`) rather than by its path, so what runs is
-/// the file of the tree that was checked, even where a name on the way is changed meanwhile. Both
-/// C libraries' loaders find `$ORIGIN` from `/proc/self/exe`, so the bundle's libraries are found
-/// as before. The signal mask and `SIGPIPE` are reset as `Command` resets them. Returns only on
-/// failure.
-fn exec_file(path: &Path) -> io::Error {
+/// Execute the server of the tree at `root` in place of this one, with the same arguments and
+/// environment. The tree is opened once, as a directory, and each step down to the server, the
+/// tree, `bin`, and the server itself, is opened from the one before without following a link and
+/// checked to be the user's own and no one else's to write to, on the descriptor; the server is
+/// then executed by that descriptor (`fexecve`), so what runs is the file that was checked, whatever
+/// a name on the way is changed to meanwhile. Both C libraries' loaders find `$ORIGIN` from
+/// `/proc/self/exe`, so the bundle's libraries are found as before. The signal mask and `SIGPIPE`
+/// are reset as `Command` resets them. Returns only on failure.
+fn exec_server(root: &Path) -> io::Error {
+    use nix::fcntl::{OFlag, open, openat};
     use nix::sys::signal::{SigHandler, SigSet, SigmaskHow, Signal, signal, sigprocmask};
+    use nix::sys::stat::{Mode, fstat};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStringExt;
 
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
+    let own = |fd: std::os::fd::OwnedFd| -> io::Result<std::os::fd::OwnedFd> {
+        let st = fstat(&fd)?;
+        if st.st_uid == nix::unistd::geteuid().as_raw() && st.st_mode & 0o022 == 0 {
+            Ok(fd)
+        } else {
+            Err(io::Error::other("not the user's own"))
+        }
+    };
+    let step = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let (dir, name) = SERVER.rsplit_once('/').unwrap_or(("", SERVER));
+    let file = open(root, step, Mode::empty())
+        .map_err(io::Error::from)
+        .and_then(own)
+        .and_then(|tree| openat(&tree, dir, step, Mode::empty()).map_err(io::Error::from))
+        .and_then(own)
+        .and_then(|bin| {
+            openat(
+                &bin,
+                name,
+                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)
+        })
+        .and_then(own);
+    let file = match file {
         Ok(file) => file,
         Err(e) => return e,
     };
