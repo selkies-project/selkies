@@ -1869,6 +1869,9 @@ static void *udyn_server_thread(void *arg) {
         if (pfds[0].revents & POLLIN) {
             int cfd = accept4(c->listen_fd, NULL, NULL, SOCK_CLOEXEC);
             if (cfd < 0) continue;
+            /* The socket directory can be shared with other accounts: only the
+             * session's own user, or root, reads the events this device makes. */
+            if (!peer_is_session_user(cfd)) { real_close(cfd); continue; }
             pthread_mutex_lock(&udyn_mutex);
             if (c->nclients < UDYN_MAX_CLIENTS) c->clients[c->nclients++] = cfd;
             else real_close(cfd);
