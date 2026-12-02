@@ -91,9 +91,15 @@ fn kind(st: &FileStat) -> SFlag {
 /// Walk the tree under `dir_fd` top-down, never descending a symlinked directory, calling
 /// `visit` for every entry that is not a directory with its own directory's descriptor, its
 /// name, its path relative to the top, and its `lstat`; `visit` returns `false` to stop.
+/// Every entry that is not a regular file, directories included, is counted in `others`, and
+/// the walk stops once it is past `max_others`: those carry no bytes and no zip entry, so the
+/// bounds `visit` keeps on the files would otherwise let a tree of nothing but directories be
+/// walked without end.
 fn walk(
     dir_fd: &OwnedFd,
     prefix: &Path,
+    others: &mut usize,
+    max_others: usize,
     visit: &mut dyn FnMut(&OwnedFd, &OsStr, &Path, &FileStat) -> bool,
 ) -> bool {
     let Ok(listing) = std::fs::read_dir(format!("/proc/self/fd/{}", dir_fd.as_raw_fd())) else {
@@ -109,6 +115,12 @@ fn walk(
         ) else {
             continue;
         };
+        if kind(&st) != SFlag::S_IFREG {
+            *others += 1;
+            if *others > max_others {
+                return false;
+            }
+        }
         if kind(&st) == SFlag::S_IFDIR {
             subdirs.push(name);
             continue;
@@ -122,7 +134,7 @@ fn walk(
         let Ok(sub) = openat(dir_fd.as_fd(), name.as_os_str(), flags, Mode::empty()) else {
             continue;
         };
-        if !walk(&sub, &prefix.join(&name), visit) {
+        if !walk(&sub, &prefix.join(&name), others, max_others, visit) {
             return false;
         }
     }
@@ -131,17 +143,27 @@ fn walk(
 
 /// The total size and count of the regular files an archive of `dir_fd` would carry, by
 /// `lstat` without reading contents, stopping as soon as either is past its bound; an entry
-/// that vanishes mid-walk is skipped rather than failing the request.
+/// that vanishes mid-walk is skipped rather than failing the request. A tree with more than
+/// `max_entries` entries that are not regular files counts as past the bound too.
 pub fn archive_source_bounds(dir_fd: &OwnedFd, max_entries: usize) -> (u64, usize) {
-    let (mut total, mut count) = (0u64, 0usize);
-    walk(dir_fd, Path::new(""), &mut |_, _, _, st| {
-        if kind(st) != SFlag::S_IFREG {
-            return true;
-        }
-        total += st.st_size as u64;
-        count += 1;
-        total <= ARCHIVE_MAX_SOURCE_BYTES && count <= max_entries
-    });
+    let (mut total, mut count, mut others) = (0u64, 0usize, 0usize);
+    walk(
+        dir_fd,
+        Path::new(""),
+        &mut others,
+        max_entries,
+        &mut |_, _, _, st| {
+            if kind(st) != SFlag::S_IFREG {
+                return true;
+            }
+            total += st.st_size as u64;
+            count += 1;
+            total <= ARCHIVE_MAX_SOURCE_BYTES && count <= max_entries
+        },
+    );
+    if others > max_entries {
+        count = count.max(max_entries + 1);
+    }
     (total, count)
 }
 
@@ -208,56 +230,67 @@ pub fn build_directory_archive(
         let mut archive = zip::ZipWriter::new(staged);
         let mut carried = 0u64;
         let mut entries = 0usize;
+        let mut others = 0usize;
         let mut failure: Option<ArchiveError> = None;
-        walk(dir_fd, Path::new(""), &mut |dir, name, rel, _| {
-            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-            let Ok(fd) = openat(dir.as_fd(), name, flags, Mode::empty()) else {
-                return true;
-            };
-            let Ok(st) = fstat(&fd) else {
-                return true;
-            };
-            if kind(&st) != SFlag::S_IFREG {
-                return true;
-            }
-            let entry_name = rel.to_string_lossy().into_owned();
-            entries += 1;
-            if entries > max_entries {
-                failure = Some(ArchiveError::TooLarge(entry_name));
-                return false;
-            }
-            let options = SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated)
-                .last_modified_time(zip_date_time(st.st_mtime))
-                .unix_permissions(st.st_mode & 0o777)
-                .large_file(st.st_size as u64 >= ARCHIVE_ZIP64_FROM);
-            if let Err(e) = archive.start_file(&entry_name, options) {
-                failure = Some(e.into());
-                return false;
-            }
-            let mut source = std::fs::File::from(fd);
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                let n = match source.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) => {
-                        failure = Some(e.into());
-                        return false;
-                    }
+        walk(
+            dir_fd,
+            Path::new(""),
+            &mut others,
+            max_entries,
+            &mut |dir, name, rel, _| {
+                let flags =
+                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+                let Ok(fd) = openat(dir.as_fd(), name, flags, Mode::empty()) else {
+                    return true;
                 };
-                carried += n as u64;
-                if carried > ARCHIVE_MAX_SOURCE_BYTES {
+                let Ok(st) = fstat(&fd) else {
+                    return true;
+                };
+                if kind(&st) != SFlag::S_IFREG {
+                    return true;
+                }
+                let entry_name = rel.to_string_lossy().into_owned();
+                entries += 1;
+                if entries > max_entries {
                     failure = Some(ArchiveError::TooLarge(entry_name));
                     return false;
                 }
-                if let Err(e) = archive.write_all(&buf[..n]) {
+                let options = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .last_modified_time(zip_date_time(st.st_mtime))
+                    .unix_permissions(st.st_mode & 0o777)
+                    .large_file(st.st_size as u64 >= ARCHIVE_ZIP64_FROM);
+                if let Err(e) = archive.start_file(&entry_name, options) {
                     failure = Some(e.into());
                     return false;
                 }
-            }
-            true
-        });
+                let mut source = std::fs::File::from(fd);
+                let mut buf = vec![0u8; 1 << 20];
+                loop {
+                    let n = match source.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            failure = Some(e.into());
+                            return false;
+                        }
+                    };
+                    carried += n as u64;
+                    if carried > ARCHIVE_MAX_SOURCE_BYTES {
+                        failure = Some(ArchiveError::TooLarge(entry_name));
+                        return false;
+                    }
+                    if let Err(e) = archive.write_all(&buf[..n]) {
+                        failure = Some(e.into());
+                        return false;
+                    }
+                }
+                true
+            },
+        );
+        if failure.is_none() && others > max_entries {
+            failure = Some(ArchiveError::TooLarge(String::new()));
+        }
         if let Some(e) = failure {
             return Err(e);
         }
@@ -353,4 +386,57 @@ pub async fn handle_zip(State(state): State<Arc<FilesState>>, request: Request) 
         allow_fallback: false,
     };
     serve_paced_download(&state, &auth, request.method(), request.headers(), download).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::testing::tempfile_dir;
+
+    fn open_dir(path: &Path) -> OwnedFd {
+        std::fs::File::open(path).unwrap().into()
+    }
+
+    /// A tree's directories and other entries are bounded like its files, so a tree of nothing
+    /// but directories is refused past the bound rather than walked to its end.
+    #[test]
+    fn a_tree_of_directories_is_held_to_the_entry_bound() {
+        let work = tempfile_dir("archive-dirs");
+        let at_bound = work.join("at-bound");
+        for n in 0..3 {
+            std::fs::create_dir_all(at_bound.join(format!("d{n}"))).unwrap();
+        }
+        let (_, count) = archive_source_bounds(&open_dir(&at_bound), 3);
+        assert!(count <= 3, "three directories fit a bound of three");
+        assert!(build_directory_archive(&open_dir(&at_bound), 3).is_ok());
+
+        let nested = work.join("nested");
+        std::fs::create_dir_all(nested.join("a/b/c/d")).unwrap();
+        let (_, count) = archive_source_bounds(&open_dir(&nested), 3);
+        assert!(
+            count > 3,
+            "four nested directories are past a bound of three"
+        );
+        assert!(matches!(
+            build_directory_archive(&open_dir(&nested), 3),
+            Err(ArchiveError::TooLarge(_))
+        ));
+
+        let mixed = work.join("mixed");
+        std::fs::create_dir_all(mixed.join("a")).unwrap();
+        for n in 0..3 {
+            std::fs::write(mixed.join(format!("a/f{n}")), b"x").unwrap();
+        }
+        let (total, count) = archive_source_bounds(&open_dir(&mixed), 3);
+        assert_eq!(
+            (total, count),
+            (3, 3),
+            "files count as before beside a directory"
+        );
+        let mut zip =
+            zip::ZipArchive::new(build_directory_archive(&open_dir(&mixed), 3).unwrap()).unwrap();
+        assert_eq!(zip.len(), 3);
+        assert_eq!(zip.by_name("a/f0").unwrap().size(), 1);
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }
