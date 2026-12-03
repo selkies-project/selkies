@@ -142,8 +142,8 @@ fn stand_in() {
 pub(crate) fn named_process(dir: &Path, name: &str, env: &[(&str, &str)]) -> Child {
     let link = dir.join(name);
     if !link.exists() {
-        std::os::unix::fs::symlink(std::env::current_exe().expect("the test binary"), &link)
-            .expect("a link");
+        let binary = std::fs::read_link("/proc/self/exe").expect("the test binary");
+        std::os::unix::fs::symlink(binary, &link).expect("a link");
     }
     let child = Command::new(&link)
         .args([
