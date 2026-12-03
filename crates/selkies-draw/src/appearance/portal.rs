@@ -25,7 +25,14 @@
 //! writes to the GTK files and GSettings, so every path a toolkit takes
 //! reads the same scheme.  The name is requested without replacing its owner
 //! and without queuing, so an image that runs a portal of its own keeps it
-//! and nothing is served here.  Only the Settings interface is implemented.
+//! and nothing is served here.  A portal the image installs is not running
+//! yet when the session starts, since the bus starts it on demand, so the
+//! name is left alone too wherever the bus can activate it
+//! (`ListActivatableNames`): taking it would keep that portal from ever
+//! starting, and with it the file dialogs of every application that opens
+//! files through the portal alone.  The name is held allowing replacement,
+//! so a portal started later with `--replace` takes it over.  Only the
+//! Settings interface is implemented.
 //! Chromium and Electron read it only once the portal answers the `version`
 //! of `org.freedesktop.portal.FileChooser`, so that interface is served with
 //! a version and nothing else ([`FILE_CHOOSER_VERSION`]): version 1, below the
@@ -249,8 +256,9 @@ impl Portal {
     /// * `address` - The session bus, or `None` for the one `DBUS_SESSION_BUS_ADDRESS` names.
     ///
     /// # Errors
-    /// There is no bus, it refused the connection, or another process holds the portal's name
-    /// ([`zbus::Error::NameTaken`]).
+    /// There is no bus, it refused the connection, another process holds the portal's name
+    /// ([`zbus::Error::NameTaken`]), or the bus starts a portal of its own on demand
+    /// ([`zbus::Error::Failure`]).
     pub fn start(decision: &Decision, address: Option<&str>) -> zbus::Result<Portal> {
         let builder = match address {
             Some(address) => Builder::address(address),
@@ -262,8 +270,9 @@ impl Portal {
     /// Serves the portal on the bus a builder connects to.
     ///
     /// # Errors
-    /// The connection's failure, or [`zbus::Error::NameTaken`] when the
-    /// portal's name has an owner.
+    /// The connection's failure, [`zbus::Error::NameTaken`] when the
+    /// portal's name has an owner, or [`zbus::Error::Failure`] when the bus
+    /// can activate a portal of its own.
     fn serve(builder: Builder<'_>, decision: &Decision) -> zbus::Result<Portal> {
         let decision = Arc::new(Mutex::new(decision.clone()));
         let settings = Settings {
@@ -275,8 +284,20 @@ impl Portal {
                 .serve_at(PATH, FileChooser)
                 .build()
                 .await?;
+            let activatable = zbus::fdo::DBusProxy::new(&connection)
+                .await?
+                .list_activatable_names()
+                .await?;
+            if activatable.iter().any(|name| name.as_str() == NAME) {
+                return Err(zbus::Error::Failure(
+                    "the bus starts the installed portal on demand".to_string(),
+                ));
+            }
             connection
-                .request_name_with_flags(NAME, RequestNameFlags::DO_NOT_QUEUE)
+                .request_name_with_flags(
+                    NAME,
+                    RequestNameFlags::DO_NOT_QUEUE | RequestNameFlags::ALLOW_REPLACEMENT,
+                )
                 .await?;
             let interface = connection.object_server().interface::<_, Settings>(PATH).await?;
             Ok(Portal { interface, decision })
@@ -336,16 +357,44 @@ mod tests {
         list.iter().map(|p| p.to_string()).collect()
     }
 
-    /// A private session bus, ended with the test.
+    /// A private session bus, ended with the test, that activates only the services its own
+    /// directory holds, so the host's installed portal never answers in its place.
     struct Bus {
         daemon: Child,
         address: String,
+        _services: tempfile::TempDir,
     }
 
     impl Bus {
         fn start() -> Option<Bus> {
+            Bus::activating(&[])
+        }
+
+        /// A bus that can start each of the `names` on demand.
+        fn activating(names: &[&str]) -> Option<Bus> {
+            let services = tempfile::tempdir().ok()?;
+            for name in names {
+                std::fs::write(
+                    services.path().join(format!("{name}.service")),
+                    format!("[D-BUS Service]\nName={name}\nExec=/bin/false\n"),
+                )
+                .ok()?;
+            }
+            let config = services.path().join("session.conf");
+            std::fs::write(
+                &config,
+                format!(
+                    "<busconfig><type>session</type><listen>unix:tmpdir={dir}</listen>\
+                     <servicedir>{dir}</servicedir><policy context=\"default\">\
+                     <allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/>\
+                     <allow own=\"*\"/></policy></busconfig>",
+                    dir = services.path().display()
+                ),
+            )
+            .ok()?;
             let mut daemon = Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .spawn()
                 .ok()?;
@@ -356,6 +405,7 @@ mod tests {
             Some(Bus {
                 daemon,
                 address: address.trim().to_string(),
+                _services: services,
             })
         }
 
@@ -397,6 +447,30 @@ mod tests {
         let light = settings(&decision(false));
         assert!(light.contains(&(APPEARANCE, "color-scheme", Setting::U32(2))));
         assert!(light.contains(&(INTERFACE, "color-scheme", Setting::Str("prefer-light".into()))));
+    }
+
+    #[test]
+    fn a_portal_the_bus_starts_on_demand_is_left_its_name() {
+        let Some(bus) = Bus::activating(&[NAME]) else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        assert!(matches!(
+            Portal::serve(bus.builder(), &decision(true)),
+            Err(zbus::Error::Failure(_))
+        ));
+        let client = zbus::block_on(bus.builder().build()).unwrap();
+        let owned = zbus::block_on(async {
+            zbus::fdo::DBusProxy::new(&client)
+                .await?
+                .name_has_owner(NAME.try_into()?)
+                .await
+        })
+        .unwrap();
+        assert!(
+            !owned,
+            "the installed portal's name stays free for the bus to start it"
+        );
     }
 
     #[test]

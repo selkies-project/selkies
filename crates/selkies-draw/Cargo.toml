@@ -26,7 +26,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # The desktop entries' executable checks and detached launches.
 libc = "0.2"
 # The Settings portal the session's appearance serves on its bus.
-zbus = { version = "6", default-features = false, features = ["default-rt", "service"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
 
 [dev-dependencies]
 tempfile = "3"
