@@ -53,6 +53,8 @@ The static web client (`/`, its scripts and assets) is served without credential
 | `/api/pelorus/...` (when `--pelorus`) | session or master token; viewer tokens are refused (403). Every request but a `GET` from another site's page is refused (403) on any server, with a master token or without |
 | `/api/computer-use`, and the paths kept from pixelflux's own server, `/computer-use`, `/record_start`, `/record_stop`, and `/record_status` (when `--computer-use-token` is set and no `--computer-use-bind` moves them to a listener of their own; `404` otherwise) | the Computer Use token only, as `Authorization: Bearer`; the master token, session tokens, and the Basic login are refused (401), with or without a master token |
 
+Each route takes the credential its own registration in the server names, wherever its path sits, and a request that presents none is never treated as a controller. A path under `/api/` that no route serves answers a request without a token as the routes above do (`401`), so it learns nothing of which routes a deployment serves.
+
 An API request can present its session token in three ways, tried in this order: the `Authorization: Bearer <token>` header, a `?token=` query parameter, or the `selkies_token` cookie. Without a valid token the answer is `401` with `WWW-Authenticate: Bearer realm="Selkies Restricted"`; a valid token with insufficient rights (a viewer uploading) is `403`. Tokens are compared in constant time against the provisioned table; a revoked token stops working immediately.
 
 The web client uses all three for you:

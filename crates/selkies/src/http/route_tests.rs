@@ -4081,6 +4081,33 @@ fn every_route_below_a_controllers_access_is_listed() {
     assert_eq!(declared, listed);
 }
 
+/// A path under `/api/` that no route serves answers a caller with no credential as a served
+/// one does, so the caller learns nothing of which routes a deployment serves.
+#[tokio::test]
+async fn an_unserved_api_path_answers_no_credential_as_a_served_one() {
+    let state = AppState::new(secure_config(), FixedSupervisor::new(None, &[]));
+    state
+        .tokens
+        .provision(json!({CTRL: {"role": "controller"}}).as_object().unwrap());
+    let app = TestServer::start(build(state, Vec::new())).await;
+    let served = app.call("GET", "/api/sessions", &[]).await;
+    let unserved = app.call("GET", "/api/no-such-route", &[]).await;
+    assert_eq!(
+        (unserved.status, unserved.header("www-authenticate")),
+        (served.status, served.header("www-authenticate"))
+    );
+    assert_eq!(served.status, 401);
+    let r = app
+        .call(
+            "GET",
+            "/api/no-such-route",
+            &[("authorization", &bearer(CTRL))],
+        )
+        .await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    app.stop().await;
+}
+
 /// A controller's route outside `/api/` takes a controller's token in secure mode with Basic
 /// off: the gate reads its declaration, and the route's own check holds it where no gate runs.
 #[tokio::test]

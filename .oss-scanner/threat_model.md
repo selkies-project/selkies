@@ -27,8 +27,11 @@
   is what keeps those out) and not on the others. A request is refused before its body is read, a body is at
   most 4 MiB, and a handler runs only on the grant the token check makes, so the routes mounted behind no check
   refuse everything.
-- Entry points, under `crates/selkies/src` unless named otherwise: `http` (the auth gate in `auth.rs`, the access
-  every route declares where it is registered in `access.rs`, the token endpoint and table in `tokens.rs`, the operator routes in `routes.rs`, the web client in `static_files.rs`: a
+- Entry points, under `crates/selkies/src` unless named otherwise: `http` (the auth gate in `auth.rs`, which resolves
+  every request it passes to a principal: anonymous where no credential was checked, a viewer, or a controller
+  holding a grant nothing else makes; the access every route declares where it is registered in `access.rs`, which
+  the gate reads a path's credentials from and every route checks the principal against again behind it; the token
+  endpoint and table in `tokens.rs`, the operator routes in `routes.rs`, the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings and the one file `ui_icon` names served under the client's three fixed
   icon names alone),
@@ -200,6 +203,12 @@
   one, as in a container started with `--network none`: the two ICE topology tests in
   `crates/selkies-rtc/src/ice/tests.rs` for their host candidates, the mDNS test in `ice/mdns.rs` beside them, and
   the three tests in `crates/selkies/src/webrtc/tests.rs` that hold a peer gathering against a silent STUN server.
+- The access rules have generated tests to start a reproducer from: in `http/route_tests.rs`,
+  `every_declared_route_answers_every_credential_as_declared` (every declared route, each credential, every auth
+  mode, through the real gate) and `BELOW_CONTROLLER` (every route declared short of a controller's, with why); in
+  `input/authority.rs`, `every_entry_is_enforced_for_every_sender` and the pinned viewer and collaborator sets; and
+  `files::confine::seam`, which swaps a name between the confinement's check and the act that follows it
+  (`files/route_tests.rs`, `a_name_swapped_after_the_check_is_not_followed`).
 - `cargo xtask suites --tier unit` runs offline from the source tree, as the unprivileged `tester` user the image
   creates, since some suites check that permission errors are handled; the unit tier's audits
   (`tests/tools/*_audit.ts`, run by `node`) drive the web client's modules and the interposers (`tests/tools` builds

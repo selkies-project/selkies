@@ -209,30 +209,45 @@ advisory or the library.
 
 ## Security invariants
 
-Each of these holds by construction, and a test or lint fails when code steps outside it. A change keeps both.
+Each of these holds by construction, and a test or lint fails when code steps outside it. A change keeps both, and
+a change that adds a route, a message verb, or a filesystem sink takes the step named for it.
 
-- A route enters the server only through `http::access::Routes`, which names its `Access` where it is registered.
-  The gate reads which credentials a path takes from those declarations, never from its prefix. Every route runs
-  behind a check of the gate's `Principal` against its declaration. A request that presents no credential is
-  anonymous, never a controller. A route declared short of a controller's joins `BELOW_CONTROLLER` in
-  `http/route_tests.rs` with why that is enough. A route set `server::run` or `http::build` mounts joins
-  `declared_routes` there, which the generated test of every route, credential and mode reads.
-- A handler that acts for a controller takes `http::auth::Grant`, which only `http::auth` makes. No handler reads a
-  missing role as no limit.
-- Every input message's verb is in `input::authority::VERBS` with the least role that may send it. An unknown verb
-  is refused. Both transports and the dispatcher admit each message through that table. The viewer's and the
-  collaborator's sets are pinned by `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's
-  call.
-- A path a request names reaches the filesystem only as a `files::confine::Confined` that a `FileRoot` made, and
-  what a route acts on is opened from it by descriptor (`FileRoot::pin`, `pin_parent`, `open_dir_fd`); the file
-  responses take a `Pinned`, never a path. The modules that handle requests deny raw path writes and program starts
-  (`crates/selkies/clippy.toml`). A program started there carries an `#[expect]` that says why.
-- The server refuses to start where it would serve an unsafe setup: a login nobody chose a password for
-  (`http::require_configured_credentials`).
-- A security report is fixed by class. Fix the instance, hunt its variants across the selkies-project repositories,
-  and add the check that would have caught it: a proof type at the sink, a default-deny declaration, a generated
-  test, or a lint. The report's proof of concept stays as a test. Each remediation item the reporter lists is done,
-  or answered with why not.
+- Who a request is. The gate (`http::auth`) resolves every request it passes to a `Principal`: anonymous where no
+  credential was checked, a viewer, or a controller holding a `Grant`, which nothing outside `http::auth` makes. A
+  request that presents no credential is anonymous, never a controller; on a server with no credentials at all,
+  everyone is the operator. A handler that acts for a controller takes the `Grant`, and no handler reads a missing
+  role as no limit: a WebSocket or signaling handshake that no credential reached outside secure mode is a viewer.
+- Routes. A route enters the server only through `http::access::Routes`, which names its `Access` where it is
+  registered: open, the page, a WebSocket handshake, a viewer's, a controller's with the 403 it answers a viewer,
+  the master token's, or Computer Use's. The gate reads which credentials a path takes from those declarations,
+  never from its prefix, and every route runs behind a check of the principal against its declaration, so a route
+  reached past the gate refuses too. A refusal that comes before the role's (a feature turned off, another site's
+  page) or that records itself is the route's `Routes::refusing` handler. Adding a route: declare it. One declared
+  short of a controller's joins `BELOW_CONTROLLER` in `http/route_tests.rs` with why that is enough, and a route
+  set `server::run` or `http::build` mounts joins `declared_routes` there, from which
+  `every_declared_route_answers_every_credential_as_declared` sends every route every credential in every mode.
+- Messages. Every input message's verb is in `input::authority::VERBS` with the least role that may send it, an
+  unknown verb is refused, and both transports and the dispatcher admit each message through that one table, so a
+  transport that misses its own check still meets it. The viewer's and the collaborator's sets are pinned by
+  `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's call. Adding a verb: give it an
+  entry, which `every_dispatched_verb_has_an_entry` asks for.
+- Paths. A path a request or message names reaches the filesystem only as a `files::confine::Confined` that a
+  `FileRoot` made, and what a route serves, lists, removes, or records into is opened from it by descriptor
+  (`FileRoot::pin`, `pin_parent`, `open_dir_fd`), never looked up by name again; a file response takes a `Pinned`,
+  never a path. The modules that handle requests deny raw path writes and program starts
+  (`crates/selkies/clippy.toml`), and a program started there carries an `#[expect]` that says why. Adding a
+  filesystem sink: take a `Pinned` or a directory descriptor, and test a name swapped between the check and the
+  act through `files::confine::seam`, as `a_name_swapped_after_the_check_is_not_followed` does.
+- Setup. The server refuses to start, rather than warn, where it would serve a login nobody chose a password for
+  (`http::require_configured_credentials`), and opens no Computer Use listener without its token.
+- Reports. A security report is fixed by class. Fix the instance, hunt its variants across the selkies-project
+  repositories, and add the check that would have caught it: a proof type at the sink, a default-deny declaration,
+  a generated test, or a lint. The report's proof of concept stays as a test. Each remediation item the reporter
+  lists is done, or answered with why not.
+
+A change to any of these runs the in-process tests of `http`, `files`, and `input`, the e2e blocks of what it
+touches (`secure_mode`, `file_transfer`, `printing`, `operator_api`, `signaling_roles`, `ws_verdicts`), and keeps
+`.oss-scanner/threat_model.md` current.
 
 ## Landing a change
 
