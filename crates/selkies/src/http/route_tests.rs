@@ -2782,6 +2782,70 @@ async fn static_client_edges() {
     let _ = std::fs::remove_dir_all(&outside);
 }
 
+/// A web-root name swapped for a link out of the root between the check and the serve: the
+/// seam swaps it right after the check resolves it, and the link's target is not served; a name
+/// toggled between a file and such a link while it is requested never serves the target either.
+#[tokio::test]
+async fn a_web_root_name_swapped_after_the_check_is_not_followed() {
+    let web =
+        std::fs::canonicalize(super::testing::tempfile_dir("selkies-http-swap-web-")).unwrap();
+    let outside = super::testing::tempfile_dir("selkies-http-swap-outside-");
+    std::fs::write(web.join("index.html"), "<html>custom</html>").unwrap();
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE-SECRET").unwrap();
+    std::fs::write(web.join("swapped.txt"), "inside").unwrap();
+    std::fs::write(web.join("toggled.txt"), "inside").unwrap();
+    let root = super::static_files::resolve(&web.to_string_lossy());
+    let state =
+        AppState::new(HttpConfig::default(), FixedSupervisor::new(None, &[])).with_web_client(root);
+    let app = TestServer::start(build(state, Vec::new())).await;
+
+    crate::files::confine::seam::arm(&web.join("swapped.txt"), {
+        let (web, outside) = (web.clone(), outside.clone());
+        move || {
+            std::fs::rename(web.join("swapped.txt"), web.join("swapped.moved")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), web.join("swapped.txt"))
+                .unwrap();
+        }
+    });
+    let r = app.call("GET", "/swapped.txt", &[]).await;
+    assert!(
+        web.join("swapped.txt").is_symlink() && r.status == 404 && !r.body.contains("OUTSIDE"),
+        "the link swapped in after the check is not served: {} {}",
+        r.status,
+        r.body
+    );
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let toggler = {
+        let (web, outside, stop) = (web.clone(), outside.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_file(web.join("link.tmp"));
+                std::os::unix::fs::symlink(outside.join("secret.txt"), web.join("link.tmp"))
+                    .unwrap();
+                std::fs::rename(web.join("link.tmp"), web.join("toggled.txt")).unwrap();
+                std::fs::write(web.join("file.tmp"), "inside").unwrap();
+                std::fs::rename(web.join("file.tmp"), web.join("toggled.txt")).unwrap();
+            }
+        })
+    };
+    let (mut leaked, mut served) = (0, 0);
+    for _ in 0..1000 {
+        let r = app.call("GET", "/toggled.txt", &[]).await;
+        leaked += usize::from(r.body.contains("OUTSIDE"));
+        served += usize::from(r.status == 200);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    toggler.join().unwrap();
+    assert_eq!(
+        leaked, 0,
+        "a name toggled to a link out is never served as its target ({served} of 1000 served)"
+    );
+    app.stop().await;
+    let _ = std::fs::remove_dir_all(&web);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
 /// A `Server` over the tokens file: a table on disk grants a route with no POST.
 #[tokio::test]
 async fn server_watches_the_tokens_file() {

@@ -6,19 +6,22 @@
 
 //! The web client: where it is served from and how.
 //!
-//! One source serves it, settled once at start ([`resolve`]): a configured `web_root` when it
-//! holds an `index.html`; else the directory `SELKIES_WEB_BUNDLE` names, a client under
-//! development served as it is rebuilt; else the client compiled into the executable
-//! ([`super::embedded`]); else, in a build that embedded none, `dist/web` in the tree it was
-//! built from, where `scripts/ci/build-web.sh` writes it. A directory is served by tower-http's
-//! `ServeDir`, and a symbolic link leading out of it is not followed. Nothing in `index.html`
-//! is rewritten or injected: the client derives its route prefix from its own URL. The entry
-//! page and every other file of the client's code whose name does not change with its content
-//! (`WEB_CODE` outside `assets/`) are sent with `Cache-Control: no-cache`, so a browser
-//! revalidates them on every load and never runs an old core under a new page after an
-//! upgrade; what the build names by content hash under `assets/`, and the icons and manifest,
-//! keep heuristic caching. The entry page is also where a browser that arrived on the IPv6
-//! loopback is moved to the IPv4 one ([`super::listen::ipv6_loopback_redirect`]).
+//! One source serves it, settled once at start ([`resolve`]): a configured `web_root` when it holds
+//! an `index.html`; else the directory `SELKIES_WEB_BUNDLE` names, a client under development
+//! served as it is rebuilt; else the client compiled into the executable ([`super::embedded`]);
+//! else, in a build that embedded none, `dist/web` in the tree it was built from, where
+//! `scripts/ci/build-web.sh` writes it. A directory is served by tower-http's `ServeDir`, and a
+//! symbolic link leading out of it is not followed: the name a request gives is checked to resolve
+//! inside it, the entry it resolved to is pinned by descriptor ([`FileRoot::pin`]), and `ServeDir`
+//! reads that entry ([`PinnedEntry`]) rather than looking the name up again, so a link swapped in
+//! after the check is not followed either. Nothing in `index.html` is rewritten or injected: the
+//! client derives its route prefix from its own URL. The entry page and every other file of the
+//! client's code whose name does not change with its content (`WEB_CODE` outside `assets/`) are
+//! sent with `Cache-Control: no-cache`, so a browser revalidates them on every load and never runs
+//! an old core under a new page after an upgrade; what the build names by content hash under
+//! `assets/`, and the icons and manifest, keep heuristic caching. The entry page is also where a
+//! browser that arrived on the IPv6 loopback is moved to the IPv4 one
+//! ([`super::listen::ipv6_loopback_redirect`]).
 //!
 //! What a deployment brands is served from its settings rather than from a copy of the client
 //! it would otherwise have to keep: the manifest is the client's own with the installed app's
@@ -28,6 +31,7 @@
 //! needs no web server or client of its own to carry its name and icon.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{OriginalUri, Request, State};
@@ -36,11 +40,13 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tower::ServiceExt;
+use tower_http::services::fs::{Backend, TokioBackend};
 use tower_http::services::{ServeDir, ServeFile};
 
 use super::embedded::{self, EMBEDDED, EmbeddedClient};
 use super::listen::{ConnInfo, ipv6_loopback_redirect};
 use super::{AppState, WEB_CODE};
+use crate::files::confine::{FileRoot, Pinned, realpath};
 
 /// Where the web client is served from.
 #[derive(Clone, Debug)]
@@ -203,13 +209,17 @@ pub async fn fallback(
         WebClient::Embedded(table) => embedded::serve(table, &parts, &decoded).await,
         WebClient::Directory(root) => {
             let (check_root, check_name) = (root.clone(), decoded.clone());
-            let inside =
-                tokio::task::spawn_blocking(move || resolves_inside(&check_root, &check_name));
-            if !inside.await.unwrap_or(false) {
+            let pinned = tokio::task::spawn_blocking(move || {
+                resolves_inside(&check_root, &check_name)
+                    .then(|| pin_inside(&check_root, &check_name))
+                    .flatten()
+            });
+            let Ok(Some(pinned)) = pinned.await else {
                 return StatusCode::NOT_FOUND.into_response();
-            }
+            };
+            let entry = PinnedEntry(Arc::new(pinned));
             serve(
-                ServeDir::new(root).append_index_html_on_directories(false),
+                ServeDir::with_backend(root, entry).append_index_html_on_directories(false),
                 &parts,
                 rel,
             )
@@ -292,6 +302,37 @@ fn resolves_inside(root: &Path, name: &str) -> bool {
         return false;
     };
     target.starts_with(root)
+}
+
+/// The entry `name` under `root` resolves to, pinned by descriptor ([`FileRoot::pin`]), or
+/// `None` where it is gone or was swapped for a link since [`resolves_inside`] checked it.
+fn pin_inside(root: &Path, name: &str) -> Option<Pinned> {
+    let root = FileRoot::new(realpath(root));
+    let resolved = root.resolve_file_path(name)?;
+    root.pin(&resolved).ok()
+}
+
+/// `ServeDir`'s filesystem for one request: the entry the check pinned, whatever path it is
+/// asked for. With the index and the default extension off, `ServeDir` asks for the requested
+/// file alone, so its answers (the directory's 404, the type from the request's name, `HEAD`,
+/// a `Range`, the conditionals) read the object the check resolved, through its
+/// [`Pinned::proc_path`], and never a name looked up again.
+#[derive(Clone)]
+struct PinnedEntry(Arc<Pinned>);
+
+impl Backend for PinnedEntry {
+    type File = <TokioBackend as Backend>::File;
+    type Metadata = <TokioBackend as Backend>::Metadata;
+    type OpenFuture = <TokioBackend as Backend>::OpenFuture;
+    type MetadataFuture = <TokioBackend as Backend>::MetadataFuture;
+
+    fn open(&self, _path: PathBuf) -> Self::OpenFuture {
+        TokioBackend.open(self.0.proc_path())
+    }
+
+    fn metadata(&self, _path: PathBuf) -> Self::MetadataFuture {
+        TokioBackend.metadata(self.0.proc_path())
+    }
 }
 
 /// Move a browser on the IPv6 loopback asking for the entry page to the IPv4 literal
@@ -427,5 +468,87 @@ mod tests {
         );
         assert!(choose("", None, none, &empty).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What the web root's `ServeDir` answers, status, headers, and body.
+    async fn answer<S>(
+        service: S,
+        method: &Method,
+        rel: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>)
+    where
+        S: tower::Service<
+                Request,
+                Response = Response<tower_http::services::fs::ServeFileSystemResponseBody>,
+            >,
+        S::Error: std::fmt::Debug,
+    {
+        use http_body_util::BodyExt;
+        let mut request = Request::builder().method(method.clone()).uri("/");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let (parts, _) = request.body(Body::empty()).unwrap().into_parts();
+        let response = serve(service, &parts, rel).await;
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, body.to_vec())
+    }
+
+    /// `ServeDir` reading the pinned entry answers as it does looking the name up itself: a
+    /// file, a type whose name has capitals, `HEAD`, a `Range`, one past the end, the
+    /// conditionals, an in-tree link, a directory with and without its slash, and a `..` it
+    /// refuses.
+    #[tokio::test]
+    async fn the_pinned_entry_is_served_as_the_name_was() {
+        let web =
+            std::fs::canonicalize(crate::http::testing::tempfile_dir("selkies-web-pin-")).unwrap();
+        std::fs::write(web.join("index.html"), "<html>").unwrap();
+        std::fs::write(web.join("core.js"), "let core = 1;").unwrap();
+        std::fs::write(web.join("macro.docm"), vec![7u8; 4096]).unwrap();
+        std::fs::create_dir_all(web.join("sub")).unwrap();
+        std::os::unix::fs::symlink("core.js", web.join("alias.js")).unwrap();
+        let plain = || ServeDir::new(&web).append_index_html_on_directories(false);
+        let (_, first, _) = answer(plain(), &Method::GET, "core.js", &[]).await;
+        let etag = first.get("etag").unwrap().to_str().unwrap().to_string();
+        let modified = first
+            .get("last-modified")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let unmodified = [("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT")];
+        type Case<'a> = (&'a str, Method, Vec<(&'a str, &'a str)>);
+        let cases: Vec<Case> = vec![
+            ("core.js", Method::GET, vec![]),
+            ("core.js", Method::HEAD, vec![]),
+            ("core.js", Method::GET, vec![("range", "bytes=2-5")]),
+            ("core.js", Method::GET, vec![("range", "bytes=999-")]),
+            ("core.js", Method::GET, vec![("if-none-match", &etag)]),
+            (
+                "core.js",
+                Method::GET,
+                vec![("if-modified-since", &modified)],
+            ),
+            ("core.js", Method::GET, unmodified.to_vec()),
+            ("macro.docm", Method::GET, vec![]),
+            ("alias.js", Method::GET, vec![]),
+            ("sub", Method::GET, vec![]),
+            ("sub/", Method::GET, vec![]),
+            ("sub/../core.js", Method::GET, vec![]),
+        ];
+        for (rel, method, headers) in &cases {
+            assert!(resolves_inside(&web, rel), "{rel}");
+            let pinned = pin_inside(&web, rel).expect("pinned");
+            let pinned = ServeDir::with_backend(&web, PinnedEntry(Arc::new(pinned)))
+                .append_index_html_on_directories(false);
+            assert_eq!(
+                answer(pinned, method, rel, headers).await,
+                answer(plain(), method, rel, headers).await,
+                "{method} {rel} {headers:?}"
+            );
+        }
+        std::fs::remove_dir_all(&web).unwrap();
     }
 }
