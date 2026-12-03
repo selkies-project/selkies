@@ -310,7 +310,7 @@ cargo xtask licenses --write
 cargo-deny audits the shipped graph on its own (`cargo deny --exclude-dev check`):
 crate licenses against a permissive allow list plus MPL-2.0 (the GPL libx264 and
 x265 come in through codec-sys's features, which the inventory above gates);
-crates.io and pixelflux's pinned Smithay repository
+crates.io and the pinned commit of Selkies' smithay fork
 as the only sources; and the RustSec advisories, every one
 it ignores listed in `deny.toml` with the reason. pixelflux and pcmflux carry
 the same gate over their own graphs (pixelflux's

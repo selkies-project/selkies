@@ -48,7 +48,7 @@ jobs:
 
       - name: cargo-deny, the shipped (GPL) graph
         # deny.toml: the permissive allow list, and crates.io and the pinned
-        # Smithay repository as the only sources.
+        # commit of Selkies' smithay fork as the only sources.
         run: scripts/ci/cargo-deny.sh licenses bans sources
 
   advisories:

@@ -122,9 +122,10 @@ gpl = ["codec-sys/x264", "codec-sys/x265"]
 ## HEVC encoder of a build without `gpl`; the crate fails to compile with neither feature.
 openh264 = ["codec-sys/kvazaar"]
 
+# Selkies' fork: upstream 928d4a9b with the commits of its `selkies` branch on top.
 [dependencies.smithay]
-git = "https://github.com/Smithay/smithay"
-rev = "928d4a9b222b2adcd739a2c60caf3e8f304a45a5"
+git = "https://github.com/selkies-project/smithay"
+rev = "dc48932e2fd0170670d80cc2a89319cdaa317664"
 default-features = false
 features = [
     "backend_drm",
