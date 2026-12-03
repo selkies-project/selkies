@@ -235,7 +235,9 @@ a change that adds a route, a message verb, or a filesystem sink takes the step 
 - Paths. A path a request or message names reaches the filesystem only as a `files::confine::Confined` that a
   `FileRoot` made, and what a route serves, lists, removes, or records into is opened from it by descriptor
   (`FileRoot::pin`, `pin_parent`, `open_dir_fd`), never looked up by name again; a file response takes a `Pinned`,
-  never a path. The modules that handle requests deny raw path writes and program starts
+  never a path. A recording writes over no file: pixelflux creates each of its files new (`O_EXCL`) in the pinned
+  directory, at the first free name where the one asked for is taken (`Existing::Keep`), and reports the name it
+  took. The modules that handle requests deny raw path writes and program starts
   (`crates/selkies/clippy.toml`), and a program started there carries an `#[expect]` that says why. Adding a
   filesystem sink: take a `Pinned` or a directory descriptor, and test a name swapped between the check and the
   act through `files::confine::seam`, as `a_name_swapped_after_the_check_is_not_followed` does.

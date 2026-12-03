@@ -1201,6 +1201,56 @@ async fn a_recording_folder_swapped_after_the_check_is_not_followed() {
     std::fs::remove_dir_all(&outside).unwrap();
 }
 
+/// A recording onto a name already taken leaves that file as it was, whether or not the start
+/// goes on to fail: with uploads off, a recording named after a document empties nothing, and
+/// one named after an earlier take is made at the next free name. As in the test above,
+/// pixelflux refuses before it creates anything where no capture backend is set, so `DISPLAY`
+/// has to name one that does not answer: the start fails after its file is made.
+#[tokio::test]
+#[ignore = "needs DISPLAY set (any value): pixelflux's X11 recorder creates the file before it connects"]
+async fn a_recording_never_replaces_a_file_already_there() {
+    let root = scratch("selkies-recording-kept");
+    let config = super::FilesConfig {
+        file_manager_path: root.to_string_lossy().into_owned(),
+        uploads: false,
+        downloads: true,
+        ..super::FilesConfig::default()
+    };
+    let server = Arc::new(super::FilesState::new(config, super::Hooks::default()));
+    std::fs::write(root.join("notes.txt"), b"the user's notes").unwrap();
+    std::fs::write(root.join("take.mp4"), b"an earlier take").unwrap();
+    for name in ["notes.txt", "take.mp4"] {
+        let (status, _, body) = call(
+            &server,
+            Who::Controller,
+            Method::POST,
+            "/recording",
+            &[],
+            Body::from(format!("{{\"path\": \"{name}\"}}")),
+        )
+        .await;
+        assert_ne!(
+            status,
+            StatusCode::OK,
+            "{name}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.join("notes.txt")).unwrap(),
+        b"the user's notes"
+    );
+    assert_eq!(
+        std::fs::read(root.join("take.mp4")).unwrap(),
+        b"an earlier take"
+    );
+    assert!(
+        root.join("take-2.mp4").exists(),
+        "the start made its file at the next free name"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// The status and headers `ServeFile` answers for `path` itself, from a handler as the routes
 /// answer.
 async fn serve_file_on(

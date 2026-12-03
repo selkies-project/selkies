@@ -17,7 +17,10 @@
 //   trail; a screenshot is a PNG the size of the display, on the trail too
 //   with the role that took it. Over websockets the block also runs the
 //   view-only credential against every endpoint, and a recording across a
-//   resize of the desktop goes on in a second file at the new size.
+//   resize of the desktop goes on in a second file at the new size. A
+//   recording onto a name already taken leaves that file as it was and
+//   records to the next free name, which the start, its files, the stop, and
+//   the audit carry.
 // wayland: the same screenshot and recording against the Wayland backend;
 //   then a second display opened while a recording runs gets files of its
 //   own, the primary's picture resized mid-recording opens its next file at
@@ -26,7 +29,7 @@
 //   the start, a body's display records that one alone, and a display the
 //   compositor does not have is a 404 that leaves no file.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, openSync, readSync, closeSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, closeSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
@@ -391,6 +394,32 @@ async function resizeRound(res: Checks, label: string, page: Page): Promise<void
     await page.setViewportSize({ width: 1280, height: 720 });
 }
 
+/**
+ * A recording onto a name already taken: the file there is left as it was,
+ * and the recording goes by the next free name everywhere it is reported.
+ */
+async function takenNameRound(res: Checks, label: string, collector: Collector): Promise<void> {
+    const earlier = join(FILES_DIR, 'take.mp4');
+    const taken = join(FILES_DIR, 'take-2.mp4');
+    writeFileSync(earlier, 'an earlier take');
+    const startsBefore = (await collector.waitFor('recording.start', 0)).length;
+    const stopsBefore = (await collector.waitFor('recording.stop', 0)).length;
+    const [startStatus, started] = await api('POST', '/api/recording', { path: 'take.mp4' });
+    res.check(`${label}: a recording onto a name already taken starts under the next free name`,
+        startStatus === 200 && started?.path === taken, [startStatus, started?.path]);
+    await sleep(3000);
+    const [stopStatus, final] = await api('DELETE', '/api/recording');
+    const files = fileEntries(final);
+    res.check(`${label}: its files and its stop carry that name, and the file already there is as it was`,
+        stopStatus === 200 && final?.path === taken && files.length > 0 && files[0].path === taken && files[0].frames > 0
+        && readFileSync(earlier, 'utf8') === 'an earlier take',
+        [stopStatus, final?.path, files.map((f) => [basename(f.path), f.frames])]);
+    const start = (await collector.waitFor('recording.start', startsBefore + 1)).at(startsBefore);
+    const stop = (await collector.waitFor('recording.stop', stopsBefore + 1)).at(stopsBefore);
+    res.check(`${label}: the audit carries the name the recording took`,
+        start?.filename === taken && stop?.filename === taken, [start, stop?.filename]);
+}
+
 function freshFiles(): void {
     rmSync(FILES_DIR, { recursive: true, force: true });
     mkdirSync(FILES_DIR, { recursive: true });
@@ -429,6 +458,7 @@ async function transportBlock(res: Checks, host: Host, mode: string): Promise<vo
         res.check('an unknown session is not found', unknown === 404, unknown);
         await recordingRound(res, mode, collector, await host.rootSize());
         if (mode === 'websockets') await resizeRound(res, mode, owner);
+        await takenNameRound(res, mode, collector);
         await viewer.context().close();
         await owner.context().close();
     } finally {

@@ -11208,9 +11208,14 @@ pub fn start_recording(
 ///
 /// `dir` is the directory `path` names, as the caller opened it: every file of the recording
 /// is created there by its last component, `O_NOFOLLOW`, so a link swapped into `path` after
-/// the caller checked it cannot move a file elsewhere, and `path` stays the name the status
-/// reports. A directory the caller could not open is the failure creating the named file
-/// reports, in turn with the recorder's other refusals.
+/// the caller checked it cannot move a file elsewhere, and the status reports each by its name
+/// under `path`'s directory. A directory the caller could not open is the failure creating the
+/// named file reports, in turn with the recorder's other refusals.
+///
+/// No file already in `dir` is written over: every file of the recording is created new
+/// (`O_EXCL`), the first at `path` or, where that is taken, at the first free name of `-2`,
+/// `-3` before the extension, which the status reports as the recording's path and its next
+/// files are named after, a name taken meanwhile skipped too.
 pub fn start_recording_screens(
     dir: std::io::Result<std::os::fd::OwnedFd>,
     path: String,
@@ -11222,6 +11227,7 @@ pub fn start_recording_screens(
         Ok(fd) => crate::recorder::RecordDir::Held(Arc::new(fd)),
         Err(e) => crate::recorder::RecordDir::Unopened(Arc::new(e)),
     };
+    opts.existing = crate::recorder::Existing::Keep;
     if !audio_socket.is_empty() {
         opts.audio_socket = audio_socket.to_string();
     }

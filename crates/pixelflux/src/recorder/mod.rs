@@ -46,7 +46,10 @@
 //! the screen they show being recorded already. The first screen's files carry the audio.
 //! A caller that checked the named path hands over its directory as it opened it
 //! ([`RecordDir::Held`]), and every file is created there by name, `O_NOFOLLOW`, never by a
-//! path looked up again.
+//! path looked up again. The named file replaces a file of this user's alone already there, or,
+//! where the caller keeps what is there ([`Existing::Keep`]), is created new at the first free
+//! name of `-2`, `-3` before the extension, which the recording then goes by; every later file
+//! is created new, skipping names already taken.
 
 pub mod mp4;
 pub mod ogg;
@@ -130,6 +133,20 @@ pub struct RecordOptions {
     pub all_screens: bool,
     /// Where the files are created: by `path`, or in a directory the caller holds.
     pub dir: RecordDir,
+    /// What the named file does to a file already at `path`.
+    pub existing: Existing,
+}
+
+/// What a recording's named file does to a file already at its path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Existing {
+    /// Writes over it, when it is this user's file alone.
+    #[default]
+    Replace,
+    /// Leaves it as it is: the named file is created new at the first free name of `-2`, `-3`
+    /// before the extension, which the status reports as the recording's path and its next
+    /// files are named after.
+    Keep,
 }
 
 /// Where a recording's files are created.
@@ -235,6 +252,7 @@ impl RecordOptions {
             audio_socket: std::env::var("PIXELFLUX_RECORD_AUDIO").unwrap_or_default(),
             all_screens: false,
             dir: RecordDir::Path,
+            existing: Existing::Replace,
         }
     }
 
@@ -695,18 +713,13 @@ impl ScreenFiles {
         let (file, path, base_us) = match self.out.first.take() {
             Some(file) => (file, self.out.base.clone(), 0),
             None => {
-                let mut tries = 0;
-                loop {
-                    let path = file_name(&self.out.base, self.out.display, self.next);
-                    self.next += 1;
-                    match open_new_recording(&self.out.dir, &path) {
-                        Ok(file) => break (file, path, pts_us),
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1000 => {
-                            tries += 1;
-                        }
-                        Err(e) => return Err(format!("cannot create {path}: {e}")),
-                    }
-                }
+                let (file, path) = create_free(
+                    &self.out.dir,
+                    &self.out.base,
+                    self.out.display,
+                    &mut self.next,
+                )?;
+                (file, path, pts_us)
             }
         };
         self.next = self.next.max(2);
@@ -1193,7 +1206,9 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         }
         _ => None,
     };
-    let file = open_recording(&opts.dir, &opts.path)?;
+    let (file, path) = open_named(&opts.dir, &opts.path, opts.existing)?;
+    // From here on the recording goes by the name its file took.
+    let opts = RecordOptions { path, ..opts };
     let shared = RecShared::new();
     let (tx, rx) = sync_channel::<Tap>(QUEUE_CAP);
     let audio_source = if opts.audio_socket.is_empty() {
@@ -1638,10 +1653,32 @@ pub fn file_to_json(f: &RecordedFile) -> serde_json::Value {
 /// never written through a link someone else may have planted at a predictable name in a
 /// shared directory, nor into a file there that is another's, or has another name too.
 fn open_recording(dir: &RecordDir, path: &str) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let file = dir
         .create(path, false)
         .map_err(|e| format!("cannot create {path}: {e}"))?;
+    this_users_alone(file, path)
+}
+
+/// The named file as `existing` says ([`open_recording`] where it replaces), and the path it
+/// took: the named one, or where it keeps a file already there, the first free name after it.
+fn open_named(
+    dir: &RecordDir,
+    path: &str,
+    existing: Existing,
+) -> Result<(std::fs::File, String), String> {
+    match existing {
+        Existing::Replace => Ok((open_recording(dir, path)?, path.to_string())),
+        Existing::Keep => {
+            let (file, path) = create_free(dir, path, None, &mut 1)?;
+            Ok((this_users_alone(file, &path)?, path))
+        }
+    }
+}
+
+/// `file`, opened at `path`, made readable by its owner alone where it is this user's and has
+/// no other name.
+fn this_users_alone(file: std::fs::File, path: &str) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot inspect {path}: {e}"))?;
@@ -1657,6 +1694,27 @@ fn open_recording(dir: &RecordDir, path: &str) -> Result<std::fs::File, String> 
 /// already there nor through a link, readable by its owner alone.
 fn open_new_recording(dir: &RecordDir, path: &str) -> std::io::Result<std::fs::File> {
     dir.create(path, true)
+}
+
+/// Create the first of a screen's file names ([`file_name`]) from the `next`th on that is
+/// free, by [`open_new_recording`], a name already taken skipped: the file and its path, `next`
+/// moved past it.
+fn create_free(
+    dir: &RecordDir,
+    base: &str,
+    display: Option<u32>,
+    next: &mut u32,
+) -> Result<(std::fs::File, String), String> {
+    let mut tries = 0;
+    loop {
+        let path = file_name(base, display, *next);
+        *next += 1;
+        match open_new_recording(dir, &path) {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1000 => tries += 1,
+            Err(e) => return Err(format!("cannot create {path}: {e}")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1730,6 +1788,43 @@ mod tests {
                 std::io::Error::from_raw_os_error(libc::ENOENT)
             )
         );
+    }
+
+    /// A recording that keeps the files already there creates its named file new at the first
+    /// free name, never through a link nor into a file already there, readable by its owner
+    /// alone, by the path and in a held directory alike; the next files of a recording that
+    /// took `take-3.mp4` are named after it. A recording that replaces takes the named path.
+    #[test]
+    fn a_recording_that_keeps_files_takes_the_first_free_name() {
+        use std::os::unix::fs::PermissionsExt;
+        for form in ["path", "held"] {
+            let tmp = scratch(&format!("keep-{form}"));
+            let dir = tmp.path();
+            let dir_form = if form == "held" {
+                held(dir)
+            } else {
+                RecordDir::Path
+            };
+            let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(dir.join("take.mp4"), b"first").unwrap();
+            std::os::unix::fs::symlink(dir.join("gone.mp4"), dir.join("take-2.mp4")).unwrap();
+            let (_, path) = open_named(&dir_form, &p("take.mp4"), Existing::Keep).unwrap();
+            assert_eq!(path, p("take-3.mp4"), "{form}");
+            assert_eq!(std::fs::read(dir.join("take.mp4")).unwrap(), b"first");
+            assert!(
+                !dir.join("gone.mp4").exists(),
+                "{form}: no file through the link"
+            );
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{form}");
+            assert_eq!(file_name(&path, None, 2), p("take-3-2.mp4"));
+            assert_eq!(file_name(&path, Some(2), 1), p("take-3-display2.mp4"));
+            let (_, path) = open_named(&dir_form, &p("new.mp4"), Existing::Keep).unwrap();
+            assert_eq!(path, p("new.mp4"), "{form}: a free name is taken as it is");
+            let (_, path) = open_named(&dir_form, &p("take.mp4"), Existing::Replace).unwrap();
+            assert_eq!(path, p("take.mp4"), "{form}");
+            assert_eq!(std::fs::metadata(dir.join("take.mp4")).unwrap().len(), 0);
+        }
     }
 
     // x264 SPS NALs, as in the mp4 tests: 640x360, 1284x722, 1920x1080.

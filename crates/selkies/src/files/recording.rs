@@ -15,7 +15,11 @@
 //! found), and a display's next file opens when its picture changes size or its screen is
 //! destroyed and created again. pixelflux creates every one of them in the directory of the
 //! confined path, held by the descriptor [`FileRoot::pin_parent`] opened, so a link swapped
-//! into that path after the check moves no file out of the root. The audio track is
+//! into that path after the check moves no file out of the root. A recording never writes over
+//! a file: each of its files is created new (`O_EXCL`), and where the name is taken the
+//! recording goes by the first free one of `-2`, `-3` before the extension, the name its
+//! `path`, its `files`, and the `recording.start` audit event carry. A start refused after its
+//! file was made leaves that new file, empty, and every other as it was. The audio track is
 //! read from an Ogg Opus socket served by a pcmflux capture of the session's sink that runs for
 //! the recorder alone; unlike the live streams' captures it encodes silence rather than gating
 //! it, so the track spans the recording instead of stopping at every silence. A capture that
