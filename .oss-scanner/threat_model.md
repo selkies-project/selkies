@@ -155,7 +155,9 @@
 - Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard or
   another role); the parsers of remote bytes in `crates/selkies-rtc` (one packet must not stall a tokio worker or a
   task every client depends on); native decoder and FFI memory safety, RED bounds, Computer-Use token checks, and
-  peer-controlled sizes in pixelflux and pcmflux; the interposers' C code; file upload and download confinement.
+  peer-controlled sizes in pixelflux and pcmflux; the interposers' C code; file upload and download confinement:
+  the paths the file routes take (the file manager's, a recording's, a printed document's, a catalog icon's) resolve
+  through `FileRoot` (`files/confine.rs`) to a `Confined` path or a directory descriptor under their root.
 - In scope but lower: the web client (origin checks on `postMessage`, token handling), CI workflows and release
   scripts, and what the images download at build time outside a signed apt repository: the desktop image takes the
   proot-apps release checked against the digest GitHub records for it.

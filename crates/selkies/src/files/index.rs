@@ -28,7 +28,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_encode;
 
-use super::confine::{IndexItem, realpath, scan_directory};
+use super::confine::{IndexItem, scan_directory};
 use super::index_html::{FILE_INDEX_FOOTER, FILE_INDEX_HEADER};
 use super::transfer::{Download, QUOTE, serve_paced_download};
 use super::{FilesState, RequestAuth, text};
@@ -105,28 +105,20 @@ async fn serve_index(
         return text(StatusCode::FORBIDDEN, "Forbidden: downloads disabled");
     }
     let rel_path = path.trim_start_matches('/').to_string();
-    let Some(parts) = super::file_parts(&rel_path) else {
+    let (Some(parts), Some(resolved)) = (
+        super::file_parts(&rel_path),
+        state.root.resolve_file_path(&rel_path),
+    ) else {
         return text(
             StatusCode::FORBIDDEN,
             "Forbidden: Directory Traversal detected",
         );
     };
-    let mut joined = state.root.base().to_path_buf();
-    for part in &parts {
-        joined.push(part);
-    }
-    let resolved = realpath(&joined);
-    if !state.root.within(&resolved) {
-        return text(
-            StatusCode::FORBIDDEN,
-            "Forbidden: Directory Traversal detected",
-        );
-    }
-    let Ok(meta) = tokio::fs::metadata(&resolved).await else {
+    let Ok(meta) = tokio::fs::metadata(resolved.as_path()).await else {
         return text(StatusCode::NOT_FOUND, "Not Found");
     };
     if meta.is_file() {
-        let file = match tokio::fs::File::open(&resolved).await {
+        let file = match tokio::fs::File::open(resolved.as_path()).await {
             Ok(file) => file.into_std().await,
             Err(e) => {
                 return text(
@@ -140,15 +132,15 @@ async fn serve_index(
             }
         };
         let download = Download {
-            path: resolved.clone(),
             file,
             size: meta.len(),
             audit_name: parts.join("/"),
             download_name: resolved
+                .as_path()
                 .file_name()
                 .map(|n| std::os::unix::ffi::OsStrExt::as_bytes(n).to_vec())
                 .unwrap_or_default(),
-            allow_fallback: true,
+            fallback: Some(resolved),
         };
         return serve_paced_download(&state, &auth, request.method(), request.headers(), download)
             .await;
@@ -167,7 +159,7 @@ async fn serve_index(
         };
     }
     let root = state.root.clone();
-    let include_parent = resolved != *state.root.base();
+    let include_parent = resolved.as_path() != state.root.base();
     let scanned = {
         let resolved = resolved.clone();
         tokio::task::spawn_blocking(move || scan_directory(&resolved, include_parent, &root)).await

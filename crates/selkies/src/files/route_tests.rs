@@ -808,3 +808,177 @@ async fn a_screenshot_is_a_png_on_the_audit_trail() {
     assert_eq!(events[0].1["size_bytes"].as_u64(), Some(png.len() as u64));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Every route that takes a path, given one that leaves the root: absolute, by `..`, through a
+/// link out of the tree, and by `..` past a directory that does not exist yet, which the
+/// filesystem resolves differently once it does. Each is refused, or confined to a path
+/// under the root, and nothing outside it is written, served, or taken.
+#[tokio::test]
+async fn a_path_out_of_the_root_is_refused_or_confined_by_every_route() {
+    let root = scratch("selkies-escape");
+    let outside = scratch("selkies-escape-outside");
+    std::fs::write(outside.join("secret.txt"), b"OUTSIDE-SECRET").unwrap();
+    std::fs::write(outside.join("secret.pdf"), b"%PDF OUTSIDE-SECRET").unwrap();
+    let listing = |dir: &std::path::Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing(&outside);
+    let catalog = root.join("catalog");
+    std::fs::create_dir_all(catalog.join("img")).unwrap();
+    std::fs::write(catalog.join("metadata.yml"), "include: []\n").unwrap();
+    let server = {
+        let base = state(&root, Arc::new(Recorder::default()));
+        let config = super::FilesConfig {
+            apps_catalog: crate::settings::AppsCatalog::File(
+                catalog.join("metadata.yml").to_string_lossy().into_owned(),
+            ),
+            ..base.config().clone()
+        };
+        Arc::new(super::FilesState::new(config, super::Hooks::default()))
+    };
+    let spool = server.print_spool().clone();
+    std::fs::create_dir_all(&spool).unwrap();
+    symlink(&outside, root.join("away")).unwrap();
+    symlink(outside.join("secret.pdf"), spool.join("out.pdf")).unwrap();
+    symlink(outside.join("secret.txt"), catalog.join("img/out.svg")).unwrap();
+
+    let name = outside.file_name().unwrap().to_str().unwrap().to_string();
+    let absolute = outside.to_str().unwrap().to_string();
+    let up = format!("../{name}");
+    let enc = |s: &str| {
+        percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let leaked = |body: &[u8]| body.windows(14).any(|w| w == b"OUTSIDE-SECRET");
+
+    for (rel, how) in [
+        (format!("{absolute}/evil"), "absolute"),
+        (format!("{up}/evil"), "traversal"),
+        ("away/evil".to_string(), "a link out"),
+        (
+            format!("gone/../{up}/evil"),
+            "traversal past a missing directory",
+        ),
+    ] {
+        let (status, _, _) = call(
+            &server,
+            Who::Controller,
+            Method::POST,
+            "/upload",
+            &[("x-upload-path", &enc(&rel))],
+            Body::from("x"),
+        )
+        .await;
+        assert!(
+            status == StatusCode::BAD_REQUEST || root.join(rel.trim_start_matches('/')).is_file(),
+            "upload, {how}: refused or written under the root ({status})"
+        );
+        let body = format!(
+            "{{\"path\": {}}}",
+            serde_json::to_string(&format!("{rel}-dir")).unwrap()
+        );
+        let (status, _, _) = call(
+            &server,
+            Who::Controller,
+            Method::POST,
+            "/file-manager/mkdir",
+            &[("content-type", "application/json")],
+            Body::from(body),
+        )
+        .await;
+        assert!(
+            status == StatusCode::BAD_REQUEST
+                || root
+                    .join(format!("{}-dir", rel.trim_start_matches('/')))
+                    .is_dir(),
+            "mkdir, {how}: refused or made under the root ({status})"
+        );
+        let dir = rel.trim_end_matches("/evil");
+        let (status, _, body) = get(
+            &server,
+            Who::Controller,
+            &format!("/file-manager/browse?path={}", enc(dir)),
+            &[],
+        )
+        .await;
+        assert!(
+            !names(&json(&body)).iter().any(|n| n.starts_with("secret")),
+            "browse, {how}: the outside directory is not listed ({status})"
+        );
+        let (status, _, body) = get(
+            &server,
+            Who::Controller,
+            &format!("/file-manager/zip?path={}", enc(dir)),
+            &[],
+        )
+        .await;
+        assert!(
+            !leaked(&body),
+            "zip, {how}: nothing from outside is packed ({status})"
+        );
+        let (status, _, body) = get(
+            &server,
+            Who::Controller,
+            &format!("/files/{}", enc(&format!("{dir}/secret.txt"))),
+            &[],
+        )
+        .await;
+        assert!(
+            status != StatusCode::OK && !leaked(&body),
+            "files, {how}: nothing from outside is served ({status})"
+        );
+        let (status, _, body) = call(
+            &server,
+            Who::Controller,
+            Method::POST,
+            "/recording",
+            &[],
+            Body::from(format!(
+                "{{\"path\": {}}}",
+                serde_json::to_string(&format!("{rel}.mp4")).unwrap()
+            )),
+        )
+        .await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).into_owned()),
+            (
+                StatusCode::BAD_REQUEST,
+                "Recording path leaves the file-manager directory".into()
+            ),
+            "recording, {how}"
+        );
+    }
+    for name in [
+        enc(&format!("{absolute}/secret.pdf")),
+        enc(&format!("{up}/secret.pdf")),
+        "out.pdf".to_string(),
+    ] {
+        let (status, _, body) = get(&server, Who::Controller, &format!("/print/{name}"), &[]).await;
+        assert!(
+            status == StatusCode::NOT_FOUND && !leaked(&body),
+            "print: {name} is not served ({status})"
+        );
+        let (status, _, body) =
+            get(&server, Who::Controller, &format!("/apps/img/{name}"), &[]).await;
+        assert!(
+            status == StatusCode::NOT_FOUND && !leaked(&body),
+            "icon: {name} is not served ({status})"
+        );
+    }
+    let (status, _, body) = get(&server, Who::Controller, "/apps/img/out.svg", &[]).await;
+    assert!(
+        status == StatusCode::NOT_FOUND && !leaked(&body),
+        "icon: a link out of the image directory is not served ({status})"
+    );
+    assert_eq!(
+        listing(&outside),
+        before,
+        "nothing outside the root was written or taken"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
+}

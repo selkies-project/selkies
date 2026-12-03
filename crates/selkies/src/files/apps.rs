@@ -42,7 +42,7 @@ use serde_json::json;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use super::confine::realpath;
+use super::confine::{Confined, FileRoot, realpath};
 use super::{FilesState, text};
 use crate::settings::AppsCatalog;
 
@@ -131,22 +131,10 @@ fn images_dir(source: &AppsCatalog) -> Option<PathBuf> {
 /// The file behind one catalog icon, or `None` where there is none to serve: `name` is a file
 /// name the catalog gave, so a value that is not one (a path, a traversal, a NUL byte, a name
 /// resolving outside the image directory through a link) names nothing.
-pub fn icon_path(source: &AppsCatalog, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return None;
-    }
-    let images = realpath(&images_dir(source)?);
-    let path = realpath(&images.join(name));
-    let mut prefix = images.as_os_str().to_os_string();
-    prefix.push("/");
-    if !path
-        .as_os_str()
-        .as_encoded_bytes()
-        .starts_with(prefix.as_encoded_bytes())
-    {
-        return None;
-    }
-    if path.parent() != Some(images.as_path()) || !path.is_file() {
+pub fn icon_path(source: &AppsCatalog, name: &str) -> Option<Confined> {
+    let images = FileRoot::new(realpath(&images_dir(source)?));
+    let path = images.resolve_name(name)?;
+    if path.as_path().parent() != Some(images.base()) || !path.as_path().is_file() {
         return None;
     }
     Some(path)
@@ -238,7 +226,7 @@ pub async fn handle_icon(
     };
     let (parts, _) = request.into_parts();
     let served = Request::from_parts(parts, Body::empty());
-    match ServeFile::new(path).oneshot(served).await {
+    match ServeFile::new(path.as_path()).oneshot(served).await {
         Ok(response) => response.map(Body::new),
         Err(_) => text(StatusCode::NOT_FOUND, "No such icon"),
     }
@@ -287,7 +275,7 @@ mod tests {
             "metadata is the catalog, verbatim"
         );
         assert_eq!(
-            icon_path(&source, "firefox.svg"),
+            icon_path(&source, "firefox.svg").map(|p| p.as_path().to_path_buf()),
             Some(folder.join("metadata/img/firefox.svg"))
         );
         assert_eq!(icon_path(&source, "missing.svg"), None);
@@ -335,7 +323,7 @@ mod tests {
         let source = AppsCatalog::File(root.join("custom.yml").to_str().unwrap().to_string());
         assert_eq!(catalog_text(&source).as_deref(), Some(METADATA));
         assert_eq!(
-            icon_path(&source, "firefox.svg"),
+            icon_path(&source, "firefox.svg").map(|p| p.as_path().to_path_buf()),
             Some(root.join("img/firefox.svg"))
         );
         assert_eq!(icon_path(&source, "../custom.yml"), None);

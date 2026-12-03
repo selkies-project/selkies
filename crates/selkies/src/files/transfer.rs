@@ -36,6 +36,7 @@ use tokio::io::AsyncReadExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
+use super::confine::Confined;
 use super::pacing::{
     TRANSFER_MIN_GAUGED_BYTES, TransferPacer, UplinkGauge, gauged_chunk_size, pace_gauged,
 };
@@ -88,8 +89,10 @@ pub fn attachment_disposition(name: &[u8]) -> (String, HeaderValue) {
 
 /// A file to hand to the page.
 pub struct Download {
-    /// The file on disk, for the plain file response.
-    pub path: std::path::PathBuf,
+    /// The file on disk the plain file response serves a request the paced stream cannot
+    /// answer; `None` for a file that exists only for the length of the transfer, where such a
+    /// request is refused with 405.
+    pub fallback: Option<Confined>,
     /// The file already open, for the paced stream.
     pub file: std::fs::File,
     pub size: u64,
@@ -97,14 +100,10 @@ pub struct Download {
     pub audit_name: String,
     /// The name the attachment is offered under, as the filesystem spells it.
     pub download_name: Vec<u8>,
-    /// Whether a request the paced stream cannot answer may go to the plain file response;
-    /// `false` for a file that exists only for the length of the transfer, where such a
-    /// request is refused with 405.
-    pub allow_fallback: bool,
 }
 
 /// Stream `download` to the page as an attachment with the download pacing, or answer with
-/// the plain audited file response when nothing is paced and `allow_fallback` allows it.
+/// the plain audited file response when nothing is paced and there is a `fallback`.
 pub async fn serve_paced_download(
     state: &Arc<FilesState>,
     auth: &RequestAuth,
@@ -122,16 +121,16 @@ pub async fn serve_paced_download(
     } else {
         None
     };
-    let paced = (cap.is_some() || gauge.is_some() || !download.allow_fallback)
+    let paced = (cap.is_some() || gauge.is_some() || download.fallback.is_none())
         && method == Method::GET
         && !headers.contains_key(header::RANGE)
         && !is_conditional(headers);
     if !paced {
-        if !download.allow_fallback {
+        let Some(path) = &download.fallback else {
             return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response();
-        }
+        };
         let serve = FileServe {
-            path: &download.path,
+            path,
             served_name: &download.audit_name,
             event: "file.download",
             remove: false,
@@ -243,7 +242,7 @@ impl Drop for Streaming {
 /// A file the plain file response serves (`audited_file_response`).
 pub struct FileServe<'a> {
     /// The file on disk.
-    pub path: &'a Path,
+    pub path: &'a Confined,
     /// The name the audit trail records.
     pub served_name: &'a str,
     /// The audit event: `file.download`, or `print.document`.
@@ -271,10 +270,10 @@ pub async fn audited_file_response(
     let Ok(request) = builder.body(Body::empty()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let response = match ServeFile::new(serve.path).oneshot(request).await {
+    let response = match ServeFile::new(serve.path.as_path()).oneshot(request).await {
         Ok(response) => response,
         Err(e) => {
-            log::warn!(target: "server", "Serving {} failed: {e}", serve.path.display());
+            log::warn!(target: "server", "Serving {} failed: {e}", serve.path.as_path().display());
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
@@ -295,7 +294,7 @@ pub async fn audited_file_response(
             json!({"filename": serve.served_name, "size_bytes": size, "partial": status == StatusCode::PARTIAL_CONTENT}),
         );
         if serve.remove && status == StatusCode::OK {
-            let _ = std::fs::remove_file(serve.path);
+            let _ = serve.path.remove_file();
         }
     }
     response

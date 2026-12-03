@@ -33,7 +33,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as Json, json};
 
-use super::confine::realpath;
+use super::confine::{Confined, FileRoot};
 use super::{FilesState, RequestAuth, body_bytes, query_param, text};
 
 /// The display name a recorded screen goes by, the screenshot query's: `primary` for the
@@ -84,25 +84,16 @@ pub fn status_json(s: &pixelflux::recorder::RecordingStatus) -> Json {
 }
 
 /// Where a requested recording name writes, or `None` when it leaves the file-manager
-/// directory. The name is a path relative to that directory: an absolute path, a traversal
-/// segment, and a symlinked parent pointing outside are all refused, since the session token
-/// that reaches this endpoint carries no authority over the rest of the filesystem.
-pub fn recording_target(root: &Path, name: &str) -> Option<PathBuf> {
+/// directory. The name is a path relative to that directory: an absolute path, a traversal,
+/// a symlinked parent pointing outside, and the directory itself are all refused, since the
+/// session token that reaches this endpoint carries no authority over the rest of the
+/// filesystem.
+pub fn recording_target(root: &FileRoot, name: &str) -> Option<Confined> {
     if Path::new(name).is_absolute() {
         return None;
     }
-    let base = realpath(root);
-    let target = realpath(&base.join(name));
-    let mut prefix = base.into_os_string();
-    prefix.push("/");
-    if !target
-        .as_os_str()
-        .as_encoded_bytes()
-        .starts_with(prefix.as_encoded_bytes())
-    {
-        return None;
-    }
-    Some(target)
+    let target = root.resolve_file_path(name)?;
+    (!root.at_file_root(target.as_path())).then_some(target)
 }
 
 /// `GET /api/recording`: the recording in progress or last finished.
@@ -155,7 +146,7 @@ pub async fn handle_recording_start(
     } else {
         requested
     };
-    let Some(target) = recording_target(state.root.base(), &name) else {
+    let Some(target) = recording_target(&state.root, &name) else {
         log::warn!(target: "server", "Refused a recording outside the file-manager directory: {name:?}");
         return text(
             StatusCode::BAD_REQUEST,
@@ -166,7 +157,7 @@ pub async fn handle_recording_start(
         return refused("a recording is already active");
     }
     let audio_socket = start_recording_audio(&state).await;
-    let path = target.to_string_lossy().into_owned();
+    let path = target.as_path().to_string_lossy().into_owned();
     let started = {
         let (path, socket) = (path.clone(), audio_socket.clone());
         tokio::task::spawn_blocking(move || {
@@ -361,31 +352,27 @@ mod tests {
 
     #[test]
     fn a_recording_stays_under_the_file_manager_directory() {
-        let root = super::super::testing::scratch("selkies-recording");
+        let base = super::super::testing::scratch("selkies-recording");
+        let root = FileRoot::new(base.clone());
+        let target = |name: &str| recording_target(&root, name).map(|t| t.as_path().to_path_buf());
+        assert_eq!(target("/etc/passwd"), None, "an absolute path is refused");
+        assert_eq!(target("../out.mp4"), None, "a traversal is refused");
+        assert_eq!(target("take.mp4"), Some(base.join("take.mp4")));
+        assert_eq!(target("sub/take.mp4"), Some(base.join("sub/take.mp4")));
+        for name in ["", ".", "sub/.."] {
+            assert_eq!(target(name), None, "the directory itself: {name:?}");
+        }
+        std::os::unix::fs::symlink(base.parent().unwrap(), base.join("away")).unwrap();
         assert_eq!(
-            recording_target(&root, "/etc/passwd"),
-            None,
-            "an absolute path is refused"
-        );
-        assert_eq!(
-            recording_target(&root, "../out.mp4"),
-            None,
-            "a traversal is refused"
-        );
-        assert_eq!(
-            recording_target(&root, "take.mp4"),
-            Some(root.join("take.mp4"))
-        );
-        assert_eq!(
-            recording_target(&root, "sub/take.mp4"),
-            Some(root.join("sub/take.mp4"))
-        );
-        std::os::unix::fs::symlink(root.parent().unwrap(), root.join("away")).unwrap();
-        assert_eq!(
-            recording_target(&root, "away/take.mp4"),
+            target("away/take.mp4"),
             None,
             "a symlinked parent pointing outside"
         );
-        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            target("gone/../../take.mp4"),
+            None,
+            "a traversal past a directory that does not exist yet, which would lead out once it does"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

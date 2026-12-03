@@ -43,6 +43,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use nix::unistd::AccessFlags;
 
+use super::confine::FileRoot;
 use super::transfer::{FileServe, audited_file_response};
 use super::{FilesState, RequestAuth, text};
 
@@ -341,18 +342,15 @@ pub async fn handle_print_document(
             "View-only credentials cannot take printed documents",
         );
     }
-    let Some(name) = document_name(&name) else {
+    let Some(full) = document_name(&name)
+        .and_then(|name| FileRoot::new(state.print_spool.clone()).resolve_name(name))
+        .filter(|full| full.as_path().is_file())
+    else {
         return text(StatusCode::NOT_FOUND, "No such document");
     };
-    let full = state.print_spool.join(name);
-    let mut prefix = state.print_spool.as_os_str().to_os_string();
-    prefix.push("/");
-    if !full.as_os_str().as_bytes().starts_with(prefix.as_bytes()) || !full.is_file() {
-        return text(StatusCode::NOT_FOUND, "No such document");
-    }
     let serve = FileServe {
         path: &full,
-        served_name: name,
+        served_name: &name,
         event: "print.document",
         remove: true,
         extra: vec![(

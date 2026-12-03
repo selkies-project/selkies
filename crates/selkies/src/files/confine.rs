@@ -4,19 +4,20 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Confinement of every file-manager path to its root: the string check and the descriptor
-//! act.
+//! Confinement of every path a request names to its root: the string check, the confined path
+//! it yields, and the descriptor act.
 //!
 //! [`FileRoot::resolve_file_path`] is the check a static path analyzer follows: a canonicalize-
 //! then-prefix comparison that refuses traversal, a leaf symlink out of the tree, and a sibling
-//! whose name merely extends the root's. The routes that act rather than list do not act on that
-//! string: [`FileRoot::open_dir_fd`] walks the components through directory descriptors, opening
-//! each relative to the one before and verifying where it landed from the descriptor itself
-//! (`/proc/self/fd`, the kernel's own record of the object, which a name swapped after the open
-//! cannot change), and the act is named through the held descriptor, so a symlink planted between
-//! the check and the act cannot steer it outside the root, the one case the string check cannot
-//! see. An in-tree symlink stays what it always was, a link the manager follows the way the
-//! resolved path did.
+//! whose name merely extends the root's. What it resolves to is a [`Confined`], which nothing else
+//! makes, so a route acts on a path a request names through the check or not at all. The routes
+//! that create, list, and pack do not act on that path either: [`FileRoot::open_dir_fd`] walks the
+//! components through directory descriptors, opening each relative to the one before and verifying
+//! where it landed from the descriptor itself (`/proc/self/fd`, the kernel's own record of the
+//! object, which a name swapped after the open cannot change), and the act is named through the
+//! held descriptor, so a symlink planted between the check and the act cannot steer it outside the
+//! root, the one case the string check cannot see. An in-tree symlink stays what it always was, a
+//! link the manager follows the way the resolved path did.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -130,7 +131,25 @@ pub fn fd_path(fd: &OwnedFd) -> io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
 
-/// The file-manager root and the confinement of every path named under it.
+/// A canonical path at or under a [`FileRoot`], as its confinement resolved a request's path.
+/// The confinement alone makes one, so what takes it cannot be handed a path no root checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confined(PathBuf);
+
+impl Confined {
+    /// The path.
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Remove the file.
+    pub fn remove_file(&self) -> io::Result<()> {
+        std::fs::remove_file(&self.0)
+    }
+}
+
+/// A root directory and the confinement of every path named under it: the file manager, the
+/// print spool, the apps catalog's icons.
 #[derive(Clone, Debug)]
 pub struct FileRoot {
     base: PathBuf,
@@ -163,30 +182,40 @@ impl FileRoot {
         candidate.starts_with(&prefix)
     }
 
-    /// Resolve a root-relative path to a filesystem path at or under the root, or `None` when
-    /// it escapes. An empty path resolves to the root itself, which browse may name and mkdir
-    /// refuses through [`FileRoot::at_file_root`].
+    /// Resolve a root-relative path to its canonical path at or under the root, or `None` when
+    /// it escapes. An empty path resolves to the root itself, which browse may name and the
+    /// routes that act refuse.
     ///
     /// The confinement is the canonicalize-then-prefix comparison the static path checker
     /// recognizes: the parent of the leaf is canonicalized, and both it and the canonical leaf
-    /// must sit at or under the root. The routes that act rather than list do not act on the
-    /// returned string: they open the directory through [`FileRoot::open_dir_fd`] and
-    /// [`FileRoot::open_resolved_fd`], whose descriptor holds the object this check validated.
-    pub fn resolve_file_path(&self, rel: &str) -> Option<PathBuf> {
+    /// must sit at or under the root. The file manager's routes that create, list, and pack
+    /// act on a descriptor instead: they open the directory through [`FileRoot::open_dir_fd`]
+    /// and [`FileRoot::open_resolved_fd`], whose descriptor holds the object this check
+    /// validated.
+    pub fn resolve_file_path(&self, rel: &str) -> Option<Confined> {
         let parts = file_parts(rel)?;
         let Some((leaf, dirs)) = parts.split_last() else {
-            return Some(self.base.clone());
+            return Some(Confined(self.base.clone()));
         };
         let mut parent = self.base.clone();
         for dir in dirs {
             parent.push(dir);
         }
         let parent = realpath(&parent);
-        let full = parent.join(leaf);
-        if !self.within(&parent) || !self.within(&realpath(&full)) {
+        let resolved = realpath(&parent.join(leaf));
+        if !self.within(&parent) || !self.within(&resolved) {
             return None;
         }
-        Some(full)
+        Some(Confined(resolved))
+    }
+
+    /// [`FileRoot::resolve_file_path`] for a name directly in the root: `None` for anything
+    /// that is not one name component as written.
+    pub fn resolve_name(&self, name: &str) -> Option<Confined> {
+        if file_parts(name)? != [name] {
+            return None;
+        }
+        self.resolve_file_path(name)
     }
 
     /// Open the directory `parts` names under the root as a descriptor, descending one
@@ -320,7 +349,7 @@ pub struct IndexItem {
 /// One directory's entries as the file index renders them, directories first then by
 /// lowercase name, with the parent row first where `include_parent`.
 pub fn scan_directory(
-    path: &Path,
+    path: &Confined,
     include_parent: bool,
     root: &FileRoot,
 ) -> io::Result<Vec<IndexItem>> {
@@ -334,7 +363,7 @@ pub fn scan_directory(
         });
     }
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(path)? {
+    for entry in std::fs::read_dir(path.as_path())? {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -531,13 +560,39 @@ mod tests {
         assert_eq!(root.resolve_file_path("a\x00b"), None);
         assert_eq!(
             root.resolve_file_path(""),
-            Some(base.clone()),
+            Some(Confined(base.clone())),
             "an empty path is the root itself"
         );
         assert_eq!(
             root.resolve_file_path("sub dir/plain.bin"),
-            Some(base.join("sub dir/plain.bin"))
+            Some(Confined(base.join("sub dir/plain.bin")))
         );
+        symlink("sub dir/plain.bin", base.join("in-link")).unwrap();
+        assert_eq!(
+            root.resolve_file_path("in-link"),
+            Some(Confined(base.join("sub dir/plain.bin"))),
+            "an in-tree link resolves to what it names"
+        );
+        assert_eq!(
+            root.resolve_file_path("gone/../../x"),
+            None,
+            "a traversal past a directory that does not exist yet"
+        );
+        assert_eq!(
+            root.resolve_name("in-link"),
+            Some(Confined(base.join("sub dir/plain.bin")))
+        );
+        for name in [
+            "",
+            ".",
+            "..",
+            "sub dir/plain.bin",
+            "/in-link",
+            "in-link\\",
+            "a\x00b",
+        ] {
+            assert_eq!(root.resolve_name(name), None, "not one name: {name:?}");
+        }
 
         let sibling = base
             .parent()
@@ -569,7 +624,7 @@ mod tests {
         let slash = FileRoot::new(PathBuf::from("/"));
         assert_eq!(
             slash.resolve_file_path("tmp"),
-            Some(PathBuf::from("/tmp")),
+            Some(Confined(PathBuf::from("/tmp"))),
             "a root of /"
         );
         let fd = slash.open_dir_fd(&parts(&["tmp"]), false).unwrap();

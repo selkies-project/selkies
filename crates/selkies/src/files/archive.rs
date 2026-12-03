@@ -341,17 +341,16 @@ pub async fn handle_zip(State(state): State<Arc<FilesState>>, request: Request) 
         return text(StatusCode::FORBIDDEN, "Forbidden origin");
     }
     let rel = query_param(request.uri(), "path").unwrap_or_default();
-    match state.root.resolve_file_path(&rel) {
-        Some(target) if !state.root.at_file_root(&target) => {}
+    let parts = match super::file_parts(&rel) {
+        Some(parts) if !parts.is_empty() && state.root.resolve_file_path(&rel).is_some() => parts,
         _ => return json_error(StatusCode::NOT_FOUND, "not found"),
-    }
+    };
     if request.method() != Method::GET
         || request.headers().contains_key(header::RANGE)
         || is_conditional(request.headers())
     {
         return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response();
     }
-    let parts = super::file_parts(&rel).unwrap_or_default();
     let Ok(_permit) = state.archive_pool.clone().acquire_owned().await else {
         return json_error(StatusCode::NOT_FOUND, "not found");
     };
@@ -378,12 +377,11 @@ pub async fn handle_zip(State(state): State<Arc<FilesState>>, request: Request) 
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     let name = parts.last().cloned().unwrap_or_default();
     let download = Download {
-        path: PathBuf::new(),
+        fallback: None,
         file,
         size,
         audit_name: rel,
         download_name: format!("{name}.zip").into_bytes(),
-        allow_fallback: false,
     };
     serve_paced_download(&state, &auth, request.method(), request.headers(), download).await
 }

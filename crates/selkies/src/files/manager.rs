@@ -116,12 +116,10 @@ pub async fn handle_mkdir(State(state): State<Arc<FilesState>>, request: Request
         }
         _ => return json_error(StatusCode::BAD_REQUEST, "invalid path"),
     };
-    let target = match state.root.resolve_file_path(&rel) {
-        Some(target) if !state.root.at_file_root(&target) => target,
+    let parts = match super::file_parts(&rel) {
+        Some(parts) if !parts.is_empty() && state.root.resolve_file_path(&rel).is_some() => parts,
         _ => return json_error(StatusCode::BAD_REQUEST, "invalid path"),
     };
-    drop(target);
-    let parts = super::file_parts(&rel).unwrap_or_default();
     let root = state.root.clone();
     let made = tokio::task::spawn_blocking(move || -> Result<(), WalkError> {
         let Some((leaf, dirs)) = parts.split_last() else {
