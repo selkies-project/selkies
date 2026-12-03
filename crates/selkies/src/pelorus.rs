@@ -522,4 +522,84 @@ mod tests {
         assert_eq!(window["focused"], json!(true));
         assert_eq!(json["outputs"][0]["rect"], json!([0, 0, 1920, 1080]));
     }
+
+    /// The router's answer to a controller's `method path`, as status and JSON body.
+    async fn as_controller(method: &str, path: &str) -> (u16, Json) {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(crate::http::auth::principal_for_tests(
+                crate::core::Role::Controller,
+            ));
+        let response = routes().into_router().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(Json::Null))
+    }
+
+    fn tool_names(body: &Json) -> Vec<String> {
+        body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Locked, every model write is refused; with commands off, no `shell` is offered.
+    #[tokio::test]
+    async fn a_locked_session_refuses_model_writes_and_offers_no_shell_without_commands() {
+        if crate::http::testing::rerun_alone(
+            "pelorus::tests::a_locked_session_refuses_model_writes_and_offers_no_shell_without_commands",
+        ) {
+            return;
+        }
+        crate::settings::install(crate::http::testing::parse_settings(
+            &["--pelorus=true|locked"],
+            &[],
+        ));
+        assert!(configs::locked());
+        for (method, path) in [
+            ("POST", "/api/pelorus/models"),
+            ("POST", "/api/pelorus/models/names"),
+            ("PUT", "/api/pelorus/models/any"),
+            ("DELETE", "/api/pelorus/models/any"),
+        ] {
+            assert_eq!(as_controller(method, path).await.0, 403, "{method} {path}");
+        }
+        let (status, body) = as_controller("GET", "/api/pelorus/tools").await;
+        let names = tool_names(&body);
+        assert!(
+            status == 200 && !names.is_empty() && !names.iter().any(|n| n == "shell"),
+            "{status} {names:?}"
+        );
+    }
+
+    /// With commands on, `shell` is offered.
+    #[tokio::test]
+    async fn the_shell_tool_is_offered_where_commands_are_enabled() {
+        if crate::http::testing::rerun_alone(
+            "pelorus::tests::the_shell_tool_is_offered_where_commands_are_enabled",
+        ) {
+            return;
+        }
+        crate::settings::install(crate::http::testing::parse_settings(
+            &["--pelorus=true", "--command-enabled=true"],
+            &[],
+        ));
+        let (status, body) = as_controller("GET", "/api/pelorus/tools").await;
+        let names = tool_names(&body);
+        assert!(
+            status == 200 && names.iter().any(|n| n == "shell"),
+            "{status} {names:?}"
+        );
+    }
 }
