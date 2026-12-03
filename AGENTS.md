@@ -207,6 +207,32 @@ its tools prescribe). An advisory that no release of a library fixes, once the c
 listed with that mitigation in `scripts/ci/snyk-mitigated.json` on a maintainer's word, and the entry goes with the
 advisory or the library.
 
+## Security invariants
+
+Each of these holds by construction, and a test or lint fails when code steps outside it. A change keeps both.
+
+- A route enters the server only through `http::access::Routes`, which names its `Access` where it is registered.
+  The gate reads which credentials a path takes from those declarations, never from its prefix. Every route runs
+  behind a check of the gate's `Principal` against its declaration. A request that presents no credential is
+  anonymous, never a controller. A route declared short of a controller's joins `BELOW_CONTROLLER` in
+  `http/route_tests.rs` with why that is enough. A route set `server::run` or `http::build` mounts joins
+  `declared_routes` there, which the generated test of every route, credential and mode reads.
+- A handler that acts for a controller takes `http::auth::Grant`, which only `http::auth` makes. No handler reads a
+  missing role as no limit.
+- Every input message's verb is in `input::authority::VERBS` with the least role that may send it. An unknown verb
+  is refused. Both transports and the dispatcher admit each message through that table. The viewer's and the
+  collaborator's sets are pinned by `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's
+  call.
+- A path a request names reaches the filesystem only as a `files::confine::Confined` that a `FileRoot` made. The
+  modules that handle requests deny raw path writes and program starts (`crates/selkies/clippy.toml`). A program
+  started there carries an `#[expect]` that says why.
+- The server refuses to start where it would serve an unsafe setup: a login nobody chose a password for
+  (`http::require_configured_credentials`).
+- A security report is fixed by class. Fix the instance, hunt its variants across the selkies-project repositories,
+  and add the check that would have caught it: a proof type at the sink, a default-deny declaration, a generated
+  test, or a lint. The report's proof of concept stays as a test. Each remediation item the reporter lists is done,
+  or answered with why not.
+
 ## Landing a change
 
 A change is ready when four questions have answers, and the commit or pull request gives them to the reviewer:
