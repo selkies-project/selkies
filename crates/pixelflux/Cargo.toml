@@ -92,6 +92,7 @@ features = ["cuda"]
 # .github/workflows/codspeed.yaml, which installs the cargo-codspeed of the same version) and by
 # Criterion under `cargo bench`.
 criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
+tempfile = "3"
 
 [[bench]]
 name = "encode"

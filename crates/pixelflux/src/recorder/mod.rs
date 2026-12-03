@@ -1678,9 +1678,10 @@ mod tests {
     fn a_recording_opens_only_into_a_file_of_this_users_alone() {
         use std::os::unix::fs::PermissionsExt;
         for form in ["path", "held"] {
-            let dir = scratch(&format!("open-{form}"));
+            let tmp = scratch(&format!("open-{form}"));
+            let dir = tmp.path();
             let dir_form = if form == "held" {
-                held(&dir)
+                held(dir)
             } else {
                 RecordDir::Path
             };
@@ -1719,7 +1720,6 @@ mod tests {
                 "{form}"
             );
             assert_eq!(mode("next.mp4"), 0o600, "{form}");
-            std::fs::remove_dir_all(&dir).unwrap();
         }
         let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
         let unopened = RecordDir::Unopened(Arc::new(missing));
@@ -1758,11 +1758,12 @@ mod tests {
         v
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("pf-record-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        dir
+    /// A new directory of this test's own, removed with what it holds when dropped.
+    fn scratch(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("pf-record-{name}-"))
+            .tempdir()
+            .unwrap()
     }
 
     /// A keyframe at `sps` and `frames - 1` predicted frames, 10 ms apart from `*pts`.
@@ -1835,7 +1836,8 @@ mod tests {
     /// its own timeline at its first frame, and takes the audio from there on.
     #[test]
     fn a_new_picture_size_opens_the_next_file() {
-        let dir = scratch("resize");
+        let tmp = scratch("resize");
+        let dir = tmp.path();
         std::fs::write(dir.join("take-2.mp4"), b"keep").unwrap();
         let (shared, files) = record(&dir.join("take.mp4"), None, Duration::ZERO, |tx| {
             let mut pts = 0;
@@ -1880,14 +1882,14 @@ mod tests {
             assert_eq!(&head[4..8], b"ftyp", "{}", f.path);
             assert_eq!(head.len() as u64, f.bytes, "{}", f.path);
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Sizes a drag passes through get no file: only the one it rests at does, and a size that
     /// comes back to the file's own before settling opens none.
     #[test]
     fn a_drag_through_sizes_settles_into_one_file() {
-        let dir = scratch("drag");
+        let tmp = scratch("drag");
+        let dir = tmp.path();
         let settle = Duration::from_millis(300);
         let (_, files) = record(&dir.join("take.mp4"), None, settle, |tx| {
             let mut pts = 0;
@@ -1906,13 +1908,13 @@ mod tests {
             .map(|f| (f.width, f.height, f.frames))
             .collect();
         assert_eq!(sizes, [(640, 360, 6), (1920, 1080, 5)]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A screen destroyed and created again at the same size goes on in a new file.
     #[test]
     fn a_screen_created_again_gets_a_new_file() {
-        let dir = scratch("recreate");
+        let tmp = scratch("recreate");
+        let dir = tmp.path();
         let (shared, files) = record(&dir.join("take.mp4"), Some(2), Duration::ZERO, |tx| {
             let mut pts = 0;
             feed(tx, SPS_640X360, 3, &mut pts, 0);
@@ -1935,20 +1937,19 @@ mod tests {
                 ("take-display2-2.mp4".into(), 3)
             ]
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A screen that sends nothing recordable leaves no file and no error; the first screen
     /// that does is the recording's error, its named file removed.
     #[test]
     fn only_the_first_screen_must_record_something() {
-        let dir = scratch("empty");
+        let tmp = scratch("empty");
+        let dir = tmp.path();
         let (shared, files) = record(&dir.join("take.mp4"), Some(2), Duration::ZERO, |_| {});
         assert!(files.is_empty() && shared.error.lock().unwrap().is_none());
         let (shared, files) = record(&dir.join("take.mp4"), None, Duration::ZERO, |_| {});
         assert!(files.is_empty() && shared.error.lock().unwrap().is_some());
         assert!(!dir.join("take.mp4").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every file of a recording in a held directory is created there, and an empty first file
@@ -1957,12 +1958,13 @@ mod tests {
     /// named path.
     #[test]
     fn a_held_directory_keeps_its_files_when_its_name_is_swapped() {
-        let dir = scratch("held");
-        let outside = scratch("held-outside");
+        let tmp = scratch("held");
+        let (dir, outside) = (tmp.path().join("held"), tmp.path().join("outside"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("empty.mp4"), b"not the recorder's").unwrap();
         let form = held(&dir);
         let moved = dir.with_extension("moved");
-        let _ = std::fs::remove_dir_all(&moved);
         std::fs::rename(&dir, &moved).unwrap();
         std::os::unix::fs::symlink(&outside, &dir).unwrap();
 
@@ -2011,16 +2013,14 @@ mod tests {
             std::fs::read(outside.join("empty.mp4")).unwrap(),
             b"not the recorder's"
         );
-        std::fs::remove_file(&dir).unwrap();
-        std::fs::remove_dir_all(&moved).unwrap();
-        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     /// Recording every screen: the first screen's frames go to its own writer, another screen
     /// gets a writer of its own on its first frame, and a view of a screen gets none.
     #[test]
     fn every_screen_routes_to_a_writer_of_its_own() {
-        let dir = scratch("route");
+        let tmp = scratch("route");
+        let dir = tmp.path();
         let base = dir.join("take.mp4").to_string_lossy().into_owned();
         let shared = RecShared::new();
         let (tx, rx) = sync_channel::<Tap>(QUEUE_CAP);
@@ -2077,7 +2077,6 @@ mod tests {
             [(0, base.clone(), 4), (7, file_name(&base, Some(7), 1), 4)]
         );
         output_destroyed(9_101);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn ogg_page(granule: u64, packets: &[&[u8]]) -> Vec<u8> {
