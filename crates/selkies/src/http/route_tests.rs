@@ -3966,9 +3966,59 @@ async fn every_declared_route_answers_every_credential_as_declared() {
     );
 }
 
-/// A controller's route the gate would once pass without a credential, one outside `/api/` in
-/// secure mode with Basic off as Pelorus's API was, takes a controller's token: the gate reads
-/// its declaration, and the route's own check holds it where no gate runs.
+/// Every route `declared_routes` holds short of a controller's, and why that is enough. A
+/// route added or declared below a controller's fails
+/// `every_route_below_a_controllers_access_is_listed` until it is reviewed and listed here.
+const BELOW_CONTROLLER: &[(&str, &str)] = &[
+    ("GET /api/status Open", "liveness"),
+    ("GET /api/health Open", "liveness"),
+    ("GET /api/session Viewer", "the mode the page shows"),
+    ("POST /api/tokens Master", "the operator's token table"),
+    ("GET /api/sessions Viewer", "the pages the dashboards list"),
+    ("GET /api/turn Viewer", "the relay pages connect through"),
+    ("GET /api/metrics Viewer", "counters, read only"),
+    ("GET /api/apps/metadata.yml Viewer", "the page's catalog"),
+    ("GET /api/apps/img/{name} Viewer", "the catalog's icons"),
+    ("GET /api/recording Viewer", "the recorder's state"),
+    ("GET /api/screenshot Viewer", "what the stream shows"),
+    ("GET /api/websockets Socket", "checks its own token"),
+    ("GET /api/websockets/ Socket", "checks its own token"),
+    ("GET /api/ws Socket", "checks its own token"),
+    ("GET /api/webrtc/signaling Socket", "checks its own token"),
+    ("GET /api/webrtc/signaling/ Socket", "checks its own token"),
+    ("* /api/computer-use ComputerUse", "its own token"),
+    ("* /computer-use ComputerUse", "its own token"),
+    ("* /record_start ComputerUse", "its own token"),
+    ("* /record_stop ComputerUse", "its own token"),
+    ("* /record_status ComputerUse", "its own token"),
+];
+
+#[test]
+fn every_route_below_a_controllers_access_is_listed() {
+    let config = HttpConfig {
+        enable_metrics_http: true,
+        computer_use_token: cu().into(),
+        ..secure_config()
+    };
+    let mut declared: Vec<String> = declared_routes(&config)
+        .into_iter()
+        .filter(|d| !matches!(d.access, Access::Controller(_)))
+        .map(|d| {
+            let method = d.method.as_ref().map_or("*", |m| m.as_str());
+            format!("{method} {} {:?}", d.path, d.access)
+        })
+        .collect();
+    let mut listed: Vec<String> = BELOW_CONTROLLER
+        .iter()
+        .map(|(route, _)| route.to_string())
+        .collect();
+    declared.sort();
+    listed.sort();
+    assert_eq!(declared, listed);
+}
+
+/// A controller's route outside `/api/` takes a controller's token in secure mode with Basic
+/// off: the gate reads its declaration, and the route's own check holds it where no gate runs.
 #[tokio::test]
 async fn a_controllers_route_outside_the_api_takes_a_controllers_credential() {
     use tower::ServiceExt;
