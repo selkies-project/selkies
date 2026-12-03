@@ -59,6 +59,7 @@ pub use socket::{
 pub use wire::{
     ClientType, HELLO_MAX_BYTES, Hello, HelloMetadata, IceBody, IceMessage, MAX_PAGE_SIZE, SdpBody,
     SdpMessage, ServerLine, SessionStart, hello_page_size, parse_hello, parse_server_line,
+    valid_display_id,
 };
 
 #[cfg(test)]

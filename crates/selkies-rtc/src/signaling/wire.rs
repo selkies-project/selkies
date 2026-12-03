@@ -124,9 +124,10 @@ impl Refusal {
     }
 }
 
-/// What a hello's display id may be: `primary` and `displayN` within it. It names storm keys
-/// and travels as one field of the space-separated SESSION_START line.
-fn valid_display_id(id: &str) -> bool {
+/// What a display id a client names may be, on either transport: `primary` and `displayN`
+/// within it. It names storm keys, travels as one field of the space-separated SESSION_START
+/// line, and becomes an argument of the display tools.
+pub fn valid_display_id(id: &str) -> bool {
     (1..=32).contains(&id.len())
         && id
             .bytes()

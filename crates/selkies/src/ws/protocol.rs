@@ -188,8 +188,9 @@ fn json_number(value: Option<&Json>, key: &str) -> Result<Option<f64>, SettingsP
 }
 
 impl ClientSettings {
-    /// Parse one payload; absent keys stay `None`, `displayId` defaults to `primary`, a
-    /// float where an int belongs truncates rather than failing the whole payload.
+    /// Parse one payload; absent keys stay `None`, `displayId` defaults to `primary` and is
+    /// refused where WebRTC's hello would refuse it, a float where an int belongs truncates
+    /// rather than failing the whole payload.
     pub fn parse(payload: &str) -> Result<ClientSettings, SettingsParseError> {
         let data: Json =
             serde_json::from_str(payload).map_err(|e| SettingsParseError::Json(e.to_string()))?;
@@ -251,9 +252,11 @@ impl ClientSettings {
             use_paint_over_quality: get_bool("use_paint_over_quality"),
             scaling_dpi: get_int("scaling_dpi")?,
             enable_binary_clipboard: get_bool("enable_binary_clipboard"),
-            display_id: get_str("displayId")
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| "primary".into()),
+            display_id: match get_str("displayId").filter(|d| !d.is_empty()) {
+                None => "primary".into(),
+                Some(id) if selkies_rtc::signaling::valid_display_id(&id) => id,
+                Some(_) => return Err(SettingsParseError::Value("Invalid displayId".into())),
+            },
             display_position: get_str("displayPosition"),
             display_scale: get_number("displayScale")?,
             rate_control_mode: get_str("rate_control_mode"),
@@ -398,6 +401,20 @@ mod tests {
         assert_eq!(parsed.cc_start_kbps, Some(json!("3000")));
         assert_eq!(parsed.audio_redundancy, Some(true));
         assert_eq!(ClientSettings::parse("{}").unwrap().display_id, "primary");
+        for refused in ["display 2", "a;b", "../x", "a/b", &"d".repeat(33)] {
+            let payload = json!({ "displayId": refused }).to_string();
+            assert!(
+                matches!(
+                    ClientSettings::parse(&payload),
+                    Err(SettingsParseError::Value(_))
+                ),
+                "{refused:?}"
+            );
+        }
+        for taken in ["primary", "display2", "display_3-b", &"d".repeat(32)] {
+            let payload = json!({ "displayId": taken }).to_string();
+            assert_eq!(ClientSettings::parse(&payload).unwrap().display_id, taken);
+        }
         assert_eq!(
             ClientSettings::parse(r#"{"picked": "encoder"}"#)
                 .unwrap()

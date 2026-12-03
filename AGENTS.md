@@ -228,9 +228,10 @@ a change that adds a route, a message verb, or a filesystem sink takes the step 
   `every_declared_route_answers_every_credential_as_declared` sends every route every credential in every mode.
 - Messages. Every input message's verb is in `input::authority::VERBS` with the least role that may send it, an
   unknown verb is refused, and both transports and the dispatcher admit each message through that one table, so a
-  transport that misses its own check still meets it. The viewer's and the collaborator's sets are pinned by
-  `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's call. Adding a verb: give it an
-  entry, which `every_dispatched_verb_has_an_entry` asks for.
+  transport that misses its own check still meets it. A value both transports take from a client is held to one
+  rule both call, as a display id is to `selkies_rtc::signaling::valid_display_id`. The viewer's and the
+  collaborator's sets are pinned by `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's
+  call. Adding a verb: give it an entry, which `every_dispatched_verb_has_an_entry` asks for.
 - Paths. A path a request or message names reaches the filesystem only as a `files::confine::Confined` that a
   `FileRoot` made, and what a route serves, lists, removes, or records into is opened from it by descriptor
   (`FileRoot::pin`, `pin_parent`, `open_dir_fd`), never looked up by name again; a file response takes a `Pinned`,
