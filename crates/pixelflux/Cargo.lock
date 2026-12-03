@@ -1423,6 +1423,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smithay",
+ "tempfile",
  "turbojpeg",
  "va-sys",
  "wayland-backend",
