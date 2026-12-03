@@ -1934,6 +1934,7 @@ export class Input {
     _momentaryChordMods!: Set<number>;
     _momentaryChordModsTimer!: ReturnType<typeof setTimeout> | null;
     _chordKeySent!: boolean;
+    _chordKeyCodes!: Set<string>;
     _lastTextInputCommit!: { data: string; at: number } | null;
     keyboardInputAssist!: HTMLInputElement | null;
     _assistTyped!: string;
@@ -2151,6 +2152,8 @@ export class Input {
         this._momentaryChordModsTimer = null;
         /** Whether the last keydown sent a key under a chord modifier, so the text echo that may follow it is a duplicate (`_chordEchoPending`). */
         this._chordKeySent = false;
+        /** Held non-modifier key codes pressed as chords, so a shortcut modifier's release can clean up keyups the OS or browser swallowed. */
+        this._chordKeyCodes = new Set();
         /** Last textInput commit, so a compositionend carrying the same text right after stays clear-only (Blink chains both). */
         this._lastTextInputCommit = null;
         this.keyboardInputAssist = elementByTag('keyboard-input-assist', 'input');
@@ -2456,11 +2459,12 @@ export class Input {
             }
             finalKeysymToSend = this._keyDownList[code];
             delete this._keyDownList[code];
+            this._chordKeyCodes.delete(code);
         }
         
         this.send((down ? "kd," : "ku,") + finalKeysymToSend);
         if (down) {
-            this._noteChordKey(finalKeysymToSend);
+            this._noteChordKey(finalKeysymToSend, code);
             this._startKeyHeartbeat();
         } else if (Object.keys(this._keyDownList).length === 0) {
             this._stopKeyHeartbeat();
@@ -2500,8 +2504,10 @@ export class Input {
     }
 
     /** Records that a non-modifier key went out under a held or momentary chord modifier, for `_chordEchoPending`. */
-    _noteChordKey(keysym: number): void {
-        if (!_isChordModifierKeysym(keysym) && this._chordModifierHeld()) this._chordKeySent = true;
+    _noteChordKey(keysym: number, code?: string): void {
+        if (_isChordModifierKeysym(keysym) || !this._chordModifierHeld()) return;
+        this._chordKeySent = true;
+        if (code && code in this._keyDownList) this._chordKeyCodes.add(code);
     }
 
     /**
@@ -2601,7 +2607,7 @@ export class Input {
         if (this.isComposing || event.isComposing || event.keyCode === 229 ||
             event.key === 'Process') return;
         if (!_altPositionHeld(event)) this._altKeysymByCode.clear();
-        for (const code in this._keyDownList) {
+        for (const code of Object.keys(this._keyDownList)) {
             const keysym = this._keyDownList[code];
             const byCode = MODIFIER_STATE_BY_CODE[code];
             const byKeysym = MODIFIER_STATE_BY_KEYSYM[keysym];
@@ -2618,7 +2624,9 @@ export class Input {
      */
     _releaseLostKey(code: string): void {
         this._sendKeyEvent(this._keyDownList[code], code, false);
-        if (browser.isMac() && MODIFIER_STATE_BY_CODE[code] === 'Meta') this._releaseUnderCommand();
+        const modState = MODIFIER_STATE_BY_CODE[code];
+        if (browser.isMac() && modState === 'Meta') this._releaseUnderCommand();
+        else if (modState && modState !== 'Shift') this._releaseStuckChordKeys();
     }
 
     /**
@@ -2631,6 +2639,24 @@ export class Input {
         for (const code of Object.keys(this._keyDownList)) {
             if (MODIFIER_STATE_BY_CODE[code]) continue;
             console.log(`macOS: Force-releasing stuck key: ${code}`);
+            this._sendKeyEvent(this._keyDownList[code], code, false);
+        }
+    }
+
+    /**
+     * Releases non-modifier keys that were pressed as shortcuts while a
+     * modifier was held, whose keyups the OS or browser can swallow (Alt+key
+     * on Windows/Linux, a WM-intercepted shortcut, a menu activation). Only
+     * chord-pressed keys are released so a legitimately held key is spared.
+     */
+    _releaseStuckChordKeys(): void {
+        for (const code of Array.from(this._chordKeyCodes)) {
+            if (!(code in this._keyDownList)) {
+                this._chordKeyCodes.delete(code);
+                continue;
+            }
+            if (MODIFIER_STATE_BY_CODE[code]) continue;
+            console.log(`Input: Force-releasing stuck chord key: ${code}`);
             this._sendKeyEvent(this._keyDownList[code], code, false);
         }
     }
@@ -2649,6 +2675,7 @@ export class Input {
         }
         this._keyDownList = {};
         this._altKeysymByCode.clear();
+        this._chordKeyCodes.clear();
     }
 
     /**
@@ -3028,6 +3055,8 @@ export class Input {
         this._altKeysymByCode.delete(code);
         const keysym = this._keyDownList[code];
         this._sendKeyEvent(keysym, code, false);
+        const modState = MODIFIER_STATE_BY_CODE[code];
+        if (modState && modState !== 'Shift') this._releaseStuckChordKeys();
 
         if (browser.isWindows() && ((code === 'ShiftLeft') || (code === 'ShiftRight'))) {
             if ('ShiftRight' in this._keyDownList) {
