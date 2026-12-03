@@ -39,10 +39,9 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
-use tower::ServiceExt;
-use tower_http::services::ServeFile;
 
-use super::confine::{Confined, FileRoot, realpath};
+use super::confine::{FileRoot, Pinned, realpath};
+use super::transfer::serve_pinned;
 use super::{FilesState, text};
 use crate::settings::AppsCatalog;
 
@@ -128,16 +127,17 @@ fn images_dir(source: &AppsCatalog) -> Option<PathBuf> {
     }
 }
 
-/// The file behind one catalog icon, or `None` where there is none to serve: `name` is a file
-/// name the catalog gave, so a value that is not one (a path, a traversal, a NUL byte, a name
-/// resolving outside the image directory through a link) names nothing.
-pub fn icon_path(source: &AppsCatalog, name: &str) -> Option<Confined> {
+/// The file behind one catalog icon, pinned by descriptor, or `None` where there is none to
+/// serve: `name` is a file name the catalog gave, so a value that is not one (a path, a
+/// traversal, a NUL byte, a name resolving outside the image directory through a link) names
+/// nothing.
+pub fn icon_path(source: &AppsCatalog, name: &str) -> Option<Pinned> {
     let images = FileRoot::new(realpath(&images_dir(source)?));
     let path = images.resolve_name(name)?;
-    if path.as_path().parent() != Some(images.base()) || !path.as_path().is_file() {
+    if path.as_path().parent() != Some(images.base()) {
         return None;
     }
-    Some(path)
+    images.pin(&path).ok().filter(Pinned::is_file)
 }
 
 /// One application a catalog lists as installable.
@@ -225,11 +225,7 @@ pub async fn handle_icon(
         return text(StatusCode::NOT_FOUND, "No such icon");
     };
     let (parts, _) = request.into_parts();
-    let served = Request::from_parts(parts, Body::empty());
-    match ServeFile::new(path.as_path()).oneshot(served).await {
-        Ok(response) => response.map(Body::new),
-        Err(_) => text(StatusCode::NOT_FOUND, "No such icon"),
-    }
+    serve_pinned(&path, Request::from_parts(parts, Body::empty())).await
 }
 
 #[cfg(test)]
@@ -278,7 +274,8 @@ mod tests {
             icon_path(&source, "firefox.svg").map(|p| p.as_path().to_path_buf()),
             Some(folder.join("metadata/img/firefox.svg"))
         );
-        assert_eq!(icon_path(&source, "missing.svg"), None);
+        let icon = |name: &str| icon_path(&source, name).map(|p| p.as_path().to_path_buf());
+        assert_eq!(icon("missing.svg"), None);
         for name in [
             "../metadata.yml",
             "..",
@@ -286,11 +283,11 @@ mod tests {
             "",
             "firefox.svg\0.png",
         ] {
-            assert_eq!(icon_path(&source, name), None, "not a file name: {name:?}");
+            assert_eq!(icon(name), None, "not a file name: {name:?}");
         }
         symlink(folder.join("SHALAYER"), folder.join("metadata/img/out.svg")).unwrap();
         assert_eq!(
-            icon_path(&source, "out.svg"),
+            icon("out.svg"),
             None,
             "a link leading out of the image directory"
         );
@@ -326,7 +323,7 @@ mod tests {
             icon_path(&source, "firefox.svg").map(|p| p.as_path().to_path_buf()),
             Some(root.join("img/firefox.svg"))
         );
-        assert_eq!(icon_path(&source, "../custom.yml"), None);
+        assert!(icon_path(&source, "../custom.yml").is_none());
         let missing = AppsCatalog::File(root.join("absent.yml").to_str().unwrap().to_string());
         assert_eq!(catalog_text(&missing), None);
         for none in [
@@ -334,7 +331,7 @@ mod tests {
             AppsCatalog::Remote("https://example.com/metadata.yml".into()),
         ] {
             assert_eq!(catalog_text(&none), None, "{none:?}");
-            assert_eq!(icon_path(&none, "firefox.svg"), None, "{none:?}");
+            assert!(icon_path(&none, "firefox.svg").is_none(), "{none:?}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

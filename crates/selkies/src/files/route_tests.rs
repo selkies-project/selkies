@@ -998,3 +998,366 @@ async fn a_path_out_of_the_root_is_refused_or_confined_by_every_route() {
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&outside).unwrap();
 }
+
+/// Arm a swap of `at` for a link to `to` right after the next check resolves `at`, the instant a
+/// concurrent writer races for; what `at` named moves aside first.
+fn swap_after_check(at: &std::path::Path, to: &std::path::Path) {
+    let (at, to) = (at.to_path_buf(), to.to_path_buf());
+    super::confine::seam::arm(&at.clone(), move || {
+        let mut aside = at.clone().into_os_string();
+        aside.push(".moved");
+        std::fs::rename(&at, &aside).unwrap();
+        symlink(&to, &at).unwrap();
+    });
+}
+
+/// A state for `root` whose catalog is `root/catalog/metadata.yml`, its transfers capped at
+/// `limit_mbps` (0 for none), auditing into `recorder`.
+fn with_catalog(
+    root: &std::path::Path,
+    limit_mbps: f64,
+    recorder: Arc<Recorder>,
+) -> Arc<super::FilesState> {
+    let catalog = root.join("catalog");
+    std::fs::create_dir_all(catalog.join("img")).unwrap();
+    std::fs::write(catalog.join("metadata.yml"), "include: []\n").unwrap();
+    let base = state(root, recorder.clone());
+    let config = super::FilesConfig {
+        apps_catalog: crate::settings::AppsCatalog::File(
+            catalog.join("metadata.yml").to_string_lossy().into_owned(),
+        ),
+        file_transfer_limit_mbps: limit_mbps,
+        ..base.config().clone()
+    };
+    Arc::new(super::FilesState::new(
+        config,
+        super::Hooks {
+            audit: Some(recorder),
+            ..super::Hooks::default()
+        },
+    ))
+}
+
+/// A name swapped for a link out of the root between a route's check and its act: the file
+/// download (paced, and the plain file response a `Range`, a `HEAD`, or an uncapped transfer
+/// gets), the index listing, a printed document, and a catalog icon act on what the check
+/// resolved or on nothing, never on what the link leads to.
+#[tokio::test]
+async fn a_name_swapped_after_the_check_is_not_followed() {
+    let root = scratch("selkies-swap");
+    let outside = scratch("selkies-swap-outside");
+    std::fs::write(outside.join("secret.txt"), b"OUTSIDE-SECRET").unwrap();
+    std::fs::create_dir_all(outside.join("listed")).unwrap();
+    std::fs::write(outside.join("listed/OUTSIDE-SECRET.txt"), b"x").unwrap();
+    let leaked = |body: &[u8]| body.windows(14).any(|w| w == b"OUTSIDE-SECRET");
+    let recorder = Arc::new(Recorder::default());
+    let uncapped = with_catalog(&root, 0.0, recorder.clone());
+    let capped = with_catalog(&root, 1000.0, recorder.clone());
+    let secret = outside.join("secret.txt");
+    let mut followed = Vec::new();
+
+    let downloads = [
+        (&uncapped, Method::GET, None, "a plain GET"),
+        (
+            &uncapped,
+            Method::GET,
+            Some(("range", "bytes=0-")),
+            "a Range",
+        ),
+        (&uncapped, Method::HEAD, None, "a HEAD"),
+        (&capped, Method::GET, None, "a paced GET"),
+    ];
+    for (n, (server, method, header, how)) in downloads.into_iter().enumerate() {
+        let name = format!("doc-{n}.txt");
+        std::fs::write(root.join(&name), b"inside").unwrap();
+        swap_after_check(&root.join(&name), &secret);
+        let headers: Vec<_> = header.into_iter().collect();
+        let (status, response, body) = call(
+            server,
+            Who::Controller,
+            method.clone(),
+            &format!("/files/{name}"),
+            &headers,
+            Body::empty(),
+        )
+        .await;
+        let answer = if method == Method::HEAD {
+            &b""[..]
+        } else {
+            b"Not Found"
+        };
+        if (status, body.as_slice()) != (StatusCode::NOT_FOUND, answer) {
+            followed.push(format!(
+                "files, {how}: {status}, {:?} bytes, leaked: {}",
+                response.get("content-length"),
+                leaked(&body)
+            ));
+        }
+    }
+
+    std::fs::create_dir_all(root.join("folder")).unwrap();
+    std::fs::write(root.join("folder/inside.txt"), b"x").unwrap();
+    swap_after_check(&root.join("folder"), &outside.join("listed"));
+    let (status, _, body) = get(&uncapped, Who::Controller, "/files/folder/", &[]).await;
+    if status != StatusCode::NOT_FOUND || leaked(&body) {
+        followed.push(format!(
+            "files, a listing: {status}, leaked: {}",
+            leaked(&body)
+        ));
+    }
+
+    let spool = uncapped.print_spool().clone();
+    std::fs::create_dir_all(&spool).unwrap();
+    std::fs::write(spool.join("doc.pdf"), b"%PDF inside").unwrap();
+    swap_after_check(&spool.join("doc.pdf"), &secret);
+    let (status, _, body) = get(&uncapped, Who::Controller, "/print/doc.pdf", &[]).await;
+    if status != StatusCode::NOT_FOUND || leaked(&body) {
+        followed.push(format!("print: {status}, leaked: {}", leaked(&body)));
+    }
+
+    let img = root.join("catalog/img");
+    std::fs::write(img.join("icon.svg"), b"<svg/>").unwrap();
+    swap_after_check(&img.join("icon.svg"), &secret);
+    let (status, _, body) = get(&uncapped, Who::Controller, "/apps/img/icon.svg", &[]).await;
+    if status != StatusCode::NOT_FOUND || leaked(&body) {
+        followed.push(format!("icon: {status}, leaked: {}", leaked(&body)));
+    }
+
+    assert_eq!(
+        followed,
+        Vec::<String>::new(),
+        "each route refuses the link swapped in"
+    );
+    assert_eq!(
+        recorder.events.lock().clone(),
+        Vec::new(),
+        "nothing was handed out"
+    );
+    assert_eq!(std::fs::read(&secret).unwrap(), b"OUTSIDE-SECRET");
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
+}
+
+/// The status and headers `ServeFile` answers for `path` itself, from a handler as the routes
+/// answer.
+async fn serve_file_on(
+    path: &std::path::Path,
+    method: Method,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap) {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder().method(method).uri("/");
+    for (k, v) in headers {
+        request = request.header(*k, *v);
+    }
+    let path = path.to_path_buf();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+        let served = tower_http::services::ServeFile::new(&path).oneshot(request);
+        served.await.unwrap().map(Body::new)
+    });
+    let response = app
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    (response.status(), response.headers().clone())
+}
+
+/// The download, print, and icon routes answer as the file response on the resolved path does:
+/// a type whose name has capitals, a `HEAD`, a `Range`, one past the end, and the conditionals
+/// carry its status and headers. An in-tree link downloads under its target's name with the
+/// request's on the audit trail, paced or not, and a printed document linked to another in the
+/// spool takes that one. A file that cannot be read, a folder that can be searched but not
+/// read, a FIFO, and a dangling link get the answers they get by path.
+#[tokio::test]
+async fn downloads_answer_as_the_file_response_on_the_resolved_path() {
+    let root = scratch("selkies-parity");
+    let recorder = Arc::new(Recorder::default());
+    let uncapped = with_catalog(&root, 0.0, recorder.clone());
+    let capped = with_catalog(&root, 1000.0, recorder.clone());
+    let doc: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(root.join("macro.docm"), &doc).unwrap();
+    std::fs::write(root.join("catalog/img/macro.docm"), &doc).unwrap();
+
+    let (_, first) = serve_file_on(&root.join("macro.docm"), Method::GET, &[]).await;
+    let etag = first.get("etag").unwrap().to_str().unwrap().to_string();
+    let modified = first
+        .get("last-modified")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let cases: Vec<(Method, Vec<(&str, &str)>)> = vec![
+        (Method::GET, vec![]),
+        (Method::HEAD, vec![]),
+        (Method::GET, vec![("range", "bytes=2-5")]),
+        (Method::GET, vec![("range", "bytes=999999-")]),
+        (Method::GET, vec![("if-none-match", &etag)]),
+        (Method::GET, vec![("if-modified-since", &modified)]),
+        (
+            Method::GET,
+            vec![("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT")],
+        ),
+    ];
+    for (method, headers) in &cases {
+        let expected = serve_file_on(&root.join("macro.docm"), method.clone(), headers).await;
+        let (status, mut got, _) = call(
+            &uncapped,
+            Who::Controller,
+            method.clone(),
+            "/files/macro.docm",
+            headers,
+            Body::empty(),
+        )
+        .await;
+        got.remove("content-disposition");
+        assert_eq!((status, got), expected, "files: {method} {headers:?}");
+        let (status, got, _) = call(
+            &uncapped,
+            Who::Controller,
+            method.clone(),
+            "/apps/img/macro.docm",
+            headers,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!((status, got), expected, "icon: {method} {headers:?}");
+    }
+    let (_, headers, _) = get(&uncapped, Who::Controller, "/files/macro.docm", &[]).await;
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "application/vnd.ms-word.document.macroEnabled.12"
+    );
+
+    std::fs::create_dir_all(root.join("real")).unwrap();
+    std::fs::write(root.join("real/plain.txt"), b"payload").unwrap();
+    symlink("real/plain.txt", root.join("link.txt")).unwrap();
+    for server in [&uncapped, &capped] {
+        let (status, headers, body) = get(server, Who::Controller, "/files/link.txt", &[]).await;
+        assert_eq!((status, body.as_slice()), (StatusCode::OK, &b"payload"[..]));
+        assert!(
+            headers
+                .get("content-disposition")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("attachment; filename=\"plain.txt\""),
+            "an in-tree link is offered under its target's name"
+        );
+        assert_eq!(
+            recorder.events.lock().last().cloned(),
+            Some((
+                "file.download".to_string(),
+                serde_json::json!({"filename": "link.txt", "size_bytes": 7, "partial": false})
+            ))
+        );
+    }
+
+    let spool = uncapped.print_spool().clone();
+    std::fs::create_dir_all(&spool).unwrap();
+    std::fs::write(spool.join("b.pdf"), b"%PDF target").unwrap();
+    symlink("b.pdf", spool.join("a.pdf")).unwrap();
+    let (status, _, body) = get(&uncapped, Who::Controller, "/print/a.pdf", &[]).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::OK, &b"%PDF target"[..])
+    );
+    assert_eq!(
+        recorder.events.lock().last().cloned(),
+        Some((
+            "print.document".to_string(),
+            serde_json::json!({"filename": "a.pdf", "size_bytes": 11, "partial": false})
+        ))
+    );
+    assert!(
+        !spool.join("b.pdf").exists() && spool.join("a.pdf").is_symlink(),
+        "the document the link resolved to is the one taken"
+    );
+
+    symlink("nowhere", root.join("dangling")).unwrap();
+    let (status, _, body) = get(&uncapped, Who::Controller, "/files/dangling", &[]).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::NOT_FOUND, &b"Not Found"[..])
+    );
+    nix::unistd::mkfifo(
+        &root.join("pipe"),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap();
+    let (status, _, _) = get(&uncapped, Who::Controller, "/files/pipe", &[]).await;
+    assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+    let (status, _, body) = get(&uncapped, Who::Controller, "/files/pipe/", &[]).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::INTERNAL_SERVER_ERROR, &b"Not a directory"[..])
+    );
+
+    if !nix::unistd::geteuid().is_root() {
+        let mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        std::fs::write(root.join("locked.txt"), b"locked").unwrap();
+        mode(&root.join("locked.txt"), 0o000);
+        for (method, answer) in [(Method::GET, &b"Not Found"[..]), (Method::HEAD, b"")] {
+            let (status, _, body) = call(
+                &uncapped,
+                Who::Controller,
+                method.clone(),
+                "/files/locked.txt",
+                &[],
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(
+                (status, body.as_slice()),
+                (StatusCode::FORBIDDEN, answer),
+                "files: {method} of a file that cannot be read"
+            );
+        }
+        std::fs::write(spool.join("locked.pdf"), b"%PDF locked").unwrap();
+        mode(&spool.join("locked.pdf"), 0o000);
+        std::fs::write(root.join("catalog/img/locked.svg"), b"<svg/>").unwrap();
+        mode(&root.join("catalog/img/locked.svg"), 0o000);
+        for uri in ["/print/locked.pdf", "/apps/img/locked.svg"] {
+            let (status, _, _) = call(
+                &uncapped,
+                Who::Controller,
+                Method::HEAD,
+                uri,
+                &[],
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{uri}: HEAD reads no bytes");
+            let (status, _, body) = get(&uncapped, Who::Controller, uri, &[]).await;
+            assert_eq!(
+                (status, body.as_slice()),
+                (StatusCode::NOT_FOUND, &b""[..]),
+                "{uri}: GET of a file that cannot be read"
+            );
+        }
+        assert!(spool.join("locked.pdf").exists());
+        std::fs::create_dir_all(root.join("search-only")).unwrap();
+        std::fs::write(root.join("search-only/inner.txt"), b"inner").unwrap();
+        mode(&root.join("search-only"), 0o311);
+        let (status, _, body) = get(
+            &uncapped,
+            Who::Controller,
+            "/files/search-only/inner.txt",
+            &[],
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::OK, &b"inner"[..]),
+            "a folder that can be searched but not read"
+        );
+        let (status, _, body) = get(&uncapped, Who::Controller, "/files/search-only/", &[]).await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (StatusCode::FORBIDDEN, &b"Permission Denied"[..])
+        );
+        mode(&root.join("search-only"), 0o755);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}

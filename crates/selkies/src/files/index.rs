@@ -12,7 +12,9 @@
 //! relative links resolve one level down. The index exists solely to download files, so the
 //! listing itself is gated behind the same `download` permission as the bytes, and view-only
 //! credentials are refused both. Path validation rejects any traversal before touching the
-//! filesystem and re-checks the resolved path against the root.
+//! filesystem and re-checks the resolved path against the root, and what is served or listed is
+//! the entry that path named, pinned by descriptor ([`FileRoot::pin`](super::FileRoot::pin)), not
+//! whatever its name leads to by the time the bytes are read.
 //!
 //! The listing carries a parent row below the root and never at it: the dashboard's iframe
 //! navigates by the listing's own anchors, and at the root a parent row is an escape hatch out
@@ -111,11 +113,15 @@ async fn serve_index(
             "Forbidden: Directory Traversal detected",
         );
     };
-    let Ok(meta) = tokio::fs::metadata(resolved.as_path()).await else {
+    let pinned = {
+        let root = state.root.clone();
+        tokio::task::spawn_blocking(move || root.pin(&resolved)).await
+    };
+    let Ok(Ok(pinned)) = pinned else {
         return text(StatusCode::NOT_FOUND, "Not Found");
     };
-    if meta.is_file() {
-        let file = match tokio::fs::File::open(resolved.as_path()).await {
+    if pinned.is_file() {
+        let file = match tokio::fs::File::open(pinned.proc_path()).await {
             Ok(file) => file.into_std().await,
             Err(e) => {
                 return text(
@@ -130,14 +136,14 @@ async fn serve_index(
         };
         let download = Download {
             file,
-            size: meta.len(),
+            size: pinned.size(),
             audit_name: parts.join("/"),
-            download_name: resolved
+            download_name: pinned
                 .as_path()
                 .file_name()
                 .map(|n| std::os::unix::ffi::OsStrExt::as_bytes(n).to_vec())
                 .unwrap_or_default(),
-            fallback: Some(resolved),
+            fallback: Some(pinned),
         };
         return serve_paced_download(&state, &auth, request.method(), request.headers(), download)
             .await;
@@ -156,11 +162,9 @@ async fn serve_index(
         };
     }
     let root = state.root.clone();
-    let include_parent = resolved.as_path() != state.root.base();
-    let scanned = {
-        let resolved = resolved.clone();
-        tokio::task::spawn_blocking(move || scan_directory(&resolved, include_parent, &root)).await
-    };
+    let include_parent = pinned.as_path() != state.root.base();
+    let scanned =
+        tokio::task::spawn_blocking(move || scan_directory(&pinned, include_parent, &root)).await;
     let items = match scanned {
         Ok(Ok(items)) => items,
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {

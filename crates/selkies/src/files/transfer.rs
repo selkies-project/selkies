@@ -36,7 +36,7 @@ use tokio::io::AsyncReadExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use super::confine::Confined;
+use super::confine::Pinned;
 use super::pacing::{
     TRANSFER_MIN_GAUGED_BYTES, TransferPacer, UplinkGauge, gauged_chunk_size, pace_gauged,
 };
@@ -92,7 +92,7 @@ pub struct Download {
     /// The file on disk the plain file response serves a request the paced stream cannot
     /// answer; `None` for a file that exists only for the length of the transfer, where such a
     /// request is refused with 405.
-    pub fallback: Option<Confined>,
+    pub fallback: Option<Pinned>,
     /// The file already open, for the paced stream.
     pub file: std::fs::File,
     pub size: u64,
@@ -242,7 +242,7 @@ impl Drop for Streaming {
 /// A file the plain file response serves (`audited_file_response`).
 pub struct FileServe<'a> {
     /// The file on disk.
-    pub path: &'a Confined,
+    pub path: &'a Pinned,
     /// The name the audit trail records.
     pub served_name: &'a str,
     /// The audit event: `file.download`, or `print.document`.
@@ -251,6 +251,24 @@ pub struct FileServe<'a> {
     pub remove: bool,
     /// Headers added to the response, the `Content-Disposition` among them.
     pub extra: Vec<(HeaderName, HeaderValue)>,
+}
+
+/// The plain file response for `file`: `ServeFile` on the descriptor that pinned it, so the
+/// `HEAD`, `Range`, and conditional answers it negotiates read that object and no name looked
+/// up again, with the `Content-Type` `ServeFile` guesses from the resolved path's name where its
+/// answer carries one (the descriptor's own path names no type).
+pub async fn serve_pinned(file: &Pinned, request: Request<Body>) -> Response {
+    let mut response = match ServeFile::new(file.proc_path()).oneshot(request).await {
+        Ok(response) => response.map(Body::new),
+        Err(e) => match e {},
+    };
+    if let Some(content_type) = response.headers_mut().get_mut(header::CONTENT_TYPE) {
+        *content_type = mime_guess::from_path(file.as_path())
+            .first_raw()
+            .map(HeaderValue::from_static)
+            .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    }
+    response
 }
 
 /// A file served whole or in part by the plain file response, recorded for the audit as
@@ -270,14 +288,7 @@ pub async fn audited_file_response(
     let Ok(request) = builder.body(Body::empty()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let response = match ServeFile::new(serve.path.as_path()).oneshot(request).await {
-        Ok(response) => response,
-        Err(e) => {
-            log::warn!(target: "server", "Serving {} failed: {e}", serve.path.as_path().display());
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    let mut response = response.map(Body::new);
+    let mut response = serve_pinned(serve.path, request).await;
     for (name, value) in serve.extra {
         response.headers_mut().insert(name, value);
     }

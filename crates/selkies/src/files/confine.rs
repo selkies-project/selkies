@@ -18,6 +18,12 @@
 //! held descriptor, so a symlink planted between the check and the act cannot steer it outside the
 //! root, the one case the string check cannot see. An in-tree symlink stays what it always was, a
 //! link the manager follows the way the resolved path did.
+//!
+//! The routes that hand a file out (the index's download and listing, a printed document, a
+//! catalog icon) act on the canonical path the check resolved, by descriptor: [`FileRoot::pin`]
+//! walks it from the root without following a link, since it holds none, and opens its entry
+//! `O_NOFOLLOW`, so what the check answered for is what they serve, list, or take ([`Pinned`]).
+//! An in-tree link a request names was followed by the check, so they act on its target.
 
 #![expect(
     clippy::disallowed_methods,
@@ -33,8 +39,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat};
-use nix::sys::stat::{Mode, mkdirat};
+use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 
 /// The most entries the file manager's JSON listing returns for one folder: a folder past it
 /// is refused rather than listed in part, and no request can make the server stat and
@@ -146,10 +154,52 @@ impl Confined {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
+}
 
-    /// Remove the file.
+/// The entry a [`Confined`] path named when [`FileRoot::pin`] opened it, held by descriptor, so
+/// a name swapped since cannot change what the route acts on.
+///
+/// The descriptor is `O_PATH`: pinning reads nothing, so it needs no permission the path's
+/// lookup did not, and every act goes through [`Pinned::proc_path`], which the kernel resolves
+/// to this object while checking the permissions an open of the path would.
+#[derive(Debug)]
+pub struct Pinned {
+    path: Confined,
+    fd: OwnedFd,
+    /// The directory the entry was opened in; `None` for the root itself.
+    dir: Option<OwnedFd>,
+    kind: SFlag,
+    size: u64,
+}
+
+impl Pinned {
+    /// The canonical path the check resolved: the name the entry is typed and offered by.
+    pub fn as_path(&self) -> &Path {
+        self.path.as_path()
+    }
+
+    /// Whether the entry is a regular file.
+    pub fn is_file(&self) -> bool {
+        self.kind == SFlag::S_IFREG
+    }
+
+    /// The entry's size when it was pinned.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// `/proc/self/fd/N` for the held descriptor: a path to this object, whatever its name
+    /// leads to now, for the calls that take a path (`File::open`, `read_dir`, `ServeFile`).
+    pub fn proc_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+    }
+
+    /// Remove the entry's name from the directory it was opened in.
     pub fn remove_file(&self) -> io::Result<()> {
-        std::fs::remove_file(&self.0)
+        let (Some(dir), Some(leaf)) = (&self.dir, self.path.as_path().file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        Ok(unlinkat(dir.as_fd(), leaf, UnlinkatFlags::NoRemoveDir)?)
     }
 }
 
@@ -211,6 +261,8 @@ impl FileRoot {
         if !self.within(&parent) || !self.within(&resolved) {
             return None;
         }
+        #[cfg(test)]
+        seam::after_check(&resolved);
         Some(Confined(resolved))
     }
 
@@ -299,6 +351,80 @@ impl FileRoot {
         Ok(Some((fd, resolved)))
     }
 
+    /// The directory `target` sits in, held by an `O_PATH` descriptor walked down from the
+    /// root one component at a time, no component followed through a link.
+    ///
+    /// `target` is canonical, so no directory on it was a link when the check resolved it: a
+    /// link met on the walk was swapped in since and ends it (`ENOTDIR`), as a component that
+    /// is missing or not a directory ends it the way the path's lookup would have failed.
+    /// `O_PATH` takes no more than the search permission that lookup takes, so a directory
+    /// that can be searched but not read is walked as the path was. Where the walk landed is
+    /// verified from the descriptor ([`fd_path`]), so a directory moved out of the root while
+    /// it ran is [`WalkError::Escape`].
+    pub fn pin_parent(&self, target: &Confined) -> Result<OwnedFd, WalkError> {
+        match target.as_path().parent() {
+            Some(dir) if self.within(dir) => self.pin_dir(dir),
+            _ => Err(WalkError::Escape(target.as_path().display().to_string())),
+        }
+    }
+
+    /// The directory `dir`, at or under the root, by the walk [`FileRoot::pin_parent`] takes.
+    fn pin_dir(&self, dir: &Path) -> Result<OwnedFd, WalkError> {
+        let escape = || WalkError::Escape(dir.display().to_string());
+        let rel = dir.strip_prefix(&self.base).map_err(|_| escape())?;
+        let mut fd = open(
+            &self.base,
+            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        let step = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        for component in rel.components() {
+            let Component::Normal(name) = component else {
+                return Err(escape());
+            };
+            fd = openat(fd.as_fd(), name, step, Mode::empty())?;
+        }
+        if !self.within(&fd_path(&fd).unwrap_or_default()) {
+            return Err(escape());
+        }
+        Ok(fd)
+    }
+
+    /// The entry `target` names, held as a [`Pinned`]: its directory by
+    /// [`FileRoot::pin_parent`], then the entry relative to that descriptor, `O_PATH` and
+    /// `O_NOFOLLOW`, verified from its own descriptor like the walk.
+    ///
+    /// `target` is canonical, so its own name was no link either, unless one left dangling,
+    /// which the path's open fails on too: a link there is refused (`ELOOP`), never followed.
+    /// `O_PATH` reads nothing, so a FIFO is held without waiting for a writer and a file that
+    /// cannot be read is held without reading it, and each is answered as its path was.
+    pub fn pin(&self, target: &Confined) -> Result<Pinned, WalkError> {
+        let (fd, dir) = match target.as_path().file_name() {
+            Some(leaf) if target.as_path() != self.base => {
+                let dir = self.pin_parent(target)?;
+                let flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                let fd = openat(dir.as_fd(), leaf, flags, Mode::empty())?;
+                if !self.within(&fd_path(&fd).unwrap_or_default()) {
+                    return Err(WalkError::Escape(target.as_path().display().to_string()));
+                }
+                (fd, Some(dir))
+            }
+            _ => (self.pin_dir(&self.base)?, None),
+        };
+        let stat = fstat(&fd)?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+        if kind == SFlag::S_IFLNK {
+            return Err(WalkError::Io(Errno::ELOOP.into()));
+        }
+        Ok(Pinned {
+            path: target.clone(),
+            fd,
+            dir,
+            kind,
+            size: u64::try_from(stat.st_size).unwrap_or(0),
+        })
+    }
+
     /// Whether `target` is the root itself rather than an entry within it.
     ///
     /// An empty request path, and the `.` and `a/..` spellings that normalize to one, all
@@ -352,9 +478,10 @@ pub struct IndexItem {
 }
 
 /// One directory's entries as the file index renders them, directories first then by
-/// lowercase name, with the parent row first where `include_parent`.
+/// lowercase name, with the parent row first where `include_parent`. The directory is read
+/// through the descriptor that pinned it ([`Pinned::proc_path`]), never by its name.
 pub fn scan_directory(
-    path: &Confined,
+    dir: &Pinned,
     include_parent: bool,
     root: &FileRoot,
 ) -> io::Result<Vec<IndexItem>> {
@@ -368,7 +495,7 @@ pub fn scan_directory(
         });
     }
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(path.as_path())? {
+    for entry in std::fs::read_dir(dir.proc_path())? {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -502,6 +629,42 @@ fn isoformat(secs: i64, nsec: i64) -> String {
         t.strftime("%Y-%m-%dT%H:%M:%S").to_string()
     } else {
         format!("{}.{micros:06}", t.strftime("%Y-%m-%dT%H:%M:%S"))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod seam {
+    //! The instant between the confinement's check and the act that follows it, where a
+    //! concurrent writer would swap a name: a test arms an action on a resolved path, and the
+    //! next check that resolves to that path runs it once before returning.
+
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Action = Box<dyn FnOnce() + Send>;
+
+    static ARMED: Mutex<Vec<(PathBuf, Action)>> = Mutex::new(Vec::new());
+
+    /// Run `action` right after the next check that resolves to `resolved`.
+    pub(crate) fn arm(resolved: &Path, action: impl FnOnce() + Send + 'static) {
+        ARMED
+            .lock()
+            .unwrap()
+            .push((resolved.to_path_buf(), Box::new(action)));
+    }
+
+    /// The check resolved `resolved`: run the action armed on it.
+    pub(super) fn after_check(resolved: &Path) {
+        let action = {
+            let mut armed = ARMED.lock().unwrap();
+            armed
+                .iter()
+                .position(|(path, _)| path == resolved)
+                .map(|at| armed.remove(at).1)
+        };
+        if let Some(action) = action {
+            action();
+        }
     }
 }
 
@@ -705,5 +868,99 @@ mod tests {
             "a FIFO is refused at once, not waited on for a writer"
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What the check resolved is what is pinned: a name swapped for a link since is refused,
+    /// at the leaf or above it, and a pinned entry and directory stay the objects they were
+    /// when their names move away.
+    #[test]
+    fn a_pin_holds_what_the_check_resolved() {
+        let base = scratch("selkies-pin");
+        let outside = scratch("selkies-pin-outside");
+        std::fs::write(outside.join("secret.txt"), b"outside").unwrap();
+        let root = FileRoot::new(base.clone());
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/plain.txt"), b"payload").unwrap();
+        symlink("real/plain.txt", base.join("in-link")).unwrap();
+        let read = |pinned: &Pinned| std::fs::read(pinned.proc_path()).unwrap();
+
+        let pinned = root
+            .pin(&root.resolve_file_path("in-link").unwrap())
+            .unwrap();
+        assert_eq!(
+            (pinned.is_file(), pinned.size(), read(&pinned)),
+            (true, 7, b"payload".to_vec()),
+            "an in-tree link pins its target"
+        );
+        let top = root.pin(&root.resolve_file_path("").unwrap()).unwrap();
+        assert!(
+            !top.is_file() && top.as_path() == base,
+            "the root pins itself"
+        );
+        assert_eq!(
+            top.remove_file().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let leaf = root.resolve_file_path("real/plain.txt").unwrap();
+        std::fs::rename(base.join("real/plain.txt"), base.join("real/kept.txt")).unwrap();
+        symlink(outside.join("secret.txt"), base.join("real/plain.txt")).unwrap();
+        assert!(
+            matches!(root.pin(&leaf), Err(WalkError::Io(e)) if e.raw_os_error() == Some(libc::ELOOP)),
+            "a leaf swapped for a link out is refused"
+        );
+        std::fs::remove_file(base.join("real/plain.txt")).unwrap();
+        std::fs::rename(base.join("real/kept.txt"), base.join("real/plain.txt")).unwrap();
+
+        let pinned = root.pin(&leaf).unwrap();
+        let dir = root.pin_parent(&leaf).unwrap();
+        std::fs::rename(base.join("real"), base.join("moved")).unwrap();
+        symlink(&outside, base.join("real")).unwrap();
+        assert!(
+            root.pin(&leaf).is_err() && root.pin_parent(&leaf).is_err(),
+            "a directory swapped for a link out is refused"
+        );
+        assert_eq!(read(&pinned), b"payload", "the pinned file is still read");
+        openat(
+            dir.as_fd(),
+            "made.txt",
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        assert!(
+            base.join("moved/made.txt").exists() && !outside.join("made.txt").exists(),
+            "a file made in the pinned directory lands there"
+        );
+        pinned.remove_file().unwrap();
+        assert!(
+            !base.join("moved/plain.txt").exists() && outside.join("secret.txt").exists(),
+            "and is removed from there"
+        );
+
+        assert!(matches!(
+            root.pin_parent(&root.resolve_file_path("gone/take.mp4").unwrap()),
+            Err(WalkError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        std::fs::create_dir_all(base.join("search-only")).unwrap();
+        std::fs::write(base.join("search-only/inner.txt"), b"inner").unwrap();
+        std::fs::set_permissions(
+            base.join("search-only"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o311),
+        )
+        .unwrap();
+        let inner = root.pin(&root.resolve_file_path("search-only/inner.txt").unwrap());
+        std::fs::set_permissions(
+            base.join("search-only"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(
+            inner.map(|p| read(&p)).unwrap(),
+            b"inner",
+            "a directory that can be searched but not read is walked"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }

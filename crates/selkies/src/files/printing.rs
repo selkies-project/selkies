@@ -43,7 +43,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use nix::unistd::AccessFlags;
 
-use super::confine::FileRoot;
+use super::confine::{FileRoot, Pinned};
 use super::transfer::{FileServe, audited_file_response};
 use super::{FilesState, RequestAuth, text};
 use crate::http::auth::Grant;
@@ -348,9 +348,9 @@ pub async fn refuse_viewer(State(state): State<Arc<FilesState>>, request: Reques
 }
 
 /// `GET /api/print/{name}`: hand a printed document to the page that prints it, and take it
-/// out of the spool once it went out whole. Refused to view-only credentials, since printing
-/// is the session owner's act, and to another site's page, which would take the document out
-/// of the spool with the session's cached login.
+/// out of the spool once it went out whole, both through the descriptor that pinned it.
+/// Refused to view-only credentials, since printing is the session owner's act, and to another
+/// site's page, which would take the document out of the spool with the session's cached login.
 pub async fn handle_print_document(
     State(state): State<Arc<FilesState>>,
     _grant: Grant,
@@ -360,9 +360,11 @@ pub async fn handle_print_document(
     if let Some(refused) = refused_before_role(&state, &request) {
         return refused;
     }
+    let spool = FileRoot::new(state.print_spool.clone());
     let Some(full) = document_name(&name)
-        .and_then(|name| FileRoot::new(state.print_spool.clone()).resolve_name(name))
-        .filter(|full| full.as_path().is_file())
+        .and_then(|name| spool.resolve_name(name))
+        .and_then(|full| spool.pin(&full).ok())
+        .filter(Pinned::is_file)
     else {
         return text(StatusCode::NOT_FOUND, "No such document");
     };
