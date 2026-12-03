@@ -64,6 +64,8 @@
 //! ladders: the text is written as a secret, pasted with Shift+Insert, and the previous
 //! clipboard restored once the focused application has fetched it ([`paste`]).
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod flavors;
 pub mod monitor;
 pub mod outbound;

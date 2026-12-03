@@ -187,6 +187,10 @@ const WATCH_MASK: u32 =
 impl SpoolWatcher {
     /// Watch `spool`, creating it where missing, and call `on_document` for each whole
     /// document; fails where inotify cannot watch the directory.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the print spool the settings name"
+    )]
     pub fn start(spool: PathBuf, on_document: OnDocument) -> std::io::Result<SpoolWatcher> {
         std::fs::create_dir_all(&spool)?;
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
@@ -383,6 +387,10 @@ pub struct PrintQueue {
     process: Option<tokio::process::Child>,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the scheduler's own tree under the runtime directory, and the scheduler it runs"
+)]
 impl PrintQueue {
     /// Where the scheduler is looked for, beyond `PATH`: the sbin directories a session's
     /// `PATH` usually leaves out.

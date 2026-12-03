@@ -19,6 +19,11 @@
 //! root, the one case the string check cannot see. An in-tree symlink stays what it always was, a
 //! link the manager follows the way the resolved path did.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the confinement, where the request-facing modules name a path to the filesystem"
+)]
+
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::Metadata;

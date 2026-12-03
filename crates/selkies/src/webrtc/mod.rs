@@ -20,6 +20,8 @@
 //! beyond short sections of the engine's table, so a frame being packed for one peer stalls neither
 //! another peer's frames nor its input.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod bridge;
 pub mod channel;
 pub mod engine;

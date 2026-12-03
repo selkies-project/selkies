@@ -19,6 +19,11 @@
 //! `cargo test -p selkies --test webcam_device -- --include-ignored --nocapture`.
 //! ffmpeg, v4l2-ctl and a reachable PipeWire daemon each add their checks where present.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test harness building its tools and scratch files"
+)]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

@@ -28,6 +28,8 @@
 //! lock is held across an await: the state sits behind mutexes taken for short sections in the
 //! order `state` gives, the sequencing locks (`reconfigure_lock`, `video_capture_lock`) are async.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod audio;
 pub mod client;
 pub mod flight;

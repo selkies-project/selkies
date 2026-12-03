@@ -28,6 +28,8 @@
 //! reaches it from the page; the gate refuses a write from another site's page on any server
 //! ([`crate::http::auth`]), since a run or a tool call acts as the session user.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod agent;
 pub mod apps;
 mod configs;

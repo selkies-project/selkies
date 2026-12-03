@@ -15,6 +15,11 @@
 //! where the tree holds no `dist` at all there is nothing to watch, so a client built after
 //! the server is served from disk until this script next runs.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the build script writes the generated table into OUT_DIR"
+)]
+
 #[path = "src/http/web_bundle.rs"]
 mod web_bundle;
 

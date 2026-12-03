@@ -298,6 +298,10 @@ fn ymd(when: jiff::Timestamp) -> (i32, u8, u8) {
 
 /// Write the certificate, then the key readable by its owner alone; the mode is set after the
 /// write too, since creating leaves an existing file's mode alone.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the certificate and key paths the settings name"
+)]
 fn write_pair(
     cert_path: &Path,
     key_path: &Path,

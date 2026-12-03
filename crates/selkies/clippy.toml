@@ -1,0 +1,49 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# The calls that create, write, remove, or rename by path, and the ones that start a program. The
+# modules that handle requests deny them (`#![cfg_attr(not(test), deny(clippy::disallowed_methods))]`),
+# so a path a request names reaches the filesystem through `files::confine` (`FileRoot`, whose
+# `Confined` paths and directory descriptors are what the routes act on) and a program starts
+# where an `#[expect]` says why; the rest of the crate allows them.
+disallowed-methods = [
+    { path = "std::fs::write", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::File::create", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::File::create_new", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::OpenOptions::open", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::create_dir", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::create_dir_all", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::DirBuilder::create", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::remove_file", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::remove_dir", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::remove_dir_all", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::rename", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::copy", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::hard_link", reason = "a path a request names goes through files::confine" },
+    { path = "std::fs::set_permissions", reason = "a path a request names goes through files::confine" },
+    { path = "std::os::unix::fs::symlink", reason = "a path a request names goes through files::confine" },
+    { path = "std::os::unix::fs::chown", reason = "a path a request names goes through files::confine" },
+    { path = "std::os::unix::fs::lchown", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::write", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::File::create", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::File::create_new", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::OpenOptions::open", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::create_dir", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::create_dir_all", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::DirBuilder::create", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::remove_file", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::remove_dir", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::remove_dir_all", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::rename", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::copy", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::hard_link", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::set_permissions", reason = "a path a request names goes through files::confine" },
+    { path = "tokio::fs::symlink", reason = "a path a request names goes through files::confine" },
+    { path = "nix::fcntl::open", reason = "a path a request names goes through files::confine" },
+    { path = "nix::unistd::mkdir", reason = "a path a request names goes through files::confine" },
+    { path = "nix::unistd::unlink", reason = "a path a request names goes through files::confine" },
+    { path = "nix::unistd::mkfifo", reason = "a path a request names goes through files::confine" },
+    { path = "std::process::Command::new", reason = "a program a request starts is a fixed one, named where an #[expect] says why" },
+    { path = "tokio::process::Command::new", reason = "a program a request starts is a fixed one, named where an #[expect] says why" },
+]

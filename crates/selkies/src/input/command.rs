@@ -370,6 +370,10 @@ pub async fn run_client_command<F>(command: String, env: HashMap<String, String>
 where
     F: FnOnce(CommandOutcome) + Send + 'static,
 {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the controller's command line, run where command_enabled allows it"
+    )]
     let mut shell = tokio::process::Command::new("/bin/sh");
     shell.arg("-c").arg(&command);
     run_watched(shell, command, env, on_end).await;

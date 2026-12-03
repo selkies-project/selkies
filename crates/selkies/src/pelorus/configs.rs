@@ -219,6 +219,10 @@ fn saved<T>(with: impl FnOnce(&mut Vec<Saved>) -> T) -> T {
 
 /// Write the saved configurations, readable by the server's user alone; a failure is logged
 /// and the configurations stay as they are in memory.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the server's own configuration file under XDG_CONFIG_HOME"
+)]
 fn write(list: &[Saved]) {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let Some(path) = path() else {

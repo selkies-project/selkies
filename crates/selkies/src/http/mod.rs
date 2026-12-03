@@ -36,6 +36,8 @@
 //! file, certificate files, name resolution, a web root's checks, inflating an embedded file
 //! for a client that takes no gzip) runs on blocking threads, never on the runtime's workers.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod audit;
 pub mod auth;
 pub mod computer_use;

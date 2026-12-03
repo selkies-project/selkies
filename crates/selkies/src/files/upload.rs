@@ -107,13 +107,6 @@ fn remove_quietly(dir_fd: &OwnedFd, leaf: &str) {
     let _ = unlinkat(dir_fd.as_fd(), leaf, UnlinkatFlags::NoRemoveDir);
 }
 
-/// The leaf of a staging path.
-fn leaf_of(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 /// Refuse the transfer, recording the attempt and why it was refused.
 fn failed(state: &FilesState, rel: &str, message: &str, status: StatusCode) -> Response {
     state.audit(
@@ -307,7 +300,7 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
         .get("x-upload-final")
         .map(|v| v.as_bytes() == b"1")
         .unwrap_or(false);
-    let part_path = {
+    let part_leaf = {
         let mut table = state.chunked.lock();
         if offset == 0 {
             if let Some(existing) = table.get(&dest) {
@@ -316,15 +309,16 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
                 }
                 let part = existing.part.clone();
                 table.remove(&dest);
-                let _ = std::fs::remove_file(&part);
+                remove_quietly(&parent_fd, &part);
             }
-            let part = dest.with_file_name(staging_leaf_name());
+            let part = staging_leaf_name();
             table.insert(
                 dest.clone(),
                 ChunkState {
                     id: upload_id.clone(),
                     offset: 0,
                     ts: monotonic(),
+                    dirs: parts[..parts.len() - 1].to_vec(),
                     part: part.clone(),
                     busy: true,
                 },
@@ -335,12 +329,20 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
             if existing.is_some_and(|s| s.busy) {
                 return in_flight();
             }
-            let staged = existing.map(|s| std::fs::metadata(&s.part).map(|m| m.len()).ok());
+            let staged = existing.map(|s| {
+                fstatat(
+                    parent_fd.as_fd(),
+                    s.part.as_str(),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                )
+                .map(|st| st.st_size as u64)
+                .ok()
+            });
             let continues = matches!(existing, Some(s) if s.id == upload_id && s.offset == offset)
                 && staged.flatten() == Some(offset);
             if !continues {
                 if let Some(s) = table.remove(&dest) {
-                    let _ = std::fs::remove_file(&s.part);
+                    remove_quietly(&parent_fd, &s.part);
                 }
                 drop(table);
                 return failed(
@@ -355,7 +357,6 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
             entry.part.clone()
         }
     };
-    let part_leaf = leaf_of(&part_path);
 
     let written = match stream_upload_body(
         &state,
@@ -372,7 +373,7 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
     {
         Ok(written) => written,
         Err(e) => {
-            discard_chunked_upload(&state, &dest, &part_path);
+            discard_chunked_upload(&state, &dest, &parent_fd, &part_leaf);
             return failed(&state, &rel, &e, StatusCode::BAD_REQUEST);
         }
     };
@@ -393,7 +394,7 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
             .into_response();
     }
     if total.is_some_and(|t| t != received) {
-        discard_chunked_upload(&state, &dest, &part_path);
+        discard_chunked_upload(&state, &dest, &parent_fd, &part_leaf);
         return failed(
             &state,
             &rel,
@@ -408,7 +409,7 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
     if let Ok(Err(e)) =
         tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf)).await
     {
-        discard_chunked_upload(&state, &dest, &part_path);
+        discard_chunked_upload(&state, &dest, &parent_fd, &part_leaf);
         return failed(
             &state,
             &rel,
@@ -425,10 +426,10 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
     axum::Json(json!({"status": "success", "bytes": received, "complete": true})).into_response()
 }
 
-/// Drop a chunked transfer's tracking entry and its on-disk `.part` file together.
-fn discard_chunked_upload(state: &FilesState, dest: &Path, part: &Path) {
+/// Drop a chunked transfer's tracking entry and its `.part` file in `dir_fd` together.
+fn discard_chunked_upload(state: &FilesState, dest: &Path, dir_fd: &OwnedFd, part: &str) {
     state.chunked.lock().remove(dest);
-    let _ = std::fs::remove_file(part);
+    remove_quietly(dir_fd, part);
 }
 
 /// Reap transfers idle past [`UPLOAD_PART_TTL_SECONDS`] (entry and `.part` file).
@@ -441,8 +442,10 @@ fn expire_stale_chunked_uploads(state: &FilesState) {
         .map(|(k, _)| k.clone())
         .collect();
     for key in stale {
-        if let Some(s) = table.remove(&key) {
-            let _ = std::fs::remove_file(&s.part);
+        if let Some(s) = table.remove(&key)
+            && let Ok(dir_fd) = state.root.open_dir_fd(&s.dirs, false)
+        {
+            remove_quietly(&dir_fd, &s.part);
         }
         log::debug!(target: "server", "Expired stale chunked upload: {}", key.display());
     }

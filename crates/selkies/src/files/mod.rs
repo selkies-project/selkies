@@ -25,6 +25,8 @@
 //! partial}`, `recording.start {filename}`, `recording.stop {filename, size_bytes, duration_s,
 //! frames}`, and `screenshot {display, size_bytes, role}`.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod apps;
 pub mod archive;
 pub mod confine;
@@ -203,8 +205,10 @@ pub(crate) struct ChunkState {
     pub(crate) offset: u64,
     /// When the last slice landed, on the pacing clock.
     pub(crate) ts: f64,
-    /// The staging file, a hidden sibling of the destination.
-    pub(crate) part: PathBuf,
+    /// The destination's directories under the root.
+    pub(crate) dirs: Vec<String>,
+    /// The staging file's name, a hidden sibling of the destination.
+    pub(crate) part: String,
     /// A slice is streaming into the staging file.
     pub(crate) busy: bool,
 }
@@ -248,6 +252,10 @@ impl FilesState {
         } else {
             crate::core::expand_user(&config.file_manager_path)
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the operator's file_manager_path, made at start"
+        )]
         if let Err(e) = std::fs::create_dir_all(&root_path) {
             log::warn!(target: "server", "File-manager directory {} cannot be created: {e}", root_path.display());
         }

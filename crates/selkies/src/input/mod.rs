@@ -49,6 +49,8 @@
 //! data plane), and hands the rest to [`Dispatcher::on_message`], which holds it to the
 //! authority again before any handler runs.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod atspi_caret;
 pub mod authority;
 pub mod command;

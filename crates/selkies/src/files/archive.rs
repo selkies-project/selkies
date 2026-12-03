@@ -9,7 +9,7 @@
 //! A folder has no single file to fetch, so the archive is what a folder's Download button asks
 //! for. The folder is packed to a temporary file first and the response starts once the whole
 //! archive exists; the wait before the first byte is that packing, and the temporary is
-//! unlinked as soon as it is open for streaming, so it outlives nothing. Symlinks are not
+//! unlinked as it is created, so it outlives nothing. Symlinks are not
 //! followed, FIFOs and devices are left out, and every file is read through a descriptor opened
 //! `O_NOFOLLOW` relative to its own directory's descriptor, so no link planted before the walk
 //! or swapped in during it puts content from outside the root into an archive the user asked
@@ -30,8 +30,7 @@
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -191,30 +190,6 @@ fn zip_date_time(mtime: i64) -> zip::DateTime {
     .unwrap_or_default()
 }
 
-/// A fresh temporary file for an archive, created for this user alone; its path for the
-/// unlink once it is streaming.
-fn staged_archive() -> io::Result<(std::fs::File, PathBuf)> {
-    for _ in 0..16 {
-        let path =
-            std::env::temp_dir().join(format!("selkies-files-{:016x}.zip", rand::random::<u64>()));
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => return Ok((file, path)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "no free archive name",
-    ))
-}
-
 /// Write the regular files under `dir_fd` to a zip archive in the temporary directory and
 /// return it open and already unlinked, so it lives exactly as long as the stream reading it.
 ///
@@ -225,81 +200,75 @@ pub fn build_directory_archive(
     dir_fd: &OwnedFd,
     max_entries: usize,
 ) -> Result<std::fs::File, ArchiveError> {
-    let (staged, path) = staged_archive()?;
-    let result = (|| -> Result<std::fs::File, ArchiveError> {
-        let mut archive = zip::ZipWriter::new(staged);
-        let mut carried = 0u64;
-        let mut entries = 0usize;
-        let mut others = 0usize;
-        let mut failure: Option<ArchiveError> = None;
-        walk(
-            dir_fd,
-            Path::new(""),
-            &mut others,
-            max_entries,
-            &mut |dir, name, rel, _| {
-                let flags =
-                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-                let Ok(fd) = openat(dir.as_fd(), name, flags, Mode::empty()) else {
-                    return true;
-                };
-                let Ok(st) = fstat(&fd) else {
-                    return true;
-                };
-                if kind(&st) != SFlag::S_IFREG {
-                    return true;
-                }
-                let entry_name = rel.to_string_lossy().into_owned();
-                entries += 1;
-                if entries > max_entries {
-                    failure = Some(ArchiveError::TooLarge(entry_name));
-                    return false;
-                }
-                let options = SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated)
-                    .last_modified_time(zip_date_time(st.st_mtime))
-                    .unix_permissions(st.st_mode & 0o777)
-                    .large_file(st.st_size as u64 >= ARCHIVE_ZIP64_FROM);
-                if let Err(e) = archive.start_file(&entry_name, options) {
-                    failure = Some(e.into());
-                    return false;
-                }
-                let mut source = std::fs::File::from(fd);
-                let mut buf = vec![0u8; 1 << 20];
-                loop {
-                    let n = match source.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(e) => {
-                            failure = Some(e.into());
-                            return false;
-                        }
-                    };
-                    carried += n as u64;
-                    if carried > ARCHIVE_MAX_SOURCE_BYTES {
-                        failure = Some(ArchiveError::TooLarge(entry_name));
-                        return false;
-                    }
-                    if let Err(e) = archive.write_all(&buf[..n]) {
+    let mut archive = zip::ZipWriter::new(tempfile::tempfile()?);
+    let mut carried = 0u64;
+    let mut entries = 0usize;
+    let mut others = 0usize;
+    let mut failure: Option<ArchiveError> = None;
+    walk(
+        dir_fd,
+        Path::new(""),
+        &mut others,
+        max_entries,
+        &mut |dir, name, rel, _| {
+            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+            let Ok(fd) = openat(dir.as_fd(), name, flags, Mode::empty()) else {
+                return true;
+            };
+            let Ok(st) = fstat(&fd) else {
+                return true;
+            };
+            if kind(&st) != SFlag::S_IFREG {
+                return true;
+            }
+            let entry_name = rel.to_string_lossy().into_owned();
+            entries += 1;
+            if entries > max_entries {
+                failure = Some(ArchiveError::TooLarge(entry_name));
+                return false;
+            }
+            let options = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .last_modified_time(zip_date_time(st.st_mtime))
+                .unix_permissions(st.st_mode & 0o777)
+                .large_file(st.st_size as u64 >= ARCHIVE_ZIP64_FROM);
+            if let Err(e) = archive.start_file(&entry_name, options) {
+                failure = Some(e.into());
+                return false;
+            }
+            let mut source = std::fs::File::from(fd);
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let n = match source.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => {
                         failure = Some(e.into());
                         return false;
                     }
+                };
+                carried += n as u64;
+                if carried > ARCHIVE_MAX_SOURCE_BYTES {
+                    failure = Some(ArchiveError::TooLarge(entry_name));
+                    return false;
                 }
-                true
-            },
-        );
-        if failure.is_none() && others > max_entries {
-            failure = Some(ArchiveError::TooLarge(String::new()));
-        }
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        let mut file = archive.finish()?;
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
-        Ok(file)
-    })();
-    let _ = std::fs::remove_file(&path);
-    result
+                if let Err(e) = archive.write_all(&buf[..n]) {
+                    failure = Some(e.into());
+                    return false;
+                }
+            }
+            true
+        },
+    );
+    if failure.is_none() && others > max_entries {
+        failure = Some(ArchiveError::TooLarge(String::new()));
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    let mut file = archive.finish()?;
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+    Ok(file)
 }
 
 /// Open the directory `parts` names under `root`, bound it, and pack it; the archive open and

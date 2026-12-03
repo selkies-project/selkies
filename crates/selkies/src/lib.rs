@@ -14,6 +14,11 @@
 //!
 //! The suites under `tests/` drive this server over its public interfaces.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "denied in the modules that handle requests, where a path goes through files::confine"
+)]
+
 pub mod audio;
 pub mod capture;
 pub mod clipboard;

@@ -2170,6 +2170,10 @@ impl Dispatcher {
                 let Some(env) = self.session_launch_env().await else {
                     return;
                 };
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the app runner, given a name valid_app_name took"
+                )]
                 let mut runner = tokio::process::Command::new(crate::session_screens::APP_RUNNER);
                 runner.arg("run").arg(app);
                 let command = format!("{} run {app}", crate::session_screens::APP_RUNNER);
@@ -2443,6 +2447,7 @@ fn xdotool_key_arg(keysym: u32) -> Option<(String, Option<char>)> {
 
 /// Run `xdotool <args>` to completion within `timeout`; Some(exit ok), None when it could not
 /// be started.
+#[expect(clippy::disallowed_methods, reason = "xdotool, a fixed program")]
 pub(crate) async fn run_xdotool(args: &[&str], timeout: Duration) -> Option<bool> {
     let mut child = tokio::process::Command::new("xdotool")
         .args(args)

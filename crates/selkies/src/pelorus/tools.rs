@@ -680,6 +680,10 @@ async fn shell(args: &Json) -> Output {
         .clamp(1, SHELL_TIMEOUT_MAX);
     let mut child = match crate::wm::session_env() {
         Some(env) => tokio::process::Command::from(env.command("sh")),
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the shell tool's command, run where command_enabled allows it"
+        )]
         None => tokio::process::Command::new("sh"),
     };
     child

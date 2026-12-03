@@ -248,6 +248,10 @@ pub fn unix_socket_is_live(path: &Path) -> bool {
 
 /// Remove a leftover socket file so the bind cannot fail with `EADDRINUSE`; a path still in
 /// use, or occupied by anything that is not a socket, aborts the start instead.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the unix_socket the settings name"
+)]
 pub fn clear_stale_unix_socket(path: &Path) -> Result<(), ListenError> {
     use std::os::unix::fs::FileTypeExt;
     let meta = match std::fs::symlink_metadata(path) {
@@ -284,6 +288,10 @@ pub fn clear_stale_unix_socket(path: &Path) -> Result<(), ListenError> {
 
 /// Drop this listener's socket file on shutdown; a path something is accepting on again
 /// belongs to another instance and is left alone.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the unix_socket the settings name"
+)]
 pub fn remove_own_unix_socket(path: &Path) {
     use std::os::unix::fs::FileTypeExt;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -522,6 +530,10 @@ fn site_name(addr: &SocketAddr, secure: bool) -> String {
 
 /// Bind the sockets `cfg` names on a blocking thread: name resolution and the Unix socket's
 /// checks can each take a while.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the directory of the unix_socket the settings name"
+)]
 fn prepare(cfg: &ListenConfig) -> Result<Prepared, ListenError> {
     if !cfg.unix_socket.is_empty() {
         let path = PathBuf::from(&cfg.unix_socket);

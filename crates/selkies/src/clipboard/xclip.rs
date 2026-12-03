@@ -57,6 +57,10 @@ impl Xclip {
         what: &str,
     ) -> Result<Option<Vec<u8>>, Failure> {
         let program = self.program.lock().clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the clipboard tool the server chose"
+        )]
         let mut command = Command::new(program);
         command.args(args).stderr(Stdio::null()).kill_on_drop(true);
         // `xclip -i` forks a daemon to serve the selection, which inherits stdout and would
