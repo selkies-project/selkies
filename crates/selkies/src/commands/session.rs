@@ -98,6 +98,10 @@ pub const HOST_SERVICE_VARS: &[&str] = &[
     "XDG_SEAT",
     "XDG_VTNR",
 ];
+/// The variable naming the session bus the launcher started, beside `DBUS_SESSION_BUS_ADDRESS`,
+/// so the server tells that bus the session's displays and never a host desktop's
+/// (`crate::wm`).
+pub const OWN_BUS_VAR: &str = "SELKIES_SESSION_BUS";
 /// The variable every process of a session carries, its value the session's own, so what
 /// left the session's process groups is still found and stopped with it ([`Session::stragglers`]).
 pub const SESSION_ID_VAR: &str = "SELKIES_SESSION_ID";
@@ -800,6 +804,9 @@ impl Session {
             match wait_for(|| answers(&socket), 10, "dbus-daemon", Some(child)) {
                 Ok(()) => {
                     log(&format!("the session's {} bus at {address}", &kind[2..]));
+                    if var == "DBUS_SESSION_BUS_ADDRESS" {
+                        self.env.insert(OWN_BUS_VAR.to_string(), address.clone());
+                    }
                     self.env.insert(var.to_string(), address);
                 }
                 Err(err) => {

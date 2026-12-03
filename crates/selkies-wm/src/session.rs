@@ -159,6 +159,11 @@ pub struct SessionBus {
 }
 
 impl SessionBus {
+    /// Whether this handle started the bus, rather than finding one in the environment.
+    pub fn started(&self) -> bool {
+        self.child.is_some()
+    }
+
     /// The bus in `env`, or a new `dbus-daemon --session` whose address is put there.
     pub fn ensure(env: &mut SessionEnv) -> Option<SessionBus> {
         if let Some(address) = env.get("DBUS_SESSION_BUS_ADDRESS").filter(|a| !a.is_empty()) {

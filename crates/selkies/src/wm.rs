@@ -22,9 +22,10 @@
 //! application it activates gets them as well, and what the server launches from elsewhere (the
 //! apps panel, a client's command) starts in it as well ([`launch_env`]); what runs beside the
 //! server as the same user reads it from [`SESSION_ENV_FILE`] in the runtime directory, written
-//! once the session's displays are known ([`publish_session_env`]). The backend's
-//! `autostart` file is the session's application: it runs once the manager is up, with that
-//! environment, and again when everything it started exited where `--app-restart` asks
+//! once the session's displays are known ([`publish_session_env`]), when a bus Selkies started
+//! is also told them for the services it starts on demand ([`update_activation_environment`]).
+//! The backend's `autostart` file is the session's application: it runs once the manager is up,
+//! with that environment, and again when everything it started exited where `--app-restart` asks
 //! ([`selkies_wm::session::start_autostart`]). The handles live for the process, since the
 //! manager does: a session's window management is never handed back.
 //!
@@ -253,6 +254,77 @@ fn publish_session_env(env: &SessionEnv) {
     }
 }
 
+/// What a service the session bus starts on demand is told of the session's displays, each
+/// emptied where the session has none, since the bus cannot unset a variable it was started
+/// with.
+const ACTIVATION_DISPLAY_VARS: &[&str] = &["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
+
+/// What a service the session bus starts on demand is told of what the session is, where the
+/// session names it, as `dbus-update-activation-environment` passes them.
+const ACTIVATION_VARS: &[&str] = &[
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_DESKTOP",
+    "DESKTOP_SESSION",
+    "XDG_RUNTIME_DIR",
+];
+
+/// How long the session bus is given to take the session's displays.
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether the session's bus is Selkies' own, which alone is told the session's displays
+/// ([`update_activation_environment`]): one the window manager started, or the one the session
+/// launcher started and named in [`crate::commands::session::OWN_BUS_VAR`]. A bus inherited
+/// from a desktop the server runs inside is that desktop's, and what it activates belongs on
+/// that desktop's displays, after the server has gone as well.
+fn owns_bus(env: &SessionEnv, bus: Option<&SessionBus>) -> bool {
+    bus.is_some_and(SessionBus::started)
+        || env
+            .get(crate::commands::session::OWN_BUS_VAR)
+            .is_some_and(|own| !own.is_empty() && env.get("DBUS_SESSION_BUS_ADDRESS") == Some(own))
+}
+
+/// Tell the session bus the session's displays, for the services it starts on demand.
+///
+/// The bus a launcher or a container's init starts comes up before any display, and the one
+/// [`SessionBus::ensure`] starts before Xwayland's, so a service it activates (a portal's
+/// backend that opens a file dialog, any other helper with a window) would otherwise run with
+/// the bus's own environment: no display, or a container's default that names nothing. Only a
+/// bus Selkies started is told ([`owns_bus`]), and a bus that does not answer within
+/// [`ACTIVATION_TIMEOUT`] is left as it was.
+fn update_activation_environment(env: &SessionEnv) {
+    let Some(address) = env
+        .get("DBUS_SESSION_BUS_ADDRESS")
+        .filter(|a| !a.is_empty())
+    else {
+        return;
+    };
+    let displays = ACTIVATION_DISPLAY_VARS
+        .iter()
+        .map(|var| (*var, env.get(var).unwrap_or("")));
+    let named = ACTIVATION_VARS
+        .iter()
+        .filter_map(|var| env.get(var).map(|value| (*var, value)));
+    let vars: HashMap<&str, &str> = displays.chain(named).collect();
+    let updated = zbus::block_on(async {
+        let connection = zbus::connection::Builder::address(address)
+            .method_timeout(ACTIVATION_TIMEOUT)
+            .build()
+            .await?;
+        zbus::fdo::DBusProxy::new(&connection)
+            .await?
+            .update_activation_environment(vars)
+            .await
+            .map_err(zbus::Error::from)
+    });
+    match updated {
+        Ok(()) => {
+            debug!(target: "wm", "the session bus starts its services on the session's displays")
+        }
+        Err(e) => warn!(target: "wm", "the session bus was not told the session's displays: {e}"),
+    }
+}
+
 /// Start the window manager and, under `--desktop`, the shell, for the backend in use. Runs on
 /// a blocking thread at startup, after the display is up and before the transports bind.
 pub fn start(is_wayland: bool) {
@@ -298,6 +370,7 @@ pub fn start(is_wayland: bool) {
         env.set("LD_PRELOAD", &preload);
     }
     let bus = SessionBus::ensure(&mut env);
+    let tell_bus = owns_bus(&env, bus.as_ref());
     if settings().pelorus().on {
         enable_accessibility(env.get("DBUS_SESSION_BUS_ADDRESS"));
         env.set(selkies_draw::apps::DESCRIBED_ENV, "1");
@@ -308,7 +381,7 @@ pub fn start(is_wayland: bool) {
     let session_env = env.clone();
     let session_control = control.clone();
     let x11 = if is_wayland {
-        if !start_wayland(env, control) {
+        if !start_wayland(env, control, tell_bus) {
             return;
         }
         None
@@ -320,7 +393,11 @@ pub fn start(is_wayland: bool) {
         match selkies_wm::x11::spawn(&display, env.clone(), control.clone()) {
             Ok(handle) => {
                 info!(target: "wm", "window manager on {display}{}", mode_words(&control));
-                publish_session_env(&env.lock().unwrap_or_else(|p| p.into_inner()));
+                let known = env.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                publish_session_env(&known);
+                if tell_bus {
+                    update_activation_environment(&known);
+                }
                 start_autostart(env, Backend::X11, control);
                 Some(handle)
             }
@@ -383,9 +460,14 @@ fn mode_words(control: &SessionControl) -> &'static str {
 }
 
 /// Install the engine in the compositor, start Xwayland, and run the shell under the session's
-/// mode once Xwayland's display is known, on a thread of its own, after the `autostart` file.
-/// False where the policy could not be installed.
-fn start_wayland(env: Arc<Mutex<SessionEnv>>, control: Arc<SessionControl>) -> bool {
+/// mode once Xwayland's display is known, on a thread of its own, after the `autostart` file;
+/// `tell_bus` tells the session bus the displays then ([`owns_bus`]). False where the policy
+/// could not be installed.
+fn start_wayland(
+    env: Arc<Mutex<SessionEnv>>,
+    control: Arc<SessionControl>,
+    tell_bus: bool,
+) -> bool {
     let launcher = ShellLauncher::new(env.clone(), control.clone());
     let engine = selkies_wm::Engine::new(Backend::Wayland, Box::new(launcher));
     if let Err(e) = pixelflux::install_window_policy(Box::new(engine)) {
@@ -407,7 +489,11 @@ fn start_wayland(env: Arc<Mutex<SessionEnv>>, control: Arc<SessionControl>) -> b
                 }
                 Err(_) => warn!(target: "wm", "Xwayland gave no display within {XWAYLAND_WAIT:?}; the desktop starts without one"),
             }
-            publish_session_env(&env.lock().unwrap_or_else(|p| p.into_inner()));
+            let known = env.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            publish_session_env(&known);
+            if tell_bus {
+                update_activation_environment(&known);
+            }
             start_autostart(env.clone(), Backend::Wayland, control.clone());
             let mut supervisor = ShellSupervisor::new(env, control);
             loop {
