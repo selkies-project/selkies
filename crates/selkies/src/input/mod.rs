@@ -44,9 +44,10 @@
 //! `_stats_video`/`_stats_audio`, `_rc`, `_crf`, `SETTINGS`, `SET_NATIVE_CURSOR_RENDERING`,
 //! `REQUEST_KEYFRAME`, `cmd`, `pong`; `js` goes to the [`GamepadSink`] and the clipboard verbs
 //! (`cws`, `cbs`, `cwd`, `cbd`, `cwe`, `cbe`, `cw`, `cb`, `cr`, `REQUEST_CLIPBOARD`, `_ebc`) to
-//! the [`ClipboardSink`]. A transport answers what is its own before calling
-//! [`Dispatcher::receive`]: `_gz`, `START_VIDEO`, `STOP_VIDEO`, a viewer's `SETTINGS`, and the
-//! other verbs of its data plane.
+//! the [`ClipboardSink`]. A transport holds every message to the input authority, answers what
+//! is its own (`START_VIDEO`, `STOP_VIDEO`, a viewer's `SETTINGS`, and the other verbs of its
+//! data plane), and hands the rest to [`Dispatcher::on_message`], which holds it to the
+//! authority again before any handler runs.
 
 pub mod atspi_caret;
 pub mod authority;

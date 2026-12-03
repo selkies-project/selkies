@@ -122,9 +122,10 @@ impl Dispatcher {
 
     /// Both transports' entry point for one client message: the gates, then the handler. The
     /// sender is asked of the host per message, so a revoked or re-slotted token lands on the
-    /// next one. A viewer's `SETTINGS` is admitted for the transport's own per-viewer reading but
-    /// never reaches the display's settings, which stay controller-only.
-    pub async fn receive(
+    /// next one, and a message a transport passes on without its own gate, or holds and replays
+    /// later, is held to the same rule. A viewer's `SETTINGS` is admitted for the transport's own
+    /// per-viewer reading but never reaches the display's settings, which stay controller-only.
+    pub async fn on_message(
         self: &Arc<Self>,
         msg: &str,
         display_id: &str,
@@ -132,7 +133,6 @@ impl Dispatcher {
     ) -> Admission {
         let sender = self.host.sender(conn);
         let decision = self.admit(msg, &sender);
-        let head: String = msg.chars().take(32).collect();
         match decision {
             Admission::Allowed => {
                 if sender.role.unwrap_or(Role::Viewer) == Role::Viewer
@@ -140,32 +140,28 @@ impl Dispatcher {
                 {
                     debug!(target: "input", "Ignoring SETTINGS payload from a viewer (display '{display_id}')");
                 } else {
-                    self.on_message(msg, display_id, conn).await;
+                    self.dispatch(msg, display_id, conn).await;
                 }
             }
-            Admission::DroppedSilently => {}
-            Admission::UnauthorizedViewer => {
-                warn!(target: "input", "Dropping unauthorized viewer input: {head}")
-            }
-            Admission::UnauthorizedSecure => {
-                warn!(target: "input", "Dropping unauthorized secure-mode input: {head}")
-            }
-            Admission::GamepadSlot => {
-                warn!(target: "input", "Dropping gamepad input for a slot this peer does not hold: {head}")
-            }
+            refused => refused.log_refusal("input", &format!("connection {conn:?}"), msg),
         }
         decision
     }
 
-    /// Transport entry point for one admitted client message. A malformed message never tears
-    /// down the connection: parse errors are logged and swallowed here.
+    /// Act on one message already admitted, or one the server originates itself. A malformed
+    /// message never tears down the connection: parse errors are logged and swallowed here.
     ///
     /// Args:
     ///   msg: Raw comma-delimited message.
     ///   display_id: Transport-level id of the display whose channel delivered the message (not a
     ///     spoofable payload field).
     ///   conn: Transport connection identity, for per-connection state.
-    pub async fn on_message(self: &Arc<Self>, msg: &str, display_id: &str, conn: Option<ConnId>) {
+    pub(super) async fn dispatch(
+        self: &Arc<Self>,
+        msg: &str,
+        display_id: &str,
+        conn: Option<ConnId>,
+    ) {
         if let Err(e) = self.dispatch_message(msg, display_id, conn).await {
             warn!(target: "input", "Malformed client message {:?}: {e}", msg.chars().take(64).collect::<String>());
         }
@@ -253,7 +249,7 @@ impl Dispatcher {
                 }
                 if atomic {
                     if let Some(ch) = char::from_u32(printable_codepoint(keysym)) {
-                        Box::pin(self.on_message(&format!("co,end,{ch}"), &display, conn)).await;
+                        Box::pin(self.dispatch(&format!("co,end,{ch}"), &display, conn)).await;
                         self.state.lock().atomically_typed_keys.insert(keysym);
                     }
                 } else {

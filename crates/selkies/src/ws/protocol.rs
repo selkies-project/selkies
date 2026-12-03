@@ -54,32 +54,6 @@ pub const WS_BULK_BACKLOG_POLL_S: f64 = 0.002;
 /// How long a bulk sender waits for this host's own queue to drain before writing anyway.
 pub const BULK_DRAIN_TIMEOUT_S: f64 = 15.0;
 
-/// Secure mode: the messages only the input-authority holder may send, the clipboard reads
-/// among them; checked on the first comma-separated token.
-pub const SECURE_INPUT_PREFIXES: &[&str] = &[
-    "kd",
-    "ku",
-    "kh",
-    "kr",
-    "m",
-    "m2",
-    "co",
-    "cmd",
-    "apps",
-    "sf",
-    "sfe",
-    "cws",
-    "cbs",
-    "cwd",
-    "cbd",
-    "cwe",
-    "cbe",
-    "cw",
-    "cb",
-    "cr",
-    "REQUEST_CLIPBOARD",
-];
-
 /// A frame rate as a log line states it: to a hundredth, without trailing zeros, so
 /// 60000/1001 reads 59.94 and 60 reads 60.
 pub fn fps_label(fps: f64) -> String {

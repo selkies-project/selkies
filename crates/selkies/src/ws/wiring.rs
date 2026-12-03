@@ -554,30 +554,8 @@ pub struct WsInputHost {
 #[async_trait]
 impl InputHost for WsInputHost {
     fn sender(&self, conn: Option<ConnId>) -> Sender {
-        let Some(client) = conn.and_then(|id| self.service.client(id)) else {
-            return Sender::default();
-        };
-        let perms = client.perms();
-        let tokens = &self.service.deps.tokens;
-        let slot = match perms.token.as_deref() {
-            Some(token) => tokens.lookup(token).map(|e| e.slot).unwrap_or(Json::Null),
-            None => perms.slot.clone(),
-        };
-        Sender {
-            role: Some(if perms.is_viewer() {
-                Role::Viewer
-            } else {
-                Role::Controller
-            }),
-            holds_mk_token: tokens
-                .active_mk_token()
-                .is_some_and(|mk| perms.token.as_deref() == Some(mk.as_str())),
-            input_authorized: self
-                .service
-                .holds_input_authority(&perms.role, perms.token.as_deref()),
-            slot: Some(slot).filter(|s| !s.is_null()),
-            co_controller: self.service.reg.lock().is_beside(client.id),
-        }
+        conn.and_then(|id| self.service.client(id))
+            .map_or_else(Sender::default, |client| self.service.input_sender(&client))
     }
 
     fn send_system_action(&self, conn: Option<ConnId>, action: &str) {

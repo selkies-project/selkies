@@ -1942,7 +1942,7 @@ impl Dispatcher {
                 }
             }
             if !injected && let Some(ch) = char::from_u32(printable_codepoint(keysym)) {
-                self.on_message(&format!("co,end,{ch}"), crate::core::PRIMARY_DISPLAY, None)
+                self.dispatch(&format!("co,end,{ch}"), crate::core::PRIMARY_DISPLAY, None)
                     .await;
             }
         } else {

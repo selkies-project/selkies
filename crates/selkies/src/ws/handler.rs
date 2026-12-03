@@ -52,10 +52,7 @@ use crate::audio::MicWrite;
 use crate::core::{PRIMARY_DISPLAY, Role};
 use crate::http::auth::{RoleCeiling, handshake_session_token, query_param};
 use crate::http::listen::ConnInfo;
-use crate::input::authority::{
-    VIEWER_ALLOWED_PREFIXES, VIEWER_COLLAB_EXTRA_PREFIXES, VIEWER_SILENT_DROP_PREFIXES,
-    page_put_to_use, starts_with_any,
-};
+use crate::input::authority::{Admission, may_feed_microphone, page_put_to_use};
 use crate::settings::{WS_MAX_MESSAGE_BYTES, settings};
 use crate::stats::stats_request;
 use crate::ws::client::{
@@ -67,8 +64,7 @@ use crate::ws::host::MicUplink;
 use crate::ws::link::MAX_UINT16_FRAME_ID;
 use crate::ws::now;
 use crate::ws::protocol::{
-    ClientSettings, OPCODE_GZIP, OPCODE_MIC, OPCODE_WEBCAM, SECURE_INPUT_PREFIXES,
-    WEBCAM_HEADER_LEN, inflate_gz_bounded,
+    ClientSettings, OPCODE_GZIP, OPCODE_MIC, OPCODE_WEBCAM, WEBCAM_HEADER_LEN, inflate_gz_bounded,
 };
 use crate::ws::server::{
     MAX_RECENT_CLIENTS, RECONNECT_DEBOUNCE_MS, VIEWER_RESUME_MIN_INTERVAL_S, WsService,
@@ -554,9 +550,8 @@ impl Connection {
     /// `0x02`: one Opus microphone packet, gated as text input is, collab escape hatch included,
     /// so both transports gate the mixer alike.
     async fn handle_mic(&mut self, payload: &[u8]) {
-        let perms = self.client.perms();
-        let allowed = !perms.is_viewer() || self.service.is_collaborator(perms.token.as_deref());
-        if !allowed {
+        let sender = self.service.input_sender(&self.client);
+        if !may_feed_microphone(&sender, settings().enable_collab().on) {
             if !self.mic_disabled_sent {
                 self.mic_disabled_sent = true;
                 info!(target: "ws", "Dropping microphone data from view-only client {}.", self.client.remote);
@@ -621,18 +616,10 @@ impl Connection {
             }
             return Flow::Continue(());
         }
-        let perms = self.client.perms();
-        if perms.is_viewer() {
-            let collaborator = self.service.is_collaborator(perms.token.as_deref());
-            let allowed = starts_with_any(message, VIEWER_ALLOWED_PREFIXES)
-                || (collaborator && starts_with_any(message, VIEWER_COLLAB_EXTRA_PREFIXES));
-            if !allowed {
-                if !starts_with_any(message, VIEWER_SILENT_DROP_PREFIXES) {
-                    let head: String = message.chars().take(100).collect();
-                    warn!(target: "ws", "DENIED unauthorized message from viewer {}: {head}...", self.client.remote);
-                }
-                return Flow::Continue(());
-            }
+        let admission = self.service.admit_input(message, &self.client);
+        if admission != Admission::Allowed {
+            admission.log_refusal("ws", &self.client.remote.to_string(), message);
+            return Flow::Continue(());
         }
         if let Some(payload) = message.strip_prefix("SETTINGS,") {
             return self.handle_settings(payload).await;
@@ -707,7 +694,7 @@ impl Connection {
             self.service.set_native_cursor_rendering(enabled).await;
             return Flow::Continue(());
         }
-        self.handle_input(message, &perms).await;
+        self.handle_input(message).await;
         Flow::Continue(())
     }
 
@@ -1359,44 +1346,10 @@ impl Connection {
     /// token table, so a re-slotted token lands on its next message), the secure-input check on
     /// the first comma-separated token, and a page beside the owner's `r,`/`s,`, which are the
     /// owner's. A page on no display has nothing to resize.
-    async fn handle_input(&mut self, message: &str, perms: &Perms) {
+    async fn handle_input(&mut self, message: &str) {
         let service = self.service.clone();
-        let secure = service.deps.tokens.is_secure();
-        if message.starts_with("js,") {
-            let slot = if secure {
-                perms
-                    .token
-                    .as_deref()
-                    .and_then(|t| service.deps.tokens.lookup(t))
-                    .map(|e| e.slot)
-                    .unwrap_or(Json::Null)
-            } else {
-                perms.slot.clone()
-            };
-            let role = if perms.is_viewer() {
-                Role::Viewer
-            } else {
-                Role::Controller
-            };
-            if crate::gamepad::slot_denied(
-                message,
-                role,
-                Some(&slot).filter(|s| !s.is_null()),
-                secure,
-            ) {
-                let head: String = message.chars().take(32).collect();
-                warn!(target: "ws", "DENIED gamepad input from {}: {head} does not match slot {slot}.", self.client.remote);
-                return;
-            }
-        }
-        if secure
-            && SECURE_INPUT_PREFIXES.contains(&message.split(',').next().unwrap_or(""))
-            && !service.holds_input_authority(&perms.role, perms.token.as_deref())
-        {
-            return;
-        }
         let sizing = message.starts_with("r,") || message.starts_with("s,");
-        if sizing && (self.display_id.is_none() || service.reg.lock().is_beside(self.client.id)) {
+        if sizing && self.display_id.is_none() {
             return;
         }
         if let Some(input) = service.input() {

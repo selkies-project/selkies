@@ -31,10 +31,13 @@ use pcmflux::AudioPlayback;
 use selkies_rtc::rtp::codecs::Codec;
 use selkies_rtc::rtp::receiver::ReceivedFrame;
 use selkies_rtc::signaling::ClientType;
+use serde_json::Value as Json;
 use tokio::sync::mpsc;
 
 use crate::audio::microphone_playback_settings;
 use crate::core::Role;
+use crate::input::authority::may_feed_microphone;
+use crate::settings::settings;
 use crate::webcam::{VirtualWebcam, codec_by_name, shared_webcam, webcam_uplink_allowed};
 use crate::webrtc::engine::RtcEngine;
 use crate::webrtc::peer::Uplink;
@@ -91,8 +94,10 @@ fn on_mic(engine: &Arc<RtcEngine>, peer: &str, frame: ReceivedFrame) {
         let Some(entry) = peers.get(peer) else { return };
         (entry.client_type, entry.client_token.clone())
     };
-    let allowed =
-        client_type != ClientType::Viewer || engine.viewer_is_collaborator(token.as_deref());
+    let allowed = may_feed_microphone(
+        &engine.input_sender(client_type, token.as_deref(), &Json::Null),
+        settings().enable_collab().on,
+    );
     let queue = {
         let mut peers = engine.peers.lock();
         let Some(state) = peers.get_mut(peer).and_then(|p| p.mic.as_mut()) else {

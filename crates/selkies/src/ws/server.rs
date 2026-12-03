@@ -51,6 +51,7 @@ use crate::display::{
 };
 use crate::files::pacing::TransferPacer;
 use crate::http::audit::rfc3339;
+use crate::input::authority::{Admission, Sender, admit};
 use crate::settings::{
     CODEC_LABELS, STREAM_SETTINGS, WS_MESSAGE_SIZE_HARD_CAP, codec_for_encoder, effective_use_cpu,
     encoder_for_codec, settings, settings_mut,
@@ -268,6 +269,46 @@ impl WsService {
             return false;
         }
         self.holds_input_authority(role, token)
+    }
+
+    /// What the input gates read about a client: its role, its tokens' standing in the live
+    /// table, the gamepad slot it is held to (its token's under a master token, else the slot it
+    /// claimed), and whether it shares a display it does not own.
+    pub(crate) fn input_sender(&self, client: &Client) -> Sender {
+        let perms = client.perms();
+        let tokens = &self.deps.tokens;
+        let slot = if tokens.is_secure() {
+            perms
+                .token
+                .as_deref()
+                .and_then(|t| tokens.lookup(t))
+                .map_or(Json::Null, |e| e.slot)
+        } else {
+            perms.slot.clone()
+        };
+        Sender {
+            role: Some(if perms.is_viewer() {
+                Role::Viewer
+            } else {
+                Role::Controller
+            }),
+            holds_mk_token: tokens
+                .active_mk_token()
+                .is_some_and(|mk| perms.token.as_deref() == Some(mk.as_str())),
+            input_authorized: self.holds_input_authority(&perms.role, perms.token.as_deref()),
+            slot: Some(slot).filter(|s| !s.is_null()),
+            co_controller: self.reg.lock().is_beside(client.id),
+        }
+    }
+
+    /// The input authority's verdict on one message from `client`.
+    pub(crate) fn admit_input(&self, msg: &str, client: &Client) -> Admission {
+        admit(
+            msg,
+            &self.input_sender(client),
+            self.deps.tokens.is_secure(),
+            settings().enable_collab().on,
+        )
     }
 
     /// Whether a viewer is a collaborator: it holds the mk token, with `enable_collab` on.

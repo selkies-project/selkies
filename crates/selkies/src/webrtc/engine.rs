@@ -66,10 +66,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::display::capture::CommonFrames;
-use crate::input::authority::{
-    SECURE_INPUT_VERBS, VIEWER_ALLOWED_PREFIXES, VIEWER_COLLAB_EXTRA_PREFIXES,
-    VIEWER_SILENT_DROP_PREFIXES, starts_with_any,
-};
+use crate::input::authority::{Admission, Sender, admit};
 use crate::settings::{WEBRTC_ENCODER_CHOICES, settings, software_encoders, software_video_path};
 use crate::stats::stats_request;
 use crate::webrtc::bridge::{BridgeHooks, PipelineBridge};
@@ -1426,58 +1423,36 @@ impl RtcEngine {
         self.mk_input_authorized(token)
     }
 
-    /// Secure-mode input authority, mirroring the WebSockets gate; `SECURE_INPUT_VERBS` and the
-    /// keyboard, mouse, and clipboard set come only from the holder of it.
-    fn secure_input_denied(&self, msg: &str, token: Option<&str>) -> bool {
-        if !self.tokens.is_secure() {
-            return false;
-        }
-        let head = msg.split(',').next().unwrap_or("");
-        if !SECURE_INPUT_VERBS.contains(&head)
-            && !starts_with_any(msg, VIEWER_COLLAB_EXTRA_PREFIXES)
-        {
-            return false;
-        }
-        let authorized = self.mk_input_authorized(token);
-        if !authorized {
-            let shown: String = msg.chars().take(32).collect();
-            warn!(target: "webrtc", "Dropping unauthorized secure-mode input: {shown}");
-        }
-        !authorized
-    }
-
-    /// Gamepad slot authority, mirroring the WebSockets gate: a client may only drive the slot it
-    /// holds. Under a master token the slot comes from the live table; otherwise from the peer's
-    /// hello claim. A controller's claim of slot 1 is registry identity rather than a gamepad
-    /// restriction, and is dropped, so the same client in the same role is governed the same on both
-    /// transports.
-    fn gamepad_denied(
+    /// What the input gates read about a peer: its role, its token's standing in the live table,
+    /// and the gamepad slot it is held to. Under a master token the slot comes from the live
+    /// table; otherwise from the peer's hello claim, and a controller's claim of slot 1 is registry
+    /// identity rather than a gamepad restriction, so it is dropped.
+    pub fn input_sender(
         &self,
-        msg: &str,
         client_type: ClientType,
         token: Option<&str>,
         slot: &Json,
-    ) -> bool {
-        if !msg.starts_with("js,") {
-            return false;
-        }
-        let role = if client_type == ClientType::Controller {
-            crate::core::Role::Controller
-        } else {
-            crate::core::Role::Viewer
-        };
-        let secure = self.tokens.is_secure();
-        let held = if secure {
-            token
-                .and_then(|t| self.tokens.lookup(t))
-                .map(|e| e.slot)
-                .filter(|s| !s.is_null())
-        } else if role == crate::core::Role::Viewer {
-            Some(slot.clone()).filter(|s| !s.is_null())
-        } else {
+    ) -> Sender {
+        let controller = client_type == ClientType::Controller;
+        let held = if self.tokens.is_secure() {
+            token.and_then(|t| self.tokens.lookup(t)).map(|e| e.slot)
+        } else if controller {
             None
+        } else {
+            Some(slot.clone())
         };
-        crate::gamepad::slot_denied(msg, role, held.as_ref(), secure)
+        Sender {
+            role: Some(if controller {
+                crate::core::Role::Controller
+            } else {
+                crate::core::Role::Viewer
+            }),
+            holds_mk_token: token
+                .is_some_and(|t| self.tokens.active_mk_token().as_deref() == Some(t)),
+            input_authorized: self.mk_input_authorized(token),
+            slot: held.filter(|s| !s.is_null()),
+            co_controller: false,
+        }
     }
 
     /// Pre-filter one channel message before the input dialect, in order: a gzip'd payload is
@@ -1574,28 +1549,19 @@ impl RtcEngine {
                 .await;
             return;
         }
-        let is_viewer = client_type == ClientType::Viewer;
-        if is_viewer && msg.starts_with("SETTINGS,") {
+        if client_type == ClientType::Viewer && msg.starts_with("SETTINGS,") {
             debug!(target: "webrtc", "Ignoring SETTINGS payload from a viewer (display '{display}')");
             return;
         }
-        if is_viewer
-            && !starts_with_any(&msg, VIEWER_ALLOWED_PREFIXES)
-            && !(starts_with_any(&msg, VIEWER_COLLAB_EXTRA_PREFIXES)
-                && self.viewer_is_collaborator(token.as_deref()))
-        {
-            if !starts_with_any(&msg, VIEWER_SILENT_DROP_PREFIXES) {
-                let shown: String = msg.chars().take(32).collect();
-                warn!(target: "webrtc", "Dropping unauthorized viewer input: {shown}");
-            }
-            return;
-        }
-        if self.secure_input_denied(&msg, token.as_deref()) {
-            return;
-        }
-        if self.gamepad_denied(&msg, client_type, token.as_deref(), &slot) {
-            let shown: String = msg.chars().take(32).collect();
-            warn!(target: "webrtc", "Dropping gamepad input for a slot this peer does not hold: {shown}");
+        let sender = self.input_sender(client_type, token.as_deref(), &slot);
+        let admission = admit(
+            &msg,
+            &sender,
+            self.tokens.is_secure(),
+            settings().enable_collab().on,
+        );
+        if admission != Admission::Allowed {
+            admission.log_refusal("webrtc", &format!("peer {peer_id}"), &msg);
             return;
         }
         if msg == "STOP_VIDEO" || msg == "START_VIDEO" {

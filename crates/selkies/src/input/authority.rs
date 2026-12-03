@@ -4,61 +4,137 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Input authority shared by both transports, so a modified client cannot inject input a
-//! controller did not grant.
+//! Input authority: who may send each verb of the message dialect. Both transports apply it to
+//! every message they act on, and the dispatcher applies it again to every message it is handed,
+//! so a modified client cannot inject input a controller did not grant, whichever path carries
+//! its message.
 //!
-//! A read-only viewer peer (shared or player co-op) may send only `VIEWER_ALLOWED_PREFIXES`; a
-//! viewer holding the active mk token while `enable_collab` is on (a read-write collaborator)
-//! may additionally send `VIEWER_COLLAB_EXTRA_PREFIXES`, the keyboard, mouse, and clipboard
-//! set, including `co,` because IME commits and atomic typing arrive that way. `cmd`, `apps`, and
-//! every settings-mutating message stay controller-only. Blur and visibility lifecycle noise and a
-//! trackpad page's pointer echo request (`VIEWER_SILENT_DROP_PREFIXES`) from a read-only viewer
-//! are normal operation and are dropped without a warning. In secure mode (a master token is
-//! set) every peer is additionally held to the token check for input: the active mk-token
-//! holder, or a controller-role token while no mk token is provisioned. A `js,` message names
-//! its own gamepad index, so `gamepad::slot_denied` decides separately whether its sender holds
-//! that slot.
+//! [`VERBS`] names every verb a page may send and the least its sender needs: any page, a
+//! collaborator (a controller, or a viewer holding the active mk token while `enable_collab` is
+//! on, which adds the keyboard, mouse, and clipboard set, `co` included because IME commits and
+//! atomic typing arrive that way), or a controller. A verb it does not name is refused from
+//! everyone, so a verb a handler learns does nothing until its entry says who may send it. In
+//! secure mode (a master token is set) the verbs that drive the session are further held to the
+//! token check for input: the active mk-token holder, or a controller-role token while no mk
+//! token is provisioned. A read-only viewer's blur reset and a trackpad page's pointer echo
+//! request are normal operation and are dropped without a warning. A `js,` message names its own
+//! gamepad index, so `gamepad::slot_denied` decides separately whether its sender holds that
+//! slot.
 
 use serde_json::Value as Json;
 
 use crate::core::Role;
 use crate::gamepad::slot_denied;
 
-/// What a read-only viewer may send.
-pub const VIEWER_ALLOWED_PREFIXES: &[&str] = &[
-    "SETTINGS,",
-    "START_VIDEO",
+/// The least a sender needs to send a verb.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// Any page of the session, a read-only viewer's included.
+    Viewer,
+    /// A controller, or a viewer holding the active mk token while `enable_collab` is on.
+    Collaborator,
+    /// A controller.
+    Controller,
+}
+
+/// One verb of the dialect: who may send it, whether secure mode also holds it to the token
+/// check for input, and whether a read-only viewer's copy is dropped without a warning.
+#[derive(Clone, Copy, Debug)]
+pub struct Verb {
+    pub name: &'static str,
+    pub need: Need,
+    pub drives_session: bool,
+    pub viewer_noise: bool,
+}
+
+const fn verb(name: &'static str, need: Need) -> Verb {
+    Verb {
+        name,
+        need,
+        drives_session: false,
+        viewer_noise: false,
+    }
+}
+
+const fn drives(name: &'static str, need: Need) -> Verb {
+    Verb {
+        name,
+        need,
+        drives_session: true,
+        viewer_noise: false,
+    }
+}
+
+const fn noise(name: &'static str) -> Verb {
+    Verb {
+        name,
+        need: Need::Collaborator,
+        drives_session: true,
+        viewer_noise: true,
+    }
+}
+
+/// Every verb a page may send, whichever transport carries it.
+pub const VERBS: &[Verb] = &[
+    verb("SETTINGS", Need::Viewer),
+    verb("START_VIDEO", Need::Viewer),
     // A viewer must pause its own feed on tab hide, or a broadcast pause can never trigger.
-    "STOP_VIDEO",
-    "REQUEST_KEYFRAME",
-    "js,",
+    verb("STOP_VIDEO", Need::Viewer),
+    verb("REQUEST_KEYFRAME", Need::Viewer),
+    verb("js", Need::Viewer),
+    drives("kd", Need::Collaborator),
+    drives("ku", Need::Collaborator),
+    drives("kh", Need::Collaborator),
+    noise("kr"),
+    drives("m", Need::Collaborator),
+    drives("m2", Need::Collaborator),
+    drives("sf", Need::Collaborator),
+    drives("sfe", Need::Collaborator),
+    drives("co", Need::Collaborator),
+    noise("_pointer_echo"),
+    drives("cws", Need::Collaborator),
+    drives("cbs", Need::Collaborator),
+    drives("cwd", Need::Collaborator),
+    drives("cbd", Need::Collaborator),
+    drives("cwe", Need::Collaborator),
+    drives("cbe", Need::Collaborator),
+    drives("cw", Need::Collaborator),
+    drives("cb", Need::Collaborator),
+    noise("cr"),
+    drives("REQUEST_CLIPBOARD", Need::Collaborator),
+    drives("cmd", Need::Controller),
+    drives("apps", Need::Controller),
+    verb("_ebc", Need::Controller),
+    verb("p", Need::Controller),
+    verb("SET_NATIVE_CURSOR_RENDERING", Need::Controller),
+    verb("vp", Need::Controller),
+    verb("r", Need::Controller),
+    verb("s", Need::Controller),
+    verb("vb", Need::Controller),
+    verb("ab", Need::Controller),
+    verb("_arg_fps", Need::Controller),
+    verb("_f", Need::Controller),
+    verb("_l", Need::Controller),
+    verb("_rc", Need::Controller),
+    verb("_crf", Need::Controller),
+    verb("_stats", Need::Controller),
+    verb("_stats_video", Need::Controller),
+    verb("_stats_audio", Need::Controller),
+    verb("pong", Need::Controller),
+    verb("CLIENT_FRAME_ACK", Need::Controller),
+    verb("DECODE_PACE", Need::Controller),
+    verb("LOST_FRAME", Need::Controller),
+    verb("PAGE_HIDDEN", Need::Controller),
+    verb("PAGE_SHOWN", Need::Controller),
+    verb("START_AUDIO", Need::Controller),
+    verb("STOP_AUDIO", Need::Controller),
 ];
 
-/// What a collaborator may send beyond `VIEWER_ALLOWED_PREFIXES`.
-pub const VIEWER_COLLAB_EXTRA_PREFIXES: &[&str] = &[
-    "kd",
-    "ku",
-    "kh",
-    "kr",
-    "m",
-    "m2",
-    "co,",
-    "cws",
-    "cbs",
-    "cwd",
-    "cbd",
-    "cwe",
-    "cbe",
-    "cw",
-    "cb",
-    "cr",
-    "REQUEST_CLIPBOARD",
-    "_pointer_echo,",
-    "sf",
-];
-
-/// A read-only viewer's messages refused without a warning.
-pub const VIEWER_SILENT_DROP_PREFIXES: &[&str] = &["kr", "cr", "_pointer_echo"];
+/// The entry of the verb `msg` opens with, its text up to the first comma or space.
+pub fn verb_of(msg: &str) -> Option<&'static Verb> {
+    let name = msg.split([',', ' ']).next().unwrap_or("");
+    VERBS.iter().find(|v| v.name == name)
+}
 
 /// A person at work through a page: a key pressed, the pointer moved or pressed, a gamepad's
 /// button, an IME's text. Key releases, a blur's resets, a gamepad's axes, which a drifting
@@ -77,13 +153,9 @@ pub fn page_put_to_use(msg: &str) -> bool {
     starts_with_any(msg, PAGE_USE_PREFIXES)
 }
 
-/// The verbs secure mode holds to the token check on either transport: what drives the desktop
-/// or runs on it, whatever role the connection has.
-pub const SECURE_INPUT_VERBS: &[&str] = &["cmd", "apps", "co"];
-
-/// What a transport knows about a message's sender, as the gates read it; the host answers it
-/// per message (`InputHost::sender`) from its live token table, so a revocation or a re-slot
-/// lands on the next message.
+/// What a transport knows about a message's sender, as the gates read it; each transport
+/// answers it from its live token table whenever a message is admitted, so a revocation or a
+/// re-slot lands on the next message.
 #[derive(Clone, Debug, Default)]
 pub struct Sender {
     /// The connection's role; unknown reads as a viewer, the fail-safe.
@@ -94,8 +166,8 @@ pub struct Sender {
     /// Secure mode's token-level input authority: the active mk-token holder, or a
     /// controller-role token while no mk token is provisioned.
     pub input_authorized: bool,
-    /// The `slot` entry of the connection's token or the slot it claimed, as
-    /// `gamepad::token_slots` reads it; None when it holds none.
+    /// The slot a `js,` message is held to, as `gamepad::token_slots` reads it; None when the
+    /// sender holds none.
     pub slot: Option<Json>,
     /// Whether the connection shares a display it does not own: the display's owner sizes it
     /// and sets its density, so its `r,` and `s,` are dropped.
@@ -109,15 +181,55 @@ pub enum Admission {
     Allowed,
     /// Refused as normal operation; nothing is logged.
     DroppedSilently,
-    /// A read-only viewer sent what it may not.
+    /// A viewer sent what its role may not.
     UnauthorizedViewer,
     /// Secure-mode input from a token without input authority.
     UnauthorizedSecure,
     /// A `js,` message for a slot the sender does not hold.
     GamepadSlot,
+    /// A verb [`VERBS`] does not name.
+    UnknownVerb,
 }
 
-/// Admit or refuse one client message by the sender's role and tokens.
+impl Admission {
+    /// Log a refusal under `target`: a refused viewer and an unknown verb at WARN, a secure-mode
+    /// refusal, which every move of a page whose token lacks input authority meets, at DEBUG.
+    pub fn log_refusal(self, target: &str, from: &str, msg: &str) {
+        let head: String = msg.chars().take(32).collect();
+        match self {
+            Admission::Allowed | Admission::DroppedSilently => {}
+            Admission::UnauthorizedViewer => {
+                log::warn!(target: target, "DENIED unauthorized message from viewer {from}: {head}")
+            }
+            Admission::UnauthorizedSecure => {
+                log::debug!(target: target, "Dropping secure-mode input from {from} without input authority: {head}")
+            }
+            Admission::GamepadSlot => {
+                log::warn!(target: target, "DENIED gamepad input from {from}: {head} is not for a slot it holds")
+            }
+            Admission::UnknownVerb => {
+                log::warn!(target: target, "Dropping unknown message from {from}: {head}")
+            }
+        }
+    }
+}
+
+/// Whether `sender`'s role meets `need`.
+pub fn permits(need: Need, sender: &Sender, collab_enabled: bool) -> bool {
+    let controller = sender.role == Some(Role::Controller);
+    match need {
+        Need::Viewer => true,
+        Need::Collaborator => controller || (collab_enabled && sender.holds_mk_token),
+        Need::Controller => controller,
+    }
+}
+
+/// Whether `sender` may feed the session's microphone: whoever may type may speak.
+pub fn may_feed_microphone(sender: &Sender, collab_enabled: bool) -> bool {
+    permits(Need::Collaborator, sender, collab_enabled)
+}
+
+/// Admit or refuse one client message by its verb's entry and the sender's role and tokens.
 ///
 /// Args:
 ///   msg: The raw message.
@@ -125,30 +237,24 @@ pub enum Admission {
 ///   is_secure: Whether a master token is set.
 ///   collab_enabled: The `enable_collab` setting.
 pub fn admit(msg: &str, sender: &Sender, is_secure: bool, collab_enabled: bool) -> Admission {
+    let Some(verb) = verb_of(msg) else {
+        return Admission::UnknownVerb;
+    };
     let role = sender.role.unwrap_or(Role::Viewer);
-    if role == Role::Viewer {
-        let collaborator = collab_enabled && sender.holds_mk_token;
-        let allowed = starts_with_any(msg, VIEWER_ALLOWED_PREFIXES)
-            || (collaborator && starts_with_any(msg, VIEWER_COLLAB_EXTRA_PREFIXES));
-        if !allowed {
-            return if starts_with_any(msg, VIEWER_SILENT_DROP_PREFIXES) {
-                Admission::DroppedSilently
-            } else {
-                Admission::UnauthorizedViewer
-            };
-        }
+    if !permits(verb.need, sender, collab_enabled) {
+        return if verb.viewer_noise {
+            Admission::DroppedSilently
+        } else {
+            Admission::UnauthorizedViewer
+        };
     }
-    if is_secure && !sender.input_authorized {
-        let verb = msg.split(',').next().unwrap_or("");
-        if SECURE_INPUT_VERBS.contains(&verb) || starts_with_any(msg, VIEWER_COLLAB_EXTRA_PREFIXES)
-        {
-            return Admission::UnauthorizedSecure;
-        }
+    if is_secure && !sender.input_authorized && verb.drives_session {
+        return Admission::UnauthorizedSecure;
     }
     if slot_denied(msg, role, sender.slot.as_ref(), is_secure) {
         return Admission::GamepadSlot;
     }
-    if sender.co_controller && (msg.starts_with("r,") || msg.starts_with("s,")) {
+    if sender.co_controller && (verb.name == "r" || verb.name == "s") {
         return Admission::DroppedSilently;
     }
     Admission::Allowed
@@ -274,5 +380,171 @@ mod tests {
         );
         assert_eq!(admit("kd,97", &shared, false, true), Admission::Allowed);
         assert!(page_put_to_use("kd,97") && !page_put_to_use("ku,97"));
+    }
+
+    fn names(filter: impl Fn(&Verb) -> bool) -> Vec<&'static str> {
+        let mut out: Vec<&str> = VERBS.iter().filter(|v| filter(v)).map(|v| v.name).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// What a read-only viewer and a collaborator may send is the threat model's rule: widening
+    /// either is a maintainer's call, so it has to change here as well as in the table.
+    #[test]
+    fn the_viewer_and_collaborator_sets_are_pinned() {
+        assert_eq!(
+            names(|v| v.need == Need::Viewer),
+            [
+                "REQUEST_KEYFRAME",
+                "SETTINGS",
+                "START_VIDEO",
+                "STOP_VIDEO",
+                "js"
+            ]
+        );
+        assert_eq!(
+            names(|v| v.need == Need::Collaborator),
+            [
+                "REQUEST_CLIPBOARD",
+                "_pointer_echo",
+                "cb",
+                "cbd",
+                "cbe",
+                "cbs",
+                "co",
+                "cr",
+                "cw",
+                "cwd",
+                "cwe",
+                "cws",
+                "kd",
+                "kh",
+                "kr",
+                "ku",
+                "m",
+                "m2",
+                "sf",
+                "sfe"
+            ]
+        );
+        assert_eq!(
+            names(|v| v.need == Need::Controller && v.drives_session),
+            ["apps", "cmd"]
+        );
+        let mut seen = std::collections::HashSet::new();
+        assert!(
+            VERBS.iter().all(|v| seen.insert(v.name)),
+            "each verb has one entry"
+        );
+    }
+
+    #[test]
+    fn every_entry_is_enforced_for_every_sender() {
+        let viewer = Sender {
+            role: Some(Role::Viewer),
+            ..Default::default()
+        };
+        let collaborator = Sender {
+            role: Some(Role::Viewer),
+            holds_mk_token: true,
+            input_authorized: true,
+            ..Default::default()
+        };
+        let controller = Sender {
+            role: Some(Role::Controller),
+            input_authorized: true,
+            ..Default::default()
+        };
+        let unauthorized = Sender {
+            role: Some(Role::Controller),
+            ..Default::default()
+        };
+        for v in VERBS.iter().filter(|v| v.name != "js") {
+            let msg = format!("{},1", v.name);
+            let viewer_ok = admit(&msg, &viewer, false, true) == Admission::Allowed;
+            assert_eq!(viewer_ok, v.need == Need::Viewer, "a viewer's {msg}");
+            assert_eq!(
+                admit(&msg, &Sender::default(), false, true) == Admission::Allowed,
+                viewer_ok,
+                "an unknown role is a viewer: {msg}"
+            );
+            assert_eq!(
+                admit(&msg, &collaborator, false, true) == Admission::Allowed,
+                v.need != Need::Controller,
+                "a collaborator's {msg}"
+            );
+            assert_eq!(
+                admit(&msg, &collaborator, false, false) == Admission::Allowed,
+                viewer_ok,
+                "a collaborator without enable_collab is a viewer: {msg}"
+            );
+            assert_eq!(
+                admit(&msg, &controller, true, true),
+                Admission::Allowed,
+                "a controller with input authority: {msg}"
+            );
+            assert_eq!(
+                admit(&msg, &unauthorized, true, true) == Admission::UnauthorizedSecure,
+                v.drives_session,
+                "secure mode without input authority: {msg}"
+            );
+            assert_eq!(admit(&msg, &unauthorized, false, true), Admission::Allowed);
+        }
+    }
+
+    #[test]
+    fn an_unnamed_verb_is_refused_from_everyone() {
+        let controller = Sender {
+            role: Some(Role::Controller),
+            input_authorized: true,
+            ..Default::default()
+        };
+        for msg in [
+            "shell,id",
+            "cmdx,id",
+            "",
+            ",kd",
+            "KD,97",
+            "kd97",
+            "START_VIDEOS",
+        ] {
+            assert_eq!(
+                admit(msg, &controller, false, true),
+                Admission::UnknownVerb,
+                "{msg:?}"
+            );
+        }
+        assert_eq!(verb_of("co,end,x").map(|v| v.name), Some("co"));
+        assert_eq!(verb_of("LOST_FRAME 7").map(|v| v.name), Some("LOST_FRAME"));
+    }
+
+    /// Every verb the dispatcher acts on has an entry: one it learned without one is refused
+    /// before it is reached, so this is what says which entry it lacks.
+    #[test]
+    fn every_dispatched_verb_has_an_entry() {
+        let source = include_str!("dispatch.rs");
+        let start = source
+            .find("async fn dispatch_message")
+            .expect("the dispatcher");
+        let body = &source[start..];
+        let end = body.find("\n    }\n").expect("its end");
+        let mut found = Vec::new();
+        for line in body[..end].lines() {
+            let arm_indent = line.len() - line.trim_start().len() == 12;
+            let line = line.trim_start();
+            if !arm_indent || !(line.starts_with('"') || line.starts_with("| \"")) {
+                continue;
+            }
+            let arm = line.split(" if ").next().unwrap_or(line);
+            let arm = arm.split("=>").next().unwrap_or(arm);
+            for (i, part) in arm.split('"').enumerate() {
+                if i % 2 == 1 {
+                    found.push(part.to_string());
+                }
+            }
+        }
+        assert!(found.len() > 30, "the scan reads the arms: {found:?}");
+        let missing: Vec<&String> = found.iter().filter(|n| verb_of(n).is_none()).collect();
+        assert!(missing.is_empty(), "no entry in VERBS for {missing:?}");
     }
 }

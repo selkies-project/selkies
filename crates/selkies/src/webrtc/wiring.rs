@@ -205,36 +205,17 @@ pub struct RtcInputHost {
 impl InputHost for RtcInputHost {
     fn sender(&self, conn: Option<ConnId>) -> Sender {
         let engine = self.service.engine();
-        let Some(details) = conn.and_then(|id| {
+        let details = conn.and_then(|id| {
             engine
                 .peers
                 .lock()
                 .iter()
                 .find(|(_, p)| p.conn == id)
                 .map(|(_, p)| (p.client_type, p.client_token.clone(), p.client_slot.clone()))
-        }) else {
-            return Sender::default();
-        };
-        let (client_type, token, slot) = details;
-        let tokens = &self.service.deps.tokens;
-        let slot = match token.as_deref() {
-            Some(token) => tokens.lookup(token).map_or(Json::Null, |e| e.slot),
-            None => slot,
-        };
-        Sender {
-            role: Some(if client_type == ClientType::Controller {
-                Role::Controller
-            } else {
-                Role::Viewer
-            }),
-            holds_mk_token: tokens
-                .active_mk_token()
-                .is_some_and(|mk| token.as_deref() == Some(mk.as_str())),
-            input_authorized: engine.mk_input_authorized(token.as_deref()),
-            slot: Some(slot).filter(|s| !s.is_null()),
-            // Held back ahead of the dialect, in `on_peer_data_message`.
-            co_controller: false,
-        }
+        });
+        details.map_or_else(Sender::default, |(client_type, token, slot)| {
+            engine.input_sender(client_type, token.as_deref(), &slot)
+        })
     }
 
     fn send_system_action(&self, conn: Option<ConnId>, action: &str) {

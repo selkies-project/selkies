@@ -1701,7 +1701,7 @@ async fn receive_gates_and_verbs() {
         ..Default::default()
     };
     assert_eq!(
-        h.receive("kd,97", "primary", A).await,
+        h.on_message("kd,97", "primary", A).await,
         Admission::UnauthorizedViewer
     );
     assert!(
@@ -1709,11 +1709,11 @@ async fn receive_gates_and_verbs() {
         "a refused key is not tracked"
     );
     assert_eq!(
-        h.receive("kr", "primary", A).await,
+        h.on_message("kr", "primary", A).await,
         Admission::DroppedSilently
     );
     assert_eq!(
-        h.receive("SETTINGS,{}", "primary", A).await,
+        h.on_message("SETTINGS,{}", "primary", A).await,
         Admission::Allowed
     );
     assert!(
@@ -1721,7 +1721,7 @@ async fn receive_gates_and_verbs() {
         "a viewer's settings never reach the display"
     );
     assert_eq!(
-        h.receive("js,b,0,1,1", "primary", A).await,
+        h.on_message("js,b,0,1,1", "primary", A).await,
         Admission::GamepadSlot,
         "a viewer without a slot drives none"
     );
@@ -1731,7 +1731,7 @@ async fn receive_gates_and_verbs() {
         ..Default::default()
     };
     assert_eq!(
-        h.receive("js,b,0,1,1", "primary", A).await,
+        h.on_message("js,b,0,1,1", "primary", A).await,
         Admission::Allowed
     );
     assert_eq!(
@@ -1770,7 +1770,7 @@ async fn receive_gates_and_verbs() {
         "pong",
         "cmd,true",
     ] {
-        h.receive(msg, "primary", A).await;
+        h.on_message(msg, "primary", A).await;
     }
     assert_eq!(
         rec.calls(),
@@ -2324,4 +2324,60 @@ fn a_rootful_xwayland_is_adopted_only_when_it_really_is_one() {
         std::thread::sleep(Duration::from_millis(20));
     }
     run_isolated(inner, &[("DISPLAY", &display), ("EXPECT_XWAYLAND", "1")]);
+}
+
+/// A message reaches the dispatcher's handlers only through its gate, whatever handed it over:
+/// a transport that forgot its own check, or one replaying a held message, still meets the
+/// table, so a viewer's `cmd` runs nothing even with commands enabled.
+#[tokio::test]
+async fn a_message_without_a_transport_gate_is_held_to_the_table() {
+    let pads = Arc::new(Pads::default());
+    let rec = Arc::new(Rec::default());
+    let cfg = InputConfig {
+        command_enabled: true,
+        secure: true,
+        ..Default::default()
+    };
+    let h = Dispatcher::new(
+        cfg,
+        rec.clone(),
+        pads,
+        rec.clone(),
+        None,
+        None,
+        Arc::new(crate::session_screens::AppsRunner::default()),
+    );
+    let cases = [
+        (
+            Sender {
+                role: Some(Role::Viewer),
+                ..Default::default()
+            },
+            Admission::UnauthorizedViewer,
+        ),
+        (Sender::default(), Admission::UnauthorizedViewer),
+        (
+            Sender {
+                role: Some(Role::Controller),
+                ..Default::default()
+            },
+            Admission::UnauthorizedSecure,
+        ),
+    ];
+    for (sender, refusal) in cases {
+        *rec.sender.lock().unwrap() = sender;
+        for msg in ["cmd,true", "apps,install,x", "kd,97"] {
+            assert_eq!(h.on_message(msg, "primary", A).await, refusal, "{msg}");
+        }
+        assert_eq!(
+            h.on_message("shell,true", "primary", A).await,
+            Admission::UnknownVerb
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        rec.sent.lock().unwrap().is_empty(),
+        "no command ran or answered"
+    );
+    assert!(h.state.lock().pressed_keys.is_empty(), "no key was pressed");
 }
