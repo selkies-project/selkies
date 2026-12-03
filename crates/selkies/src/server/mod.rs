@@ -103,29 +103,48 @@ async fn shutdown_signal() -> &'static str {
 /// Bring the pixelflux compositor socket up on Wayland before any session app starts, so an
 /// early-launched app finds `WAYLAND_DISPLAY`. The socket is `wayland-<N>` where
 /// `wayland_socket_index` names one, so an image can give its applications the `wayland-0`
-/// they look for.
+/// they look for. Its own screen starts at the size an X11 session's does
+/// ([`crate::commands::session::start_size`]), so an application started before a client
+/// connects meets the same screen on either backend, and `selkies resize` reaches it through
+/// the display control socket ([`crate::display::control`]).
 fn bring_up_wayland() {
-    let (width, height, render, auto_gpu, cursor, host, socket) = {
+    let ((width, height), render, auto_gpu, cursor, host, socket) = {
         let s = settings();
         if !s.wayland().on {
             return;
         }
+        let host = s.wayland_host_display().to_string();
+        let size = if host.is_empty() {
+            let (w, h) = crate::commands::session::start_size(&s);
+            (
+                i32::try_from(w).unwrap_or(i32::MAX),
+                i32::try_from(h).unwrap_or(i32::MAX),
+            )
+        } else {
+            (
+                i32::try_from(s.manual_width()).unwrap_or(i32::MAX),
+                i32::try_from(s.manual_height()).unwrap_or(i32::MAX),
+            )
+        };
         (
-            s.manual_width() as i32,
-            s.manual_height() as i32,
+            size,
             s.render_dri().to_string(),
             s.auto_gpu().to_string(),
             s.cursor_size() as i32,
-            s.wayland_host_display().to_string(),
+            host,
             s.wayland_socket(),
         )
     };
+    let own_screen = host.is_empty();
     match pixelflux::ensure_wayland_display(width, height, render, auto_gpu, cursor, socket) {
         Ok(name) if !name.is_empty() => {
             let shown = if host.is_empty() { name.clone() } else { host };
             // Before any task reads the environment: nothing else runs yet.
             unsafe { std::env::set_var("WAYLAND_DISPLAY", &shown) };
             info!(target: "server", "Wayland compositor socket: {name}");
+            if own_screen {
+                crate::display::control::serve(&name);
+            }
         }
         Ok(_) => {
             warn!(target: "server", "Wayland compositor socket did not come up within its startup window; WAYLAND_DISPLAY left unchanged.");

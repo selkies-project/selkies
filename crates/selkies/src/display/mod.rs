@@ -8,7 +8,8 @@
 //!
 //! Covers X11 RandR display management (resolution modes, extended-desktop outputs and
 //! logical monitors, framebuffer sizing), per-desktop-environment DPI application, Wayland
-//! output-id mapping and output management through `pixelflux::Compositor`, the
+//! output-id mapping and output management through `pixelflux::Compositor`, the socket
+//! `selkies resize` reaches a Wayland server's screen through (`control`), the
 //! `pixelflux::CaptureSettings` population both transports share, and the cursor payload
 //! helpers.
 //!
@@ -60,6 +61,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 pub mod capture;
+pub mod control;
 pub mod dpi;
 pub mod geometry;
 pub mod modes;

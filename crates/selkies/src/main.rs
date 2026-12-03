@@ -26,7 +26,9 @@ fn gpu_probe_tool(_prog: &str, args: &[String]) -> i32 {
 }
 
 /// `selkies resize WxH`: resizes the display and prints the size it took as `(w, h)`, or `None`;
-/// `selkies session` reads that line.
+/// `selkies session` reads that line. A Wayland server answering on the display control socket
+/// resizes its own screen ([`selkies::display::control`]); otherwise the X server `DISPLAY`
+/// names is resized here.
 fn resize_tool(prog: &str, args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("usage: {prog} <WxH>");
@@ -36,6 +38,10 @@ fn resize_tool(prog: &str, args: &[String]) -> i32 {
         eprintln!("usage: {prog} <WxH>");
         return 2;
     };
+    if let Some(answer) = selkies::display::control::request_resize(resolution) {
+        println!("{answer}");
+        return 0;
+    }
     settings::install(Settings::parse(&[], &|name| std::env::var(name).ok()));
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()

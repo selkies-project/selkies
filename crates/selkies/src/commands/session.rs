@@ -76,6 +76,18 @@ pub const XVFB_ARGS: &[&str] = &[
 /// The screen inside the framebuffer until a client sizes it, as the images start theirs: a
 /// desktop laid out or a capture started first would take all of the framebuffer.
 pub const START_SIZE: (u32, u32) = (1920, 1080);
+
+/// The size a session's screen starts at before a client sizes it, on either backend: the
+/// manual resolution where one is set, else [`START_SIZE`].
+pub fn start_size(settings: &Settings) -> (u32, u32) {
+    let (w, h) = (settings.manual_width(), settings.manual_height());
+    if settings.manual_resolution().on
+        && let (Ok(w @ 1..), Ok(h @ 1..)) = (u32::try_from(w), u32::try_from(h))
+    {
+        return (w, h);
+    }
+    START_SIZE
+}
 /// Where every X server puts its socket; a host's boot creates it.
 pub const X11_SOCKET_DIR: &str = "/tmp/.X11-unix";
 /// The host's displays, which no session reaches: Selkies is the session's display in either
@@ -1165,22 +1177,14 @@ impl Session {
         Err("Xvfb did not come up".into())
     }
 
-    /// Start the screen at the manual resolution where one is set, else at [`START_SIZE`],
-    /// through `selkies resize` run by `resize`; a server that cannot be resized keeps its
-    /// whole framebuffer, as before. Returns the line logged.
+    /// Start the screen at [`start_size`] through `selkies resize` run by `resize`; a server
+    /// that cannot be resized keeps its whole framebuffer, as before. Returns the line logged.
     pub fn size_screen(
         &self,
         settings: &Settings,
         resize: impl FnOnce(&[String], &Env) -> Option<String>,
     ) -> String {
-        let mut size = START_SIZE;
-        let manual = settings.manual_resolution().on;
-        if manual && settings.manual_width() > 0 && settings.manual_height() > 0 {
-            size = (
-                settings.manual_width() as u32,
-                settings.manual_height() as u32,
-            );
-        }
+        let size = start_size(settings);
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "selkies".to_string());
