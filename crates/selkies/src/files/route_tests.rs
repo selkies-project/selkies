@@ -806,6 +806,61 @@ async fn recording_status_reports_none_before_any_recording() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A recording a request names is an MP4: a name without the extension, with another, or that
+/// a link in the tree resolves to another's is refused before anything is made. An MP4's name
+/// in any case of the letters goes on to pixelflux, which the test below sees.
+#[tokio::test]
+async fn a_recording_named_in_a_request_is_an_mp4() {
+    let root = scratch("selkies-recording-mp4");
+    let server = state(&root, Arc::new(Recorder::default()));
+    std::fs::write(root.join("notes.txt"), b"the user's notes").unwrap();
+    symlink("notes.txt", root.join("linked.mp4")).unwrap();
+    let start = |name: &'static str| {
+        let server = server.clone();
+        async move {
+            let (status, _, body) = call(
+                &server,
+                Who::Controller,
+                Method::POST,
+                "/recording",
+                &[],
+                Body::from(format!("{{\"path\": \"{name}\"}}")),
+            )
+            .await;
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    for name in [
+        "take",
+        "take.txt",
+        "take.mp4.txt",
+        ".mp4",
+        "sub/.mp4",
+        "notes.txt",
+        "linked.mp4",
+    ] {
+        assert_eq!(
+            start(name).await,
+            (
+                StatusCode::BAD_REQUEST,
+                "Recording name must end in .mp4".to_string()
+            ),
+            "{name}"
+        );
+    }
+    let mut made: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    made.sort();
+    assert_eq!(made, ["linked.mp4", "notes.txt"], "nothing was made");
+    assert_eq!(
+        std::fs::read(root.join("notes.txt")).unwrap(),
+        b"the user's notes"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "needs an X display (DISPLAY) for pixelflux to shoot"]
 async fn a_screenshot_is_a_png_on_the_audit_trail() {
@@ -1219,7 +1274,11 @@ async fn a_recording_never_replaces_a_file_already_there() {
     let server = Arc::new(super::FilesState::new(config, super::Hooks::default()));
     std::fs::write(root.join("notes.txt"), b"the user's notes").unwrap();
     std::fs::write(root.join("take.mp4"), b"an earlier take").unwrap();
-    for name in ["notes.txt", "take.mp4"] {
+    for (name, refused) in [
+        ("notes.txt", StatusCode::BAD_REQUEST),
+        ("take.mp4", StatusCode::CONFLICT),
+        ("Other.MP4", StatusCode::CONFLICT),
+    ] {
         let (status, _, body) = call(
             &server,
             Who::Controller,
@@ -1229,9 +1288,9 @@ async fn a_recording_never_replaces_a_file_already_there() {
             Body::from(format!("{{\"path\": \"{name}\"}}")),
         )
         .await;
-        assert_ne!(
+        assert_eq!(
             status,
-            StatusCode::OK,
+            refused,
             "{name}: {}",
             String::from_utf8_lossy(&body)
         );
@@ -1245,8 +1304,11 @@ async fn a_recording_never_replaces_a_file_already_there() {
         b"an earlier take"
     );
     assert!(
-        root.join("take-2.mp4").exists(),
-        "the start made its file at the next free name"
+        root.join("take-2.mp4").exists()
+            && root.join("Other.MP4").exists()
+            && !root.join("notes-2.txt").exists(),
+        "each start made its file, at the next free name where the one asked for is taken, and \
+         the refused one made none"
     );
     std::fs::remove_dir_all(&root).unwrap();
 }

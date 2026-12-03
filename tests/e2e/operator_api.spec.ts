@@ -20,7 +20,7 @@
 //   resize of the desktop goes on in a second file at the new size. A
 //   recording onto a name already taken leaves that file as it was and
 //   records to the next free name, which the start, its files, the stop, and
-//   the audit carry.
+//   the audit carry; a name other than an MP4's is a bad request.
 // wayland: the same screenshot and recording against the Wayland backend;
 //   then a second display opened while a recording runs gets files of its
 //   own, the primary's picture resized mid-recording opens its next file at
@@ -397,6 +397,7 @@ async function resizeRound(res: Checks, label: string, page: Page): Promise<void
 /**
  * A recording onto a name already taken: the file there is left as it was,
  * and the recording goes by the next free name everywhere it is reported.
+ * A name other than an MP4's is refused before anything is made.
  */
 async function takenNameRound(res: Checks, label: string, collector: Collector): Promise<void> {
     const earlier = join(FILES_DIR, 'take.mp4');
@@ -418,6 +419,12 @@ async function takenNameRound(res: Checks, label: string, collector: Collector):
     const stop = (await collector.waitFor('recording.stop', stopsBefore + 1)).at(stopsBefore);
     res.check(`${label}: the audit carries the name the recording took`,
         start?.filename === taken && stop?.filename === taken, [start, stop?.filename]);
+    for (const name of ['notes.txt', 'take']) {
+        const [status, body] = await request('POST', '/api/recording', JSON.stringify({ path: name }), { 'Content-Type': 'application/json' });
+        res.check(`${label}: a recording named ${name} is a bad request that makes nothing`,
+            status === 400 && body.toString('utf8') === 'Recording name must end in .mp4' && !existsSync(join(FILES_DIR, name)),
+            [status, body.toString('utf8')]);
+    }
 }
 
 function freshFiles(): void {

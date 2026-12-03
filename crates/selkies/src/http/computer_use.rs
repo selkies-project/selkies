@@ -138,8 +138,9 @@ enum Endpoint {
 }
 
 impl Endpoint {
-    /// Run the request, blocking: its status and JSON reply. Only a body that is no action is
-    /// a bad request; an action or a recorder command that failed says so in a 200.
+    /// Run the request, blocking: its status and JSON reply. Only a body that is no action, or a
+    /// recording named other than an MP4, is a bad request; an action or a recorder command
+    /// that failed says so in a 200.
     fn run(self, body: &str) -> (StatusCode, String) {
         use pixelflux::computer_use as cu;
         match self {
@@ -147,7 +148,10 @@ impl Endpoint {
                 Ok(reply) => (StatusCode::OK, reply),
                 Err(cu::InvalidRequest(reply)) => (StatusCode::BAD_REQUEST, reply),
             },
-            Endpoint::RecordStart => (StatusCode::OK, cu::record_start(body)),
+            Endpoint::RecordStart => match cu::record_start(body) {
+                Ok(reply) => (StatusCode::OK, reply),
+                Err(cu::InvalidRequest(reply)) => (StatusCode::BAD_REQUEST, reply),
+            },
             Endpoint::RecordStop => (StatusCode::OK, cu::record_stop()),
             Endpoint::RecordStatus => (StatusCode::OK, cu::record_status()),
         }

@@ -1138,8 +1138,8 @@ static WAYLAND_BACKEND: Mutex<Option<CuWaylandBackend>> = Mutex::new(None);
 /// `PIXELFLUX_RECORD_*` environment variables and built-in defaults.
 #[derive(Deserialize, Default)]
 struct RecordStartRequest {
-    /// Output file name inside `PIXELFLUX_RECORD_DIR` (default: `$PIXELFLUX_RECORD`, else
-    /// `pixelflux-record-<unix_ts>.mp4` in that directory or `/tmp`).
+    /// Output file name inside `PIXELFLUX_RECORD_DIR`, an MP4's ([`mp4_name`]) (default:
+    /// `$PIXELFLUX_RECORD`, else `pixelflux-record-<unix_ts>.mp4` in that directory or `/tmp`).
     path: Option<String>,
     /// Wayland output id to record (default 0; ignored on X11).
     display: Option<u32>,
@@ -1165,25 +1165,43 @@ fn named_record_path(dir: Option<&str>, name: &str) -> Result<String, String> {
     }
 }
 
+/// Whether `name` is an MP4's: a name ending in `.mp4`, in any case of the letters.
+pub fn mp4_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+}
+
 /// Start a recording: `body` is the request's JSON
 /// ([`RecordStartRequest`]; empty takes every default), the reply the recorder's status or
-/// the error that kept it from starting.
-pub fn record_start(body: &str) -> String {
+/// the error that kept it from starting. A name that is not an MP4's ([`mp4_name`]) is an
+/// [`InvalidRequest`], refused before anything is made.
+pub fn record_start(body: &str) -> Result<String, InvalidRequest> {
+    let record_dir = std::env::var("PIXELFLUX_RECORD_DIR")
+        .ok()
+        .filter(|d| !d.is_empty());
+    record_start_in(body, record_dir.as_deref())
+}
+
+/// [`record_start`] with `record_dir` as `PIXELFLUX_RECORD_DIR`.
+fn record_start_in(body: &str, record_dir: Option<&str>) -> Result<String, InvalidRequest> {
     let req: RecordStartRequest = if body.trim().is_empty() {
         RecordStartRequest::default()
     } else {
         match serde_json::from_str(body) {
             Ok(r) => r,
-            Err(e) => return error_json(&format!("Invalid JSON: {e}")),
+            Err(e) => return Ok(error_json(&format!("Invalid JSON: {e}"))),
         }
     };
-    let record_dir = std::env::var("PIXELFLUX_RECORD_DIR")
-        .ok()
-        .filter(|d| !d.is_empty());
-    let path = match req.path {
-        Some(name) => match named_record_path(record_dir.as_deref(), &name) {
+    if req.path.as_deref().is_some_and(|name| !mp4_name(name)) {
+        return Err(InvalidRequest(error_json(
+            "a recording's name must end in .mp4",
+        )));
+    }
+    let path = match req.path.as_deref() {
+        Some(name) => match named_record_path(record_dir, name) {
             Ok(path) => path,
-            Err(e) => return error_json(&e),
+            Err(e) => return Ok(error_json(&e)),
         },
         None => std::env::var("PIXELFLUX_RECORD")
             .ok()
@@ -1197,10 +1215,7 @@ pub fn record_start(body: &str) -> String {
                 let runtime = std::env::var("XDG_RUNTIME_DIR")
                     .ok()
                     .filter(|d| !d.is_empty());
-                let dir = record_dir
-                    .as_deref()
-                    .or(runtime.as_deref())
-                    .unwrap_or("/tmp");
+                let dir = record_dir.or(runtime.as_deref()).unwrap_or("/tmp");
                 format!("{dir}/pixelflux-record-{ts}.mp4")
             }),
     };
@@ -1217,10 +1232,10 @@ pub fn record_start(body: &str) -> String {
     if let Some(a) = req.audio_socket {
         opts.audio_socket = a;
     }
-    match crate::recorder::start(opts) {
+    Ok(match crate::recorder::start(opts) {
         Ok(s) => crate::recorder::status_to_json(&s).to_string(),
         Err(e) => error_json(&e),
-    }
+    })
 }
 
 /// Stop the recording: its final status with `stopped` set, or the
@@ -1305,8 +1320,9 @@ pub(crate) fn resolve_backend() -> Result<Box<dyn CuBackend>, String> {
     crate::x11::computer_use::CuX11Backend::connect().map(|be| Box::new(be) as Box<dyn CuBackend>)
 }
 
-/// A request body that is no Computer Use action, with the JSON reply saying why; a transport
-/// answers it as a bad request.
+/// A request a transport answers as a bad request, with the JSON reply saying why: a body that
+/// is no Computer Use action, or a recording [`record_start`] is asked to name other than an
+/// MP4.
 #[derive(Debug)]
 pub struct InvalidRequest(pub String);
 
@@ -1341,7 +1357,9 @@ pub fn act(body: &str) -> String {
 
 #[cfg(test)]
 mod api_tests {
-    use super::{InvalidRequest, act, action, record_start, record_status};
+    use super::{
+        InvalidRequest, act, action, mp4_name, record_start, record_start_in, record_status,
+    };
 
     /// A body that is no action is told apart from an action that failed, and its reply is
     /// JSON whatever the parser quotes in it.
@@ -1361,13 +1379,38 @@ mod api_tests {
     #[test]
     fn the_recorder_answers_with_no_recording() {
         assert_eq!(record_status(), r#"{"active":false}"#);
-        let reply: serde_json::Value = serde_json::from_str(&record_start("{")).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&record_start("{").unwrap()).unwrap();
         assert!(
             reply["error"]
                 .as_str()
                 .is_some_and(|e| e.starts_with("Invalid JSON: ")),
             "{reply}"
         );
+    }
+
+    /// A recording a request names is an MP4's, `.mp4` in any case of the letters: another name
+    /// is a bad request, answered before its directory is looked at or anything is made, while
+    /// an MP4's name the directory refuses is an error in a 200.
+    #[test]
+    fn a_recording_named_in_a_request_is_an_mp4() {
+        assert!(mp4_name("take.mp4") && mp4_name("TAKE.MP4") && mp4_name("take.Mp4"));
+        let dir = tempfile::tempdir().unwrap();
+        let record_dir = dir.path().to_str();
+        for name in ["take", "take.txt", "take.mp4.txt", ".mp4", "../take.txt"] {
+            let body = serde_json::json!({ "path": name }).to_string();
+            for record_dir in [record_dir, None] {
+                let InvalidRequest(reply) = record_start_in(&body, record_dir).expect_err(name);
+                assert_eq!(
+                    reply, r#"{"error":"a recording's name must end in .mp4"}"#,
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let reply = record_start_in(r#"{"path":"take.mp4"}"#, None).unwrap();
+        assert!(reply.contains("needs PIXELFLUX_RECORD_DIR"), "{reply}");
+        let reply = record_start_in(r#"{"path":"../take.mp4"}"#, record_dir).unwrap();
+        assert!(reply.contains("is not a file name"), "{reply}");
     }
 }
 

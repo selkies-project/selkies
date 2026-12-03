@@ -3537,6 +3537,19 @@ async fn computer_use_answers_in_json_and_bounds_its_requests() {
         r.status
     );
     let r = app
+        .call_body(
+            "POST",
+            "/desk/record_start",
+            &authed,
+            b"{\"path\":\"notes.txt\"}",
+        )
+        .await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (400, r#"{"error":"a recording's name must end in .mp4"}"#),
+        "a recording named other than an MP4 is a bad request"
+    );
+    let r = app
         .call_body("POST", "/desk/record_stop", &authed, b"")
         .await;
     assert_eq!(

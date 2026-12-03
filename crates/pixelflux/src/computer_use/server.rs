@@ -29,11 +29,11 @@ use super::{InvalidRequest, action, record_start, record_status, record_stop};
 
 /// The recorder endpoints sharing the CU server: `record_start`, `record_stop`, and
 /// `record_status`. Returns `None` for any other URL.
-fn handle_record_endpoint(url: &str, body: &str) -> Option<String> {
+fn handle_record_endpoint(url: &str, body: &str) -> Option<Result<String, InvalidRequest>> {
     Some(match url {
         "/record_start" => record_start(body),
-        "/record_stop" => record_stop(),
-        "/record_status" => record_status(),
+        "/record_stop" => Ok(record_stop()),
+        "/record_status" => Ok(record_status()),
         _ => return None,
     })
 }
@@ -285,11 +285,8 @@ pub fn run_cu_server(listener: TcpListener) {
     });
 
     for (mut stream, url, body) in rx {
-        if let Some(json) = handle_record_endpoint(&url, &body) {
-            cu_respond(&mut stream, 200, &json);
-            continue;
-        }
-        match action(&body) {
+        let reply = handle_record_endpoint(&url, &body).unwrap_or_else(|| action(&body));
+        match reply {
             Ok(json) => cu_respond(&mut stream, 200, &json),
             Err(InvalidRequest(json)) => cu_respond(&mut stream, 400, &json),
         }

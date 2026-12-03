@@ -8,7 +8,8 @@
 //!
 //! The recording is the MP4 pixelflux makes of the session, H.264 with the session's audio as
 //! an Opus track when audio is on: POST starts one into the file-manager directory unless the
-//! body names a path, DELETE stops it, and GET reports on the current or last one. One
+//! body names a path, an MP4's (`.mp4` in any case, which the file it resolves to has too),
+//! DELETE stops it, and GET reports on the current or last one. One
 //! recording at a time; starting a second or stopping none is a conflict. A recording is a set
 //! of files, listed in `files`: on Wayland each display that streams is recorded into files of
 //! its own unless the body names one `display` (a display the compositor does not have is not
@@ -38,6 +39,8 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as Json, json};
+
+use pixelflux::computer_use::mp4_name;
 
 use super::confine::{Confined, FileRoot, WalkError};
 use super::{FilesState, body_bytes, query_param, text};
@@ -167,6 +170,10 @@ pub async fn handle_recording_start(
             "Recording path leaves the file-manager directory",
         );
     };
+    if !mp4_name(&name) || !mp4_name(&target.as_path().to_string_lossy()) {
+        log::warn!(target: "server", "Refused a recording not named as an MP4: {name:?}");
+        return text(StatusCode::BAD_REQUEST, "Recording name must end in .mp4");
+    }
     if pixelflux::recording_status().is_some_and(|s| s.active) {
         return refused("a recording is already active");
     }
