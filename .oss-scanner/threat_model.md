@@ -165,8 +165,9 @@
   or records into is opened from it by descriptor (`FileRoot::pin`, `pin_parent`, `open_dir_fd`) and never looked
   up by name again, so a link swapped in after the check cannot lead it out; a recording creates each of its files
   new (`O_EXCL`) there, at the first free name where the one asked for is taken, so it writes over no file, a start
-  that then fails included, and a name a request gives it (`/api/recording`, `/record_start`) ends in `.mp4`; and
-  `crates/selkies/clippy.toml`
+  that then fails included, and a name a request gives it (`/api/recording`, `/record_start`) ends in `.mp4`; a
+  recording's audio socket is `PIXELFLUX_RECORD_AUDIO` or the caller's argument, never a request's (`/record_start`
+  ignores an `audio_socket` in its body); and `crates/selkies/clippy.toml`
   refuses a raw path write or a program start in the modules that handle requests unless an `#[expect]` there says
   why.
 - In scope but lower: the web client (origin checks on `postMessage`, token handling), CI workflows and release

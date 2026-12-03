@@ -1147,8 +1147,10 @@ struct RecordStartRequest {
     fps: Option<f64>,
     /// Bitrate override in kbps for a recorder-owned capture.
     bitrate_kbps: Option<i32>,
-    /// Unix socket serving an Ogg Opus stream to record as the audio track.
-    audio_socket: Option<String>,
+    /// Accepted in a body and never read: the audio track's socket comes from
+    /// `PIXELFLUX_RECORD_AUDIO` alone, since a request naming one would have the recorder
+    /// connect to any Unix socket this user reaches and mux what it serves.
+    audio_socket: Option<serde::de::IgnoredAny>,
 }
 
 /// The path of a recording the caller names `name`: a plain file name inside `dir`, so a request
@@ -1219,6 +1221,15 @@ fn record_start_in(body: &str, record_dir: Option<&str>) -> Result<String, Inval
                 format!("{dir}/pixelflux-record-{ts}.mp4")
             }),
     };
+    Ok(match crate::recorder::start(record_options(&req, path)) {
+        Ok(s) => crate::recorder::status_to_json(&s).to_string(),
+        Err(e) => error_json(&e),
+    })
+}
+
+/// The recorder's options for `req` at `path`: the `PIXELFLUX_RECORD_*` environment's, with
+/// what the request sets. An `audio_socket` it carries is left out, with a debug line.
+fn record_options(req: &RecordStartRequest, path: String) -> crate::recorder::RecordOptions {
     let mut opts = crate::recorder::RecordOptions::from_env(path);
     if let Some(d) = req.display {
         opts.display_id = d;
@@ -1229,13 +1240,12 @@ fn record_start_in(body: &str, record_dir: Option<&str>) -> Result<String, Inval
     if let Some(b) = req.bitrate_kbps {
         opts.bitrate_kbps = b;
     }
-    if let Some(a) = req.audio_socket {
-        opts.audio_socket = a;
+    if req.audio_socket.is_some() {
+        crate::log::debug!(
+            "[recorder] record_start ignores the request's audio_socket: the audio comes from PIXELFLUX_RECORD_AUDIO"
+        );
     }
-    Ok(match crate::recorder::start(opts) {
-        Ok(s) => crate::recorder::status_to_json(&s).to_string(),
-        Err(e) => error_json(&e),
-    })
+    opts
 }
 
 /// Stop the recording: its final status with `stopped` set, or the
@@ -1358,7 +1368,8 @@ pub fn act(body: &str) -> String {
 #[cfg(test)]
 mod api_tests {
     use super::{
-        InvalidRequest, act, action, mp4_name, record_start, record_start_in, record_status,
+        InvalidRequest, RecordStartRequest, act, action, mp4_name, record_options, record_start,
+        record_start_in, record_status,
     };
 
     /// A body that is no action is told apart from an action that failed, and its reply is
@@ -1411,6 +1422,23 @@ mod api_tests {
         assert!(reply.contains("needs PIXELFLUX_RECORD_DIR"), "{reply}");
         let reply = record_start_in(r#"{"path":"../take.mp4"}"#, record_dir).unwrap();
         assert!(reply.contains("is not a file name"), "{reply}");
+    }
+
+    /// A request's `audio_socket`, of any shape, is taken and left out: the recording's audio
+    /// comes from `PIXELFLUX_RECORD_AUDIO` alone.
+    #[test]
+    fn a_request_names_no_audio_socket() {
+        let from_env = crate::recorder::RecordOptions::from_env("take.mp4".into()).audio_socket;
+        for body in [
+            r#"{"audio_socket":"/run/user/1000/pulse/native"}"#,
+            r#"{"audio_socket":7,"fps":10}"#,
+            r#"{"audio_socket":{"path":"/tmp/x.sock"}}"#,
+            r#"{"audio_socket":null}"#,
+        ] {
+            let req: RecordStartRequest = serde_json::from_str(body).expect(body);
+            let opts = record_options(&req, "take.mp4".into());
+            assert_eq!(opts.audio_socket, from_env, "{body}");
+        }
     }
 }
 
