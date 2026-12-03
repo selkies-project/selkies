@@ -224,7 +224,7 @@ Each of these holds by construction, and a test or lint fails when code steps ou
   collaborator's sets are pinned by `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's
   call.
 - A path a request names reaches the filesystem only as a `files::confine::Confined` that a `FileRoot` made, and
-  what a route acts on is opened from it by descriptor (`FileRoot::pin`, `open_dir_fd`); the file
+  what a route acts on is opened from it by descriptor (`FileRoot::pin`, `pin_parent`, `open_dir_fd`); the file
   responses take a `Pinned`, never a path. The modules that handle requests deny raw path writes and program starts
   (`crates/selkies/clippy.toml`). A program started there carries an `#[expect]` that says why.
 - The server refuses to start where it would serve an unsafe setup: a login nobody chose a password for

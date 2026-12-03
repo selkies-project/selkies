@@ -11205,12 +11205,23 @@ pub fn start_recording(
 /// Start the built-in MP4 recorder on `path` with the capture the `PIXELFLUX_RECORD_*`
 /// environment describes, on display `display_id` alone when given; without one, every screen
 /// on Wayland, each into files of its own, the environment's display carrying the audio.
+///
+/// `dir` is the directory `path` names, as the caller opened it: every file of the recording
+/// is created there by its last component, `O_NOFOLLOW`, so a link swapped into `path` after
+/// the caller checked it cannot move a file elsewhere, and `path` stays the name the status
+/// reports. A directory the caller could not open is the failure creating the named file
+/// reports, in turn with the recorder's other refusals.
 pub fn start_recording_screens(
+    dir: std::io::Result<std::os::fd::OwnedFd>,
     path: String,
     display_id: Option<u32>,
     audio_socket: &str,
 ) -> Result<crate::recorder::RecordingStatus, Error> {
     let mut opts = crate::recorder::RecordOptions::from_env(path);
+    opts.dir = match dir {
+        Ok(fd) => crate::recorder::RecordDir::Held(Arc::new(fd)),
+        Err(e) => crate::recorder::RecordDir::Unopened(Arc::new(e)),
+    };
     if !audio_socket.is_empty() {
         opts.audio_socket = audio_socket.to_string();
     }

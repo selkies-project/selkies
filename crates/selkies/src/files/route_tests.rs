@@ -1138,6 +1138,69 @@ async fn a_name_swapped_after_the_check_is_not_followed() {
     std::fs::remove_dir_all(&outside).unwrap();
 }
 
+/// A recording's folder swapped for a link out of the root between the check and the open: no
+/// file is created through the link, while the same request unswapped creates its file in the
+/// folder. pixelflux refuses a recording before it creates the file where no capture backend is
+/// set, so the test needs `DISPLAY` named; an X11 capture of a display that does not answer
+/// fails after the file is created, which is the act under test.
+#[tokio::test]
+#[ignore = "needs DISPLAY set (any value): pixelflux's X11 recorder creates the file before it connects"]
+async fn a_recording_folder_swapped_after_the_check_is_not_followed() {
+    let root = scratch("selkies-swap-recording");
+    let outside = scratch("selkies-swap-recording-outside");
+    let server = state(&root, Arc::new(Recorder::default()));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let record = |name: &'static str, made: std::path::PathBuf| {
+        let server = server.clone();
+        async move {
+            let body = format!("{{\"path\": \"sub/{name}\"}}");
+            let (status, _, _) = call(
+                &server,
+                Who::Controller,
+                Method::POST,
+                "/recording",
+                &[],
+                Body::from(body),
+            )
+            .await;
+            // A recording stopped before a frame removes its file, so it is looked for first.
+            let exists = made.exists();
+            if status == StatusCode::OK {
+                call(
+                    &server,
+                    Who::Controller,
+                    Method::DELETE,
+                    "/recording",
+                    &[],
+                    Body::empty(),
+                )
+                .await;
+            }
+            (status, exists)
+        }
+    };
+    let (status, exists) = record("first.mp4", root.join("sub/first.mp4")).await;
+    assert!(
+        exists,
+        "unswapped, the recording is created in the folder ({status})"
+    );
+    super::confine::seam::arm(&root.join("sub/take.mp4"), {
+        let root = root.clone();
+        let outside = outside.clone();
+        move || {
+            std::fs::rename(root.join("sub"), root.join("sub.moved")).unwrap();
+            symlink(&outside, root.join("sub")).unwrap();
+        }
+    });
+    let (status, through) = record("take.mp4", outside.join("take.mp4")).await;
+    assert!(
+        root.join("sub").is_symlink() && !through && !outside.join("take.mp4").exists(),
+        "no recording was created through the link ({status})"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
+}
+
 /// The status and headers `ServeFile` answers for `path` itself, from a handler as the routes
 /// answer.
 async fn serve_file_on(

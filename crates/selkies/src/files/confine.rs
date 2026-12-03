@@ -20,10 +20,11 @@
 //! link the manager follows the way the resolved path did.
 //!
 //! The routes that hand a file out (the index's download and listing, a printed document, a
-//! catalog icon) act on the canonical path the check resolved, by descriptor: [`FileRoot::pin`]
-//! walks it from the root without following a link, since it holds none, and opens its entry
-//! `O_NOFOLLOW`, so what the check answered for is what they serve, list, or take ([`Pinned`]).
-//! An in-tree link a request names was followed by the check, so they act on its target.
+//! catalog icon) and the recording act on the canonical path the check resolved, by descriptor:
+//! [`FileRoot::pin`] walks it from the root without following a link, since it holds none, and
+//! opens its entry `O_NOFOLLOW`, so what the check answered for is what they serve, list, take,
+//! or record into ([`Pinned`], [`FileRoot::pin_parent`]). An in-tree link a request names was
+//! followed by the check, so they act on its target.
 
 #![expect(
     clippy::disallowed_methods,

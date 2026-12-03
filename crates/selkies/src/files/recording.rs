@@ -13,7 +13,9 @@
 //! of files, listed in `files`: on Wayland each display that streams is recorded into files of
 //! its own unless the body names one `display` (a display the compositor does not have is not
 //! found), and a display's next file opens when its picture changes size or its screen is
-//! destroyed and created again. The audio track is
+//! destroyed and created again. pixelflux creates every one of them in the directory of the
+//! confined path, held by the descriptor [`FileRoot::pin_parent`] opened, so a link swapped
+//! into that path after the check moves no file out of the root. The audio track is
 //! read from an Ogg Opus socket served by a pcmflux capture of the session's sink that runs for
 //! the recorder alone; unlike the live streams' captures it encodes silence rather than gating
 //! it, so the track spans the recording instead of stopping at every silence. A capture that
@@ -33,7 +35,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as Json, json};
 
-use super::confine::{Confined, FileRoot};
+use super::confine::{Confined, FileRoot, WalkError};
 use super::{FilesState, body_bytes, query_param, text};
 use crate::http::auth::{Grant, Principal};
 
@@ -97,6 +99,16 @@ pub fn recording_target(root: &FileRoot, name: &str) -> Option<Confined> {
     (!root.at_file_root(target.as_path())).then_some(target)
 }
 
+/// The walk to a recording's directory as the error pixelflux reports where it creates the file.
+fn walk_error(e: WalkError) -> std::io::Error {
+    match e {
+        WalkError::Io(e) => e,
+        escape @ WalkError::Escape(_) => {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, escape.to_string())
+        }
+    }
+}
+
 /// `GET /api/recording`: the recording in progress or last finished.
 pub async fn handle_recording_status() -> Response {
     match pixelflux::recording_status() {
@@ -157,9 +169,10 @@ pub async fn handle_recording_start(
     let audio_socket = start_recording_audio(&state).await;
     let path = target.as_path().to_string_lossy().into_owned();
     let started = {
-        let (path, socket) = (path.clone(), audio_socket.clone());
+        let (root, path, socket) = (state.root.clone(), path.clone(), audio_socket.clone());
         tokio::task::spawn_blocking(move || {
-            pixelflux::start_recording_screens(path, display_id, &socket)
+            let dir = root.pin_parent(&target).map_err(walk_error);
+            pixelflux::start_recording_screens(dir, path, display_id, &socket)
         })
         .await
     };

@@ -44,11 +44,17 @@
 //! ([`RecordOptions::all_screens`]) adds a writer for each other screen that delivers frames,
 //! named `-display<id>` (`take-display2.mp4`, `take-display2-2.mp4`); views are left out,
 //! the screen they show being recorded already. The first screen's files carry the audio.
+//! A caller that checked the named path hands over its directory as it opened it
+//! ([`RecordDir::Held`]), and every file is created there by name, `O_NOFOLLOW`, never by a
+//! path looked up again.
 
 pub mod mp4;
 pub mod ogg;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -122,6 +128,91 @@ pub struct RecordOptions {
     /// runs, each into files of its own; views are left out. X11 records the root, which
     /// holds every screen already.
     pub all_screens: bool,
+    /// Where the files are created: by `path`, or in a directory the caller holds.
+    pub dir: RecordDir,
+}
+
+/// Where a recording's files are created.
+#[derive(Clone, Debug, Default)]
+pub enum RecordDir {
+    /// By the named path, its directories looked up again for every file.
+    #[default]
+    Path,
+    /// In this directory, each file by the last component of its path: the caller resolved
+    /// the named path's directory and opened it, so a link swapped into that path since moves
+    /// no file out of it. The paths stay what the status reports.
+    Held(Arc<OwnedFd>),
+    /// The named path's directory, which the caller could not open: the failure creating the
+    /// named file reports, after the refusals that come before it.
+    Unopened(Arc<std::io::Error>),
+}
+
+impl RecordDir {
+    /// Create the file `path` names for writing, readable by its owner alone and never through
+    /// a link: truncating one already there, or with `exclusive` a new one only.
+    fn create(&self, path: &str, exclusive: bool) -> std::io::Result<std::fs::File> {
+        match self {
+            RecordDir::Path => {
+                let mut options = std::fs::OpenOptions::new();
+                options
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW);
+                if exclusive {
+                    options.create_new(true);
+                } else {
+                    options.create(true).truncate(true);
+                }
+                options.open(path)
+            }
+            RecordDir::Held(dir) => {
+                let name = leaf_name(path)?;
+                let replace = if exclusive {
+                    libc::O_EXCL
+                } else {
+                    libc::O_TRUNC
+                };
+                let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                let mode: libc::c_uint = 0o600;
+                // SAFETY: `name` is NUL-terminated and outlives the call, and `dir` is open.
+                let fd =
+                    unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | replace, mode) };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: `openat` returned a descriptor nothing else owns.
+                Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+            }
+            RecordDir::Unopened(e) => Err(match e.raw_os_error() {
+                Some(code) => std::io::Error::from_raw_os_error(code),
+                None => std::io::Error::new(e.kind(), e.to_string()),
+            }),
+        }
+    }
+
+    /// Remove the file `path` names.
+    fn remove(&self, path: &str) {
+        match self {
+            RecordDir::Path => {
+                let _ = std::fs::remove_file(path);
+            }
+            RecordDir::Held(dir) => {
+                if let Ok(name) = leaf_name(path) {
+                    // SAFETY: `name` is NUL-terminated and outlives the call, and `dir` is open.
+                    unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+                }
+            }
+            RecordDir::Unopened(_) => {}
+        }
+    }
+}
+
+/// The last component of `path`, as `openat` takes it.
+fn leaf_name(path: &str) -> std::io::Result<CString> {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| CString::new(name.as_bytes()).ok())
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
 }
 
 impl RecordOptions {
@@ -143,6 +234,7 @@ impl RecordOptions {
             capture: None,
             audio_socket: std::env::var("PIXELFLUX_RECORD_AUDIO").unwrap_or_default(),
             all_screens: false,
+            dir: RecordDir::Path,
         }
     }
 
@@ -296,6 +388,7 @@ struct WlRegistry {
 
 struct OthersCtx {
     base: String,
+    dir: RecordDir,
     cmd_tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
 }
 
@@ -404,6 +497,7 @@ impl WlRegistry {
         };
         let out = ScreenOut {
             base: others.base.clone(),
+            dir: others.dir.clone(),
             display: Some(display_id),
             first: None,
             audio: None,
@@ -539,6 +633,8 @@ fn offer_frame(shared: &RecShared, tx: &SyncSender<Tap>, epoch: u64, stripes: &[
 struct ScreenOut {
     /// The recording's named path, which the file names derive from.
     base: String,
+    /// Where the files are created.
+    dir: RecordDir,
     /// The screen's display id in its file names; `None` for the first screen.
     display: Option<u32>,
     /// The named file, opened at start: the first screen's first file.
@@ -603,7 +699,7 @@ impl ScreenFiles {
                 loop {
                     let path = file_name(&self.out.base, self.out.display, self.next);
                     self.next += 1;
-                    match open_new_recording(&path) {
+                    match open_new_recording(&self.out.dir, &path) {
                         Ok(file) => break (file, path, pts_us),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1000 => {
                             tries += 1;
@@ -878,7 +974,7 @@ fn writer_thread(
              full-frame H.264 stream; JPEG and the other codecs cannot be recorded)"
                 .to_string(),
         );
-        let _ = std::fs::remove_file(&files.out.base);
+        files.out.dir.remove(&files.out.base);
     }
 }
 
@@ -1097,7 +1193,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
         }
         _ => None,
     };
-    let file = open_recording(&opts.path)?;
+    let file = open_recording(&opts.dir, &opts.path)?;
     let shared = RecShared::new();
     let (tx, rx) = sync_channel::<Tap>(QUEUE_CAP);
     let audio_source = if opts.audio_socket.is_empty() {
@@ -1123,6 +1219,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
                 screens: HashMap::from([(display_id, entry)]),
                 others: opts.all_screens.then(|| OthersCtx {
                     base: opts.path.clone(),
+                    dir: opts.dir.clone(),
                     cmd_tx: cmd_tx.clone(),
                 }),
                 refused: HashSet::new(),
@@ -1257,6 +1354,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
     };
     let out = ScreenOut {
         base: opts.path.clone(),
+        dir: opts.dir.clone(),
         display: None,
         first: Some(file),
         audio: audio_cfg,
@@ -1539,15 +1637,10 @@ pub fn file_to_json(f: &RecordedFile) -> serde_json::Value {
 /// Open the recording's file. The recording is the desktop: readable by its owner alone,
 /// never written through a link someone else may have planted at a predictable name in a
 /// shared directory, nor into a file there that is another's, or has another name too.
-fn open_recording(path: &str) -> Result<std::fs::File, String> {
+fn open_recording(dir: &RecordDir, path: &str) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+    let file = dir
+        .create(path, false)
         .map_err(|e| format!("cannot create {path}: {e}"))?;
     let meta = file
         .metadata()
@@ -1562,13 +1655,8 @@ fn open_recording(path: &str) -> Result<std::fs::File, String> {
 
 /// Create a file the caller did not name, next to the one it did: a new file only, never one
 /// already there nor through a link, readable by its owner alone.
-fn open_new_recording(path: &str) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+fn open_new_recording(dir: &RecordDir, path: &str) -> std::io::Result<std::fs::File> {
+    dir.create(path, true)
 }
 
 #[cfg(test)]
@@ -1577,35 +1665,71 @@ mod tests {
     use std::io::Write;
     use std::path::Path;
 
+    /// A directory held by descriptor, as the caller opened it.
+    fn held(dir: &Path) -> RecordDir {
+        RecordDir::Held(Arc::new(std::fs::File::open(dir).unwrap().into()))
+    }
+
     /// The recording opens only into a file of this user's alone: a new one, or one of its
-    /// own made private, never through a link nor into a file that has another name too.
+    /// own made private, never through a link nor into a file that has another name too; a
+    /// file it names next opens new only. By the path and in a held directory alike, and a
+    /// directory the caller could not open is the failure the named file reports.
     #[test]
     fn a_recording_opens_only_into_a_file_of_this_users_alone() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("pf-record-open-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        let mode = |name: &str| {
-            std::fs::metadata(dir.join(name))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777
-        };
+        for form in ["path", "held"] {
+            let dir = scratch(&format!("open-{form}"));
+            let dir_form = if form == "held" {
+                held(&dir)
+            } else {
+                RecordDir::Path
+            };
+            let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+            let mode = |name: &str| {
+                std::fs::metadata(dir.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
 
-        assert!(open_recording(&p("new.mp4")).is_ok());
-        assert_eq!(mode("new.mp4"), 0o600);
-        std::fs::write(dir.join("own.mp4"), b"old").unwrap();
-        std::fs::set_permissions(dir.join("own.mp4"), std::fs::Permissions::from_mode(0o644))
-            .unwrap();
-        assert!(open_recording(&p("own.mp4")).is_ok());
-        assert_eq!(mode("own.mp4"), 0o600);
-        std::os::unix::fs::symlink(dir.join("own.mp4"), dir.join("link.mp4")).unwrap();
-        assert!(open_recording(&p("link.mp4")).is_err());
-        std::fs::hard_link(dir.join("own.mp4"), dir.join("second-name.mp4")).unwrap();
-        assert!(open_recording(&p("second-name.mp4")).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
+            assert!(open_recording(&dir_form, &p("new.mp4")).is_ok(), "{form}");
+            assert_eq!(mode("new.mp4"), 0o600, "{form}");
+            std::fs::write(dir.join("own.mp4"), b"old").unwrap();
+            std::fs::set_permissions(dir.join("own.mp4"), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert!(open_recording(&dir_form, &p("own.mp4")).is_ok(), "{form}");
+            assert_eq!(mode("own.mp4"), 0o600, "{form}");
+            assert_eq!(std::fs::metadata(dir.join("own.mp4")).unwrap().len(), 0);
+            std::os::unix::fs::symlink(dir.join("own.mp4"), dir.join("link.mp4")).unwrap();
+            assert!(open_recording(&dir_form, &p("link.mp4")).is_err(), "{form}");
+            std::fs::hard_link(dir.join("own.mp4"), dir.join("second-name.mp4")).unwrap();
+            assert!(
+                open_recording(&dir_form, &p("second-name.mp4")).is_err(),
+                "{form}"
+            );
+            let taken = open_new_recording(&dir_form, &p("own.mp4")).unwrap_err();
+            assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists, "{form}");
+            assert!(
+                open_new_recording(&dir_form, &p("link.mp4")).is_err(),
+                "{form}"
+            );
+            assert!(
+                open_new_recording(&dir_form, &p("next.mp4")).is_ok(),
+                "{form}"
+            );
+            assert_eq!(mode("next.mp4"), 0o600, "{form}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
+        let unopened = RecordDir::Unopened(Arc::new(missing));
+        assert_eq!(
+            open_recording(&unopened, "/gone/take.mp4").unwrap_err(),
+            format!(
+                "cannot create /gone/take.mp4: {}",
+                std::io::Error::from_raw_os_error(libc::ENOENT)
+            )
+        );
     }
 
     // x264 SPS NALs, as in the mp4 tests: 640x360, 1284x722, 1920x1080.
@@ -1657,10 +1781,24 @@ mod tests {
         settle: Duration,
         body: impl FnOnce(&SyncSender<Tap>),
     ) -> (Arc<RecShared>, Vec<RecordedFile>) {
+        record_in(RecordDir::Path, base, display, settle, body)
+    }
+
+    /// `record`, its files created as `dir` says.
+    fn record_in(
+        dir: RecordDir,
+        base: &std::path::Path,
+        display: Option<u32>,
+        settle: Duration,
+        body: impl FnOnce(&SyncSender<Tap>),
+    ) -> (Arc<RecShared>, Vec<RecordedFile>) {
         let path = base.to_string_lossy().into_owned();
         let out = ScreenOut {
-            first: display.is_none().then(|| open_recording(&path).unwrap()),
+            first: display
+                .is_none()
+                .then(|| open_recording(&dir, &path).unwrap()),
             base: path,
+            dir,
             display,
             audio: Some(mp4::AudioTrackConfig {
                 sample_entry: Vec::new(),
@@ -1813,6 +1951,71 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Every file of a recording in a held directory is created there, and an empty first file
+    /// removed from there, after the directory's name was swapped for a link elsewhere: the
+    /// named file, the next one at a new size, and another screen's, each reported by its
+    /// named path.
+    #[test]
+    fn a_held_directory_keeps_its_files_when_its_name_is_swapped() {
+        let dir = scratch("held");
+        let outside = scratch("held-outside");
+        std::fs::write(outside.join("empty.mp4"), b"not the recorder's").unwrap();
+        let form = held(&dir);
+        let moved = dir.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&dir, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+
+        let (shared, files) = record_in(
+            form.clone(),
+            &dir.join("take.mp4"),
+            None,
+            Duration::ZERO,
+            |tx| {
+                let mut pts = 0;
+                feed(tx, SPS_640X360, 3, &mut pts, 0);
+                feed(tx, SPS_1284X722, 3, &mut pts, 0);
+            },
+        );
+        assert_eq!(shared.error.lock().unwrap().clone(), None);
+        let (_, other) = record_in(
+            form.clone(),
+            &dir.join("take.mp4"),
+            Some(2),
+            Duration::ZERO,
+            |tx| feed(tx, SPS_640X360, 3, &mut 0, 0),
+        );
+        let (empty, _) = record_in(form, &dir.join("empty.mp4"), None, Duration::ZERO, |_| {});
+        assert!(empty.error.lock().unwrap().is_some());
+
+        let named: Vec<String> = files.iter().chain(&other).map(|f| f.path.clone()).collect();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        assert_eq!(
+            named,
+            [p("take.mp4"), p("take-2.mp4"), p("take-display2.mp4")]
+        );
+        let listing = |d: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            listing(&moved),
+            ["take-2.mp4", "take-display2.mp4", "take.mp4"]
+        );
+        assert_eq!(listing(&outside), ["empty.mp4"]);
+        assert_eq!(
+            std::fs::read(outside.join("empty.mp4")).unwrap(),
+            b"not the recorder's"
+        );
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
     /// Recording every screen: the first screen's frames go to its own writer, another screen
     /// gets a writer of its own on its first frame, and a view of a screen gets none.
     #[test]
@@ -1823,8 +2026,9 @@ mod tests {
         let (tx, rx) = sync_channel::<Tap>(QUEUE_CAP);
         let out = ScreenOut {
             base: base.clone(),
+            dir: RecordDir::Path,
             display: None,
-            first: Some(open_recording(&base).unwrap()),
+            first: Some(open_recording(&RecordDir::Path, &base).unwrap()),
             audio: None,
             settle: SETTLE,
         };
@@ -1837,6 +2041,7 @@ mod tests {
             screens: HashMap::from([(0, TapEntry::new(tx, None))]),
             others: Some(OthersCtx {
                 base: base.clone(),
+                dir: RecordDir::Path,
                 cmd_tx,
             }),
             refused: HashSet::new(),
