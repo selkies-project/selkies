@@ -718,7 +718,8 @@ pub fn publish_stacking(state: &mut AppState) {
     extras.flush();
 }
 
-/// `_NET_FRAME_EXTENTS` and `_NET_WM_ALLOWED_ACTIONS` on a window the policy framed.
+/// `_NET_FRAME_EXTENTS` and `_NET_WM_ALLOWED_ACTIONS` on a window the policy framed, at its map
+/// and whenever its frame's extents change. Nothing is written for a Wayland window.
 pub fn publish_frame(state: &mut AppState, id: WindowId) {
     let Some(extras) = state.xwm.extras.as_ref() else {
         return;

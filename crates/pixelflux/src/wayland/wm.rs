@@ -1720,7 +1720,14 @@ fn apply(state: &mut AppState, command: Command) {
     }
 }
 
+/// Draw `frame` around the window `id`, or none, and tell an X11 client the extents where they
+/// changed.
+///
+/// A toolkit reads its window's frame from `_NET_FRAME_EXTENTS` and may hold back its own size
+/// until the property says the frame is gone: SDL entering fullscreen with a frame ignores
+/// every resize until then, and keeps drawing at the size it had.
 fn set_frame(state: &mut AppState, id: WindowId, frame: Option<Frame>) {
+    let before = frame_extents(state, id);
     let Some(wm) = state.wm.as_mut() else {
         return;
     };
@@ -1759,6 +1766,9 @@ fn set_frame(state: &mut AppState, id: WindowId, frame: Option<Frame>) {
         None => {
             wm.frames.remove(&id);
         }
+    }
+    if frame_extents(state, id) != before {
+        crate::wayland::xwm::publish_frame(state, id);
     }
     sync_decoration_mode(state, id);
 }
