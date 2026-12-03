@@ -2657,8 +2657,12 @@ export class Input {
      * shortcut modifier it was pressed with is still held, so a chord on a
      * different held modifier is spared; a physically held letter whose chord
      * modifier was released may be released early.
+     *
+     * In gaming mode this cleanup is skipped: holding a movement key across a
+     * modifier tap (e.g. crouch + W) must not release the movement key.
      */
     _releaseStuckChordKeys(): void {
+        if (this.gamingMode) return;
         for (const [code, owners] of Array.from(this._chordKeyCodes)) {
             if (!(code in this._keyDownList)) {
                 this._chordKeyCodes.delete(code);
