@@ -30,6 +30,8 @@
 //! driving the slot as the system action `rumble,<slot>,<strong>,<weak>,<ms>`, through the
 //! [`GamepadHost`] the transport wires.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod abi;
 pub mod ff;
 pub mod mapper;
@@ -225,6 +227,10 @@ impl GamepadSlots {
 
     /// Bring every slot's servers up. Pads already running (a transport switch) are kept.
     pub async fn start(&self) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the socket directory js_socket_path names, else the runtime directory"
+        )]
         if let Err(e) = std::fs::create_dir_all(&self.socket_dir) {
             error!(target: "gamepad", "Failed to create directory {} for gamepad sockets: {e}", self.socket_dir.display());
             return;

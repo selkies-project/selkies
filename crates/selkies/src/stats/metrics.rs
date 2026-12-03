@@ -67,6 +67,10 @@ pub fn csv_cell(text: &str) -> String {
 /// Open a statistics file without following a link at its name, creating it readable by its
 /// owner alone: the names are predictable, and in a shared directory another account could
 /// plant a link there first.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the statistics CSVs in webrtc_statistics_dir, named by the server"
+)]
 fn open_no_follow(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
     options
         .custom_flags(libc::O_NOFOLLOW)
@@ -167,6 +171,10 @@ fn read_csv(path: &Path) -> std::io::Result<Option<Vec<Vec<String>>>> {
 
 /// Write `rows` to `path` through a temp file and an atomic replace, so an interrupted
 /// rewrite cannot truncate the stats.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the statistics CSVs in webrtc_statistics_dir, named by the server"
+)]
 fn replace_csv(path: &Path, rows: impl Iterator<Item = String>) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(
         "{}.tmp",

@@ -828,6 +828,10 @@ fn helper(args: &[&str], env: &[(String, String)]) -> String {
     let Ok(exe) = std::env::current_exe() else {
         return String::new();
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this binary's own gpu-probe helper"
+    )]
     let mut command = Command::new(exe);
     command
         .arg("gpu-probe")
@@ -891,10 +895,18 @@ fn throwaway_display(node: &str) -> Box<dyn ThrowawayDisplay> {
         None => return none(),
     };
     // The socket directory is the server's to make only as root.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the X socket directory, a fixed path"
+    )]
     let _ = std::fs::create_dir_all("/tmp/.X11-unix");
     let mut env: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| !CLIENT_ENV.contains(&k.as_str()))
         .collect();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Xvfb on PATH, the probe's own display"
+    )]
     let mut command = Command::new(xvfb);
     command.args(["-screen", "0", "64x64x24", "-nolisten", "tcp"]);
     if !node.is_empty() {

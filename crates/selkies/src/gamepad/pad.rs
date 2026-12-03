@@ -223,6 +223,10 @@ impl Pad {
     /// A file at the path that another account owns is refused: in a shared directory it is
     /// that account's listener, and every application of this session would open it as its
     /// gamepad.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the slot's socket in the gamepad socket directory, named for its index"
+    )]
     async fn bind(&self, path: &Path) -> Option<UnixListener> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
@@ -682,6 +686,10 @@ impl Pad {
             st.evdev_clients.clear();
             self.drop_uinput_locked(&mut st);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the slot's sockets in the gamepad socket directory, named for its index"
+        )]
         for path in [&self.js_path, &self.evdev_path] {
             match std::fs::remove_file(path) {
                 Ok(()) => debug!(target: "gamepad", "Removed socket file: {}", path.display()),

@@ -41,6 +41,10 @@ use crate::gamepad::mapper::{
 };
 
 /// Whether this process can create kernel input devices through `path`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the kernel's uinput node, UINPUT_PATH as uinput_writable passes it"
+)]
 pub fn uinput_writable_at(path: &Path) -> bool {
     OpenOptions::new()
         .write(true)
@@ -252,6 +256,10 @@ impl UInputGamepad {
     /// physical path, and the identity, then create the device. A failure closes the
     /// descriptor and returns the error.
     pub fn create(&mut self) -> io::Result<Vec<String>> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the kernel's uinput node, UINPUT_PATH"
+        )]
         let file = OpenOptions::new()
             .read(true)
             .write(true)

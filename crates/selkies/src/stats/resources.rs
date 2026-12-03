@@ -325,6 +325,10 @@ fn nvidia_gpus() -> Vec<GpuStat> {
         return Vec::new();
     };
     nvidia_gpus_with(|query| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "nvidia-smi on PATH, with a query the server builds"
+        )]
         let mut command = std::process::Command::new(&smi);
         command
             .arg(format!("--query-gpu={query}"))

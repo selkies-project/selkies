@@ -43,6 +43,10 @@ pub fn record(frame: FrameRecord) {
                 if batch.is_empty() {
                     continue;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the measurement log BASELINE_FRAME_LOG names, in a frame-log build only"
+                )]
                 if let Ok(mut file) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)

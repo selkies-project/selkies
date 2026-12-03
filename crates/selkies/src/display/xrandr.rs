@@ -49,6 +49,10 @@ pub async fn run_tool(
     env: Option<&BTreeMap<String, String>>,
     stdin: Option<&[u8]>,
 ) -> ToolOutput {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the display tool its caller names: xrandr, xrdb, xfconf-query or gsettings"
+    )]
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdout(Stdio::piped())

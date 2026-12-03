@@ -1018,6 +1018,10 @@ impl WindowManagerHost for LiveWindowManagers {
         wm_command(pid)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the command line the running window manager was started with, from /proc"
+    )]
     fn spawn(&self, command: &[String]) -> std::io::Result<()> {
         use std::os::unix::process::CommandExt;
         let (program, args) = command

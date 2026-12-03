@@ -262,6 +262,10 @@ impl VirtualInputDevice {
 
     /// Register the device with the kernel; false when uinput refuses it.
     fn create_kernel(&self) -> bool {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the kernel's uinput node, UINPUT_PATH"
+        )]
         let file = match std::fs::OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -314,6 +318,10 @@ impl VirtualInputDevice {
 
     /// Claim a dynamic node: descriptor first, so a reader that sees the socket always finds
     /// the identity behind it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the node's socket and descriptor in the gamepad socket directory, numbered by the server"
+    )]
     async fn create_interposed(self: &Arc<Self>) -> bool {
         let desc = pack_udyn_desc(&self.name, self.vendor, self.product, 1, &self.caps);
         if let Err(e) = std::fs::create_dir_all(&self.sock_dir) {
@@ -445,6 +453,10 @@ impl VirtualInputDevice {
         }
         if let Some(num) = event_num {
             for suffix in [".sock", ".desc"] {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the node's socket and descriptor in the gamepad socket directory, numbered by the server"
+                )]
                 let _ =
                     std::fs::remove_file(self.sock_dir.join(format!("selkies_event{num}{suffix}")));
             }

@@ -53,6 +53,8 @@
 //! [`attach`es]: SessionScreens::attach
 //! [`input::InputHost::app_compositor_adopted`]: crate::input::InputHost::app_compositor_adopted
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod app_jobs;
 pub mod apps;
 pub mod layout;

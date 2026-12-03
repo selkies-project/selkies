@@ -38,6 +38,8 @@
 //! between them: applications see a 5.1 or 7.1 device rather than a stereo one whose two channels
 //! the capture would only spread over six or eight.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod control;
 mod engine;
 mod microphone;

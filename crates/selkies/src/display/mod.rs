@@ -57,6 +57,8 @@
 //! bus Selkies inherited, since another display's session may share the home and would
 //! apply the change live.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod capture;
 pub mod dpi;
 pub mod geometry;

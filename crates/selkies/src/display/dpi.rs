@@ -75,6 +75,10 @@ fn home() -> PathBuf {
 /// symlinked path is resolved first so a dotfile managed as a link into a dotfiles
 /// repository stays a link, and an existing target's permission bits are carried onto the
 /// replacement.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the session's .Xresources and .xsettingsd, and the lxqt.conf its lxqt-session reads"
+)]
 pub fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = target

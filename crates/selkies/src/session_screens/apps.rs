@@ -77,6 +77,10 @@ async fn ask(
     repo_folder: &str,
     merge_stderr: bool,
 ) -> Result<(bool, String), String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the app runner, asked one of the server's own verbs"
+    )]
     let mut command = Command::new(runner);
     command
         .arg(verb)
@@ -346,6 +350,10 @@ impl AppsRunner {
         let mut env = host.job_env().await?;
         env.insert("PA_STATUS".into(), "1".into());
         env.insert("COLUMNS".into(), JOB_COLUMNS.into());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the app runner, given a name valid_app_name took"
+        )]
         let mut command = Command::new(&runner);
         command
             .arg(op.verb())

@@ -125,6 +125,10 @@ struct PactlProcess;
 impl PactlRunner for PactlProcess {
     async fn run(&self, args: &[String], timeout: Duration) -> Result<String, AudioControlError> {
         let command = format!("pactl {}", args.join(" "));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "pactl, the session's sound server control, with arguments the server builds"
+        )]
         let child = Command::new("pactl")
             .args(args)
             .env("LC_ALL", "C")

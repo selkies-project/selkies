@@ -39,6 +39,8 @@
 //! the `/api/metrics` route renders ([`metrics`]), and the `selkies gpu-probe` command
 //! ([`gpu_probe`]).
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 #[cfg(feature = "frame-log")]
 pub mod frame_log;
 pub mod gpu_probe;
