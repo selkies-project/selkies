@@ -2284,12 +2284,26 @@ impl AppState {
         Some((geo.size.w, geo.size.h))
     }
 
+    /// Whether the pointer's focus is an X11 window, as it is through a grab an X11 client's
+    /// press holds.
+    pub(crate) fn x11_holds_pointer(&self, pointer: &PointerHandle<Self>) -> bool {
+        pointer.current_focus().is_some_and(
+            |focus| matches!(focus.owner(), FocusTarget::Window(w) if w.x11_surface().is_some()),
+        )
+    }
+
     /// A nested session opens one host toplevel per screen, and a drag it carries from
     /// one screen to the next is its own to continue: the implicit grab that would keep
     /// handing the first window motion past its edge is released at the crossing, so
     /// the pointer enters the next screen's window and the session places its cursor
     /// through that window, at that screen's scale. Only a click grab still holding the
     /// window it started on is released, and only for another window of the same client.
+    ///
+    /// Under the window policy no nested session runs and the grab is kept, as wlroots keeps
+    /// it: every X11 window is a window of the one Xwayland client, so a menu an X11 client
+    /// maps under the pointer at a press would take the pointer before the release, and
+    /// Xwayland, entering the menu with the button still down, sends the client a release of
+    /// its own that the toolkit reads as the click choosing the item under the pointer.
     pub(crate) fn release_grab_across_screens(
         &mut self,
         pointer: &PointerHandle<Self>,
@@ -2297,6 +2311,9 @@ impl AppState {
         serial: Serial,
         time: InputTime,
     ) {
+        if crate::wayland::wm::active(self) {
+            return;
+        }
         let Some(FocusTarget::Window(next)) = under.as_ref().map(|(t, _)| t.owner()) else {
             return;
         };

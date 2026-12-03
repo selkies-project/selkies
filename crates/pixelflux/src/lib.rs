@@ -7950,10 +7950,16 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
 
                     // A client reads a repeated position between a press and its release as a
                     // drag, so under the policy, whose seat Xwayland meets directly, a motion
-                    // that moves nothing is dropped, as a nested wlroots session drops it.
+                    // that moves nothing is dropped, as a nested wlroots session drops it. Under
+                    // a grab an X11 window holds that is so whatever lies under the pointer: a
+                    // menu mapped under a press would otherwise be handed a motion before the
+                    // release, which a GTK 2 menu takes as the pointer moving onto it, so the
+                    // release chooses the item under the pointer. A Wayland popup's or a drag's
+                    // grab still takes it, its focus following what lies under the pointer.
                     if wayland::wm::active(state)
                         && pointer.current_location() == p
-                        && pointer.current_focus() == under.as_ref().map(|(t, _)| t.clone())
+                        && (pointer.current_focus() == under.as_ref().map(|(t, _)| t.clone())
+                            || (pointer.is_grabbed() && state.x11_holds_pointer(&pointer)))
                     {
                         return;
                     }
