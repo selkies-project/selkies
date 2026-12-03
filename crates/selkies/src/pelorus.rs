@@ -22,9 +22,8 @@
 //!
 //! Everything is in the pixels the Computer Use actions take: the window manager's logical
 //! layout coordinates multiplied by the output's scale. A caller here holds what the session's
-//! user holds, so every route refuses a view-only credential, and none is mounted unless
-//! `--pelorus` is on. The API sits under `/api/` so the gate holds it to the session token in
-//! secure mode as it does every other API route, and the session cookie, scoped to `/api/`,
+//! user holds, so every route is declared a controller's, and none is mounted unless
+//! `--pelorus` is on. The API sits under `/api/` so the session cookie, scoped to `/api/`,
 //! reaches it from the page; the gate refuses a write from another site's page on any server
 //! ([`crate::http::auth`]), since a run or a tool call acts as the session user.
 
@@ -41,15 +40,14 @@ use std::sync::Mutex;
 
 use ::pelorus::atspi::{Bus, Miss};
 use ::pelorus::{Element, Placement, Protocol, outline};
-use axum::Router;
 use axum::extract::Path;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 use pixelflux::wm::{DesktopView, OutputInfo, Rect, Request, WindowKind, WindowView};
 use serde_json::{Value as Json, json};
 
-use crate::http::auth::Ceiling;
+use crate::http::access::{Access, Refusal, Routes};
+use crate::http::auth::Grant;
 use crate::http::routes::json_error;
 
 /// The most controls read of one window.
@@ -72,36 +70,28 @@ pub fn is_api_route(route: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// What every route takes: a controller's credential.
+const CONTROLLER: Access =
+    Access::Controller(Refusal::Json("Pelorus takes a controller's credential"));
+
 /// The routes under [`API_PREFIX`], written from the root the `http` module nests under the
 /// subfolder prefix.
-pub fn routes() -> Router {
-    let api = Router::new()
-        .route("/desktop", get(handle_desktop))
-        .route("/window/{id}/outline", get(handle_outline))
-        .route("/window/{id}/tree", get(handle_tree))
-        .route("/window/{id}/{verb}", post(handle_window))
-        .route("/tools", get(tools::handle_tools))
-        .route("/tool", post(tools::handle_tool))
-        .route(
-            "/models",
-            get(configs::handle_list).post(configs::handle_create),
-        )
-        .route("/models/names", post(configs::handle_names))
-        .route(
-            "/models/{id}",
-            axum::routing::put(configs::handle_update).delete(configs::handle_delete),
-        )
-        .route("/run", post(agent::handle_run))
-        .route("/session/{id}", axum::routing::delete(agent::handle_forget));
-    Router::new().nest(API_PREFIX, api)
-}
-
-/// The refusal every route gives a view-only credential.
-fn refused() -> Response {
-    json_error(
-        StatusCode::FORBIDDEN,
-        "Pelorus takes a controller's credential",
-    )
+pub fn routes() -> Routes {
+    Routes::new()
+        .get("/desktop", CONTROLLER, handle_desktop)
+        .get("/window/{id}/outline", CONTROLLER, handle_outline)
+        .get("/window/{id}/tree", CONTROLLER, handle_tree)
+        .post("/window/{id}/{verb}", CONTROLLER, handle_window)
+        .get("/tools", CONTROLLER, tools::handle_tools)
+        .post("/tool", CONTROLLER, tools::handle_tool)
+        .get("/models", CONTROLLER, configs::handle_list)
+        .post("/models", CONTROLLER, configs::handle_create)
+        .post("/models/names", CONTROLLER, configs::handle_names)
+        .put("/models/{id}", CONTROLLER, configs::handle_update)
+        .delete("/models/{id}", CONTROLLER, configs::handle_delete)
+        .post("/run", CONTROLLER, agent::handle_run)
+        .delete("/session/{id}", CONTROLLER, agent::handle_forget)
+        .nest(API_PREFIX)
 }
 
 /// The request a window verb of the API stands for.
@@ -120,10 +110,7 @@ fn window_verb(verb: &str) -> Option<Request> {
 /// `POST /api/pelorus/window/{id}/{verb}`: ask the window manager to activate (focus and
 /// raise), close, minimize, restore, maximize, or unmaximize a window, as its taskbar button
 /// or frame would. A close is the client's to honor: one with unsaved work may ask first.
-async fn handle_window(ceiling: Ceiling, Path((id, verb)): Path<(u32, String)>) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+async fn handle_window(_grant: Grant, Path((id, verb)): Path<(u32, String)>) -> Response {
     let Some(request) = window_verb(&verb) else {
         return json_error(StatusCode::NOT_FOUND, "unknown window verb");
     };
@@ -139,10 +126,7 @@ async fn handle_window(ceiling: Ceiling, Path((id, verb)): Path<(u32, String)>) 
 
 /// `GET /api/pelorus/desktop`: the outputs and every window, bottom of the stack first, and
 /// the menu and desktop surfaces Selkies draws itself, top first.
-async fn handle_desktop(ceiling: Ceiling) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+async fn handle_desktop(_grant: Grant) -> Response {
     let read = tokio::task::spawn_blocking(|| {
         let view = crate::wm::desktop_view()?;
         let listed = surfaces::surfaces(&view, surfaces::read_shell().as_ref());
@@ -341,10 +325,7 @@ fn unreadable(why: &Unreadable) -> Response {
 
 /// `GET /api/pelorus/window/{id}/outline`: the window's controls as text, a line a control
 /// with the point to click it at (the `pelorus` crate's `outline` module has the format).
-async fn handle_outline(ceiling: Ceiling, Path(id): Path<u32>) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+async fn handle_outline(_grant: Grant, Path(id): Path<u32>) -> Response {
     match tokio::task::spawn_blocking(move || read_window(id)).await {
         Ok(Ok(read)) => {
             let covered = |x: i32, y: i32| read.above.iter().any(|frame| frame.contains(x, y));
@@ -371,10 +352,7 @@ async fn handle_outline(ceiling: Ceiling, Path(id): Path<u32>) -> Response {
 
 /// `GET /api/pelorus/window/{id}/tree`: the window's controls as the tree the outline is
 /// written from, every control with its rectangle in pixels and nothing folded away.
-async fn handle_tree(ceiling: Ceiling, Path(id): Path<u32>) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+async fn handle_tree(_grant: Grant, Path(id): Path<u32>) -> Response {
     match tokio::task::spawn_blocking(move || read_window(id)).await {
         Ok(Ok(read)) => axum::Json(json!({
             "id": id,

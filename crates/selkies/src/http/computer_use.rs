@@ -40,9 +40,9 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::any;
 use tokio::sync::Semaphore;
 
+use super::access::{Access, Routes};
 use super::auth::{ct_eq, declares_body};
 use super::listen::{self, Listener};
 use crate::settings::Settings;
@@ -155,32 +155,24 @@ impl Endpoint {
 }
 
 /// [`API_ROUTE`], taking any method, behind [`super::auth::gate`] with a token configured.
-pub fn api_router() -> Router {
-    Router::new().route(
-        API_ROUTE,
-        any(|request: Request| answer(Endpoint::Action, request)),
-    )
+pub fn api_routes() -> Routes {
+    Routes::new().any(API_ROUTE, Access::ComputerUse, |request: Request| {
+        answer(Endpoint::Action, request)
+    })
 }
 
 /// The four [`ROUTES`], each taking any method. They answer only behind [`super::auth::gate`] with
 /// a token configured, or behind [`listen`]'s own check.
-pub fn router() -> Router {
-    Router::new()
-        .route(
-            ROUTES[0],
-            any(|request: Request| answer(Endpoint::Action, request)),
-        )
-        .route(
-            ROUTES[1],
-            any(|request: Request| answer(Endpoint::RecordStart, request)),
-        )
-        .route(
-            ROUTES[2],
-            any(|request: Request| answer(Endpoint::RecordStop, request)),
-        )
-        .route(
+pub fn routes() -> Routes {
+    let route = |endpoint: Endpoint| move |request: Request| answer(endpoint, request);
+    Routes::new()
+        .any(ROUTES[0], Access::ComputerUse, route(Endpoint::Action))
+        .any(ROUTES[1], Access::ComputerUse, route(Endpoint::RecordStart))
+        .any(ROUTES[2], Access::ComputerUse, route(Endpoint::RecordStop))
+        .any(
             ROUTES[3],
-            any(|request: Request| answer(Endpoint::RecordStatus, request)),
+            Access::ComputerUse,
+            route(Endpoint::RecordStatus),
         )
 }
 
@@ -271,7 +263,8 @@ async fn require_token(
 /// The application a bind's listener serves: the four routes at the root and 404 for every
 /// other path, all behind the token.
 pub fn bind_router(token: &str) -> Router {
-    router()
+    routes()
+        .into_router()
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn_with_state(
             std::sync::Arc::<str>::from(token),

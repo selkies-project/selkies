@@ -14,19 +14,17 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::{ConnectInfo, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use futures::{SinkExt, StreamExt};
 use selkies_rtc::signaling::{ClientType, Inbound, Outbound, PeerRegistry, socket};
 use tokio::sync::mpsc;
 use tokio_websockets::Message;
 
-use crate::core::Role;
-use crate::http::auth::RoleCeiling;
+use crate::http::access::{Access, Routes};
+use crate::http::auth::Principal;
 use crate::http::listen::ConnInfo;
 use crate::webrtc::service::WebRtcService;
 use crate::ws::client::close_message;
@@ -34,12 +32,11 @@ use crate::ws::upgrade::{UpgradeRejection, WebSocket, WebSocketUpgrade};
 
 /// The routes this transport mounts: `/api/ws` and `/api/webrtc/signaling`. `/api/turn` is served by
 /// `crate::http`, which reads the service as its `TurnSource`.
-pub fn routes<S: Clone + Send + Sync + 'static>(service: Arc<WebRtcService>) -> Router<S> {
-    Router::new()
-        .route("/api/ws", get(signaling_handler))
-        .route("/api/webrtc/signaling", get(signaling_handler))
-        .route("/api/webrtc/signaling/", get(signaling_handler))
-        .with_state(service)
+pub fn routes() -> Routes<Arc<WebRtcService>> {
+    Routes::new()
+        .get("/api/ws", Access::Socket, signaling_handler)
+        .get("/api/webrtc/signaling", Access::Socket, signaling_handler)
+        .get("/api/webrtc/signaling/", Access::Socket, signaling_handler)
 }
 
 /// `GET /api/ws`: refuse while this transport is inactive, answer the probe, and upgrade.
@@ -71,13 +68,12 @@ pub async fn signaling_handler(
         Ok(upgrade) => upgrade,
         Err(rejection) => return rejection.into_response(),
     };
-    let ceiling = parts.extensions.get::<RoleCeiling>().map(|c| {
-        if c.0 == Role::Controller {
-            ClientType::Controller
-        } else {
-            ClientType::Viewer
-        }
-    });
+    // Secure mode's HELLO token governs; elsewhere only a controller's credential is one.
+    let ceiling = match Principal::of(&parts.extensions) {
+        Principal::Controller(_) => Some(ClientType::Controller),
+        Principal::Anonymous if service.deps.tokens.is_secure() => None,
+        _ => Some(ClientType::Viewer),
+    };
     let raddr = parts
         .extensions
         .get::<ConnInfo>()

@@ -35,13 +35,11 @@ use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
 use axum::extract::ConnectInfo;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use bytes::Bytes;
 use futures::StreamExt;
 use log::{debug, error, info, warn};
@@ -49,8 +47,9 @@ use serde_json::{Map, Value as Json, json};
 use tokio::task::JoinHandle;
 
 use crate::audio::MicWrite;
-use crate::core::{PRIMARY_DISPLAY, Role};
-use crate::http::auth::{RoleCeiling, handshake_session_token, query_param};
+use crate::core::PRIMARY_DISPLAY;
+use crate::http::access::{Access, Routes};
+use crate::http::auth::{Principal, handshake_session_token, query_param};
 use crate::http::listen::ConnInfo;
 use crate::input::authority::{Admission, may_feed_microphone, page_put_to_use};
 use crate::settings::{WS_MAX_MESSAGE_BYTES, settings};
@@ -125,16 +124,15 @@ impl PeerInfo {
 }
 
 /// The routes the HTTP router merges: `GET /api/websockets`, with its optional trailing slash.
-pub fn routes<S: Clone + Send + Sync + 'static>(service: Arc<WsService>) -> Router<S> {
-    Router::new()
-        .route("/api/websockets", get(websocket_handler))
-        .route("/api/websockets/", get(websocket_handler))
-        .with_state(service)
+pub fn routes() -> Routes<Arc<WsService>> {
+    Routes::new()
+        .get("/api/websockets", Access::Socket, websocket_handler)
+        .get("/api/websockets/", Access::Socket, websocket_handler)
 }
 
 /// `GET /api/websockets`: refuse when this transport is not the active mode, answer the
-/// reconnect probe, and upgrade. A view-only credential caps the role at viewer no matter what
-/// the query asks for; secure mode lets the token govern.
+/// reconnect probe, and upgrade. Secure mode lets the token govern; elsewhere only a
+/// controller's credential picks its role by the query, and any other is a viewer.
 pub async fn websocket_handler(
     State(service): State<Arc<WsService>>,
     parts: Parts,
@@ -165,10 +163,7 @@ pub async fn websocket_handler(
         Ok(upgrade) => upgrade,
         Err(rejection) => return rejection.into_response(),
     };
-    let viewer_ceiling = parts
-        .extensions
-        .get::<RoleCeiling>()
-        .is_some_and(|c| c.0 == Role::Viewer);
+    let viewer_ceiling = Principal::of(&parts.extensions).grant().is_none();
     let (query_role, query_slot) = if viewer_ceiling {
         ("viewer".to_string(), None)
     } else {

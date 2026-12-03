@@ -11,13 +11,14 @@
 //! One router carries every route under the `subfolder` prefix (`"/desk"` or `""`), with
 //! [`auth::gate`] as its single middleware, a `Content-Security-Policy: frame-ancestors` header
 //! on every response, and the web client as its fallback. [`router`] builds the supervisor's
-//! own routes; [`build`] merges the routers other modules register (the data WebSocket
+//! own routes; [`build`] merges the routes other modules register (the data WebSocket
 //! `/api/websockets`, the signaling `/api/ws`, the file API, recording, screenshot, printing,
 //! apps) and, where their token is configured, the [`computer_use`] routes under the same
-//! prefix and middleware, so a route needs no knowledge of either: it is
-//! written as `/api/<name>` and reads the verdict the gate left through [`auth::Ceiling`] or
-//! `files::RequestAuth`. The gate compares the path as sent, prefix included, and the prefix
-//! is stripped only behind it; `OriginalUri` keeps the whole path for a route that redirects.
+//! prefix and middleware, so a route needs no knowledge of either: it is written as
+//! `/api/<name>`, registered through [`access::Routes`] with the access it declares, and reads
+//! the [`auth::Principal`] the gate resolved, or the [`auth::Grant`] a controller holds. The gate
+//! compares the path as sent, prefix included, and the prefix is stripped only behind it;
+//! `OriginalUri` keeps the whole path for a route that redirects.
 //!
 //! What the integrator wires, each a trait in this module: [`Supervisor`] (the active
 //! transport, the mode switch, the session listing), [`MetricsSource`] (the Prometheus
@@ -38,6 +39,7 @@
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+pub mod access;
 pub mod audit;
 pub mod auth;
 pub mod computer_use;
@@ -398,23 +400,34 @@ pub fn router(state: AppState) -> Router {
     build(state, Vec::new())
 }
 
-/// The application: the supervisor's routes merged with `extra` (each written as `/api/...`,
-/// stateless), under the subfolder prefix, the web client as the fallback, and the auth gate,
-/// the frame policy, and the access log wrapped around all of it.
-///
-/// `extra` routers must carry no fallback of their own; the web client is the one fallback.
-pub fn build(state: AppState, extra: Vec<Router>) -> Router {
-    let mut app = routes::api_router(&state)
-        .fallback(static_files::fallback)
-        .with_state(state.clone());
+/// The application: the supervisor's routes merged with `extra` (each written as `/api/...`),
+/// under the subfolder prefix, the web client as the fallback, and the auth gate, the frame
+/// policy, and the access log wrapped around all of it.
+pub fn build(state: AppState, extra: Vec<access::Routes>) -> Router {
+    let mut routes = routes::api_routes(&state.config).with_state(state.clone());
     for other in extra {
-        app = app.merge(other);
+        routes = routes.merge(other);
     }
     if !state.config.computer_use_token.is_empty() {
-        app = app
-            .merge(computer_use::api_router())
-            .merge(computer_use::router());
+        routes = routes
+            .merge(computer_use::api_routes())
+            .merge(computer_use::routes());
     }
+    application(state, routes)
+}
+
+/// `routes` and the web client behind the gate, under the prefix, with the frame policy and
+/// the access log.
+fn application(state: AppState, routes: access::Routes) -> Router {
+    let gate = auth::Gate {
+        state: state.clone(),
+        routes: Arc::new(access::Table::of(&routes)),
+    };
+    let mut app = routes.into_router().merge(
+        Router::new()
+            .fallback(static_files::fallback)
+            .with_state(state.clone()),
+    );
     if !state.config.subfolder.is_empty() {
         app = under_prefix(state.config.subfolder.clone(), app);
     }
@@ -423,7 +436,7 @@ pub fn build(state: AppState, extra: Vec<Router>) -> Router {
         .ok()
         .filter(|_| !frame_policy.is_empty());
     let mut app = app
-        .layer(middleware::from_fn_with_state(state.clone(), auth::gate))
+        .layer(middleware::from_fn_with_state(gate, auth::gate))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             static_files::loopback_redirect,

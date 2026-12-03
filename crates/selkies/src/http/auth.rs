@@ -6,34 +6,38 @@
 
 //! The auth gate every route sits behind, and the credentials it reads.
 //!
-//! [`gate`] authorizes one request and hands it on or refuses it, in layered gates: the
-//! Computer Use routes take their own token and nothing else, and are 404 where none is
-//! configured ([`computer_use`]), and that token records through `/api/recording` as the
-//! master token does; a cross-site WebSocket upgrade is refused by Origin; the liveness routes pass without
-//! credentials; the token endpoint and the control endpoints (the mode switch, the session's
-//! desktop or application mode, a session disconnect, a recording start or stop) take the Bearer master token, in `Authorization`
+//! [`gate`] authorizes one request and hands it on or refuses it, in layered gates, reading
+//! which credentials the request's route takes from the access it declares
+//! ([`super::access`]): the Computer Use routes take their own token and nothing else, and are
+//! 404 where none is configured ([`computer_use`]), and that token records through
+//! `/api/recording` as the master token does; a cross-site WebSocket upgrade is refused by
+//! Origin; the routes declared open pass without credentials; the token endpoint and the
+//! control endpoints (the mode switch, the session's desktop or application mode, a session
+//! disconnect, a recording start or stop) take the Bearer master token, in `Authorization`
 //! first and in [`MASTER_TOKEN_HEADER`] second for a caller whose `Authorization` a Basic login
 //! in front already owns; a control request not so authenticated is held to the Origin rule a
 //! browser's cached Basic credentials would otherwise ride past, and every Pelorus request but
 //! a read, whatever it carries, to [`fetched_cross_site`], which also refuses another site's
 //! request that names no Origin, since such a page can post a Pelorus tool call as plain text;
-//! in secure mode every other API
-//! route takes a session token (Bearer header, `?token=`, or the client's cookie), the only
-//! credential when Basic auth is off and one accepted beside it when on, where a Basic login
-//! without a valid token is a viewer; a cookie-carried
-//! token on a state-changing request is held to the Origin rule too; with a master token set,
-//! the WebSocket handshakes skip Basic, since a browser cannot attach fresh Basic credentials to
-//! one; and everything else falls through to Basic Auth when it is enabled. Without a master
-//! token a WebSocket handshake may present the [`SOCKET_COOKIE`] in place of Basic credentials,
-//! which WebKit attaches to a page's requests but not to a handshake: every Basic-authenticated
-//! `GET` or `HEAD` is answered with one for its login's role (HttpOnly, SameSite=Strict, under
-//! the route prefix, Secure over https), signed with a key of this process's for
-//! [`SOCKET_COOKIE_S`], so a restart ends every one and the reconnect's probe takes a new one.
-//! It authenticates no other request. A request that
-//! authenticates with the view-only password or a viewer-role token is tagged with a viewer
-//! [`RoleCeiling`], which handlers that change host or session state refuse through
-//! [`Ceiling`]. Every request that passes also carries a [`RequestAuth`], the same verdict in
-//! the shape the file routes read, whose absence they treat as refused.
+//! in secure mode every route but the web client's and a WebSocket handshake takes a session
+//! token (Bearer header, `?token=`, or the client's cookie), the only credential when Basic
+//! auth is off and one accepted beside it when on, where a Basic login without a valid token
+//! is a viewer; a cookie-carried token on a state-changing request is held to the Origin rule
+//! too; with a master token set, the WebSocket handshakes skip Basic, since a browser cannot
+//! attach fresh Basic credentials to one; and everything else falls through to Basic Auth when
+//! it is enabled. Without a master token a WebSocket handshake may present the
+//! [`SOCKET_COOKIE`] in place of Basic credentials, which WebKit attaches to a page's requests
+//! but not to a handshake: every Basic-authenticated `GET` or `HEAD` is answered with one for
+//! its login's role (HttpOnly, SameSite=Strict, under the route prefix, Secure over https),
+//! signed with a key of this process's for [`SOCKET_COOKIE_S`], so a restart ends every one and
+//! the reconnect's probe takes a new one. It authenticates no other request.
+//!
+//! Every request that passes carries the [`Principal`] the gate resolved it to: anonymous where
+//! no credential was checked, a viewer, or a controller holding a [`Grant`], which nothing
+//! outside this module makes. A handler that acts for a controller takes the grant, and the
+//! route's declared access refuses everyone short of it before the handler runs. Every request
+//! that passes also carries a [`RequestAuth`], the Origin rule's answer and the tokens it
+//! presented, in the shape the file routes read.
 //!
 //! Both challenges name [`AUTH_REALM`]: the web client's 401 guard keys on the Bearer one as
 //! this server's own token verdict and leaves the page alone, and reloads once on any other.
@@ -42,15 +46,18 @@
 //! fullscreen session hides, so the page stalled. Answered with a scheme no browser prompts
 //! for, the guard reloads the page and the prompt comes with the page itself.
 
+use std::sync::Arc;
+
 use aws_lc_rs::{constant_time, hmac};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
+use super::access::{Access, Table};
 use super::listen::ConnInfo;
 use super::{AppState, computer_use};
 use crate::core::Role;
@@ -58,9 +65,6 @@ use crate::files::RequestAuth;
 
 /// Realm both 401 challenges name.
 pub const AUTH_REALM: &str = "Selkies Restricted";
-/// Handshakes carrying their own token gate in the transports' handlers; the gate exempts
-/// exactly these paths, never a mere `Upgrade` claim.
-pub const WEBSOCKET_ROUTES: &[&str] = &["/api/websockets", "/api/webrtc/signaling", "/api/ws"];
 /// Mirror of the secure-mode session token for requests the client cannot put a header on.
 pub const SESSION_TOKEN_COOKIE: &str = "selkies_token";
 /// The subprotocol a handshake selects when it presents its token without a URL.
@@ -79,28 +83,88 @@ pub const SOCKET_COOKIE_S: u64 = 86_400;
 /// The key socket cookies are signed with, this process's alone.
 static SOCKET_COOKIE_KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
 
-/// The role the credential that authenticated a request caps it at, as a request extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RoleCeiling(pub Role);
+/// Proof that the gate authenticated a controller; only this module makes one.
+#[derive(Clone, Copy, Debug)]
+pub struct Grant {
+    operator: bool,
+}
 
-/// Extractor of the gate's verdict: `Some(Role::Viewer)` for view-only credentials, a
-/// controller for the master token, a controller token, or the main password, `None` on an
-/// open server. Never fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ceiling(pub Option<Role>);
-
-impl Ceiling {
-    /// Whether the credential caps this request at the viewer role.
-    pub fn is_viewer(&self) -> bool {
-        self.0 == Some(Role::Viewer)
+impl Grant {
+    /// Whether the controller is the operator: the master token, or anyone on a server with no
+    /// credentials at all.
+    pub fn is_operator(&self) -> bool {
+        self.operator
     }
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for Ceiling {
+/// Who the gate passed a request as, left in its extensions; an extractor that never fails.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Principal {
+    /// No credential was checked: an open route, the web client in secure mode, a WebSocket
+    /// handshake, which checks its own token, a Computer Use route, or a request no gate saw.
+    #[default]
+    Anonymous,
+    /// The view-only password, a viewer-role token, or in secure mode a Basic login without a
+    /// token.
+    Viewer,
+    /// The master token, a controller-role token, the main password, the Computer Use token on
+    /// the recorder, or anyone on a server with no credentials.
+    Controller(Grant),
+}
+
+impl Principal {
+    /// The principal `extensions` carry, anonymous where the gate left none.
+    pub fn of(extensions: &Extensions) -> Principal {
+        extensions.get::<Principal>().copied().unwrap_or_default()
+    }
+
+    /// The controller's grant, none for anyone else.
+    pub fn grant(self) -> Option<Grant> {
+        match self {
+            Principal::Controller(grant) => Some(grant),
+            _ => None,
+        }
+    }
+
+    fn operator() -> Principal {
+        Principal::Controller(Grant { operator: true })
+    }
+
+    fn of_role(role: Role) -> Principal {
+        match role {
+            Role::Controller => Principal::Controller(Grant { operator: false }),
+            _ => Principal::Viewer,
+        }
+    }
+}
+
+/// The principal of `role`, for a test serving routes without the gate.
+#[cfg(test)]
+pub(crate) fn principal_for_tests(role: Role) -> Principal {
+    Principal::of_role(role)
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Principal {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Ceiling(parts.extensions.get::<RoleCeiling>().map(|c| c.0)))
+        Ok(Principal::of(&parts.extensions))
+    }
+}
+
+/// A controller's grant, or the request's refusal: the Bearer challenge for no credential, 403
+/// for a viewer.
+impl<S: Send + Sync> FromRequestParts<S> for Grant {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        match Principal::of(&parts.extensions) {
+            Principal::Controller(grant) => Ok(grant),
+            Principal::Viewer => {
+                Err((StatusCode::FORBIDDEN, "View-only credentials are refused").into_response())
+            }
+            Principal::Anonymous => Err(bearer_challenge("Unauthorized")),
+        }
     }
 }
 
@@ -296,23 +360,22 @@ fn session_token_carriers(headers: &HeaderMap, query: Option<&str>) -> Vec<(Toke
     carriers
 }
 
-/// Authenticate an API request by token in secure mode: the master token counts as a
-/// controller, as does a controller-role session token; a viewer-role token is tagged so the
-/// handlers that refuse view-only credentials refuse it too.
+/// Authenticate a request by token in secure mode: the master token is the operator, a
+/// session token the role it was provisioned with.
 fn session_token_verdict(
     state: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
-) -> Option<(Role, TokenSource)> {
+) -> Option<(Principal, TokenSource)> {
     if check_master_token(
         headers.get(header::AUTHORIZATION),
         &state.config.master_token,
     ) {
-        return Some((Role::Controller, TokenSource::Header));
+        return Some((Principal::operator(), TokenSource::Header));
     }
     for (source, token) in session_token_carriers(headers, query) {
         if let Some(entry) = state.tokens.lookup(&token) {
-            return Some((entry.role, source));
+            return Some((Principal::of_role(entry.role), source));
         }
     }
     None
@@ -442,16 +505,22 @@ pub(super) fn declares_body(headers: &HeaderMap) -> bool {
 /// A refusal is taken before the request's body is read, so an unauthenticated upload is not
 /// paid for, and the connection is closed with it: leaving those bytes unread on a keep-alive
 /// connection would have the server parse them as the next request.
-pub async fn gate(State(state): State<AppState>, request: Request, next: Next) -> Response {
+pub async fn gate(State(gate): State<Gate>, request: Request, next: Next) -> Response {
+    let state = &gate.state;
+    let route = request
+        .uri()
+        .path()
+        .strip_prefix(state.config.subfolder.as_str());
+    let access = gate.routes.access(route);
     let has_body = declares_body(request.headers());
-    let mut response = match authorize(&state, &request) {
+    let mut response = match authorize(state, &request, access) {
         Verdict::Refused(response) => response,
         Verdict::ComputerUse(granted) => {
             let mut request = request;
             request.extensions_mut().insert(granted);
-            pass(&state, request, next, None).await
+            pass(state, request, next, Principal::Anonymous).await
         }
-        Verdict::Pass(ceiling) => pass(&state, request, next, ceiling).await,
+        Verdict::Pass(principal) => pass(state, request, next, principal).await,
         Verdict::Basic(role) => {
             let renewal = (!is_websocket_upgrade(request.headers())
                 && matches!(*request.method(), Method::GET | Method::HEAD))
@@ -463,7 +532,7 @@ pub async fn gate(State(state): State<AppState>, request: Request, next: Next) -
                 renewed_socket_cookie(request.headers(), role, secure, &state.config.subfolder)
             })
             .flatten();
-            let mut response = pass(&state, request, next, Some(role)).await;
+            let mut response = pass(state, request, next, Principal::of_role(role)).await;
             if let Some(cookie) = renewal {
                 response.headers_mut().append(header::SET_COOKIE, cookie);
             }
@@ -478,28 +547,25 @@ pub async fn gate(State(state): State<AppState>, request: Request, next: Next) -
     response
 }
 
-/// Hand a request the gate passed to its route, tagged with its verdict.
+/// Hand a request the gate passed to its route, as `principal`.
 async fn pass(
     state: &AppState,
     mut request: Request,
     next: Next,
-    ceiling: Option<Role>,
+    principal: Principal,
 ) -> Response {
-    let auth = request_auth(state, &request, ceiling);
+    let auth = request_auth(state, &request);
     let extensions = request.extensions_mut();
     extensions.insert(auth);
-    if let Some(role) = ceiling {
-        extensions.insert(RoleCeiling(role));
-    }
+    extensions.insert(principal);
     next.run(request).await
 }
 
-/// The verdict as the file routes read it: every token the request carried, valid or not,
-/// since they narrow the session sockets a transfer's gauge rides, and the `Origin` rule's
+/// What the file routes read beside the principal: every token the request carried, valid or
+/// not, since they narrow the session sockets a transfer's gauge rides, and the `Origin` rule's
 /// answer on every server.
-fn request_auth(state: &AppState, request: &Request, ceiling: Option<Role>) -> RequestAuth {
+fn request_auth(state: &AppState, request: &Request) -> RequestAuth {
     RequestAuth {
-        viewer_ceiling: ceiling == Some(Role::Viewer),
         origin_allowed: is_origin_allowed(request.headers(), &state.config.allowed_origins),
         session_tokens: session_token_carriers(request.headers(), request.uri().query())
             .into_iter()
@@ -509,10 +575,17 @@ fn request_auth(state: &AppState, request: &Request, ceiling: Option<Role>) -> R
     }
 }
 
+/// What the gate reads: the server's state and the access each route declares.
+#[derive(Clone)]
+pub struct Gate {
+    pub state: AppState,
+    pub routes: Arc<Table>,
+}
+
 /// What the gate decided before the route runs.
 enum Verdict {
-    /// On to the route, under the ceiling the credential set, none where no credential did.
-    Pass(Option<Role>),
+    /// On to the route as this principal.
+    Pass(Principal),
     /// On to the route as a Basic login of this role, whose answer renews the socket cookie.
     Basic(Role),
     /// On to a Computer Use route, tagged with the grant its handler requires.
@@ -520,8 +593,9 @@ enum Verdict {
     Refused(Response),
 }
 
-/// The gate's decision on one request; touches neither its body nor its extensions.
-fn authorize(state: &AppState, request: &Request) -> Verdict {
+/// The gate's decision on one request to a route declaring `access`; touches neither its body
+/// nor its extensions.
+fn authorize(state: &AppState, request: &Request, access: Access) -> Verdict {
     let config = &state.config;
     let allowed_origins = config.allowed_origins.as_str();
     let secure = config.secure_mode();
@@ -532,8 +606,7 @@ fn authorize(state: &AppState, request: &Request) -> Verdict {
     let route = path.strip_prefix(config.subfolder.as_str());
     let is_route = |name: &str| route == Some(name);
     let is_ws_upgrade = is_websocket_upgrade(headers);
-    let is_ws_handshake =
-        is_ws_upgrade && route.is_some_and(|r| WEBSOCKET_ROUTES.contains(&r.trim_end_matches('/')));
+    let is_ws_handshake = is_ws_upgrade && access == Access::Socket;
 
     if route.is_some_and(|r| r == computer_use::API_ROUTE || computer_use::ROUTES.contains(&r)) {
         let token = config.computer_use_token.as_str();
@@ -547,21 +620,20 @@ fn authorize(state: &AppState, request: &Request) -> Verdict {
         log::warn!(target: "server", "Rejected WebSocket upgrade from disallowed Origin: {:?}", origin_text(headers));
         return Verdict::Refused(forbidden_origin());
     }
-    if is_route("/api/status") || is_route("/api/health") {
-        return Verdict::Pass(None);
+    if access == Access::Open {
+        return Verdict::Pass(Principal::Anonymous);
     }
-    let token_path = is_route("/api/tokens");
-    if secure && token_path {
+    if secure && access == Access::Master {
         if !carries_master_token(headers, &config.master_token) {
             return Verdict::Refused(bearer_challenge("Unauthorized"));
         }
-        return Verdict::Pass(None);
+        return Verdict::Pass(Principal::operator());
     }
 
     if is_route("/api/recording")
         && computer_use::grant(headers, &config.computer_use_token).is_some()
     {
-        return Verdict::Pass(None);
+        return Verdict::Pass(Principal::of_role(Role::Controller));
     }
 
     let is_control_path = is_route("/api/switch")
@@ -570,7 +642,7 @@ fn authorize(state: &AppState, request: &Request) -> Verdict {
             && (is_route("/api/recording")
                 || route.is_some_and(|r| r.starts_with("/api/sessions/"))));
     if secure && is_control_path && carries_master_token(headers, &config.master_token) {
-        return Verdict::Pass(None);
+        return Verdict::Pass(Principal::operator());
     }
     let is_pelorus_write = route.is_some_and(crate::pelorus::is_api_route)
         && method != Method::GET
@@ -585,10 +657,9 @@ fn authorize(state: &AppState, request: &Request) -> Verdict {
         return Verdict::Refused(forbidden_origin());
     }
 
-    let token_bound =
-        secure && !is_ws_handshake && !token_path && route.is_some_and(|r| r.starts_with("/api/"));
+    let token_bound = secure && !is_ws_handshake && access != Access::Page;
     if token_bound {
-        if let Some((ceiling, source)) = session_token_verdict(state, headers, query) {
+        if let Some((principal, source)) = session_token_verdict(state, headers, query) {
             if source == TokenSource::Cookie
                 && method != Method::GET
                 && method != Method::HEAD
@@ -598,7 +669,7 @@ fn authorize(state: &AppState, request: &Request) -> Verdict {
                            origin_text(headers));
                 return Verdict::Refused(forbidden_origin());
             }
-            return Verdict::Pass(Some(ceiling));
+            return Verdict::Pass(principal);
         }
         if !config.enable_basic_auth {
             return Verdict::Refused(bearer_challenge("Unauthorized"));
@@ -607,15 +678,19 @@ fn authorize(state: &AppState, request: &Request) -> Verdict {
 
     if !config.enable_basic_auth {
         log::debug!(target: "server", "Basic auth not enabled, forwarding to routers");
-        return Verdict::Pass(None);
+        return Verdict::Pass(if secure {
+            Principal::Anonymous
+        } else {
+            Principal::operator()
+        });
     }
     if is_ws_handshake && secure {
-        return Verdict::Pass(None);
+        return Verdict::Pass(Principal::Anonymous);
     }
     let auth_header = headers.get(header::AUTHORIZATION).and_then(header_text);
     let Some(encoded) = auth_header.and_then(|h| h.strip_prefix("Basic ")) else {
         if let Some((role, _)) = socket_cookie_role(headers).filter(|_| is_ws_handshake) {
-            return Verdict::Pass(Some(role));
+            return Verdict::Pass(Principal::of_role(role));
         }
         if is_ws_upgrade {
             let remote = remote_ip(request)

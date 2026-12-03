@@ -27,8 +27,8 @@
   is what keeps those out) and not on the others. A request is refused before its body is read, a body is at
   most 4 MiB, and a handler runs only on the grant the token check makes, so the routes mounted behind no check
   refuse everything.
-- Entry points, under `crates/selkies/src` unless named otherwise: `http` (the auth gate in `auth.rs`, the token
-  endpoint and table in `tokens.rs`, the operator routes in `routes.rs`, the web client in `static_files.rs`: a
+- Entry points, under `crates/selkies/src` unless named otherwise: `http` (the auth gate in `auth.rs`, the access
+  every route declares where it is registered in `access.rs`, the token endpoint and table in `tokens.rs`, the operator routes in `routes.rs`, the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings and the one file `ui_icon` names served under the client's three fixed
   icon names alone),
@@ -153,7 +153,8 @@
 
 ## Components that matter most / least
 - Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard or
-  another role); the parsers of remote bytes in `crates/selkies-rtc` (one packet must not stall a tokio worker or a
+  another role; a route takes the credentials its registration declares whatever its path, a request that presents
+  none is anonymous and never a controller, and a handler acting for a controller takes the gate's grant); the parsers of remote bytes in `crates/selkies-rtc` (one packet must not stall a tokio worker or a
   task every client depends on); native decoder and FFI memory safety, RED bounds, Computer-Use token checks, and
   peer-controlled sizes in pixelflux and pcmflux; the interposers' C code; file upload and download confinement:
   the paths the file routes take (the file manager's, a recording's, a printed document's, a catalog icon's) resolve

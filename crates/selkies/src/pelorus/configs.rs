@@ -47,8 +47,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use super::model::{self, Key, Model, PROVIDERS, Provider};
-use super::{refused, tools};
-use crate::http::auth::Ceiling;
+use super::tools;
+use crate::http::auth::Grant;
 use crate::http::routes::json_error;
 use crate::settings::settings;
 
@@ -447,10 +447,7 @@ fn not_json() -> Response {
 /// offers the agent, and the providers the server knows, each with its address, its default
 /// model, whether it takes a key, and whether its address is a person's to set, so a form asks
 /// only for what is not public.
-pub async fn handle_list(ceiling: Ceiling) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_list(_grant: Grant) -> Response {
     let models: Vec<Json> = all()
         .iter()
         .map(|(c, editable)| c.listed(*editable))
@@ -486,10 +483,7 @@ pub async fn handle_list(ceiling: Ceiling) -> Response {
 }
 
 /// `POST /api/pelorus/models`: save a new configuration; answers with it as listed.
-pub async fn handle_create(ceiling: Ceiling, body: Bytes) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_create(_grant: Grant, body: Bytes) -> Response {
     if locked() {
         return fixed();
     }
@@ -525,10 +519,7 @@ pub async fn handle_create(ceiling: Ceiling, body: Bytes) -> Response {
 
 /// `PUT /api/pelorus/models/{id}`: change a saved configuration; a field left out keeps its
 /// value, the key among them.
-pub async fn handle_update(ceiling: Ceiling, Path(id): Path<String>, body: Bytes) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_update(_grant: Grant, Path(id): Path<String>, body: Bytes) -> Response {
     if locked() {
         return fixed();
     }
@@ -555,10 +546,7 @@ pub async fn handle_update(ceiling: Ceiling, Path(id): Path<String>, body: Bytes
 }
 
 /// `DELETE /api/pelorus/models/{id}`: forget a saved configuration.
-pub async fn handle_delete(ceiling: Ceiling, Path(id): Path<String>) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_delete(_grant: Grant, Path(id): Path<String>) -> Response {
     if locked() {
         return fixed();
     }
@@ -580,10 +568,7 @@ pub async fn handle_delete(ceiling: Ceiling, Path(id): Path<String>) -> Response
 /// `POST /api/pelorus/models/names`: the models a provider offers, for a form's list: with an
 /// `id`, as that configuration reaches it, any other field of the request in place of the
 /// saved one (an endpoint or key typed and not yet saved), as [`probe`] settles it.
-pub async fn handle_names(ceiling: Ceiling, body: Bytes) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_names(_grant: Grant, body: Bytes) -> Response {
     if locked() {
         return fixed();
     }

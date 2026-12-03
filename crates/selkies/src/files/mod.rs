@@ -8,9 +8,10 @@
 //! its confinement rules and transfer pacing, recording, screenshots, printing, and the apps
 //! catalog.
 //!
-//! [`router`] builds the routes relative to the API prefix the `http` module nests them under;
-//! that module's auth middleware runs ahead of them and leaves a [`RequestAuth`] in the request
-//! extensions saying what the credential may reach. Every path a request names is confined to
+//! [`routes`] declares the routes and the access each takes; the `http` module's auth gate runs
+//! ahead of them and leaves the principal it resolved and a [`RequestAuth`] in the request
+//! extensions, and a route that changes files or hands them out takes a controller's grant.
+//! Every path a request names is confined to
 //! the file-manager root by [`confine`]; every byte a transfer moves is paced by [`pacing`],
 //! whose [`TransferPacer`] and [`UplinkGauge`] the WebSocket data plane shares for its own bulk
 //! traffic. What the routes need from the rest of the server arrives through [`Hooks`]: the
@@ -48,10 +49,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use axum::Router;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{Map, Value as Json, json};
@@ -62,6 +61,7 @@ pub use pacing::{
     socket_gauge,
 };
 
+use crate::http::access::{Access, Refusal, Routes};
 use crate::settings::{AppsCatalog, Settings};
 
 /// The settings the file routes read, snapshotted at startup.
@@ -148,32 +148,18 @@ pub struct Hooks {
     pub wayland_output_id: Option<OutputIdFn>,
 }
 
-/// What the auth middleware decided about a request, left in its extensions for the routes.
+/// What the auth middleware read of a request beside its principal, left in its extensions for
+/// the routes.
 ///
-/// A request without one is held to the viewer ceiling and refused as another site's page,
-/// so a route reached past the middleware hands nothing out.
-#[derive(Clone, Debug)]
+/// A request without one is refused as another site's page.
+#[derive(Clone, Debug, Default)]
 pub struct RequestAuth {
-    /// The credential caps the request at the viewer role: the view-only Basic password, or a
-    /// viewer-role session token.
-    pub viewer_ceiling: bool,
     /// The request's `Origin` passed the allowed-origins rule (an absent `Origin` passes).
     pub origin_allowed: bool,
     /// The session tokens the request carried (Bearer header, `?token=`, the cookie).
     pub session_tokens: Vec<String>,
     /// The peer the request came from.
     pub remote: Option<IpAddr>,
-}
-
-impl Default for RequestAuth {
-    fn default() -> Self {
-        RequestAuth {
-            viewer_ceiling: true,
-            origin_allowed: false,
-            session_tokens: Vec::new(),
-            remote: None,
-        }
-    }
 }
 
 impl RequestAuth {
@@ -374,29 +360,57 @@ impl FilesState {
     }
 }
 
-/// The routes, relative to the API prefix: `POST /upload`, `GET /file-manager/browse`,
+/// The routes under `/api`: `POST /upload`, `GET /file-manager/browse`,
 /// `POST /file-manager/mkdir`, `GET /file-manager/zip`, `GET /files/` and `GET /files/{path}`,
 /// `GET /print/{name}`, `GET /apps/metadata.yml`, `GET /apps/img/{name}`,
-/// `GET|POST|DELETE /recording`, and `GET /screenshot`.
-pub fn router(state: Arc<FilesState>) -> Router {
-    Router::new()
-        .route("/upload", post(upload::handle_upload))
-        .route("/file-manager/browse", get(manager::handle_browse))
-        .route("/file-manager/mkdir", post(manager::handle_mkdir))
-        .route("/file-manager/zip", get(archive::handle_zip))
-        .route("/files/", get(index::handle_index_root))
-        .route("/files/{*path}", get(index::handle_index))
-        .route("/print/{name}", get(printing::handle_print_document))
-        .route("/apps/metadata.yml", get(apps::handle_catalog))
-        .route("/apps/img/{name}", get(apps::handle_icon))
-        .route(
-            "/recording",
-            get(recording::handle_recording_status)
-                .post(recording::handle_recording_start)
-                .delete(recording::handle_recording_stop),
+/// `GET|POST|DELETE /recording`, and `GET /screenshot`. A viewer reads the catalog, the
+/// recorder's state, and a screenshot, what the stream shows anyway, and nothing else.
+pub fn routes() -> Routes<Arc<FilesState>> {
+    let controller = |refusal: &'static str| Access::Controller(Refusal::Text(refusal));
+    let controller_json = |refusal: &'static str| Access::Controller(Refusal::Json(refusal));
+    let download = controller("View-only credentials cannot list or download files");
+    let record = controller("View-only credentials cannot record");
+    Routes::new()
+        .post(
+            "/upload",
+            controller_json("View-only credentials cannot upload files"),
+            upload::handle_upload,
         )
-        .route("/screenshot", get(recording::handle_screenshot))
-        .with_state(state)
+        .refusing(upload::refuse_viewer)
+        .get(
+            "/file-manager/browse",
+            controller_json("View-only credentials cannot list files"),
+            manager::handle_browse,
+        )
+        .post(
+            "/file-manager/mkdir",
+            controller_json("View-only credentials cannot modify files"),
+            manager::handle_mkdir,
+        )
+        .get(
+            "/file-manager/zip",
+            controller("View-only credentials cannot download files"),
+            archive::handle_zip,
+        )
+        .get("/files/", download, index::handle_index_root)
+        .get("/files/{*path}", download, index::handle_index)
+        .get(
+            "/print/{name}",
+            controller("View-only credentials cannot take printed documents"),
+            printing::handle_print_document,
+        )
+        .refusing(printing::refuse_viewer)
+        .get("/apps/metadata.yml", Access::Viewer, apps::handle_catalog)
+        .get("/apps/img/{name}", Access::Viewer, apps::handle_icon)
+        .get(
+            "/recording",
+            Access::Viewer,
+            recording::handle_recording_status,
+        )
+        .post("/recording", record, recording::handle_recording_start)
+        .delete("/recording", record, recording::handle_recording_stop)
+        .get("/screenshot", Access::Viewer, recording::handle_screenshot)
+        .nest("/api")
 }
 
 /// A JSON refusal `{"status": "error", "message": ...}` with `status`.
@@ -506,9 +520,8 @@ pub(crate) mod testing {
     /// The auth the middleware would leave for `who`: an `Origin` header is never allowed
     /// (the empty allowed-origins rule with no matching `Host`), so a request without one
     /// passes the origin rule.
-    fn auth_for(who: Who, headers: &HeaderMap) -> RequestAuth {
+    fn auth_for(headers: &HeaderMap) -> RequestAuth {
         RequestAuth {
-            viewer_ceiling: matches!(who, Who::Viewer),
             origin_allowed: headers.get(header::ORIGIN).is_none(),
             session_tokens: Vec::new(),
             remote: None,
@@ -529,9 +542,16 @@ pub(crate) mod testing {
             builder = builder.header(*k, *v);
         }
         let mut request = builder.body(body.into()).unwrap();
-        let auth = auth_for(who, request.headers());
+        let auth = auth_for(request.headers());
+        let role = match who {
+            Who::Controller => crate::core::Role::Controller,
+            Who::Viewer => crate::core::Role::Viewer,
+        };
         request.extensions_mut().insert(auth);
-        let app = Router::new().nest("/api", router(state.clone()));
+        request
+            .extensions_mut()
+            .insert(crate::http::auth::principal_for_tests(role));
+        let app = routes().with_state(state.clone()).into_router();
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let headers = response.headers().clone();

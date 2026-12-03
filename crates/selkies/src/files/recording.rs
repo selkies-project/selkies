@@ -34,7 +34,8 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value as Json, json};
 
 use super::confine::{Confined, FileRoot};
-use super::{FilesState, RequestAuth, body_bytes, query_param, text};
+use super::{FilesState, body_bytes, query_param, text};
+use crate::http::auth::{Grant, Principal};
 
 /// The display name a recorded screen goes by, the screenshot query's: `primary` for the
 /// session's screen (and the view of it the primary streams), `display<id>` for the others.
@@ -107,12 +108,9 @@ pub async fn handle_recording_status() -> Response {
 /// `POST /api/recording` with an optional body `{"path": "<relative>", "display": "<name>"}`.
 pub async fn handle_recording_start(
     State(state): State<Arc<FilesState>>,
+    _grant: Grant,
     request: Request,
 ) -> Response {
-    let auth = RequestAuth::of(request.extensions());
-    if auth.viewer_ceiling {
-        return text(StatusCode::FORBIDDEN, "View-only credentials cannot record");
-    }
     let body = body_bytes(request.into_body(), 1 << 20)
         .await
         .unwrap_or_default();
@@ -193,12 +191,8 @@ pub async fn handle_recording_start(
 /// `DELETE /api/recording`: stop the recording and report what it wrote.
 pub async fn handle_recording_stop(
     State(state): State<Arc<FilesState>>,
-    request: Request,
+    _grant: Grant,
 ) -> Response {
-    let auth = RequestAuth::of(request.extensions());
-    if auth.viewer_ceiling {
-        return text(StatusCode::FORBIDDEN, "View-only credentials cannot record");
-    }
     let stopped = tokio::task::spawn_blocking(pixelflux::stop_recording).await;
     let status = match stopped {
         Ok(Ok(status)) => status,
@@ -302,8 +296,11 @@ async fn stop_recording_audio(state: &Arc<FilesState>) {
 }
 
 /// `GET /api/screenshot?display=<name>` (module docs).
-pub async fn handle_screenshot(State(state): State<Arc<FilesState>>, request: Request) -> Response {
-    let auth = RequestAuth::of(request.extensions());
+pub async fn handle_screenshot(
+    State(state): State<Arc<FilesState>>,
+    principal: Principal,
+    request: Request,
+) -> Response {
     let display = query_param(request.uri(), "display").unwrap_or_else(|| "primary".to_string());
     let output = if state.config.wayland && display != "primary" {
         state
@@ -341,7 +338,7 @@ pub async fn handle_screenshot(State(state): State<Arc<FilesState>>, request: Re
     };
     state.audit(
         "screenshot",
-        json!({"display": display, "size_bytes": png.len(), "role": if auth.viewer_ceiling { "viewer" } else { "controller" }}),
+        json!({"display": display, "size_bytes": png.len(), "role": if principal.grant().is_some() { "controller" } else { "viewer" }}),
     );
     (StatusCode::OK, [(header::CONTENT_TYPE, "image/png")], png).into_response()
 }

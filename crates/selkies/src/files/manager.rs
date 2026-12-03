@@ -32,16 +32,14 @@ use serde_json::json;
 
 use super::confine::{BrowseError, WalkError, browse_dir};
 use super::{FilesState, RequestAuth, body_bytes, json_error, query_param, strerror};
+use crate::http::auth::Grant;
 
 /// `GET /api/file-manager/browse?path=<rel>` (module docs).
-pub async fn handle_browse(State(state): State<Arc<FilesState>>, request: Request) -> Response {
-    let auth = RequestAuth::of(request.extensions());
-    if auth.viewer_ceiling {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "View-only credentials cannot list files",
-        );
-    }
+pub async fn handle_browse(
+    State(state): State<Arc<FilesState>>,
+    _grant: Grant,
+    request: Request,
+) -> Response {
     if !state.config.downloads {
         return json_error(StatusCode::FORBIDDEN, "downloads disabled");
     }
@@ -77,24 +75,20 @@ pub async fn handle_browse(State(state): State<Arc<FilesState>>, request: Reques
     }
 }
 
-/// The message for a refused file-modification request, or `None` when the session may
-/// modify files: view-only credentials never do, and a deployment without uploads is
-/// read-only.
-fn viewer_or_disabled_files(state: &FilesState, auth: &RequestAuth) -> Option<&'static str> {
-    if auth.viewer_ceiling {
-        return Some("View-only credentials cannot modify files");
-    }
-    if !state.config.uploads || state.root.base().as_os_str().is_empty() {
-        return Some("File modifications disabled");
-    }
-    None
+/// Whether the deployment is read-only: one without uploads modifies no files.
+fn files_read_only(state: &FilesState) -> bool {
+    !state.config.uploads || state.root.base().as_os_str().is_empty()
 }
 
 /// `POST /api/file-manager/mkdir` with body `{"path": "<rel>"}` (module docs).
-pub async fn handle_mkdir(State(state): State<Arc<FilesState>>, request: Request) -> Response {
+pub async fn handle_mkdir(
+    State(state): State<Arc<FilesState>>,
+    _grant: Grant,
+    request: Request,
+) -> Response {
     let auth = RequestAuth::of(request.extensions());
-    if let Some(refused) = viewer_or_disabled_files(&state, &auth) {
-        return json_error(StatusCode::FORBIDDEN, refused);
+    if files_read_only(&state) {
+        return json_error(StatusCode::FORBIDDEN, "File modifications disabled");
     }
     if auth.fetched_cross_site(request.headers()) {
         log::warn!(

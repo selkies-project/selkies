@@ -55,6 +55,7 @@ use tokio::io::AsyncWriteExt;
 use super::confine::WalkError;
 use super::pacing::{SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged};
 use super::{ChunkState, FilesState, RequestAuth, json_error, strerror};
+use crate::http::auth::Grant;
 use crate::http::listen::ConnInfo;
 
 /// Idle chunked transfers older than this are reaped; generous relative to one 64 MiB slice,
@@ -124,8 +125,32 @@ fn in_flight() -> Response {
     )
 }
 
+/// What a viewer's upload is answered: refused before a byte is read, and recorded as a
+/// failed upload of the path it names.
+pub async fn refuse_viewer(
+    State(state): State<Arc<FilesState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let rel = headers.get("x-upload-path").map(|v| {
+        percent_encoding::percent_decode(v.as_bytes())
+            .decode_utf8_lossy()
+            .into_owned()
+    });
+    let message = "View-only credentials cannot upload files";
+    failed(
+        &state,
+        &rel.unwrap_or_default(),
+        message,
+        StatusCode::FORBIDDEN,
+    )
+}
+
 /// The handler (module docs).
-pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Request) -> Response {
+pub async fn handle_upload(
+    State(state): State<Arc<FilesState>>,
+    _grant: Grant,
+    request: Request,
+) -> Response {
     let auth = RequestAuth::of(request.extensions());
     let socket = request
         .extensions()
@@ -150,14 +175,6 @@ pub async fn handle_upload(State(state): State<Arc<FilesState>>, request: Reques
                 .into_owned()
         })
         .unwrap_or_default();
-    if auth.viewer_ceiling {
-        return failed(
-            &state,
-            &rel,
-            "View-only credentials cannot upload files",
-            StatusCode::FORBIDDEN,
-        );
-    }
     if !state.config.uploads || state.config.file_manager_path.is_empty() {
         return failed(&state, &rel, "uploads disabled", StatusCode::FORBIDDEN);
     }
@@ -623,7 +640,6 @@ mod tests {
             }),
         );
         let auth = RequestAuth {
-            viewer_ceiling: false,
             origin_allowed: true,
             session_tokens: Vec::new(),
             remote: None,
@@ -671,7 +687,6 @@ mod tests {
         let fd = far.as_raw_fd();
         let uploads = SmallUploads::held(fd);
         let auth = RequestAuth {
-            viewer_ceiling: false,
             origin_allowed: true,
             session_tokens: Vec::new(),
             remote: None,

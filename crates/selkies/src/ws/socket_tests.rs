@@ -15,7 +15,11 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::ws::testkit::*;
 
 async fn serve(rig: &Rig) -> std::net::SocketAddr {
-    let router: axum::Router = crate::ws::routes(rig.service.clone());
+    let controller = crate::http::auth::principal_for_tests(crate::core::Role::Controller);
+    let router = crate::ws::routes()
+        .with_state(rig.service.clone())
+        .into_router()
+        .layer(axum::Extension(controller));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

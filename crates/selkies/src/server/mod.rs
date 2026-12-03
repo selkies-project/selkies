@@ -417,9 +417,9 @@ pub async fn run() -> Result<(), String> {
     )));
 
     let mut extra = vec![
-        axum::Router::new().nest("/api", files::router(files_state.clone())),
-        ws::routes(service.clone()),
-        crate::webrtc::routes(rtc_service.clone()),
+        files::routes().with_state(files_state.clone()),
+        ws::routes().with_state(service.clone()),
+        crate::webrtc::routes().with_state(rtc_service.clone()),
     ];
     if settings().pelorus().on {
         crate::pelorus::apps::install(apps);

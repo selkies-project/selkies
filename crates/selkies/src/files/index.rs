@@ -32,6 +32,7 @@ use super::confine::{IndexItem, scan_directory};
 use super::index_html::{FILE_INDEX_FOOTER, FILE_INDEX_HEADER};
 use super::transfer::{Download, QUOTE, serve_paced_download};
 use super::{FilesState, RequestAuth, text};
+use crate::http::auth::Grant;
 
 /// `html.escape` with quotes: `&`, `<`, `>`, `"`, and `'`.
 pub fn html_escape(text: &str) -> String {
@@ -71,6 +72,7 @@ pub fn render_index(rel_path: &str, items: &[IndexItem], root: &std::path::Path)
 /// `GET /api/files/`: the root listing.
 pub async fn handle_index_root(
     State(state): State<Arc<FilesState>>,
+    _grant: Grant,
     OriginalUri(uri): OriginalUri,
     request: Request,
 ) -> Response {
@@ -80,6 +82,7 @@ pub async fn handle_index_root(
 /// `GET /api/files/{path}`: a file or a directory under the root.
 pub async fn handle_index(
     State(state): State<Arc<FilesState>>,
+    _grant: Grant,
     OriginalUri(uri): OriginalUri,
     Path(path): Path<String>,
     request: Request,
@@ -95,12 +98,6 @@ async fn serve_index(
     request: Request,
 ) -> Response {
     let auth = RequestAuth::of(request.extensions());
-    if auth.viewer_ceiling {
-        return text(
-            StatusCode::FORBIDDEN,
-            "View-only credentials cannot list or download files",
-        );
-    }
     if !state.config.downloads {
         return text(StatusCode::FORBIDDEN, "Forbidden: downloads disabled");
     }

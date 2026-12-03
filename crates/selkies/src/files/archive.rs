@@ -45,6 +45,7 @@ use zip::write::SimpleFileOptions;
 use super::confine::{FileRoot, local_time};
 use super::transfer::{Download, is_conditional, serve_paced_download};
 use super::{FilesState, RequestAuth, json_error, query_param, text};
+use crate::http::auth::Grant;
 
 /// The most a folder archive's source can hold, in bytes.
 pub const ARCHIVE_MAX_SOURCE_BYTES: u64 = 8 << 30;
@@ -290,14 +291,12 @@ pub fn pack_directory(
 }
 
 /// The handler (module docs).
-pub async fn handle_zip(State(state): State<Arc<FilesState>>, request: Request) -> Response {
+pub async fn handle_zip(
+    State(state): State<Arc<FilesState>>,
+    _grant: Grant,
+    request: Request,
+) -> Response {
     let auth = RequestAuth::of(request.extensions());
-    if auth.viewer_ceiling {
-        return text(
-            StatusCode::FORBIDDEN,
-            "View-only credentials cannot download files",
-        );
-    }
     if !state.config.downloads {
         return text(StatusCode::FORBIDDEN, "Forbidden: downloads disabled");
     }

@@ -39,8 +39,8 @@ use serde_json::{Value as Json, json};
 use tokio::sync::mpsc;
 
 use super::model::{self, Model, Return, Stop, Turn, Wire};
-use super::{configs, refused, tools};
-use crate::http::auth::Ceiling;
+use super::{configs, tools};
+use crate::http::auth::Grant;
 use crate::http::routes::json_error;
 use crate::settings::settings;
 
@@ -342,10 +342,7 @@ pub async fn run(
 /// Closing a stream stops its run. With `transcript`, an answer that is not a stream carries
 /// the conversation as it would next be sent to the model, in the provider's own format: the
 /// instructions, the tools, and every turn, for someone studying what the model is given.
-pub async fn handle_run(ceiling: Ceiling, body: Bytes) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_run(_grant: Grant, body: Bytes) -> Response {
     let Ok(request) = crate::http::routes::json_body(&body) else {
         return json_error(StatusCode::BAD_REQUEST, "the body must be JSON");
     };
@@ -481,10 +478,7 @@ pub async fn handle_run(ceiling: Ceiling, body: Bytes) -> Response {
 }
 
 /// `DELETE /api/pelorus/session/{id}`: forget a conversation; refused while a run holds it.
-pub async fn handle_forget(ceiling: Ceiling, Path(id): Path<String>) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_forget(_grant: Grant, Path(id): Path<String>) -> Response {
     let mut sessions = SESSIONS.lock().unwrap_or_else(|p| p.into_inner());
     match sessions.iter().position(|s| s.id == id) {
         Some(index) if sessions[index].busy => {

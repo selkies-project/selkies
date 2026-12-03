@@ -46,8 +46,8 @@ use serde_json::{Value as Json, json};
 use tokio::io::AsyncReadExt as _;
 
 use super::surfaces::{self, Surface};
-use super::{OUTLINE_LINES, px_rect, read_window, refused, scale_at};
-use crate::http::auth::Ceiling;
+use super::{OUTLINE_LINES, px_rect, read_window, scale_at};
+use crate::http::auth::Grant;
 use crate::http::routes::json_error;
 use crate::settings::settings;
 
@@ -874,10 +874,7 @@ pub async fn call(name: &str, args: &Json, capabilities: Capabilities) -> Output
 /// `GET /api/pelorus/tools`: the tools this session offers and their argument schemas, for a
 /// caller that brings its own model. `screenshot` is listed, since the caller decides whether
 /// its model sees.
-pub async fn handle_tools(ceiling: Ceiling) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_tools(_grant: Grant) -> Response {
     let tools: Vec<Json> = definitions(capabilities(true).await)
         .into_iter()
         .map(|tool| json!({"name": tool.name, "description": tool.description, "parameters": tool.parameters}))
@@ -887,10 +884,7 @@ pub async fn handle_tools(ceiling: Ceiling) -> Response {
 
 /// `POST /api/pelorus/tool`: one tool call, `{"name": ..., "arguments": {...}}`, answered with
 /// `{"text", "failed"}` and the picture as base64 PNG in `image` where the tool made one.
-pub async fn handle_tool(ceiling: Ceiling, body: Bytes) -> Response {
-    if ceiling.is_viewer() {
-        return refused();
-    }
+pub async fn handle_tool(_grant: Grant, body: Bytes) -> Response {
     let Ok(request) = crate::http::routes::json_body(&body) else {
         return json_error(StatusCode::BAD_REQUEST, "the body must be JSON");
     };

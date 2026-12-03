@@ -11,13 +11,11 @@
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::Router;
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 use serde_json::json;
 
-use super::auth::{AUTH_REALM, Ceiling, MASTER_TOKEN_HEADER, SESSION_TOKEN_COOKIE};
+use super::access::{Access, Refusal, Routes};
+use super::auth::{AUTH_REALM, MASTER_TOKEN_HEADER, Principal, SESSION_TOKEN_COOKIE};
 use super::listen::ListenConfig;
 use super::static_files::WebClient;
 use super::supervisor::FixedSupervisor;
@@ -64,25 +62,18 @@ fn cookie(token: &str) -> String {
     format!("{SESSION_TOKEN_COOKIE}={encoded}")
 }
 
-/// Every stub route answers 200 with the ceiling the gate tagged; the controller-only ones
-/// refuse a viewer the way the real handlers do.
-async fn ok(ceiling: Ceiling) -> Response {
-    ceiling_text(ceiling).into_response()
-}
-
-fn ceiling_text(ceiling: Ceiling) -> String {
-    ceiling
-        .0
-        .map(|r| r.to_string())
-        .unwrap_or_else(|| "none".to_string())
-}
-
-async fn controller_only(ceiling: Ceiling) -> Response {
-    if ceiling.is_viewer() {
-        return (StatusCode::FORBIDDEN, "viewer").into_response();
+/// Every stub route answers 200 with the principal the gate resolved.
+async fn ok(principal: Principal) -> Response {
+    match principal {
+        Principal::Anonymous => "anonymous",
+        Principal::Viewer => "viewer",
+        Principal::Controller(_) => "controller",
     }
-    ceiling_text(ceiling).into_response()
+    .into_response()
 }
+
+/// A controller's stub route, which answers a viewer `viewer`.
+const CONTROLLER: Access = Access::Controller(Refusal::Text("viewer"));
 
 fn secure_config() -> HttpConfig {
     HttpConfig {
@@ -110,18 +101,20 @@ async fn stub_server(config: HttpConfig) -> (TestServer, AppState) {
         .as_object()
         .unwrap(),
     );
-    let stubs = Router::new()
-        .route("/api/upload", post(controller_only))
-        .route("/api/files/{*path}", get(controller_only))
-        .route("/api/files/", get(controller_only))
-        .route("/api/turn-stub", get(ok))
-        .route("/api/metrics-stub", get(ok))
-        .route("/api/recording", get(ok).post(ok).delete(ok))
-        .route("/api/websockets", get(ok))
-        .route("/api/webrtc/signaling", get(ok))
-        .route("/", get(ok))
-        .route("/index.html", get(ok))
-        .route("/switch-stub", post(controller_only));
+    let stubs = Routes::new()
+        .post("/api/upload", CONTROLLER, ok)
+        .get("/api/files/{*path}", CONTROLLER, ok)
+        .get("/api/files/", CONTROLLER, ok)
+        .get("/api/turn-stub", Access::Viewer, ok)
+        .get("/api/metrics-stub", Access::Viewer, ok)
+        .get("/api/recording", Access::Viewer, ok)
+        .post("/api/recording", CONTROLLER, ok)
+        .delete("/api/recording", CONTROLLER, ok)
+        .get("/api/websockets", Access::Socket, ok)
+        .get("/api/webrtc/signaling", Access::Socket, ok)
+        .get("/", Access::Page, ok)
+        .get("/index.html", Access::Page, ok)
+        .post("/switch-stub", CONTROLLER, ok);
     let app = build(state.clone(), vec![stubs]);
     (TestServer::start(app).await, state)
 }
@@ -934,8 +927,8 @@ async fn legacy_modes() {
             )
             .await;
         assert!(
-            r.status == 200 && r.body == "none",
-            "no master token, Basic off: {method} {path} open as before: {} {}",
+            r.status == 200 && r.body == "controller",
+            "no master token, Basic off: {method} {path} open to a controller: {} {}",
             r.status,
             r.body
         );
@@ -2197,9 +2190,10 @@ fn lan_address() -> Option<String> {
 async fn idle_connections() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let timeout = Duration::from_millis(1500);
-    let slow = Router::new().route(
+    let slow = Routes::new().post(
         "/api/slow",
-        post(|body: axum::body::Bytes| async move { format!("{}", body.len()) }),
+        Access::Viewer,
+        |body: axum::body::Bytes| async move { format!("{}", body.len()) },
     );
     let state = AppState::new(HttpConfig::default(), FixedSupervisor::new(None, &[]));
     let cfg = ListenConfig {
@@ -2355,7 +2349,7 @@ async fn file_routes_read_the_gates_verdict() {
         crate::files::FilesConfig::from_settings(&settings),
         crate::files::Hooks::default(),
     ));
-    let extra = Router::new().nest("/api", crate::files::router(files));
+    let extra = crate::files::routes().with_state(files);
     let config = HttpConfig {
         subfolder: "/desk".into(),
         ..secure_config()
@@ -2461,11 +2455,7 @@ async fn file_routes_read_the_gates_verdict() {
         crate::files::FilesConfig::from_settings(&settings),
         crate::files::Hooks::default(),
     ));
-    let app = TestServer::start(build(
-        open,
-        vec![Router::new().nest("/api", crate::files::router(files))],
-    ))
-    .await;
+    let app = TestServer::start(build(open, vec![crate::files::routes().with_state(files)])).await;
     assert_eq!(
         app.call("GET", "/api/files/", &[]).await.status,
         200,
@@ -2502,7 +2492,7 @@ async fn websocket_handshake_through_the_listener() {
         ws.protocols([super::auth::SESSION_TOKEN_PROTOCOL])
             .on_upgrade(echo)
     }
-    let extra = Router::new().route("/api/websockets", get(handler));
+    let extra = Routes::new().get("/api/websockets", Access::Socket, handler);
     let config = HttpConfig {
         subfolder: "/desk".into(),
         ..secure_config()
@@ -2946,7 +2936,7 @@ async fn an_upload_over_the_servers_own_tls_lands_whole() {
         ..HttpConfig::default()
     };
     let state = AppState::new(config, FixedSupervisor::new(None, &[]));
-    let extra = Router::new().nest("/api", crate::files::router(files));
+    let extra = crate::files::routes().with_state(files);
     let server = super::Server::start(&state, build(state.clone(), vec![extra]))
         .await
         .expect("server");
@@ -3626,8 +3616,8 @@ async fn a_computer_use_bind_serves_only_its_routes() {
 /// the grant the token check makes.
 #[tokio::test]
 async fn computer_use_handlers_refuse_a_request_nothing_granted() {
-    use super::computer_use::{ROUTES, router};
-    let app = TestServer::start(router()).await;
+    use super::computer_use::{ROUTES, routes};
+    let app = TestServer::start(routes().into_router()).await;
     for route in ROUTES {
         let r = app
             .call("POST", route, &[("authorization", &bearer(cu()))])
@@ -3728,5 +3718,301 @@ async fn a_web_roots_own_name_stands_until_the_operator_sets_ui_title() {
     assert_eq!(
         (&titled["name"], &titled["short_name"]),
         (&json!("Firefox"), &json!("Firefox"))
+    );
+}
+
+/// A credential the matrix presents, alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presented {
+    Nothing,
+    ViewerToken,
+    ControllerToken,
+    MasterToken,
+    BasicMain,
+    BasicView,
+    ComputerUseToken,
+    TokenCookie,
+}
+
+/// What a request to a declared route comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    /// The route ran, for this principal.
+    Reached(&'static str),
+    BasicChallenge,
+    BearerChallenge,
+    ComputerUseRefusal,
+    Forbidden,
+}
+
+/// The verdict `access` implies for `presented` on a server with or without a master token
+/// (`secure`) and a Basic login (`basic`): the rules `docs/secure-mode.md` states.
+fn implied(
+    secure: bool,
+    basic: bool,
+    presented: Presented,
+    access: Access,
+    path: &str,
+    upgrade: bool,
+) -> Expect {
+    use Expect::*;
+    let login = match presented {
+        Presented::BasicMain => Some("controller"),
+        Presented::BasicView => Some("viewer"),
+        _ => None,
+    };
+    let token = match presented {
+        Presented::ViewerToken => Some("viewer"),
+        Presented::ControllerToken | Presented::MasterToken | Presented::TokenCookie => {
+            Some("controller")
+        }
+        _ => None,
+    };
+    let page = match (basic, secure) {
+        (true, _) => login.map_or(BasicChallenge, Reached),
+        (false, true) => Reached("anonymous"),
+        (false, false) => Reached("controller"),
+    };
+    let credentialed = match (secure, token, basic) {
+        (false, ..) => page,
+        (true, Some(role), _) => Reached(role),
+        (true, None, false) => BearerChallenge,
+        (true, None, true) => login.map_or(BasicChallenge, |_| Reached("viewer")),
+    };
+    let verdict = match access {
+        Access::Open => Reached("anonymous"),
+        Access::Page => page,
+        Access::Socket if upgrade && secure => Reached("anonymous"),
+        Access::Socket if upgrade => page,
+        Access::ComputerUse if presented == Presented::ComputerUseToken => Reached("anonymous"),
+        Access::ComputerUse => ComputerUseRefusal,
+        Access::Master if secure && presented == Presented::MasterToken => Reached("controller"),
+        Access::Master if secure => BearerChallenge,
+        _ if presented == Presented::ComputerUseToken && path == "/api/recording" => {
+            Reached("controller")
+        }
+        _ => credentialed,
+    };
+    match (access, verdict) {
+        (Access::Controller(_), Reached("viewer")) => Forbidden,
+        (_, verdict) => verdict,
+    }
+}
+
+/// Every route the server declares: the supervisor's, the file routes, Pelorus, both
+/// transports, and Computer Use. A route set `server::run` or `build` mounts is listed here,
+/// or the tests that read this list do not see it.
+fn declared_routes(config: &HttpConfig) -> Vec<super::access::Declared> {
+    [
+        super::routes::api_routes(config).declarations(),
+        crate::files::routes().declarations(),
+        crate::pelorus::routes().declarations(),
+        crate::ws::routes().declarations(),
+        crate::webrtc::routes().declarations(),
+        super::computer_use::api_routes().declarations(),
+        super::computer_use::routes().declarations(),
+    ]
+    .concat()
+}
+
+/// Every declared route, served by a probe that answers with the principal, through the real
+/// gate, for every credential in every mode, comes to the verdict its declaration implies; a
+/// route added to a set `declared_routes` names is covered as it is declared.
+#[tokio::test]
+async fn every_declared_route_answers_every_credential_as_declared() {
+    use axum::http::Method;
+    use tower::ServiceExt;
+
+    let config = HttpConfig {
+        enable_metrics_http: true,
+        computer_use_token: cu().into(),
+        basic_auth_viewonly_password: VIEW_PASSWORD.clone(),
+        ..secure_config()
+    };
+    let declared = declared_routes(&config);
+    assert!(declared.len() > 40, "{} routes", declared.len());
+    let probes = || {
+        declared
+            .iter()
+            .fold(Routes::new(), |routes, d| match d.method.clone() {
+                Some(Method::GET) => routes.get(&d.path, d.access, ok),
+                Some(Method::POST) => routes.post(&d.path, d.access, ok),
+                Some(Method::PUT) => routes.put(&d.path, d.access, ok),
+                Some(Method::DELETE) => routes.delete(&d.path, d.access, ok),
+                None => routes.any(&d.path, d.access, ok),
+                Some(other) => panic!("{other} {}: no probe for the method", d.path),
+            })
+    };
+    let credentials = [
+        (Presented::Nothing, None),
+        (
+            Presented::ViewerToken,
+            Some(("authorization", bearer(VIEW))),
+        ),
+        (
+            Presented::ControllerToken,
+            Some(("authorization", bearer(CTRL))),
+        ),
+        (
+            Presented::MasterToken,
+            Some(("authorization", bearer(MASTER))),
+        ),
+        (
+            Presented::BasicMain,
+            Some(("authorization", basic("user", &PASSWORD))),
+        ),
+        (
+            Presented::BasicView,
+            Some(("authorization", basic("user", &VIEW_PASSWORD))),
+        ),
+        (
+            Presented::ComputerUseToken,
+            Some(("authorization", bearer(cu()))),
+        ),
+        (Presented::TokenCookie, Some(("cookie", cookie(CTRL)))),
+    ];
+    let mut mismatches = Vec::new();
+    let mut requests = 0;
+    for (secure, basic_on) in [(false, false), (false, true), (true, false), (true, true)] {
+        let state = AppState::new(
+            HttpConfig {
+                master_token: if secure { MASTER.into() } else { String::new() },
+                enable_basic_auth: basic_on,
+                ..config.clone()
+            },
+            FixedSupervisor::new(Some("websockets"), &["websockets", "webrtc"]),
+        );
+        state.tokens.provision(
+            json!({CTRL: {"role": "controller"}, VIEW: {"role": "viewer"}})
+                .as_object()
+                .unwrap(),
+        );
+        let app = super::application(state, probes());
+        for d in &declared {
+            let path: Vec<&str> = d
+                .path
+                .split('/')
+                .map(|segment| match segment.strip_prefix('{') {
+                    Some(rest) if rest.starts_with('*') => "a/b",
+                    Some(_) => "1",
+                    None => segment,
+                })
+                .collect();
+            let path = path.join("/");
+            let method = d.method.clone().unwrap_or(Method::POST);
+            let upgrades: &[bool] = if d.access == Access::Socket {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &upgrade in upgrades {
+                for (presented, header) in &credentials {
+                    let mut request = axum::http::Request::builder()
+                        .method(method.clone())
+                        .uri(&path);
+                    if let Some((name, value)) = header {
+                        request = request.header(*name, value);
+                    }
+                    if upgrade {
+                        request = request
+                            .header("upgrade", "websocket")
+                            .header("connection", "Upgrade");
+                    }
+                    let request = request.body(axum::body::Body::empty()).unwrap();
+                    let response = app.clone().oneshot(request).await.unwrap();
+                    requests += 1;
+                    let status = response.status().as_u16();
+                    let challenge = response
+                        .headers()
+                        .get("www-authenticate")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                        .await
+                        .unwrap();
+                    let body = String::from_utf8_lossy(&body);
+                    let got = match (status, challenge.as_str()) {
+                        (200, _) => Expect::Reached(match body.as_ref() {
+                            "anonymous" => "anonymous",
+                            "viewer" => "viewer",
+                            "controller" => "controller",
+                            _ => "?",
+                        }),
+                        (401, c) if c.starts_with("Basic realm=") => Expect::BasicChallenge,
+                        (401, c) if c == bearer_challenge() => Expect::BearerChallenge,
+                        (401, "Bearer") if body == CU_REFUSAL => Expect::ComputerUseRefusal,
+                        (403, _) => Expect::Forbidden,
+                        _ => Expect::Reached("?"),
+                    };
+                    let want = implied(secure, basic_on, *presented, d.access, &d.path, upgrade);
+                    if got != want {
+                        mismatches.push(format!(
+                            "secure {secure}, basic {basic_on}: {method} {path} ({:?}{}) with \
+                             {presented:?}: {status} {challenge:?} {body:?}, want {want:?}",
+                            d.access,
+                            if upgrade { ", upgrade" } else { "" },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {requests} requests:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// A controller's route the gate would once pass without a credential, one outside `/api/` in
+/// secure mode with Basic off as Pelorus's API was, takes a controller's token: the gate reads
+/// its declaration, and the route's own check holds it where no gate runs.
+#[tokio::test]
+async fn a_controllers_route_outside_the_api_takes_a_controllers_credential() {
+    use tower::ServiceExt;
+
+    let stand_in = || Routes::new().post("/pelorus/api/tool", CONTROLLER, ok);
+    let state = AppState::new(secure_config(), FixedSupervisor::new(None, &[]));
+    state.tokens.provision(
+        json!({CTRL: {"role": "controller"}, VIEW: {"role": "viewer"}})
+            .as_object()
+            .unwrap(),
+    );
+    let app = TestServer::start(build(state, vec![stand_in()])).await;
+    let r = app.call("POST", "/pelorus/api/tool", &[]).await;
+    assert_eq!(
+        (r.status, r.header("www-authenticate")),
+        (401, Some(bearer_challenge().as_str())),
+        "no credential: {}",
+        r.body
+    );
+    let r = app
+        .call(
+            "POST",
+            "/pelorus/api/tool",
+            &[("authorization", &bearer(VIEW))],
+        )
+        .await;
+    assert_eq!((r.status, r.body.as_str()), (403, "viewer"));
+    let r = app
+        .call(
+            "POST",
+            "/pelorus/api/tool",
+            &[("authorization", &bearer(CTRL))],
+        )
+        .await;
+    assert_eq!((r.status, r.body.as_str()), (200, "controller"));
+    app.stop().await;
+
+    let request = axum::http::Request::post("/pelorus/api/tool")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = stand_in().into_router().oneshot(request).await.unwrap();
+    assert_eq!(
+        response.status(),
+        401,
+        "past the gate, the route's own check refuses a request no principal reached"
     );
 }

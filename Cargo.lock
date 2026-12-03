@@ -4086,6 +4086,7 @@ dependencies = [
  "libc",
  "libpulse-binding",
  "log",
+ "matchit",
  "mime_guess",
  "nix 0.32.0",
  "nvml-wrapper",

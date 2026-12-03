@@ -681,11 +681,21 @@ async fn printed_documents_are_served_once_and_taken_from_the_spool() {
         "pending names it"
     );
 
-    let (status, _, _) = get(&server, Who::Viewer, "/print/Range.pdf", &[]).await;
+    let (status, _, body) = get(&server, Who::Viewer, "/print/Range.pdf", &[]).await;
     assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
+        (status, body.as_slice()),
+        (
+            StatusCode::FORBIDDEN,
+            &b"View-only credentials cannot take printed documents"[..]
+        ),
         "view-only credentials are refused"
+    );
+    let cross_site = [("sec-fetch-site", "cross-site")];
+    let (status, _, body) = get(&server, Who::Viewer, "/print/Range.pdf", &cross_site).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::FORBIDDEN, &b"Forbidden origin"[..]),
+        "another site's page is refused before the role is read"
     );
     for headers in [
         vec![("sec-fetch-site", "cross-site")],
@@ -736,6 +746,12 @@ async fn printed_documents_are_served_once_and_taken_from_the_spool() {
         status,
         StatusCode::FORBIDDEN,
         "a disabled policy refuses every document"
+    );
+    let (status, _, body) = get(&disabled, Who::Viewer, "/print/Range.pdf", &[]).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::FORBIDDEN, &b"Forbidden: printing disabled"[..]),
+        "a disabled policy is the answer whatever the role"
     );
     std::fs::remove_dir_all(&root).unwrap();
 }

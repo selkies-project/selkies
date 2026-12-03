@@ -10,41 +10,56 @@
 //!
 //! Every route is written as `/api/<name>`; [`super::build`] nests them under the subfolder
 //! prefix. JSON bodies are capped at 1 MiB.
-//! A view-only credential ([`Ceiling::is_viewer`]) is refused by every route that changes
-//! host or session state and may read everything the session shows anyway.
+//! Every route that changes host or session state is declared a controller's, and a view-only
+//! credential may read everything the session shows anyway.
 
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
 use serde_json::{Value as Json, json};
 
-use super::auth::Ceiling;
-use super::{AppState, TurnVerdict, tokens};
+use super::access::{Access, Refusal, Routes};
+use super::auth::Grant;
+use super::{AppState, HttpConfig, TurnVerdict, tokens};
 
 /// The most a JSON request body may hold.
 const JSON_BODY_LIMIT: usize = 1 << 20;
 
 /// The supervisor's routes, relative to the prefix, with their body limit.
-pub fn api_router(state: &AppState) -> Router<AppState> {
-    let mut router = Router::new()
-        .route("/api/status", get(handle_status))
-        .route("/api/health", get(handle_health))
-        .route("/api/switch", post(handle_switch))
-        .route(
-            "/api/session",
-            get(handle_session_mode).post(handle_session_mode_switch),
+pub fn api_routes(config: &HttpConfig) -> Routes<AppState> {
+    let mut routes = Routes::new()
+        .get("/api/status", Access::Open, handle_status)
+        .get("/api/health", Access::Open, handle_health)
+        .post(
+            "/api/switch",
+            Access::Controller(Refusal::Json(
+                "View-only credentials cannot switch streaming mode",
+            )),
+            handle_switch,
         )
-        .route("/api/tokens", post(tokens::handle_tokens))
-        .route("/api/sessions", get(handle_sessions))
-        .route("/api/sessions/{id}", delete(handle_session_delete))
-        .route("/api/turn", get(handle_turn));
-    if state.config.enable_metrics_http {
-        router = router.route("/api/metrics", get(handle_metrics));
+        .get("/api/session", Access::Viewer, handle_session_mode)
+        .post(
+            "/api/session",
+            Access::Controller(Refusal::Json(
+                "View-only credentials cannot switch the session's mode",
+            )),
+            handle_session_mode_switch,
+        )
+        .post("/api/tokens", Access::Master, tokens::handle_tokens)
+        .get("/api/sessions", Access::Viewer, handle_sessions)
+        .delete(
+            "/api/sessions/{id}",
+            Access::Controller(Refusal::Text(
+                "View-only credentials cannot disconnect a session",
+            )),
+            handle_session_delete,
+        )
+        .get("/api/turn", Access::Viewer, handle_turn);
+    if config.enable_metrics_http {
+        routes = routes.get("/api/metrics", Access::Viewer, handle_metrics);
     }
-    router.route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
+    routes.map(|endpoint| endpoint.route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT)))
 }
 
 /// A request body read as JSON, untyped: nothing in it chooses a type to build, and serde_json
@@ -88,15 +103,9 @@ async fn handle_health() -> &'static str {
 /// `POST /api/switch`: change the active streaming mode.
 ///
 /// A controller may switch: it already drives the desktop, so withholding the transport from
-/// it protects nothing; view-only credentials and viewer-role tokens are refused, and the
-/// master token remains the operator's way in. Refused as well when dual mode is disabled.
-async fn handle_switch(State(state): State<AppState>, ceiling: Ceiling, body: Bytes) -> Response {
-    if ceiling.is_viewer() {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "View-only credentials cannot switch streaming mode",
-        );
-    }
+/// it protects nothing; the master token remains the operator's way in. Refused when dual mode
+/// is disabled.
+async fn handle_switch(State(state): State<AppState>, _grant: Grant, body: Bytes) -> Response {
     if !state.config.enable_dual_mode {
         return json_error(StatusCode::FORBIDDEN, "Dual streaming mode disabled");
     }
@@ -152,14 +161,8 @@ async fn handle_session_mode() -> Response {
 /// the desktop setting is not locked and the shell is installed, whether or not the menus offer
 /// the switch, and the switch is not kept for the next session
 /// ([`crate::wm::set_desktop_mode`]). Any other controller switches only where the menus offer
-/// it, since there it could switch from them; viewers never.
-async fn handle_session_mode_switch(ceiling: Ceiling, body: Bytes) -> Response {
-    if ceiling.is_viewer() {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "View-only credentials cannot switch the session's mode",
-        );
-    }
+/// it, since there it could switch from them.
+async fn handle_session_mode_switch(grant: Grant, body: Bytes) -> Response {
     let on = match json_body(&body) {
         Ok(Json::Object(map)) => match map.get("desktop") {
             Some(Json::Bool(on)) => *on,
@@ -184,7 +187,7 @@ async fn handle_session_mode_switch(ceiling: Ceiling, body: Bytes) -> Response {
             &crate::wm::ModeRefusal::NoWindowManager.to_string(),
         );
     };
-    if ceiling.0.is_some() && !mode.switchable {
+    if !grant.is_operator() && !mode.switchable {
         return json_error(
             StatusCode::FORBIDDEN,
             "Only the master token switches a session whose menus do not offer the switch",
@@ -213,20 +216,12 @@ async fn handle_sessions(State(state): State<AppState>) -> Response {
     axum::Json(json!({"sessions": sessions})).into_response()
 }
 
-/// `DELETE /api/sessions/{id}`: close that page's connection. Refused to view-only
-/// credentials, like every change to the session.
+/// `DELETE /api/sessions/{id}`: close that page's connection.
 async fn handle_session_delete(
     State(state): State<AppState>,
-    ceiling: Ceiling,
+    _grant: Grant,
     Path(id): Path<String>,
 ) -> Response {
-    if ceiling.is_viewer() {
-        return (
-            StatusCode::FORBIDDEN,
-            "View-only credentials cannot disconnect a session",
-        )
-            .into_response();
-    }
     if !state.supervisor.disconnect_session(&id).await {
         return (StatusCode::NOT_FOUND, "No such session").into_response();
     }

@@ -46,6 +46,7 @@ use nix::unistd::AccessFlags;
 use super::confine::FileRoot;
 use super::transfer::{FileServe, audited_file_response};
 use super::{FilesState, RequestAuth, text};
+use crate::http::auth::Grant;
 
 /// How long a file that merely appeared in the spool is left alone before it counts as whole:
 /// one moved in from elsewhere is complete at once, one being written in place is opened or
@@ -319,32 +320,45 @@ fn announce(spool: &Path, name: &str, on_document: &OnDocument) {
     on_document(name, meta.len());
 }
 
+/// The refusals every caller meets before its role is read: printing off, then another
+/// site's page.
+fn refused_before_role(state: &FilesState, request: &Request) -> Option<Response> {
+    if !state.config.printing_enabled {
+        return Some(text(StatusCode::FORBIDDEN, "Forbidden: printing disabled"));
+    }
+    if RequestAuth::of(request.extensions()).fetched_cross_site(request.headers()) {
+        log::warn!(
+            target: "printing",
+            "Refused a printed document to another site's page (Origin {:?})",
+            request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("")
+        );
+        return Some(text(StatusCode::FORBIDDEN, "Forbidden origin"));
+    }
+    None
+}
+
+/// What a viewer is answered: the refusals a controller would meet first, then the viewer's.
+pub async fn refuse_viewer(State(state): State<Arc<FilesState>>, request: Request) -> Response {
+    refused_before_role(&state, &request).unwrap_or_else(|| {
+        text(
+            StatusCode::FORBIDDEN,
+            "View-only credentials cannot take printed documents",
+        )
+    })
+}
+
 /// `GET /api/print/{name}`: hand a printed document to the page that prints it, and take it
 /// out of the spool once it went out whole. Refused to view-only credentials, since printing
 /// is the session owner's act, and to another site's page, which would take the document out
 /// of the spool with the session's cached login.
 pub async fn handle_print_document(
     State(state): State<Arc<FilesState>>,
+    _grant: Grant,
     axum::extract::Path(name): axum::extract::Path<String>,
     request: Request,
 ) -> Response {
-    let auth = RequestAuth::of(request.extensions());
-    if !state.config.printing_enabled {
-        return text(StatusCode::FORBIDDEN, "Forbidden: printing disabled");
-    }
-    if auth.fetched_cross_site(request.headers()) {
-        log::warn!(
-            target: "printing",
-            "Refused a printed document to another site's page (Origin {:?})",
-            request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("")
-        );
-        return text(StatusCode::FORBIDDEN, "Forbidden origin");
-    }
-    if auth.viewer_ceiling {
-        return text(
-            StatusCode::FORBIDDEN,
-            "View-only credentials cannot take printed documents",
-        );
+    if let Some(refused) = refused_before_role(&state, &request) {
+        return refused;
     }
     let Some(full) = document_name(&name)
         .and_then(|name| FileRoot::new(state.print_spool.clone()).resolve_name(name))

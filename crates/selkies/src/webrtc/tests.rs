@@ -1607,7 +1607,11 @@ mod probe {
             IceTopology::default(),
         )
         .unwrap();
-        let router = || crate::webrtc::routes(service.clone());
+        let router = || {
+            crate::webrtc::routes()
+                .with_state(service.clone())
+                .into_router()
+        };
         assert_eq!(
             status(router(), "/api/ws").await,
             StatusCode::SERVICE_UNAVAILABLE,

@@ -34,7 +34,7 @@ use serde_json::{Map, Value as Json, json};
 use tokio::sync::watch;
 
 use super::AppState;
-use super::auth::ct_eq;
+use super::auth::{Principal, bearer_challenge, ct_eq};
 use crate::core::Role;
 
 /// The kernel gamepads a session presents; a token's slots are one-based among them.
@@ -298,16 +298,23 @@ impl TokenTable {
 /// `POST /api/tokens`: a full replacement of the session's token table.
 ///
 /// Provisioning is transport-independent, so tokens are accepted in any active mode. Without
-/// a master token the endpoint says the server is not in secure mode. The detail of a
-/// refused table stays in the log, since the endpoint is reachable without authentication
-/// when no master token is set.
-pub async fn handle_tokens(State(state): State<AppState>, body: Bytes) -> Response {
+/// a master token the endpoint says the server is not in secure mode; with one it takes the
+/// operator's grant alone. The detail of a refused table stays in the log, since the endpoint
+/// is reachable without authentication when no master token is set.
+pub async fn handle_tokens(
+    State(state): State<AppState>,
+    principal: Principal,
+    body: Bytes,
+) -> Response {
     if !state.config.secure_mode() {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(json!({"error": "Server not in secure mode"})),
         )
             .into_response();
+    }
+    if !principal.grant().is_some_and(|grant| grant.is_operator()) {
+        return bearer_challenge("Unauthorized");
     }
     let parsed = crate::http::routes::json_body(&body);
     let error = match &parsed {
