@@ -216,6 +216,7 @@ const ROLES: &[Role] = &[
     Role {
         crates: &[
             "axum",
+            "matchit",
             "tokio-websockets",
             "hyper",
             "hyper-util",
