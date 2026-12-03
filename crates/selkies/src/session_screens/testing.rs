@@ -12,7 +12,6 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const ISOLATED: &str = "SELKIES_TEST_ISOLATED";
@@ -51,21 +50,14 @@ pub(crate) struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub(crate) fn new(tag: &str) -> Scratch {
-        // The clock tells this process from an earlier one of the same id, and the count tells
-        // apart the tests that start together on parallel threads: a coarse clock source, such
-        // as an HPET, gives them the same reading.
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_nanos();
-        let count = MADE.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "selkies-{tag}-{}-{unique}-{count}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).expect("scratch directory");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private");
+        // A random name, made with O_EXCL semantics, tells apart every directory made at once
+        // by parallel test threads and processes; this type removes it on drop.
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("selkies-{tag}-"))
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("scratch directory")
+            .keep();
         Scratch(dir)
     }
 
