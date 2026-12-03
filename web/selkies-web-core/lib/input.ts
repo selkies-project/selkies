@@ -1934,7 +1934,8 @@ export class Input {
     _momentaryChordMods!: Set<number>;
     _momentaryChordModsTimer!: ReturnType<typeof setTimeout> | null;
     _chordKeySent!: boolean;
-    _chordKeyCodes!: Set<string>;
+    /** Chord-pressed non-modifier key codes mapped to the shortcut-modifier codes held when they went down, so only releasing that chord's modifier cleans it up. */
+    _chordKeyCodes!: Map<string, Set<string>>;
     _lastTextInputCommit!: { data: string; at: number } | null;
     keyboardInputAssist!: HTMLInputElement | null;
     _assistTyped!: string;
@@ -2152,8 +2153,8 @@ export class Input {
         this._momentaryChordModsTimer = null;
         /** Whether the last keydown sent a key under a chord modifier, so the text echo that may follow it is a duplicate (`_chordEchoPending`). */
         this._chordKeySent = false;
-        /** Held non-modifier key codes pressed as chords, so a shortcut modifier's release can clean up keyups the OS or browser swallowed. */
-        this._chordKeyCodes = new Set();
+        /** Chord-pressed non-modifier key codes mapped to the shortcut-modifier codes held when they went down, so only releasing that chord's modifier cleans it up. */
+        this._chordKeyCodes = new Map();
         /** Last textInput commit, so a compositionend carrying the same text right after stays clear-only (Blink chains both). */
         this._lastTextInputCommit = null;
         this.keyboardInputAssist = elementByTag('keyboard-input-assist', 'input');
@@ -2503,11 +2504,17 @@ export class Input {
         this.send("ku," + keysym);
     }
 
-    /** Records that a non-modifier key went out under a held or momentary chord modifier, for `_chordEchoPending`. */
+    /** Records that a non-modifier key went out under a held or momentary chord modifier, for `_chordEchoPending`, and tracks held chord codes for lost-keyup cleanup. */
     _noteChordKey(keysym: number, code?: string): void {
         if (_isChordModifierKeysym(keysym) || !this._chordModifierHeld()) return;
         this._chordKeySent = true;
-        if (code && code in this._keyDownList) this._chordKeyCodes.add(code);
+        if (!code || !(code in this._keyDownList)) return;
+        const owners = new Set<string>();
+        for (const modCode in this._keyDownList) {
+            const modState = MODIFIER_STATE_BY_CODE[modCode];
+            if (modState && modState !== 'Shift') owners.add(modCode);
+        }
+        if (owners.size > 0) this._chordKeyCodes.set(code, owners);
     }
 
     /**
@@ -2644,18 +2651,25 @@ export class Input {
     }
 
     /**
-     * Releases non-modifier keys that were pressed as shortcuts while a
-     * modifier was held, whose keyups the OS or browser can swallow (Alt+key
-     * on Windows/Linux, a WM-intercepted shortcut, a menu activation). Only
-     * chord-pressed keys are released so a legitimately held key is spared.
+     * Releases non-modifier keys that were pressed as shortcuts whose keyups
+     * the OS or browser can swallow (Alt+key on Windows/Linux, a WM-intercepted
+     * shortcut, a menu activation). A chord key is released only when no
+     * shortcut modifier it was pressed with is still held, so a chord on a
+     * different held modifier is spared; a physically held letter whose chord
+     * modifier was released may be released early.
      */
     _releaseStuckChordKeys(): void {
-        for (const code of Array.from(this._chordKeyCodes)) {
+        for (const [code, owners] of Array.from(this._chordKeyCodes)) {
             if (!(code in this._keyDownList)) {
                 this._chordKeyCodes.delete(code);
                 continue;
             }
             if (MODIFIER_STATE_BY_CODE[code]) continue;
+            let ownerHeld = false;
+            for (const owner of owners) {
+                if (owner in this._keyDownList) { ownerHeld = true; break; }
+            }
+            if (ownerHeld) continue;
             console.log(`Input: Force-releasing stuck chord key: ${code}`);
             this._sendKeyEvent(this._keyDownList[code], code, false);
         }
