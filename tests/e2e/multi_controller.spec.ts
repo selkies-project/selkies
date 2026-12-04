@@ -479,6 +479,13 @@ async function runVisible(res: Checks, host: Host, mode: string): Promise<void> 
     await host.stop();
 }
 
+/**
+ * How long a page has to sit unused before the page beside it takes the display, as the server
+ * reads it: its `idle_owner_handoff_s`, 3 s, with a margin. A page counts as in use from when it
+ * took the display as well as from its user's last input.
+ */
+const UNUSED_MS = 3500;
+
 async function runInuse(res: Checks, host: Host, mode: string): Promise<void> {
     const tag = `inuse-${mode}`;
     const { url } = await host.start({ label: tag, mode, env: TURBO });
@@ -487,22 +494,26 @@ async function runInuse(res: Checks, host: Host, mode: string): Promise<void> {
     await owner.setViewportSize({ width: 800, height: 600 });
     res.check(`${tag}: the owner streams`, await video(owner, mode));
     res.check(`${tag}: at its size`, nearSize(await waitRoot(host, [800, 600]), [800, 600]), await host.rootSize());
+    // The owner took the display before its size reached it
+    const ownerUsed = Date.now();
 
     const t = await launchClient(url, { mode });
     const other = t.page;
     res.check(`${tag}: a page opened beside it streams`, await video(other, mode));
     await sleep(2000);
     res.check(`${tag}: and leaves the display be until its user acts`, nearSize(await host.rootSize(), [800, 600]), await host.rootSize());
+    await sleep(Math.max(0, ownerUsed + UNUSED_MS - Date.now()));
     await other.mouse.move(640, 360);
     let size = await waitRoot(host, [1280, 720]);
     res.check(`${tag}: its user acting, with the owner's idle, the display follows to its size`, nearSize(size, [1280, 720]), size);
     res.check(`${tag}: the old owner, in view, is not terminated and streams beside it`, !(await terminated(owner)) && await streaming(owner, mode));
 
     await other.mouse.move(600, 300);
+    const otherUsed = Date.now();
     await owner.mouse.move(400, 300);
     await sleep(2000);
     res.check(`${tag}: the old owner's user acting while that page is in use leaves it be`, nearSize(await host.rootSize(), [1280, 720]), await host.rootSize());
-    await sleep(2000);
+    await sleep(Math.max(0, otherUsed + UNUSED_MS - Date.now()));
     await owner.mouse.move(300, 200);
     size = await waitRoot(host, [800, 600]);
     res.check(`${tag}: once that page sat unused, the old owner's user takes the display back`, nearSize(size, [800, 600]), size);
