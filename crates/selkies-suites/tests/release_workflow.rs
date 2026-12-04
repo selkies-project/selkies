@@ -533,17 +533,75 @@ fn job<'a>(source: &'a str, name: &str) -> &'a str {
             && line.starts_with("  ")
             && !line.starts_with("   ")
             && line.trim_end().ends_with(':')
-            && line
-                .trim()
-                .trim_end_matches(':')
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            && line.trim().trim_end_matches(':').bytes().all(job_id_byte);
         if is_job {
             break;
         }
         offset += line.len();
     }
     &rest[..offset]
+}
+
+/// A byte of a job id as the workflows spell them: lowercase, digits, `-` and `_`.
+fn job_id_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+}
+
+/// The ids of a workflow's jobs, in order.
+fn job_names(source: &str) -> Vec<&str> {
+    let at = source.find("\njobs:\n").expect("a jobs: key") + "\njobs:\n".len();
+    source[at..]
+        .lines()
+        .filter_map(|ln| ln.strip_prefix("  ")?.strip_suffix(':'))
+        .filter(|name| !name.is_empty() && name.bytes().all(job_id_byte))
+        .collect()
+}
+
+/// The token a `permissions:` block at `indent` spaces of `text` grants: each scope it names at
+/// 0, 1 or 2 for none, read or write, and `*` for every scope `{}`, `read-all` or `write-all`
+/// sets at once. `None` when `text` has no block at that indent.
+fn permissions(text: &str, indent: usize) -> Option<BTreeMap<String, u8>> {
+    let key = format!("{}permissions:", " ".repeat(indent));
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().position(|ln| ln.starts_with(&key))?;
+    let level = |word: &str| match word {
+        "none" => 0,
+        "read" => 1,
+        "write" => 2,
+        other => panic!("permissions: unread level {other:?}"),
+    };
+    let mut scopes = BTreeMap::new();
+    let inline = lines[at][key.len()..]
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let all = match inline {
+        "" => None,
+        "{}" => Some(0),
+        "read-all" => Some(1),
+        "write-all" => Some(2),
+        other => panic!("permissions: unread value {other:?}"),
+    };
+    if let Some(all) = all {
+        scopes.insert("*".to_owned(), all);
+        return Some(scopes);
+    }
+    for ln in &lines[at + 1..] {
+        let body = ln.trim();
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        if ln.len() - ln.trim_start().len() <= indent {
+            break;
+        }
+        let (scope, value) = body
+            .split_once(':')
+            .unwrap_or_else(|| panic!("permissions: unread line {body:?}"));
+        let value = value.split('#').next().unwrap_or("").trim();
+        scopes.insert(scope.trim().to_owned(), level(value));
+    }
+    Some(scopes)
 }
 
 /// The one-line `if: ${{ … }}` gate of the job `name`.
@@ -1033,5 +1091,82 @@ fn release_jobs_run_where_and_in_the_order_they_should() {
             });
         checks.check(&format!("non-GPL tests run on {arch}"), selected, "");
     }
+    checks.finish("");
+}
+
+/// GitHub refuses a run at startup, every job of it, when a workflow it calls holds a job asking
+/// for more of the token than the calling job grants, a job whose gate leaves it out of that call
+/// included; actionlint does not see it. A release was refused so when build-reference.yaml's
+/// attach, which runs from the Actions tab alone, asked for write scopes release.yaml's reference
+/// job did not grant. Each calling job grants its own permissions, else its workflow's; a called
+/// job asks for its own, else its workflow's, else takes the grant as it is. A grant passed on
+/// down a further call is held by that call's own check.
+#[test]
+fn every_called_workflow_asks_for_no_more_than_its_callers_grant() {
+    let mut checks = Checks::new("called-permissions");
+    let mut files: Vec<String> = std::fs::read_dir(repo().join(".github/workflows"))
+        .expect("the workflows")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".yaml") || name.ends_with(".yml"))
+        .collect();
+    files.sort();
+    const LEVELS: [&str; 3] = ["none", "read", "write"];
+    let mut calls = 0;
+    for file in &files {
+        let source = workflow(file);
+        let top = permissions(&source, 0);
+        for name in job_names(&source) {
+            let body = job(&source, name);
+            let Some(callee) = body
+                .lines()
+                .find_map(|ln| ln.strip_prefix("    uses: ./.github/workflows/"))
+            else {
+                continue;
+            };
+            let callee = callee.split('#').next().unwrap_or("").trim();
+            calls += 1;
+            let granted = permissions(body, 4).or_else(|| top.clone());
+            checks.check(
+                &format!("{file} {name} declares the token it passes {callee}"),
+                granted.is_some(),
+                "",
+            );
+            let Some(granted) = granted else {
+                continue;
+            };
+            let grants = |scope: &str| {
+                granted
+                    .get(scope)
+                    .or_else(|| granted.get("*"))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let called = workflow(callee);
+            let called_top = permissions(&called, 0);
+            for asker in job_names(&called) {
+                let Some(asks) = permissions(job(&called, asker), 4).or_else(|| called_top.clone())
+                else {
+                    continue;
+                };
+                let beyond: Vec<String> = asks
+                    .iter()
+                    .filter(|&(scope, &level)| level > grants(scope))
+                    .map(|(scope, &level)| {
+                        format!(
+                            "{scope}: {} where it grants {}",
+                            LEVELS[usize::from(level)],
+                            LEVELS[usize::from(grants(scope))]
+                        )
+                    })
+                    .collect();
+                checks.check(
+                    &format!("{file} {name} grants {callee} {asker} what it asks"),
+                    beyond.is_empty(),
+                    beyond.join(", "),
+                );
+            }
+        }
+    }
+    checks.check("the workflows make calls", calls > 0, calls);
     checks.finish("");
 }

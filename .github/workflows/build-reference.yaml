@@ -117,6 +117,8 @@ jobs:
     needs: build
     if: ${{ github.repository == 'selkies-project/selkies' && inputs.attach }}
     runs-on: ubuntu-latest
+    # A caller has to grant all of these, though this job never runs for it
+    # (release.yaml's reference job)
     permissions:
       contents: write
       # The file's build provenance, as release.yaml attests the files it releases

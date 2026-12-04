@@ -195,8 +195,15 @@ jobs:
   reference:
     name: Build the Developer Reference
     needs: [check]
+    # GitHub refuses the whole run at startup when a called workflow holds a
+    # job asking for more than its caller grants, even one whose gate leaves
+    # it out: build-reference.yaml's attach, which runs from the Actions tab
+    # alone, since a caller passes no attach input. The build job still runs
+    # on the contents: read of that workflow's own permissions.
     permissions:
-      contents: read
+      contents: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/build-reference.yaml
     with:
       version: ${{ needs.check.outputs.version }}
