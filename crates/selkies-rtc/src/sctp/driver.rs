@@ -94,9 +94,10 @@ impl SctpTransport {
     ///
     /// `incoming` carries the SCTP packets the DTLS transport decrypted; `datagrams` takes
     /// those the association sends. The events the association raises arrive on the
-    /// returned receiver until `SctpEvent::Closed`.
+    /// returned receiver until `SctpEvent::Closed`. `dtls_client` is as for `Sctp::new`.
     pub fn spawn(
         side: Side,
+        dtls_client: bool,
         remote_caps: Option<SctpCapabilities>,
         datagrams: Arc<dyn DtlsDatagrams>,
         mut incoming: mpsc::Receiver<Bytes>,
@@ -104,7 +105,7 @@ impl SctpTransport {
         let (commands, mut command_rx) = mpsc::unbounded_channel::<Command>();
         let (events, event_rx) = mpsc::unbounded_channel::<SctpEvent>();
         let now = Instant::now();
-        let mut sctp = Sctp::new(side, remote_caps, now);
+        let mut sctp = Sctp::new(side, dtls_client, remote_caps, now);
         let remote_max_message_size = sctp.remote_max_message_size();
         tokio::spawn(async move {
             let mut closed = false;
@@ -345,12 +346,14 @@ mod tests {
         let (to_client, client_in) = mpsc::channel(4096);
         let (client, mut client_events) = SctpTransport::spawn(
             Side::Client,
+            false,
             None,
             Arc::new(Wire(to_server, Arc::clone(&lost))),
             client_in,
         );
         let (server, mut server_events) = SctpTransport::spawn(
             Side::Server,
+            true,
             None,
             Arc::new(Wire(to_client, Arc::clone(&lost))),
             server_in,

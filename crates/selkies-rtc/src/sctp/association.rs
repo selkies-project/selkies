@@ -7,9 +7,9 @@
 //! The association and its data channels, sans-IO: SCTP packets in, SCTP packets out.
 //!
 //! `Sctp` drives one `rtc_sctp::Association` through its `Endpoint`, and keeps the data
-//! channels on top of it: DCEP on each stream, the odd/even stream ids of a client and a
-//! server, what a channel sends before the association is established, and the receive side
-//! that turns reassembled messages into `Message`s. Nothing here reads a clock or a socket:
+//! channels on top of it: DCEP on each stream, the even stream ids of the DTLS client and the
+//! odd ones of the DTLS server, what a channel sends before the association is established,
+//! and the receive side that turns reassembled messages into `Message`s. Nothing here reads a clock or a socket:
 //! every call takes `now`, outgoing packets wait in `poll_transmit`, and what the engine has
 //! to hear waits in `poll_event`.
 
@@ -174,15 +174,25 @@ impl Sctp {
     /// Start an association: a client sends its INIT with the first `poll_transmit`, a server
     /// waits for the peer's.
     ///
+    /// `dtls_client` is whether the DTLS handshake made this side its client: that side opens
+    /// even stream ids and the other odd ones (RFC 8832 section 6), whichever side sends the
+    /// INIT. A peer may refuse a channel on an id of the wrong parity.
+    ///
     /// `remote_caps` is the peer's `a=max-message-size`, which bounds what one message may
     /// carry to it; a peer that announced none is taken at `DEFAULT_REMOTE_MAX_MESSAGE_SIZE`.
-    pub fn new(side: Side, remote_caps: Option<SctpCapabilities>, now: Instant) -> Sctp {
-        Sctp::new_bounded(side, remote_caps, MAX_REASSEMBLY_BYTES, now)
+    pub fn new(
+        side: Side,
+        dtls_client: bool,
+        remote_caps: Option<SctpCapabilities>,
+        now: Instant,
+    ) -> Sctp {
+        Sctp::new_bounded(side, dtls_client, remote_caps, MAX_REASSEMBLY_BYTES, now)
     }
 
     /// `new` with the reassembly ceiling the association aborts past.
     pub fn new_bounded(
         side: Side,
+        dtls_client: bool,
         remote_caps: Option<SctpCapabilities>,
         max_reassembly_bytes: u32,
         now: Instant,
@@ -241,8 +251,9 @@ impl Sctp {
             state,
             remote_max_message_size: remote_max_message_size as usize,
             channels: HashMap::new(),
-            // One side uses even ids, the other odd, so both may open channels at once.
-            next_channel_id: if side.is_server() { 0 } else { 1 },
+            // The DTLS client uses even ids and the server odd, so both may open channels at
+            // once (RFC 8832 section 6).
+            next_channel_id: if dtls_client { 0 } else { 1 },
             queue: VecDeque::new(),
             events: VecDeque::new(),
             transmit: VecDeque::new(),

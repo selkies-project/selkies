@@ -159,9 +159,12 @@ async function webrtcBlock(host: Host): Promise<Checks> {
             });
             // The verdicts the client was sent over its data channel while the scene moves.
             const told: boolean[] = [];
+            // Whether the channel opened at all: the server sends its settings first thing on it.
+            let opened = false;
             try {
                 await runSession(`ws://127.0.0.1:${port}/api/ws`, {}, shaped ? { rate_bps: 2.5e6, delay_s: 0.03 } : {}, 25, 10, {
                     onMessage: ({ text }) => {
+                        if (text.includes('"server_settings"')) opened = true;
                         if (!text.includes('"connection"')) return;
                         const message = fields(parseJson(text));
                         if (message.type === 'connection' && isRecord(message.data)) told.push(Boolean(message.data.poor));
@@ -170,6 +173,7 @@ async function webrtcBlock(host: Host): Promise<Checks> {
             } finally {
                 await host.stop();
             }
+            res.check(shaped ? 'the client behind the narrow link gets its data channel' : 'the client gets its data channel', opened);
             if (shaped) {
                 res.check('a client behind a link narrower than its stream is told its connection is poor', told[0] === true, told);
             } else {

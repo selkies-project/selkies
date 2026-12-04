@@ -1218,9 +1218,17 @@ impl Media {
         } else {
             Side::Server
         };
+        // The stream ids follow the DTLS role the handshake settled, which need not match the
+        // ICE one: an answerer may take DTLS's passive side, making this side the client.
+        let dtls_client = self.transport.dtls_client().unwrap_or(side.is_server());
         let caps = self.session.sctp.as_ref().and_then(|s| s.remote_caps);
-        let (sctp, sctp_events) =
-            SctpTransport::spawn(side, caps, Arc::new(SctpOut(self.sctp_out.clone())), rx);
+        let (sctp, sctp_events) = SctpTransport::spawn(
+            side,
+            dtls_client,
+            caps,
+            Arc::new(SctpOut(self.sctp_out.clone())),
+            rx,
+        );
         tokio::spawn(run_sctp_events(
             self.peer_id.clone(),
             self.events.clone(),

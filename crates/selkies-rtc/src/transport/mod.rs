@@ -134,6 +134,8 @@ struct Shared {
     tx_srtp: Mutex<Option<SrtpContext>>,
     ice_state: Mutex<IceState>,
     dtls_state: Mutex<DtlsState>,
+    /// Whether the DTLS handshake made this side its client, once it has completed.
+    dtls_client: Mutex<Option<bool>>,
     selected_pair: Mutex<Option<(Candidate, Candidate)>>,
     last_received: Mutex<Instant>,
     ice_parameters: IceParameters,
@@ -170,6 +172,7 @@ impl Transport {
             tx_srtp: Mutex::new(None),
             ice_state: Mutex::new(IceState::New),
             dtls_state: Mutex::new(DtlsState::New),
+            dtls_client: Mutex::new(None),
             selected_pair: Mutex::new(None),
             last_received: Mutex::new(Instant::now()),
             ice_parameters: connection.local_parameters(),
@@ -236,6 +239,12 @@ impl Transport {
     /// Whether the ICE agent is ICE-lite.
     pub fn is_lite(&self) -> bool {
         self.shared.lite
+    }
+
+    /// Whether the completed DTLS handshake made this side its client; `None` before it
+    /// completes. The DTLS role, not the ICE one, decides the data channels' stream ids.
+    pub fn dtls_client(&self) -> Option<bool> {
+        *self.shared.dtls_client.lock().unwrap()
     }
 
     /// The ICE role, `controlling` or `controlled`.
@@ -564,6 +573,7 @@ impl Task {
                             );
                             self.rx_srtp = Some(session.rx);
                             *self.shared.tx_srtp.lock().unwrap() = Some(session.tx);
+                            *self.shared.dtls_client.lock().unwrap() = Some(is_client);
                             self.publish_dtls_state();
                         }
                         Err(e) => {

@@ -172,7 +172,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let now = Instant::now();
     let mut harness = Harness {
-        sctp: Sctp::new(Side::Server, None, now),
+        sctp: Sctp::new(Side::Server, true, None, now),
         now,
         tag: 0,
     };

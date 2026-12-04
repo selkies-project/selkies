@@ -9,9 +9,10 @@
 //! The association is `rtc_sctp`'s, driven sans-IO by `Sctp` (`association`): the DTLS
 //! transport hands it the SCTP packets it decrypted and takes the ones it produces through
 //! `DtlsDatagrams`; `SctpTransport::spawn` (`driver`) runs that on a tokio task with the
-//! association's timers. DCEP (`dcep`) and the channel bookkeeping are this crate's: a
-//! client opens odd stream ids and a server even ones, a channel opened before the
-//! association is established sends its `DATA_CHANNEL_OPEN` once it is, a message larger
+//! association's timers. DCEP (`dcep`) and the channel bookkeeping are this crate's: the
+//! DTLS client opens even stream ids and the DTLS server odd ones (RFC 8832 section 6), whichever
+//! sends the INIT, a channel opened before the association is established sends its
+//! `DATA_CHANNEL_OPEN` once it is, a message larger
 //! than the peer's `a=max-message-size` is refused rather than sent, and a bulk transfer
 //! paces itself on what its channel has unacknowledged against the path's bandwidth-delay
 //! product, never below `DATA_CHANNEL_BULK_HIGH_WATER` (`path`).

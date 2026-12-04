@@ -205,7 +205,7 @@ impl Rig {
     fn bounded(max_reassembly_bytes: u32) -> Rig {
         let now = Instant::now();
         Rig {
-            sctp: Sctp::new_bounded(Side::Server, None, max_reassembly_bytes, now),
+            sctp: Sctp::new_bounded(Side::Server, true, None, max_reassembly_bytes, now),
             now,
             tag: 1,
             sent: Vec::new(),
@@ -726,13 +726,35 @@ fn a_message_past_the_peers_maximum_is_refused_not_sent() {
 }
 
 #[test]
+fn stream_ids_follow_the_dtls_role_not_the_side_that_sends_the_init() {
+    // RFC 8832 section 6: the DTLS client opens even stream ids, the DTLS server odd ones. An
+    // ICE-controlling side sends the INIT, and is the DTLS client when its peer answers
+    // DTLS-passive: a peer may refuse a channel on the other parity.
+    let now = Instant::now();
+    for side in [Side::Client, Side::Server] {
+        for dtls_client in [true, false] {
+            let mut sctp = Sctp::new(side, dtls_client, None, now);
+            let ids: Vec<u16> = ["input", "pointer"]
+                .into_iter()
+                .map(|label| {
+                    sctp.open_channel(DataChannelParameters::new(label, true), now)
+                        .unwrap()
+                })
+                .collect();
+            let want = if dtls_client { [0, 2] } else { [1, 3] };
+            assert_eq!(ids, want, "{side:?}, DTLS client {dtls_client}");
+        }
+    }
+}
+
+#[test]
 fn a_channel_opened_before_the_association_sends_its_open_once_established() {
     let mut rig = Rig::new();
     let id = rig
         .sctp
         .open_channel(DataChannelParameters::new("input", true), rig.now)
         .unwrap();
-    assert_eq!(id, 0, "a server opens even ids");
+    assert_eq!(id, 0, "the DTLS client opens even ids");
     assert_eq!(rig.sctp.channel_state(id), Some(ChannelState::Connecting));
     assert!(rig.drain().is_empty());
     rig.establish();
@@ -788,8 +810,8 @@ impl Pair {
     fn new() -> Pair {
         let now = Instant::now();
         Pair {
-            client: Sctp::new(Side::Client, None, now),
-            server: Sctp::new(Side::Server, None, now),
+            client: Sctp::new(Side::Client, false, None, now),
+            server: Sctp::new(Side::Server, true, None, now),
             now,
             drop_server_data: 0,
         }
