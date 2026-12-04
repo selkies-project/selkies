@@ -518,7 +518,9 @@ static const char *device_basename(void) {
 /* Static (local symbol) and uniquely named on purpose: the sibling joystick
  * interposer also has a constructor, and a shared global constructor name makes
  * the dynamic linker resolve one library's INIT_ARRAY entry to the other's
- * constructor, so this one would never run when both are preloaded together. */
+ * constructor, so this one would never run when both are preloaded together.
+ * The constructors of the application's own libraries run before this one,
+ * so a hook they call resolves its real entry point itself. */
 __attribute__((constructor)) static void swc_init_interposer(void) {
     swc_logging_init();
 
@@ -1773,7 +1775,10 @@ static int common_open_logic(const char *pathname, int flags) {
 }
 
 int open(const char *pathname, int flags, ...) {
-    if (!real_open) { errno = EFAULT; return -1; }
+    if (!real_open && load_real_func((void *)&real_open, "open") < 0) {
+        errno = EFAULT;
+        return -1;
+    }
     int fd = common_open_logic(pathname, flags);
     if (fd != -2) {
         return fd;
@@ -1788,7 +1793,11 @@ int open(const char *pathname, int flags, ...) {
 
 #ifdef SWC_LFS64
 int open64(const char *pathname, int flags, ...) {
-    if (!real_open64 && !real_open) { errno = EFAULT; return -1; }
+    if (!real_open64 && load_real_func((void *)&real_open64, "open64") < 0 &&
+        !real_open && load_real_func((void *)&real_open, "open") < 0) {
+        errno = EFAULT;
+        return -1;
+    }
     int fd = common_open_logic(pathname, flags);
     if (fd != -2) {
         return fd;
@@ -1871,7 +1880,10 @@ static const char *resolve_at(int dirfd, const char *pathname, char *full, size_
 }
 
 int openat(int dirfd, const char *pathname, int flags, ...) {
-    if (!real_openat) { errno = EFAULT; return -1; }
+    if (!real_openat && load_real_func((void *)&real_openat, "openat") < 0) {
+        errno = EFAULT;
+        return -1;
+    }
     char full[4096];
     const char *check = resolve_at(dirfd, pathname, full, sizeof(full));
     int fd = common_open_logic(check, flags);
@@ -1888,7 +1900,11 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
 
 #ifdef SWC_LFS64
 int openat64(int dirfd, const char *pathname, int flags, ...) {
-    if (!real_openat64 && !real_openat) { errno = EFAULT; return -1; }
+    if (!real_openat64 && load_real_func((void *)&real_openat64, "openat64") < 0 &&
+        !real_openat && load_real_func((void *)&real_openat, "openat") < 0) {
+        errno = EFAULT;
+        return -1;
+    }
     char full[4096];
     const char *check = resolve_at(dirfd, pathname, full, sizeof(full));
     int fd = common_open_logic(check, flags);
@@ -2607,7 +2623,7 @@ static int wc_close_untrack(int fd) {
 }
 
 int close(int fd) {
-    if (!real_close) {
+    if (!real_close && load_real_func((void *)&real_close, "close") < 0) {
         errno = EFAULT;
         return -1;
     }
