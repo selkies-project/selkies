@@ -38,7 +38,8 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 futures = "0.3"
 bytes = "1"
 axum = { version = "0.8", features = ["http2", "macros", "multipart"] }
-# The path matcher axum routes with, for the gate to read the access a route declares.
+# The path matcher axum routes with, for the gate to read the access a route declares: the one
+# axum links, never another (http::access's test), so it moves with axum.
 matchit = "0.8"
 tokio-websockets = { version = "0.13", default-features = false, features = ["server", "aws_lc_rs"] }
 tower = { version = "0.5", features = ["util", "timeout", "limit"] }

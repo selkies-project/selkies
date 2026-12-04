@@ -332,3 +332,22 @@ impl Table {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// The table matches paths with the matchit axum routes them with: of two versions, one
+    /// could take a path for another route than the other does, and the gate would hold a
+    /// request to the access of a route other than the one that serves it.
+    #[test]
+    fn the_table_matches_paths_as_axum_routes_them() {
+        let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let Ok(lock) = std::fs::read_to_string(lock) else {
+            return;
+        };
+        let versions = lock.matches("\nname = \"matchit\"\n").count();
+        assert_eq!(
+            versions, 1,
+            "Cargo.lock holds {versions} versions of matchit; the access table's has to be axum's"
+        );
+    }
+}
