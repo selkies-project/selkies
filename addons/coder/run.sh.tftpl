@@ -20,10 +20,19 @@ has_session() {
   command -v selkies > /dev/null && selkies session --help 2> /dev/null | grep -q '^usage: selkies session'
 }
 
+# From 2.3.0 the packages, the wheel, and the bundle carry Xvfb and PulseAudio
+# in libexec/selkies beside bin/selkies, which `selkies session` runs in place
+# of the workspace's
+bundled() {
+  local exe
+  exe=$(readlink -f "$(command -v selkies)" 2> /dev/null) || return 1
+  [ -x "$(dirname "$(dirname "$exe")")/libexec/selkies/Xvfb" ]
+}
+
 need_selkies=
 need_xvfb=
 has_session || need_selkies=1
-[ "$SELKIES_WAYLAND" = true ] || command -v Xvfb > /dev/null || need_xvfb=1
+[ "$SELKIES_WAYLAND" = true ] || command -v Xvfb > /dev/null || bundled || need_xvfb=1
 if [ -n "$need_selkies$need_xvfb" ]; then
   if ! sudo -n true 2> /dev/null; then
     echo "Installing Selkies or Xvfb needs sudo without a password; install them in the image instead" >&2
@@ -35,22 +44,25 @@ if [ -n "$need_selkies$need_xvfb" ]; then
     sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
     file=(sudo apt-get -o DPkg::Lock::Timeout=300 install -y)
     repo=(sudo apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends)
-    pkg="$ID$([ "$ID" = ubuntu ] && echo "$VERSION_ID" || echo "$VERSION_CODENAME")-$(dpkg --print-architecture).deb"
+    # A package from 2.3.0 is named by its architecture alone, an earlier
+    # release's by its distribution too
+    arch=$(dpkg --print-architecture)
+    pkgs=("$arch.deb" "$ID$([ "$ID" = ubuntu ] && echo "$VERSION_ID" || echo "$VERSION_CODENAME")-$arch.deb")
     xvfb=xvfb
   elif command -v dnf > /dev/null; then
     file=(sudo dnf install -y)
     repo=(sudo dnf install -y)
-    pkg="$([ "$ID" = fedora ] && echo fc || echo el9)-$(uname -m).rpm"
+    pkgs=("$(uname -m).rpm" "$([ "$ID" = fedora ] && echo fc || echo el9)-$(uname -m).rpm")
     xvfb=xorg-x11-server-Xvfb
   elif command -v apk > /dev/null; then
     file=(sudo apk add --allow-untrusted)
     repo=(sudo apk add)
-    pkg="$(uname -m).apk"
+    pkgs=("$(uname -m).apk")
     xvfb=xvfb
   elif command -v pacman > /dev/null; then
     file=(sudo pacman -U --noconfirm)
     repo=(sudo pacman -S --noconfirm --needed)
-    pkg="$(uname -m).pkg.tar.zst"
+    pkgs=("$(uname -m).pkg.tar.zst")
     xvfb=xorg-server-xvfb
   else
     echo "No package manager Selkies publishes for (apt, dnf, apk, pacman)" >&2
@@ -65,7 +77,18 @@ if [ -n "$need_selkies$need_xvfb" ]; then
     fi
     work=$(mktemp -d)
     url=https://github.com/selkies-project/selkies/releases/download/$version
-    curl -fsSL -o "$work/selkies-$version-$pkg" "$url/selkies-$version-$pkg"
+    pkg=
+    for name in "$${pkgs[@]}"; do
+      if curl -fsSL -o "$work/selkies-$version-$name" "$url/selkies-$version-$name"; then
+        pkg=$name
+        break
+      fi
+    done
+    if [ -z "$pkg" ]; then
+      echo "Selkies $version publishes none of $${pkgs[*]/#/selkies-$version-}" >&2
+      rm -rf "$work"
+      exit 1
+    fi
     # Checked against the release's SHA256SUMS, or the digest GitHub records for
     # the asset where the release predates that file
     if curl -fsL -o "$work/SHA256SUMS" "$url/SHA256SUMS"; then
@@ -86,9 +109,12 @@ if [ -n "$need_selkies$need_xvfb" ]; then
       exit 1
     fi
   fi
-  [ -z "$need_xvfb" ] || "$${repo[@]}" "$xvfb"
-  # The package depends on the PulseAudio client alone, and selkies session starts only a server the workspace has
-  command -v pulseaudio > /dev/null || command -v pipewire-pulse > /dev/null || "$${repo[@]}" pulseaudio
+  if ! bundled; then
+    [ -z "$need_xvfb" ] || "$${repo[@]}" "$xvfb"
+    # Before 2.3.0 the package depends on the PulseAudio client alone, and
+    # selkies session starts only a server the workspace has
+    command -v pulseaudio > /dev/null || command -v pipewire-pulse > /dev/null || "$${repo[@]}" pulseaudio
+  fi
 fi
 
 args=(--port="$port" --enable-basic-auth=false --enable-https=false)
