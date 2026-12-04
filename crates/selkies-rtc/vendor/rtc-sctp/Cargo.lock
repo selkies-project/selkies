@@ -313,7 +313,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rtc-sctp"
-version = "0.21.1"
+version = "0.21.2"
 dependencies = [
  "assert_matches",
  "bytes",
@@ -329,9 +329,9 @@ dependencies = [
 
 [[package]]
 name = "rtc-shared"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1250e81796ac6d3d67bd04ecdb891b8371ff97c8a2ce0a5a1c1321f2e12b657b"
+checksum = "c0d253d3803288bcf11c7f650c13fa168b194c9eb8d6b3b400424cf18ab8f64d"
 dependencies = [
  "bitflags 1.3.2",
  "bytes",

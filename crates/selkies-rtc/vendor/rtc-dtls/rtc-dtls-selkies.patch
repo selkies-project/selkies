@@ -1,8 +1,8 @@
 diff --git a/src/crypto/crypto_cbc.rs b/src/crypto/crypto_cbc.rs
-index 02695f8..27a63e1 100644
+index e7c56da..6ad9418 100644
 --- a/src/crypto/crypto_cbc.rs
 +++ b/src/crypto/crypto_cbc.rs
-@@ -18,6 +18,8 @@ use shared::error::*;
+@@ -17,6 +17,8 @@ use shared::error::*;
  
  /// AES-CBC encryption with a separate HMAC for DTLS records, holding the per-direction keys.
  pub struct CryptoCbc {
@@ -11,7 +11,7 @@ index 02695f8..27a63e1 100644
      provider: Arc<dyn RTCCryptoProvider>,
      local_cipher: Box<dyn CbcCipher>,
      remote_cipher: Box<dyn CbcCipher>,
-@@ -57,6 +59,7 @@ impl CryptoCbc {
+@@ -56,6 +58,7 @@ impl CryptoCbc {
              .new_hmac(HmacAlgorithm::Sha1, remote_mac)
              .map_err(crypto_error)?;
          Ok(CryptoCbc {
@@ -19,7 +19,7 @@ index 02695f8..27a63e1 100644
              provider,
              local_cipher,
              write_mac,
-@@ -65,6 +68,24 @@ impl CryptoCbc {
+@@ -64,6 +67,24 @@ impl CryptoCbc {
          })
      }
  
@@ -44,7 +44,7 @@ index 02695f8..27a63e1 100644
      /// Protects one record, returning header plus ciphertext.
      ///
      /// # Errors
-@@ -90,8 +111,7 @@ impl CryptoCbc {
+@@ -89,8 +110,7 @@ impl CryptoCbc {
          let padding_len = Self::BLOCK_SIZE - (payload.len() % Self::BLOCK_SIZE);
          payload.resize(payload.len() + padding_len, (padding_len - 1) as u8);
  
@@ -55,10 +55,10 @@ index 02695f8..27a63e1 100644
              .encrypt_blocks(&iv, &mut payload)
              .map_err(crypto_error)?;
 diff --git a/src/crypto/crypto_ccm.rs b/src/crypto/crypto_ccm.rs
-index 3e9ee16..ee21e7d 100644
+index f2f2a1d..6b803c2 100644
 --- a/src/crypto/crypto_ccm.rs
 +++ b/src/crypto/crypto_ccm.rs
-@@ -31,7 +31,6 @@ pub enum CryptoCcmTagLen {
+@@ -30,7 +30,6 @@ pub enum CryptoCcmTagLen {
  
  /// AES-CCM authenticated encryption for DTLS records, holding the per-direction keys.
  pub struct CryptoCcm {
@@ -66,7 +66,7 @@ index 3e9ee16..ee21e7d 100644
      local_ccm: Box<dyn AeadCipher>,
      remote_ccm: Box<dyn AeadCipher>,
      local_write_iv: Vec<u8>,
-@@ -61,7 +60,6 @@ impl CryptoCcm {
+@@ -60,7 +59,6 @@ impl CryptoCcm {
              .new_aead(algorithm, remote_key)
              .map_err(crypto_error)?;
          Ok(CryptoCcm {
@@ -74,7 +74,7 @@ index 3e9ee16..ee21e7d 100644
              local_ccm,
              local_write_iv: local_write_iv.to_vec(),
              remote_ccm,
-@@ -78,12 +76,16 @@ impl CryptoCcm {
+@@ -77,12 +75,16 @@ impl CryptoCcm {
          let payload = &raw[RECORD_LAYER_HEADER_SIZE..];
          let raw = &raw[..RECORD_LAYER_HEADER_SIZE];
  
@@ -97,7 +97,7 @@ index 3e9ee16..ee21e7d 100644
  
          let additional_data = generate_aead_additional_data(pkt_rlh, payload.len());
  
-@@ -125,9 +127,14 @@ impl CryptoCcm {
+@@ -120,9 +122,14 @@ impl CryptoCcm {
              return Err(Error::ErrNotEnoughRoomForNonce);
          }
  
@@ -116,10 +116,10 @@ index 3e9ee16..ee21e7d 100644
          let out = &r[RECORD_LAYER_HEADER_SIZE + 8..];
  
 diff --git a/src/crypto/crypto_chacha20.rs b/src/crypto/crypto_chacha20.rs
-index f00f455..4e5bd1e 100644
+index f074c2f..d4c9ffe 100644
 --- a/src/crypto/crypto_chacha20.rs
 +++ b/src/crypto/crypto_chacha20.rs
-@@ -15,8 +15,8 @@ const CRYPTO_CHACHA20_NONCE_LENGTH: usize = 12;
+@@ -14,8 +14,8 @@ const CRYPTO_CHACHA20_NONCE_LENGTH: usize = 12;
  pub struct CryptoChaCha20 {
      local_cc: Box<dyn AeadCipher>,
      remote_cc: Box<dyn AeadCipher>,
@@ -130,7 +130,7 @@ index f00f455..4e5bd1e 100644
  }
  
  fn noncegen(nonce: &mut [u8], epoch: u16, seqnum: u64) {
-@@ -29,6 +29,10 @@ fn noncegen(nonce: &mut [u8], epoch: u16, seqnum: u64) {
+@@ -28,6 +28,10 @@ fn noncegen(nonce: &mut [u8], epoch: u16, seqnum: u64) {
  
  impl CryptoChaCha20 {
      /// Builds the cipher from the local and remote keys and salts.
@@ -141,7 +141,7 @@ index f00f455..4e5bd1e 100644
      pub fn new(
          provider: Arc<dyn RTCCryptoProvider>,
          local_key: &[u8],
-@@ -36,6 +40,12 @@ impl CryptoChaCha20 {
+@@ -35,6 +39,12 @@ impl CryptoChaCha20 {
          remote_key: &[u8],
          remote_write_iv: &[u8],
      ) -> Result<Self> {
@@ -154,7 +154,7 @@ index f00f455..4e5bd1e 100644
          let local_cc = provider
              .crypto()
              .new_aead(AeadAlgorithm::ChaCha20Poly1305, local_key)
-@@ -46,9 +56,9 @@ impl CryptoChaCha20 {
+@@ -45,9 +55,9 @@ impl CryptoChaCha20 {
              .map_err(crypto_error)?;
          Ok(CryptoChaCha20 {
              local_cc,
@@ -166,7 +166,7 @@ index f00f455..4e5bd1e 100644
          })
      }
  
-@@ -61,10 +71,7 @@ impl CryptoChaCha20 {
+@@ -60,10 +70,7 @@ impl CryptoChaCha20 {
          let payload = &raw[RECORD_LAYER_HEADER_SIZE..];
          let raw = &raw[..RECORD_LAYER_HEADER_SIZE];
  
@@ -178,9 +178,9 @@ index f00f455..4e5bd1e 100644
          noncegen(&mut nonce[..], pkt_rlh.epoch, pkt_rlh.sequence_number);
          let additional_data = generate_aead_additional_data(pkt_rlh, payload.len());
  
-@@ -102,9 +109,7 @@ impl CryptoChaCha20 {
-             return Ok(r.to_vec());
-         }
+@@ -97,9 +104,7 @@ impl CryptoChaCha20 {
+         let mut reader = Cursor::new(r);
+         let h = RecordLayerHeader::unmarshal(&mut reader)?;
  
 -        let mut nonce = [0; CRYPTO_CHACHA20_NONCE_LENGTH];
 -        nonce.copy_from_slice(&self.remote_write_iv[..]);
@@ -190,10 +190,10 @@ index f00f455..4e5bd1e 100644
          let out = &r[RECORD_LAYER_HEADER_SIZE..];
          if out.len() < CRYPTO_CHACHA20_TAG_LENGTH {
 diff --git a/src/crypto/crypto_gcm.rs b/src/crypto/crypto_gcm.rs
-index 8f5828a..a23e84f 100644
+index fd6474a..4d0dad2 100644
 --- a/src/crypto/crypto_gcm.rs
 +++ b/src/crypto/crypto_gcm.rs
-@@ -18,7 +18,6 @@ const CRYPTO_GCM_NONCE_LENGTH: usize = 12;
+@@ -17,7 +17,6 @@ const CRYPTO_GCM_NONCE_LENGTH: usize = 12;
  
  /// AES-GCM authenticated encryption for DTLS records, holding the per-direction keys.
  pub struct CryptoGcm {
@@ -201,7 +201,7 @@ index 8f5828a..a23e84f 100644
      local_gcm: Box<dyn AeadCipher>,
      remote_gcm: Box<dyn AeadCipher>,
      local_write_iv: Vec<u8>,
-@@ -43,7 +42,6 @@ impl CryptoGcm {
+@@ -42,7 +41,6 @@ impl CryptoGcm {
              .new_aead(AeadAlgorithm::Aes128Gcm, remote_key)
              .map_err(crypto_error)?;
          Ok(CryptoGcm {
@@ -209,7 +209,7 @@ index 8f5828a..a23e84f 100644
              local_gcm,
              local_write_iv: local_write_iv.to_vec(),
              remote_gcm,
-@@ -60,12 +58,16 @@ impl CryptoGcm {
+@@ -59,12 +57,16 @@ impl CryptoGcm {
          let payload = &raw[RECORD_LAYER_HEADER_SIZE..];
          let raw = &raw[..RECORD_LAYER_HEADER_SIZE];
  
@@ -232,7 +232,7 @@ index 8f5828a..a23e84f 100644
  
          let additional_data = generate_aead_additional_data(pkt_rlh, payload.len());
  
-@@ -115,9 +117,14 @@ impl CryptoGcm {
+@@ -110,9 +112,14 @@ impl CryptoGcm {
              return Err(Error::ErrNotEnoughRoomForNonce);
          }
  
@@ -431,33 +431,6 @@ index 6fd67aa..1a8d17f 100644
      );
  
      Ok(())
-diff --git a/src/handshaker.rs b/src/handshaker.rs
-index 26ffe9e..dd2d44b 100644
---- a/src/handshaker.rs
-+++ b/src/handshaker.rs
-@@ -192,7 +192,6 @@ impl DTLSConn {
-                 srv_cli_str(self.state.is_client),
-                 self.current_flight
-             );
--            self.current_retransmit_timer = None;
-             let result = self.current_flight.parse(
-                 /*&mut self.handle_queue_tx,*/ &mut self.state,
-                 &self.cache,
-@@ -212,10 +211,14 @@ impl DTLSConn {
-                         self.notify(alert.alert_level, alert.alert_description);
-                     }
-                     if let Some(err) = err {
-+                        self.current_retransmit_timer = None;
-                         return Err(err);
-                     }
-                 }
-                 Ok(next_flight) => {
-+                    // A partial or repeated flight must not cancel retransmission.
-+                    // Only a complete next flight advances the handshake (RFC 6347 4.2.4).
-+                    self.current_retransmit_timer = None;
-                     debug!(
-                         "[handshake:{}] {} -> {}",
-                         srv_cli_str(self.state.is_client),
 diff --git a/src/prf/prf_test.rs b/src/prf/prf_test.rs
 index 7b479a0..f404e1d 100644
 --- a/src/prf/prf_test.rs
@@ -474,270 +447,6 @@ index 7b479a0..f404e1d 100644
  
      Ok(())
  }
-diff --git a/tests/retransmission_timer.rs b/tests/retransmission_timer.rs
-new file mode 100644
-index 0000000..6c91a97
---- /dev/null
-+++ b/tests/retransmission_timer.rs
-@@ -0,0 +1,258 @@
-+use crypto::default_provider;
-+use rtc_dtls::{
-+    config::{ClientAuthType, ConfigBuilder, VerifyPeerCertificateFn},
-+    crypto::Certificate,
-+    endpoint::{Endpoint, EndpointEvent},
-+};
-+use shared::{TransportProtocol, error::Error};
-+use std::{
-+    net::SocketAddr,
-+    sync::Arc,
-+    time::{Duration, Instant},
-+};
-+
-+type TestResult = Result<(), Box<dyn std::error::Error>>;
-+
-+struct Association {
-+    client: Endpoint,
-+    server: Endpoint,
-+    client_addr: SocketAddr,
-+    server_addr: SocketAddr,
-+    start: Instant,
-+}
-+
-+impl Association {
-+    /// Starts a mutually authenticated handshake; the ClientHello is queued.
-+    fn connect() -> Result<Self, Box<dyn std::error::Error>> {
-+        Self::connect_with_server_verifier(None)
-+    }
-+
-+    fn connect_with_server_verifier(
-+        verifier: Option<VerifyPeerCertificateFn>,
-+    ) -> Result<Self, Box<dyn std::error::Error>> {
-+        let provider = default_provider()?;
-+        let certificate =
-+            Certificate::generate_self_signed(vec!["localhost".into()], provider.crypto())?;
-+        let configuration = ConfigBuilder::default()
-+            .with_crypto_provider(provider)
-+            .with_certificates(vec![certificate])
-+            // Self-signed peers keep this packet-loss regression independent of a CA.
-+            .with_insecure_skip_verify(true)
-+            .with_client_auth(ClientAuthType::RequireAnyClientCert);
-+        let client_addr: SocketAddr = "127.0.0.1:44001".parse()?;
-+        let server_addr: SocketAddr = "127.0.0.1:44002".parse()?;
-+        let mut client = Endpoint::new(client_addr, TransportProtocol::UDP, None);
-+        let server = Endpoint::new(
-+            server_addr,
-+            TransportProtocol::UDP,
-+            Some(Arc::new(
-+                configuration
-+                    .clone()
-+                    .with_verify_peer_certificate(verifier)
-+                    .build(false, None)?,
-+            )),
-+        );
-+        let start = Instant::now();
-+
-+        client.connect(
-+            start,
-+            server_addr,
-+            Arc::new(configuration.build(true, None)?),
-+            None,
-+        )?;
-+
-+        Ok(Self {
-+            client,
-+            server,
-+            client_addr,
-+            server_addr,
-+            start,
-+        })
-+    }
-+}
-+
-+fn transfer(
-+    source: &mut Endpoint,
-+    destination: &mut Endpoint,
-+    source_addr: SocketAddr,
-+    now: Instant,
-+) -> Result<bool, Box<dyn std::error::Error>> {
-+    let mut completed = false;
-+
-+    while let Some(packet) = source.poll_transmit() {
-+        completed |= destination
-+            .read(now, source_addr, packet.transport.ecn, packet.message)?
-+            .iter()
-+            .any(|event| matches!(event, EndpointEvent::HandshakeComplete));
-+    }
-+
-+    Ok(completed)
-+}
-+
-+#[test]
-+fn lost_server_flight_recovers_after_repeated_client_hello() -> TestResult {
-+    recover_lost_flight(LostFlight::Server)
-+}
-+
-+#[test]
-+fn lost_client_certificate_flight_recovers_after_repeated_server_flight() -> TestResult {
-+    recover_lost_flight(LostFlight::ClientCertificate)
-+}
-+
-+#[test]
-+fn rejected_client_certificate_cancels_retransmission() -> TestResult {
-+    let Association {
-+        mut client,
-+        mut server,
-+        client_addr,
-+        server_addr,
-+        start,
-+    } = Association::connect_with_server_verifier(Some(Arc::new(|_, _| {
-+        Err(Error::ErrInvalidCertificate)
-+    })))?;
-+
-+    // ClientHello -> HelloVerifyRequest -> ClientHello -> server flight.
-+    transfer(&mut client, &mut server, client_addr, start)?;
-+    transfer(&mut server, &mut client, server_addr, start)?;
-+    transfer(&mut client, &mut server, client_addr, start)?;
-+    transfer(&mut server, &mut client, server_addr, start)?;
-+
-+    let deadline = server
-+        .poll_timeout(&client_addr)
-+        .expect("the server is waiting for the client certificate flight");
-+    let error = transfer(&mut client, &mut server, client_addr, start)
-+        .expect_err("the server verifier must reject the client certificate");
-+    assert!(matches!(
-+        error.downcast_ref::<Error>(),
-+        Some(Error::ErrInvalidCertificate)
-+    ));
-+
-+    // Drain the fatal alert before checking for any later handshake output.
-+    assert!(server.poll_transmit().is_some(), "a fatal alert is queued");
-+    while server.poll_transmit().is_some() {}
-+
-+    assert_eq!(
-+        server.poll_timeout(&client_addr),
-+        None,
-+        "a fatal handshake error must cancel the retransmission deadline"
-+    );
-+    server.handle_timeout(client_addr, deadline + Duration::from_secs(1))?;
-+    assert!(
-+        server.poll_transmit().is_none(),
-+        "the rejected handshake must not retransmit its previous flight"
-+    );
-+    assert_eq!(server.poll_timeout(&client_addr), None);
-+    Ok(())
-+}
-+
-+#[derive(Clone, Copy)]
-+enum LostFlight {
-+    Server,
-+    ClientCertificate,
-+}
-+
-+fn recover_lost_flight(lost_flight: LostFlight) -> TestResult {
-+    let drop_client_flight = matches!(lost_flight, LostFlight::ClientCertificate);
-+    let Association {
-+        mut client,
-+        mut server,
-+        client_addr,
-+        server_addr,
-+        start,
-+    } = Association::connect()?;
-+
-+    // ClientHello -> HelloVerifyRequest -> ClientHello with the cookie.
-+    transfer(&mut client, &mut server, client_addr, start)?;
-+    transfer(&mut server, &mut client, server_addr, start)?;
-+    transfer(&mut client, &mut server, client_addr, start)?;
-+
-+    let mut client_completed = false;
-+    let mut server_completed = false;
-+
-+    if drop_client_flight {
-+        client_completed |= transfer(&mut server, &mut client, server_addr, start)?;
-+    }
-+
-+    // Lose one complete flight. Receiving the peer's repeated previous flight
-+    // must not disable our retransmission while waiting for its next flight.
-+    let lost_sender = if drop_client_flight {
-+        &mut client
-+    } else {
-+        &mut server
-+    };
-+    let mut dropped = 0;
-+
-+    while lost_sender.poll_transmit().is_some() {
-+        dropped += 1;
-+    }
-+
-+    assert!(dropped > 0, "a handshake flight must actually be lost");
-+
-+    for tick in 1..=50 {
-+        let now = start + Duration::from_millis(tick * 100);
-+
-+        // Deliver the peer's repeated previous flight before our own timer:
-+        // the precise race that cancels retransmission on the affected side.
-+        if drop_client_flight {
-+            if server
-+                .poll_timeout(&client_addr)
-+                .is_some_and(|deadline| deadline <= now)
-+            {
-+                server.handle_timeout(client_addr, now)?;
-+            }
-+            client_completed |= transfer(&mut server, &mut client, server_addr, now)?;
-+        }
-+        if client
-+            .poll_timeout(&server_addr)
-+            .is_some_and(|deadline| deadline <= now)
-+        {
-+            client.handle_timeout(server_addr, now)?;
-+        }
-+        server_completed |= transfer(&mut client, &mut server, client_addr, now)?;
-+        if server
-+            .poll_timeout(&client_addr)
-+            .is_some_and(|deadline| deadline <= now)
-+        {
-+            server.handle_timeout(client_addr, now)?;
-+        }
-+        client_completed |= transfer(&mut server, &mut client, server_addr, now)?;
-+
-+        if client_completed && server_completed {
-+            break;
-+        }
-+    }
-+    assert!(
-+        client_completed && server_completed,
-+        "DTLS must recover a lost flight after the peer repeats its previous flight (lost client flight: {drop_client_flight})"
-+    );
-+
-+    client.write(
-+        start + Duration::from_secs(5),
-+        server_addr,
-+        b"direct after packet loss",
-+    )?;
-+    let response = client
-+        .poll_transmit()
-+        .expect("an established association sends application data");
-+    let replay = response.message.clone();
-+    let events = server.read(
-+        start + Duration::from_secs(5),
-+        client_addr,
-+        response.transport.ecn,
-+        response.message,
-+    )?;
-+    let application_delivered = events.iter().any(|event| {
-+        matches!(event, EndpointEvent::ApplicationData(data) if data.as_ref() == b"direct after packet loss")
-+    });
-+    assert!(
-+        application_delivered,
-+        "the recovered DTLS association delivers application data"
-+    );
-+    assert!(
-+        server
-+            .read(start + Duration::from_secs(5), client_addr, None, replay)?
-+            .is_empty(),
-+        "retransmission recovery must preserve application replay protection"
-+    );
-+    Ok(())
-+}
 diff --git a/tests/srtp_profile_choice.rs b/tests/srtp_profile_choice.rs
 new file mode 100644
 index 0000000..6d95f8d

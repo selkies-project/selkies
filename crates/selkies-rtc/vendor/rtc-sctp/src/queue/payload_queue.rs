@@ -5,6 +5,13 @@ use crate::util::*;
 use rustc_hash::FxHashMap;
 use std::collections::{VecDeque, hash_map::Entry};
 
+/// Repeats kept between SACKs, as Chrome's dcSCTP and usrsctp keep.
+pub(crate) const MAX_DUPLICATE_TSNS: usize = 20;
+
+/// How far ahead of the cumulative TSN received DATA is kept. The gap blocks of a SACK can't
+/// acknowledge any further ahead (RFC 9260 section 3.3.4).
+pub(crate) const MAX_TSN_AHEAD: u32 = u16::MAX as u32;
+
 /// A fragmented message may have only one retained DATA chunk. Store that TSN
 /// inline until another fragment is queued.
 #[derive(Debug)]
@@ -57,9 +64,6 @@ impl MessageTsns {
     }
 }
 
-/// The most duplicate TSNs one SACK names.
-const MAX_REPORTED_DUPLICATES: usize = 256;
-
 #[derive(Default, Debug)]
 pub(crate) struct PayloadQueue {
     // length: usize,
@@ -103,6 +107,15 @@ impl PayloadQueue {
         !self.chunk_map.contains_key(&p.tsn) && sna32gt(p.tsn, cumulative_tsn)
     }
 
+    /// Removes everything up to `tsn`, in the time it takes to remove what there is.
+    pub(crate) fn pop_up_to(&mut self, tsn: u32) {
+        while let Some(&front) = self.sorted.front() {
+            if sna32gt(front, tsn) || self.pop(front).is_none() {
+                break;
+            }
+        }
+    }
+
     fn abandonment_id(p: &ChunkPayloadData) -> Option<MessageId> {
         if p.beginning_fragment && p.ending_fragment {
             return None;
@@ -132,30 +145,13 @@ impl PayloadQueue {
     pub(crate) fn push(&mut self, p: ChunkPayloadData, cumulative_tsn: u32) -> bool {
         let ok = self.chunk_map.contains_key(&p.tsn);
         if ok || !sna32gt(p.tsn, cumulative_tsn) {
-            // Found the packet, log in dups
-            self.note_duplicate(p.tsn);
+            self.record_duplicate(p.tsn);
             return false;
         }
 
         self.push_no_check(p);
 
         true
-    }
-
-    /// Drops every queued chunk at or below `tsn` in serial-number order, for a FORWARD TSN:
-    /// each chunk held is visited once, never each TSN the jump spans.
-    pub(crate) fn prune_through(&mut self, tsn: u32) {
-        while let Some(&front) = self.sorted.front() {
-            if sna32gt(front, tsn) {
-                break;
-            }
-            if self.pop(front).is_none() {
-                self.sorted.pop_front();
-                if let Some(c) = self.chunk_map.remove(&front) {
-                    self.n_bytes -= c.user_data.len();
-                }
-            }
-        }
     }
 
     /// pop pops only if the oldest chunk's TSN matches the given TSN.
@@ -201,10 +197,9 @@ impl PayloadQueue {
         self.chunk_map.get_mut(&tsn)
     }
 
-    /// Note a TSN received again, for the next SACK; a peer sending its TSNs over and over
-    /// grows this no further than a SACK reports.
-    pub(crate) fn note_duplicate(&mut self, tsn: u32) {
-        if self.dup_tsn.len() < MAX_REPORTED_DUPLICATES {
+    /// Lists a TSN received again for the next SACK, once per repeat (RFC 9260 section 3.3.4).
+    pub(crate) fn record_duplicate(&mut self, tsn: u32) {
+        if self.dup_tsn.len() < MAX_DUPLICATE_TSNS {
             self.dup_tsn.push(tsn);
         }
     }
@@ -222,13 +217,13 @@ impl PayloadQueue {
         let mut b = GapAckBlock::default();
         let mut gap_ack_blocks = vec![];
         for (i, tsn) in self.sorted.iter().enumerate() {
-            // Modular, so the blocks stay ascending and merged across the TSN wrap.
+            // At most MAX_TSN_AHEAD
             let diff = tsn.wrapping_sub(cumulative_tsn) as u16;
 
             if i == 0 {
                 b.start = diff;
                 b.end = b.start;
-            } else if u32::from(b.end) + 1 == u32::from(diff) {
+            } else if b.end.checked_add(1) == Some(diff) {
                 b.end += 1;
             } else {
                 gap_ack_blocks.push(b);

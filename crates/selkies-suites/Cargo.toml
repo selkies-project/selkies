@@ -49,7 +49,7 @@ serde = "1"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # The headless WebRTC client of the pacer and recovery suites (src/bin/webrtc-peer.rs): webrtc-rs's
 # sans-IO stack, its own crypto provider on AWS-LC as the server's is, so no workspace crate.
-rtc = { version = "=0.21.1", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtc = { version = "=0.21.2", default-features = false, features = ["crypto-aws-lc-rs"] }
 
 [dev-dependencies]
 # What tests/fetch_verified.rs serves GitHub's answers with: a proxy that ends TLS for the hosts

@@ -408,3 +408,43 @@ fn test_external_signing_key_is_invoked_for_signing() -> Result<()> {
 
     Ok(())
 }
+
+/// Whatever its content type says, a record is only unprotected if it is authentic. ChangeCipherSpec
+/// used to be exempt.
+#[test]
+fn test_decrypt_authenticates_every_content_type() -> Result<()> {
+    use crate::crypto::crypto_cbc::CryptoCbc;
+    use crate::crypto::crypto_chacha20::CryptoChaCha20;
+    use crate::crypto::crypto_gcm::CryptoGcm;
+
+    let provider = crypto::default_provider().expect("a built-in crypto provider");
+    let (key, iv) = ([1; 16], [2; 4]);
+    let ccm = |tag_len| CryptoCcm::new(provider.clone(), &tag_len, &key, &iv, &key, &iv);
+    let mut ccm_16 = ccm(CryptoCcmTagLen::CryptoCcmTagLength)?;
+    let mut ccm_8 = ccm(CryptoCcmTagLen::CryptoCcm8TagLength)?;
+    let mut gcm = CryptoGcm::new(provider.clone(), &key, &iv, &key, &iv)?;
+    let mut chacha = CryptoChaCha20::new(provider.clone(), &[1; 32], &[2; 12], &[1; 32], &[2; 12])?;
+    let mut cbc = CryptoCbc::new(provider, &[1; 32], &[2; 20], &[1; 32], &[2; 20])?;
+
+    type Decrypt<'a> = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>> + 'a>;
+    let mut decrypts: [(&str, Decrypt<'_>); 5] = [
+        ("ccm", Box::new(|r| ccm_16.decrypt(r))),
+        ("ccm 8", Box::new(|r| ccm_8.decrypt(r))),
+        ("gcm", Box::new(|r| gcm.decrypt(r))),
+        ("chacha20", Box::new(|r| chacha.decrypt(r))),
+        ("cbc", Box::new(|r| cbc.decrypt(r))),
+    ];
+    for (name, decrypt) in &mut decrypts {
+        for content_type in 0..=u8::MAX {
+            for len in 0..80 {
+                let mut record = vec![content_type, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 0, 0, len];
+                record.extend(vec![1; len as usize]);
+                assert!(
+                    decrypt(&record).is_err(),
+                    "{name}: content type {content_type}, length {len}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

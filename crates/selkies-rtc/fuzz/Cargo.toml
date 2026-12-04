@@ -21,7 +21,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 bytes = "1"
 crc32c = "0.6"
-rtc-sctp = "=0.21.1"
+rtc-sctp = "=0.21.2"
 selkies-rtc = { path = ".." }
 
 [[bin]]

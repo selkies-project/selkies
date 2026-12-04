@@ -38,11 +38,34 @@ const RELIABLE_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(39_500);
 
 pub(crate) enum TransactionType {
     BindingRequest,
+    /// The anonymous Allocate, under the id [`Client::allocate`](crate::client::Client::allocate)
+    /// hands its caller.
     AllocateAttempt,
-    AllocateRequest(TextAttribute),
+    /// The authenticated retry after a 401. It is a new transaction under a fresh id (RFC 8489
+    /// §6), so it remembers which allocation it belongs to: `allocation` is the id `allocate()`
+    /// returned, and every event about this request names it, not the id on the wire.
+    AllocateRequest {
+        nonce: TextAttribute,
+        allocation: TransactionId,
+    },
     CreatePermissionRequest(RelayedAddr, Option<SocketAddr>),
     RefreshRequest(RelayedAddr),
     ChannelBindRequest(RelayedAddr, SocketAddr),
+}
+
+impl TransactionType {
+    /// The method of the request, which its response has to have too.
+    pub(crate) fn method(&self) -> Method {
+        match self {
+            TransactionType::BindingRequest => METHOD_BINDING,
+            TransactionType::AllocateAttempt | TransactionType::AllocateRequest { .. } => {
+                METHOD_ALLOCATE
+            }
+            TransactionType::CreatePermissionRequest(..) => METHOD_CREATE_PERMISSION,
+            TransactionType::RefreshRequest(_) => METHOD_REFRESH,
+            TransactionType::ChannelBindRequest(..) => METHOD_CHANNEL_BIND,
+        }
+    }
 }
 
 // TransactionConfig is a set of config params used by NewTransaction
@@ -56,6 +79,8 @@ pub(crate) struct TransactionConfig {
     pub(crate) peer_addr: SocketAddr,
     pub(crate) transport_protocol: TransportProtocol,
     pub(crate) interval: u64,
+    /// The key the request was signed with, if it was.
+    pub(crate) integrity_key: Option<Vec<u8>>,
 }
 
 // Transaction represents a transaction
@@ -70,6 +95,9 @@ pub(crate) struct Transaction {
     pub(crate) interval: u64,
     pub(crate) timeout: Instant,
     pub(crate) transmits: VecDeque<TransportMessage<BytesMut>>,
+    /// The key the request was signed with, if it was. Kept for each request, as the credentials
+    /// may be replaced before it is answered.
+    pub(crate) integrity_key: Option<Vec<u8>>,
 }
 
 impl Transaction {
@@ -90,6 +118,7 @@ impl Transaction {
                 config.now.add(Duration::from_millis(config.interval))
             },
             transmits: VecDeque::new(),
+            integrity_key: config.integrity_key,
         }
     }
 
@@ -160,6 +189,12 @@ fn is_reliable(transport_protocol: TransportProtocol) -> bool {
     transport_protocol != TransportProtocol::UDP
 }
 
+/// Whether two transport addresses are the same, also if one is an IPv4-mapped IPv6 address, as a
+/// dual-stack socket reports it.
+pub(crate) fn same_addr(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
+}
+
 // TransactionMap is a thread-safe transaction map
 #[derive(Default)]
 pub(crate) struct TransactionMap {
@@ -200,8 +235,14 @@ impl TransactionMap {
         }
 
         for key in keys {
-            self.tr_map.remove(&key);
-            self.events.push_back(Event::TransactionTimeout(key));
+            let exhausted = self.tr_map.remove(&key);
+            // The authenticated Allocate retry is the one request whose caller knows it by
+            // another id than the one on the wire.
+            let timed_out = match exhausted.as_ref().map(|tr| &tr.transaction_type) {
+                Some(TransactionType::AllocateRequest { allocation, .. }) => *allocation,
+                _ => key,
+            };
+            self.events.push_back(Event::TransactionTimeout(timed_out));
         }
     }
 
@@ -227,6 +268,11 @@ impl TransactionMap {
     // Find looks up a transaction by its key
     pub(crate) fn find(&self, tid: &TransactionId) -> Option<&Transaction> {
         self.tr_map.get(tid)
+    }
+
+    /// Whether a request to `addr` is waiting for its response.
+    pub(crate) fn is_waiting_for(&self, addr: SocketAddr) -> bool {
+        self.tr_map.values().any(|tr| same_addr(tr.peer_addr, addr))
     }
 
     pub(crate) fn get(&mut self, tid: &TransactionId) -> Option<&mut Transaction> {

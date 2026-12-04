@@ -14,7 +14,6 @@ use std::sync::Arc;
 use crypto::{AeadAlgorithm, AeadCipher, RTCCryptoProvider};
 
 use super::*;
-use crate::content::*;
 use crate::record_layer::record_layer_header::*;
 use shared::error::*;
 
@@ -118,10 +117,6 @@ impl CryptoCcm {
     pub fn decrypt(&mut self, r: &[u8]) -> Result<Vec<u8>> {
         let mut reader = Cursor::new(r);
         let h = RecordLayerHeader::unmarshal(&mut reader)?;
-        if h.content_type == ContentType::ChangeCipherSpec {
-            // Nothing to encrypt with ChangeCipherSpec
-            return Ok(r.to_vec());
-        }
 
         if r.len() <= (RECORD_LAYER_HEADER_SIZE + 8) {
             return Err(Error::ErrNotEnoughRoomForNonce);

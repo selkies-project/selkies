@@ -1,5 +1,5 @@
 diff --git a/src/cipher/cipher_aead_aes_gcm.rs b/src/cipher/cipher_aead_aes_gcm.rs
-index b0d87c3..a764264 100644
+index e83387a..177fb31 100644
 --- a/src/cipher/cipher_aead_aes_gcm.rs
 +++ b/src/cipher/cipher_aead_aes_gcm.rs
 @@ -38,23 +38,25 @@ impl Cipher for CipherAeadAesGcm {
@@ -37,7 +37,7 @@ index b0d87c3..a764264 100644
      }
  
      fn decrypt_rtp(
-@@ -236,13 +238,15 @@ impl CipherAeadAesGcm {
+@@ -242,13 +244,15 @@ impl CipherAeadAesGcm {
      ///
      /// https://tools.ietf.org/html/rfc7714#section-8.1
      pub(crate) fn rtp_initialization_vector(&self, header: &rtp::Header, roc: u32) -> [u8; 12] {
@@ -60,7 +60,7 @@ index b0d87c3..a764264 100644
          }
  
          iv
-@@ -256,13 +260,12 @@ impl CipherAeadAesGcm {
+@@ -262,13 +266,12 @@ impl CipherAeadAesGcm {
      ///
      /// https://tools.ietf.org/html/rfc7714#section-9.1
      pub(crate) fn rtcp_initialization_vector(&self, srtcp_index: usize, ssrc: u32) -> [u8; 12] {
@@ -81,7 +81,7 @@ index b0d87c3..a764264 100644
  
          iv
 diff --git a/src/cipher/cipher_aes_cm_hmac_sha1.rs b/src/cipher/cipher_aes_cm_hmac_sha1.rs
-index 96db595..356fb54 100644
+index b7aa682..32c1211 100644
 --- a/src/cipher/cipher_aes_cm_hmac_sha1.rs
 +++ b/src/cipher/cipher_aes_cm_hmac_sha1.rs
 @@ -166,17 +166,12 @@ impl Cipher for CipherAesCmHmacSha1 {
@@ -150,10 +150,10 @@ index 4962931..9ace93c 100644
      /// Decrypt RTP payload.
      fn decrypt_rtp(&mut self, payload: &[u8], header: &rtp::Header, roc: u32) -> Result<BytesMut>;
 diff --git a/src/context/srtp.rs b/src/context/srtp.rs
-index 80f4c39..d5b1fd7 100644
+index 21d2a14..02cb876 100644
 --- a/src/context/srtp.rs
 +++ b/src/context/srtp.rs
-@@ -88,6 +88,30 @@ impl Context {
+@@ -96,6 +96,30 @@ impl Context {
          Ok(dst)
      }
  

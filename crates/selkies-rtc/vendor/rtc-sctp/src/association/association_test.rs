@@ -1,6 +1,8 @@
 use super::stream::ReliabilityType;
 use super::*;
 
+use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
+
 const ACCEPT_CH_SIZE: usize = 16;
 
 fn create_association(config: TransportConfig) -> Association {
@@ -386,8 +388,9 @@ fn handle_init_test(name: &str, initial_state: AssociationState, expect_err: boo
         "{} should match",
         name
     );
-    assert_eq!(1001, a.my_max_num_outbound_streams, "{} should match", name);
-    assert_eq!(1002, a.my_max_num_inbound_streams, "{} should match", name);
+    // What the peer receives limits what is sent to it, and the other way round.
+    assert_eq!(1002, a.my_max_num_outbound_streams, "{} should match", name);
+    assert_eq!(1001, a.my_max_num_inbound_streams, "{} should match", name);
     assert_eq!(5678, a.peer_verification_tag, "{} should match", name);
     assert_eq!(
         pkt.common_header.source_port, a.destination_port,
@@ -400,6 +403,51 @@ fn handle_init_test(name: &str, initial_state: AssociationState, expect_err: boo
         name
     );
     assert!(a.use_forward_tsn, "{} should be set to true", name);
+}
+
+// RFC 3758 Sec 3.1/3.3: an endpoint MAY advertise Forward-TSN support with
+// the Forward-TSN-Supported parameter (type 49152) in its INIT ACK instead
+// of (or besides) the Supported Extensions list. Both spellings must switch
+// the association into forward-TSN mode; ignoring the parameter leaves
+// use_forward_tsn false and the association silently falls back to the
+// pre-RFC 3758 path.
+#[test]
+fn test_assoc_handle_init_ack_forward_tsn_supported_param() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+
+    let pkt = Packet {
+        common_header: CommonHeader {
+            source_port: a.destination_port,
+            destination_port: a.source_port,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut init_ack = ChunkInit {
+        is_ack: true,
+        initiate_tag: 123,
+        advertised_receiver_window_credit: 1024,
+        num_outbound_streams: 1,
+        num_inbound_streams: 1,
+        initial_tsn: 123,
+        params: vec![],
+    };
+    // State cookie (mandatory in INIT ACK) plus the ForwardTsnSupported
+    // parameter, with no Supported Extensions list.
+    init_ack.params.push(Box::new(ParamStateCookie::new(
+        crate::config::default_random_fill,
+    )));
+    init_ack.params.push(Box::new(ParamForwardTsnSupported));
+
+    a.handle_init_ack(&pkt, &init_ack, Instant::now())?;
+
+    assert!(
+        a.use_forward_tsn,
+        "use_forward_tsn should be set from the ForwardTsnSupported parameter"
+    );
+
+    Ok(())
 }
 
 // W3C `RTCSctpTransport.maxChannels` is the minimum of the negotiated inbound and outbound
@@ -438,7 +486,7 @@ fn test_assoc_negotiated_max_streams() -> Result<()> {
     init.set_supported_extensions();
     a.handle_init(&pkt, &init)?;
 
-    // `handle_init` narrowed the counts to 1001 outbound / 1002 inbound (see
+    // `handle_init` narrowed the counts to 1002 outbound / 1001 inbound (see
     // `handle_init_test`), but the handshake is still in flight.
     assert_eq!(
         None,
@@ -450,7 +498,7 @@ fn test_assoc_negotiated_max_streams() -> Result<()> {
     assert_eq!(
         Some(1001),
         a.negotiated_max_streams(),
-        "the smaller of 1001 outbound and 1002 inbound"
+        "the smaller of 1002 outbound and 1001 inbound"
     );
 
     Ok(())
@@ -727,6 +775,7 @@ fn timed_test_association() -> Association {
     a.control_queue.clear();
     a.timers.stop(Timer::T1Init);
     a.set_state(AssociationState::Established);
+    a.peer_supports_reconfig = true;
     a.use_forward_tsn = true;
     a.rwnd = 65536;
     a.rto_mgr.set_rto(1000, true);
@@ -1644,5 +1693,421 @@ fn test_reconfig_backoff_must_double_once() -> Result<()> {
     Ok(())
 }
 
+const FULL_BUFFER_RECV_BUFFER: u32 = 4096;
+const FULL_BUFFER_MAX_MESSAGE: u32 = 16384;
+const FULL_BUFFER_CHUNK: usize = 1024;
+
+fn full_buffer_association() -> Association {
+    let mut a = create_association(
+        TransportConfig::default()
+            .with_max_receive_buffer_size(FULL_BUFFER_RECV_BUFFER)
+            .with_max_message_size(FULL_BUFFER_MAX_MESSAGE),
+    );
+    assert!(
+        a.create_stream(0, true, PayloadProtocolIdentifier::Binary)
+            .is_some()
+    );
+    a
+}
+
+fn ordered_fragment(tsn: u32, beginning: bool, ending: bool) -> ChunkPayloadData {
+    ChunkPayloadData {
+        beginning_fragment: beginning,
+        ending_fragment: ending,
+        tsn,
+        stream_identifier: 0,
+        stream_sequence_number: 0,
+        payload_type: PayloadProtocolIdentifier::Binary,
+        user_data: Bytes::from(vec![0u8; FULL_BUFFER_CHUNK]),
+        ..Default::default()
+    }
+}
+
+/// A message larger than the receive buffer, but within `max_message_size`, is still
+/// reassembled: the in-sequence chunks that continue it are taken past the buffer.
+#[test]
+fn test_full_buffer_reassembles_message_larger_than_buffer() -> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    let n = FULL_BUFFER_MAX_MESSAGE as usize / FULL_BUFFER_CHUNK;
+
+    for i in 0..n {
+        let tsn = first.wrapping_add(i as u32);
+        a.handle_data(&ordered_fragment(tsn, i == 0, i == n - 1))?;
+    }
+
+    assert_eq!(
+        first.wrapping_add(n as u32 - 1),
+        a.peer_last_tsn,
+        "every fragment should be accepted"
+    );
+    assert!(a.has_readable_data(), "the message should be readable");
+    Ok(())
+}
+
+/// The in-sequence chunks a full buffer takes are headroom for one message: once a message has
+/// grown past `max_message_size` beyond the buffer without ending, further chunks are refused.
+#[test]
+fn test_full_buffer_in_sequence_headroom_is_one_message() -> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    let limit = (FULL_BUFFER_RECV_BUFFER + FULL_BUFFER_MAX_MESSAGE) as usize;
+
+    for i in 0..4 * limit / FULL_BUFFER_CHUNK {
+        // Retransmissions of whatever was refused arrive as the same in-sequence TSN.
+        let tsn = a.peer_last_tsn.wrapping_add(1);
+        a.handle_data(&ordered_fragment(tsn, tsn == first, false))?;
+        assert!(
+            a.bytes_in_reassembly_queues() <= limit,
+            "after chunk {i}: {} bytes queued, limit {limit}",
+            a.bytes_in_reassembly_queues()
+        );
+    }
+
+    assert_eq!(limit, a.bytes_in_reassembly_queues());
+    assert_eq!(0, a.get_my_receiver_window_credit());
+    Ok(())
+}
+
+/// Chunks filling a gap below the highest TSN received are subject to the same headroom.
+#[test]
+fn test_full_buffer_gap_fill_headroom_is_one_message() -> Result<()> {
+    let mut a = full_buffer_association();
+    let first = a.peer_last_tsn.wrapping_add(1);
+    let limit = (FULL_BUFFER_RECV_BUFFER + FULL_BUFFER_MAX_MESSAGE) as usize;
+    let span = 4 * limit / FULL_BUFFER_CHUNK;
+
+    // `first` never arrives, so everything after it sits behind a gap.
+    a.handle_data(&ordered_fragment(
+        first.wrapping_add(span as u32 + 1),
+        false,
+        false,
+    ))?;
+    for i in 1..=span {
+        a.handle_data(&ordered_fragment(
+            first.wrapping_add(i as u32),
+            false,
+            false,
+        ))?;
+        assert!(
+            a.bytes_in_reassembly_queues() <= limit,
+            "after chunk {i}: {} bytes queued, limit {limit}",
+            a.bytes_in_reassembly_queues()
+        );
+    }
+
+    assert_eq!(limit, a.bytes_in_reassembly_queues());
+    Ok(())
+}
+
+#[test]
+fn shutdown_acks_received_cumulative_tsn_from_peer() -> Result<()> {
+    let mut a = timed_test_association();
+    a.peer_last_tsn = 99;
+    a.cumulative_tsn_ack_point = 5000;
+    a.will_send_shutdown = true;
+
+    let (raw, ok) = a.gather_outbound_shutdown_packets(vec![], Instant::now());
+    assert!(ok);
+    assert_eq!(1, raw.len());
+
+    let pkt = Packet::unmarshal(&raw[0])?;
+    let shutdown = pkt.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkShutdown>()
+        .expect("a SHUTDOWN chunk");
+
+    assert_eq!(99, shutdown.cumulative_tsn_ack);
+    Ok(())
+}
+
 #[path = "message_selection_test.rs"]
 mod message_selection_test;
+
+#[path = "duplicate_report_test.rs"]
+mod duplicate_report_test;
+
+#[path = "stream_scheduler_test.rs"]
+mod stream_scheduler_test;
+
+#[path = "transmit_reset_test.rs"]
+mod transmit_reset_test;
+
+/// DATA that is `ahead` of what was received in sequence.
+fn data_ahead(a: &Association, ahead: u32, stream_identifier: StreamId) -> ChunkPayloadData {
+    ChunkPayloadData {
+        tsn: a.peer_last_tsn.wrapping_add(ahead),
+        stream_identifier,
+        beginning_fragment: true,
+        ending_fragment: true,
+        user_data: Bytes::from_static(b"data"),
+        ..Default::default()
+    }
+}
+
+/// How long a FORWARD-TSN takes must not depend on how far it goes.
+#[test]
+fn test_forward_tsn_far_ahead_takes_no_time() -> Result<()> {
+    for initial in [0, 1, u32::MAX - 1, u32::MAX] {
+        for ahead in [1, MAX_TSN_AHEAD, MAX_TSN_AHEAD + 1, (1 << 31) - 1] {
+            let mut a = create_association(TransportConfig::default());
+            a.use_forward_tsn = true;
+            a.peer_last_tsn = initial;
+
+            // Some of it has been received, both before and after.
+            for received in [2, 5, 100] {
+                a.handle_data(&data_ahead(&a, received, 1))?;
+            }
+            let target = initial.wrapping_add(ahead);
+            let start = Instant::now();
+            for _ in 0..3 {
+                a.handle_forward_tsn(&ChunkForwardTsn {
+                    new_cumulative_tsn: target,
+                    streams: vec![],
+                })?;
+            }
+            assert!(start.elapsed() < Duration::from_secs(1));
+            let (expected, left) = if ahead == 1 {
+                (initial.wrapping_add(2), 2)
+            } else {
+                (target, 0)
+            };
+            assert_eq!(a.peer_last_tsn, expected, "{initial} + {ahead}");
+            assert_eq!(a.payload_queue.len(), left, "{initial} + {ahead}");
+
+            // It goes on from there.
+            let next = data_ahead(&a, 1, 1);
+            a.handle_data(&next)?;
+            assert_eq!(a.peer_last_tsn, expected.wrapping_add(1));
+        }
+    }
+    Ok(())
+}
+
+/// One that isn't ahead doesn't change anything.
+#[test]
+fn test_forward_tsn_that_is_not_ahead_is_ignored() -> Result<()> {
+    for behind in [0, 1, 1000, (1 << 31) - 1, 1 << 31] {
+        let mut a = create_association(TransportConfig::default());
+        a.use_forward_tsn = true;
+        a.handle_data(&data_ahead(&a, 2, 1))?;
+        let before = a.peer_last_tsn;
+        a.handle_forward_tsn(&ChunkForwardTsn {
+            new_cumulative_tsn: before.wrapping_sub(behind),
+            streams: vec![],
+        })?;
+        assert_eq!(a.peer_last_tsn, before, "{behind}");
+        assert_eq!(a.payload_queue.len(), 1, "{behind}");
+    }
+    Ok(())
+}
+
+/// A stream is only forwarded once, to the largest of its sequence numbers.
+#[test]
+fn test_forward_tsn_repeating_a_stream() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    a.use_forward_tsn = true;
+    for i in 0..20_000 {
+        let mut d = data_ahead(&a, 1, 1);
+        d.stream_sequence_number = i;
+        a.handle_data(&d)?;
+    }
+    let start = Instant::now();
+    a.handle_forward_tsn(&ChunkForwardTsn {
+        new_cumulative_tsn: a.peer_last_tsn.wrapping_add(1),
+        streams: (0..20_000)
+            .map(|i| ChunkForwardTsnStream {
+                identifier: 1 + i % 2,
+                sequence: if i == 777 - 1 {
+                    20_005
+                } else {
+                    19_000 + i / 2 % 500
+                },
+            })
+            .collect(),
+    })?;
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(a.streams[&1].reassembly_queue.next_ssn, 20_006);
+    Ok(())
+}
+
+/// DATA is only kept as far ahead as a SACK can acknowledge it.
+#[test]
+fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+    for initial in [0, 1000, u32::MAX - 10, u32::MAX] {
+        let mut a = create_association(TransportConfig::default());
+        a.peer_last_tsn = initial;
+        for ahead in [MAX_TSN_AHEAD + 1, 100_000, (1 << 31) - 1] {
+            let d = data_ahead(&a, ahead, 1);
+            a.handle_data(&d)?;
+            assert!(a.payload_queue.is_empty(), "{initial} + {ahead}");
+            assert!(a.streams.is_empty(), "{initial} + {ahead}");
+        }
+        // It isn't a duplicate, and the sender learns what is missing.
+        assert!(a.payload_queue.pop_duplicates().is_empty());
+        assert!(a.immediate_ack_triggered);
+
+        // Exactly 2^31 away is neither ahead nor behind: not kept either, and named a duplicate.
+        let d = data_ahead(&a, 1 << 31, 1);
+        a.handle_data(&d)?;
+        assert!(a.payload_queue.is_empty(), "{initial} + 2^31");
+        assert!(a.streams.is_empty(), "{initial} + 2^31");
+        assert_eq!(
+            a.payload_queue.pop_duplicates(),
+            [d.tsn],
+            "{initial} + 2^31"
+        );
+
+        for ahead in [MAX_TSN_AHEAD, MAX_TSN_AHEAD - 1, 2] {
+            let d = data_ahead(&a, ahead, 1);
+            a.handle_data(&d)?;
+        }
+        let blocks: Vec<_> = a
+            .create_selective_ack_chunk()
+            .gap_ack_blocks
+            .iter()
+            .map(|block| (block.start, block.end))
+            .collect();
+        assert_eq!(blocks, [(2, 2), (u16::MAX - 1, u16::MAX)], "{initial}");
+
+        // What is behind is a duplicate, as ever.
+        for behind in [0, 1, 100_000] {
+            let tsn = initial.wrapping_sub(behind);
+            let d = data_ahead(&a, 0u32.wrapping_sub(behind), 1);
+            a.handle_data(&d)?;
+            assert_eq!(a.payload_queue.pop_duplicates(), [tsn]);
+        }
+    }
+    Ok(())
+}
+
+/// Only the streams that were agreed on can be used. What is sent on others is acknowledged, as
+/// repeating it would not help, but neither delivered nor kept.
+#[test]
+fn test_data_of_other_streams_is_discarded() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    a.my_max_num_inbound_streams = 16;
+    for stream in [16, 17, 1000, u16::MAX] {
+        let d = data_ahead(&a, 1, stream);
+        a.handle_data(&d)?;
+        assert_eq!(a.peer_last_tsn, d.tsn, "stream {stream}");
+    }
+    // out of sequence
+    let d = data_ahead(&a, 2, 16);
+    a.handle_data(&d)?;
+    assert_eq!(a.payload_queue.get_num_bytes(), 0);
+    assert_eq!(a.payload_queue.len(), 1);
+
+    assert!(a.streams.is_empty());
+    assert!(a.poll().is_none());
+
+    for stream in [0, 15] {
+        let d = data_ahead(&a, 1, stream);
+        a.handle_data(&d)?;
+        assert!(a.streams.contains_key(&stream));
+    }
+    Ok(())
+}
+
+/// The peer may use as many streams as it was told, however few it takes itself.
+#[test]
+fn test_streams_are_limited_by_direction() -> Result<()> {
+    let init = ChunkInit {
+        initial_tsn: 1000,
+        num_outbound_streams: 300,
+        num_inbound_streams: 2,
+        initiate_tag: 5678,
+        advertised_receiver_window_credit: 512 * 1024,
+        ..Default::default()
+    };
+    let mut a = create_association(TransportConfig::default().with_max_num_inbound_streams(200));
+    a.set_state(AssociationState::Closed);
+    let replies = a.handle_init(&Packet::default(), &init)?;
+    let init_ack = replies[0].chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkInit>()
+        .expect("an INIT ACK");
+    assert_eq!(
+        (200, 2),
+        (init_ack.num_inbound_streams, init_ack.num_outbound_streams)
+    );
+
+    a.set_state(AssociationState::Established);
+    for (stream, accepted) in [(2, true), (199, true), (200, false), (299, false)] {
+        let d = data_ahead(&a, 1, stream);
+        a.handle_data(&d)?;
+        assert_eq!(a.streams.contains_key(&stream), accepted, "stream {stream}");
+    }
+    Ok(())
+}
+
+/// DATA without any user data doesn't take up the receiver window, so any amount of it was kept.
+#[test]
+fn test_data_without_user_data_is_discarded() -> Result<()> {
+    for unordered in [false, true] {
+        for ending_fragment in [false, true] {
+            let mut a = create_association(TransportConfig::default());
+            for _ in 0..1000 {
+                let mut d = data_ahead(&a, 1, 1);
+                d.user_data = Bytes::new();
+                d.unordered = unordered;
+                d.ending_fragment = ending_fragment;
+                a.handle_data(&d)?;
+                assert_eq!(a.peer_last_tsn, d.tsn);
+            }
+            assert!(a.streams.is_empty());
+            assert!(a.poll().is_none());
+        }
+    }
+    Ok(())
+}
+
+/// Messages are reassembled across the end of the TSN space.
+#[test]
+fn test_reassembly_across_tsn_wraparound() -> Result<()> {
+    for unordered in [false, true] {
+        let mut a = create_association(TransportConfig::default());
+        a.peer_last_tsn = u32::MAX - 2;
+        let fragment = |a: &Association, ahead| {
+            let mut d = data_ahead(a, ahead, 1);
+            d.unordered = unordered;
+            d.beginning_fragment = ahead == 1;
+            d.ending_fragment = ahead == 4;
+            d
+        };
+        let fragments: Vec<_> = (1..=4).map(|ahead| fragment(&a, ahead)).collect();
+        for i in [3, 0, 2, 1] {
+            a.handle_data(&fragments[i])?;
+        }
+        assert_eq!(a.peer_last_tsn, 1);
+        let message = a.stream(1)?.read()?.expect("a message");
+        assert_eq!(message.len(), 4 * b"data".len());
+    }
+    Ok(())
+}
+
+/// TSNs wrap (RFC 4960 §1.6). A peer whose initial TSN is 0 leaves `peer_last_tsn` at u32::MAX,
+/// and advancing the cumulative TSN past it used to overflow and panic on the first DATA.
+#[test]
+fn test_handle_data_across_the_tsn_wrap() -> Result<()> {
+    let mut a = create_association(TransportConfig::default());
+    a.peer_last_tsn = u32::MAX - 1;
+    for tsn in [u32::MAX, 0, 1] {
+        let d = ChunkPayloadData {
+            tsn,
+            stream_identifier: 0,
+            stream_sequence_number: tsn.wrapping_add(1) as u16,
+            beginning_fragment: true,
+            ending_fragment: true,
+            user_data: Bytes::from_static(b"x"),
+            ..Default::default()
+        };
+        a.handle_data(&d)?;
+    }
+    assert_eq!(a.peer_last_tsn, 1);
+    Ok(())
+}

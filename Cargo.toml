@@ -70,10 +70,13 @@ opt-level = 3
 [profile.dev.package.crc32fast]
 opt-level = 3
 
-# rtc-dtls carries the handshake's retransmission fix and rtc-srtp the in-place RTP encryption,
-# both with code-scanning fixes, rtc-sctp the Selkies SCTP fixes, and rtc-ice and rtc-turn STUN
-# transaction ids drawn from the crypto provider, until they land upstream
-# (crates/selkies-rtc/vendor/*/*-selkies.patch).
+# rtc-dtls carries the SRTP profile chosen by the server's order and rtc-srtp the in-place RTP
+# encryption, both with code-scanning fixes, rtc-sctp the Selkies SCTP fixes, and rtc-ice and
+# rtc-turn STUN transaction ids drawn from the crypto provider, until they land upstream
+# (crates/selkies-rtc/vendor/*/*-selkies.patch). Where 0.21.2 changed what it fixes, rtc-sctp keeps
+# Selkies' behaviour on purpose: an ERROR chunk still ends an association being established, a TSN
+# exactly 2^31 away is a duplicate, and the inconsistent-state errors of a stream reset end the
+# association rather than being tolerated as chunk errors.
 [patch.crates-io]
 rtc-dtls = { path = "crates/selkies-rtc/vendor/rtc-dtls" }
 rtc-ice = { path = "crates/selkies-rtc/vendor/rtc-ice" }

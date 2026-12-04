@@ -2279,6 +2279,88 @@ fn test_role_conflict_both_controlling_larger_tiebreaker_stays() -> Result<()> {
     Ok(())
 }
 
+/// A controlling agent must answer a Binding request that carries USE-CANDIDATE but no
+/// ICE-CONTROLLING, and ignore the USE-CANDIDATE (RFC 8445 7.3.1.5). Peers that always act as
+/// controlling send checks in this shape.
+#[test]
+fn test_controlling_agent_answers_use_candidate_without_ice_controlling() -> Result<()> {
+    let config = AgentConfig {
+        is_controlling: true,
+        ..Default::default()
+    };
+    let mut agent = Agent::new(Instant::now(), Arc::new(config), test_crypto_provider())?;
+
+    let host_config = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "192.168.0.2".to_owned(),
+            port: 7777,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    agent.add_local_candidate(host_config.new_candidate_host()?)?;
+    let local_index = 0;
+
+    let remote_addr = SocketAddr::from_str("172.17.0.3:9999")?;
+    let remote_host_config = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "172.17.0.3".to_owned(),
+            port: 9999,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    agent.add_remote_candidate(remote_host_config.new_candidate_host()?)?;
+
+    agent.ufrag_pwd.remote_credentials = Some(Credentials {
+        ufrag: "remote_ufrag".to_string(),
+        pwd: "remote_pwd".to_string(),
+    });
+
+    let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
+    let local_pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+
+    // USE-CANDIDATE without ICE-CONTROLLING.
+    let mut msg = Message::new();
+    msg.build(&[
+        Box::new(BINDING_REQUEST),
+        Box::new(TransactionId::new()),
+        Box::new(Username::new(ATTR_USERNAME, username)),
+        Box::new(UseCandidateAttr::new()),
+        Box::new(PriorityAttr(1000)),
+        Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+            local_pwd,
+            test_crypto_provider().crypto(),
+        )),
+        Box::new(FINGERPRINT),
+    ])?;
+    let request_id = msg.transaction_id;
+
+    agent.write_outs.clear();
+    agent.handle_inbound(Instant::now(), &mut msg, local_index, remote_addr)?;
+
+    let transmit = agent
+        .write_outs
+        .pop_front()
+        .expect("controlling agent must answer the check");
+    let mut response = Message::new();
+    response.unmarshal_binary(&transmit.message)?;
+    assert_eq!(response.typ, BINDING_SUCCESS);
+    assert_eq!(response.transaction_id, request_id);
+
+    // USE-CANDIDATE is ignored: no role switch and no nomination.
+    assert!(agent.is_controlling);
+    assert!(agent.nominated_pair.is_none());
+    assert!(agent.get_selected_pair().is_none());
+
+    agent.close()?;
+    Ok(())
+}
+
 /// Test role conflict when both agents are controlled
 /// RFC 8445 Section 7.3.1.1 - Agent with larger tiebreaker should switch to controlling
 #[test]
@@ -3384,6 +3466,582 @@ fn test_stats_snapshot_reports_the_callers_instant_throughout() -> Result<()> {
     // passed between the two calls.
     assert_eq!(a.get_candidate_pairs_stats(t(900))[0].timestamp, t(900));
 
+    Ok(())
+}
+
+/// RFC 8445 §7.3.1.4: when the controlling agent receives a Binding request on a pair it had
+/// already marked Failed, it must answer and also send a triggered check on that pair, so a
+/// path that opened late (e.g. after a NAT binding appeared) is checked again.
+#[test]
+fn test_controlling_rechecks_failed_pair_on_inbound_binding_request() -> Result<()> {
+    use crate::attributes::control::AttrControlled;
+
+    let now = Instant::now();
+    let config = AgentConfig {
+        is_controlling: true,
+        ..Default::default()
+    };
+    let mut a = Agent::new(now, Arc::new(config), test_crypto_provider())?;
+
+    let local_candidate = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "192.168.0.2".to_owned(),
+            port: 7777,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    a.add_local_candidate(local_candidate)?;
+
+    let remote_addr = SocketAddr::from_str("172.17.0.3:9999")?;
+    let remote_candidate = CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: "172.17.0.3".to_owned(),
+            port: 9999,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()?;
+    a.add_remote_candidate(remote_candidate)?;
+
+    a.ufrag_pwd.remote_credentials = Some(Credentials {
+        ufrag: "remote_ufrag".to_string(),
+        pwd: "remote_pwd".to_string(),
+    });
+
+    assert_eq!(a.candidate_pairs.len(), 1);
+    // The pair exhausted its retransmission budget and was failed by ping_all_candidates.
+    a.candidate_pairs[0].state = CandidatePairState::Failed;
+    a.candidate_pairs[0].binding_request_count = a.max_binding_requests + 1;
+    a.write_outs.clear();
+    a.pending_binding_requests.clear();
+
+    let username = a.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
+    let local_pwd = a.ufrag_pwd.local_credentials.pwd.clone();
+    let mut msg = Message::new();
+    msg.build(&[
+        Box::new(BINDING_REQUEST),
+        Box::new(TransactionId::new()),
+        Box::new(Username::new(ATTR_USERNAME, username)),
+        Box::new(AttrControlled(1)),
+        Box::new(PriorityAttr(1000)),
+        Box::new(MessageIntegrity::new_short_term_integrity_with_provider(
+            local_pwd,
+            test_crypto_provider().crypto(),
+        )),
+        Box::new(FINGERPRINT),
+    ])?;
+
+    a.handle_binding_request(now, &msg, 0, 0);
+
+    assert_eq!(
+        a.candidate_pairs[0].state,
+        CandidatePairState::InProgress,
+        "a Binding request on a Failed pair must move it back to InProgress"
+    );
+    assert_eq!(a.candidate_pairs[0].binding_request_count, 0);
+    assert_eq!(
+        a.pending_binding_requests.len(),
+        1,
+        "a triggered check should be pending"
+    );
+    assert_eq!(a.pending_binding_requests[0].destination, remote_addr);
+
+    assert_eq!(
+        a.write_outs.len(),
+        2,
+        "expected a success response and a check"
+    );
+    let mut types = vec![];
+    for out in &a.write_outs {
+        assert_eq!(out.transport.peer_addr, remote_addr);
+        let mut m = Message::new();
+        m.raw = out.message.to_vec();
+        m.decode()?;
+        types.push(m.typ);
+    }
+    assert_eq!(types, vec![BINDING_SUCCESS, BINDING_REQUEST]);
+
+    // The next tick must keep checking the pair rather than failing it again at once.
+    a.ping_all_candidates(now);
+    assert_eq!(a.candidate_pairs[0].state, CandidatePairState::InProgress);
+
+    a.close()?;
+    Ok(())
+}
+
+// --- What an unauthenticated sender may and may not do to the agent (GHSA-g7fj-2gcr-6rrv) ---
+
+const PEER: &str = "172.17.0.3:9999";
+const LOCAL: &str = "192.168.0.2:7777";
+
+fn host_candidate(address: &str, port: u16) -> Result<Candidate> {
+    CandidateHostConfig {
+        base_config: CandidateConfig {
+            network: "udp".to_owned(),
+            address: address.to_owned(),
+            port,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .new_candidate_host()
+}
+
+/// An agent with one local candidate (`LOCAL`), one remote candidate (`PEER`) and credentials.
+fn agent_with_peer(now: Instant, is_controlling: bool) -> Result<Agent> {
+    let mut agent = Agent::new(
+        now,
+        Arc::new(AgentConfig {
+            is_controlling,
+            multicast_dns_mode: crate::mdns::MulticastDnsMode::QueryOnly,
+            ..Default::default()
+        }),
+        test_crypto_provider(),
+    )?;
+    agent.add_local_candidate(host_candidate("192.168.0.2", 7777)?)?;
+    agent.add_remote_candidate(host_candidate("172.17.0.3", 9999)?)?;
+    agent.ufrag_pwd.remote_credentials = Some(Credentials {
+        ufrag: "remote_ufrag".to_string(),
+        pwd: "remote_pwd".to_string(),
+    });
+    Ok(agent)
+}
+
+/// A MESSAGE-INTEGRITY under `pwd`.
+struct Signed(String);
+
+impl Setter for Signed {
+    fn add_to(&self, m: &mut Message) -> Result<()> {
+        let provider = test_crypto_provider();
+        MessageIntegrity::new_short_term_integrity_with_provider(self.0.clone(), provider.crypto())
+            .add_to(m)
+    }
+}
+
+fn signed(pwd: &str) -> Signed {
+    Signed(pwd.to_owned())
+}
+
+/// A Binding request to `agent`, signed with `pwd`, with `extra` ahead of the integrity.
+fn request_to(agent: &Agent, pwd: &str, extra: Box<dyn Setter>) -> Result<Message> {
+    let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
+    let mut msg = Message::new();
+    msg.build(&[
+        Box::new(BINDING_REQUEST),
+        Box::new(TransactionId::new()),
+        Box::new(Username::new(ATTR_USERNAME, username)),
+        extra,
+        Box::new(PriorityAttr(1000)),
+        Box::new(signed(pwd)),
+        Box::new(FINGERPRINT),
+    ])?;
+    Ok(msg)
+}
+
+fn datagram(now: Instant, local: &str, peer: &str, bytes: &[u8]) -> TaggedBytesMut {
+    TaggedBytesMut {
+        now,
+        transport: TransportContext {
+            local_addr: local.parse().unwrap(),
+            peer_addr: peer.parse().unwrap(),
+            ecn: None,
+            transport_protocol: TransportProtocol::UDP,
+        },
+        message: BytesMut::from(bytes),
+    }
+}
+
+/// A forged request with a winning tiebreaker must not change the role or be answered with a 487:
+/// the sender does not know the password.
+#[test]
+fn test_role_conflict_needs_message_integrity() -> Result<()> {
+    use crate::attributes::control::AttrControlled;
+
+    for is_controlling in [true, false] {
+        let now = Instant::now();
+        let mut agent = agent_with_peer(now, is_controlling)?;
+        agent.tie_breaker = 100;
+        let conflict = || -> Box<dyn Setter> {
+            if is_controlling {
+                Box::new(AttrControlling(u64::MAX))
+            } else {
+                Box::new(AttrControlled(0))
+            }
+        };
+
+        // Signed with the wrong password.
+        let mut forged = request_to(&agent, "wrong", conflict())?;
+        assert!(
+            agent
+                .handle_inbound(now, &mut forged, 0, PEER.parse().unwrap())
+                .is_err()
+        );
+        // Not signed at all.
+        let mut unsigned = Message::new();
+        unsigned.build(&[
+            Box::new(BINDING_REQUEST),
+            Box::new(TransactionId::new()),
+            conflict(),
+        ])?;
+        assert!(
+            agent
+                .handle_inbound(now, &mut unsigned, 0, PEER.parse().unwrap())
+                .is_err()
+        );
+
+        assert_eq!(agent.is_controlling, is_controlling, "the role was flipped");
+        assert!(agent.write_outs.is_empty(), "a forged request was answered");
+        assert!(agent.poll_event().is_none());
+
+        // The same request, properly signed, is a real conflict.
+        let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+        let mut genuine = request_to(&agent, &pwd, conflict())?;
+        agent.handle_inbound(now, &mut genuine, 0, PEER.parse().unwrap())?;
+        assert_eq!(agent.is_controlling, !is_controlling);
+    }
+    Ok(())
+}
+
+/// Attributes after MESSAGE-INTEGRITY are not covered by it, and RFC 8489 §14.5 has them ignored.
+/// Otherwise anyone who saw one genuine check could replay it with a role conflict, or a
+/// nomination, appended.
+#[test]
+fn test_attributes_after_message_integrity_are_ignored() -> Result<()> {
+    let now = Instant::now();
+
+    let mut agent = agent_with_peer(now, true)?;
+    agent.tie_breaker = 100;
+    let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+    let controlled = || Box::new(crate::attributes::control::AttrControlled(5));
+    let mut msg = request_to(&agent, &pwd, controlled())?;
+    AttrControlling(u64::MAX).add_to(&mut msg)?;
+    let _ = agent.handle_inbound(now, &mut msg, 0, PEER.parse().unwrap());
+    assert!(
+        agent.is_controlling,
+        "an appended attribute flipped the role"
+    );
+
+    // Controlled, on a pair that is already valid: USE-CANDIDATE would select it.
+    let mut agent = agent_with_peer(now, false)?;
+    agent.candidate_pairs[0].state = CandidatePairState::Succeeded;
+    let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+    let mut msg = request_to(&agent, &pwd, Box::new(AttrControlling(5)))?;
+    UseCandidateAttr::new().add_to(&mut msg)?;
+    agent.handle_inbound(now, &mut msg, 0, PEER.parse().unwrap())?;
+    assert!(
+        agent.get_selected_pair().is_none(),
+        "an appended USE-CANDIDATE nominated the pair"
+    );
+
+    // Ahead of the integrity it does nominate.
+    let username = agent.ufrag_pwd.local_credentials.ufrag.clone() + ":remote_ufrag";
+    let mut msg = Message::new();
+    msg.build(&[
+        Box::new(BINDING_REQUEST),
+        Box::new(TransactionId::new()),
+        Box::new(Username::new(ATTR_USERNAME, username)),
+        Box::new(AttrControlling(5)),
+        Box::new(UseCandidateAttr::new()),
+        Box::new(signed(&pwd)),
+        Box::new(FINGERPRINT),
+    ])?;
+    agent.handle_inbound(now, &mut msg, 0, PEER.parse().unwrap())?;
+    assert!(agent.get_selected_pair().is_some());
+    Ok(())
+}
+
+/// Datagrams that anyone able to spoof the peer's address can send must not keep the connection
+/// alive after the peer has gone (RFC 7675).
+#[test]
+fn test_unauthenticated_traffic_does_not_refresh_consent() -> Result<()> {
+    let start = Instant::now();
+    let step = Duration::from_secs(1);
+
+    // `feed` is called once a second with the agent; returns the state a minute later.
+    let run = |feed: &dyn Fn(&mut Agent, Instant)| -> Result<ConnectionState> {
+        let mut agent = agent_with_peer(start, true)?;
+        agent.set_selected_pair(Some(start), Some(0));
+        let mut now = start;
+        for _ in 0..60 {
+            now += step;
+            feed(&mut agent, now);
+            agent.handle_timeout(now)?;
+            agent.write_outs.clear();
+            if agent.state() == ConnectionState::Failed {
+                break;
+            }
+        }
+        Ok(agent.state())
+    };
+
+    let silent = run(&|_, _| {})?;
+    assert_eq!(silent, ConnectionState::Failed);
+
+    let non_stun = run(&|agent, now| {
+        let _ = agent.handle_read(datagram(now, LOCAL, PEER, &[0xFF; 32]));
+        let transport = datagram(now, LOCAL, PEER, &[]).transport;
+        agent.is_valid_non_stun_traffic(now, transport);
+    })?;
+    assert_eq!(non_stun, ConnectionState::Failed, "non-STUN datagrams");
+
+    let indication = run(&|agent, now| {
+        let mut msg = Message::new();
+        msg.build(&[
+            Box::new(MessageType::new(METHOD_BINDING, CLASS_INDICATION)),
+            Box::new(TransactionId::new()),
+        ])
+        .unwrap();
+        let _ = agent.handle_read(datagram(now, LOCAL, PEER, &msg.raw));
+    })?;
+    assert_eq!(indication, ConnectionState::Failed, "Binding indications");
+
+    let forged = run(&|agent, now| {
+        let msg = request_to(agent, "wrong", Box::new(AttrControlling(1))).unwrap();
+        let _ = agent.handle_read(datagram(now, LOCAL, PEER, &msg.raw));
+    })?;
+    assert_eq!(forged, ConnectionState::Failed, "forged requests");
+
+    // A genuine response, replayed: signed, but not to any request we have outstanding.
+    let mut replayed = Message::new();
+    replayed.build(&[
+        Box::new(BINDING_SUCCESS),
+        Box::new(TransactionId::new()),
+        Box::new(signed("remote_pwd")),
+        Box::new(FINGERPRINT),
+    ])?;
+    let replay = run(&|agent, now| {
+        let _ = agent.handle_read(datagram(now, LOCAL, PEER, &replayed.raw));
+    })?;
+    assert_eq!(replay, ConnectionState::Failed, "replayed responses");
+
+    // What does keep it alive: the peer's own checks...
+    let requests = run(&|agent, now| {
+        let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+        let msg = request_to(
+            agent,
+            &pwd,
+            Box::new(crate::attributes::control::AttrControlled(1)),
+        )
+        .unwrap();
+        agent
+            .handle_read(datagram(now, LOCAL, PEER, &msg.raw))
+            .unwrap();
+    })?;
+    assert_eq!(requests, ConnectionState::Connected);
+
+    // ...and its answers to ours.
+    let responses = run(&|agent, now| {
+        agent.check_keepalive(now);
+        for pending in agent.pending_binding_requests.clone() {
+            let mut msg = Message::new();
+            msg.build(&[
+                Box::new(BINDING_SUCCESS),
+                Box::new(pending.transaction_id),
+                Box::new(signed("remote_pwd")),
+                Box::new(FINGERPRINT),
+            ])
+            .unwrap();
+            agent
+                .handle_read(datagram(now, LOCAL, PEER, &msg.raw))
+                .unwrap();
+        }
+    })?;
+    assert_eq!(responses, ConnectionState::Connected);
+    Ok(())
+}
+
+/// Media is accepted from an address that has completed an authenticated STUN exchange, whether or
+/// not it belongs to the selected pair, and from nowhere else.
+#[test]
+fn test_non_stun_traffic_needs_an_authenticated_source() -> Result<()> {
+    let now = Instant::now();
+    let mut agent = agent_with_peer(now, false)?;
+    let accepts = |agent: &mut Agent, peer: &str| {
+        let transport = datagram(now, LOCAL, peer, &[]).transport;
+        agent.is_valid_non_stun_traffic(now, transport)
+    };
+
+    // Signaled, but has not proved itself.
+    assert!(!accepts(&mut agent, PEER));
+    let rebound = "203.0.113.7:4242";
+    assert!(!accepts(&mut agent, rebound));
+
+    let forged = request_to(&agent, "wrong", Box::new(AttrControlling(1)))?;
+    let _ = agent.handle_read(datagram(now, LOCAL, PEER, &forged.raw));
+    assert!(!accepts(&mut agent, PEER));
+
+    let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+    let genuine = request_to(&agent, &pwd, Box::new(AttrControlling(1)))?;
+    agent.handle_read(datagram(now, LOCAL, PEER, &genuine.raw))?;
+    assert!(accepts(&mut agent, PEER));
+    assert!(!accepts(&mut agent, rebound));
+
+    // The peer's NAT rebinds: its next check comes from a new address, and so does its media.
+    let genuine = request_to(&agent, &pwd, Box::new(AttrControlling(1)))?;
+    agent.handle_read(datagram(now, LOCAL, rebound, &genuine.raw))?;
+    assert!(accepts(&mut agent, rebound));
+    // Only that address, not its neighbours.
+    assert!(!accepts(&mut agent, "203.0.113.7:4243"));
+
+    // An ICE restart starts over.
+    agent.apply_restart(now, true)?;
+    assert!(!accepts(&mut agent, PEER));
+    Ok(())
+}
+
+const MDNS_NAME: &str = "61b445d2-6503-41ac-96ce-ee3edac00e9f.local";
+
+fn mdns_candidate(name: &str, port: u16) -> Result<Candidate> {
+    unmarshal_candidate(&format!(
+        "1114572465 1 udp 2113939711 {name} {port} typ host"
+    ))
+}
+
+/// The mDNS answer another agent would give for `MDNS_NAME`.
+fn mdns_answer() -> Result<BytesMut> {
+    let mut server = Mdns::new(
+        Instant::now(),
+        mdns::MdnsConfig::default()
+            .with_local_names(vec![MDNS_NAME.to_owned()])
+            .with_local_ip("10.0.0.66".parse().unwrap()),
+    );
+    let mut client = Mdns::new(Instant::now(), mdns::MdnsConfig::default());
+    client.query_now(Instant::now(), MDNS_NAME);
+    let mut query = client.poll_write().expect("a query");
+    query.transport.peer_addr = "10.0.0.1:5353".parse().unwrap();
+    server.handle_read(query)?;
+    Ok(server.poll_write().expect("an answer").message)
+}
+
+/// Anyone can send from port 5353. Only what arrives on the mDNS socket is mDNS.
+#[test]
+fn test_mdns_answer_is_taken_only_from_the_mdns_socket() -> Result<()> {
+    let now = Instant::now();
+    let answer = mdns_answer()?;
+    let attacker = "203.0.113.66:5353";
+
+    let mut agent = agent_with_peer(now, true)?;
+    agent.add_remote_candidate(mdns_candidate(MDNS_NAME, 61163)?)?;
+    agent.handle_timeout(now)?;
+
+    let _ = agent.handle_read(datagram(now, LOCAL, attacker, &answer));
+    assert_eq!(
+        agent.get_remote_candidates().len(),
+        1,
+        "an answer on an ICE socket resolved the query"
+    );
+    assert_eq!(agent.mdns_queries.len(), 1);
+
+    agent.handle_read(datagram(now, "0.0.0.0:5353", "10.0.0.66:5353", &answer))?;
+    assert_eq!(agent.get_remote_candidates().len(), 2);
+    assert!(agent.mdns_queries.is_empty());
+
+    // A peer that happens to use port 5353 is still an ICE peer.
+    let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+    let check = request_to(
+        &agent,
+        &pwd,
+        Box::new(crate::attributes::control::AttrControlled(1)),
+    )?;
+    agent.handle_read(datagram(now, LOCAL, "10.0.0.9:5353", &check.raw))?;
+    assert!(
+        agent
+            .find_remote_candidate("10.0.0.9:5353".parse().unwrap())
+            .is_some()
+    );
+    Ok(())
+}
+
+/// Every remote candidate is paired with every local one, so their number is bounded however they
+/// arrive: signaled, peer-reflexive, or resolved from mDNS.
+#[test]
+fn test_remote_candidates_are_capped() -> Result<()> {
+    let now = Instant::now();
+    let mut agent = agent_with_peer(now, true)?;
+    agent.add_remote_candidate(mdns_candidate(MDNS_NAME, 61163)?)?;
+    agent.handle_timeout(now)?;
+
+    for port in 1..=2 * MAX_REMOTE_CANDIDATES as u16 {
+        agent.add_remote_candidate(host_candidate("10.1.0.1", port)?)?;
+    }
+    assert_eq!(agent.get_remote_candidates().len(), MAX_REMOTE_CANDIDATES);
+    assert_eq!(agent.candidate_pairs.len(), MAX_REMOTE_CANDIDATES);
+
+    let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+    for port in 1..=10 {
+        let check = request_to(
+            &agent,
+            &pwd,
+            Box::new(crate::attributes::control::AttrControlled(1)),
+        )?;
+        let _ = agent.handle_read(datagram(
+            now,
+            LOCAL,
+            &format!("10.2.0.1:{port}"),
+            &check.raw,
+        ));
+    }
+    let answer = mdns_answer()?;
+    agent.handle_read(datagram(now, "0.0.0.0:5353", "10.0.0.66:5353", &answer))?;
+    assert_eq!(agent.get_remote_candidates().len(), MAX_REMOTE_CANDIDATES);
+    assert_eq!(agent.candidate_pairs.len(), MAX_REMOTE_CANDIDATES);
+
+    // Known candidates keep working, and a restart makes room again.
+    let check = request_to(
+        &agent,
+        &pwd,
+        Box::new(crate::attributes::control::AttrControlled(1)),
+    )?;
+    agent.handle_read(datagram(now, LOCAL, PEER, &check.raw))?;
+    agent.apply_restart(now, true)?;
+    assert!(agent.add_remote_candidate(host_candidate("10.3.0.1", 1)?)?);
+    Ok(())
+}
+
+/// A `.local` name that never resolves is queried for as long as it is held, so their number is
+/// bounded too. Queries do not time out by default, so the bound must not be used up by the same
+/// candidate signaled again on each renegotiation, nor by names from before an ICE restart.
+#[test]
+fn test_pending_mdns_queries_are_capped() -> Result<()> {
+    let now = Instant::now();
+    let name = |i: usize| format!("61b445d2-6503-41ac-96ce-{i:012}.local");
+    let mut agent = agent_with_peer(now, true)?;
+
+    for _ in 0..2 * MAX_PENDING_MDNS_QUERIES {
+        agent.add_remote_candidate(mdns_candidate(&name(0), 1000)?)?;
+    }
+    assert_eq!(agent.mdns_queries.len(), 1, "one query per candidate");
+
+    for i in 0..2 * MAX_PENDING_MDNS_QUERIES {
+        agent.add_remote_candidate(mdns_candidate(&name(i), 1000)?)?;
+    }
+    assert_eq!(agent.mdns_queries.len(), MAX_PENDING_MDNS_QUERIES);
+    let pending = |agent: &Agent| agent.mdns.as_ref().unwrap().pending_query_count();
+    assert_eq!(pending(&agent), MAX_PENDING_MDNS_QUERIES);
+
+    agent.handle_timeout(now)?;
+    agent.apply_restart(now, true)?;
+    assert!(agent.mdns_queries.is_empty());
+    assert_eq!(pending(&agent), 0, "the old queries are still being sent");
+
+    agent.add_remote_candidate(mdns_candidate(MDNS_NAME, 61163)?)?;
+    assert_eq!(agent.mdns_queries.len(), 1);
+    agent.handle_timeout(now)?;
+    let answer = mdns_answer()?;
+    agent.handle_read(datagram(now, "0.0.0.0:5353", "10.0.0.66:5353", &answer))?;
+    assert_eq!(agent.get_remote_candidates().len(), 1);
+
+    // Signaled again once resolved, it is not looked up again.
+    agent.add_remote_candidate(mdns_candidate(MDNS_NAME, 61163)?)?;
+    assert!(agent.mdns_queries.is_empty());
     Ok(())
 }
 

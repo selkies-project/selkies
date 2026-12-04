@@ -337,8 +337,7 @@ const VENDORED: &[(&str, &str)] = &[
     (
         "rtc-dtls",
         "the workspace patches the published crate with it; `rtc-dtls-selkies.patch` beside it is \
-         the diff, the fix and test of webrtc-rs/rtc#288 under the crate's own license and the \
-         Selkies code-scanning fixes, which are MPL-2.0",
+         the diff, whose changes are MPL-2.0",
     ),
     (
         "rtc-ice",

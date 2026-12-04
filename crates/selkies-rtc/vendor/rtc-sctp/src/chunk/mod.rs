@@ -143,7 +143,13 @@ impl ErrorCause {
         let code = ErrorCauseCode(reader.get_u16());
         let len = reader.get_u16();
 
-        if len < ERROR_CAUSE_HEADER_LENGTH as u16 || buf.len() < len as usize {
+        if len < ERROR_CAUSE_HEADER_LENGTH as u16 {
+            return Err(Error::ErrErrorCauseTooSmall);
+        }
+
+        // The cause length comes from the peer: it must not run past the
+        // end of the buffer, or the slice below panics.
+        if len as usize > buf.len() {
             return Err(Error::ErrErrorCauseTooSmall);
         }
 

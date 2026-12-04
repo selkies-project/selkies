@@ -1,4 +1,4 @@
-# rtc-turn 0.21.1 (https://github.com/webrtc-rs/rtc, MIT/Apache-2.0), vendored with the
+# rtc-turn 0.21.2 (https://github.com/webrtc-rs/rtc, MIT/Apache-2.0), vendored with the
 # Selkies changes applied on top; the workspace's `[patch.crates-io]` points the `rtc-turn`
 # dependency here. `rtc-turn-selkies.patch` beside it is the diff against the published
 # crate, the shape the changes take upstream. The example and the benchmark, and the
@@ -6,7 +6,7 @@
 
 [package]
 name = "rtc-turn"
-version = "0.21.1"
+version = "0.21.2"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 edition = "2024"
 description = "RTC TURN in Rust"
@@ -31,11 +31,11 @@ path = "src/lib.rs"
 
 [dependencies]
 bytes = "1.12.0"
-crypto = { package = "rtc-crypto", version = "0.21.1", default-features = false }
+crypto = { package = "rtc-crypto", version = "0.21.2", default-features = false }
 log = "0.4.33"
 sansio = "1"
-shared = { package = "rtc-shared", version = "0.21.1", default-features = false }
-stun = { package = "rtc-stun", version = "0.21.1", default-features = false }
+shared = { package = "rtc-shared", version = "0.21.2", default-features = false }
+stun = { package = "rtc-stun", version = "0.21.2", default-features = false }
 
 [dev-dependencies]
 hex = "0.4.3"

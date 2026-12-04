@@ -1,11 +1,11 @@
-# rtc-srtp 0.21.1 (https://github.com/webrtc-rs/rtc, MIT/Apache-2.0), vendored with the
+# rtc-srtp 0.21.2 (https://github.com/webrtc-rs/rtc, MIT/Apache-2.0), vendored with the
 # Selkies changes applied on top; the workspace's `[patch.crates-io]` points the `rtc-srtp`
 # dependency here. `rtc-srtp-selkies.patch` beside it is the diff against the published
 # crate, the shape the changes take upstream.
 
 [package]
 name = "rtc-srtp"
-version = "0.21.1"
+version = "0.21.2"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 edition = "2024"
 description = "RTC SRTP in Rust"
@@ -34,10 +34,10 @@ path = "tests/provider_profiles.rs"
 [dependencies]
 byteorder = "1.5.0"
 bytes = "1.12.0"
-crypto = { package = "rtc-crypto", version = "0.21.1", default-features = false }
-rtcp = { package = "rtc-rtcp", version = "0.21.1" }
-rtp = { package = "rtc-rtp", version = "0.21.1" }
-shared = { package = "rtc-shared", version = "0.21.1", default-features = false, features = ["marshal", "replay"] }
+crypto = { package = "rtc-crypto", version = "0.21.2", default-features = false }
+rtcp = { package = "rtc-rtcp", version = "0.21.2" }
+rtp = { package = "rtc-rtp", version = "0.21.2" }
+shared = { package = "rtc-shared", version = "0.21.2", default-features = false, features = ["marshal", "replay"] }
 
 [dev-dependencies]
 lazy_static = "1.4.0"

@@ -26,25 +26,33 @@ impl Context {
             return Err(Error::ErrTooShortRtp);
         }
 
-        let state = self.get_srtp_ssrc_state(header.ssrc);
-        let (roc, diff, _) = state.next_rollover_count(header.sequence_number);
-        if let Some(replay_detector) = &mut state.replay_detector
-            && !replay_detector.check(header.sequence_number as u64)
-        {
-            return Err(Error::SrtpSsrcDuplicated(
-                header.ssrc,
-                header.sequence_number,
-            ));
-        }
+        // Until the packet authenticates, anyone may have sent it, so it must not create state for
+        // its SSRC, nor change what is there.
+        let replayed = Error::SrtpSsrcDuplicated(header.ssrc, header.sequence_number);
+        let known = self.srtp_ssrc_states.get_mut(&header.ssrc);
+        let is_known = known.is_some();
+        let (roc, diff, _) = match known {
+            Some(state) => {
+                if let Some(replay_detector) = &mut state.replay_detector
+                    && !replay_detector.check(header.sequence_number as u64)
+                {
+                    return Err(replayed);
+                }
+                state.next_rollover_count(header.sequence_number)
+            }
+            None => SrtpSsrcState::default().next_rollover_count(header.sequence_number),
+        };
 
         let dst = self.cipher.decrypt_rtp(encrypted, header, roc)?;
-        {
-            let state = self.get_srtp_ssrc_state(header.ssrc);
-            if let Some(replay_detector) = &mut state.replay_detector {
-                replay_detector.accept();
+
+        let state = self.get_srtp_ssrc_state(header.ssrc);
+        if let Some(replay_detector) = &mut state.replay_detector {
+            if !is_known && !replay_detector.check(header.sequence_number as u64) {
+                return Err(replayed);
             }
-            state.update_rollover_count(header.sequence_number, diff);
+            replay_detector.accept();
         }
+        state.update_rollover_count(header.sequence_number, diff);
 
         Ok(dst)
     }

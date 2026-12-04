@@ -68,6 +68,22 @@ fn test_abort_chunk_one_error_cause() -> Result<()> {
 }
 
 #[test]
+fn test_error_cause_length_past_end_is_an_error() {
+    // A cause header claiming 16 bytes, followed by only 4 more.
+    let raw = Bytes::from_static(&[0x00, 0x0d, 0x00, 0x10, 1, 2, 3, 4]);
+    assert!(ErrorCause::unmarshal(&raw).is_err());
+
+    // The same inside an ABORT chunk: the chunk's own length is consistent,
+    // the cause's is not.
+    let chunk = Bytes::from_static(&[
+        0x06, 0x00, 0x00, 0x0c, // ABORT, flags, length 12
+        0x00, 0x0d, 0x00, 0x40, // cause: protocol violation, length 64
+        1, 2, 3, 4,
+    ]);
+    assert!(ChunkAbort::unmarshal(&chunk).is_err());
+}
+
+#[test]
 fn test_abort_chunk_many_error_causes() -> Result<()> {
     let abort1 = ChunkAbort {
         error_causes: vec![
@@ -465,6 +481,7 @@ use crate::chunk::chunk_init::*;
 use crate::chunk::chunk_payload_data::*;
 use crate::chunk::chunk_selective_ack::ChunkSelectiveAck;
 use crate::packet::*;
+use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
 use crate::param::param_outgoing_reset_request::ParamOutgoingResetRequest;
 use crate::param::param_state_cookie::*;
 
@@ -649,6 +666,57 @@ fn test_init_marshal_unmarshal() -> Result<()> {
     Ok(())
 }
 
+// RFC 4960 Sec 3.2.1: every parameter starts with a 4-byte TLV header, so a
+// trailing zero-length parameter (ForwardTsnSupported) leaves exactly
+// INIT_OPTIONAL_VAR_HEADER_LENGTH bytes unparsed when the loop reaches it.
+// The loop must consume that last parameter instead of stopping one short.
+#[test]
+fn test_init_unmarshal_trailing_forward_tsn_supported() -> Result<()> {
+    let mut p = Packet {
+        common_header: CommonHeader {
+            destination_port: 1,
+            source_port: 1,
+            verification_tag: 123,
+        },
+        chunks: vec![],
+    };
+
+    let mut init_ack = ChunkInit {
+        is_ack: true,
+        initiate_tag: 123,
+        advertised_receiver_window_credit: 1024,
+        num_outbound_streams: 1,
+        num_inbound_streams: 1,
+        initial_tsn: 123,
+        params: vec![],
+    };
+
+    // State cookie first, ForwardTsnSupported last.
+    init_ack.params.push(Box::new(ParamStateCookie::new(
+        crate::config::default_random_fill,
+    )));
+    init_ack.params.push(Box::new(ParamForwardTsnSupported));
+
+    p.chunks.push(Box::new(init_ack));
+
+    let raw_pkt = p.marshal()?;
+    let pkt = Packet::unmarshal(&raw_pkt)?;
+
+    let c = pkt.chunks[0]
+        .as_any()
+        .downcast_ref::<ChunkInit>()
+        .expect("Failed to cast Chunk -> ChunkInit");
+    assert_eq!(2, c.params.len());
+    assert!(
+        c.params[1]
+            .as_any()
+            .downcast_ref::<ParamForwardTsnSupported>()
+            .is_some()
+    );
+
+    Ok(())
+}
+
 #[test]
 fn test_payload_data_marshal_unmarshal() -> Result<()> {
     let raw_pkt = Bytes::from_static(&[
@@ -804,5 +872,29 @@ fn test_chunk_heartbeat_ack_roundtrip() -> Result<()> {
     let parsed = ChunkHeartbeatAck::unmarshal(&raw)?;
     assert_eq!(parsed.params.len(), 1);
     assert_eq!(raw, parsed.marshal()?);
+    Ok(())
+}
+
+/// The length of a FORWARD-TSN is what its header says, not what is left of the buffer.
+#[test]
+fn test_chunk_forward_tsn_length() -> Result<()> {
+    for len in 0..8 {
+        let mut raw = vec![0xc0, 0, 0, len, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(ChunkForwardTsn::unmarshal(&Bytes::from(raw.clone())).is_err());
+        raw.truncate(len as usize);
+        assert!(ChunkForwardTsn::unmarshal(&Bytes::from(raw)).is_err());
+    }
+    let mut raw = vec![0xc0, 0, 0, 12, 0, 0, 0, 9, 0, 1, 0, 2];
+    for _ in 0..4 {
+        let chunk = ChunkForwardTsn::unmarshal(&Bytes::from(raw.clone()))?;
+        assert_eq!(chunk.new_cumulative_tsn, 9);
+        assert_eq!(chunk.streams.len(), 1);
+        assert_eq!(
+            (chunk.streams[0].identifier, chunk.streams[0].sequence),
+            (1, 2)
+        );
+        // padding
+        raw.push(0);
+    }
     Ok(())
 }

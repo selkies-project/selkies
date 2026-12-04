@@ -24,28 +24,24 @@
 //!   RFC 7053 I-bit, so a lone lost message (a cursor, a clipboard, a control reply) is
 //!   repaired after 0.4 s rather than 1 s, and cwnd reopens without waiting out a delayed
 //!   SACK (`timer.rs`, `pop_pending_data_chunks_to_send`).
-//! - A malformed or premature chunk is dropped and the association kept; only an ABORT, or
-//!   an ERROR during the handshake, ends it (`handle_inbound`, `handle_chunk`). A DATA chunk
-//!   more than 65535 TSNs ahead, which no gap ack block could ever name, is dropped
-//!   unbuffered (`handle_data`).
+//! - A malformed or premature chunk is dropped and the association kept; only an ABORT, an
+//!   ERROR during the handshake, or the association's own state found inconsistent ends it
+//!   (`handle_inbound`, `handle_chunk`).
 //! - A peer's label, protocol, or string message that is not UTF-8 is taken with
 //!   replacement (`dcep`, `Sctp::on_message`).
 //! - A SACK's gap blocks are merged into ranges and each chunk in flight looked up in them,
 //!   never each TSN they span: a packet of blocks names millions
 //!   (`process_selective_ack`).
-//! - Reassembly is bounded at `MAX_REASSEMBLY_BYTES` across every stream, aborting past it,
-//!   and DATA on a stream the peer's INIT never opened is acknowledged and discarded
+//! - Reassembly is bounded at `MAX_REASSEMBLY_BYTES` across every stream, aborting past it
 //!   (`handle_data`, `TransportConfig::with_max_reassembly_bytes`).
 //! - TSNs exactly 2^31 apart are neither ahead nor behind in every comparison, so a FORWARD
-//!   TSN that far away is ignored, a held TSN that far away is a duplicate, gap blocks stay
-//!   ascending and merged across the wrap, and a FORWARD TSN jumps the cumulative TSN rather
-//!   than walking to it (`sna32gt`, `PayloadQueue`, `handle_forward_tsn`).
+//!   TSN that far away is ignored and DATA that far away is a duplicate (`sna32gt`,
+//!   `PayloadQueue`).
 //!
-//! The vendored crate also takes what the hostile cases found beyond those six: its chunk
-//! parsers panicked on an error cause or a FORWARD TSN shorter than it claims, its arithmetic
-//! overflowed at the TSN wrap, a SACK past anything sent left the ack point behind its queue
-//! for good, a retransmitted INIT started a new association rather than being answered, and
-//! duplicates were never reported. A lone pending SACK flushes after 20 ms rather than 200,
+//! The vendored crate also takes what the hostile cases found beyond those six: ABORT and
+//! ERROR chunks read causes past their stated length, a SACK past anything sent left the ack
+//! point behind its queue for good, and a retransmitted INIT started a new association rather
+//! than being answered. A lone pending SACK flushes after 20 ms rather than 200,
 //! and DATA is retried until ICE or DTLS gives up on the peer rather than five times. A T3 expiry
 //! doubles the RTO to 1 s at most, or the RTO the path last measured where that is longer, rather
 //! than to the 60 s RFC 9260 allows, so input repairs at about a second after an outage rather than a

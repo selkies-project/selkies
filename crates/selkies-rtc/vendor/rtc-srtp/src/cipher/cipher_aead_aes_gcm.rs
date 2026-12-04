@@ -126,6 +126,12 @@ impl Cipher for CipherAeadAesGcm {
             return Err(Error::ErrFailedToVerifyAuthTag);
         }
 
+        // The AAD below is that of an encrypted packet, so the E flag has to say that it is one.
+        // Packets that are only authenticated (RFC 7714 section 9.3) are not supported.
+        if encrypted[encrypted.len() - SRTCP_INDEX_SIZE] & RTCP_ENCRYPTION_FLAG == 0 {
+            return Err(Error::ErrFailedToVerifyAuthTag);
+        }
+
         let nonce = self.rtcp_initialization_vector(srtcp_index, ssrc);
         let aad = self.rtcp_additional_authenticated_data(encrypted, srtcp_index);
 

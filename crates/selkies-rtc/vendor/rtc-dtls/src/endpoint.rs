@@ -194,17 +194,17 @@ impl Endpoint {
                 conn.handshake(now)?;
             }
         } else if conn.received_handshake_in_last_datagram {
-            // RFC 6347 4.2.4: this datagram carried a handshake record although the association
-            // is already established, so the peer is repeating its own final flight — ours was
-            // lost and has to be sent again. The gate is this datagram's handshake record, not
+            // RFC 6347 4.2.4: this datagram carried an authenticated repeat of the peer's
+            // Finished, so our final flight may have been lost and has to be sent again.
+            // The gate is this datagram's accepted handshake record, not
             // the sticky `handshake_rx` flag, so ordinary post-handshake application data can
             // never provoke a spurious flight (certificate included, for a client). The
             // association is complete, so the FSM above is skipped, and `send()` never arms
             // `current_retransmit_timer` on the completed path, so `handle_timeout` cannot fire
             // for it either. `handshake_timeout`'s Finished branch regenerates the flight — with
             // fresh record sequence numbers, since a verbatim replay would be dropped by the
-            // peer's replay window (4.1.2.6) — under a retransmission budget, so an
-            // unauthenticated repeat cannot amplify without limit. Clear `handshake_rx` first so
+            // peer's replay window (4.1.2.6) — under the existing retransmission budget.
+            // Clear `handshake_rx` first so
             // that retransmission re-sends the buffered flight instead of re-parsing the whole
             // transcript in `finish()`.
             conn.handshake_rx = None;
@@ -604,10 +604,15 @@ mod tests {
     /// transmit so a later assertion sees only newly generated output.
     #[cfg(feature = "crypto-ring")]
     fn completed_client_and_server() -> Result<(Endpoint, Endpoint)> {
+        completed_client_and_server_with(&[CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256])
+    }
+
+    /// As [`completed_client_and_server`], over `suites`.
+    #[cfg(feature = "crypto-ring")]
+    fn completed_client_and_server_with(suites: &[CipherSuiteId]) -> Result<(Endpoint, Endpoint)> {
         let provider: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
-        let suites = [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
-        let client_config = config(provider.clone(), true, &suites)?;
-        let server_config = config(provider, false, &suites)?;
+        let client_config = config(provider.clone(), true, suites)?;
+        let server_config = config(provider, false, suites)?;
         let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
         let mut server = Endpoint::new(server_addr(), TransportProtocol::UDP, Some(server_config));
         client.connect(Instant::now(), server_addr(), client_config, None)?;
@@ -632,6 +637,218 @@ mod tests {
         while client.poll_transmit().is_some() {}
         while server.poll_transmit().is_some() {}
         Ok((client, server))
+    }
+
+    /// Exchanges a message in each direction over a completed association.
+    #[cfg(feature = "crypto-ring")]
+    fn exchange_data(client: &mut Endpoint, server: &mut Endpoint) -> Result<()> {
+        let now = Instant::now();
+        client.write(now, server_addr(), b"to the server")?;
+        let events = transfer(client, server, client_addr())?;
+        assert!(
+            matches!(&events[..], [EndpointEvent::ApplicationData(data)] if data == &b"to the server"[..]),
+            "the server received {} events",
+            events.len()
+        );
+        server.write(now, client_addr(), b"to the client")?;
+        let events = transfer(server, client, server_addr())?;
+        assert!(
+            matches!(&events[..], [EndpointEvent::ApplicationData(data)] if data == &b"to the client"[..]),
+            "the client received {} events",
+            events.len()
+        );
+        Ok(())
+    }
+
+    /// ChangeCipherSpec records anyone could send: proper and malformed ones, in the epoch of the
+    /// association and in others.
+    #[cfg(feature = "crypto-ring")]
+    fn forged_change_cipher_specs() -> Vec<Vec<u8>> {
+        let mut records = vec![];
+        for epoch in [1u16, 2, 3, u16::MAX] {
+            for sequence in [0, 1, 100] {
+                for body in [&[1][..], &[2], &[1; 64], &[0; 64]] {
+                    let mut record = vec![20, 254, 253];
+                    record.extend_from_slice(&epoch.to_be_bytes());
+                    record.extend_from_slice(&[0, 0, 0, 0, 0, sequence, 0, body.len() as u8]);
+                    record.extend_from_slice(body);
+                    records.push(record);
+                }
+            }
+        }
+        records
+    }
+
+    /// ChangeCipherSpec isn't authenticated, so it must not affect an association beyond what the
+    /// handshake needs. A forged one used to advance the epoch, after which nothing the peer sent
+    /// was accepted any more, and a malformed one was answered with a fatal alert.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn forged_change_cipher_spec_is_ignored() -> Result<()> {
+        for suite in [
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm,
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm_8,
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Cbc_Sha,
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256,
+            CipherSuiteId::Tls_Psk_With_Aes_128_Ccm,
+            CipherSuiteId::Tls_Psk_With_Aes_128_Ccm_8,
+            CipherSuiteId::Tls_Psk_With_Aes_128_Gcm_Sha256,
+        ] {
+            let (mut client, mut server) = completed_client_and_server_with(&[suite])?;
+            for record in forged_change_cipher_specs() {
+                for (endpoint, from) in [(&mut client, server_addr()), (&mut server, client_addr())]
+                {
+                    let events =
+                        endpoint.read(Instant::now(), from, None, BytesMut::from(&record[..]));
+                    assert!(
+                        matches!(&events, Ok(events) if events.is_empty()),
+                        "{suite}: {record:?}: {:?}",
+                        events.map(|events| events.len())
+                    );
+                    assert!(
+                        endpoint.poll_transmit().is_none(),
+                        "{suite}: {record:?} was answered"
+                    );
+                }
+            }
+            exchange_data(&mut client, &mut server)?;
+        }
+        Ok(())
+    }
+
+    /// A single forged record used to make a completed association send a fatal alert, and fail.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn malformed_change_cipher_spec_does_not_end_the_association() -> Result<()> {
+        let (mut client, mut server) = completed_client_and_server()?;
+        let malformed = [20, 254, 253, 0, 1, 0, 0, 0, 0, 0, 100, 0, 1, 2];
+        server.read(
+            Instant::now(),
+            client_addr(),
+            None,
+            BytesMut::from(&malformed[..]),
+        )?;
+        assert!(server.poll_transmit().is_none());
+        exchange_data(&mut client, &mut server)
+    }
+
+    /// As above, while the handshake is running.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn forged_change_cipher_spec_does_not_disturb_the_handshake() -> Result<()> {
+        for suite in [
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
+            CipherSuiteId::Tls_Psk_With_Aes_128_Ccm_8,
+        ] {
+            let provider: Arc<dyn RTCCryptoProvider> =
+                Arc::new(crypto::providers::RingProvider::new());
+            let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+            let mut server = Endpoint::new(
+                server_addr(),
+                TransportProtocol::UDP,
+                Some(config(provider.clone(), false, &[suite])?),
+            );
+            let mut now = Instant::now();
+            client.connect(now, server_addr(), config(provider, true, &[suite])?, None)?;
+
+            // Every datagram is followed by forged ones, on both sides.
+            let mut complete = [false; 2];
+            for _ in 0..40 {
+                for receiver in [1, 0] {
+                    let endpoints = [&mut client, &mut server];
+                    let from = [server_addr(), client_addr()][receiver];
+                    let Some(datagram) = endpoints[1 - receiver].poll_transmit() else {
+                        continue;
+                    };
+                    let forged = forged_change_cipher_specs();
+                    let forged = forged.iter().map(|record| BytesMut::from(&record[..]));
+                    for datagram in std::iter::once(datagram.message).chain(forged) {
+                        for event in endpoints[receiver].read(now, from, None, datagram)? {
+                            assert!(matches!(event, EndpointEvent::HandshakeComplete));
+                            complete[receiver] = true;
+                        }
+                    }
+                }
+                now += std::time::Duration::from_millis(400);
+                client.handle_timeout(server_addr(), now)?;
+                server.handle_timeout(client_addr(), now)?;
+            }
+            assert_eq!(complete, [true; 2], "{suite}");
+            exchange_data(&mut client, &mut server)?;
+        }
+        Ok(())
+    }
+
+    /// A handshake over tiny fragments, against a server whose reassembly buffer and early record
+    /// queue have been filled with junk first. The limits on both must not lock the genuine peer
+    /// out: at worst it has to retransmit.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn fragmented_handshake_completes_despite_junk() -> Result<()> {
+        use crate::conn::MAX_EARLY_RECORDS;
+
+        for (mtu, junk) in [(24, false), (24, true), (1200, true)] {
+            let provider: Arc<dyn RTCCryptoProvider> =
+                Arc::new(crypto::providers::RingProvider::new());
+            let suites = [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+            let with_mtu = |is_client| -> Result<Arc<HandshakeConfig>> {
+                let mut config = config(provider.clone(), is_client, &suites)?;
+                Arc::get_mut(&mut config)
+                    .expect("the config is not shared yet")
+                    .maximum_transmission_unit = mtu;
+                Ok(config)
+            };
+            let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+            let mut server = Endpoint::new(
+                server_addr(),
+                TransportProtocol::UDP,
+                Some(with_mtu(false)?),
+            );
+            let mut now = Instant::now();
+
+            if junk {
+                // Epoch 1 records, which can't be decrypted yet.
+                let mut datagrams: Vec<Vec<u8>> = (0..2 * MAX_EARLY_RECORDS as u8)
+                    .map(|i| vec![22, 254, 253, 0, 1, 0, 0, 0, 0, 0, i, 0, 1, 0])
+                    .collect();
+                // Fragments of messages that are not due yet, all in one record.
+                let mut body = vec![];
+                for sequence in 10..1000u16 {
+                    body.extend_from_slice(&[11, 0, 16, 0]);
+                    body.extend_from_slice(&sequence.to_be_bytes());
+                    body.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0]);
+                }
+                let mut record = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0];
+                record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                record.extend_from_slice(&body);
+                datagrams.push(record);
+                for datagram in datagrams {
+                    server.read(now, client_addr(), None, BytesMut::from(&datagram[..]))?;
+                }
+            }
+
+            client.connect(now, server_addr(), with_mtu(true)?, None)?;
+            let (mut client_complete, mut server_complete) = (false, false);
+            for _ in 0..8 {
+                for _ in 0..8 {
+                    for event in transfer(&mut client, &mut server, client_addr())? {
+                        server_complete |= matches!(event, EndpointEvent::HandshakeComplete);
+                    }
+                    for event in transfer(&mut server, &mut client, server_addr())? {
+                        client_complete |= matches!(event, EndpointEvent::HandshakeComplete);
+                    }
+                }
+                now += std::time::Duration::from_secs(2);
+                client.handle_timeout(server_addr(), now)?;
+                server.handle_timeout(client_addr(), now)?;
+            }
+            assert!(
+                client_complete && server_complete,
+                "mtu {mtu}, junk {junk}: client {client_complete}, server {server_complete}"
+            );
+        }
+        Ok(())
     }
 
     /// A 29-byte epoch-0 record whose content type marks it a handshake and whose body is a
@@ -798,6 +1015,26 @@ mod tests {
         Ok(())
     }
 
+    // Generate the peer's genuine cached flight through the normal retransmission path,
+    // including encryption and fresh record sequence numbers.
+    #[cfg(feature = "crypto-ring")]
+    fn repeat_cached_flight(endpoint: &mut Endpoint, peer: SocketAddr) -> Result<Vec<BytesMut>> {
+        let conn = endpoint
+            .connections
+            .get_mut(&peer)
+            .expect("the peer is connected");
+        conn.handshake_timeout(Instant::now())?;
+        let mut datagrams = vec![];
+        while let Some(datagram) = conn.outgoing_raw_packet() {
+            datagrams.push(datagram);
+        }
+        assert!(
+            !datagrams.is_empty(),
+            "the peer actually repeats its flight"
+        );
+        Ok(datagrams)
+    }
+
     /// RFC 6347 4.2.4 for the client role: a completed client repeats its own last flight (Flight 5)
     /// when the peer repeats its final flight. Flight 5 carries the client certificate, so it spans
     /// epoch-0 records (certificate/key-exchange/verify/ChangeCipherSpec) plus the epoch-1 Finished,
@@ -806,14 +1043,11 @@ mod tests {
     #[test]
     fn a_completed_client_retransmits_its_full_last_flight_with_fresh_record_sequence_numbers()
     -> Result<()> {
-        let (mut client, _server) = completed_client_and_server()?;
+        let (mut client, mut server) = completed_client_and_server()?;
 
-        client.read(
-            Instant::now(),
-            server_addr(),
-            None,
-            junk_epoch_zero_handshake_datagram(20_000),
-        )?;
+        for datagram in repeat_cached_flight(&mut server, client_addr())? {
+            client.read(Instant::now(), server_addr(), None, datagram)?;
+        }
         let mut first = vec![];
         while let Some(transmit) = client.poll_transmit() {
             first.push(transmit.message);
@@ -829,12 +1063,9 @@ mod tests {
             "the retransmit is the full Flight 5 (epoch-0 records plus the epoch-1 Finished), not a bare answer"
         );
 
-        client.read(
-            Instant::now(),
-            server_addr(),
-            None,
-            junk_epoch_zero_handshake_datagram(20_001),
-        )?;
+        for datagram in repeat_cached_flight(&mut server, client_addr())? {
+            client.read(Instant::now(), server_addr(), None, datagram)?;
+        }
         let mut second = vec![];
         while let Some(transmit) = client.poll_transmit() {
             second.push(transmit.message);
@@ -847,10 +1078,8 @@ mod tests {
         Ok(())
     }
 
-    /// A completed client fed a stream of unauthenticated epoch-0 handshake records must answer at
-    /// most `maximum_retransmit_number` times and then fall silent (closing the RFC 6347 4.2.4
-    /// retransmission amplification), and must never error out of `read` — an `ErrInvalidFsmTransition`
-    /// escaping here would tear down the established association.
+    /// Unauthenticated epoch-0 handshake records must neither provoke a flight nor spend
+    /// retries that the real peer may still need. They must not tear down the association.
     #[cfg(feature = "crypto-ring")]
     #[test]
     fn a_completed_client_neither_amplifies_nor_tears_down_when_flooded_with_handshake_records()
@@ -878,14 +1107,96 @@ mod tests {
                 silent_after_budget &= !produced;
             }
         }
-        assert!(answered > 0, "the retransmission path is reachable at all");
-        assert!(
-            answered <= DEFAULT_MAXIMUM_RETRANSMIT_NUMBER,
-            "a completed client answered {answered} floods but the budget is {DEFAULT_MAXIMUM_RETRANSMIT_NUMBER}"
+        assert_eq!(answered, 0, "plaintext records must not provoke a flight");
+        assert_eq!(
+            client.connections[&server_addr()].current_retransmit_count,
+            0
         );
         assert!(
             silent_after_budget,
             "the retransmit budget must silence the flood once it is spent"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn authenticated_finished_repeats_still_obey_the_retry_budget() -> Result<()> {
+        for client_receives in [true, false] {
+            let (mut client, mut server) = completed_client_and_server()?;
+            let (receiver, sender, receiver_addr, sender_addr) = if client_receives {
+                (&mut client, &mut server, client_addr(), server_addr())
+            } else {
+                (&mut server, &mut client, server_addr(), client_addr())
+            };
+            let repeats = DEFAULT_MAXIMUM_RETRANSMIT_NUMBER + 5;
+            sender
+                .connections
+                .get_mut(&receiver_addr)
+                .unwrap()
+                .maximum_retransmit_number = repeats;
+            let mut answered = 0;
+            for index in 0..repeats {
+                for datagram in repeat_cached_flight(sender, receiver_addr)? {
+                    receiver.read(Instant::now(), sender_addr, None, datagram)?;
+                }
+                let mut produced = false;
+                while receiver.poll_transmit().is_some() {
+                    produced = true;
+                }
+                if produced {
+                    answered += 1;
+                }
+                if index >= DEFAULT_MAXIMUM_RETRANSMIT_NUMBER {
+                    assert!(
+                        !produced,
+                        "the receiver stops answering after its retry budget"
+                    );
+                }
+            }
+            assert_eq!(answered, DEFAULT_MAXIMUM_RETRANSMIT_NUMBER);
+            assert!(receiver.connections[&sender_addr].is_handshake_completed());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn plaintext_repeats_do_not_change_the_completed_handshake_cache() -> Result<()> {
+        use crate::handshake::{HandshakeType, handshake_cache::HandshakeCachePullRule};
+        let (mut client, _server) = completed_client_and_server()?;
+        let rules = [HandshakeCachePullRule {
+            typ: HandshakeType::ServerHelloDone,
+            epoch: 0,
+            is_client: false,
+            optional: false,
+        }];
+        let before = client.connections[&server_addr()]
+            .cache
+            .pull_and_merge(&rules);
+        assert!(
+            !before.is_empty(),
+            "the server's original message is cached"
+        );
+        for sequence in 0u16..32 {
+            let mut datagram = vec![22, 0xfe, 0xfd, 0, 0];
+            datagram.extend_from_slice(&(1_000 + u64::from(sequence)).to_be_bytes()[2..]);
+            datagram.extend_from_slice(&12u16.to_be_bytes());
+            datagram.extend_from_slice(&[14, 0, 0, 0]);
+            datagram.extend_from_slice(&sequence.to_be_bytes());
+            datagram.extend_from_slice(&[0; 6]);
+            client.read(
+                Instant::now(),
+                server_addr(),
+                None,
+                datagram.as_slice().into(),
+            )?;
+        }
+        assert_eq!(
+            client.connections[&server_addr()]
+                .cache
+                .pull_and_merge(&rules),
+            before
         );
         Ok(())
     }
@@ -1033,6 +1344,91 @@ mod tests {
             )),
             "the connection stopped carrying data back after a forged record"
         );
+        Ok(())
+    }
+
+    /// Once a PSK handshake has completed, a record that fails to decrypt (which anyone spoofing
+    /// the peer's address can send) must be silently discarded, not answered with a fatal alert
+    /// (RFC 6347 §4.1.2.7).
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn a_record_that_fails_to_decrypt_cannot_close_an_established_psk_connection() -> Result<()> {
+        use crate::content::ContentType;
+        use crate::record_layer::record_layer_header::{PROTOCOL_VERSION1_2, RecordLayerHeader};
+
+        let (mut client, mut server) =
+            completed_client_and_server_with(&[CipherSuiteId::Tls_Psk_With_Aes_128_Gcm_Sha256])?;
+
+        let body = [0x5a; 40];
+        let mut forged = vec![];
+        RecordLayerHeader {
+            content_type: ContentType::ApplicationData,
+            protocol_version: PROTOCOL_VERSION1_2,
+            epoch: 1,
+            sequence_number: 1_000_000,
+            content_len: body.len() as u16,
+        }
+        .marshal(&mut forged)
+        .expect("a record header marshals");
+        forged.extend_from_slice(&body);
+
+        let events = server.read(
+            Instant::now(),
+            client_addr(),
+            None,
+            BytesMut::from(&forged[..]),
+        )?;
+        assert!(events.is_empty());
+        assert!(
+            server.poll_transmit().is_none(),
+            "a forged record was answered"
+        );
+
+        // the connection still carries data
+        client.write(Instant::now(), server_addr(), b"still here")?;
+        let events = transfer(&mut client, &mut server, client_addr())?;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EndpointEvent::ApplicationData(data) if data.as_ref() == b"still here"
+        )));
+        Ok(())
+    }
+
+    /// The other half of that rule: during the handshake a PSK peer whose Finished fails to
+    /// decrypt holds a different key for its identity, and is still told so with a fatal alert.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn a_psk_handshake_with_the_wrong_key_is_still_answered_with_an_alert() -> Result<()> {
+        use crate::content::ContentType;
+
+        let provider: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
+        let suites = [CipherSuiteId::Tls_Psk_With_Aes_128_Gcm_Sha256];
+        let client_config = Arc::new(
+            ConfigBuilder::default()
+                .with_crypto_provider(provider.clone())
+                .with_cipher_suites(suites.to_vec())
+                .with_psk(Some(Arc::new(|_| Ok(vec![0x01, 0x02, 0x03]))))
+                .with_psk_identity_hint(Some(b"rtc-dtls-test".to_vec()))
+                .build(true, None)?,
+        );
+        let server_config = config(provider, false, &suites)?;
+        let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+        let mut server = Endpoint::new(server_addr(), TransportProtocol::UDP, Some(server_config));
+        client.connect(Instant::now(), server_addr(), client_config, None)?;
+
+        let mut rejected = None;
+        for _ in 0..4 {
+            if let Err(err) = transfer(&mut client, &mut server, client_addr()) {
+                rejected = Some(err);
+                break;
+            }
+            transfer(&mut server, &mut client, server_addr())?;
+        }
+        assert!(matches!(rejected, Some(Error::ErrAlertFatalOrClose)));
+        let alert = server
+            .poll_transmit()
+            .expect("the server answers with an alert");
+        assert_eq!(alert.message.first(), Some(&(ContentType::Alert as u8)));
         Ok(())
     }
 }

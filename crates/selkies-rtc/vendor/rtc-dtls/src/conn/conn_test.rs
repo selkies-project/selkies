@@ -2706,3 +2706,181 @@ fn test_old_epoch_alert_honoured_until_handshake_completes() {
         "a discarded alert was answered"
     );
 }
+
+/// An unauthenticated epoch 0 record.
+fn plaintext_record(content_type: u8, sequence: u64, body: &[u8]) -> Vec<u8> {
+    record_with_epoch(content_type, 0, sequence, body)
+}
+
+fn record_with_epoch(content_type: u8, epoch: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+    let mut record = vec![content_type, 0xfe, 0xfd];
+    record.extend_from_slice(&epoch.to_be_bytes());
+    record.extend_from_slice(&sequence.to_be_bytes()[2..]);
+    record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    record.extend_from_slice(body);
+    record
+}
+
+fn server_conn() -> DTLSConn {
+    DTLSConn::new(
+        Arc::new(HandshakeConfig::new(
+            crypto::default_provider().expect("a built-in crypto provider is enabled for tests"),
+        )),
+        false,
+        None,
+    )
+}
+
+/// Reassembling a message sent as many tiny fragments used to recurse once per fragment, so an
+/// unauthenticated sender could overflow the stack and abort the process.
+#[test]
+fn test_read_survives_many_tiny_fragments() -> Result<()> {
+    const LENGTH: u32 = 50_000;
+    let mut conn = server_conn();
+    // The fragment at offset 0 comes last, so that reassembly starts with all others buffered.
+    for (sequence, offset) in (0..LENGTH).rev().enumerate() {
+        let mut body = vec![0x0b];
+        body.extend_from_slice(&LENGTH.to_be_bytes()[1..]);
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&offset.to_be_bytes()[1..]);
+        body.extend_from_slice(&[0, 0, 1, 0xaa]);
+        conn.read(&plaintext_record(0x16, sequence as u64, &body))?;
+    }
+    Ok(())
+}
+
+/// Records that can't be decrypted yet are queued, but not without a bound.
+#[test]
+fn test_early_encrypted_queue_is_bounded() -> Result<()> {
+    let mut conn = server_conn();
+    for sequence in 0..200 {
+        conn.read(&record_with_epoch(0x16, 1, sequence, &[0]))?;
+    }
+    assert_eq!(conn.incoming_encrypted_packets.len(), MAX_EARLY_RECORDS);
+
+    // ChangeCipherSpec is queued too while there is no cipher suite.
+    for sequence in 0..200 {
+        conn.read(&plaintext_record(0x14, sequence, &[1]))?;
+    }
+    assert_eq!(conn.incoming_encrypted_packets.len(), MAX_EARLY_RECORDS);
+
+    let mut conn = server_conn();
+    for sequence in 0..200 {
+        conn.read(&record_with_epoch(0x16, 1, sequence, &[0; 60_000]))?;
+    }
+    let queued: usize = conn.incoming_encrypted_packets.iter().map(Vec::len).sum();
+    assert_eq!(conn.incoming_encrypted_packets.len(), 2);
+    assert!(queued <= MAX_EARLY_BYTES);
+    Ok(())
+}
+
+/// A peer that completes the key exchange, but never sends its Finished, is not authenticated
+/// either. Its application data is held until the handshake completes, so that needs a bound too.
+#[test]
+fn test_early_application_data_is_bounded() -> Result<()> {
+    use crate::cipher_suite::CipherSuite;
+    use crate::cipher_suite::cipher_suite_aes_128_gcm_sha256::CipherSuiteAes128GcmSha256;
+
+    let provider =
+        crypto::default_provider().expect("a built-in crypto provider is enabled for tests");
+    let suite = |is_client| -> Result<Box<dyn CipherSuite>> {
+        let mut suite = CipherSuiteAes128GcmSha256::new(false);
+        suite.init(provider.clone(), &[1; 48], &[2; 32], &[3; 32], is_client)?;
+        Ok(Box::new(suite))
+    };
+    let mut peer = suite(true)?;
+    let mut conn = server_conn();
+    conn.state.cipher_suite = Some(suite(false)?);
+    conn.state.remote_epoch = 1;
+
+    let mut send = |conn: &mut DTLSConn, sequence| -> Result<()> {
+        let plain = record_with_epoch(0x17, 1, sequence, b"early");
+        let header = RecordLayerHeader::unmarshal(&mut plain.as_slice())?;
+        conn.read(&peer.encrypt(&header, &plain)?)
+    };
+    for sequence in 0..200 {
+        send(&mut conn, sequence)?;
+    }
+    assert_eq!(conn.incoming_decrypted_packets.len(), MAX_EARLY_RECORDS);
+
+    // The bound doesn't apply any more once the handshake has completed.
+    conn.set_handshake_completed();
+    for sequence in 200..400 {
+        send(&mut conn, sequence)?;
+    }
+    assert_eq!(
+        conn.incoming_decrypted_packets.len(),
+        MAX_EARLY_RECORDS + 200
+    );
+    Ok(())
+}
+
+/// A server whose cipher suite has got its keys.
+fn server_conn_with_keys() -> Result<DTLSConn> {
+    use crate::cipher_suite::CipherSuite;
+    use crate::cipher_suite::cipher_suite_aes_128_gcm_sha256::CipherSuiteAes128GcmSha256;
+
+    let mut suite = CipherSuiteAes128GcmSha256::new(false);
+    suite.init(
+        crypto::default_provider().expect("a built-in crypto provider is enabled for tests"),
+        &[1; 48],
+        &[2; 32],
+        &[3; 32],
+        false,
+    )?;
+    let mut conn = server_conn();
+    conn.state.cipher_suite = Some(Box::new(suite));
+    Ok(conn)
+}
+
+/// Only the ChangeCipherSpec of the handshake changes the epoch, and only once.
+#[test]
+fn test_change_cipher_spec_advances_the_epoch_once() -> Result<()> {
+    let mut conn = server_conn_with_keys()?;
+
+    // One of the next epoch isn't queued either.
+    conn.read(&record_with_epoch(0x14, 1, 0, &[1]))?;
+    assert!(conn.incoming_encrypted_packets.is_empty());
+
+    conn.read(&plaintext_record(0x14, 0, &[1]))?;
+    assert_eq!(conn.state.remote_epoch, 1);
+
+    for completed in [false, true] {
+        if completed {
+            conn.set_handshake_completed();
+        }
+        for epoch in 0..300 {
+            for (sequence, body) in [(1000, &[1][..]), (1001, &[1; 40])] {
+                conn.read(&record_with_epoch(0x14, epoch, sequence, body))?;
+            }
+        }
+        assert_eq!(conn.state.remote_epoch, 1, "completed: {completed}");
+        assert_eq!(conn.replay_detector.len(), 1, "completed: {completed}");
+    }
+    assert!(conn.outgoing_packets.is_empty());
+
+    // Nor does one change the epoch that the handshake has ended with.
+    let mut conn = server_conn_with_keys()?;
+    conn.set_handshake_completed();
+    conn.read(&plaintext_record(0x14, 0, &[1]))?;
+    assert_eq!(conn.state.remote_epoch, 0);
+    Ok(())
+}
+
+/// The last epoch has no next one.
+#[test]
+fn test_last_epoch_does_not_overflow() -> Result<()> {
+    for completed in [false, true] {
+        let mut conn = server_conn_with_keys()?;
+        conn.state.remote_epoch = u16::MAX;
+        if completed {
+            conn.set_handshake_completed();
+        }
+        for content_type in [0x14, 0x15, 0x16, 0x17] {
+            let record = record_with_epoch(content_type, u16::MAX, 1, &[1; 40]);
+            conn.read(&record)?;
+        }
+        assert_eq!(conn.state.remote_epoch, u16::MAX);
+    }
+    Ok(())
+}

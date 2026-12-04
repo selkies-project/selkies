@@ -291,15 +291,6 @@ impl Cipher for CipherAesCmHmacSha1 {
             return Err(Error::ErrTooShortRtcp);
         }
 
-        let mut writer = BytesMut::with_capacity(tail_offset);
-
-        writer.extend_from_slice(&encrypted[0..tail_offset]);
-
-        let is_encrypted = encrypted[tail_offset] >> 7;
-        if is_encrypted == 0 {
-            return Ok(writer);
-        }
-
         // Split the auth tag and the cipher text into two parts.
         let actual_tag = &encrypted[encrypted_len - self.rtcp_auth_tag_len()..];
         if actual_tag.len() != self.rtcp_auth_tag_len() {
@@ -319,6 +310,16 @@ impl Cipher for CipherAesCmHmacSha1 {
         // We use a constant time comparison to prevent timing attacks.
         if !constant_time_eq(actual_tag, expected_tag) {
             return Err(Error::RtcpFailedToVerifyAuthTag);
+        }
+
+        let mut writer = BytesMut::with_capacity(tail_offset);
+        writer.extend_from_slice(&encrypted[..tail_offset]);
+
+        // The E flag says whether the packet is encrypted. It is always authenticated
+        // (RFC 3711 section 3.4), so this has to come after the tag has been verified.
+        let is_encrypted = encrypted[tail_offset] >> 7;
+        if is_encrypted == 0 {
+            return Ok(writer);
         }
 
         let counter = generate_counter(

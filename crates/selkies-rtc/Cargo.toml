@@ -19,16 +19,16 @@ name = "selkies_rtc"
 path = "src/lib.rs"
 
 [dependencies]
-rtc-sctp = "=0.21.1"
-rtc-sdp = "=0.21.1"
-rtc-shared = "=0.21.1"
-rtc-ice = { version = "=0.21.1", default-features = false }
-rtc-stun = { version = "=0.21.1", default-features = false }
-rtc-turn = { version = "=0.21.1", default-features = false }
-rtc-dtls = { version = "=0.21.1", default-features = false, features = ["crypto-aws-lc-rs"] }
-rtc-srtp = { version = "=0.21.1", default-features = false }
-rtc-crypto = { version = "=0.21.1", default-features = false }
-rtc-mdns = "=0.21.1"
+rtc-sctp = "=0.21.2"
+rtc-sdp = "=0.21.2"
+rtc-shared = "=0.21.2"
+rtc-ice = { version = "=0.21.2", default-features = false }
+rtc-stun = { version = "=0.21.2", default-features = false }
+rtc-turn = { version = "=0.21.2", default-features = false }
+rtc-dtls = { version = "=0.21.2", default-features = false, features = ["crypto-aws-lc-rs"] }
+rtc-srtp = { version = "=0.21.2", default-features = false }
+rtc-crypto = { version = "=0.21.2", default-features = false }
+rtc-mdns = "=0.21.2"
 sansio = "1"
 base64 = "0.23"
 percent-encoding = "2"
@@ -52,11 +52,11 @@ memchr = "2"
 # Criterion's API, timed by CodSpeed's instrument under `cargo codspeed` (.github/workflows/codspeed.yaml,
 # which installs the cargo-codspeed of the same version) and by Criterion under `cargo bench`.
 criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
-rtc-crypto = { version = "=0.21.1", default-features = false, features = ["test-support"] }
+rtc-crypto = { version = "=0.21.2", default-features = false, features = ["test-support"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 crc32c = "0.6"
-rtc-rtp = "=0.21.1"
-rtc-rtcp = "=0.21.1"
+rtc-rtp = "=0.21.2"
+rtc-rtcp = "=0.21.2"
 
 [[bench]]
 name = "hot_paths"

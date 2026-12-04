@@ -192,6 +192,10 @@ pub struct Candidate {
     pub(crate) last_sent: Option<Instant>,
     /// When traffic was last received on this candidate, or `None` if none ever has been.
     pub(crate) last_received: Option<Instant>,
+    /// When the remote agent last proved that it is at this (remote) candidate: the time of its
+    /// last authenticated STUN request, or response to one of ours. This is what consent freshness
+    /// goes by.
+    pub(crate) last_authenticated: Option<Instant>,
 
     pub(crate) foundation_override: String,
     pub(crate) priority_override: u32,
@@ -218,6 +222,7 @@ impl Default for Candidate {
 
             last_sent: None,
             last_received: None,
+            last_authenticated: None,
 
             foundation_override: String::new(),
             priority_override: 0,
@@ -332,7 +337,7 @@ impl Candidate {
         // one.
         (1 << 24) * u32::from(self.candidate_type().preference())
             + (1 << 8) * u32::from(self.local_preference())
-            + (256 - u32::from(self.component()))
+            + 256u32.saturating_sub(u32::from(self.component()))
     }
 
     /// Returns `Option<CandidateRelatedAddress>`.
@@ -413,7 +418,7 @@ impl Candidate {
 
     /// Records traffic on this candidate, updating its last-sent or last-received time.
     ///
-    /// Feeds consent freshness — a pair that stops seeing traffic is eventually abandoned.
+    /// This is bookkeeping for any traffic at all; consent freshness goes by authenticated STUN only.
     pub fn seen(&mut self, now: Instant, outbound: bool) {
         if outbound {
             self.set_last_sent(now);
@@ -554,8 +559,14 @@ pub fn unmarshal_candidate(raw: &str) -> Result<Candidate> {
     // Foundation
     let foundation = split[0].to_owned();
 
-    // Component
+    // Component, which is from 1 to 256 (RFC 8445 section 5.1.1.1)
     let component: u16 = split[1].parse()?;
+    if !(1..=256).contains(&component) {
+        return Err(Error::Other(format!(
+            "{:?}: {component} is not from 1 to 256",
+            Error::ErrParseComponent
+        )));
+    }
 
     // Network
     let network = split[2].to_owned();

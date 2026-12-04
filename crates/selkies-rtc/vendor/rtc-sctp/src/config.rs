@@ -66,6 +66,18 @@ pub(crate) fn default_random_fill(output: &mut [u8]) {
     rand::fill(output);
 }
 
+/// How an association picks the stream whose message it sends next.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StreamScheduler {
+    /// One queue in the order messages were written, unordered messages first.
+    #[default]
+    FirstComeFirstServed,
+    /// Each stream gets a share of the bytes sent in proportion to its weight, a whole message
+    /// at a time (RFC 8260 section 3.6, which RFC 8831 section 6.4 asks of WebRTC).
+    WeightedFairQueueing,
+}
+
 /// Config collects the arguments to create_association construction into
 /// a single structure
 #[derive(Debug, Clone)]
@@ -77,6 +89,7 @@ pub struct TransportConfig {
     max_num_outbound_streams: u16,
     max_num_inbound_streams: u16,
     timer_config: TimerConfig,
+    stream_scheduler: StreamScheduler,
     random_fill: RandomFill,
 }
 
@@ -90,6 +103,7 @@ impl Default for TransportConfig {
             max_num_outbound_streams: u16::MAX,
             max_num_inbound_streams: u16::MAX,
             timer_config: TimerConfig::default(),
+            stream_scheduler: StreamScheduler::default(),
             random_fill: default_random_fill,
         }
     }
@@ -140,6 +154,12 @@ impl TransportConfig {
         self
     }
 
+    /// Chooses how the next message to send is picked among the streams.
+    pub fn with_stream_scheduler(mut self, value: StreamScheduler) -> Self {
+        self.stream_scheduler = value;
+        self
+    }
+
     /// Draws the initial TSN, the state cookie, and a connecting association's placeholder
     /// peer tag from `value`, an application's own CSPRNG, rather than from `rand`.
     pub fn with_random_fill(mut self, value: RandomFill) -> Self {
@@ -185,6 +205,11 @@ impl TransportConfig {
     /// The configured retransmission limits.
     pub fn timer_config(&self) -> TimerConfig {
         self.timer_config
+    }
+
+    /// The configured stream scheduler.
+    pub fn stream_scheduler(&self) -> StreamScheduler {
+        self.stream_scheduler
     }
 }
 

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use crypto::{AeadAlgorithm, AeadCipher, RTCCryptoProvider};
 
 use super::*;
-use crate::content::*;
 use crate::record_layer::record_layer_header::*; // what about Aes256Gcm?
 
 const CRYPTO_CHACHA20_TAG_LENGTH: usize = 16;
@@ -104,10 +103,6 @@ impl CryptoChaCha20 {
     pub fn decrypt(&mut self, r: &[u8]) -> Result<Vec<u8>> {
         let mut reader = Cursor::new(r);
         let h = RecordLayerHeader::unmarshal(&mut reader)?;
-        if h.content_type == ContentType::ChangeCipherSpec {
-            // Nothing to encrypt with ChangeCipherSpec
-            return Ok(r.to_vec());
-        }
 
         let mut nonce = self.remote_write_iv;
         noncegen(&mut nonce[..], h.epoch, h.sequence_number);

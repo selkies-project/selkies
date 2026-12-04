@@ -1,5 +1,5 @@
 diff --git a/src/agent/agent_selector.rs b/src/agent/agent_selector.rs
-index 9284873..95425e2 100644
+index b96fd7d..2d16892 100644
 --- a/src/agent/agent_selector.rs
 +++ b/src/agent/agent_selector.rs
 @@ -1,4 +1,5 @@
@@ -17,7 +17,7 @@ index 9284873..95425e2 100644
                          Box::new(Username::new(ATTR_USERNAME, username)),
                          Box::<UseCandidateAttr>::default(),
                          Box::new(AttrControlling(self.tie_breaker)),
-@@ -270,7 +271,7 @@ impl ControllingSelector for Agent {
+@@ -272,7 +273,7 @@ impl ControllingSelector for Agent {
              let mut msg = Message::new();
              let result = msg.build(&[
                  Box::new(BINDING_REQUEST),
@@ -26,7 +26,7 @@ index 9284873..95425e2 100644
                  Box::new(Username::new(ATTR_USERNAME, username)),
                  Box::new(AttrControlling(self.tie_breaker)),
                  Box::new(PriorityAttr(self.local_candidates[local_index].priority())),
-@@ -438,7 +439,7 @@ impl ControlledSelector for Agent {
+@@ -455,7 +456,7 @@ impl ControlledSelector for Agent {
              let mut msg = Message::new();
              let result = msg.build(&[
                  Box::new(BINDING_REQUEST),
@@ -36,11 +36,11 @@ index 9284873..95425e2 100644
                  Box::new(AttrControlled(self.tie_breaker)),
                  Box::new(PriorityAttr(self.local_candidates[local_index].priority())),
 diff --git a/src/agent/agent_test.rs b/src/agent/agent_test.rs
-index 185e30a..9b9e82d 100644
+index 5356f58..279730e 100644
 --- a/src/agent/agent_test.rs
 +++ b/src/agent/agent_test.rs
-@@ -3386,3 +3386,172 @@ fn test_stats_snapshot_reports_the_callers_instant_throughout() -> Result<()> {
- 
+@@ -4044,3 +4044,172 @@ fn test_pending_mdns_queries_are_capped() -> Result<()> {
+     assert!(agent.mdns_queries.is_empty());
      Ok(())
  }
 +
@@ -213,10 +213,10 @@ index 185e30a..9b9e82d 100644
 +    a.close()
 +}
 diff --git a/src/agent/mod.rs b/src/agent/mod.rs
-index 37ba95c..4ee16f4 100644
+index bafec41..0920bed 100644
 --- a/src/agent/mod.rs
 +++ b/src/agent/mod.rs
-@@ -646,10 +646,7 @@ impl Agent {
+@@ -719,10 +719,7 @@ impl Agent {
          remote_ufrag: String,
          remote_pwd: String,
      ) -> Result<()> {

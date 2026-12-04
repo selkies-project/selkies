@@ -315,3 +315,113 @@ fn test_rtcp_short_packet_errors() -> Result<()> {
 
     Ok(())
 }
+
+const ALL_PROFILES: [ProtectionProfile; 6] = [
+    ProtectionProfile::Aes128CmHmacSha1_80,
+    ProtectionProfile::Aes128CmHmacSha1_32,
+    ProtectionProfile::Aes256CmHmacSha1_80,
+    ProtectionProfile::Aes256CmHmacSha1_32,
+    ProtectionProfile::AeadAes128Gcm,
+    ProtectionProfile::AeadAes256Gcm,
+];
+
+/// BYE for SSRC 0x11111111.
+const BYE: [u8; 8] = [0x81, 0xcb, 0x00, 0x01, 0x11, 0x11, 0x11, 0x11];
+
+fn context_for(profile: ProtectionProfile) -> Result<Context> {
+    Context::new(
+        &vec![1; profile.key_len()],
+        &vec![2; profile.salt_len()],
+        profile,
+        None,
+        Some(srtcp_replay_protection(64)),
+        test_crypto_provider().crypto(),
+    )
+}
+
+/// `rtcp` as an SRTCP packet whose authentication tag is all zeros.
+fn forged_rtcp(profile: ProtectionProfile, rtcp: &[u8], esrtcp_word: u32) -> Vec<u8> {
+    let mut raw = rtcp.to_vec();
+    raw.extend(vec![0; profile.aead_auth_tag_len()]);
+    raw.extend_from_slice(&esrtcp_word.to_be_bytes());
+    raw.extend(vec![0; profile.rtcp_auth_tag_len()]);
+    raw
+}
+
+/// The authentication tag is mandatory, whether or not the packet is encrypted (RFC 3711 section
+/// 3.4). Packets with the E flag clear used to be accepted without verifying it.
+#[test]
+fn test_forged_rtcp_is_rejected_without_a_trace() -> Result<()> {
+    for profile in ALL_PROFILES {
+        for flag in [0, 1 << 31] {
+            for index in [0, 1, 0x3fff_ffff, 0x4000_0000, 0x7fff_fff0, 0x7fff_ffff] {
+                let mut decrypt_context = context_for(profile)?;
+                let forged = forged_rtcp(profile, &BYE, flag | index);
+                assert!(
+                    decrypt_context.decrypt_rtcp(&forged).is_err(),
+                    "{profile:?} {flag:#x} {index:#x}"
+                );
+                assert!(decrypt_context.srtcp_ssrc_states.is_empty());
+
+                // It must not keep genuine packets out.
+                let mut encrypt_context = context_for(profile)?;
+                for _ in 0..3 {
+                    let genuine = encrypt_context.encrypt_rtcp(&BYE)?;
+                    assert!(decrypt_context.decrypt_rtcp(&forged).is_err());
+                    assert_eq!(decrypt_context.decrypt_rtcp(&genuine)?, BYE[..]);
+                    assert!(decrypt_context.decrypt_rtcp(&genuine).is_err(), "replayed");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The E flag is authenticated, so it can't be changed on the way.
+#[test]
+fn test_rtcp_encryption_flag_is_authenticated() -> Result<()> {
+    for profile in ALL_PROFILES {
+        let mut packet = context_for(profile)?.encrypt_rtcp(&BYE)?;
+        let word = packet.len() - profile.rtcp_auth_tag_len() - SRTCP_INDEX_SIZE;
+        packet[word] ^= 0x80;
+        assert!(
+            context_for(profile)?.decrypt_rtcp(&packet).is_err(),
+            "{profile:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A packet that is authenticated, but not encrypted, is accepted, once.
+#[test]
+fn test_unencrypted_rtcp_with_a_valid_tag() -> Result<()> {
+    use crate::key_derivation::LABEL_SRTCP_AUTHENTICATION_TAG;
+
+    let provider = test_crypto_provider();
+    for profile in &ALL_PROFILES[..2] {
+        let auth_key = aes_cm_key_derivation(
+            provider.crypto(),
+            LABEL_SRTCP_AUTHENTICATION_TAG,
+            &vec![1; profile.key_len()],
+            &vec![2; profile.salt_len()],
+            0,
+            profile.auth_key_len(),
+        )?;
+        let mut packet = [&BYE[..], &[1, 2, 3, 4], &7u32.to_be_bytes()].concat();
+        let mut tag = [0; 20];
+        provider
+            .crypto()
+            .new_hmac(crypto::HmacAlgorithm::Sha1, &auth_key)
+            .and_then(|mut mac| mac.sign(&[&packet], &mut tag))
+            .map_err(|err| Error::Crypto(err.to_string()))?;
+        packet.extend_from_slice(&tag[..profile.rtcp_auth_tag_len()]);
+
+        let mut context = context_for(*profile)?;
+        assert_eq!(
+            context.decrypt_rtcp(&packet)?,
+            [&BYE[..], &[1, 2, 3, 4]].concat()
+        );
+        assert!(context.decrypt_rtcp(&packet).is_err(), "replayed");
+    }
+    Ok(())
+}

@@ -79,6 +79,14 @@ pub(crate) struct UfragPwd {
     pub(crate) pending_local_credentials: Option<Credentials>,
 }
 
+/// Most remote candidates an agent holds. Browsers signal a few dozen at most, and each is paired
+/// with every local candidate.
+pub(crate) const MAX_REMOTE_CANDIDATES: usize = 256;
+
+/// Most remote `.local` candidates waiting to be resolved at once. Each is a multicast query,
+/// repeated for as long as it stays unanswered.
+pub(crate) const MAX_PENDING_MDNS_QUERIES: usize = 64;
+
 fn assert_inbound_username(m: &Message, expected_username: &str) -> Result<()> {
     let mut username = Username::new(ATTR_USERNAME, String::new());
     username.get_from(m)?;
@@ -95,12 +103,25 @@ fn assert_inbound_username(m: &Message, expected_username: &str) -> Result<()> {
     Ok(())
 }
 
+/// Checks `m`'s MESSAGE-INTEGRITY, and drops the attributes that follow it.
+///
+/// The integrity does not cover what comes after it, so RFC 8489 §14.5 has those attributes
+/// ignored: otherwise a captured check could be replayed with any attribute appended.
 fn assert_inbound_message_integrity(
     m: &mut Message,
     key: &[u8],
     crypto: &dyn RTCCrypto,
 ) -> Result<()> {
-    MessageIntegrity::check(m, key, crypto)
+    MessageIntegrity::check(m, key, crypto)?;
+
+    let attributes = &mut m.attributes.0;
+    if let Some(index) = attributes
+        .iter()
+        .position(|a| a.typ == ATTR_MESSAGE_INTEGRITY)
+    {
+        attributes.truncate(index + 1);
+    }
+    Ok(())
 }
 
 /// What the agent reports to its caller.
@@ -485,6 +506,26 @@ impl Agent {
                 return Err(Error::ErrAddressParseFailed);
             }
 
+            // The same candidate arrives again with every renegotiation.
+            if self
+                .mdns_queries
+                .values()
+                .chain(&self.remote_candidates)
+                .any(|cand| cand.equal(&c))
+            {
+                return Ok(false);
+            }
+
+            if self.mdns_queries.len() >= MAX_PENDING_MDNS_QUERIES {
+                warn!(
+                    "[{}]: ignoring remote mDNS candidate {}: {} are already being resolved",
+                    self.get_name(),
+                    c.address(),
+                    MAX_PENDING_MDNS_QUERIES
+                );
+                return Ok(false);
+            }
+
             if let Some(mdns_conn) = &mut self.mdns {
                 let query_id = mdns_conn.schedule_query(c.address());
                 self.mdns_queries.insert(query_id, c);
@@ -493,13 +534,26 @@ impl Agent {
             return Ok(false);
         }
 
-        self.trigger_request_connectivity_check(vec![c]);
-        Ok(true)
+        Ok(self.trigger_request_connectivity_check(vec![c]))
     }
 
-    fn trigger_request_connectivity_check(&mut self, remote_candidates: Vec<Candidate>) {
+    /// Adds the candidates, pairing each with the local ones. Returns `false` if there was no room
+    /// for some of them.
+    fn trigger_request_connectivity_check(&mut self, remote_candidates: Vec<Candidate>) -> bool {
+        let mut all_added = true;
         for c in remote_candidates {
             if !self.remote_candidates.iter().any(|cand| cand.equal(&c)) {
+                if self.remote_candidates.len() >= MAX_REMOTE_CANDIDATES {
+                    warn!(
+                        "[{}]: ignoring remote candidate {}: already holding {}",
+                        self.get_name(),
+                        c,
+                        MAX_REMOTE_CANDIDATES
+                    );
+                    all_added = false;
+                    continue;
+                }
+
                 self.remote_candidates.push(c);
                 let remote_index = self.remote_candidates.len() - 1;
 
@@ -514,6 +568,7 @@ impl Agent {
                 self.request_connectivity_check();
             }
         }
+        all_added
     }
 
     /// Sets the credentials of the remote agent.
@@ -574,11 +629,29 @@ impl Agent {
 
     /// Whether a non-STUN datagram on `transport` should be accepted as media.
     ///
-    /// Guards against accepting media from an address that has not passed a connectivity check.
+    /// Guards against accepting media from an address that has not passed a connectivity check:
+    /// see [`Agent::is_authenticated_remote`]. Accepting it does not refresh consent.
     pub fn is_valid_non_stun_traffic(&mut self, now: Instant, transport: TransportContext) -> bool {
         self.find_local_candidate(transport.local_addr, transport.transport_protocol)
             .is_some()
             && self.validate_non_stun_traffic(now, transport.peer_addr)
+    }
+
+    /// Whether `addr` is a remote address that has completed an authenticated STUN exchange with
+    /// this agent since the last ICE restart, and so may send media.
+    ///
+    /// This is deliberately not limited to the selected pair. Both agents may be using different
+    /// pairs while nomination settles, and a peer whose NAT mapping changes sends from the new
+    /// address as soon as its next check has arrived from there.
+    pub fn is_authenticated_remote(&self, addr: SocketAddr) -> bool {
+        self.remote_candidates
+            .iter()
+            .any(|c| c.last_authenticated.is_some() && c.addr() == addr)
+    }
+
+    /// How many remote candidates the agent holds, counting those still being resolved over mDNS.
+    pub fn remote_candidate_count(&self) -> usize {
+        self.remote_candidates.len() + self.mdns_queries.len()
     }
 
     fn get_timeout_interval(&self) -> Duration {
@@ -927,10 +1000,12 @@ impl Agent {
                 |&pair_index| {
                     let remote_index = self.candidate_pairs[pair_index].remote_index;
 
-                    let last_received = self.remote_candidates[remote_index]
-                        .last_received()
+                    // Only authenticated STUN shows that the peer is still there (RFC 7675):
+                    // anything else can be sent by whoever is able to spoof its address.
+                    let last_authenticated = self.remote_candidates[remote_index]
+                        .last_authenticated
                         .unwrap_or(self.start_time);
-                    let disconnected_time = now.saturating_duration_since(last_received);
+                    let disconnected_time = now.saturating_duration_since(last_authenticated);
                     (true, disconnected_time)
                 },
             )
@@ -1000,6 +1075,13 @@ impl Agent {
             self.local_candidates.clear();
         }
         self.remote_candidates.clear();
+
+        // Candidates still being resolved belong to the session that is ending too.
+        for (query_id, _) in self.mdns_queries.drain() {
+            if let Some(mdns_conn) = &mut self.mdns {
+                mdns_conn.cancel_query(query_id);
+            }
+        }
 
         // Candidate pairs reference candidates by index, so once the candidates are
         // removed every pair - and the `selected_pair`/`nominated_pair` indices into
@@ -1247,6 +1329,98 @@ impl Agent {
         None
     }
 
+    /// RFC 8445 Section 7.3.1.1 - Detecting and Repairing Role Conflicts.
+    ///
+    /// `m` is a Binding request that has passed the username and MESSAGE-INTEGRITY checks: a
+    /// conflict changes our role and drops the nomination, so nobody else may declare one.
+    fn handle_role_conflict(
+        &mut self,
+        now: Instant,
+        m: &Message,
+        local_index: usize,
+        remote_addr: SocketAddr,
+    ) -> Result<()> {
+        if self.is_controlling {
+            if m.contains(ATTR_ICE_CONTROLLING) {
+                // Both agents are controlling - role conflict detected
+                let mut remote_controlling = crate::attributes::control::AttrControlling::default();
+                if let Err(err) = remote_controlling.get_from(m) {
+                    warn!(
+                        "[{}]: Failed to get remote ICE-CONTROLLING attribute: {}",
+                        self.get_name(),
+                        err
+                    );
+                    return Err(err);
+                }
+
+                debug!(
+                    "[{}]: Role conflict detected (both controlling), local tiebreaker: {}, remote tiebreaker: {}",
+                    self.get_name(),
+                    self.tie_breaker,
+                    remote_controlling.0
+                );
+
+                // Send 487 Role Conflict error
+                if let Some(remote_index) = self.find_remote_candidate(remote_addr) {
+                    self.send_role_conflict_error(now, m, local_index, remote_index);
+                }
+
+                // Compare tiebreakers - if ours is smaller, we switch to controlled
+                if self.tie_breaker < remote_controlling.0 {
+                    info!(
+                        "[{}]: Switching from controlling to controlled due to role conflict (smaller tiebreaker)",
+                        self.get_name()
+                    );
+                    self.switch_role(now);
+                }
+                // Continue processing the message after handling role conflict
+            } else if m.contains(ATTR_USE_CANDIDATE) {
+                // USE-CANDIDATE only has meaning on the controlled side (RFC 8445 7.3.1.5), and
+                // role conflicts are decided by ICE-CONTROLLING/ICE-CONTROLLED alone. Like
+                // libwebrtc, ignore it and answer the check.
+                debug!(
+                    "[{}]: USE-CANDIDATE without ICE-CONTROLLING while controlling; ignoring USE-CANDIDATE and answering the check",
+                    self.get_name(),
+                );
+            }
+        } else if m.contains(ATTR_ICE_CONTROLLED) {
+            // Both agents are controlled - role conflict detected
+            let mut remote_controlled = crate::attributes::control::AttrControlled::default();
+            if let Err(err) = remote_controlled.get_from(m) {
+                warn!(
+                    "[{}]: Failed to get remote ICE-CONTROLLED attribute: {}",
+                    self.get_name(),
+                    err
+                );
+                return Err(err);
+            }
+
+            debug!(
+                "[{}]: Role conflict detected (both controlled), local tiebreaker: {}, remote tiebreaker: {}",
+                self.get_name(),
+                self.tie_breaker,
+                remote_controlled.0
+            );
+
+            // Send 487 Role Conflict error
+            if let Some(remote_index) = self.find_remote_candidate(remote_addr) {
+                self.send_role_conflict_error(now, m, local_index, remote_index);
+            }
+
+            // Compare tiebreakers - if ours is larger, we switch to controlling
+            if self.tie_breaker > remote_controlled.0 {
+                info!(
+                    "[{}]: Switching from controlled to controlling due to role conflict (larger tiebreaker)",
+                    self.get_name()
+                );
+                self.switch_role(now);
+            }
+            // Continue processing the message after handling role conflict
+        }
+
+        Ok(())
+    }
+
     /// Processes STUN traffic from a remote candidate.
     pub(crate) fn handle_inbound(
         &mut self,
@@ -1271,89 +1445,6 @@ impl Agent {
             return Err(Error::ErrUnhandledStunpacket);
         }
 
-        // RFC 8445 Section 7.3.1.1 - Detecting and Repairing Role Conflicts
-        if self.is_controlling {
-            if m.contains(ATTR_ICE_CONTROLLING) {
-                // Both agents are controlling - role conflict detected
-                let mut remote_controlling = crate::attributes::control::AttrControlling::default();
-                if let Err(err) = remote_controlling.get_from(m) {
-                    warn!(
-                        "[{}]: Failed to get remote ICE-CONTROLLING attribute: {}",
-                        self.get_name(),
-                        err
-                    );
-                    return Err(err);
-                }
-
-                debug!(
-                    "[{}]: Role conflict detected (both controlling), local tiebreaker: {}, remote tiebreaker: {}",
-                    self.get_name(),
-                    self.tie_breaker,
-                    remote_controlling.0
-                );
-
-                // Only process if this is a request (not a response)
-                if m.typ.class == CLASS_REQUEST {
-                    // Send 487 Role Conflict error
-                    if let Some(remote_index) = self.find_remote_candidate(remote_addr) {
-                        self.send_role_conflict_error(now, m, local_index, remote_index);
-                    }
-
-                    // Compare tiebreakers - if ours is smaller, we switch to controlled
-                    if self.tie_breaker < remote_controlling.0 {
-                        info!(
-                            "[{}]: Switching from controlling to controlled due to role conflict (smaller tiebreaker)",
-                            self.get_name()
-                        );
-                        self.switch_role(now);
-                    }
-                }
-                // Continue processing the message after handling role conflict
-            } else if m.contains(ATTR_USE_CANDIDATE) {
-                debug!(
-                    "[{}]: useCandidate && a.isControlling == true",
-                    self.get_name(),
-                );
-                return Err(Error::ErrUnexpectedStunrequestMessage);
-            }
-        } else if m.contains(ATTR_ICE_CONTROLLED) {
-            // Both agents are controlled - role conflict detected
-            let mut remote_controlled = crate::attributes::control::AttrControlled::default();
-            if let Err(err) = remote_controlled.get_from(m) {
-                warn!(
-                    "[{}]: Failed to get remote ICE-CONTROLLED attribute: {}",
-                    self.get_name(),
-                    err
-                );
-                return Err(err);
-            }
-
-            debug!(
-                "[{}]: Role conflict detected (both controlled), local tiebreaker: {}, remote tiebreaker: {}",
-                self.get_name(),
-                self.tie_breaker,
-                remote_controlled.0
-            );
-
-            // Only process if this is a request (not a response)
-            if m.typ.class == CLASS_REQUEST {
-                // Send 487 Role Conflict error
-                if let Some(remote_index) = self.find_remote_candidate(remote_addr) {
-                    self.send_role_conflict_error(now, m, local_index, remote_index);
-                }
-
-                // Compare tiebreakers - if ours is larger, we switch to controlling
-                if self.tie_breaker > remote_controlled.0 {
-                    info!(
-                        "[{}]: Switching from controlled to controlling due to role conflict (larger tiebreaker)",
-                        self.get_name()
-                    );
-                    self.switch_role(now);
-                }
-            }
-            // Continue processing the message after handling role conflict
-        }
-
         let Some(remote_credentials) = &self.ufrag_pwd.remote_credentials else {
             debug!(
                 "[{}]: ufrag_pwd.remote_credentials.is_none",
@@ -1363,6 +1454,7 @@ impl Agent {
         };
 
         let mut remote_candidate_index = self.find_remote_candidate(remote_addr);
+        let mut authenticated = false;
         if m.typ.class == CLASS_SUCCESS_RESPONSE {
             if let Err(err) = assert_inbound_message_integrity(
                 m,
@@ -1379,7 +1471,10 @@ impl Agent {
             }
 
             if let Some(remote_index) = &remote_candidate_index {
-                self.handle_success_response(now, m, local_index, *remote_index, remote_addr);
+                // Signed is not enough for a response: it must also answer a request of ours, or
+                // an old one could be replayed.
+                authenticated =
+                    self.handle_success_response(now, m, local_index, *remote_index, remote_addr);
             } else {
                 warn!(
                     "[{}]: discard success message from ({}), no such remote",
@@ -1415,6 +1510,8 @@ impl Agent {
                     return Err(err);
                 }
             }
+
+            self.handle_role_conflict(now, m, local_index, remote_addr)?;
 
             if remote_candidate_index.is_none() {
                 // Use the local candidate's network type for the peer-reflexive candidate
@@ -1471,28 +1568,35 @@ impl Agent {
 
             if let Some(remote_index) = &remote_candidate_index {
                 self.handle_binding_request(now, m, local_index, *remote_index);
+                authenticated = true;
             }
         }
 
         if let Some(remote_index) = remote_candidate_index {
-            self.remote_candidates[remote_index].seen(now, false);
+            let remote_candidate = &mut self.remote_candidates[remote_index];
+            remote_candidate.seen(now, false);
+            if authenticated {
+                remote_candidate.last_authenticated = Some(now);
+            }
         }
 
         Ok(())
     }
 
     // Processes non STUN traffic from a remote candidate, and returns true if it is an actual
-    // remote candidate.
+    // remote candidate that has authenticated itself.
     pub(crate) fn validate_non_stun_traffic(
         &mut self,
         now: Instant,
         remote_addr: SocketAddr,
     ) -> bool {
-        self.find_remote_candidate(remote_addr)
-            .is_some_and(|remote_index| {
-                self.remote_candidates[remote_index].seen(now, false);
-                true
-            })
+        if !self.is_authenticated_remote(remote_addr) {
+            return false;
+        }
+        if let Some(remote_index) = self.find_remote_candidate(remote_addr) {
+            self.remote_candidates[remote_index].seen(now, false);
+        }
+        true
     }
 
     pub(crate) fn send_stun(

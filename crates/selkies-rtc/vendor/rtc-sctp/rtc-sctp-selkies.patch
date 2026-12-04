@@ -1,8 +1,8 @@
 diff --git a/src/association/association_test.rs b/src/association/association_test.rs
-index c91f232..7bffb16 100644
+index f25a0fa..5719d2a 100644
 --- a/src/association/association_test.rs
 +++ b/src/association/association_test.rs
-@@ -16,6 +16,19 @@ fn create_association(config: TransportConfig) -> Association {
+@@ -18,6 +18,19 @@ fn create_association(config: TransportConfig) -> Association {
      )
  }
  
@@ -22,7 +22,18 @@ index c91f232..7bffb16 100644
  // `create_forward_tsn` no longer rescans the in-flight window; it emits the
  // `fwd_tsn_stream_map` that the RFC 3758 C2 loops fill via
  // `note_abandoned_for_forward_tsn` as each chunk is abandoned. These unit tests
-@@ -967,10 +980,10 @@ fn test_timed_abandonment_preserves_t3_restart_for_outstanding_data() -> Result<
+@@ -422,7 +435,9 @@ fn test_assoc_handle_init_ack_forward_tsn_supported_param() -> Result<()> {
+     };
+     // State cookie (mandatory in INIT ACK) plus the ForwardTsnSupported
+     // parameter, with no Supported Extensions list.
+-    init_ack.params.push(Box::new(ParamStateCookie::new()));
++    init_ack.params.push(Box::new(ParamStateCookie::new(
++        crate::config::default_random_fill,
++    )));
+     init_ack.params.push(Box::new(ParamForwardTsnSupported));
+ 
+     a.handle_init_ack(&pkt, &init_ack, Instant::now())?;
+@@ -1014,10 +1029,10 @@ fn test_timed_abandonment_preserves_t3_restart_for_outstanding_data() -> Result<
              ..Default::default()
          };
          a.handle_sack(&sack, at)?;
@@ -35,13 +46,40 @@ index c91f232..7bffb16 100644
              a.poll_timeout(),
              "duplicate SACK must not restart T3"
          );
+@@ -1926,7 +1941,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+     for initial in [0, 1000, u32::MAX - 10, u32::MAX] {
+         let mut a = create_association(TransportConfig::default());
+         a.peer_last_tsn = initial;
+-        for ahead in [MAX_TSN_AHEAD + 1, 100_000, (1 << 31) - 1, 1 << 31] {
++        for ahead in [MAX_TSN_AHEAD + 1, 100_000, (1 << 31) - 1] {
+             let d = data_ahead(&a, ahead, 1);
+             a.handle_data(&d)?;
+             assert!(a.payload_queue.is_empty(), "{initial} + {ahead}");
+@@ -1936,6 +1951,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+         assert!(a.payload_queue.pop_duplicates().is_empty());
+         assert!(a.immediate_ack_triggered);
+ 
++        // Exactly 2^31 away is neither ahead nor behind: not kept either, and named a duplicate.
++        let d = data_ahead(&a, 1 << 31, 1);
++        a.handle_data(&d)?;
++        assert!(a.payload_queue.is_empty(), "{initial} + 2^31");
++        assert!(a.streams.is_empty(), "{initial} + 2^31");
++        assert_eq!(
++            a.payload_queue.pop_duplicates(),
++            [d.tsn],
++            "{initial} + 2^31"
++        );
++
+         for ahead in [MAX_TSN_AHEAD, MAX_TSN_AHEAD - 1, 2] {
+             let d = data_ahead(&a, ahead, 1);
+             a.handle_data(&d)?;
 diff --git a/src/association/mod.rs b/src/association/mod.rs
-index f29e75c..1e0995b 100644
+index eec78c0..957531d 100644
 --- a/src/association/mod.rs
 +++ b/src/association/mod.rs
 @@ -24,7 +24,10 @@ use crate::chunk::{
      chunk_shutdown_complete::ChunkShutdownComplete,
-     chunk_type::CT_FORWARD_TSN,
+     chunk_type::{CT_FORWARD_TSN, CT_RECONFIG},
  };
 -use crate::config::{COMMON_HEADER_SIZE, DATA_CHUNK_HEADER_SIZE, ServerConfig, TransportConfig};
 +use crate::config::{
@@ -51,7 +89,7 @@ index f29e75c..1e0995b 100644
  use crate::packet::{CommonHeader, Packet};
  use crate::param::{
      Param,
-@@ -49,7 +52,6 @@ use timer::{ACK_INTERVAL, RtoManager, Timer, TimerTable};
+@@ -50,7 +53,6 @@ use timer::{ACK_INTERVAL, RtoManager, Timer, TimerTable};
  use crate::association::stream::RecvSendState;
  use bytes::{Bytes, BytesMut};
  use log::{debug, error, trace, warn};
@@ -59,7 +97,7 @@ index f29e75c..1e0995b 100644
  use rustc_hash::{FxHashMap, FxHashSet};
  use std::collections::{HashMap, VecDeque};
  use std::net::SocketAddr;
-@@ -194,6 +196,8 @@ pub struct Association {
+@@ -200,6 +202,8 @@ pub struct Association {
      my_max_num_inbound_streams: u16,
      my_max_num_outbound_streams: u16,
      my_cookie: Option<ParamStateCookie>,
@@ -68,34 +106,31 @@ index f29e75c..1e0995b 100644
  
      pub(crate) payload_queue: PayloadQueue,
      inflight_queue: PayloadQueue,
-@@ -223,6 +227,9 @@ pub struct Association {
+@@ -231,6 +235,7 @@ pub struct Association {
  
      // Congestion control parameters
      max_receive_buffer_size: u32,
 +    max_reassembly_bytes: u32,
-+    /// Streams the peer's INIT or INIT ACK opened for its sends; 0 before it named a count.
-+    peer_num_outbound_streams: u16,
      // my congestion window size
      pub(crate) cwnd: u32,
      // calculated peer's receiver windows size
-@@ -298,6 +305,7 @@ impl Default for Association {
-             my_max_num_inbound_streams: 0,
-             my_max_num_outbound_streams: 0,
+@@ -310,6 +315,7 @@ impl Default for Association {
+             my_max_num_inbound_streams: u16::MAX,
+             my_max_num_outbound_streams: u16::MAX,
              my_cookie: None,
 +            random_fill: default_random_fill,
  
              payload_queue: PayloadQueue::default(),
              inflight_queue: PayloadQueue::default(),
-@@ -318,6 +326,8 @@ impl Default for Association {
+@@ -332,6 +338,7 @@ impl Default for Association {
  
              // Congestion control parameters
              max_receive_buffer_size: 0,
 +            max_reassembly_bytes: 0,
-+            peer_num_outbound_streams: 0,
              // my congestion window size
              cwnd: 0,
              // calculated peer's receiver windows size
-@@ -382,9 +392,13 @@ impl Association {
+@@ -397,9 +404,13 @@ impl Association {
          // min > max) and overflowed near `u32::MAX`, both reachable through
          // `EndpointConfig::max_payload_size` and MTU-derived payload budgets.
          let cwnd = mtu.saturating_mul(2).max(4380).min(mtu.saturating_mul(4));
@@ -112,7 +147,7 @@ index f29e75c..1e0995b 100644
          if tsn == 0 {
              tsn += 1;
          }
-@@ -393,6 +407,7 @@ impl Association {
+@@ -408,6 +419,7 @@ impl Association {
              side,
              handshake_completed: false,
              max_receive_buffer_size: config.max_receive_buffer_size(),
@@ -120,7 +155,7 @@ index f29e75c..1e0995b 100644
              max_message_size: config.max_message_size(),
              my_max_num_outbound_streams: config.max_num_outbound_streams(),
              my_max_num_inbound_streams: config.max_num_inbound_streams(),
-@@ -408,6 +423,7 @@ impl Association {
+@@ -424,6 +436,7 @@ impl Association {
              transport_protocol: protocol,
  
              my_verification_tag: local_aid,
@@ -128,15 +163,16 @@ index f29e75c..1e0995b 100644
              my_next_tsn: tsn,
              my_next_rsn: tsn,
              min_tsn2measure_rtt: tsn,
-@@ -950,7 +966,14 @@ impl Association {
+@@ -975,7 +988,15 @@ impl Association {
          self.handle_chunk_start();
  
          for c in &p.chunks {
 -            self.handle_chunk(&p, c, now)?;
 +            if let Err(err) = self.handle_chunk(&p, c, now) {
-+                // Only an ABORT ends the association: a malformed or premature chunk of the
-+                // peer's is dropped, the rest of the packet and the association kept.
-+                if matches!(err, Error::ErrAbortChunk(_)) {
++                // Only an ABORT, or our own queues found inconsistent, ends the association: a
++                // malformed or premature chunk of the peer's is dropped, the rest of the packet
++                // and the association kept.
++                if matches!(err, Error::ErrAbortChunk(_) | Error::OtherSctpErr(_)) {
 +                    return Err(err);
 +                }
 +                debug!("[{}] dropping chunk: {}", self.side, err);
@@ -144,17 +180,23 @@ index f29e75c..1e0995b 100644
          }
  
          self.handle_chunk_end(now);
-@@ -997,11 +1020,20 @@ impl Association {
+@@ -1022,17 +1043,19 @@ impl Association {
              }
              return Err(Error::ErrAbortChunk(err_str));
          } else if let Some(c) = chunk_any.downcast_ref::<ChunkError>() {
+-            // RFC 9260 §3.3.10 (RFC 4960 §3.3.10): "An Operation Error is not considered fatal
+-            // in and of itself". Only an ABORT ends the association, so report the causes and
+-            // carry on with the rest of the packet.
 +            // An ERROR ends an association still being established; one about an established
 +            // association is the peer's complaint, noted and the association kept.
              let mut err_str = String::new();
              for e in &c.error_causes {
                  err_str += &format!("({})", e);
              }
--            return Err(Error::ErrAbortChunk(err_str));
+-            warn!(
+-                "[{}] received ERROR chunk, with following errors: {}",
+-                self.side, err_str
+-            );
 +            if matches!(
 +                self.state(),
 +                AssociationState::CookieWait | AssociationState::CookieEchoed
@@ -162,19 +204,10 @@ index f29e75c..1e0995b 100644
 +                return Err(Error::ErrAbortChunk(err_str));
 +            }
 +            debug!("[{}] ERROR chunk from the peer: {}", self.side, err_str);
-+            vec![]
+             vec![]
          } else if let Some(c) = chunk_any.downcast_ref::<ChunkHeartbeat>() {
              self.handle_heartbeat(c)?
-         } else if let Some(c) = chunk_any.downcast_ref::<ChunkCookieEcho>() {
-@@ -1060,6 +1092,7 @@ impl Association {
-             std::cmp::min(i.num_inbound_streams, self.my_max_num_inbound_streams);
-         self.my_max_num_outbound_streams =
-             std::cmp::min(i.num_outbound_streams, self.my_max_num_outbound_streams);
-+        self.peer_num_outbound_streams = i.num_outbound_streams;
-         self.peer_verification_tag = i.initiate_tag;
-         self.source_port = p.common_header.destination_port;
-         self.destination_port = p.common_header.source_port;
-@@ -1118,7 +1151,7 @@ impl Association {
+@@ -1151,7 +1174,7 @@ impl Association {
          };
  
          if self.my_cookie.is_none() {
@@ -183,59 +216,13 @@ index f29e75c..1e0995b 100644
          }
  
          if let Some(my_cookie) = &self.my_cookie {
-@@ -1154,6 +1187,7 @@ impl Association {
-             std::cmp::min(i.num_inbound_streams, self.my_max_num_inbound_streams);
-         self.my_max_num_outbound_streams =
-             std::cmp::min(i.num_outbound_streams, self.my_max_num_outbound_streams);
-+        self.peer_num_outbound_streams = i.num_outbound_streams;
-         self.peer_verification_tag = i.initiate_tag;
-         self.peer_last_tsn = if i.initial_tsn == 0 {
-             u32::MAX
-@@ -1326,9 +1360,23 @@ impl Association {
-         );
-         self.stats.inc_datas();
+@@ -1484,6 +1507,19 @@ impl Association {
+             }
+         }
  
-+        // A gap ack block reaches only 65535 TSNs past the cumulative one, so a TSN farther
-+        // ahead can never be acknowledged: dropped unbuffered, with a SACK still going out.
-+        if sna32gt(d.tsn, self.peer_last_tsn)
-+            && d.tsn.wrapping_sub(self.peer_last_tsn) > u32::from(u16::MAX)
++        if stream_handle_data
++            && self.bytes_in_reassembly_queues() > self.max_reassembly_bytes as usize
 +        {
-+            return self.handle_peer_last_tsn_and_acknowledgement(d.immediate_sack);
-+        }
-+
-         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
-         let mut stream_handle_data = false;
--        if can_push {
-+        if can_push && !self.inbound_stream_open(d.stream_identifier) {
-+            // A stream the peer never opened is acknowledged and its data discarded (RFC 4960
-+            // 6.5): the TSN is held without its payload until the cumulative ack passes it.
-+            let mut unopened = d.clone();
-+            unopened.user_data = Bytes::new();
-+            self.payload_queue.push(unopened, self.peer_last_tsn);
-+        } else if can_push {
-             if self.get_or_create_stream(d.stream_identifier).is_some() {
-                 if self.get_my_receiver_window_credit() > 0 {
-                     // Pass the new chunk to stream level as soon as it arrives
-@@ -1391,7 +1439,13 @@ impl Association {
-             }
-         }
- 
--        let immediate_sack = d.immediate_sack;
-+        // A duplicate is acknowledged at once and named, so the peer can tell its retransmission
-+        // was spurious.
-+        let duplicate = !can_push;
-+        if duplicate {
-+            self.payload_queue.note_duplicate(d.tsn);
-+        }
-+        let immediate_sack = d.immediate_sack || duplicate;
- 
-         if stream_handle_data && let Some(s) = self.streams.get_mut(&d.stream_identifier) {
-             self.events.push_back(Event::DatagramReceived);
-@@ -1402,6 +1456,17 @@ impl Association {
-             }
-         }
- 
-+        if stream_handle_data && self.reassembly_bytes() > self.max_reassembly_bytes as usize {
 +            // The peer ignored the advertised window and the message size, on one stream or
 +            // spread over many: abort rather than buffer without bound.
 +            warn!(
@@ -249,7 +236,7 @@ index f29e75c..1e0995b 100644
          self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
      }
  
-@@ -1440,6 +1505,16 @@ impl Association {
+@@ -1531,6 +1567,16 @@ impl Association {
              return Ok(vec![]);
          }
  
@@ -266,47 +253,7 @@ index f29e75c..1e0995b 100644
          // Process selective ack
          let (bytes_acked_per_stream, total_bytes_acked, htna) =
              self.process_selective_ack(d, now)?;
-@@ -1545,7 +1620,7 @@ impl Association {
-             "[{}] should send ack? newCumTSN={} peer_last_tsn={}",
-             self.side, c.new_cumulative_tsn, self.peer_last_tsn
-         );
--        if sna32lte(c.new_cumulative_tsn, self.peer_last_tsn) {
-+        if !sna32gt(c.new_cumulative_tsn, self.peer_last_tsn) {
-             trace!("[{}] sending ack on Forward TSN", self.side);
-             self.ack_state = AckState::Immediate;
-             self.timers.stop(Timer::Ack);
-@@ -1563,11 +1638,10 @@ impl Association {
-         //   its cumulative TSN point to the value carried in the FORWARD TSN
-         //   chunk,
- 
--        // Advance peer_last_tsn
--        while sna32lt(self.peer_last_tsn, c.new_cumulative_tsn) {
--            self.payload_queue.pop(self.peer_last_tsn + 1); // may not exist
--            self.peer_last_tsn += 1;
--        }
-+        // Advance peer_last_tsn, pruning what the queue holds at or below it: each chunk held
-+        // is visited once, never every TSN a jump of up to 2^31 - 1 spans.
-+        self.payload_queue.prune_through(c.new_cumulative_tsn);
-+        self.peer_last_tsn = c.new_cumulative_tsn;
- 
-         // Report new peer_last_tsn value and abandoned largest SSN value to
-         // corresponding streams so that the abandoned chunks can be removed
-@@ -1661,8 +1735,12 @@ impl Association {
-         // Meaning, if peer_last_tsn+1 points to a chunk that is received,
-         // advance peer_last_tsn until peer_last_tsn+1 points to unreceived chunk.
-         //debug!("[{}] peer_last_tsn = {}", self.side, self.peer_last_tsn);
--        while self.payload_queue.pop(self.peer_last_tsn + 1).is_some() {
--            self.peer_last_tsn += 1;
-+        while self
-+            .payload_queue
-+            .pop(self.peer_last_tsn.wrapping_add(1))
-+            .is_some()
-+        {
-+            self.peer_last_tsn = self.peer_last_tsn.wrapping_add(1);
-             //debug!("[{}] peer_last_tsn = {}", self.side, self.peer_last_tsn);
- 
-             let rst_reqs: Vec<ParamOutgoingResetRequest> =
-@@ -1798,10 +1876,46 @@ impl Association {
+@@ -1930,10 +1976,46 @@ impl Association {
  
          let mut htna = d.cumulative_tsn_ack;
  
@@ -356,7 +303,7 @@ index f29e75c..1e0995b 100644
  
                  let newly_acknowledged = self.inflight_queue.acknowledge(tsn);
                  let n_bytes_acked = if newly_acknowledged {
-@@ -1843,8 +1957,6 @@ impl Association {
+@@ -1975,8 +2057,6 @@ impl Association {
                              htna = tsn;
                          }
                      }
@@ -365,61 +312,7 @@ index f29e75c..1e0995b 100644
                  }
              }
          }
-@@ -2103,7 +2215,7 @@ impl Association {
-         // reconfig_response_sequence_number.
-         if !sis_to_reset.is_empty() {
-             let rsn = self.generate_next_rsn();
--            let tsn = self.my_next_tsn - 1;
-+            let tsn = self.my_next_tsn.wrapping_sub(1);
- 
-             let c = ChunkReconfig {
-                 param_a: Some(Box::new(ParamOutgoingResetRequest {
-@@ -2230,14 +2342,24 @@ impl Association {
-     }
- 
-     pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
--        let mut bytes_queued = 0;
--        for s in self.streams.values() {
--            bytes_queued += s.get_num_bytes_in_reassembly_queue() as u32;
--        }
--
-+        let bytes_queued = u32::try_from(self.reassembly_bytes()).unwrap_or(u32::MAX);
-         self.max_receive_buffer_size.saturating_sub(bytes_queued)
-     }
- 
-+    /// What every inbound stream buffers together, delivered and undelivered alike.
-+    fn reassembly_bytes(&self) -> usize {
-+        self.streams
-+            .values()
-+            .map(|s| s.get_num_bytes_in_reassembly_queue())
-+            .sum()
-+    }
-+
-+    /// Whether the peer's INIT or INIT ACK opened `stream_identifier` for its sends; any,
-+    /// before it named a count.
-+    fn inbound_stream_open(&self, stream_identifier: StreamId) -> bool {
-+        self.peer_num_outbound_streams == 0 || stream_identifier < self.peer_num_outbound_streams
-+    }
-+
-     /// gather_outbound gathers outgoing packets. The returned bool value set to
-     /// false means the association should be closed down after the final send.
-     fn gather_outbound(&mut self, now: Instant) -> (Vec<Bytes>, bool) {
-@@ -2354,12 +2476,12 @@ impl Association {
- 
-             if !sis_to_reset.is_empty() {
-                 let rsn = self.generate_next_rsn();
--                let tsn = self.my_next_tsn - 1;
-+                let tsn = self.my_next_tsn.wrapping_sub(1);
-                 debug!(
-                     "[{}] sending RECONFIG: rsn={} tsn={} streams={:?}",
-                     self.side,
-                     rsn,
--                    self.my_next_tsn - 1,
-+                    self.my_next_tsn.wrapping_sub(1),
-                     sis_to_reset
-                 );
- 
-@@ -3008,6 +3130,22 @@ impl Association {
+@@ -3153,6 +3233,22 @@ impl Association {
              }
          }
  
@@ -442,7 +335,7 @@ index f29e75c..1e0995b 100644
          (chunks, sis_to_reset)
      }
  
-@@ -3263,6 +3401,13 @@ impl Association {
+@@ -3438,6 +3534,13 @@ impl Association {
          self.awake_write_loop();
      }
  
@@ -492,7 +385,7 @@ index df2b65a..c15b713 100644
      assert_eq!(Duration::from_millis(90), a.rtt());
  }
 diff --git a/src/association/timer.rs b/src/association/timer.rs
-index e95b620..01bfd07 100644
+index 1d36678..1f5fa8d 100644
 --- a/src/association/timer.rs
 +++ b/src/association/timer.rs
 @@ -1,6 +1,8 @@
@@ -505,7 +398,7 @@ index e95b620..01bfd07 100644
  const MAX_INIT_RETRANS: usize = 8;
  const PATH_MAX_RETRANS: usize = 5;
  const NO_MAX_RETRANS: usize = usize::MAX;
-@@ -168,8 +170,16 @@ impl TimerTable {
+@@ -182,8 +184,16 @@ impl TimerTable {
  // RFC 9260 §16 recommends a one-second initial RTO.  This value is used by
  // both T1-init and T1-cookie before an RTT measurement is available.
  const RTO_INITIAL: u64 = 1000; // msec
@@ -523,7 +416,7 @@ index e95b620..01bfd07 100644
  const RTO_ALPHA: u64 = 1;
  const RTO_BETA: u64 = 2;
  const RTO_BASE: u64 = 8;
-@@ -221,10 +231,13 @@ impl RtoManager {
+@@ -235,10 +245,13 @@ impl RtoManager {
          self.rto
      }
  
@@ -539,7 +432,7 @@ index e95b620..01bfd07 100644
          }
      }
  
-@@ -269,12 +282,23 @@ mod tests {
+@@ -283,12 +296,23 @@ mod tests {
          rto.set_rto(1000, true);
          rto.backoff();
          assert_eq!(1000, rto.get_rto());
@@ -601,6 +494,50 @@ index 5ea308b..9e7ccbf 100644
      assert_eq!(a.timers.get(Timer::T3RTX), rearmed);
  
      a.handle_sack(
+diff --git a/src/association/transmit_reset_test.rs b/src/association/transmit_reset_test.rs
+index 39efcc3..e489562 100644
+--- a/src/association/transmit_reset_test.rs
++++ b/src/association/transmit_reset_test.rs
+@@ -1302,3 +1302,39 @@ fn test_acknowledged_data_keeps_unanswered_reset_from_closing_association() -> R
+     assert!(a.is_closed());
+     Ok(())
+ }
++
++/// A result that finds our own reset state inconsistent ends the association, as any chunk error
++/// did before chunk errors were tolerated; a chunk of the peer's that is not handled is dropped.
++#[test]
++fn test_a_result_finding_the_reset_state_inconsistent_ends_the_association() -> Result<()> {
++    let mut a = timed_test_association();
++    let now = Instant::now();
++    let ppi = PayloadProtocolIdentifier::Binary;
++    a.open_stream(1, ppi)?;
++    a.stream(1)?.stop(now)?;
++    let reset = reset_requests(&a.gather_outbound(now).0).remove(0);
++    // The boundary the reset waits on is lost.
++    a.pending_queue = PendingQueue::default();
++    let packet = |chunk: Box<dyn Chunk + Send + Sync>| Packet {
++        common_header: CommonHeader {
++            source_port: 5000,
++            destination_port: 5000,
++            verification_tag: a.my_verification_tag,
++        },
++        chunks: vec![chunk],
++    };
++    let unhandled = packet(Box::new(ChunkHeartbeatAck { params: vec![] }));
++    let result = packet(Box::new(ChunkReconfig {
++        param_a: Some(Box::new(ParamReconfigResponse {
++            reconfig_response_sequence_number: reset.reconfig_request_sequence_number,
++            result: ReconfigResult::SuccessPerformed,
++        })),
++        ..Default::default()
++    }));
++    assert!(a.handle_inbound(unhandled, now).is_ok());
++    assert!(matches!(
++        a.handle_inbound(result, now),
++        Err(Error::OtherSctpErr(_))
++    ));
++    Ok(())
++}
 diff --git a/src/chunk/chunk_abort.rs b/src/chunk/chunk_abort.rs
 index a86f999..8229c79 100644
 --- a/src/chunk/chunk_abort.rs
@@ -627,48 +564,11 @@ index fc46536..7725800 100644
              let e = ErrorCause::unmarshal(
                  &raw.slice(offset..CHUNK_HEADER_SIZE + header.value_length()),
              )?;
-diff --git a/src/chunk/chunk_forward_tsn.rs b/src/chunk/chunk_forward_tsn.rs
-index 9883edb..8ce66d8 100644
---- a/src/chunk/chunk_forward_tsn.rs
-+++ b/src/chunk/chunk_forward_tsn.rs
-@@ -64,7 +64,7 @@ impl Chunk for ChunkForwardTsn {
-         }
- 
-         let mut offset = CHUNK_HEADER_SIZE + NEW_CUMULATIVE_TSN_LENGTH;
--        if buf.len() < offset {
-+        if header.value_length() < NEW_CUMULATIVE_TSN_LENGTH {
-             return Err(Error::ErrChunkTooShort);
-         }
- 
-@@ -72,7 +72,7 @@ impl Chunk for ChunkForwardTsn {
-         let new_cumulative_tsn = reader.get_u32();
- 
-         let mut streams = vec![];
--        let mut remaining = buf.len() - offset;
-+        let mut remaining = header.value_length() - NEW_CUMULATIVE_TSN_LENGTH;
-         while remaining > 0 {
-             let s = ChunkForwardTsnStream::unmarshal(
-                 &buf.slice(offset..CHUNK_HEADER_SIZE + header.value_length()),
-diff --git a/src/chunk/chunk_init.rs b/src/chunk/chunk_init.rs
-index e9c3c63..f94e3bc 100644
---- a/src/chunk/chunk_init.rs
-+++ b/src/chunk/chunk_init.rs
-@@ -158,7 +158,9 @@ impl Chunk for ChunkInit {
-         let mut params = vec![];
-         let mut offset = CHUNK_HEADER_SIZE + INIT_CHUNK_MIN_LENGTH;
-         let mut remaining = raw.len() as isize - offset as isize;
--        while remaining > INIT_OPTIONAL_VAR_HEADER_LENGTH as isize
-+        // A parameter may be its header alone (Forward-TSN-Supported is), so one
-+        // that ends the chunk with nothing after its header is read too.
-+        while remaining >= INIT_OPTIONAL_VAR_HEADER_LENGTH as isize
-             && offset < CHUNK_HEADER_SIZE + header.value_length()
-         {
-             let p = build_param(&raw.slice(offset..CHUNK_HEADER_SIZE + header.value_length()))?;
 diff --git a/src/chunk/chunk_test.rs b/src/chunk/chunk_test.rs
-index 0672075..ae18ae7 100644
+index afb7fbd..27dfdfe 100644
 --- a/src/chunk/chunk_test.rs
 +++ b/src/chunk/chunk_test.rs
-@@ -608,7 +608,7 @@ fn test_init_marshal_unmarshal() -> Result<()> {
+@@ -625,7 +625,7 @@ fn test_init_marshal_unmarshal() -> Result<()> {
          params: vec![],
      };
  
@@ -677,21 +577,19 @@ index 0672075..ae18ae7 100644
      init_ack.params.push(cookie);
  
      p.chunks.push(Box::new(init_ack));
-diff --git a/src/chunk/mod.rs b/src/chunk/mod.rs
-index f0ce194..cdce3ca 100644
---- a/src/chunk/mod.rs
-+++ b/src/chunk/mod.rs
-@@ -143,7 +143,7 @@ impl ErrorCause {
-         let code = ErrorCauseCode(reader.get_u16());
-         let len = reader.get_u16();
+@@ -692,7 +692,9 @@ fn test_init_unmarshal_trailing_forward_tsn_supported() -> Result<()> {
+     };
  
--        if len < ERROR_CAUSE_HEADER_LENGTH as u16 {
-+        if len < ERROR_CAUSE_HEADER_LENGTH as u16 || buf.len() < len as usize {
-             return Err(Error::ErrErrorCauseTooSmall);
-         }
+     // State cookie first, ForwardTsnSupported last.
+-    init_ack.params.push(Box::new(ParamStateCookie::new()));
++    init_ack.params.push(Box::new(ParamStateCookie::new(
++        crate::config::default_random_fill,
++    )));
+     init_ack.params.push(Box::new(ParamForwardTsnSupported));
  
+     p.chunks.push(Box::new(init_ack));
 diff --git a/src/config.rs b/src/config.rs
-index 49697e8..60e5eb6 100644
+index 9dd5205..4dcc501 100644
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -50,6 +50,21 @@ pub fn max_payload_size_for_mtu(mtu: u32) -> u32 {
@@ -714,9 +612,9 @@ index 49697e8..60e5eb6 100644
 +    rand::fill(output);
 +}
  
- /// Config collects the arguments to create_association construction into
- /// a single structure
-@@ -58,9 +73,11 @@ pub struct TransportConfig {
+ /// How an association picks the stream whose message it sends next.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+@@ -70,10 +85,12 @@ pub struct TransportConfig {
      sctp_port: u16,
      max_receive_buffer_size: u32,
      max_message_size: u32,
@@ -724,11 +622,12 @@ index 49697e8..60e5eb6 100644
      max_num_outbound_streams: u16,
      max_num_inbound_streams: u16,
      timer_config: TimerConfig,
+     stream_scheduler: StreamScheduler,
 +    random_fill: RandomFill,
  }
  
  impl Default for TransportConfig {
-@@ -69,9 +86,11 @@ impl Default for TransportConfig {
+@@ -82,10 +99,12 @@ impl Default for TransportConfig {
              sctp_port: 5000,
              max_receive_buffer_size: INITIAL_RECV_BUF_SIZE,
              max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
@@ -736,11 +635,12 @@ index 49697e8..60e5eb6 100644
              max_num_outbound_streams: u16::MAX,
              max_num_inbound_streams: u16::MAX,
              timer_config: TimerConfig::default(),
+             stream_scheduler: StreamScheduler::default(),
 +            random_fill: default_random_fill,
          }
      }
  }
-@@ -96,6 +115,13 @@ impl TransportConfig {
+@@ -110,6 +129,13 @@ impl TransportConfig {
          self
      }
  
@@ -754,7 +654,7 @@ index 49697e8..60e5eb6 100644
      /// Sets how many outbound streams to request during the handshake.
      pub fn with_max_num_outbound_streams(mut self, value: u16) -> Self {
          self.max_num_outbound_streams = value;
-@@ -114,6 +140,18 @@ impl TransportConfig {
+@@ -134,6 +160,18 @@ impl TransportConfig {
          self
      }
  
@@ -773,7 +673,7 @@ index 49697e8..60e5eb6 100644
      /// The configured SCTP port.
      pub fn sctp_port(&self) -> u16 {
          self.sctp_port
-@@ -129,6 +167,11 @@ impl TransportConfig {
+@@ -149,6 +187,11 @@ impl TransportConfig {
          self.max_message_size
      }
  
@@ -785,7 +685,7 @@ index 49697e8..60e5eb6 100644
      /// The configured outbound stream count.
      pub fn max_num_outbound_streams(&self) -> u16 {
          self.max_num_outbound_streams
-@@ -196,6 +239,12 @@ impl EndpointConfig {
+@@ -221,6 +264,12 @@ impl EndpointConfig {
          self
      }
  
@@ -799,10 +699,10 @@ index 49697e8..60e5eb6 100644
      ///
      /// The default is suitable for typical internet applications. Applications which expect to run
 diff --git a/src/endpoint/endpoint_test.rs b/src/endpoint/endpoint_test.rs
-index 58eec59..c03132d 100644
+index 19b5223..4f151c6 100644
 --- a/src/endpoint/endpoint_test.rs
 +++ b/src/endpoint/endpoint_test.rs
-@@ -2475,7 +2475,7 @@ fn test_assoc_delayed_ack() -> Result<()> {
+@@ -2478,7 +2478,7 @@ fn test_assoc_delayed_ack() -> Result<()> {
      }
      let delay = (pair.time.duration_since(since).as_millis() as f64) / 1000.0;
      debug!("received in {} seconds", delay);
@@ -1111,16 +1011,16 @@ index 03c51f3..2c14f1e 100644
  
  #[cfg(test)]
 diff --git a/src/lib.rs b/src/lib.rs
-index 928e982..f561091 100644
+index 656c57e..986b215 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -71,7 +71,7 @@ pub use crate::chunk::{
  
  mod config;
  pub use crate::config::{
--    ClientConfig, EndpointConfig, MIN_DATA_PACKET_MTU, ServerConfig, TransportConfig,
-+    ClientConfig, EndpointConfig, MIN_DATA_PACKET_MTU, RandomFill, ServerConfig, TransportConfig,
-     max_payload_size_for_mtu,
+-    ClientConfig, EndpointConfig, MIN_DATA_PACKET_MTU, ServerConfig, StreamScheduler,
++    ClientConfig, EndpointConfig, MIN_DATA_PACKET_MTU, RandomFill, ServerConfig, StreamScheduler,
+     TransportConfig, max_payload_size_for_mtu,
  };
  
 diff --git a/src/param/param_state_cookie.rs b/src/param/param_state_cookie.rs
@@ -1185,20 +1085,10 @@ index f9fd6d7..9e0154c 100644
 +    }
  }
 diff --git a/src/queue/payload_queue.rs b/src/queue/payload_queue.rs
-index 9e86a8f..930e90c 100644
+index a6922eb..4d1ea2b 100644
 --- a/src/queue/payload_queue.rs
 +++ b/src/queue/payload_queue.rs
-@@ -57,6 +57,9 @@ impl MessageTsns {
-     }
- }
- 
-+/// The most duplicate TSNs one SACK names.
-+const MAX_REPORTED_DUPLICATES: usize = 256;
-+
- #[derive(Default, Debug)]
- pub(crate) struct PayloadQueue {
-     // length: usize,
-@@ -96,7 +99,8 @@ impl PayloadQueue {
+@@ -103,7 +103,8 @@ impl PayloadQueue {
      }
  
      pub(crate) fn can_push(&self, p: &ChunkPayloadData, cumulative_tsn: u32) -> bool {
@@ -1207,99 +1097,16 @@ index 9e86a8f..930e90c 100644
 +        !self.chunk_map.contains_key(&p.tsn) && sna32gt(p.tsn, cumulative_tsn)
      }
  
-     fn abandonment_id(p: &ChunkPayloadData) -> Option<MessageId> {
-@@ -127,9 +131,9 @@ impl PayloadQueue {
+     /// Removes everything up to `tsn`, in the time it takes to remove what there is.
+@@ -143,7 +144,7 @@ impl PayloadQueue {
      /// which can later be retrieved using popDuplicates.
      pub(crate) fn push(&mut self, p: ChunkPayloadData, cumulative_tsn: u32) -> bool {
          let ok = self.chunk_map.contains_key(&p.tsn);
 -        if ok || sna32lte(p.tsn, cumulative_tsn) {
 +        if ok || !sna32gt(p.tsn, cumulative_tsn) {
-             // Found the packet, log in dups
--            self.dup_tsn.push(p.tsn);
-+            self.note_duplicate(p.tsn);
+             self.record_duplicate(p.tsn);
              return false;
          }
- 
-@@ -138,6 +142,22 @@ impl PayloadQueue {
-         true
-     }
- 
-+    /// Drops every queued chunk at or below `tsn` in serial-number order, for a FORWARD TSN:
-+    /// each chunk held is visited once, never each TSN the jump spans.
-+    pub(crate) fn prune_through(&mut self, tsn: u32) {
-+        while let Some(&front) = self.sorted.front() {
-+            if sna32gt(front, tsn) {
-+                break;
-+            }
-+            if self.pop(front).is_none() {
-+                self.sorted.pop_front();
-+                if let Some(c) = self.chunk_map.remove(&front) {
-+                    self.n_bytes -= c.user_data.len();
-+                }
-+            }
-+        }
-+    }
-+
-     /// pop pops only if the oldest chunk's TSN matches the given TSN.
-     pub(crate) fn pop(&mut self, tsn: u32) -> Option<ChunkPayloadData> {
-         if self.sorted.front() != Some(&tsn) {
-@@ -181,6 +201,14 @@ impl PayloadQueue {
-         self.chunk_map.get_mut(&tsn)
-     }
- 
-+    /// Note a TSN received again, for the next SACK; a peer sending its TSNs over and over
-+    /// grows this no further than a SACK reports.
-+    pub(crate) fn note_duplicate(&mut self, tsn: u32) {
-+        if self.dup_tsn.len() < MAX_REPORTED_DUPLICATES {
-+            self.dup_tsn.push(tsn);
-+        }
-+    }
-+
-     /// popDuplicates returns an array of TSN values that were found duplicate.
-     pub(crate) fn pop_duplicates(&mut self) -> Vec<u32> {
-         std::mem::take(&mut self.dup_tsn)
-@@ -194,16 +222,13 @@ impl PayloadQueue {
-         let mut b = GapAckBlock::default();
-         let mut gap_ack_blocks = vec![];
-         for (i, tsn) in self.sorted.iter().enumerate() {
--            let diff = if *tsn >= cumulative_tsn {
--                (*tsn - cumulative_tsn) as u16
--            } else {
--                0
--            };
-+            // Modular, so the blocks stay ascending and merged across the TSN wrap.
-+            let diff = tsn.wrapping_sub(cumulative_tsn) as u16;
- 
-             if i == 0 {
-                 b.start = diff;
-                 b.end = b.start;
--            } else if b.end + 1 == diff {
-+            } else if u32::from(b.end) + 1 == u32::from(diff) {
-                 b.end += 1;
-             } else {
-                 gap_ack_blocks.push(b);
-diff --git a/src/queue/reassembly_queue.rs b/src/queue/reassembly_queue.rs
-index a9cb00b..207cfbe 100644
---- a/src/queue/reassembly_queue.rs
-+++ b/src/queue/reassembly_queue.rs
-@@ -180,7 +180,7 @@ impl Chunks {
-                 //   used by the receiver to reassemble the message.  This means that the
-                 //   TSNs for each fragment of a fragmented user message MUST be strictly
-                 //   sequential.
--                if c.tsn != last_tsn + 1 {
-+                if c.tsn != last_tsn.wrapping_add(1) {
-                     // mid or end fragment is missing
-                     return false;
-                 }
-@@ -305,7 +305,7 @@ impl ReassemblyQueue {
-             }
- 
-             // Check if contiguous in TSN
--            if c.tsn != last_tsn + 1 {
-+            if c.tsn != last_tsn.wrapping_add(1) {
-                 start_idx = -1;
-                 continue;
-             }
 diff --git a/src/util.rs b/src/util.rs
 index 3c94535..c367811 100644
 --- a/src/util.rs

@@ -45,6 +45,12 @@ pub(crate) const DEFAULT_NAMED_CURVE: NamedCurve = NamedCurve::X25519;
 pub(crate) const INBOUND_BUFFER_SIZE: usize = 8192;
 // Default replay protection window is specified by RFC 6347 Section 4.1.2.6
 pub(crate) const DEFAULT_REPLAY_PROTECTION_WINDOW: usize = 64;
+/// Most records held in each queue that fills while the handshake is running: records that can't
+/// be decrypted yet, and application data that can't be delivered yet. Until the handshake
+/// completes the sender is unauthenticated. Anything past the bounds is dropped, as if lost.
+pub(crate) const MAX_EARLY_RECORDS: usize = 64;
+/// Most bytes held in each of the queues [`MAX_EARLY_RECORDS`] describes.
+pub(crate) const MAX_EARLY_BYTES: usize = 128 * 1024;
 /// How many times a handshake flight may be retransmitted before the handshake fails.
 ///
 /// Zero means "no retries at all": the first firing of the retransmit timer ends the handshake,
@@ -105,7 +111,8 @@ pub struct DTLSConn {
     pub(crate) handshake_config: Arc<HandshakeConfig>,
     pub(crate) retransmit: bool,
     pub(crate) handshake_rx: Option<()>,
-    /// Whether the datagram most recently passed to [`Self::read`] carried a handshake record.
+    /// Whether the datagram most recently passed to [`Self::read`] carried an accepted handshake
+    /// record. After completion, only an authenticated repeat of the peer's Finished is accepted.
     /// Reset on every `read`, unlike the sticky `handshake_rx`, so a completed association can tell
     /// an RFC 6347 §4.2.4 last-flight repeat from ordinary post-handshake application data.
     pub(crate) received_handshake_in_last_datagram: bool,
@@ -467,6 +474,8 @@ impl DTLSConn {
 
     pub(crate) fn set_handshake_completed(&mut self) {
         self.handshake_completed = true;
+        // Handshake records are no longer reassembled, so release whatever is left.
+        self.fragment_buffer = FragmentBuffer::new();
     }
 
     pub(crate) fn is_handshake_completed(&self) -> bool {
@@ -578,6 +587,24 @@ impl DTLSConn {
         Ok(is_handshake)
     }
 
+    /// Holds a record that can't be decrypted yet, unless the queue is full.
+    ///
+    /// Dropping is safe for a genuine record: the peer retransmits its flight, and by then the
+    /// cipher suite is initialized, the queue is drained, and nothing needs to be queued.
+    fn enqueue_encrypted_packet(&mut self, pkt: Vec<u8>) {
+        if early_queue_has_room(
+            self.incoming_encrypted_packets.iter().map(Vec::len),
+            pkt.len(),
+        ) {
+            self.incoming_encrypted_packets.push_back(pkt);
+        } else {
+            debug!(
+                "{}: early record queue is full, dropping packet",
+                srv_cli_str(self.is_client)
+            );
+        }
+    }
+
     fn handle_incoming_packet(
         &mut self,
         mut pkt: Vec<u8>,
@@ -600,6 +627,21 @@ impl DTLSConn {
             }
         };
 
+        // ChangeCipherSpec isn't authenticated, so anyone can send one. The only one there is, as
+        // renegotiation isn't supported, is that of the handshake, from epoch 0 to epoch 1. Any
+        // other must not change the epoch, take up a replay detector, or be answered by an alert.
+        if h.content_type == ContentType::ChangeCipherSpec
+            && (h.epoch != 0 || self.is_handshake_completed())
+        {
+            debug!(
+                "{}: discarded unexpected ChangeCipherSpec (epoch: {}, seq: {})",
+                srv_cli_str(self.is_client),
+                h.epoch,
+                h.sequence_number,
+            );
+            return (false, None, None);
+        }
+
         // Validate epoch
         let epoch = self.state.remote_epoch;
         if h.epoch > epoch {
@@ -617,7 +659,7 @@ impl DTLSConn {
                     "{}: received packet of next epoch, queuing packet",
                     srv_cli_str(self.is_client)
                 );
-                self.incoming_encrypted_packets.push_back(pkt);
+                self.enqueue_encrypted_packet(pkt);
             }
             return (false, None, None);
         }
@@ -679,7 +721,7 @@ impl DTLSConn {
                         "{}: handshake not finished, queuing packet",
                         srv_cli_str(self.is_client)
                     );
-                    self.incoming_encrypted_packets.push_back(pkt);
+                    self.enqueue_encrypted_packet(pkt);
                 }
                 return (false, None, None);
             }
@@ -690,8 +732,10 @@ impl DTLSConn {
                     Err(err) => {
                         debug!("{}: decrypt failed: {}", srv_cli_str(self.is_client), err);
 
-                        // If we get an error for PSK we need to return an error.
-                        if cipher_suite.is_psk() {
+                        // During a PSK handshake, a decrypt failure means a key mismatch, so
+                        // alert. Afterwards, anyone can forge such a record, so silently
+                        // discard it [RFC6347 Section-4.1.2.7].
+                        if cipher_suite.is_psk() && !self.handshake_completed {
                             return (
                                 false,
                                 Some(Alert {
@@ -706,6 +750,22 @@ impl DTLSConn {
                     }
                 };
             }
+        }
+
+        // Once complete, neither plaintext handshake records nor a new transcript
+        // may spend the last-flight retry budget. Authenticate a repeat and match it
+        // against the Finished already received before signaling the endpoint.
+        if self.is_handshake_completed() && h.content_type == ContentType::Handshake {
+            let repeats_finished = h.epoch != 0
+                && self.cache.matches_received_finished(
+                    &pkt[RECORD_LAYER_HEADER_SIZE..],
+                    h.epoch,
+                    !self.is_client,
+                );
+            if repeats_finished {
+                self.replay_detector[h.epoch as usize].accept();
+            }
+            return (repeats_finished, None, None);
         }
 
         let is_handshake = match self.fragment_buffer.push(&pkt) {
@@ -806,20 +866,19 @@ impl DTLSConn {
                             "{}: CipherSuite not initialized, queuing packet",
                             srv_cli_str(self.is_client)
                         );
-                        self.incoming_encrypted_packets.push_back(pkt);
+                        self.enqueue_encrypted_packet(pkt);
                     }
                     return (false, None, None);
                 }
 
-                let new_remote_epoch = h.epoch + 1;
                 debug!(
                     "{}: <- ChangeCipherSpec (epoch: {})",
                     srv_cli_str(self.is_client),
-                    new_remote_epoch
+                    h.epoch
                 );
 
-                if epoch + 1 == new_remote_epoch {
-                    self.state.remote_epoch = new_remote_epoch;
+                if epoch == 0 {
+                    self.state.remote_epoch = 1;
                     self.replay_detector[h.epoch as usize].accept();
                 }
             }
@@ -837,6 +896,20 @@ impl DTLSConn {
                         }),
                         Some(Error::ErrApplicationDataEpochZero),
                     );
+                }
+
+                // Not delivered until the handshake completes, so bounded until then.
+                if !self.is_handshake_completed()
+                    && !early_queue_has_room(
+                        self.incoming_decrypted_packets.iter().map(BytesMut::len),
+                        a.data.len(),
+                    )
+                {
+                    debug!(
+                        "{}: early application data queue is full, dropping packet",
+                        srv_cli_str(self.is_client)
+                    );
+                    return (false, None, None);
                 }
 
                 self.replay_detector[h.epoch as usize].accept();
@@ -873,6 +946,11 @@ impl DTLSConn {
     pub(crate) fn get_local_epoch(&self) -> u16 {
         self.state.local_epoch
     }
+}
+
+/// Whether a queue holding records of the sizes in `queued` may take one more of `size` bytes.
+fn early_queue_has_room(queued: impl ExactSizeIterator<Item = usize>, size: usize) -> bool {
+    queued.len() < MAX_EARLY_RECORDS && queued.sum::<usize>() + size <= MAX_EARLY_BYTES
 }
 
 fn compact_raw_packets(raw_packets: &[Vec<u8>], maximum_transmission_unit: usize) -> Vec<BytesMut> {

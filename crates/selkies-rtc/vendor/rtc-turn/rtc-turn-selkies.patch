@@ -1,5 +1,5 @@
 diff --git a/src/client/client_test.rs b/src/client/client_test.rs
-index 70e8326..eba570c 100644
+index 9c2f798..0f22557 100644
 --- a/src/client/client_test.rs
 +++ b/src/client/client_test.rs
 @@ -30,12 +30,14 @@ fn create_listening_test_client(rto_in_ms: u64) -> Result<(UdpSocket, Client)> {
@@ -95,8 +95,8 @@ index 70e8326..eba570c 100644
  
      let mut buffer = vec![0u8; 2048];
      for _ in 0..2 {
-@@ -812,3 +849,237 @@ fn test_a_request_over_udp_is_still_retransmitted() -> Result<()> {
-     assert!(client.poll_write().is_some(), "UDP retransmits");
+@@ -1597,3 +1634,268 @@ fn test_messages_from_strangers_are_silently_discarded() -> Result<()> {
+     assert!(test.receive(STUN_SERVER, &malformed).is_err());
      Ok(())
  }
 +
@@ -226,7 +226,8 @@ index 70e8326..eba570c 100644
 +
 +/// Every request and indication the client originates takes its transaction id from the crypto
 +/// provider it was given, never from `rand`: binding requests with and without SOFTWARE, the
-+/// allocation, and a relay's permission, refresh, channel binding and send indication.
++/// allocation and its authenticated retry, and a relay's permission, refresh, channel binding and
++/// send indication.
 +#[test]
 +fn test_transaction_ids_are_drawn_from_the_provider() -> Result<()> {
 +    let provider = RecordingProvider::new();
@@ -250,9 +251,34 @@ index 70e8326..eba570c 100644
 +    let msg = next_sent(&mut client);
 +    assert_drawn_from_provider(&provider, drawn, &msg, METHOD_ALLOCATE);
 +    assert_eq!(provider.fills().len(), drawn + 1, "one draw");
-+    let mut expected = msg.transaction_id;
-+    expected.0[TRANSACTION_ID_SIZE - 1] = expected.0[TRANSACTION_ID_SIZE - 1].wrapping_add(1);
-+    assert_eq!(tid, expected, "allocate names its authenticated retry");
++    assert_eq!(tid, msg.transaction_id);
++
++    // The authenticated retry after a 401 is a transaction of its own, under an id of its own.
++    let mut challenge = Message::new();
++    challenge.build(&[
++        Box::new(tid),
++        Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
++        Box::new(ErrorCodeAttribute {
++            code: stun::error_code::CODE_UNAUTHORIZED,
++            reason: b"Unauthorized".to_vec(),
++        }),
++        Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
++        Box::new(Realm::new(ATTR_REALM, "realm".to_owned())),
++    ])?;
++    let drawn = provider.fills().len();
++    client.handle_read(TransportMessage {
++        now,
++        transport: TransportContext {
++            local_addr: "127.0.0.1:40000".parse().unwrap(),
++            peer_addr: server,
++            transport_protocol: TransportProtocol::UDP,
++            ecn: None,
++        },
++        message: BytesMut::from(&challenge.raw[..]),
++    })?;
++    let retry = next_sent(&mut client);
++    assert_drawn_from_provider(&provider, drawn, &retry, METHOD_ALLOCATE);
++    assert_eq!(provider.fills().len(), drawn + 1, "one draw");
 +
 +    let relayed_addr: RelayedAddr = "127.0.0.1:50000".parse().unwrap();
 +    let peer: SocketAddr = "127.0.0.1:60000".parse().unwrap();
@@ -268,12 +294,17 @@ index 70e8326..eba570c 100644
 +    assert_eq!(provider.fills().len(), drawn + 1, "one draw");
 +    assert_eq!(tid, msg.transaction_id);
 +
++    // Signed with the relay's key, as a success response to a signed request has to be.
 +    let mut response = Message::new();
 +    response.build(&[
 +        Box::new(tid),
 +        Box::new(MessageType::new(
 +            METHOD_CREATE_PERMISSION,
 +            CLASS_SUCCESS_RESPONSE,
++        )),
++        Box::new(MessageIntegrity::new_raw_integrity_with_provider(
++            vec![0u8; 16],
++            provider.crypto(),
 +        )),
 +    ])?;
 +    client.handle_read(TransportMessage {
@@ -334,10 +365,10 @@ index 70e8326..eba570c 100644
 +    Ok(())
 +}
 diff --git a/src/client/mod.rs b/src/client/mod.rs
-index 2835200..26eb981 100644
+index c2d6e07..c4c2663 100644
 --- a/src/client/mod.rs
 +++ b/src/client/mod.rs
-@@ -453,12 +453,15 @@ impl Client {
+@@ -507,12 +507,15 @@ impl Client {
          let msg = {
              let attrs: Vec<Box<dyn Setter + '_>> = if !self.software.text.is_empty() {
                  vec![
@@ -355,7 +386,7 @@ index 2835200..26eb981 100644
              };
  
              let mut msg = Message::new();
-@@ -593,7 +596,7 @@ impl Client {
+@@ -647,7 +650,7 @@ impl Client {
      pub fn allocate(&mut self, now: Instant) -> Result<TransactionId> {
          let mut msg = Message::new();
          msg.build(&[
@@ -364,8 +395,17 @@ index 2835200..26eb981 100644
              Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
              Box::new(RequestedTransport {
                  // Always a UDP relay, however the server is reached: REQUESTED-TRANSPORT
+@@ -715,7 +718,7 @@ impl Client {
+                 // remembers the id allocate() returned, so the caller still hears about this
+                 // allocation under the one it holds.
+                 msg.build(&[
+-                    Box::new(TransactionId::new()),
++                    Box::new(RandomTransactionId(self.crypto_provider.random())),
+                     Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
+                     Box::new(RequestedTransport {
+                         // Always a UDP relay, however the server is reached: REQUESTED-TRANSPORT
 diff --git a/src/client/relay.rs b/src/client/relay.rs
-index 618e554..2982ea8 100644
+index a27d62f..6081588 100644
 --- a/src/client/relay.rs
 +++ b/src/client/relay.rs
 @@ -257,7 +257,7 @@ impl Relay<'_> {
@@ -386,7 +426,7 @@ index 618e554..2982ea8 100644
                      Box::new(MessageType::new(METHOD_CREATE_PERMISSION, CLASS_REQUEST)),
                  ];
  
-@@ -401,7 +401,7 @@ impl Relay<'_> {
+@@ -403,7 +403,7 @@ impl Relay<'_> {
          if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
              let mut msg = Message::new();
              msg.build(&[
@@ -395,7 +435,7 @@ index 618e554..2982ea8 100644
                  Box::new(MessageType::new(METHOD_REFRESH, CLASS_REQUEST)),
                  Box::new(proto::lifetime::Lifetime(lifetime)),
                  Box::new(username),
-@@ -504,7 +504,7 @@ impl Relay<'_> {
+@@ -508,7 +508,7 @@ impl Relay<'_> {
      ) -> Result<()> {
          let (msg, turn_server_addr) = {
              let setters: Vec<Box<dyn Setter + '_>> = vec![
@@ -405,7 +445,7 @@ index 618e554..2982ea8 100644
                  Box::new(proto::peeraddr::PeerAddress {
                      ip: bind_addr.ip(),
 diff --git a/src/client/transaction.rs b/src/client/transaction.rs
-index 74049e8..0cf4fdb 100644
+index 95ec96e..41028c3 100644
 --- a/src/client/transaction.rs
 +++ b/src/client/transaction.rs
 @@ -8,9 +8,28 @@ use std::time::{Duration, Instant};
