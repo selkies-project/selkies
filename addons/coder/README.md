@@ -25,9 +25,7 @@ module "selkies" {
 name, or a command; empty takes the workspace's default desktop. Where the
 workspace lacks `selkies session` (Selkies 2.1.0 or later) or Xvfb, the module
 installs the release's native package (`selkies_version`, else the latest),
-which takes `sudo` without a password. From 2.3.0 the package carries its own
-Xvfb and PulseAudio; for an earlier release the module also installs the
-distribution's Xvfb, and PulseAudio where the workspace has no sound server.
+which carries its own Xvfb and PulseAudio and takes `sudo` without a password.
 `wayland = true` streams Selkies' Wayland backend instead of an Xvfb, and
 `port`, `subdomain`, `share`, `order`, and `group` mean what they mean for any
 app. The log is `/tmp/selkies.log`.
