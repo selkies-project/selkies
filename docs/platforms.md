@@ -150,9 +150,9 @@ module "selkies" {
 ```
 
 Where the workspace has no `selkies session` or no Xvfb, the module installs
-the release's native package and the distribution's Xvfb, which takes `sudo`
-without a password, as the KasmVNC module does; `selkies_version` picks the
-release. Selkies listens on the workspace's loopback addresses without a login
+the release's native package, which carries its own Xvfb and PulseAudio and
+takes `sudo` without a password, as the KasmVNC module does; `selkies_version`
+picks the release. Selkies listens on the workspace's loopback addresses without a login
 or TLS of its own, and Coder authenticates and proxies the app, on a subdomain or a
 path (`subdomain = false`). `wayland = true` streams the Wayland backend.
 `coder port-forward <workspace> --tcp 8080:8080` reaches the same session at
