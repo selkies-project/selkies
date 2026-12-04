@@ -13,8 +13,8 @@ name: Release
 # images, native packages, and AppImages around it, and the release's
 # Developer Reference as one archive (build-reference.yaml), which the docs
 # site links rather than hosting a reference as pages, and assembles a
-# DRAFT GitHub release with every build artifact attached. The draft is
-# finalized and published manually.
+# DRAFT GitHub release with those files attached, and none of the run's other
+# artifacts. The draft is finalized and published manually.
 #
 # The `latest` input decides whether the release is designated as the latest
 # everywhere at once: the floating `latest` image tags and the "Latest" badge of
@@ -219,27 +219,70 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download all build artifacts
+      # The artifacts that hold release files, by name, as ci.yaml's
+      # pre-release takes them. The run's others stay with the run: the
+      # images' digests, build records, and lists, the bundles' web client,
+      # each target's copy of its wheel, and the capture libraries' build
+      # images, which are a gigabyte each
+      - name: Download the wheels and the sdist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "*"
+          name: selkies-wheel
+          path: release-artifacts/
+      - name: Download the native capture wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{pixelflux,pcmflux}-wheels-*"
           path: release-artifacts/
           merge-multiple: true
+      - name: Download the bundles, executables, native packages, and AppImages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{bundle-glibc,bundle-musl,executable,deb,rpm,apk,arch,appimage}-*"
+          path: release-artifacts/
+          merge-multiple: true
+      - name: Download the Developer Reference
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: selkies-reference
+          path: release-artifacts/
       - name: Collect release files
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           set -e
           mkdir -p release
-          # Drop the empty image-digest placeholder files (64-hex filenames);
-          # they only exist for the multi-arch manifest merge
-          find release-artifacts -type f -regextype posix-extended -regex '.*/[0-9a-f]{64}' -delete
-          # Artifacts of the run rather than of the release: the build record
-          # docker/build-push-action uploads per image, the record of what
-          # each image was built from, and the web client the bundles embed;
-          # the bundles themselves are release files, the payload every other
-          # channel repackages
-          find release-artifacts -type f \( -name '*.dockerbuild' -o -name 'selkies-*-images-*.txt' \
-            -o -name 'selkies-web-client.tar' \) -delete
           find release-artifacts -type f -exec mv {} release/ \;
+          # Each kind of file a release carries, named for its version. Every
+          # file has to be one of them, so nothing else an artifact holds is
+          # released, and every kind has to be there, so a pattern above that
+          # matched nothing fails here rather than releasing without its files
+          kinds=(
+            "selkies-${VERSION}.tar.gz" "selkies-${VERSION}-reference.tar.gz"
+            "selkies-${VERSION}-*-linux-gnu.tar.gz" "selkies-${VERSION}-*-linux-musl.tar.gz"
+            "selkies-${VERSION}-py3-none-manylinux*.whl" "selkies-${VERSION}-py3-none-musllinux*.whl"
+            "pixelflux-${VERSION}-*-manylinux*.whl" "pixelflux-${VERSION}-*-musllinux*.whl"
+            "pcmflux-${VERSION}-*-manylinux*.whl" "pcmflux-${VERSION}-*-musllinux*.whl"
+            "selkies-${VERSION}-*.deb" "selkies-${VERSION}-*.rpm" "selkies-${VERSION}-*.apk"
+            "selkies-${VERSION}-*.pkg.tar.zst" "selkies-${VERSION}-*.AppImage"
+            "selkies-${VERSION}-x86_64" "selkies-${VERSION}-aarch64"
+            "selkies-${VERSION}-x86_64-musl" "selkies-${VERSION}-aarch64-musl"
+          )
+          declare -A found
+          shopt -s nullglob
+          for path in release/*; do
+            file="${path#release/}"
+            kind=""
+            for k in "${kinds[@]}"; do
+              # shellcheck disable=SC2053  # the kind is a pattern
+              if [[ ${file} == ${k} ]]; then kind="${k}"; break; fi
+            done
+            [ -n "${kind}" ] || { echo "::error::${file} is no file a release carries"; exit 1; }
+            found["${kind}"]=1
+          done
+          for k in "${kinds[@]}"; do
+            [ -n "${found[${k}]:-}" ] || { echo "::error::no ${k} in the run's artifacts"; exit 1; }
+          done
           (cd release && sha256sum -- * > SHA256SUMS)
           ls -la release/
       # Lets a user check a package against the run that built it

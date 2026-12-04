@@ -16,9 +16,11 @@
 //! apk cannot parse it at all. Get any of those wrong and the release either never starts or
 //! ships an rc that outranks the release superseding it.
 //!
-//! What a release carries is whatever every job of the run uploaded, minus a list: the collect
-//! step runs over a tree holding one of each kind of artifact, and what a user would see on the
-//! release page is read back with the SHA-256 sums it is listed under.
+//! What a release carries is the files of the artifacts it downloads by name, each of a kind it
+//! lists: the download steps are matched against the names of the artifacts a run leaves, the
+//! collect step runs over a tree holding one file of each kind, and what a user would see on the
+//! release page is read back with the SHA-256 sums it is listed under. A file of no kind, or a
+//! kind with no file, stops the release.
 //!
 //! These need only `sh` and `bash`, so they run with `cargo test --workspace`.
 
@@ -317,7 +319,10 @@ fn a_release_version_is_one_every_packager_orders() {
     checks.finish("");
 }
 
-/// One of each: what the jobs of a release run leave in the artifact tree.
+/// The version the release files below are named for.
+const VERSION: &str = "2.0.0rc0";
+
+/// One of each kind: what the downloads of a release run leave in the artifact tree.
 const DELIVERED: &[(&str, &str)] = &[
     ("a glibc bundle", "selkies-2.0.0rc0-x86_64-linux-gnu.tar.gz"),
     (
@@ -349,8 +354,13 @@ const DELIVERED: &[(&str, &str)] = &[
         "a pcmflux musllinux wheel",
         "pcmflux-2.0.0rc0-cp311-abi3-musllinux_1_2_x86_64.whl",
     ),
-    ("a glibc executable", "selkies-2.0.0rc0-x86_64"),
-    ("a musl executable", "selkies-2.0.0rc0-aarch64-musl"),
+    ("the x86_64 glibc executable", "selkies-2.0.0rc0-x86_64"),
+    ("the aarch64 glibc executable", "selkies-2.0.0rc0-aarch64"),
+    ("the x86_64 musl executable", "selkies-2.0.0rc0-x86_64-musl"),
+    (
+        "the aarch64 musl executable",
+        "selkies-2.0.0rc0-aarch64-musl",
+    ),
     ("the AppImage", "selkies-2.0.0rc0-x86_64.AppImage"),
     ("the deb", "selkies-2.0.0rc0-amd64.deb"),
     ("the rpm", "selkies-2.0.0rc0-x86_64.rpm"),
@@ -377,8 +387,9 @@ fn released(
         std::fs::write(arts.join(name), name).expect("an artifact");
     }
     let ran = Command::new("bash")
-        .args(["-c", step])
+        .args(["-e", "-c", step])
         .current_dir(&work)
+        .env("VERSION", VERSION)
         .output()
         .map_err(|e| e.to_string())?;
     if !ran.status.success() {
@@ -443,19 +454,8 @@ fn a_release_carries_its_deliverables_and_nothing_else() {
         checks.finish("");
         return;
     }
-    let digest_placeholder = "a".repeat(64);
-    let withheld: [(&str, &str); 3] = [
-        (
-            "an image build record",
-            "selkies-project.selkies.8M3GBU.dockerbuild",
-        ),
-        ("the bundles' web client", "selkies-web-client.tar"),
-        ("an image-digest placeholder", &digest_placeholder),
-    ];
     let delivered: Vec<String> = DELIVERED.iter().map(|(_, n)| (*n).to_owned()).collect();
-    let mut all = delivered.clone();
-    all.extend(withheld.iter().map(|(_, n)| (*n).to_owned()));
-    let (on_release, sums) = match released(&step, &all) {
+    let (on_release, sums) = match released(&step, &delivered) {
         Ok(found) => found,
         Err(e) => {
             checks.check("the collect step runs", false, e);
@@ -466,13 +466,6 @@ fn a_release_carries_its_deliverables_and_nothing_else() {
         checks.check(
             &format!("a release carries {label}"),
             on_release.iter().any(|n| n == name),
-            name,
-        );
-    }
-    for (label, name) in withheld {
-        checks.check(
-            &format!("a release withholds {label}"),
-            !on_release.iter().any(|n| n == name),
             name,
         );
     }
@@ -515,6 +508,162 @@ fn a_release_carries_its_deliverables_and_nothing_else() {
         on_release == expected,
         format!("{extra:?}"),
     );
+    // What else a run can leave, should a download take it: each stops the release rather than
+    // being released (2.3.0 carried a capture library's build image, a gigabyte)
+    let digest_placeholder = "a".repeat(64);
+    let stray: [(&str, &str); 6] = [
+        ("a capture library's build image", "image.tar.zst"),
+        (
+            "an image build record",
+            "selkies-project~selkies~8M3GBU.dockerbuild",
+        ),
+        (
+            "an image list",
+            "selkies-2.0.0rc0-images-ubuntu26.04-amd64.txt",
+        ),
+        ("the bundles' web client", "selkies-web-client.tar"),
+        ("an image-digest placeholder", &digest_placeholder),
+        ("another version's package", "selkies-1.9.9-x86_64.apk"),
+    ];
+    for (label, name) in stray {
+        let mut names = delivered.clone();
+        names.push(name.to_owned());
+        checks.check(
+            &format!("a run that leaves {label} releases nothing"),
+            released(&step, &names).is_err(),
+            name,
+        );
+    }
+    for (label, name) in DELIVERED {
+        let names: Vec<String> = delivered.iter().filter(|n| n != name).cloned().collect();
+        checks.check(
+            &format!("a run without {label} releases nothing"),
+            released(&step, &names).is_err(),
+            name,
+        );
+    }
+    checks.finish("");
+}
+
+/// Artifacts a release run or a push to main leaves, one of each family, and whether a release
+/// takes it: the release files, against the run's own artifacts.
+const RUN_ARTIFACTS: &[(&str, bool)] = &[
+    ("selkies-wheel", true),
+    ("selkies-reference", true),
+    ("bundle-glibc-x86_64", true),
+    ("bundle-musl-aarch64", true),
+    ("executable-glibc-aarch64", true),
+    ("executable-musl-x86_64", true),
+    ("deb-x86_64", true),
+    ("rpm-aarch64", true),
+    ("apk-x86_64", true),
+    ("arch-x86_64", true),
+    ("appimage-aarch64", true),
+    ("pixelflux-wheels-cp311-manylinux_x86_64", true),
+    ("pcmflux-wheels-cp311-musllinux_aarch64", true),
+    ("selkies-wheel-glibc-x86_64", false),
+    ("bundle-web-client", false),
+    ("pixelflux-deps-manylinux_aarch64", false),
+    ("pcmflux-deps-musllinux_x86_64", false),
+    ("digest-base-ubuntu26.04-amd64", false),
+    ("digest-debiantrixie-arm64", false),
+    ("digest-coturn-amd64", false),
+    ("images-ubuntu26.04-amd64", false),
+    ("selkies-project~selkies~1FAD09.dockerbuild", false),
+    ("suite-logs-1", false),
+    ("suites-camera", false),
+];
+
+/// Whether the artifact `name` matches `pattern` as download-artifact reads the patterns these
+/// workflows write: `*` for any run of characters, `{a,b}` for either.
+fn glob(pattern: &str, name: &str) -> bool {
+    if let Some(open) = pattern.find('{') {
+        let Some(close) = pattern[open..].find('}').map(|at| open + at) else {
+            return false;
+        };
+        return pattern[open + 1..close].split(',').any(|alt| {
+            glob(
+                &format!("{}{alt}{}", &pattern[..open], &pattern[close + 1..]),
+                name,
+            )
+        });
+    }
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((head, rest)) => name.strip_prefix(head).is_some_and(|tail| {
+            (0..=tail.len()).any(|at| tail.is_char_boundary(at) && glob(rest, &tail[at..]))
+        }),
+    }
+}
+
+/// What each download-artifact step of a job takes: the artifact it names or the pattern it
+/// matches them by, `None` for one that takes every artifact of the run.
+fn downloads(body: &str) -> Vec<Option<String>> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if !line.contains("uses: actions/download-artifact@") {
+            continue;
+        }
+        let mut takes = None;
+        for next in &lines[at + 1..] {
+            let key = next.trim_start();
+            if key.starts_with("- ") {
+                break;
+            }
+            if let Some(value) = key
+                .strip_prefix("name:")
+                .or_else(|| key.strip_prefix("pattern:"))
+            {
+                let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !value.is_empty() && value != "*" {
+                    takes = Some(value.to_owned());
+                }
+            }
+        }
+        found.push(takes);
+    }
+    found
+}
+
+/// The release and the pre-release each main commit gets take the artifacts that hold release
+/// files by name, never a run's every artifact: 2.3.0 took them all, and shipped what a job had
+/// uploaded for the next one.
+#[test]
+fn releases_download_their_files_and_no_other_artifact() {
+    let mut checks = Checks::new("release-downloads");
+    for (file, name, reference) in [
+        ("release.yaml", "draft-release", true),
+        ("ci.yaml", "pre-release", false),
+    ] {
+        let takes = downloads(job(&workflow(file), name));
+        checks.check(
+            &format!("{file} {name} downloads artifacts"),
+            !takes.is_empty(),
+            "",
+        );
+        checks.check(
+            &format!("{file} {name} takes no run's every artifact"),
+            takes.iter().all(Option::is_some),
+            "",
+        );
+        let patterns: Vec<&str> = takes.iter().flatten().map(String::as_str).collect();
+        for &(artifact, release_file) in RUN_ARTIFACTS {
+            // The pre-release carries no Developer Reference: the site carries main's as pages
+            let wanted = release_file && (reference || artifact != "selkies-reference");
+            let taken = patterns.iter().any(|pattern| glob(pattern, artifact));
+            let verb = if wanted { "takes" } else { "leaves" };
+            checks.check(
+                &format!("{file} {name} {verb} {artifact}"),
+                taken == wanted,
+                if taken == wanted {
+                    String::new()
+                } else {
+                    format!("{patterns:?}")
+                },
+            );
+        }
+    }
     checks.finish("");
 }
 
