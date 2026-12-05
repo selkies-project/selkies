@@ -61,6 +61,56 @@ function buildInterposer(): string {
 // WebKit, Gecko's `hapticActuators` otherwise. A hidden pad is reported only
 // once `__connectPad` announces it, so a test chooses when the page takes its
 // slot.
+/**
+ * A trail of what the page did with its pad and its input channel, kept in
+ * `window.__padTrail`, for a check whose effect never played to print: the
+ * pad, slot and role lines it logged, each `js,`, `SETTINGS`, `cr` and gzip
+ * offer it sent with the channel's state, the channel's open, error and first
+ * message, and a send that threw. The server's log says what arrived; this
+ * says what left.
+ */
+const PAD_TRAIL_INIT = `
+window.__padTrail = [];
+(() => {
+  const note = (s) => { try { window.__padTrail.push(Math.round(performance.now()) + ' ' + s); } catch (e) {} };
+  const wanted = /gamepad|slot|data channel|role verdict|controller/i;
+  const noise = /Touch Gamepad library/;
+  for (const level of ['log', 'warn', 'error']) {
+    const orig = console[level];
+    console[level] = function (...args) {
+      try { const text = args.map(String).join(' '); if (wanted.test(text) && !noise.test(text)) note(level + ' ' + text.slice(0, 160)); } catch (e) {}
+      return orig.apply(this, args);
+    };
+  }
+  const proto = window.RTCDataChannel && RTCDataChannel.prototype;
+  if (proto) {
+    const send = proto.send;
+    proto.send = function (d) {
+      if (typeof d === 'string' && /^(js,|SETTINGS|cr$|_gz)/.test(d)) note('send ' + this.label + ' ' + this.readyState + ' ' + d.slice(0, 48));
+      try { return send.call(this, d); } catch (e) { note('send threw ' + this.label + ' ' + (e && e.name)); throw e; }
+    };
+  }
+  const PC = window.RTCPeerConnection;
+  if (PC) {
+    const Tapped = function (...args) {
+      const pc = new PC(...args);
+      pc.addEventListener('datachannel', (e) => {
+        const ch = e.channel;
+        note('datachannel ' + ch.label + ' ' + ch.readyState);
+        ch.addEventListener('open', () => note('open ' + ch.label));
+        ch.addEventListener('error', (ev) => note('error ' + ch.label + ' ' + ch.readyState + ' ' + (ev.error ? ev.error.message : '')));
+        const first = () => { note('first message ' + ch.label); ch.removeEventListener('message', first); };
+        ch.addEventListener('message', first);
+      });
+      return pc;
+    };
+    Tapped.prototype = PC.prototype;
+    Object.setPrototypeOf(Tapped, PC);
+    window.RTCPeerConnection = Tapped;
+  }
+})();
+`;
+
 const padInit = (gecko: boolean, hidden: boolean): string => `
 window.__rumble = [];
 const gecko = ${gecko};
@@ -509,7 +559,7 @@ async function dashboards(host: Host, mode: string, preload: string, res: Checks
         await host.stop();
         const { url, pid } = await host.start({ label: `toggle-${mode}-${dashboard}`, mode, env: dashboardEnv(dashboard) });
         const runtime = runtimeDir(pid);
-        const opened = await openPage('chromium', url, mode, '', padInit(false, false));
+        const opened = await openPage('chromium', url, mode, '', PAD_TRAIL_INIT + padInit(false, false));
         const { page } = opened;
         try {
             await waitVideo(page, mode);
@@ -530,6 +580,9 @@ async function dashboards(host: Host, mode: string, preload: string, res: Checks
                 const lag = plays.length ? (num(plays[0][0]) / 1000 + offset - played) * 1000 : null;
                 res.check(`${tag}: the page plays the application's endless effect`, lag !== null && lag < 400,
                     plays.length ? `${round(lag, 1)} ms after the write` : `nothing in 3 s; pads ${short(await evalJs(page, PAD_STATE))}`);
+                if (!plays.length) {
+                    process.stdout.write(`      ${tag} page trail: ${short(await evalJs(page, 'window.__padTrail'))}\n`);
+                }
                 const clicked = await clickRumbleToggle(page, dashboard);
                 res.check(`${tag}: the dashboard offers a Rumble toggle`, clicked, clicked);
                 await sleep(600);
