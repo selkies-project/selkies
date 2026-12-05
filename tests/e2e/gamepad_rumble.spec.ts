@@ -20,6 +20,10 @@
 // - takeover: a client that takes the slot while an effect without an end
 //   plays is handed it at once rather than at the next renewal, and hears its
 //   stop.
+// - lost open: Blink can tell the page a channel the server opened is open
+//   before its own end of the channel is, and what the page sends until then
+//   is lost with only an error event to say so; the pad it announced there
+//   still drives its slot.
 // - touch: the on-screen touch gamepad's pad vibrates the device through
 //   `navigator.vibrate`, stubbed, since a desktop engine has no motor.
 // - dashboards: each layout's Rumble toggle turns playing off in the core,
@@ -309,6 +313,56 @@ async function pads(url: string, mode: string, preload: string, runtime: string,
     }
 }
 
+// The input channel as Blink hands it over before its own end is open: the
+// page reads it open, and each send until the server is first heard on it is
+// dropped and reported by an error event, as the native layer's failed send
+// is. The browser's end opens before the server's first message, so the
+// window here holds the real one, and its errors lead that message as the
+// real ones do: they are raised before any other task runs.
+const LOST_OPEN_INIT = `
+window.__lostAtOpen = [];
+(() => {
+  const Native = window.RTCPeerConnection;
+  window.RTCPeerConnection = function (...args) {
+    const pc = new Native(...args);
+    pc.addEventListener('datachannel', (e) => {
+      const ch = e.channel;
+      if (ch.label !== 'input') return;
+      let heard = false;
+      ch.addEventListener('message', () => { heard = true; });
+      const send = ch.send;
+      ch.send = function (data) {
+        if (heard) return send.call(this, data);
+        window.__lostAtOpen.push(typeof data === 'string' ? data.slice(0, 12) : 'binary');
+        queueMicrotask(() => ch.dispatchEvent(new RTCErrorEvent('error', {
+          error: new RTCError({ errorDetail: 'data-channel-failure' }, 'Failed to send data') })));
+      };
+    });
+    return pc;
+  };
+  window.RTCPeerConnection.prototype = Native.prototype;
+})();
+`;
+
+async function lostOpen(url: string, mode: string, preload: string, runtime: string, res: Checks): Promise<void> {
+    const tag = `chromium ${mode}`;
+    const opened = await openPage('chromium', url, mode, '', LOST_OPEN_INIT + padInit(false, false));
+    const { page } = opened;
+    try {
+        await waitVideo(page, mode);
+        await press(page);
+        const lost = await evalJs(page, 'window.__lostAtOpen');
+        const announceLost = Array.isArray(lost) && lost.some((m) => typeof m === 'string' && m.startsWith('js,c'));
+        res.check(`${tag}: the pad's announce went into the channel before it opened`, announceLost, lost);
+        const played = runApp(preload, runtime);
+        await sleep(300);
+        const [plays] = playsAndStops(await calls(page));
+        res.check(`${tag}: and the pad drives its slot all the same`, played !== null && plays.length > 0, plays.slice(0, 1));
+    } finally {
+        await opened.close();
+    }
+}
+
 async function takeover(url: string, mode: string, preload: string, runtime: string, res: Checks): Promise<void> {
     const tag = `chromium ${mode}`;
     let first: Opened | null = await openPage('chromium', url, mode, '', padInit(false, false));
@@ -515,6 +569,7 @@ async function run(host: Host, mode: string, res: Checks): Promise<void> {
         let runtime = runtimeDir(pid);
         await pads(url, mode, preload, runtime, res);
         await takeover(url, mode, preload, runtime, res);
+        if (mode === 'webrtc') await lostOpen(url, mode, preload, runtime, res);
         // The touch gamepad lives in the dashboard.
         for (const layout of LAYOUTS) {
             await host.stop();
