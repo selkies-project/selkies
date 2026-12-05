@@ -174,6 +174,8 @@ function makeInput(): AuditedInput {
     input._momentaryChordMods = new Set();
     input._momentaryChordModsTimer = null;
     input._altKeysymByCode = new Map();
+    input._newestKey = null;
+    input._keyRepeat = { writing: false, other: false, delay: null, interval: null };
     input._altGrArmed = false;
     input._altGrTimeout = null;
     input.isComposing = false;
@@ -568,5 +570,93 @@ for (const [engineName, steps] of Object.entries(DEAD_KEY)) {
           `${JSON.stringify(typed(sent))} from ${sent.join(' ')}`);
     check(`${engineName}: and its dead key is no Alt+E`, !sent.includes(`kd,${XK.Alt_L}`), sent.join(' '));
 }
+
+// A shortcut's key whose keyup the OS swallowed has to be let go once its
+// modifier is up, and a key held across a modifier tap (crouch on Control,
+// walk on W) has to stay held: the autorepeat a held key keeps giving tells
+// them apart, timed here as an OS with a 120 ms delay and a 30 ms interval.
+
+/** One timed step: a press, an autorepeat or a release of a key typing `char`, then a wait in ms. */
+type Timed = [action: 'down' | 'repeat' | 'up', code: string, char: string, ms: number];
+
+const REPEAT_DELAY_MS = 120;
+const REPEAT_INTERVAL_MS = 30;
+const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** A key held past its first autorepeat, which shows the session's autorepeat. */
+const heldKey = (code: string, char: string): Timed[] => [
+    ['down', code, char, REPEAT_DELAY_MS], ['repeat', code, char, REPEAT_INTERVAL_MS],
+    ['repeat', code, char, REPEAT_INTERVAL_MS], ['repeat', code, char, 0], ['up', code, char, 0]];
+const WARM = heldKey('KeyX', 'x');
+/** `n` autorepeats of a key already down, one interval apart. */
+const repeats = (code: string, char: string, n: number): Timed[] =>
+    Array.from({ length: n }, (): Timed => ['repeat', code, char, REPEAT_INTERVAL_MS]);
+
+/**
+ * Drives timed steps through the real handlers on a Linux Chrome and returns
+ * the wire 400 ms after the last, well past any key's autorepeat. The keys
+ * `opts.constructed` names are pressed by events the page constructed, as
+ * the dashboards' soft keys are.
+ */
+async function timedWire(steps: Timed[], opts: { gaming?: boolean; constructed?: string[] } = {}): Promise<string[]> {
+    setPlatform(ENGINES['blink-pc']);
+    const input = makeInput();
+    input.gamingMode = !!opts.gaming;
+    const down = new Set<string>();
+    const target = standIn<Element>({ classList: { contains: () => false }, parentElement: null });
+    for (const [action, code, char, ms] of steps) {
+        if (action === 'down') down.add(code); else if (action === 'up') down.delete(code);
+        const state: Record<string, boolean> = { Alt: held(down, 'Alt'), Control: held(down, 'Control'),
+                                                  Meta: held(down, 'Meta'), Shift: held(down, 'Shift') };
+        const event = standIn<KeyboardEvent>({
+            key: char, code, location: LOCATION[code] || 0, keyCode: 0, isComposing: false,
+            timeStamp: performance.now(), repeat: action === 'repeat', isTrusted: !opts.constructed?.includes(code),
+            altKey: state.Alt, ctrlKey: state.Control, metaKey: state.Meta, shiftKey: state.Shift,
+            target, getModifierState: (name: string) => !!state[name], preventDefault() {}, stopPropagation() {},
+        });
+        if (action === 'up') input._handleKeyUp(event); else input._handleKeyDown(event);
+        await wait(ms);
+    }
+    await wait(400);
+    const sent = [...input.sent];
+    input.resetKeyboard();
+    return sent;
+}
+
+const KS = { a: 0x61, s: 0x73, w: 0x77 };
+const count = (sent: string[], msg: string): number => sent.filter((m) => m === msg).length;
+
+let sent = await timedWire([...WARM, ['down', 'AltLeft', 'Alt', 0], ['down', 'KeyS', 's', 20], ['up', 'AltLeft', 'Alt', 0]]);
+check('Alt+S with its S keyup lost lets S go once its autorepeat is overdue',
+      count(sent, `kd,${KS.s}`) === 1 && count(sent, `ku,${KS.s}`) === 1, sent.join(' '));
+sent = await timedWire([...WARM, ['down', 'AltLeft', 'Alt', 0], ['down', 'KeyS', 's', 20], ['up', 'AltLeft', 'Alt', 0]],
+                       { gaming: true });
+check('in gaming mode S stays held', !sent.includes(`ku,${KS.s}`), sent.join(' '));
+sent = await timedWire([['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20], ['up', 'ControlLeft', 'Control', 0]]);
+check('with no autorepeat seen, W held across Control stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
+sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20], ['up', 'ControlLeft', 'Control', 0]],
+                       { constructed: ['KeyW'] });
+check('a W the page pressed, which never autorepeats, held across Control stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
+// macOS's press-and-hold: arrows repeat, letters do not.
+sent = await timedWire([...heldKey('ArrowLeft', 'ArrowLeft'),
+                        ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20], ['up', 'ControlLeft', 'Control', 0]]);
+check('with only a non-letter seen autorepeating, W held across Control stays held',
+      !sent.includes(`ku,${KS.w}`), sent.join(' '));
+sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', REPEAT_DELAY_MS],
+                        ...repeats('KeyW', 'w', 3), ['up', 'ControlLeft', 'Control', 0], ...repeats('KeyW', 'w', 10)]);
+check('W repeating as Control goes up stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
+sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20],
+                        ['up', 'ControlLeft', 'Control', REPEAT_DELAY_MS - 20], ...repeats('KeyW', 'w', 10)]);
+check('W with Control up before its first autorepeat stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
+sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20],
+                        ['down', 'KeyA', 'a', REPEAT_DELAY_MS], ...repeats('KeyA', 'a', 3),
+                        ['up', 'ControlLeft', 'Control', 0], ...repeats('KeyA', 'a', 10)]);
+check('W and A held across Control both stay held, only A repeating',
+      !sent.includes(`ku,${KS.w}`) && !sent.includes(`ku,${KS.a}`), sent.join(' '));
+sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', REPEAT_DELAY_MS],
+                        ...repeats('KeyW', 'w', 3), ['up', 'ControlLeft', 'Control', 0], ...repeats('KeyW', 'w', 3),
+                        ['down', 'ControlLeft', 'Control', REPEAT_DELAY_MS], ...repeats('ControlLeft', 'Control', 3),
+                        ['up', 'ControlLeft', 'Control', 0]]);
+check('W stays held across a second Control tap, which took its autorepeat', !sent.includes(`ku,${KS.w}`), sent.join(' '));
 
 process.exit(failed === 0 ? 0 : 1);

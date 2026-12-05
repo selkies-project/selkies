@@ -52,6 +52,8 @@ function makeInput(): AuditedInput {
     input._momentaryChordMods = new Set();
     input._momentaryChordModsTimer = null;
     input._altKeysymByCode = new Map();
+    input._newestKey = null;
+    input._keyRepeat = { writing: false, other: false, delay: null, interval: null };
     input._altGrArmed = false;
     input._altGrTimeout = null;
     input.isComposing = false;

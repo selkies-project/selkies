@@ -191,6 +191,7 @@ pub static SUITES: &[Suite] = &[
     suite(rust!("capture_demand.rs"), "integration", 300),
     suite(rust!("session_launcher.rs"), "integration", 600),
     suite("e2e/ime_composition.spec.ts", "e2e", 300),
+    suite("e2e/chord_keys.spec.ts", "e2e", 300),
     suite("e2e/wayland_virtual_keyboard.spec.ts", "e2e", 300),
     Suite {
         path: "e2e/text_caret.spec.ts",

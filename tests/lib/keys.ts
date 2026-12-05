@@ -51,8 +51,12 @@ export function builtTool(name: string, packages: readonly string[], extra: read
     return out;
 }
 
-/** One key event the X window received: pressed, keycode, XKB group, keysym. */
-export type XKey = [boolean, number, number, number];
+/**
+ * One key event the X window received: pressed, keycode, XKB group, keysym,
+ * and the server's millisecond timestamp, which an autorepeat's release
+ * shares with the press after it.
+ */
+export type XKey = [boolean, number, number, number, number];
 
 /** A focused libX11 window on an X display, decoding what it receives. */
 export class X11Keys {
@@ -73,7 +77,7 @@ export class X11Keys {
             }
             if (got.kind === 'ready') this.ready = true;
             else if (got.kind === 'synced') this.marks.shift()?.();
-            else this.events.push([got.press === true, numberOr(got.keycode) ?? 0, numberOr(got.group) ?? 0, numberOr(got.keysym) ?? 0]);
+            else this.events.push([got.press === true, numberOr(got.keycode) ?? 0, numberOr(got.group) ?? 0, numberOr(got.keysym) ?? 0, numberOr(got.time) ?? 0]);
         });
     }
 
