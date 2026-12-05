@@ -1240,7 +1240,8 @@ impl Dispatcher {
     }
 
     /// Get or build the keymap owner; a stale one (base layout changed) is rebuilt the same
-    /// way, adopting the keys it holds down. Reading the compositor keymap blocks and compiling
+    /// way, adopting the keys it holds down and the overlay binds the compositor keeps spliced
+    /// on the new base. Reading the compositor keymap blocks and compiling
     /// it costs milliseconds, so both run off the runtime; after that, press and release are
     /// dictionary work plus channel sends. False while a failed build backs off (callers fall
     /// to the next injection rung) or there is no seat.
@@ -1258,17 +1259,21 @@ impl Dispatcher {
             }
         }
         let _guard = self.wl_keymap_owner_lock.lock().await;
-        {
+        let carried = {
             let st = self.state.lock();
             if st.wl_keymap_owner.is_some() && !st.wl_keymap_stale {
                 return true;
             }
-        }
+            st.wl_keymap_owner
+                .as_ref()
+                .map(WaylandKeymapOwner::overlay_binds)
+                .unwrap_or_default()
+        };
         let built = tokio::task::spawn_blocking({
             let seat = seat.clone();
             move || {
                 let text = seat.get_xkb_keymap_string().map_err(|e| e.to_string())?;
-                WaylandKeymapOwner::new(seat, &text)
+                WaylandKeymapOwner::with_overlay(seat, &text, &carried)
             }
         })
         .await;
@@ -1313,7 +1318,7 @@ impl Dispatcher {
     /// compositor translates keycodes with the keymap it built from the same env, so the seat
     /// must resolve keysyms against it; with no env layout the xkbcommon default is what both
     /// run on. The compositor re-splices its overlay binds on top with unchanged keycodes; the
-    /// keymap owner rebuilds from the new base.
+    /// keymap owner rebuilds on the new base and keeps them as its own.
     pub(crate) async fn push_wayland_base_layout(&self, restore: bool) {
         let Some(seat) = self.seat.clone() else {
             return;

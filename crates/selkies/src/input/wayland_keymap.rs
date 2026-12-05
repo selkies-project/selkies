@@ -87,6 +87,20 @@ impl WaylandKeymapOwner {
     /// One walk over the keymap fills the keysym-to-placement map, collects overlay
     /// candidates, and resolves the synth-modifier keycodes.
     pub fn new(seat: Arc<dyn WaylandSeat>, base_keymap_text: &str) -> Result<Self, String> {
+        Self::with_overlay(seat, base_keymap_text, &[])
+    }
+
+    /// `new` over the seat's keymap with `carried`, the `(keysym, keycode)` overlay binds of a
+    /// previous owner (`overlay_binds`), spliced on it. The compositor keeps them across a
+    /// base-layout change, and every overlay send replaces its whole set, so they stay this
+    /// owner's binds, each on its keycode in the pool's class it came from (text spare, other
+    /// spare, overflow), rather than base keys: indexed as base, the first bind of its own would
+    /// drop them from the keymap while they were still typed on.
+    pub fn with_overlay(
+        seat: Arc<dyn WaylandSeat>,
+        base_keymap_text: &str,
+        carried: &[(u32, u32)],
+    ) -> Result<Self, String> {
         if base_keymap_text.is_empty() {
             return Err("empty compositor keymap".into());
         }
@@ -100,10 +114,19 @@ impl WaylandKeymapOwner {
         .ok_or_else(|| "keymap compile failed".to_string())?;
         let lo = km.min_keycode().raw();
         let hi = km.max_keycode().raw();
+        let carried_codes: Vec<u32> = carried.iter().map(|(_, kc)| *kc).collect();
         let mut map: HashMap<u32, Placement> = HashMap::new();
         let mut unbound = Vec::new();
         let mut shadowable = Vec::new();
         for kc in lo..=hi {
+            // A carried bind's key gives its keysym, not the base's: it was a spare of the
+            // previous owner's pool, and stays one in its class.
+            if carried_codes.contains(&kc) {
+                if kc < SUB256_CEILING && kc >= lo.max(9) {
+                    unbound.push(kc);
+                }
+                continue;
+            }
             let key = xkb::Keycode::new(kc);
             let levels = km.num_levels_for_key(key, 0).min(4);
             let (mut seen, mut spare) = (0u32, 0u32);
@@ -146,8 +169,8 @@ impl WaylandKeymapOwner {
             altgr_kc: kc_of(KEYSYM_ISO_LEVEL3_SHIFT, 108),
             seat,
             map,
-            overlay: HashMap::new(),
-            overlay_order: Vec::new(),
+            overlay: carried.iter().copied().collect(),
+            overlay_order: carried.iter().map(|(sym, _)| *sym).collect(),
             overlay_codes,
             text_codes,
             pressed: HashMap::new(),
@@ -195,6 +218,15 @@ impl WaylandKeymapOwner {
     /// How many overlay binds exist.
     pub fn overlay_len(&self) -> usize {
         self.overlay.len()
+    }
+
+    /// Every overlay bind as `(keysym, keycode)`, oldest first: what the compositor splices on
+    /// the base for this owner.
+    pub fn overlay_binds(&self) -> Vec<(u32, u32)> {
+        self.overlay_order
+            .iter()
+            .map(|sym| (*sym, self.overlay[sym]))
+            .collect()
     }
 
     /// Shift/AltGr keycodes currently down that the target level rejects.
@@ -262,30 +294,39 @@ impl WaylandKeymapOwner {
             let kc = match self.overlay.get(&keysym) {
                 Some(kc) => *kc,
                 None => {
-                    let mut victim = None;
-                    if self.overlay.len() >= self.text_codes {
-                        let text = &self.overlay_codes[..self.text_codes];
-                        victim = self.overlay_order.iter().copied().find(|s| {
-                            text.contains(&self.overlay[s]) && !held.contains(&self.overlay[s])
-                        });
-                        if victim.is_none() && self.overlay.len() >= self.overlay_codes.len() {
-                            victim = self
-                                .overlay_order
-                                .iter()
-                                .copied()
-                                .find(|s| !held.contains(&self.overlay[s]));
-                            if victim.is_none() {
-                                out.insert(keysym, 0);
-                                continue;
-                            }
-                        }
-                    }
-                    let kc = match victim {
-                        Some(v) => {
+                    // A free text spare, else the oldest text bind not held, else a free
+                    // keycode past the text spares, else the oldest bind not held. Binds carried
+                    // across a base-layout change sit anywhere in the pool, so a free keycode is
+                    // looked up rather than taken by position.
+                    let bound: HashSet<u32> = self.overlay.values().copied().collect();
+                    let (text, rest) = self.overlay_codes.split_at(self.text_codes);
+                    let free = |codes: &[u32]| codes.iter().copied().find(|kc| !bound.contains(kc));
+                    let oldest = |text_only: bool| {
+                        self.overlay_order.iter().copied().find(|s| {
+                            let kc = self.overlay[s];
+                            (!text_only || text.contains(&kc)) && !held.contains(&kc)
+                        })
+                    };
+                    let (victim, slot) = match free(text) {
+                        Some(kc) => (None, Some(kc)),
+                        None => match oldest(true) {
+                            Some(v) => (Some(v), None),
+                            None => match free(rest) {
+                                Some(kc) => (None, Some(kc)),
+                                None => (oldest(false), None),
+                            },
+                        },
+                    };
+                    let kc = match (victim, slot) {
+                        (_, Some(kc)) => kc,
+                        (Some(v), None) => {
                             self.overlay_order.retain(|s| *s != v);
                             self.overlay.remove(&v).unwrap_or(0)
                         }
-                        None => self.overlay_codes[self.overlay.len()],
+                        (None, None) => {
+                            out.insert(keysym, 0);
+                            continue;
+                        }
                     };
                     self.overlay.insert(keysym, kc);
                     self.overlay_order.push(keysym);
@@ -538,8 +579,8 @@ impl WaylandKeymapOwner {
     ///
     /// Held keys and synthesized modifiers are physical keycodes the compositor still has
     /// pressed, valid under any base keymap, so the releases that follow the change must reach
-    /// them: a fresh owner would drop them as no-ops and leave the keys held for good. Overlay
-    /// binds are not carried; the compositor rebuilds its keymap from the new base without them.
+    /// them: a fresh owner would drop them as no-ops and leave the keys held for good. Its
+    /// overlay binds are carried by `with_overlay`.
     pub fn adopt_held(&mut self, previous: &WaylandKeymapOwner) {
         self.pressed
             .extend(previous.pressed.iter().map(|(k, v)| (*k, v.clone())));
@@ -556,6 +597,7 @@ pub(crate) mod testing {
     use std::sync::Mutex;
 
     use pixelflux::Error;
+    use pixelflux::wayland::keymap::{KeymapPolicy, compile_rmlvo};
     use xkbcommon::xkb;
 
     use super::super::seat::WaylandSeat;
@@ -582,10 +624,13 @@ pub(crate) mod testing {
     pub type Rmlvo = (String, String, String, String, String);
 
     /// Compositor keymap plus key channel: serves whichever base text is current and records
-    /// every injected `(keycode, state)`.
+    /// every injected `(keycode, state)`. Built with `compositor`, it keeps the keymap as the
+    /// compositor does instead: pixelflux's seat policy, which splices the overlay binds on the
+    /// base and keeps them across a base-layout change.
     #[derive(Default)]
     pub struct FakeSeat {
         pub text: Mutex<String>,
+        pub policy: Mutex<Option<KeymapPolicy>>,
         pub injected: Mutex<Vec<(u32, u32)>>,
         /// When each injected event went in, beside `injected`.
         pub stamps: Mutex<Vec<std::time::Instant>>,
@@ -606,6 +651,38 @@ pub(crate) mod testing {
                 text: Mutex::new(text.to_string()),
                 ..Default::default()
             }
+        }
+
+        /// A seat whose keymap is the compositor's: `base` with the overlay binds spliced on.
+        pub fn compositor(base: &str) -> Self {
+            let mut policy = KeymapPolicy::seat();
+            assert!(
+                policy.rebuild_base(base.to_string()),
+                "the base keymap compiles"
+            );
+            FakeSeat {
+                policy: Mutex::new(Some(policy)),
+                ..Default::default()
+            }
+        }
+
+        /// The keysyms the keymap the seat serves gives `keycode` at its first level.
+        pub fn keysyms_at(&self, keycode: u32) -> Vec<u32> {
+            let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            let text = self.get_xkb_keymap_string().unwrap_or_default();
+            xkb::Keymap::new_from_string(
+                &ctx,
+                text,
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .map(|km| {
+                km.key_get_syms_by_level(xkb::Keycode::new(keycode), 0, 0)
+                    .iter()
+                    .map(|s| s.raw())
+                    .collect()
+            })
+            .unwrap_or_default()
         }
 
         pub fn set_text(&self, text: &str) {
@@ -650,11 +727,17 @@ pub(crate) mod testing {
             Ok(())
         }
 
-        fn set_keymap_overlay(&self, _binds: Vec<(u32, u32)>) -> Result<(), Error> {
+        fn set_keymap_overlay(&self, binds: Vec<(u32, u32)>) -> Result<(), Error> {
+            if let Some(policy) = self.policy.lock().unwrap().as_mut() {
+                policy.set_manual_overlay(&binds);
+            }
             Ok(())
         }
 
         fn get_xkb_keymap_string(&self) -> Result<String, Error> {
+            if let Some(policy) = self.policy.lock().unwrap().as_ref() {
+                return Ok(policy.keymap_text());
+            }
             Ok(self.text.lock().unwrap().clone())
         }
 
@@ -666,6 +749,12 @@ pub(crate) mod testing {
             m: String,
             r: String,
         ) -> Result<bool, Error> {
+            if let Some(policy) = self.policy.lock().unwrap().as_mut() {
+                let Some(text) = compile_rmlvo(&r, &m, &l, &v, &o) else {
+                    return Ok(false);
+                };
+                policy.rebuild_base(text);
+            }
             self.layouts.lock().unwrap().push((l, v, o, m, r));
             Ok(true)
         }
@@ -755,5 +844,61 @@ mod tests {
         assert!(owner.type_text("한국어 입력 abc", false).unwrap());
         let typed = seat.injected();
         assert!(typed.iter().filter(|(_, s)| *s == 1).count() >= 10);
+    }
+
+    #[test]
+    fn carried_binds_keep_their_class_and_text_recycles_onto_text_spares() {
+        let us = keymap_text("us");
+        if us.is_empty() {
+            eprintln!("skipped: xkb data files unavailable");
+            return;
+        }
+        let seat = Arc::new(FakeSeat::new(&us));
+        let fresh = WaylandKeymapOwner::new(seat.clone(), &us).unwrap();
+        let text = fresh.text_codes;
+        assert!(
+            fresh.overlay_codes.len() > text + OVERFLOW_SLOTS as usize,
+            "a pc105 us keymap has spares past the text ones"
+        );
+        let other = fresh.overlay_codes[text];
+        // One bind each on a text spare, another spare, and the overflow band, as an owner that
+        // had run past its text spares leaves them.
+        let carried = [
+            (0x0100_B000, fresh.overlay_codes[0]),
+            (0x0100_B001, other),
+            (0x0100_B002, OVERFLOW_BASE_KEYCODE),
+        ];
+        let mut owner = WaylandKeymapOwner::with_overlay(seat, &us, &carried).unwrap();
+        assert_eq!(owner.text_codes, text, "the text spares stay as many");
+        assert_eq!(
+            owner.overlay_codes, fresh.overlay_codes,
+            "and the pool as it was"
+        );
+        for (sym, kc) in carried {
+            assert_eq!(owner.overlay_keycode(sym), Some(kc));
+        }
+        let filled: Vec<u32> = (1..text as u32)
+            .map(|i| owner.overlay_bind(0x0100_AC00 + i).unwrap())
+            .collect();
+        assert_eq!(
+            filled,
+            fresh.overlay_codes[1..text].to_vec(),
+            "the free text spares first"
+        );
+        let next = owner.overlay_bind(0x0100_AD00).unwrap();
+        assert_eq!(
+            next, fresh.overlay_codes[0],
+            "then the oldest text bind, the carried one"
+        );
+        let again = owner.overlay_bind(0x0100_AD01).unwrap();
+        assert_eq!(
+            again, filled[0],
+            "a text spare again, not the carried keycodes past the text spares"
+        );
+        assert_eq!(owner.overlay_keycode(0x0100_B001), Some(other));
+        assert_eq!(
+            owner.overlay_keycode(0x0100_B002),
+            Some(OVERFLOW_BASE_KEYCODE)
+        );
     }
 }

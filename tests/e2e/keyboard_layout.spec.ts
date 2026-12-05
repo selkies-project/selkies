@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-// A keyboard-layout switch, seen from the application: us -> de -> ru.
+// A keyboard-layout switch, seen from the application: us -> ru -> de.
 //
 // The client sends every key as the keysym the browser resolved on the user's
 // own layout, so a German 'ä' or a Russian 'ф' has to arrive as that character
@@ -59,11 +59,12 @@ const KEY_APOSTROPHE = 40;
 // on, the keysym the layout binds there, its evdev code). Every probe is typed
 // under every layout: it arrives as its character throughout, and as the
 // native key under its own layout, which only a handler that saw the switch
-// can deliver.
+// can deliver. ru follows us, so under ru a key bound under us ('ä') is typed
+// after ru's own first bind ('a').
 const PROBES: readonly [string, string, string, number, number][] = [
     ['us', 'a', 'KeyA', 0x61, KEY_A],
-    ['de', 'ä', 'Quote', 0xE4, KEY_APOSTROPHE],
     ['ru', 'ф', 'KeyA', 0x6C6, KEY_A],
+    ['de', 'ä', 'Quote', 0xE4, KEY_APOSTROPHE],
 ];
 
 // How a page announces its layout: Chromium's layout-map probe identifies

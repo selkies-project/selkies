@@ -584,16 +584,18 @@ async fn held_keys_survive_a_base_layout_change() {
         "the seat has nothing left pressed"
     );
 
-    // Overlay binds are not carried: the compositor rebuilt its keymap without them.
+    // Overlay binds are carried: the compositor keeps them spliced on the new base.
     seat.set_text(&de);
     h.invalidate_wayland_keymap_owner();
     assert!(h.ensure_wayland_keymap_owner().await);
-    h.state
+    const EMOJI: u32 = 0x0100_0000 | 0x1F600;
+    let bound = h
+        .state
         .lock()
         .wl_keymap_owner
         .as_mut()
         .unwrap()
-        .overlay_bind(0x0100_0000 | 0x1F600)
+        .overlay_bind(EMOJI)
         .unwrap();
     seat.set_text(&us);
     h.invalidate_wayland_keymap_owner();
@@ -604,9 +606,101 @@ async fn held_keys_survive_a_base_layout_change() {
             .wl_keymap_owner
             .as_ref()
             .unwrap()
-            .overlay_len(),
-        0,
-        "overlay binds start empty on the rebuilt owner"
+            .overlay_binds(),
+        vec![(EMOJI, bound)],
+        "the rebuilt owner keeps the overlay bind on its keycode"
+    );
+}
+
+/// What the seat's keymap gives the key a press went down on.
+fn typed_as(seat: &FakeSeat, injected_from: usize) -> Vec<u32> {
+    let pressed = seat.injected()[injected_from..]
+        .iter()
+        .rev()
+        .find(|(_, state)| *state == 1)
+        .map(|(kc, _)| *kc)
+        .expect("the press reached the seat");
+    seat.keysyms_at(pressed)
+}
+
+/// Every key typed after a client hint moves the seat's base layout is the keysym it was asked
+/// for, by the keymap the compositor serves: one that splices the overlay binds on whatever base
+/// it has, and keeps them across the change. A bind made under the old layout is typed on after
+/// the new layout's first bind, a key the new layout carries goes to its own keycode, and a key
+/// held across the change goes up as what it went down as.
+#[tokio::test]
+async fn overlay_binds_type_true_across_a_base_layout_change() {
+    const A: u32 = 0x61;
+    const A_UMLAUT: u32 = 0xE4;
+    const CYRILLIC_EF: u32 = 0x6C6;
+    const E_ACUTE: u32 = 0xE9;
+    let us = keymap_text("us");
+    assert!(!us.is_empty(), "the xkb data files are in the sandbox");
+    let seat = Arc::new(FakeSeat::compositor(&us));
+    let (h, _rec) = wayland(seat.clone(), false);
+    h.apply_client_keyboard_layout("us").await;
+    for ks in [A_UMLAUT, CYRILLIC_EF] {
+        let from = seat.injected().len();
+        h.send_keypress(ks, true, None).await;
+        h.send_keypress(ks, false, None).await;
+        assert!(
+            !typed_as(&seat, from).is_empty(),
+            "us: {ks:#x} goes down on a bound key"
+        );
+    }
+    let from = seat.injected().len();
+    h.send_keypress(E_ACUTE, true, None).await;
+    let held = typed_as(&seat, from);
+
+    h.apply_client_keyboard_layout("ru").await;
+    assert_eq!(
+        seat.layouts.lock().unwrap().last().map(|l| l.0.as_str()),
+        Some("ru")
+    );
+    let from = seat.injected().len();
+    h.send_keypress(A, true, None).await;
+    h.send_keypress(A, false, None).await;
+    assert_eq!(
+        typed_as(&seat, from),
+        vec![A],
+        "ru: 'a' is bound and typed as itself"
+    );
+    let from = seat.injected().len();
+    h.send_keypress(A_UMLAUT, true, None).await;
+    h.send_keypress(A_UMLAUT, false, None).await;
+    assert_eq!(
+        typed_as(&seat, from),
+        vec![A_UMLAUT],
+        "ru: 'ä', bound under us, is still 'ä' after ru's own bind"
+    );
+    let from = seat.injected().len();
+    h.send_keypress(CYRILLIC_EF, true, None).await;
+    h.send_keypress(CYRILLIC_EF, false, None).await;
+    let pressed = seat.injected()[from..]
+        .iter()
+        .find(|(_, s)| *s == 1)
+        .unwrap()
+        .0;
+    assert_eq!(
+        (pressed, typed_as(&seat, from)),
+        (38, vec![CYRILLIC_EF]),
+        "ru: 'ф' goes down on ru's own key"
+    );
+    let from = seat.injected().len();
+    h.send_keypress(E_ACUTE, false, None).await;
+    let released = seat.injected()[from..]
+        .iter()
+        .find(|(_, s)| *s == 0)
+        .unwrap()
+        .0;
+    assert_eq!(
+        seat.keysyms_at(released),
+        held,
+        "'é' held across the change goes up as itself"
+    );
+    assert!(
+        seat.pressed().is_empty(),
+        "the seat has nothing left pressed"
     );
 }
 
