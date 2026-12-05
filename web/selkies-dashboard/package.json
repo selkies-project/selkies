@@ -21,7 +21,7 @@
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "js-yaml": "^5.5.0",
-    "lucide-react": "^1.84.0",
+    "lucide-react": "^1.85.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "sonner": "^2.0.8"
