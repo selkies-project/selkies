@@ -8753,6 +8753,8 @@ class WorkerWebSocket {
           // The page keeps its Input across a reconnect, and the echo it asked
           // for ended with the old socket.
           window.webrtcInput.resumePointerEcho();
+          // So does the cursor a held pointer lock had composited.
+          window.webrtcInput.resumePointerLock();
         }
 
         if (playButtonElement) playButtonElement.classList.add('hidden');

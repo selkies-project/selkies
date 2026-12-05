@@ -1859,7 +1859,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			return;
 		}
 		if (webrtc) pushScalingDpi();
-		if (input) input.resumePointerEcho();
+		if (input) {
+			input.resumePointerEcho();
+			input.resumePointerLock();
+		}
 		if (window.manualResolution && manualWidth && manualHeight) {
 			console.log(`Applying manual resolution: ${manualWidth}x${manualHeight}`);
 			applyManualStyle(manualWidth, manualHeight, scaleLocal);
