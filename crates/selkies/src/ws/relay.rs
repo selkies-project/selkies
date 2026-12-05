@@ -22,9 +22,12 @@
 //! what arrives meanwhile is left out as a run the encoder predicts past, so the owner is
 //! sent the frame rate its path carries, each frame the newest there was, whatever its
 //! encoder made of the rate the steer asked for (software H.264 at its coarsest makes a
-//! moving 720p frame of noise 12 KiB, at any target). What is left out stands behind the
-//! path to the steer as what waits does (`left_out_frames`), and keeps the writer pacing
-//! (`Waiting`) until the stream fits.
+//! moving 720p frame of noise 12 KiB, at any target). An encoder that keeps one reference
+//! cannot predict past a run and would answer each with a key frame, which at its coarsest
+//! takes the path longer than the next run lasts: a software one takes its own depth at
+//! the first run it is told of instead (`RelayHost::relay_lost`). What is left out stands
+//! behind the path to the steer as what waits does (`left_out_frames`), and keeps the writer
+//! pacing (`Waiting`) until the stream fits.
 //!
 //! Where the encoder names the frame each one predicts from (a whole-frame session; the wire
 //! header's last field), a page that does not own its display is served as a selective
@@ -223,8 +226,17 @@ pub trait RelayHost: Send + Sync {
 
     /// Tell the encoder a relay left `frame_id` and the frames after it out, as the client's
     /// own `LOST_FRAME` would; a run past its `reach` is taken as a key frame request is (once
-    /// a second from a page that does not own the display). False when refused.
-    fn relay_lost(&self, client: ClientId, display_id: &str, frame_id: u16, reach: bool) -> bool;
+    /// a second from a page that does not own the display). A run `paced` out of its owner's
+    /// path has an encoder that keeps one reference take its own depth instead, reopening on
+    /// the key frame that ends the run. False when refused.
+    fn relay_lost(
+        &self,
+        client: ClientId,
+        display_id: &str,
+        frame_id: u16,
+        reach: bool,
+        paced: bool,
+    ) -> bool;
 
     /// Run `f` over the display's common frames (`held`: written to the socket, else handed
     /// to a relay's queue), which tell the encoder themselves of a frame every page holds.
@@ -825,6 +837,7 @@ impl VideoRelay {
                     &self.display_id,
                     first,
                     inner.lost_run <= VIDEO_RELAY_REACH_FRAMES,
+                    owner == Some(true),
                 );
                 if inner.lost_told {
                     self.count(RunEvent::Reported);
@@ -1267,6 +1280,7 @@ mod tests {
         owner: Mutex<Option<ClientId>>,
         taken: AtomicBool,
         reports: Mutex<Vec<(u16, bool)>>,
+        paced_reports: Mutex<Vec<u16>>,
         acked: Arc<Mutex<Vec<u16>>>,
         handed: Arc<Mutex<Vec<u16>>>,
         common: Mutex<HashMap<(String, bool), CommonFrames<ClientId>>>,
@@ -1281,6 +1295,7 @@ mod tests {
                 owner: Mutex::new(None),
                 taken: AtomicBool::new(taken),
                 reports: Mutex::new(Vec::new()),
+                paced_reports: Mutex::new(Vec::new()),
                 acked: Arc::new(Mutex::new(Vec::new())),
                 handed: Arc::new(Mutex::new(Vec::new())),
                 common: Mutex::new(HashMap::new()),
@@ -1310,11 +1325,15 @@ mod tests {
             _display_id: &str,
             frame_id: u16,
             reach: bool,
+            paced: bool,
         ) -> bool {
             if !reach && !self.taken.load(Ordering::Relaxed) {
                 return false;
             }
             self.reports.lock().push((frame_id, reach));
+            if paced {
+                self.paced_reports.lock().push(frame_id);
+            }
             true
         }
 
@@ -1761,6 +1780,11 @@ mod tests {
             vec![(3, true)],
             "once there is room the run's first frame is reported"
         );
+        assert_eq!(
+            *r.server.paced_reports.lock(),
+            vec![3],
+            "as a run of the paced path, which an encoder keeping one reference cannot predict past"
+        );
         asks.push(r.relay.offer_paced(delta(7, 2), ROOMY));
         assert_eq!(
             (r.ids(), r.relay.lost_first()),
@@ -2054,6 +2078,10 @@ mod tests {
         );
         let asked = r.relay.offer(delta(9, 8));
         assert!(r.server.reports() == vec![(4, false)] && !asked && r.ids().is_empty());
+        assert!(
+            r.server.paced_reports.lock().is_empty(),
+            "a run the gate opened is no paced path's"
+        );
         let asked = r.relay.offer(anchor(10, 1));
         assert!(!asked && r.ids() == vec![10] && r.relay.lost_first().is_none());
 

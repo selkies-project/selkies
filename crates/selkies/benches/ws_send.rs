@@ -109,7 +109,7 @@ impl RelayHost for Host {
         client == PAGE
     }
 
-    fn relay_lost(&self, _: ClientId, _: &str, _: u16, _: bool) -> bool {
+    fn relay_lost(&self, _: ClientId, _: &str, _: u16, _: bool, _: bool) -> bool {
         false
     }
 

@@ -956,7 +956,10 @@ async fn a_capture_still_starting_takes_the_live_requests() {
     rig.service
         .schedule_invalidation(PRIMARY_DISPLAY, 70000, false);
     assert!(capture.has(&format!("invalidate {} false", 70000 & 0xFFFF)));
-    assert!(rig.service.relay_lost(page.id(), PRIMARY_DISPLAY, 71, true));
+    assert!(
+        rig.service
+            .relay_lost(page.id(), PRIMARY_DISPLAY, 71, true, false)
+    );
     assert!(
         capture.has("invalidate 71 true"),
         "a frame a relay left out reaches it as withheld"
@@ -2024,6 +2027,137 @@ async fn a_second_page_takes_the_encoders_own_reference_depth() {
         1,
         "its next start takes one reference again"
     );
+}
+
+/// Have the primary's capture describe its encoder as `name`, as its stream watch reads it.
+fn describe_encoder(rig: &Rig, name: &str, hardware: bool) {
+    let actual = settled_encoder(name, hardware);
+    *rig.primary_capture().info.lock() = Some(actual.clone());
+    let watch = rig.service.reg.lock().watches.get(PRIMARY_DISPLAY).cloned();
+    watch
+        .expect("the primary's stream watch")
+        .describe(crate::stats::stream_info_message(&actual));
+}
+
+/// A page alone on a display whose software encoder keeps one reference has the encoder take its
+/// own depth in place at the first run its paced path is left, the reopen's key frame answering
+/// the run; with one reference every such run would be a key frame. The depth stays through a
+/// reconcile.
+#[tokio::test]
+async fn a_paced_paths_first_run_has_a_one_reference_encoder_take_its_own_depth() {
+    let rig = Rig::new();
+    let mut owner = rig.written("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let frames = |rig: &Rig| {
+        rig.service.st.lock().instances[PRIMARY_DISPLAY]
+            .settings
+            .video_reference_frames
+    };
+    rig.service
+        .st
+        .lock()
+        .instances
+        .get_mut(PRIMARY_DISPLAY)
+        .unwrap()
+        .settings
+        .encode_node_index = -1;
+    assert_eq!(frames(&rig), 1, "one page, one reference");
+    describe_encoder(&rig, "x264", false);
+    for id in 1..=2u16 {
+        capture.deliver(id, id - 1, id == 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        owner.say(&stamped(id, counted(&owner))).await;
+    }
+    // The third stands out past the bound: the path is paced from the next frame on, and the
+    // frames it has no room for, each predicting from the one before, are left out.
+    let had = counted(&owner);
+    capture.deliver(3, 2, false);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    owner.say(&stamped(2, had)).await;
+    let (starts, tunables) = (capture.count("start"), capture.count("tunables"));
+    for id in 4..=8u16 {
+        capture.deliver(id, id - 1, false);
+        settle().await;
+    }
+    assert!(owner.client().paced());
+    let written = owner.binaries().len();
+    assert!(written < 8, "frames were left out: {written} written");
+    // The path delivers what it holds: the run is told with the next frame.
+    let mut id = 9u16;
+    while id < 14 && capture.count("tunables") == tunables && capture.count("invalidate") == 0 {
+        owner.say(&stamped(id - 1, counted(&owner))).await;
+        capture.deliver(id, id - 1, false);
+        settle().await;
+        id += 1;
+    }
+    assert_eq!(frames(&rig), 0, "the encoder's own depth");
+    assert_eq!(capture.count("tunables"), tunables + 1, "taken live");
+    assert_eq!(capture.count("start"), starts, "with no restart");
+    assert_eq!(
+        capture.count("invalidate"),
+        0,
+        "the reopen's key frame answers the run"
+    );
+
+    let actual = settled_encoder("x264", false);
+    rig.service
+        .publish_stream_info(PRIMARY_DISPLAY, crate::stats::stream_info_message(&actual))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(frames(&rig), 0, "the depth stays");
+    assert_eq!(
+        capture.count("start"),
+        starts,
+        "and nothing restarts for it"
+    );
+}
+
+/// Only a paced path's run on an x264 session that keeps one reference deepens it: a run the
+/// gate opened, a run on a deeper encoder, and one on any other encoder under the cap each reach
+/// the encoder as a loss.
+#[tokio::test]
+async fn other_runs_reach_the_encoder_as_a_loss() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let frames = |rig: &Rig| {
+        rig.service.st.lock().instances[PRIMARY_DISPLAY]
+            .settings
+            .video_reference_frames
+    };
+    let lost = |frame: u16, paced: bool| {
+        rig.service
+            .relay_lost(owner.id(), PRIMARY_DISPLAY, frame, true, paced)
+    };
+    assert_eq!(frames(&rig), 1);
+    describe_encoder(&rig, "VAAPI", true);
+    assert!(lost(10, true));
+    assert!(capture.has("invalidate 10 true"), "a hardware session");
+    rig.service
+        .st
+        .lock()
+        .instances
+        .get_mut(PRIMARY_DISPLAY)
+        .unwrap()
+        .settings
+        .encode_node_index = -1;
+    describe_encoder(&rig, "libvpx", false);
+    assert!(lost(15, true));
+    assert!(
+        capture.has("invalidate 15 true"),
+        "another software encoder"
+    );
+    describe_encoder(&rig, "x264", false);
+    assert!(lost(20, false));
+    assert!(capture.has("invalidate 20 true"), "a run the gate opened");
+    assert_eq!((frames(&rig), capture.count("tunables")), (1, 0));
+    assert!(lost(30, true));
+    assert!(!capture.has("invalidate 30 true") && frames(&rig) == 0);
+    assert!(lost(40, true));
+    assert!(capture.has("invalidate 40 true"), "a deeper encoder");
+    assert_eq!(capture.count("tunables"), 1);
 }
 
 /// A page on each of two displays is one page per display: the primary keeps one reference.
