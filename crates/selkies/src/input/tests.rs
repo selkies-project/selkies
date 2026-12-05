@@ -704,6 +704,76 @@ async fn overlay_binds_type_true_across_a_base_layout_change() {
     );
 }
 
+/// The transports' handlers type through one compositor seat, a service at a time: each takes
+/// the seat afresh as its service starts (`take_wayland_keymap`, from `connect`). A key the other
+/// handler bound is typed true after this one's own first bind, and a base key after a hint the
+/// other applied goes to the key the seat's layout puts it on.
+#[tokio::test]
+async fn transports_take_the_seat_keymap_in_turn() {
+    const Y: u32 = 0x79;
+    const A_UMLAUT: u32 = 0xE4;
+    const E_ACUTE: u32 = 0xE9;
+    let (us, de) = (keymap_text("us"), keymap_text("de"));
+    assert!(
+        !us.is_empty() && !de.is_empty(),
+        "the xkb data files are in the sandbox"
+    );
+    let seat = Arc::new(FakeSeat::compositor(&us));
+    let (ws, _ws_rec) = wayland(seat.clone(), false);
+    let (rtc, _rtc_rec) = wayland(seat.clone(), false);
+    let tap = |h: Arc<Dispatcher>, ks: u32| {
+        let seat = seat.clone();
+        async move {
+            let from = seat.injected().len();
+            h.send_keypress(ks, true, None).await;
+            h.send_keypress(ks, false, None).await;
+            let pressed = seat.injected()[from..]
+                .iter()
+                .rev()
+                .find(|(_, s)| *s == 1)
+                .unwrap()
+                .0;
+            (pressed, typed_as(&seat, from))
+        }
+    };
+
+    ws.take_wayland_keymap().await;
+    ws.apply_client_keyboard_layout("us").await;
+    assert_eq!(tap(ws.clone(), A_UMLAUT).await.1, vec![A_UMLAUT]);
+    let (y_us, typed) = tap(ws.clone(), Y).await;
+    assert_eq!(typed, vec![Y]);
+
+    rtc.take_wayland_keymap().await;
+    assert_eq!(
+        tap(rtc.clone(), E_ACUTE).await.1,
+        vec![E_ACUTE],
+        "rtc: 'é' is bound and typed"
+    );
+    assert_eq!(
+        tap(rtc.clone(), A_UMLAUT).await.1,
+        vec![A_UMLAUT],
+        "rtc: 'ä', which ws bound, is 'ä' after rtc's own bind"
+    );
+    rtc.apply_client_keyboard_layout("de").await;
+
+    ws.take_wayland_keymap().await;
+    let (y_de, typed) = tap(ws.clone(), Y).await;
+    assert_eq!(
+        typed,
+        vec![Y],
+        "ws: 'y' after rtc's client moved the seat to de"
+    );
+    assert_ne!(
+        y_de, y_us,
+        "de puts 'y' on another key (the test means something)"
+    );
+    assert_eq!(tap(ws.clone(), E_ACUTE).await.1, vec![E_ACUTE]);
+    assert!(
+        seat.pressed().is_empty(),
+        "the seat has nothing left pressed"
+    );
+}
+
 /// Where the client `keyboardLayout` hint lands.
 #[tokio::test]
 async fn layout_hint_lands_on_the_seat_only_without_a_session_compositor() {

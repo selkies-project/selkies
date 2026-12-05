@@ -448,6 +448,7 @@ impl Dispatcher {
         }
         if self.cfg.is_wayland {
             self.report_text_caret();
+            self.take_wayland_keymap().await;
             self.push_wayland_base_layout(false).await;
             // After the worker starts: a Lock left engaged by a previous session inverts every
             // letter, and the reset rides the fresh worker.
@@ -1300,6 +1301,34 @@ impl Dispatcher {
                 warn!(target: "input", "Wayland keymap owner unavailable ({e}); retrying in 5s.");
                 false
             }
+        }
+    }
+
+    /// Take the seat's keymap afresh as this handler's service starts. Each transport's handler
+    /// types through the one compositor seat with an owner of its own, and the one that served
+    /// last left its overlay binds spliced on the seat, which this handler's owner would index
+    /// as base keys and drop at its first bind; what this handler knew of the seat, its owner's
+    /// binds and the client layout it set, is as old as its own last service. Its held keys are
+    /// released through that owner, the compositor's overlay is cleared, and both start over.
+    pub(crate) async fn take_wayland_keymap(&self) {
+        let Some(seat) = self.seat.clone() else {
+            return;
+        };
+        let _guard = self.wl_keymap_owner_lock.lock().await;
+        let previous = {
+            let mut st = self.state.lock();
+            st.wl_keymap_stale = false;
+            st.wl_keymap_retry_at = None;
+            st.wl_seat_client_layout = None;
+            st.wl_keymap_owner.take()
+        };
+        if let Some(mut previous) = previous {
+            previous.reset();
+        }
+        match tokio::task::spawn_blocking(move || seat.set_keymap_overlay(Vec::new())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(target: "input", "Clearing the Wayland keymap overlay failed: {e}"),
+            Err(e) => warn!(target: "input", "Clearing the Wayland keymap overlay failed: {e}"),
         }
     }
 
