@@ -116,6 +116,7 @@
 
 use std::collections::VecDeque;
 
+use crate::ws::client::BulkPacing;
 use crate::ws::uplink::FloorHistory;
 
 /// How far past the least round trip a frame stands on its way out before the path is late,
@@ -177,6 +178,12 @@ pub fn frame_id(data: &[u8]) -> Option<u16> {
     named.then(|| u16::from_be_bytes([data[2], data[3]]))
 }
 
+/// Whether a binary message is a video key frame: the wire header's frame type
+/// (`ws::relay` reads the same byte).
+pub fn key_frame(data: &[u8]) -> bool {
+    data.len() > 10 && data[0] == 0x04 && data[1] & 0x0F == 0x01
+}
+
 /// What a stamp says of the stream.
 #[derive(Clone, Copy, Debug)]
 pub struct Said {
@@ -193,7 +200,11 @@ struct Sent {
     at: f64,
     /// Everything written through its end.
     through: u64,
+    /// Its own bytes: the page counts it once all of them arrived.
+    len: usize,
     frame: Option<u16>,
+    /// Whether it is a video key frame.
+    key: bool,
     /// Whether it went out as the socket made room (behind a write that waited or just after
     /// one), when the stream itself would have written it.
     clocked: bool,
@@ -282,6 +293,8 @@ pub struct Flight {
     backs: VecDeque<f64>,
     /// When the stamps' history last started over, for `FLIGHT_RESEED_S`.
     reseeded: Option<f64>,
+    /// The frame the last bulk frame the page's count passed carried.
+    counted_frame: Option<u16>,
 }
 
 impl Flight {
@@ -291,10 +304,24 @@ impl Flight {
         self.written
     }
 
+    /// The last bulk frame the page's count passed, every one written before it having
+    /// arrived too.
+    pub fn counted_frame(&self) -> Option<u16> {
+        self.counted_frame
+    }
+
     /// The writer wrote a message at `now`, after a write that `waited` on the socket or
     /// went at once: `len` bytes of a binary one (none of any other, which the page does
-    /// not count), a `bulk` frame or not, carrying `frame`.
-    pub fn wrote(&mut self, len: usize, now: f64, bulk: bool, frame: Option<u16>, waited: bool) {
+    /// not count), a `bulk` frame or not, carrying `frame`, a video key frame or not (`key`).
+    pub fn wrote(
+        &mut self,
+        len: usize,
+        now: f64,
+        bulk: bool,
+        frame: Option<u16>,
+        key: bool,
+        waited: bool,
+    ) {
         self.written += len as u64;
         if waited {
             self.waited_at = now;
@@ -324,7 +351,9 @@ impl Flight {
         self.out.push_back(Sent {
             at: now,
             through: self.written,
+            len,
             frame,
+            key,
             clocked,
             alone,
         });
@@ -384,6 +413,7 @@ impl Flight {
         let Some(sent) = passed else {
             return false;
         };
+        self.counted_frame = sent.frame.or(self.counted_frame);
         self.answered_at = now;
         // The ack names the frame the page last got and how long ago: where that is the
         // frame the count last passed, its arrival is known to the moment. Where it is not
@@ -679,12 +709,71 @@ impl Flight {
     /// the round trip, without which the rate read off a window this small would never grow
     /// back to what the path carries.
     fn fits(&self, now: f64, more: usize) -> bool {
-        let floor = self.floor.unwrap_or(0.0);
         let in_flight = (self.written - self.delivered) as f64 + more as f64;
+        self.on_time(now).is_some_and(|held| in_flight <= held)
+    }
+
+    /// The bytes a paced path holds on time at `now` (`fits`), where a stamp gave it a rate.
+    fn on_time(&self, now: f64) -> Option<f64> {
+        let floor = self.floor.unwrap_or(0.0);
         let since = (now - self.stamped_at).clamp(0.0, FLIGHT_STAMP_S);
-        self.rate(now).is_some_and(|rate| {
-            in_flight <= rate * (floor + self.bound.max(floor) + self.held_back(now) + since)
-        })
+        self.rate(now)
+            .map(|rate| rate * (floor + self.bound.max(floor) + self.held_back(now) + since))
+    }
+
+    /// Whether the writer sends a bulk frame at `now` behind something still in flight
+    /// (`clear`), rather than alone once all of it is counted: the path is not judged, or the
+    /// newest message in flight is no more than the path holds on time. The writer takes the
+    /// frame once what is in flight fits (`fits`), and the page counts a message once all of
+    /// it arrived, so the count passes the older messages first and leaves the newest in
+    /// flight for the frame to follow. A newest message the path does not hold on time, a
+    /// key frame on a narrow path, keeps the frame until it is counted whole, as long as its
+    /// own crossing takes, and the frame then goes alone. Where no stamp has given the path a
+    /// rate since it was paced, what it holds is unknown, and only a key frame is read as a
+    /// newest message it may not hold: the writer holds the frame until the next stamp gives
+    /// a rate, and the frame then follows a newest message smaller than that.
+    pub fn takes(&self, now: f64) -> bool {
+        if self.holds(now, 0) {
+            return true;
+        }
+        let Some(newest) = self.out.back() else {
+            return true;
+        };
+        match self.on_time(now) {
+            Some(held) => newest.len as f64 <= held,
+            None => !newest.key,
+        }
+    }
+
+    /// Whether a frame of `len` bytes goes at `now` behind what is in flight: the path is
+    /// not judged, nothing written is uncounted, or it all fits on time (`fits`).
+    fn holds(&self, now: f64, len: usize) -> bool {
+        !self.trusted
+            || !self.paced
+            || self.mark(now).is_none()
+            || self.delivered >= self.bulk_written
+            || self.out.is_empty()
+            || self.fits(now, len)
+    }
+
+    /// The writer's word to the sender of a bulk frame of `len` bytes at `now`
+    /// (`Client::bulk_pacing`): whether the path was paced within `span` seconds, has room
+    /// for the frame (`would_clear`), how long the frame takes to cross at the rate the path
+    /// delivers, whether the writer sends a frame behind what is in flight (`takes`), the
+    /// last frame the page counted, whether a key frame is in flight, and whether anything is.
+    pub fn bulk_pacing(&mut self, now: f64, span: f64, len: usize) -> BulkPacing {
+        BulkPacing {
+            paced: self.paced_within(now, span),
+            room: self.would_clear(now, len),
+            crossing: self
+                .rate(now)
+                .filter(|rate| *rate > 0.0)
+                .map(|rate| len as f64 / rate),
+            takes: self.takes(now),
+            counted: self.counted_frame,
+            key_out: self.out.iter().any(|sent| sent.key),
+            empty: self.delivered >= self.bulk_written,
+        }
     }
 
     /// Whether a paced path has room at `now` for a bulk frame of `len` bytes, asked by a
@@ -696,12 +785,7 @@ impl Flight {
     /// the path holds it on time too. A frame refused asks as one handed over does: the
     /// stream runs, though no frame of it reaches the writer while one crosses.
     pub fn would_clear(&mut self, now: f64, len: usize) -> bool {
-        let room = !self.trusted
-            || !self.paced
-            || self.mark(now).is_none()
-            || self.delivered >= self.bulk_written
-            || self.out.is_empty()
-            || self.fits(now, len);
+        let room = self.holds(now, len);
         if !room {
             self.refused_at = now;
         }
@@ -860,6 +944,15 @@ mod tests {
         }
 
         fn write(&mut self, flight: &mut Flight, len: usize, now: f64, bulk: bool) {
+            self.write_as(flight, len, now, bulk, false);
+        }
+
+        /// `write` of a video key frame.
+        fn write_key(&mut self, flight: &mut Flight, len: usize, now: f64) {
+            self.write_as(flight, len, now, true, true);
+        }
+
+        fn write_as(&mut self, flight: &mut Flight, len: usize, now: f64, bulk: bool, key: bool) {
             let start = self.free_at.max(now);
             self.free_at = start + len as f64 / self.rate;
             self.worst = self.worst.max(self.free_at - now);
@@ -868,7 +961,7 @@ mod tests {
                 self.frame = self.frame.wrapping_add(1);
                 self.frame
             });
-            flight.wrote(len, now, bulk, frame, false);
+            flight.wrote(len, now, bulk, frame, key, false);
             let at = (self.free_at + self.down + self.held()).max(self.last_out);
             self.last_out = at;
             self.out.push_back((at, len, frame));
@@ -2000,9 +2093,9 @@ mod tests {
     fn a_count_tells_of_every_frame_it_passed() {
         let mut flight = Flight::default();
         stamp(&mut flight, 10.0, 0, 0, 0.0);
-        flight.wrote(1000, 10.0, true, Some(1), false);
-        flight.wrote(1000, 10.03, true, Some(2), false);
-        flight.wrote(1000, 10.06, true, Some(3), false);
+        flight.wrote(1000, 10.0, true, Some(1), false, false);
+        flight.wrote(1000, 10.03, true, Some(2), false, false);
+        flight.wrote(1000, 10.06, true, Some(3), false, false);
         assert!(stamp(&mut flight, 10.08, 3000, 3, 0.01));
         assert_eq!(flight.in_flight(), 0);
         // One that passes no further frame tells nothing new, and one past what was written
@@ -2012,7 +2105,7 @@ mod tests {
         assert_eq!(flight.in_flight(), 0);
         // A frame the count has not passed stands out, and goes on holding the next until
         // a count passes it.
-        flight.wrote(16_384, 10.2, true, Some(4), false);
+        flight.wrote(16_384, 10.2, true, Some(4), false, false);
         stamp(&mut flight, 10.35, 3000, 3, 0.28);
         assert!(!flight.clear(10.35, FLIGHT_LATE_S, true));
         assert!(stamp(&mut flight, 10.36, 3000 + 16_384, 4, 0.0));
@@ -2036,16 +2129,16 @@ mod tests {
     fn a_stamp_whose_count_is_not_taken_says_nothing_of_the_frames_out() {
         let mut flight = Flight::default();
         stamp(&mut flight, 10.0, 0, 0, 0.0);
-        flight.wrote(1000, 10.0, true, Some(1), false);
+        flight.wrote(1000, 10.0, true, Some(1), false, false);
         assert!(stamp(&mut flight, 10.02, 1000, 1, 0.0));
-        flight.wrote(16_384, 10.05, true, Some(2), false);
+        flight.wrote(16_384, 10.05, true, Some(2), false, false);
         // The page counted a message the writer has handed the socket and not yet marked
         // written: the ack is ahead of this gauge, and its moment is not held against the
         // frame out, which its count would have passed.
         assert!(!stamp(&mut flight, 10.3, 1000 + 16_384 + 500, 2, 0.2));
         assert!(flight.clear(10.3, FLIGHT_LATE_S, true));
         assert!(!flight.paced());
-        flight.wrote(500, 10.3, false, None, false);
+        flight.wrote(500, 10.3, false, None, false, false);
         assert!(stamp(&mut flight, 10.35, 1000 + 16_384 + 500, 2, 0.25));
         assert!(flight.clear(10.35, FLIGHT_LATE_S, true));
         assert!(!flight.paced());
@@ -2058,9 +2151,9 @@ mod tests {
         // before it arrived, with no rate ever read.
         let mut flight = Flight::default();
         stamp(&mut flight, 10.0, 0, 0, 0.0);
-        flight.wrote(1000, 10.0, true, Some(1), false);
+        flight.wrote(1000, 10.0, true, Some(1), false, false);
         assert!(stamp(&mut flight, 10.15, 1000, 1, 0.0));
-        flight.wrote(16_384, 11.0, true, Some(2), false);
+        flight.wrote(16_384, 11.0, true, Some(2), false, false);
         stamp(&mut flight, 11.26, 1000, 1, 1.11);
         assert!(!flight.clear(11.26, FLIGHT_LATE_S, false));
         assert!(stamp(&mut flight, 11.30, 1000 + 16_384, 2, 0.0));
@@ -2146,11 +2239,11 @@ mod tests {
         for (clocked, kept) in [(false, true), (true, false)] {
             let mut flight = Flight::default();
             stamp(&mut flight, 10.0, 0, 0, 0.0);
-            flight.wrote(1000, 10.0, true, Some(1), false);
+            flight.wrote(1000, 10.0, true, Some(1), false, false);
             assert!(stamp(&mut flight, 10.02, 1000, 1, 0.0));
             for k in 0..6u16 {
                 let at = 10.1 + f64::from(k) * 0.03;
-                flight.wrote(16_384, at, true, Some(2 + k), clocked);
+                flight.wrote(16_384, at, true, Some(2 + k), false, clocked);
             }
             stamp(&mut flight, 10.3, 1000, 1, 0.28);
             assert!(!flight.clear(10.3, FLIGHT_LATE_S, true));
@@ -2281,22 +2374,22 @@ mod tests {
     fn audio_counts_in_flight_and_only_bulk_frames_stand_out() {
         let mut flight = Flight::default();
         // Written before the page stamped anything: nothing tells of it.
-        flight.wrote(16_384, 9.9, true, Some(1), false);
+        flight.wrote(16_384, 9.9, true, Some(1), false, false);
         assert!(!stamp(&mut flight, 9.95, 16_384, 1, 0.0));
-        flight.wrote(16_384, 9.95, true, Some(2), false);
+        flight.wrote(16_384, 9.95, true, Some(2), false, false);
         assert!(stamp(&mut flight, 9.96, 2 * 16_384, 2, 0.0));
-        flight.wrote(500, 10.0, false, None, false);
-        flight.wrote(16_384, 10.0, true, Some(3), false);
-        flight.wrote(16_384, 10.01, true, Some(4), false);
+        flight.wrote(500, 10.0, false, None, false, false);
+        flight.wrote(16_384, 10.0, true, Some(3), false, false);
+        flight.wrote(16_384, 10.01, true, Some(4), false, false);
         assert_eq!(flight.in_flight(), 500 + 2 * 16_384);
         assert!(stamp(&mut flight, 10.02, 3 * 16_384 + 500, 3, 0.0));
         assert_eq!(flight.in_flight(), 16_384);
         // Audio the page counts passes no frame.
-        flight.wrote(500, 10.03, false, None, false);
+        flight.wrote(500, 10.03, false, None, false, false);
         assert!(!stamp(&mut flight, 10.04, 3 * 16_384 + 1000, 3, 0.02));
         assert_eq!(flight.in_flight(), 16_384);
         // A message the page does not count (a text, a ping) is none of the gauge's.
-        flight.wrote(0, 10.05, false, None, false);
+        flight.wrote(0, 10.05, false, None, false, false);
         assert_eq!(flight.in_flight(), 16_384);
     }
 
@@ -2306,16 +2399,16 @@ mod tests {
         for k in 0..100u16 {
             let now = 10.0 + f64::from(k) * 0.05;
             stamp(&mut flight, now, 0, 0, 0.0);
-            flight.wrote(16_384, now, true, Some(k), false);
+            flight.wrote(16_384, now, true, Some(k), false, false);
             assert!(flight.clear(now, FLIGHT_LATE_S, true));
         }
         // One whose count moved and then stopped, the page stamping on, is held to it for
         // as long as a key frame may take to cross, and left alone after.
         let mut flight = Flight::default();
         stamp(&mut flight, 10.0, 0, 0, 0.0);
-        flight.wrote(1000, 10.0, true, Some(1), false);
+        flight.wrote(1000, 10.0, true, Some(1), false, false);
         assert!(stamp(&mut flight, 10.01, 1000, 1, 0.0));
-        flight.wrote(16_384, 11.0, true, Some(2), false);
+        flight.wrote(16_384, 11.0, true, Some(2), false, false);
         for k in 0..18 {
             let now = 11.5 + f64::from(k) * 0.5;
             stamp(&mut flight, now, 1000, 1, now - 10.01);
@@ -2326,5 +2419,322 @@ mod tests {
         stamp(&mut flight, now, 1000, 1, now - 10.01);
         assert!(flight.clear(now, FLIGHT_LATE_S, true));
         assert!(!flight.paced());
+    }
+
+    /// Which frame predicting past a run told early goes in `cascade`: none, as on a build
+    /// that tells no run early (`Main`); those the relay's rule lets go (`Gate`,
+    /// `relay::goes_past_room`); or every one whose own crossing is in time (`Crossing`).
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Teller {
+        Main,
+        Gate,
+        Crossing,
+    }
+
+    /// What `cascade` saw: when the floor moved onto a longer way round, seconds after the
+    /// first key frame, the floor before and after, and the frames predicting past a run
+    /// sent and left out.
+    #[derive(Debug)]
+    struct Cascade {
+        moved: Option<f64>,
+        before: f64,
+        after: f64,
+        sent: usize,
+        left_out: usize,
+        /// Of those sent, the ones that followed a key frame still in flight.
+        behind_key: usize,
+    }
+
+    /// A light screen the 2 Mbit/s, 70 ms path carries for two seconds, then a key frame of
+    /// 62 kB and a busy screen of 9 kB frames, sent as the relay sends a paced path's frames
+    /// (`ws::relay`): a frame goes where the path has room and the writer has none waiting,
+    /// and is left out otherwise, opening a run. A run told once room comes back is answered
+    /// with a key frame past seven frames and predicted past otherwise. Where `teller` tells
+    /// a run at five frames with no room, the frame predicting past it, 12 kB, goes as
+    /// `teller` says, one at a time until the page counted it.
+    fn cascade(teller: Teller) -> Cascade {
+        const RATE: f64 = 250_000.0;
+        const KEY: usize = 62_000;
+        const BUSY: usize = 9_000;
+        const PAST: usize = 12_000;
+        const LIGHT: usize = 2_000;
+        let interval = 1.0 / 60.0;
+        let reach = crate::ws::relay::VIDEO_RELAY_REACH_FRAMES;
+        let mut flight = Flight::default();
+        let mut path = Path::new(RATE, 0.07);
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        let (start, mut now, mut due) = (12.0, 10.0, 10.0);
+        let (mut run, mut early, mut key) = (0u32, false, true);
+        // When a frame was last left out: the stream waiting, to the writer (`relay::waits`).
+        let mut left_at = f64::NEG_INFINITY;
+        // The frame predicting past a run that went: handed over, then written as frame id.
+        let mut forced: Option<Option<u16>> = None;
+        let mut seen = Cascade {
+            moved: None,
+            before: 0.0,
+            after: 0.0,
+            sent: 0,
+            left_out: 0,
+            behind_key: 0,
+        };
+        while now < start + 12.0 {
+            path.deliver(&mut flight, now);
+            while let Some(&len) = queue.front() {
+                let more = queue.len() > 1
+                    || now - left_at <= crate::ws::relay::VIDEO_RELAY_LEFT_OUT_SECONDS;
+                if !flight.clear(now, FLIGHT_LATE_S, flight.paced() && more) {
+                    break;
+                }
+                if len == KEY {
+                    path.write_key(&mut flight, len, now);
+                } else {
+                    path.write(&mut flight, len, now, true);
+                }
+                queue.pop_front();
+                if len == PAST && forced == Some(None) {
+                    forced = Some(Some(path.frame));
+                }
+            }
+            if now >= due {
+                due += interval;
+                if now < start {
+                    queue.push_back(LIGHT);
+                } else if key {
+                    queue.push_back(KEY);
+                    (key, run, early) = (false, 0, false);
+                } else {
+                    let pacing =
+                        flight.bulk_pacing(now, crate::ws::relay::VIDEO_RELAY_PACED_SECONDS, BUSY);
+                    if let Some(Some(id)) = forced
+                        && pacing
+                            .counted
+                            .is_some_and(|counted| counted.wrapping_sub(id) < 0x8000)
+                    {
+                        forced = None;
+                    }
+                    let room = !pacing.paced || (pacing.room && queue.is_empty());
+                    if room {
+                        if run > 7 {
+                            key = true;
+                        } else {
+                            queue.push_back(BUSY);
+                        }
+                        run = 0;
+                    } else if early {
+                        early = false;
+                        let pacing = flight.bulk_pacing(
+                            now,
+                            crate::ws::relay::VIDEO_RELAY_PACED_SECONDS,
+                            PAST,
+                        );
+                        let goes = match teller {
+                            Teller::Main => false,
+                            Teller::Gate => crate::ws::relay::goes_past_room(&pacing, interval),
+                            Teller::Crossing => pacing
+                                .crossing
+                                .is_none_or(|crossing| crossing < f64::from(reach) * interval),
+                        };
+                        if goes && flight.out.back().is_some_and(|newest| newest.key) {
+                            seen.behind_key += 1;
+                        }
+                        if goes {
+                            queue.push_back(PAST);
+                            forced = Some(None);
+                            run = 0;
+                            seen.sent += 1;
+                        } else {
+                            run += 1;
+                            left_at = now;
+                            seen.left_out += 1;
+                        }
+                    } else {
+                        run += 1;
+                        left_at = now;
+                        early = teller != Teller::Main && run == reach && forced.is_none();
+                    }
+                }
+            }
+            if ((now * 1000.0).round() as u64).is_multiple_of(10) {
+                path.write(&mut flight, 160, now, false);
+            }
+            let floor = flight.floor().unwrap_or(0.0);
+            if now < start {
+                seen.before = floor;
+            } else if seen.moved.is_none() && floor > seen.before + FLIGHT_LATE_S {
+                seen.moved = Some(now - start);
+                seen.after = floor;
+            }
+            now += 0.001;
+        }
+        seen
+    }
+
+    /// Key frames on a path narrower than one crosses on time, each answering the run left
+    /// out behind the last, each written alone once the last is counted: after
+    /// `FLIGHT_SETTLE_S` of them the floor moves onto their round trip, the path then holds
+    /// frames behind a key frame, and the runs end within the encoder's reach. That is when
+    /// the cascade ends on a build that tells no run early. The relay's rule leaves out the
+    /// frame predicting past a run told early while the key frame ahead is uncounted, the
+    /// writer keeping it, so the cascade on the gate reaches the floor move when main's does.
+    /// Sent all the same, that frame goes out alone once the key frame is counted, its round
+    /// trip within the late line, and starts the floor's reading over on every key frame.
+    #[test]
+    fn a_key_frame_cascade_on_the_gate_reaches_the_floor_move_when_mains_does() {
+        let main = cascade(Teller::Main);
+        let gate = cascade(Teller::Gate);
+        let crossing = cascade(Teller::Crossing);
+        let moved = main.moved.expect("main's cascade moves the floor");
+        assert!(
+            (FLIGHT_SETTLE_S..2.0 * FLIGHT_SETTLE_S).contains(&moved)
+                && main.before < 0.1
+                && main.after > 0.25,
+            "as measured: the floor moves from about 0.1 s to 0.3 s some 3.2 s into the key frames: {main:?}"
+        );
+        assert!(
+            gate.left_out > 0,
+            "the gate was asked, and left the frame out: {gate:?}"
+        );
+        // A frame sent as the cascade begins, the path paced a moment before with no rate
+        // read yet and busy frames the newest in flight, shifts the key frames after it by
+        // less than one key frame's crossing.
+        assert!(
+            gate.behind_key == 0
+                && gate
+                    .moved
+                    .is_some_and(|at| (at - moved).abs() < 62_000.0 / 250_000.0),
+            "the gate sends nothing behind a key frame, and its cascade reaches the floor move \
+             when main's does: {gate:?} against {main:?}"
+        );
+        assert!(
+            crossing.behind_key > 0 && crossing.moved.is_none(),
+            "sent behind every key frame, the frame keeps the floor from moving: {crossing:?}"
+        );
+    }
+
+    /// A narrowed path carrying `frames` (bytes each and whether a key frame, one every 1/60 s
+    /// from 10 s), each written whatever the gauge says, the gauge asked as a writer asks it,
+    /// a frame of none left out: the flight, and the moment `stop` says to stop at, checked
+    /// each millisecond after 11 s.
+    fn narrowed(
+        rate: f64,
+        frames: &[(usize, bool)],
+        stop: impl Fn(&Flight, f64) -> bool,
+    ) -> Option<(Flight, f64)> {
+        let mut flight = Flight::default();
+        let mut path = Path::new(rate, 0.07);
+        let (mut now, mut due, mut next) = (10.0, 10.0, 0usize);
+        while now < 20.0 {
+            path.deliver(&mut flight, now);
+            if now >= due && next < frames.len() {
+                due += 1.0 / 60.0;
+                flight.clear(now, FLIGHT_LATE_S, true);
+                match frames[next] {
+                    (0, _) => {}
+                    (len, true) => path.write_key(&mut flight, len, now),
+                    (len, false) => path.write(&mut flight, len, now, true),
+                }
+                next += 1;
+            }
+            if ((now * 1000.0).round() as u64).is_multiple_of(10) {
+                path.write(&mut flight, 160, now, false);
+            }
+            if now > 11.0 && stop(&flight, now) {
+                return Some((flight, now));
+            }
+            now += 0.001;
+        }
+        None
+    }
+
+    /// Frames of 9 kB at 60 a second over 3 Mbit/s: the path paced, more in flight than it
+    /// holds on time, the newest a 9 kB frame it holds. The writer sends a frame behind the
+    /// newest as the older ones are counted, and the frame predicting past a run goes.
+    #[test]
+    fn older_frames_about_to_be_counted_ahead_of_a_held_newest_one_let_the_force_go() {
+        let (mut flight, now) = narrowed(375_000.0, &[(9_000, false); 300], |flight, now| {
+            flight.paced && !flight.holds(now, 0)
+        })
+        .expect("the path is paced with more in flight than it holds");
+        let pacing = flight.bulk_pacing(now, crate::ws::relay::VIDEO_RELAY_PACED_SECONDS, 4_000);
+        assert!(!pacing.room, "no room for the frame");
+        assert!(
+            pacing.takes && crate::ws::relay::goes_past_room(&pacing, 1.0 / 60.0),
+            "the newest message is held on time: the force is taken ({} in flight, newest {:?}, on time {:?})",
+            flight.in_flight(),
+            flight.out.back().map(|sent| sent.len),
+            flight.on_time(now)
+        );
+    }
+
+    /// A light screen over 2 Mbit/s, then a 62 kB key frame alone on the path: the newest and
+    /// only message in flight is more than the path holds on time, so the writer would keep the
+    /// frame until the key frame is counted whole and send it alone, and the force is left
+    /// out. Once the key frame is counted the frame goes.
+    #[test]
+    fn a_lone_key_frame_over_the_hold_declines_the_force() {
+        let mut frames = vec![(2_000, false); 120];
+        frames.push((62_000, true));
+        frames.extend([(0, false); 60]);
+        let (mut flight, now) = narrowed(250_000.0, &frames, |flight, now| {
+            flight.paced && flight.out.len() == 1 && flight.mark(now).is_some()
+        })
+        .expect("the key frame alone in flight on a paced path");
+        let pacing = flight.bulk_pacing(now, crate::ws::relay::VIDEO_RELAY_PACED_SECONDS, 4_000);
+        assert!(
+            !pacing.takes && !crate::ws::relay::goes_past_room(&pacing, 1.0 / 60.0),
+            "a lone key frame over the hold: the force is declined ({} in flight, on time {:?})",
+            flight.in_flight(),
+            flight.on_time(now)
+        );
+        let (mut flight, now) = narrowed(250_000.0, &frames, |flight, _| {
+            flight.bulk_written >= 120 * 2_000 + 62_000 && flight.delivered >= flight.bulk_written
+        })
+        .expect("the key frame counted");
+        let pacing = flight.bulk_pacing(now, crate::ws::relay::VIDEO_RELAY_PACED_SECONDS, 4_000);
+        assert!(
+            pacing.takes && crate::ws::relay::goes_past_room(&pacing, 1.0 / 60.0),
+            "once the key frame is counted the frame goes"
+        );
+    }
+
+    /// A light screen, then 9 kB frames at 60 a second over 3 Mbit/s: the path paced a moment
+    /// ago, no stamp since having given it a rate, more in flight than it held, the newest a
+    /// 9 kB frame. What the path holds is unknown, the newest is no key frame, and the force is
+    /// taken; the writer sends it behind that frame once a stamp gives the rate.
+    #[test]
+    fn with_no_rate_a_small_newest_message_lets_the_force_go() {
+        let mut frames = vec![(2_000, false); 90];
+        frames.extend([(9_000, false); 300]);
+        let (mut flight, now) = narrowed(375_000.0, &frames, |flight, now| {
+            flight.paced && flight.rate(now).is_none() && !flight.holds(now, 0)
+        })
+        .expect("a paced path with no rate yet");
+        let pacing = flight.bulk_pacing(now, crate::ws::relay::VIDEO_RELAY_PACED_SECONDS, 4_000);
+        assert!(pacing.crossing.is_none() && !pacing.room);
+        assert!(
+            pacing.takes && crate::ws::relay::goes_past_room(&pacing, 1.0 / 60.0),
+            "no rate, the newest message no key frame: the force is taken"
+        );
+    }
+
+    /// The key frame that turned the path paced, the newest message in flight, no stamp since
+    /// having given the path a rate: a key frame may be more than the path holds, and the
+    /// force is declined.
+    #[test]
+    fn with_no_rate_a_key_frame_as_the_newest_message_declines_the_force() {
+        let mut frames = vec![(2_000, false); 120];
+        frames.push((62_000, true));
+        frames.extend([(0, false); 60]);
+        let (mut flight, now) = narrowed(250_000.0, &frames, |flight, now| {
+            flight.paced && flight.rate(now).is_none() && flight.out.len() == 1
+        })
+        .expect("the key frame alone in flight, the path paced with no rate yet");
+        let pacing = flight.bulk_pacing(now, crate::ws::relay::VIDEO_RELAY_PACED_SECONDS, 4_000);
+        assert!(
+            pacing.crossing.is_none()
+                && !pacing.takes
+                && !crate::ws::relay::goes_past_room(&pacing, 1.0 / 60.0),
+            "no rate, the newest message a key frame: the force is declined"
+        );
     }
 }

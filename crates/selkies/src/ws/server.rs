@@ -511,9 +511,22 @@ impl WsService {
     /// An x264 session that took its own depth for its page's paced path (`deepen_references`)
     /// keeps one reference again once the path has stayed on time for the display's hold, on
     /// the key frame its reopen codes at that quiet moment, where one page streams it. Each
-    /// return doubles the hold; past `PACED_DEPTH_HOLD_MAX_S` the depth stays.
-    fn settle_paced_depth(&self, display_id: &str, client: &Client, shared: bool, at: f64) {
-        if shared {
+    /// return doubles the hold; past `PACED_DEPTH_HOLD_MAX_S` the depth stays. So does it
+    /// while congestion control `held` the display below its target, or a capped CRF display
+    /// below what its own frames asked for over the last 10 to 20 s (`DisplayLink::asked_kbps`):
+    /// the stream then fills what the path carries, and the reopen's key frame, with nowhere
+    /// to go but the queue, leaves the path a run that takes the depth again on another key
+    /// frame, and on a path a key frame takes longer to cross than the depth predicts past,
+    /// each starts a run the depth cannot predict past either.
+    fn settle_paced_depth(
+        &self,
+        display_id: &str,
+        client: &Client,
+        shared: bool,
+        held: bool,
+        at: f64,
+    ) {
+        if shared || held {
             return;
         }
         let hold = {
@@ -3664,7 +3677,7 @@ impl WsService {
             metrics: self.deps.metrics.clone(),
         };
         let shared = self.pages_streaming(display_id) >= 2;
-        let outcome = {
+        let (outcome, ceiling) = {
             let mut link = link.lock();
             link.loop_late_ms = late_ms;
             link.capped = capped;
@@ -3677,7 +3690,18 @@ impl WsService {
                     }
                 }
             }
-            if steered && capturing && link.acknowledged_frame_id != -1 && link.has_sent_any_frame {
+            // The ceiling the steer holds the display under: its target, or a capped CRF
+            // display's peak, what its own frames ask for within that target.
+            let ceiling = if capped {
+                link.peak_ceiling(target, configured_fps)
+            } else {
+                target
+            };
+            let outcome = if steered
+                && capturing
+                && link.acknowledged_frame_id != -1
+                && link.has_sent_any_frame
+            {
                 let target_view = capture.as_ref().map(|c| EncoderTarget(c.clone()));
                 if let Some(view) = &target_view
                     && let Some(kbps) = link
@@ -3687,22 +3711,18 @@ impl WsService {
                 {
                     view.update_link_rate(kbps);
                 }
-                let target = if capped {
-                    link.peak_ceiling(target, configured_fps)
-                } else {
-                    target
-                };
                 link.steer_bitrate_to_link(
                     display_id,
                     at,
-                    target,
+                    ceiling,
                     (lo, hi),
                     target_view.as_ref().map(|t| t as &dyn SteerTarget),
                     pad,
                 )
             } else {
                 SteerOutcome::default()
-            }
+            };
+            (outcome, ceiling)
         };
         if let (Some(bps), Some(relay)) = (outcome.pad_bps, padded) {
             relay.set_padding(bps, at + 2.0 * self.timings.backpressure_check_s);
@@ -3712,7 +3732,18 @@ impl WsService {
             self.track_capture(display_id, |cs| cs.video_bitrate_kbps = kbps);
         }
         if let Some(client) = &client {
-            self.settle_paced_depth(display_id, client, shared, at);
+            // A capped CRF display is held below what its frames have asked for of late, within
+            // its ceiling: the largest frame its peak reads stays a minute past a burst.
+            let held = {
+                let link = link.lock();
+                let held_to = if capped {
+                    link.asked_kbps(at, configured_fps).min(ceiling)
+                } else {
+                    ceiling
+                };
+                link.link_kbps.is_some_and(|kbps| kbps < held_to)
+            };
+            self.settle_paced_depth(display_id, client, shared, held, at);
         }
         if let (Some(kbps), Some(client)) = (outcome.cc_rate, client) {
             let dead = client
@@ -5146,6 +5177,27 @@ impl GateEffects for CheckEffects<'_> {
 impl RelayHost for WsService {
     fn owns_display(&self, client: ClientId, display_id: &str) -> bool {
         self.reg.lock().owns(client, display_id)
+    }
+
+    fn holds_before(&self, display_id: &str, run: u32) -> bool {
+        let references = {
+            let st = self.st.lock();
+            let Some(instance) = st.instances.get(display_id) else {
+                return false;
+            };
+            pixelflux::encoders::software::h264_session_references(&instance.settings)
+        };
+        references > run && self.encodes_with(display_id, "x264")
+    }
+
+    fn frame_interval(&self, display_id: &str) -> f64 {
+        let fps = self
+            .st
+            .lock()
+            .displays
+            .get(display_id)
+            .map_or(60.0, |d| d.capture_fps());
+        1.0 / fps.max(1.0)
     }
 
     fn relay_run(&self, display_id: &str, event: RunEvent) {

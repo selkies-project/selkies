@@ -36,7 +36,7 @@ use tokio_websockets::{CloseCode, Message};
 
 use crate::files::pacing::{SessionPing, UplinkClock};
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
-use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id};
+use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame};
 use crate::ws::now;
 use crate::ws::protocol::{WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES, gzip_frame};
 use crate::ws::uplink::{Gauge, Uplink};
@@ -318,6 +318,28 @@ impl Default for Liveness {
             probe_s: SEND_PROBE_SECONDS,
         }
     }
+}
+
+/// The word of a socket's writer to the sender of its video (`Client::bulk_pacing`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BulkPacing {
+    /// The writer paced the path within the span asked about.
+    pub paced: bool,
+    /// The path has room for the frame now (`Flight::would_clear`).
+    pub room: bool,
+    /// How long the frame takes to cross at the rate the path delivers (`Flight::rate`),
+    /// `None` where no stamp has given the path a rate.
+    pub crossing: Option<f64>,
+    /// The writer sends a frame behind what is in flight, not alone once it is all counted:
+    /// the newest message in flight is no more than the path holds on time, or no key frame
+    /// where no stamp has given the newly paced path a rate (`Flight::takes`).
+    pub takes: bool,
+    /// The last bulk frame the page's count passed (`Flight::counted_frame`).
+    pub counted: Option<u16>,
+    /// A key frame is among the bulk frames in flight.
+    pub key_out: bool,
+    /// No bulk frame is in flight: one written now goes alone.
+    pub empty: bool,
 }
 
 /// One connected socket.
@@ -670,12 +692,13 @@ impl Client {
     }
 
     /// What the sender of this socket's video asks before it hands a frame of `len` bytes
-    /// over: whether the writer paced the path within `span` seconds, and whether the path
-    /// has room for the frame now (`Flight::would_clear`).
-    pub fn bulk_pacing(&self, span: f64, len: usize) -> (bool, bool) {
-        let mut flight = self.flight.lock();
-        let at = now();
-        (flight.paced_within(at, span), flight.would_clear(at, len))
+    /// over (`Flight::bulk_pacing`): whether the writer paced the path within `span` seconds,
+    /// whether the path has room for the frame now, how long the frame takes to cross at the
+    /// rate the path delivers, whether the writer sends a frame behind what is in flight, and
+    /// the last frame
+    /// the page counted.
+    pub fn bulk_pacing(&self, span: f64, len: usize) -> BulkPacing {
+        self.flight.lock().bulk_pacing(now(), span, len)
     }
 
     /// Wait for a queued frame while the peer keeps taking bytes.
@@ -1029,9 +1052,13 @@ pub async fn run_writer<S>(
         let bulk = out.bulk.is_some();
         // What the page counts of it: the bytes of a binary message, and the frame it will
         // name once it has it.
-        let (counted, frame) = match &out.frame {
-            Frame::Binary(data) => (data.len(), frame_id(data).filter(|_| bulk)),
-            _ => (0, None),
+        let (counted, frame, key) = match &out.frame {
+            Frame::Binary(data) => (
+                data.len(),
+                frame_id(data).filter(|_| bulk),
+                bulk && key_frame(data),
+            ),
+            _ => (0, None, false),
         };
         let began = now();
         let message = out.frame.into_message();
@@ -1045,7 +1072,10 @@ pub async fn run_writer<S>(
         if result.is_ok() {
             let at = now();
             let waited = at - began > FLIGHT_WRITE_WAIT_S;
-            client.flight.lock().wrote(counted, at, bulk, frame, waited);
+            client
+                .flight
+                .lock()
+                .wrote(counted, at, bulk, frame, key, waited);
         }
         let failed = result.is_err();
         if let Some(done) = out.done {

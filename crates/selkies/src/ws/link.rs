@@ -52,6 +52,7 @@ use std::collections::VecDeque;
 use log::{debug, info, warn};
 
 use crate::ws::host::KeyFrameCause;
+use crate::ws::server::PACED_DEPTH_HOLD_S;
 use crate::ws::sounding::{self, SoundPhase, Sounding};
 use crate::ws::steer::{
     CongestionSteer, LinkAllowance, LinkProbeTick, PathProbe, RateHold, SteerTick,
@@ -207,6 +208,10 @@ pub struct DisplayLink {
     frame_bytes: (u16, u64),
     largest_frames: [u64; 2],
     largest_since: f64,
+    /// The bytes of the largest delta frame sent over this `PACED_DEPTH_HOLD_S` and the one
+    /// before, with when this one began (`recent_frame`).
+    recent_frames: [u64; 2],
+    recent_since: f64,
     /// Whether the display's rate is a capped CRF display's peak, as the server last said, and
     /// whether a queue has shown this peak its path since content last filled it
     /// (`probe_path`).
@@ -737,6 +742,37 @@ impl DisplayLink {
         };
         self.frame_bytes = (frame_id, before + size as u64);
         self.largest_frames[0] = self.largest_frames[0].max(self.frame_bytes.1);
+        let age = now - self.recent_since;
+        if age >= PACED_DEPTH_HOLD_S {
+            let last = if age < 2.0 * PACED_DEPTH_HOLD_S {
+                self.recent_frames[0]
+            } else {
+                0
+            };
+            self.recent_frames = [0, last];
+            self.recent_since = now;
+        }
+        self.recent_frames[0] = self.recent_frames[0].max(self.frame_bytes.1);
+    }
+
+    /// The bytes of the largest delta frame sent within the last `PACED_DEPTH_HOLD_S` to twice
+    /// that, as of `now`: none once the screen has sent none for that long.
+    pub fn recent_frame(&self, now: f64) -> u64 {
+        let age = now - self.recent_since;
+        if age >= 2.0 * PACED_DEPTH_HOLD_S {
+            0
+        } else if age >= PACED_DEPTH_HOLD_S {
+            self.recent_frames[0]
+        } else {
+            self.recent_frames[0].max(self.recent_frames[1])
+        }
+    }
+
+    /// The rate a capped CRF display's frames have asked for of late, in kbps: its largest
+    /// delta frame within the last `PACED_DEPTH_HOLD_S` to twice that (`recent_frame`) on
+    /// every one of its `fps` frames.
+    pub fn asked_kbps(&self, now: f64, fps: f64) -> f64 {
+        self.recent_frame(now) as f64 * 8.0 * fps.max(1.0) / 1_000.0
     }
 
     /// The bytes of the largest delta frame sent within the last `FRAME_WINDOW_S` to twice
@@ -1504,6 +1540,30 @@ mod tests {
                 .push_back((*fid, NOW - ms / 1000.0, 1000));
         }
         link
+    }
+
+    /// What a capped display's frames asked for of late is read off its largest delta frame
+    /// within the last `PACED_DEPTH_HOLD_S` to twice that: a key frame counts not at all, and
+    /// two holds of still screen let it go while the peak's own window keeps it.
+    #[test]
+    fn a_recent_frame_is_let_go_after_two_holds_of_still_screen() {
+        let mut link = DisplayLink::default();
+        link.note_frame(1, 40_000, false, 100.0);
+        link.note_frame(2, 90_000, true, 101.0);
+        link.note_frame(3, 10_000, false, 105.0);
+        assert_eq!(link.recent_frame(105.0), 40_000);
+        assert_eq!(link.asked_kbps(105.0, 60.0), 19_200.0);
+        link.note_frame(4, 5_000, false, 111.0);
+        assert_eq!(link.recent_frame(115.0), 40_000, "the hold before");
+        assert_eq!(
+            link.recent_frame(125.0),
+            5_000,
+            "past it, the frame of this hold"
+        );
+        assert_eq!(link.recent_frame(131.0), 0, "two holds of still screen");
+        assert_eq!(link.largest_frame(), 40_000, "the peak keeps it");
+        link.note_frame(5, 2_000, false, 140.0);
+        assert_eq!(link.recent_frame(140.0), 2_000);
     }
 
     #[test]

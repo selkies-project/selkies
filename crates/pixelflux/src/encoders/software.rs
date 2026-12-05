@@ -511,6 +511,54 @@ fn x264_frame_rate(fps: f64) -> FrameRate {
     FrameRate::of(if fps < 1.0 { 30.0 } else { fps })
 }
 
+/// The decoded picture buffer, in frames, an x264 session opens with for a `width` x `height`
+/// picture at `fps` and `bitrate_bps` (0 at a constant quality): what the level it declares
+/// admits (`h264_reference_level`), at most `REFERENCE_FRAMES`, and at most `reference_frames`
+/// where that is not 0. A 3840x2160 picture at 60 fps fills level 5.2, whose buffer holds five.
+#[cfg(feature = "gpl")]
+pub fn x264_dpb_frames(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u64,
+    reference_frames: u32,
+) -> u32 {
+    let dpb = h264_dpb_frames(
+        h264_reference_level(h264_level(width, height, fps, bitrate_bps), width, height),
+        width,
+        height,
+    );
+    match reference_frames {
+        0 => dpb,
+        n => dpb.min(n),
+    }
+}
+
+/// The frames the CPU path's H.264 session predicts from at most under `settings`: the buffer
+/// its x264 session opens with (`x264_dpb_frames`), 0 in a build without x264.
+pub fn h264_session_references(settings: &CaptureSettings) -> u32 {
+    #[cfg(feature = "gpl")]
+    {
+        let bitrate_bps = if settings.video_cbr_mode {
+            u64::from(rate_control(settings).0.unsigned_abs()) * 1000
+        } else {
+            0
+        };
+        x264_dpb_frames(
+            settings.width.max(0) as u32,
+            settings.height.max(0) as u32,
+            x264_frame_rate(settings.target_fps).ceil(),
+            bitrate_bps,
+            settings.video_reference_frames,
+        )
+    }
+    #[cfg(not(feature = "gpl"))]
+    {
+        let _ = settings;
+        0
+    }
+}
+
 /// Quantizer steps a halving of a capped CRF's key frame is taken to need where it is aimed into
 /// the bucket's room (`H264EncoderWrapper::aim_key`, `fit_key`), an encode at most aimed: text
 /// keeps 17 steps a halving between quantizers 12 and 35 (10.1 to 4.1 Mbit at 1280x720) where
@@ -848,19 +896,13 @@ impl H264EncoderWrapper {
             } else {
                 0
             };
-            let dpb = h264_dpb_frames(
-                h264_reference_level(
-                    h264_level(width as u32, height as u32, frame_rate.ceil(), bitrate_bps),
-                    width as u32,
-                    height as u32,
-                ),
+            let dpb = x264_dpb_frames(
                 width as u32,
                 height as u32,
+                frame_rate.ceil(),
+                bitrate_bps,
+                reference_frames,
             );
-            let dpb = match reference_frames {
-                0 => dpb,
-                n => dpb.min(n),
-            };
             param.i_dpb_size = dpb as i32;
             if cbr_mode {
                 let bk = bitrate_kbps.saturating_abs();
@@ -5748,6 +5790,56 @@ mod qp_bound_sweep {
         let (out, reference) = encode(&mut enc, 20);
         assert_eq!(reference, Reference::None);
         assert_eq!(h264_frame_type(&out), FRAME_KEY);
+    }
+
+    /// x264's buffer is the one its level holds: a 3840x2160 picture at 60 fps fills level 5.2,
+    /// whose buffer holds five frames, a 3840x1600 one seven, a 2560x1600 one every reference;
+    /// the cap at one reference holds it to one. The CPU path reads it off the settings as the
+    /// session opens it, and a session opened at 3840x2160 declares the five.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_opens_the_buffer_its_level_holds() {
+        use super::{h264_session_references, x264_dpb_frames};
+        use crate::CaptureSettings;
+        use crate::encoders::reference::REFERENCE_FRAMES;
+        use crate::encoders::sps::h264_max_num_ref_frames;
+        assert_eq!(x264_dpb_frames(3840, 2160, 60, 0, 0), 5);
+        assert_eq!(x264_dpb_frames(3840, 1600, 60, 0, 0), 7);
+        assert_eq!(x264_dpb_frames(2560, 1600, 60, 0, 0), REFERENCE_FRAMES);
+        assert_eq!(x264_dpb_frames(3840, 2160, 60, 0, 1), 1);
+        let mut settings = CaptureSettings {
+            width: 3840,
+            height: 2160,
+            target_fps: 60.0,
+            video_reference_frames: 0,
+            ..Default::default()
+        };
+        assert_eq!(h264_session_references(&settings), 5);
+        settings.video_reference_frames = 1;
+        assert_eq!(h264_session_references(&settings), 1);
+        let (w, h) = (3840usize, 2160usize);
+        let (y, u, v) = (
+            vec![16u8; w * h],
+            vec![128u8; w * h / 4],
+            vec![128u8; w * h / 4],
+        );
+        let mut enc =
+            H264EncoderWrapper::new(w as i32, h as i32, 20, false, 60.0, 4, false, 0, 0, 0, 0)
+                .expect("x264 init");
+        let mut out = Vec::new();
+        assert!(enc.encode_with_headers(
+            &y,
+            &u,
+            &v,
+            w as i32,
+            (w / 2) as i32,
+            (w / 2) as i32,
+            0,
+            true,
+            true,
+            &mut out
+        ));
+        assert_eq!(h264_max_num_ref_frames(&out), Some(5));
     }
 
     /// A session told to keep one reference frame (`video_reference_frames`) declares a decoded

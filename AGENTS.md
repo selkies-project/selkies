@@ -423,27 +423,46 @@ Each is documented in full where named; read that before changing the subsystem.
   engine lacks running on the software encoder as a 4:4:4 it lacks does (`encoder_ten_bit`,
   `conditional-settings.tenBitStream`), a WebRTC hello names the formats decoded (`tenbit_codecs`), and
   `settle_ten_bit` settles it before the offer.
-- A picture a client could not decode is repaired by taking it out of the encoder's references, not by a key
-  frame: the client names the frame it lost, the server asks that display's capture to forget it, and the
-  stream keeps predicting past it while the other clients see nothing. Over WebSockets the client's decode
-  gate names it (`web/selkies-web-core/lib/decode-gate.ts` module docblock, the `LOST_FRAME` verb); over
-  WebRTC a second NACK for a packet the sender still holds does (`RtpSender::retransmit` in
-  `crates/selkies-rtc/src/rtp/sender.rs`, the `lost_frame` hook, which the WebRTC engine answers). A stream whose
-  encoder names no reference -- a session that cannot invalidate -- gets the key frame instead, and so does a run
-  of drops the encoder never predicts past, or an H.264 loss covering the frame at the encoder's
-  `frame_num` wrap, which the browsers' FFmpeg decoder cannot be predicted past. A WebSockets stream that one page
-  streams keeps one reference frame (`video_reference_frames`, the WebSockets server's `capture_settings`) on every
-  encoder but NVENC: every client decodes against the whole buffer on every frame, and TCP loses nothing, so there
-  x264 and VA-API's H.264 and H.265 answer a drop with the key frame. Once two pages or more stream the display, the
-  encoder takes its own depth (`deepen_references`: x264 reopens in place on the key frame the joining page starts
-  from, a hardware session restarts its capture) and keeps it until its capture next starts, or x264's next resize,
-  so a page beside the owner that its link leaves frames is predicted past, as NVENC and the encoders that keep a
-  buffer of their own (libvpx, SVT-AV1 at a constant rate from 4.2, VA-API's VP8 and VP9, and its AV1 where the
-  driver takes the session's picture headers) predict past it. x264 also takes its depth at the first run its
-  owner's paced path is left, on the key frame that ends that run: a key frame for every run would cross the path
-  slower than the next run lasts. It gives that depth back once the path has stayed on time for ten seconds, a wait
-  each return doubles; past 80 s it keeps it. Where the session names no reference, the relay skips such a page
-  ahead to the next key frame instead (`crates/selkies/src/ws/relay.rs` module docblock).
+- A picture a client could not decode is repaired by taking it out of the encoder's references, not by a key frame:
+  the client names the frame it lost, the server asks that display's capture to forget it, and the stream keeps
+  predicting past it while the other clients see nothing. Over WebSockets the client's decode gate names it
+  (`web/selkies-web-core/lib/decode-gate.ts` module docblock, the `LOST_FRAME` verb); over WebRTC a second NACK for a
+  packet the sender still holds does (`RtpSender::retransmit` in `crates/selkies-rtc/src/rtp/sender.rs`, the
+  `lost_frame` hook, which the WebRTC engine answers). A stream whose encoder names no reference -- a session that
+  cannot invalidate -- gets the key frame instead, and so does a run of drops the encoder never predicts past, or an
+  H.264 loss covering the frame at the encoder's `frame_num` wrap, which the browsers' FFmpeg decoder cannot be
+  predicted past. A WebSockets stream that one page streams keeps one reference frame (`video_reference_frames`, the
+  WebSockets server's `capture_settings`) on every encoder but NVENC: every client decodes against the whole buffer on
+  every frame, and TCP loses nothing, so there x264 and VA-API's H.264 and H.265 answer a drop with the key frame.
+  Once two pages or more stream the display, the encoder takes its own depth (`deepen_references`: x264 reopens in
+  place on the key frame the joining page starts from, a hardware session restarts its capture) and keeps it until its
+  capture next starts, or x264's next resize, so a page beside the owner that its link leaves frames is predicted
+  past, as NVENC and the encoders that keep a buffer of their own (libvpx, SVT-AV1 at a constant rate from 4.2,
+  VA-API's VP8 and VP9, and its AV1 where the driver takes the session's picture headers) predict past it. x264 also
+  takes its depth at the first run its owner's paced path is left, on the key frame that ends that run, the run told
+  as that path's though the path lapsed before the tell, as it may in a gate or while the run waits
+  (`Inner::lost_paced`): a key frame for every run would cross the path slower than the next run lasts. A run on that
+  path that reaches five frames with no room is told then, while the encoder still holds the frame before it, and the
+  delta frame predicting past it goes whatever the room, one such frame on the path at a time: a run that waited for a
+  key frame to cross would outlast the depth. It goes only where the writer sends it behind what is in flight, the
+  newest message there being no more than the path holds on time, or no key frame before a stamp has given the newly
+  paced path a rate (`BulkPacing::takes`), and its own crossing at the rate the path delivers is under five frames
+  (`BulkPacing::crossing`); elsewhere the run waits for room. Behind a key frame the path does not hold on time, the
+  writer would keep the frame until the page counted the key frame whole, the run behind it past its reach by then; it
+  would then go alone, its round trip the path's least, and start over the flight's reading of the longer way round
+  that ends a run of key frames on such a path (`Flight::note_stamp`). In a cascade, each run answered with a key
+  frame, it goes once a settle span (`FLIGHT_SETTLE_S`): one that does not bridge has the next key frame written
+  behind it, which that reading does not count (`Inner::cascade_holds`). A run of a cascade whose frame before it the
+  encoder no longer holds (`RelayHost::holds_before`), answered with a key frame whenever it is told, is told once
+  nothing is in flight, so that key frame goes out alone too, or once its recovery window has passed
+  (`VIDEO_RELAY_LOST_RECOVERY_SECONDS`); one it still predicts past is told as ever (`repair`). x264 gives the depth
+  back once the path has stayed on time for ten seconds, a wait each return doubles, and past 80 s keeps it; it keeps
+  it too while congestion control holds the display below its target, a capped CRF display below what its frames asked
+  for over the last ten to twenty seconds (`DisplayLink::asked_kbps`), where the stream fills the path and the
+  return's key frame, queued behind it, has the depth taken again on another. A run is told early only where x264's
+  buffer holds it, which its level bounds at five frames at 3840x2160 and 60 fps (`h264_session_references`). Where
+  the session names no reference, the relay skips such a page ahead to the next key frame instead
+  (`crates/selkies/src/ws/relay.rs` module docblock).
 - The webcam uplink mirrors the microphone: nothing about a frame is decoded or copied in the server
   (`web/selkies-web-core/lib/webcam-capture.ts` header, `crates/selkies/src/webcam` module docblock,
   `addons/v4l2-interposer/v4l2_interposer.c` header for the interposer's locking rules).

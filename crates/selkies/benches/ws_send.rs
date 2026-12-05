@@ -109,6 +109,14 @@ impl RelayHost for Host {
         client == PAGE
     }
 
+    fn holds_before(&self, _: &str, _: u32) -> bool {
+        false
+    }
+
+    fn frame_interval(&self, _: &str) -> f64 {
+        1.0 / 60.0
+    }
+
     fn relay_lost(&self, _: ClientId, _: &str, _: u16, _: bool, _: bool) -> bool {
         false
     }

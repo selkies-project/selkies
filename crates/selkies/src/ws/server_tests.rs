@@ -2030,6 +2030,16 @@ async fn a_second_page_takes_the_encoders_own_reference_depth() {
 }
 
 /// Have the primary's capture describe its encoder as `name`, as its stream watch reads it.
+/// Whether the build carries x264 (pixelflux's `gpl`), whose buffer the server reads a session's
+/// references off (`h264_session_references`); a build with OpenH264 in its place has none, and
+/// a display described as x264 there predicts past no run.
+fn x264_built() -> bool {
+    pixelflux::encoders::software::h264_session_references(&pixelflux::CaptureSettings {
+        video_reference_frames: 1,
+        ..Default::default()
+    }) > 0
+}
+
 fn describe_encoder(rig: &Rig, name: &str, hardware: bool) {
     let actual = settled_encoder(name, hardware);
     *rig.primary_capture().info.lock() = Some(actual.clone());
@@ -2114,8 +2124,9 @@ async fn a_paced_paths_first_run_has_a_one_reference_encoder_take_its_own_depth(
 }
 
 /// An x264 session that took its own depth for its page's paced path keeps one reference again
-/// once the path has stayed on time for the hold, which each return doubles; a path that narrows
-/// again and again leaves the depth for good once the hold passes its most.
+/// once the path has stayed on time for the hold, which each return doubles, where the steer no
+/// longer holds the display below its target; a path that narrows again and again leaves the
+/// depth for good once the hold passes its most.
 #[tokio::test]
 async fn a_paced_paths_depth_is_given_back_once_the_path_stays_on_time() {
     use crate::ws::server::{PACED_DEPTH_HOLD_MAX_S, PACED_DEPTH_HOLD_S};
@@ -2138,6 +2149,8 @@ async fn a_paced_paths_depth_is_given_back_once_the_path_stays_on_time() {
         .settings
         .encode_node_index = -1;
     describe_encoder(&rig, "x264", false);
+    // A path congestion control no longer holds the display below its target on.
+    link.lock().link_kbps = Some(1_000_000.0);
     let mut hold = PACED_DEPTH_HOLD_S;
     let mut returns = 0;
     while hold <= PACED_DEPTH_HOLD_MAX_S {
@@ -2172,6 +2185,307 @@ async fn a_paced_paths_depth_is_given_back_once_the_path_stays_on_time() {
         frames(&rig),
         0,
         "a path that kept narrowing keeps the depth"
+    );
+}
+
+/// A paced path's depth stays, however long the path is on time, while congestion control
+/// holds the display below its target; once it no longer does, the depth is given back. Only
+/// the session that keeps its own depth predicts past a run at its reach.
+#[tokio::test]
+async fn a_paced_paths_depth_stays_while_the_steer_holds_the_display_below_its_target() {
+    use crate::ws::server::PACED_DEPTH_HOLD_S;
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    settle().await;
+    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
+    let frames = |rig: &Rig| {
+        rig.service.st.lock().instances[PRIMARY_DISPLAY]
+            .settings
+            .video_reference_frames
+    };
+    rig.service
+        .st
+        .lock()
+        .instances
+        .get_mut(PRIMARY_DISPLAY)
+        .unwrap()
+        .settings
+        .encode_node_index = -1;
+    rig.service
+        .st
+        .lock()
+        .displays
+        .get_mut(PRIMARY_DISPLAY)
+        .unwrap()
+        .rate_control_mode = "cbr".into();
+    describe_encoder(&rig, "x264", false);
+    assert!(!rig.service.predicts_past(PRIMARY_DISPLAY), "one reference");
+    assert!(
+        rig.service
+            .relay_lost(owner.id(), PRIMARY_DISPLAY, 10, true, true)
+    );
+    assert_eq!(frames(&rig), 0, "deep for the paced path");
+    assert_eq!(
+        rig.service.predicts_past(PRIMARY_DISPLAY),
+        x264_built(),
+        "its own depth, in a build with x264"
+    );
+    let deepened = crate::ws::now();
+    link.lock().link_kbps = Some(2_000.0);
+    for late in [1.0, 10.0, 100.0] {
+        rig.service
+            .backpressure_check(
+                PRIMARY_DISPLAY,
+                &link,
+                deepened + PACED_DEPTH_HOLD_S + late,
+                0.0,
+            )
+            .await;
+        assert_eq!(
+            frames(&rig),
+            0,
+            "held at 2 Mbit/s: kept {late} s past the hold"
+        );
+    }
+    link.lock().link_kbps = Some(1_000_000.0);
+    rig.service
+        .backpressure_check(
+            PRIMARY_DISPLAY,
+            &link,
+            deepened + PACED_DEPTH_HOLD_S + 101.0,
+            0.0,
+        )
+        .await;
+    assert_eq!(frames(&rig), 1, "no longer held: given back");
+    assert!(!rig.service.predicts_past(PRIMARY_DISPLAY));
+}
+
+/// A capped CRF display is held below what its own frames asked for over the last 10 to 20 s:
+/// light frames on a path that carries what they ask for give a paced path's depth back after
+/// the hold; frames asking for more than the path carries keep it however long the path is on
+/// time, as a CBR display held below its target does; and the path widening to the target, or
+/// a burst of such frames ending on a still screen, gives it back, though the peak its steer
+/// reads keeps the burst's largest frame a minute longer.
+#[tokio::test]
+async fn a_capped_displays_depth_stays_while_its_frames_ask_for_more_than_its_path_carries() {
+    use crate::ws::server::PACED_DEPTH_HOLD_S;
+    use crate::ws::steer::START_KBPS;
+    let rig = Rig::new();
+    if !crate::settings::settings().congestion_control().on {
+        return;
+    }
+    let owner = rig.owner("a").await;
+    settle().await;
+    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
+    let frames = |rig: &Rig| {
+        rig.service.st.lock().instances[PRIMARY_DISPLAY]
+            .settings
+            .video_reference_frames
+    };
+    let fps = {
+        let mut st = rig.service.st.lock();
+        st.instances
+            .get_mut(PRIMARY_DISPLAY)
+            .unwrap()
+            .settings
+            .encode_node_index = -1;
+        let display = st.displays.get_mut(PRIMARY_DISPLAY).unwrap();
+        display.rate_control_mode = "crf".into();
+        display.capture_fps()
+    };
+    // x264 reads the peak a capped display is steered by.
+    let described = {
+        let mut described = settled_encoder("x264", false);
+        described.info.capped = true;
+        described
+    };
+    *rig.primary_capture().info.lock() = Some(described.clone());
+    rig.service
+        .reg
+        .lock()
+        .watches
+        .get(PRIMARY_DISPLAY)
+        .cloned()
+        .expect("the primary's stream watch")
+        .describe(crate::stats::stream_info_message(&described));
+    let hi = crate::settings::settings().video_bitrate().1.as_f64();
+    assert!(hi / 8.0 >= START_KBPS, "a range a light frame sits within");
+    // The bytes of a delta frame that asks for `kbps` at the display's frame rate.
+    let frame = |kbps: f64| (kbps * 1000.0 / 8.0 / fps) as usize;
+    let deepen = |frame_id: u16| {
+        assert!(
+            rig.service
+                .relay_lost(owner.id(), PRIMARY_DISPLAY, frame_id, true, true)
+        );
+        assert_eq!(frames(&rig), 0, "deep for the paced path");
+        crate::ws::now()
+    };
+
+    let deepened = deepen(10);
+    {
+        let mut link = link.lock();
+        link.link_kbps = Some(hi / 2.0);
+        link.note_frame(2, frame(hi / 8.0), false, deepened);
+    }
+    rig.service
+        .backpressure_check(
+            PRIMARY_DISPLAY,
+            &link,
+            deepened + PACED_DEPTH_HOLD_S + 1.0,
+            0.0,
+        )
+        .await;
+    assert_eq!(
+        frames(&rig),
+        1,
+        "frames asking for an eighth of the target on a path of half of it: given back"
+    );
+
+    let deepened = deepen(20);
+    link.lock().link_kbps = Some(hi / 4.0);
+    let mut frame_id = 3;
+    for late in [1.0, 10.0, 100.0] {
+        let at = deepened + 2.0 * PACED_DEPTH_HOLD_S + late;
+        frame_id += 1;
+        link.lock().note_frame(frame_id, frame(hi), false, at - 1.0);
+        rig.service
+            .backpressure_check(PRIMARY_DISPLAY, &link, at, 0.0)
+            .await;
+        assert_eq!(
+            frames(&rig),
+            0,
+            "frames asking for the target on a path of a quarter of it: kept {late} s past the hold"
+        );
+    }
+    let at = deepened + 2.0 * PACED_DEPTH_HOLD_S + 101.0;
+    link.lock().link_kbps = Some(hi);
+    link.lock()
+        .note_frame(frame_id + 1, frame(hi), false, at - 1.0);
+    rig.service
+        .backpressure_check(PRIMARY_DISPLAY, &link, at, 0.0)
+        .await;
+    assert_eq!(
+        frames(&rig),
+        1,
+        "the path widened to the target: given back"
+    );
+
+    deepen(30);
+    let burst = at + 1.0;
+    link.lock().link_kbps = Some(hi / 4.0);
+    link.lock().note_frame(40, frame(hi), false, burst);
+    rig.service
+        .backpressure_check(PRIMARY_DISPLAY, &link, burst + 1.0, 0.0)
+        .await;
+    assert_eq!(
+        frames(&rig),
+        0,
+        "the burst's frames ask for more than its path"
+    );
+    let still = burst + 2.0 * PACED_DEPTH_HOLD_S;
+    assert!(
+        link.lock().peak_ceiling(hi, fps) > hi / 4.0,
+        "the peak still reads the burst's frame"
+    );
+    rig.service
+        .backpressure_check(PRIMARY_DISPLAY, &link, still, 0.0)
+        .await;
+    assert_eq!(
+        frames(&rig),
+        1,
+        "a still screen for two holds after the burst: given back"
+    );
+}
+
+/// A run is told early only where x264's buffer holds it: deep at 2560x1600 it holds every
+/// reference, at 3840x2160 and 60 fps its level holds five frames, too few for a run of
+/// `VIDEO_RELAY_REACH_FRAMES` and the frame before it, as one reference is. A build without x264
+/// holds none.
+#[tokio::test]
+async fn an_x264_session_predicts_past_a_run_only_where_its_buffer_holds_it() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    settle().await;
+    describe_encoder(&rig, "x264", false);
+    let size = |rig: &Rig, width: i32, height: i32, references: u32| {
+        let mut st = rig.service.st.lock();
+        let settings = &mut st.instances.get_mut(PRIMARY_DISPLAY).unwrap().settings;
+        settings.width = width;
+        settings.height = height;
+        settings.target_fps = 60.0;
+        settings.video_reference_frames = references;
+    };
+    let x264 = x264_built();
+    size(&rig, 2560, 1600, 1);
+    assert!(!rig.service.predicts_past(PRIMARY_DISPLAY), "one reference");
+    size(&rig, 2560, 1600, 0);
+    assert_eq!(
+        rig.service.predicts_past(PRIMARY_DISPLAY),
+        x264,
+        "every reference"
+    );
+    size(&rig, 3840, 2160, 0);
+    assert!(
+        !rig.service.predicts_past(PRIMARY_DISPLAY),
+        "five frames at 3840x2160"
+    );
+    size(&rig, 3840, 1600, 0);
+    assert_eq!(
+        rig.service.predicts_past(PRIMARY_DISPLAY),
+        x264,
+        "seven at 3840x1600"
+    );
+}
+
+/// The frame before a run is held where x264's buffer holds the run and it, told as the frame
+/// after the run is coded: at 1920x1080 a run of seven, of its eight references, and not one
+/// of eight; at 3840x2160 and 60 fps a run of four, of five; with one reference none, nor in a
+/// build without x264.
+#[tokio::test]
+async fn an_x264_session_holds_the_frame_before_a_run_shorter_than_its_references() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    settle().await;
+    describe_encoder(&rig, "x264", false);
+    let size = |rig: &Rig, width: i32, height: i32, references: u32| {
+        let mut st = rig.service.st.lock();
+        let settings = &mut st.instances.get_mut(PRIMARY_DISPLAY).unwrap().settings;
+        settings.width = width;
+        settings.height = height;
+        settings.target_fps = 60.0;
+        settings.video_reference_frames = references;
+    };
+    size(&rig, 1920, 1080, 0);
+    let x264 = x264_built();
+    assert_eq!(
+        rig.service.holds_before(PRIMARY_DISPLAY, 7),
+        x264,
+        "seven of eight"
+    );
+    assert!(
+        !rig.service.holds_before(PRIMARY_DISPLAY, 8),
+        "eight of eight"
+    );
+    size(&rig, 3840, 2160, 0);
+    assert_eq!(
+        rig.service.holds_before(PRIMARY_DISPLAY, 4),
+        x264,
+        "four of five"
+    );
+    assert!(
+        !rig.service.holds_before(PRIMARY_DISPLAY, 5),
+        "five of five"
+    );
+    size(&rig, 1920, 1080, 1);
+    assert!(
+        !rig.service.holds_before(PRIMARY_DISPLAY, 1),
+        "one reference"
+    );
+    describe_encoder(&rig, "nvh264enc", false);
+    size(&rig, 1920, 1080, 0);
+    assert!(
+        !rig.service.holds_before(PRIMARY_DISPLAY, 1),
+        "an encoder other than x264"
     );
 }
 

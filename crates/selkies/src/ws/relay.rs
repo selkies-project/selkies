@@ -24,10 +24,33 @@
 //! encoder made of the rate the steer asked for (software H.264 at its coarsest makes a
 //! moving 720p frame of noise 12 KiB, at any target). An encoder that keeps one reference
 //! cannot predict past a run and would answer each with a key frame, which at its coarsest
-//! takes the path longer than the next run lasts: a software one takes its own depth at
-//! the first run it is told of instead (`RelayHost::relay_lost`). What is left out stands
-//! behind the path to the steer as what waits does (`left_out_frames`), and keeps the writer
-//! pacing (`Waiting`) until the stream fits.
+//! takes the path longer than the next run lasts: a software one takes its own depth at the
+//! first run it is told of instead (`RelayHost::relay_lost`), one left out on the paced path
+//! being told as that path's though the path lapsed before the tell, as it may in a gate or
+//! while the run waits (`Inner::lost_paced`). A deeper encoder holds only so many frames,
+//! and a run that waits out a key frame's crossing on a narrow path outlasts them; so a run
+//! that reaches `VIDEO_RELAY_REACH_FRAMES` with no room is told at once, where the encoder
+//! predicts past it (`RelayHost::predicts_past`), and the frame predicting past it goes
+//! whatever the room, as the frame a `frame_num` wrap falls on does, one at a time, the next
+//! such frame waiting until the page counted the last: where the writer sends it behind what
+//! is in flight (`goes_past_room`), the newest message there being no more than the path
+//! holds on time, and its own crossing at the rate the path delivers is shorter than a run
+//! takes to reach its reach. Behind a key frame the path does not hold on time, the writer
+//! keeps the frame until the page counted the key frame whole, and the run behind it is past
+//! its reach by then; a frame that large would leave the run behind it past its reach all
+//! the same. Either is left out, and the run waits for room as any other, as does a run that
+//! reaches its reach while the last such frame has not crossed. In a cascade, where each run
+//! is answered with a key frame, one such frame goes in each `FLIGHT_SETTLE_S`: one that
+//! does not bridge has the next key frame written behind it, where the flight's settle
+//! counts only key frames written alone, the reading that ends a cascade
+//! (`Flight::note_stamp`); the others wait for room and are told then, as on any page
+//! (`Inner::cascade_holds`). A run of a cascade whose frame before it the encoder no longer
+//! holds (`RelayHost::holds_before`), answered with a key frame whenever it is told, is told
+//! once nothing is in flight, not with room behind a key frame, so that key frame too goes
+//! out alone, or once its recovery window has passed (`VIDEO_RELAY_LOST_RECOVERY_SECONDS`);
+//! one it still predicts past is told as ever. What is left out stands behind the path to
+//! the steer as what waits does (`left_out_frames`), and keeps the writer pacing (`Waiting`)
+//! until the stream fits.
 //!
 //! Where the encoder names the frame each one predicts from (a whole-frame session; the wire
 //! header's last field), a page that does not own its display is served as a selective
@@ -84,7 +107,8 @@ use tokio::sync::Notify;
 
 use crate::core::DisplayId;
 use crate::display::capture::{CommonFrames, FRAME_ANCHOR, FRAME_NUM_WRAP, LOST_FRAME_MEMORY};
-use crate::ws::client::{Client, ClientId, Frame, Waiting};
+use crate::ws::client::{BulkPacing, Client, ClientId, Frame, Waiting};
+use crate::ws::flight::FLIGHT_SETTLE_S;
 use crate::ws::link::{DisplayLink, RTT_SAMPLE_SANE_MAX_MS};
 use crate::ws::now;
 use crate::ws::protocol::{OPCODE_PADDING, OPCODE_VIDEO};
@@ -224,11 +248,30 @@ pub trait RelayHost: Send + Sync {
     /// Whether `client` is the page that owns `display_id`.
     fn owns_display(&self, client: ClientId, display_id: &str) -> bool;
 
+    /// Whether the display's encoder predicts past a run of `VIDEO_RELAY_REACH_FRAMES` with a
+    /// delta frame: an x264 session whose buffer holds the run, the frame before it and the
+    /// one the encoder is coding as it is told (`holds_before`). One that keeps one reference,
+    /// or whose level holds fewer frames at its size (five at 3840x2160 and 60 fps), answers
+    /// it with a key frame.
+    fn predicts_past(&self, display_id: &str) -> bool {
+        self.holds_before(display_id, VIDEO_RELAY_REACH_FRAMES + 1)
+    }
+
+    /// Whether the display's encoder, told of a run of `run` frames as it codes the frame after
+    /// them, still holds the frame before the run to predict past it from: an x264 session
+    /// whose buffer holds the run and that frame. Where it does not, the run is answered with
+    /// a key frame whenever it is told.
+    fn holds_before(&self, display_id: &str, run: u32) -> bool;
+
+    /// The time between the display's frames, in seconds: its capture's frame rate's.
+    fn frame_interval(&self, display_id: &str) -> f64;
+
     /// Tell the encoder a relay left `frame_id` and the frames after it out, as the client's
     /// own `LOST_FRAME` would; a run past its `reach` is taken as a key frame request is (once
-    /// a second from a page that does not own the display). A run `paced` out of its owner's
-    /// path has an encoder that keeps one reference take its own depth instead, reopening on
-    /// the key frame that ends the run. False when refused.
+    /// a second from a page that does not own the display). A run left out on its owner's
+    /// paced path (`paced`, though the path lapsed since) has an encoder that keeps one
+    /// reference take its own depth instead, reopening on the key frame that ends the run.
+    /// False when refused.
     fn relay_lost(
         &self,
         client: ClientId,
@@ -291,6 +334,25 @@ struct Inner {
     lost_since: f64,
     lost_first: Option<u16>,
     lost_told: bool,
+    /// The open run was told on a paced path with no room (`repair`): the frame predicting
+    /// past it goes whatever the room, where the writer sends it behind what is in flight
+    /// and it crosses in time (`goes_past_room`).
+    lost_early: bool,
+    /// The last frame sent so to the owner's paced path while the page has not counted it:
+    /// the next waits for it.
+    forced: Option<u16>,
+    /// The last run ended on a key frame, not on a frame predicting past it: the key frames of
+    /// a cascade, each answering the run behind the last.
+    cascade: bool,
+    /// When a frame was last forced past a run in a cascade (`forward`).
+    cascade_forced: Option<f64>,
+    /// The open run, in a cascade and past the encoder's references, waits to be told until
+    /// nothing is in flight (`repair`).
+    alone_wait: bool,
+    /// The open run was left out while its owner's path was paced (`repair`, the gate's
+    /// `flush_for_gate`): it is told as that path's whenever it is told, though the path
+    /// lapsed since, as it may while the run waits for nothing in flight or a gate drops it.
+    lost_paced: bool,
     since_key: u32,
     numbered: bool,
     written: u64,
@@ -374,6 +436,18 @@ impl Inner {
         self.left_out.iter().filter(|at| now - **at <= span).count()
     }
 
+    /// Whether a frame predicting past a run stays from going past the room for now: in a
+    /// cascade, one went within `FLIGHT_SETTLE_S`. One forced behind a cascade's key frame
+    /// that does not bridge has the next key frame written behind it, where the flight's
+    /// settle counts only frames written alone (`Flight::note_stamp`), the one reading that
+    /// ends a cascade on a narrow path; one in each settle span leaves it the others.
+    fn cascade_holds(&self, now: f64) -> bool {
+        self.cascade
+            && self
+                .cascade_forced
+                .is_some_and(|at| now - at < FLIGHT_SETTLE_S)
+    }
+
     /// The run is over: the encoder predicted past it, or a key frame came. Whether one was
     /// open.
     fn end_lost(&mut self) -> bool {
@@ -382,9 +456,34 @@ impl Inner {
         self.lost_first = None;
         self.lost_since = 0.0;
         self.lost_told = false;
+        self.lost_early = false;
         self.lost_gated = false;
+        self.alone_wait = false;
+        self.lost_paced = false;
         open
     }
+}
+
+/// Whether the frame predicting past a run told with no room goes to the owner's paced path
+/// all the same, at a display's frame `interval` (`VideoRelay::forward`): the writer sends it
+/// behind what is in flight (`BulkPacing::takes`), the newest message there being no more
+/// than the path holds on time, and its own crossing at the rate the path delivers
+/// (`BulkPacing::crossing`) is shorter than `VIDEO_RELAY_REACH_FRAMES` frame intervals. Older
+/// messages in flight are counted first, so the writer takes the frame as they are, behind
+/// the newest. A newest message the path does not hold on time, a key frame on a narrow path,
+/// keeps the frame until the page counted it whole: the run behind the frame passes its reach
+/// meanwhile and is answered with a key frame, and the frame goes out alone once the path is
+/// empty, its round trip the path's least, which starts the flight's reading of a longer way
+/// round over (`Flight::note_stamp`), the one reading that ends a run of key frames on such a
+/// path. A frame that takes longer to cross than a run takes to reach its reach leaves the run
+/// behind it past its reach all the same. Before a stamp has given a newly paced path a rate,
+/// what it holds is unknown and the frame goes unless the newest message in flight is a key
+/// frame; with no rate to tell the frame's own crossing by, that bound is not read.
+pub(crate) fn goes_past_room(pacing: &BulkPacing, interval: f64) -> bool {
+    pacing.takes
+        && pacing
+            .crossing
+            .is_none_or(|crossing| crossing < f64::from(VIDEO_RELAY_REACH_FRAMES) * interval)
 }
 
 /// Bounded video delivery for one (client, display) pair.
@@ -424,6 +523,12 @@ impl VideoRelay {
                 lost_since: 0.0,
                 lost_first: None,
                 lost_told: false,
+                lost_early: false,
+                forced: None,
+                cascade: false,
+                cascade_forced: None,
+                alone_wait: false,
+                lost_paced: false,
                 since_key: 0,
                 numbered: false,
                 written: 0,
@@ -530,6 +635,15 @@ impl VideoRelay {
     /// gated, so the client resumes only at the IDR the lift requests. The chunks count against
     /// the connection unless `counted` is false (a stalled client is no judge of its link).
     pub fn flush_for_gate(&self, counted: bool, item: Option<RelayItem>) {
+        // Read before this relay's lock is taken, as in `offer`.
+        let paced = self.client.paced_within(VIDEO_RELAY_PACED_SECONDS);
+        self.flush_for_gate_paced(counted, item, paced)
+    }
+
+    /// [`Self::flush_for_gate`] with the word of the client's writer: whether it paces the
+    /// path, on which the run the gate opens or extends is the owner's paced path's.
+    fn flush_for_gate_paced(&self, counted: bool, item: Option<RelayItem>, paced: bool) {
+        let paced = paced && self.host.owns_display(self.client.id, &self.display_id);
         let mut inner = self.inner.lock();
         let at = now();
         let backlog_len = inner.backlog.len();
@@ -563,6 +677,7 @@ impl VideoRelay {
                         let diff = header.frame_id.wrapping_sub(first);
                         if diff > 0 && diff < 32768 {
                             inner.end_lost();
+                            inner.cascade = false;
                             self.count(RunEvent::PredictedPast);
                         }
                     }
@@ -571,6 +686,9 @@ impl VideoRelay {
                 }
                 inner.forget_sent(header.frame_id);
                 self.lose(&mut inner, header.frame_id, at);
+                if paced {
+                    inner.lost_paced = true;
+                }
             }
             // The chunk held back counts whether or not one was handed in, as the backlog does.
             let missed = (1 + backlog_len).saturating_sub(kept.len()) as u64;
@@ -730,7 +848,7 @@ impl VideoRelay {
         frame_id: u16,
         reference: u16,
         anchor: bool,
-        pacing: (bool, bool),
+        pacing: BulkPacing,
     ) -> Option<bool> {
         let at = now();
         let kept = inner.numbered && inner.since_key.is_multiple_of(FRAME_NUM_WRAP);
@@ -741,20 +859,39 @@ impl VideoRelay {
         // there is. Queued here instead, each would go out as old as the queue, behind a
         // path that takes them one at a time.
         let owner = self.host.owns_display(self.client.id, &self.display_id);
-        let paced = owner && pacing.0;
-        let room = paced.then(|| pacing.1 && self.frames_ahead(inner) == 0);
+        let paced = owner && pacing.paced;
+        let room = paced.then(|| pacing.room && self.frames_ahead(inner) == 0);
         // The frame a `frame_num` wrap falls on goes whatever the room, as to any page.
         let full = room == Some(false) && !kept;
+        // So does the frame predicting past a run told with no room, one at a time: the
+        // next waits until the page counted the last, or a frame written after it.
+        if let (Some(forced), Some(counted)) = (inner.forced, pacing.counted)
+            && counted.wrapping_sub(forced) < 0x8000
+        {
+            inner.forced = None;
+        }
+        let forcible = paced && inner.forced.is_none() && !inner.cascade_holds(at);
         if !inner.sent_set.contains(&reference) {
             if paced {
                 inner.left_out(at);
             }
             self.lose(inner, frame_id, at);
-            return self.repair(inner, room);
+            return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
         if inner.lost_first.is_some() {
-            if (!anchor || kept || self.anchor_room(inner)) && !full {
+            let forced = full
+                && inner.lost_early
+                && forcible
+                && goes_past_room(&pacing, self.host.frame_interval(&self.display_id));
+            if (!anchor || kept || self.anchor_room(inner)) && (!full || forced) {
+                if forced {
+                    inner.forced = Some(frame_id);
+                    if inner.cascade {
+                        inner.cascade_forced = Some(at);
+                    }
+                }
                 inner.end_lost();
+                inner.cascade = false;
                 self.count(RunEvent::PredictedPast);
                 return Some(true);
             }
@@ -763,13 +900,14 @@ impl VideoRelay {
             }
             inner.lost_first = Some(frame_id);
             inner.lost_told = false;
+            inner.lost_early = false;
             inner.lose(frame_id, at);
-            return self.repair(inner, room);
+            return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
         if full {
             inner.left_out(at);
             self.lose(inner, frame_id, at);
-            return self.repair(inner, room);
+            return self.repair(inner, room, forcible, paced.then_some(&pacing));
         }
         if owner {
             return Some(true);
@@ -780,7 +918,7 @@ impl VideoRelay {
         }
         if !kept && !self.room(inner) {
             self.lose(inner, frame_id, at);
-            return self.repair(inner, None);
+            return self.repair(inner, None, false, None);
         }
         Some(true)
     }
@@ -811,9 +949,42 @@ impl VideoRelay {
     /// asked for nothing while it has no room, neither the frame predicting past a run nor
     /// a key frame, either of which would wait as the frames left out would have, and its
     /// run's window opens as the encoder is told, as a run the gate opened has its window
-    /// from the lift (`ungate`): it waited for room, not for the encoder.
-    fn repair(&self, inner: &mut Inner, owner: Option<bool>) -> Option<bool> {
+    /// from the lift (`ungate`): it waited for room, not for the encoder. A run of
+    /// `VIDEO_RELAY_REACH_FRAMES` is told all the same where the frame predicting past it may
+    /// go whatever the room (`forcible`), while the encoder still holds the frame to predict
+    /// from and predicts past it (`RelayHost::predicts_past`): a run that waited for a key
+    /// frame to cross outlasts the encoder's references, and is answered with another key
+    /// frame. A run past its reach, or one an encoder would answer with a key frame, waits
+    /// for room as any other: a key frame asked for then would wait as the run's frames did.
+    /// A run left out on the paced path is told as that path's whenever it is told
+    /// (`Inner::lost_paced`), so an encoder keeping one reference takes its own depth though
+    /// the path lapsed while the run waited.
+    fn repair(
+        &self,
+        inner: &mut Inner,
+        owner: Option<bool>,
+        forcible: bool,
+        pacing: Option<&BulkPacing>,
+    ) -> Option<bool> {
+        if owner.is_some() {
+            inner.lost_paced = true;
+        }
         if owner == Some(false) {
+            if forcible
+                && !inner.lost_told
+                && inner.lost_run == VIDEO_RELAY_REACH_FRAMES
+                && self.host.predicts_past(&self.display_id)
+                && let Some(first) = inner.lost_first
+            {
+                inner.lost_told =
+                    self.host
+                        .relay_lost(self.client.id, &self.display_id, first, true, true);
+                if inner.lost_told {
+                    self.count(RunEvent::Reported);
+                    inner.lost_since = now();
+                    inner.lost_early = true;
+                }
+            }
             return Some(false);
         }
         let limit = if inner.anchored && !inner.lost_gated {
@@ -824,6 +995,31 @@ impl VideoRelay {
         let waited = owner == Some(true) && !inner.lost_told;
         if now() - inner.lost_since > limit && !waited {
             return None;
+        }
+        // In a cascade, a run whose frame before it the encoder no longer holds is answered with
+        // a key frame whenever it is told (`RelayHost::holds_before`); told behind a key frame
+        // in flight, that key frame would be written behind it, where the flight's settle
+        // counts only frames written alone, the one reading that ends a cascade
+        // (`Flight::note_stamp`). It is told once nothing is, or once its recovery window has
+        // passed since its first frame or the lift, as long as the page's own decode gate
+        // waits: a page that stops counting would keep the flight full for good. One the
+        // encoder still predicts past is told as ever.
+        if waited
+            && inner.cascade
+            && !self.host.holds_before(&self.display_id, inner.lost_run)
+            && let Some(pacing) = pacing
+            && !pacing.empty
+            && (pacing.key_out || inner.alone_wait)
+        {
+            let waiting = now() - inner.lost_since;
+            if waiting <= VIDEO_RELAY_LOST_RECOVERY_SECONDS {
+                inner.alone_wait = true;
+                return Some(false);
+            }
+            if inner.alone_wait {
+                info!(target: "ws", "Video relay[{}] for {}: a run waited {:.2} s for its path to empty; told behind what is in flight",
+                    self.display_id, self.client.remote, waiting);
+            }
         }
         if !inner.lost_told {
             let wrap_lead = (FRAME_NUM_WRAP - inner.since_key % FRAME_NUM_WRAP) % FRAME_NUM_WRAP;
@@ -837,7 +1033,7 @@ impl VideoRelay {
                     &self.display_id,
                     first,
                     inner.lost_run <= VIDEO_RELAY_REACH_FRAMES,
-                    owner == Some(true),
+                    inner.lost_paced,
                 );
                 if inner.lost_told {
                     self.count(RunEvent::Reported);
@@ -861,8 +1057,9 @@ impl VideoRelay {
     }
 
     /// [`Self::offer`] with the word of the client's writer (`Client::bulk_pacing`): whether
-    /// it paces the path, and whether the path has room for this frame now.
-    fn offer_paced(&self, item: RelayItem, pacing: (bool, bool)) -> bool {
+    /// it paces the path, whether the path has room for this frame now, and the last frame
+    /// the page counted.
+    fn offer_paced(&self, item: RelayItem, pacing: BulkPacing) -> bool {
         let mut inner = self.inner.lock();
         let size = item.data.len();
         let header = video_header(&item.data);
@@ -888,6 +1085,9 @@ impl VideoRelay {
                 inner.numbered = h.codec == WIRE_H264;
                 inner.anchored = false;
                 inner.live_rows.insert(h.row);
+                if inner.lost_first.is_some() {
+                    inner.cascade = true;
+                }
                 self.end_run(&mut inner, RunEvent::Reset);
                 inner.clear_sent();
                 self.join_common();
@@ -1283,6 +1483,9 @@ mod tests {
         paced_reports: Mutex<Vec<u16>>,
         acked: Arc<Mutex<Vec<u16>>>,
         handed: Arc<Mutex<Vec<u16>>>,
+        /// Whether the encoder keeps one reference (`RelayHost::holds_before`), else
+        /// `REFERENCES`.
+        shallow: AtomicBool,
         common: Mutex<HashMap<(String, bool), CommonFrames<ClientId>>>,
         verdicts: Mutex<Vec<(ClientId, bool)>>,
         died: Mutex<Vec<ClientId>>,
@@ -1298,6 +1501,7 @@ mod tests {
                 paced_reports: Mutex::new(Vec::new()),
                 acked: Arc::new(Mutex::new(Vec::new())),
                 handed: Arc::new(Mutex::new(Vec::new())),
+                shallow: AtomicBool::new(false),
                 common: Mutex::new(HashMap::new()),
                 verdicts: Mutex::new(Vec::new()),
                 died: Mutex::new(Vec::new()),
@@ -1317,6 +1521,14 @@ mod tests {
     impl RelayHost for Server {
         fn owns_display(&self, client: ClientId, _display_id: &str) -> bool {
             *self.owner.lock() == Some(client)
+        }
+
+        fn holds_before(&self, _display_id: &str, run: u32) -> bool {
+            !self.shallow.load(Ordering::Relaxed) && run < REFERENCES
+        }
+
+        fn frame_interval(&self, _display_id: &str) -> f64 {
+            1.0 / 60.0
         }
 
         fn relay_lost(
@@ -1748,9 +1960,26 @@ mod tests {
     }
 
     /// The writer's word to the relay: it paces, and its path has room for a frame (`ROOMY`)
-    /// or has none (`HELD`).
-    const ROOMY: (bool, bool) = (true, true);
-    const HELD: (bool, bool) = (true, false);
+    /// or has none (`HELD`), a frame crossing it at once and the writer taking one at once,
+    /// nothing counted by the page.
+    const ROOMY: BulkPacing = BulkPacing {
+        paced: true,
+        room: true,
+        crossing: Some(0.0),
+        takes: true,
+        counted: None,
+        key_out: false,
+        empty: true,
+    };
+    const HELD: BulkPacing = BulkPacing {
+        paced: true,
+        room: false,
+        crossing: Some(0.0),
+        takes: true,
+        counted: None,
+        key_out: false,
+        empty: false,
+    };
 
     #[tokio::test]
     async fn the_owner_behind_a_paced_path_is_sent_a_frame_only_as_there_is_room() {
@@ -1840,6 +2069,702 @@ mod tests {
         assert_eq!(r.ids(), vec![8]);
     }
 
+    /// A run told at its reach from `first`, after a key frame at `first - 2`, and the frame
+    /// predicting past it offered with `pacing`: whether it went. One left out has the run
+    /// wait for room, told then as one past its reach.
+    fn bridge(r: &Rig, first: u16, pacing: BulkPacing) -> bool {
+        let reach = VIDEO_RELAY_REACH_FRAMES as u16;
+        r.relay.offer(key(first - 2));
+        r.hand(1);
+        r.drained();
+        r.relay.offer_paced(delta(first - 1, first - 2), ROOMY);
+        r.hand(1);
+        r.drained();
+        // The page has counted every frame sent before the run, a frame forced earlier among
+        // them.
+        let held = BulkPacing {
+            counted: Some(first - 1),
+            ..HELD
+        };
+        for n in first..first + reach {
+            r.relay.offer_paced(delta(n, n - 1), held);
+        }
+        assert_eq!(
+            r.server.reports().last(),
+            Some(&(first, true)),
+            "told at its reach"
+        );
+        let past = first + reach;
+        r.relay.offer_paced(
+            delta(past, first - 1),
+            BulkPacing {
+                counted: Some(first - 1),
+                ..pacing
+            },
+        );
+        let went = r.ids() == vec![past] && r.relay.lost_first().is_none();
+        if went {
+            r.hand(1);
+            r.drained();
+        } else {
+            assert_eq!(r.relay.lost_first(), Some(past));
+            r.relay.offer_paced(delta(past + 1, past), held);
+            let told = r.server.reports().len();
+            r.relay.offer_paced(delta(past + 2, past + 1), ROOMY);
+            assert_eq!(
+                r.server.reports()[told..],
+                [(past, false)],
+                "the run waited for room, told past its reach"
+            );
+        }
+        went
+    }
+
+    /// A run from `first` in a cascade, the run before it from `first - 3` answered with the
+    /// key frame at `first - 2`, and the frame predicting past the run offered with `pacing` once
+    /// it reached its reach with no room: whether the run was told then, and whether the frame
+    /// went. One left out has the run wait for room, told then as one past its reach.
+    fn cascade_bridge(r: &Rig, first: u16, pacing: BulkPacing) -> (bool, bool) {
+        let reach = VIDEO_RELAY_REACH_FRAMES as u16;
+        assert!(!r.relay.offer_paced(delta(first - 3, first - 4), HELD));
+        assert_eq!(r.relay.lost_first(), Some(first - 3));
+        r.relay.offer(key(first - 2));
+        r.hand(1);
+        r.drained();
+        r.relay.offer_paced(delta(first - 1, first - 2), ROOMY);
+        r.hand(1);
+        r.drained();
+        let held = BulkPacing {
+            counted: Some(first - 1),
+            ..HELD
+        };
+        for n in first..first + reach {
+            r.relay.offer_paced(delta(n, n - 1), held);
+        }
+        let told = r.server.reports().last() == Some(&(first, true));
+        let past = first + reach;
+        r.relay.offer_paced(
+            delta(past, first - 1),
+            BulkPacing {
+                counted: Some(first - 1),
+                ..pacing
+            },
+        );
+        let went = r.ids() == vec![past] && r.relay.lost_first().is_none();
+        if went {
+            r.hand(1);
+            r.drained();
+        } else {
+            assert_eq!(r.relay.lost_first(), Some(past));
+            r.relay.offer_paced(delta(past + 1, past), held);
+            let reports = r.server.reports().len();
+            r.relay.offer_paced(delta(past + 2, past + 1), ROOMY);
+            assert_eq!(
+                r.server.reports()[reports..],
+                [(past, false)],
+                "the run waited for room, told past its reach"
+            );
+        }
+        (told, went)
+    }
+
+    /// The writer takes a frame at once behind a key frame the path holds on time, one crossing
+    /// in two frame intervals.
+    const TAKEN: BulkPacing = BulkPacing {
+        crossing: Some(2.0 / 60.0),
+        ..HELD
+    };
+
+    /// The first frame predicting past a run in a cascade goes past the room as any other: it
+    /// may bridge the run, which ends the cascade.
+    #[tokio::test]
+    async fn the_first_frame_forced_past_a_run_in_a_cascade_goes() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        assert_eq!(
+            cascade_bridge(&r, 5, TAKEN),
+            (true, true),
+            "the run before answered with a key frame, this one is told at its reach and the frame predicting past it goes"
+        );
+        assert_eq!(
+            r.server
+                .runs()
+                .iter()
+                .filter(|e| **e == RunEvent::PredictedPast)
+                .count(),
+            1,
+            "and ends its run"
+        );
+    }
+
+    /// A second frame predicting past a run in a cascade within `FLIGHT_SETTLE_S` of the first
+    /// is left out: the run waits for room, as on main, and the key frame that answers it goes
+    /// out alone for the flight's settle to count.
+    #[tokio::test]
+    async fn a_cascades_key_frames_keep_a_second_force_within_the_settle_span_from_going() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        assert_eq!(cascade_bridge(&r, 5, TAKEN), (true, true), "the first goes");
+        advance(FLIGHT_SETTLE_S / 2.0);
+        assert_eq!(
+            cascade_bridge(&r, 20, TAKEN),
+            (false, false),
+            "the next in the span is not told at its reach, its frame predicting past it left out, \
+             and the run told once there is room"
+        );
+    }
+
+    /// The span holds only inside a cascade and only for `FLIGHT_SETTLE_S`: once a run ends on a
+    /// frame predicting past it, or the span has passed, the frame predicting past a run goes
+    /// past the room again.
+    #[tokio::test]
+    async fn a_force_goes_again_once_a_run_ends_past_it_or_the_settle_span_has_passed() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        assert_eq!(cascade_bridge(&r, 5, TAKEN), (true, true));
+        assert_eq!(
+            cascade_bridge(&r, 20, TAKEN),
+            (false, false),
+            "held in the span"
+        );
+        r.relay.offer_paced(delta(28, 19), ROOMY);
+        assert!(
+            r.ids() == vec![28] && r.relay.lost_first().is_none(),
+            "a frame predicting past the run with room ends it, and the cascade"
+        );
+        r.hand(1);
+        r.drained();
+        assert!(
+            bridge(&r, 40, TAKEN),
+            "the next run, its key frame not answering one, has its frame forced in the span"
+        );
+        assert_eq!(
+            cascade_bridge(&r, 60, TAKEN),
+            (false, false),
+            "a cascade again within the span of the last force in one"
+        );
+        r.relay.offer_paced(delta(68, 59), ROOMY);
+        r.hand(1);
+        r.drained();
+        advance(FLIGHT_SETTLE_S);
+        assert_eq!(
+            cascade_bridge(&r, 80, TAKEN),
+            (true, true),
+            "past the span the frame predicting past a run in the cascade goes"
+        );
+    }
+
+    /// Room for a frame behind a key frame still in flight.
+    const ROOM_BEHIND_KEY: BulkPacing = BulkPacing {
+        key_out: true,
+        empty: false,
+        ..ROOMY
+    };
+    /// Room, the key frame counted, a frame written behind it still in flight.
+    const ROOM_BEHIND: BulkPacing = BulkPacing {
+        empty: false,
+        ..ROOMY
+    };
+
+    /// A run from `first` of `len` frames left out for want of room, after the key frame at
+    /// `first - 2` and a delta sent behind it; that key frame answered a run before it, from
+    /// `first - 3`, where `answered`.
+    fn run_behind(r: &Rig, first: u16, answered: bool, len: u16) {
+        if answered {
+            assert!(!r.relay.offer_paced(delta(first - 3, first - 4), HELD));
+        }
+        r.relay.offer(key(first - 2));
+        r.hand(1);
+        r.drained();
+        r.relay.offer_paced(delta(first - 1, first - 2), ROOMY);
+        r.hand(1);
+        r.drained();
+        for n in first..first + len {
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        assert_eq!(r.relay.lost_first(), Some(first));
+    }
+
+    /// The references of the mock's deep encoder (`Server::shallow`): x264's at 1920x1080.
+    const REFERENCES: u32 = 8;
+
+    /// In a cascade, a run whose frame before it the encoder no longer holds is answered with
+    /// a key frame whenever it is told: with room behind a key frame in flight it is told only
+    /// once nothing is in flight, so the key frame answering it goes out alone. An encoder that
+    /// keeps one reference holds no frame before any run; a deep one, none before a run of
+    /// `REFERENCES` told as it codes the frame after it.
+    #[tokio::test]
+    async fn a_cascades_run_the_encoder_cannot_predict_past_is_told_once_nothing_is_in_flight() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.server.shallow.store(true, Ordering::Relaxed);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        run_behind(&r, 5, true, 3);
+        assert!(!r.relay.offer_paced(delta(8, 7), ROOM_BEHIND_KEY));
+        assert!(
+            r.server.reports().is_empty(),
+            "room behind the key frame in flight: not told"
+        );
+        r.relay.offer_paced(delta(9, 8), ROOM_BEHIND);
+        assert!(
+            r.server.reports().is_empty(),
+            "the key frame counted, a frame behind it still in flight: not yet"
+        );
+        r.relay.offer_paced(delta(10, 9), ROOMY);
+        assert_eq!(
+            r.server.reports(),
+            vec![(5, false)],
+            "nothing in flight: told, past its reach"
+        );
+        assert!(r.ids().is_empty(), "with nothing sent behind the tell");
+        r.relay.offer(key(11));
+        assert_eq!(
+            (r.ids(), r.relay.lost_first()),
+            (vec![11], None),
+            "the key frame answering it goes out alone"
+        );
+        r.hand(1);
+        r.drained();
+
+        // The deep encoder: the frame forced past the run at 25 keeps the next run in the
+        // cascade from an early tell (`cascade_holds`), so it grows to `REFERENCES` with the
+        // frame offered with room.
+        r.server.shallow.store(false, Ordering::Relaxed);
+        assert_eq!(cascade_bridge(&r, 25, TAKEN), (true, true));
+        let told = r.server.reports().len();
+        run_behind(&r, 40, true, REFERENCES as u16 - 1);
+        r.relay.offer_paced(delta(47, 46), ROOM_BEHIND_KEY);
+        assert_eq!(
+            r.server.reports().len(),
+            told,
+            "a run of REFERENCES behind the key frame: not told"
+        );
+        r.relay.offer_paced(delta(48, 47), ROOMY);
+        assert_eq!(r.server.reports()[told..], [(40, false)]);
+        r.relay.offer(key(49));
+        assert_eq!(r.ids(), vec![49], "its key frame goes out alone");
+    }
+
+    /// A cascade's run waits for nothing to be in flight no longer than its recovery window,
+    /// as the page's decode gate does: a page that stops counting keeps the flight full, and
+    /// the run is told then, its key frame written behind what is in flight.
+    #[tokio::test]
+    async fn a_cascades_run_waits_for_an_empty_flight_no_longer_than_its_recovery_window() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.server.shallow.store(true, Ordering::Relaxed);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        run_behind(&r, 5, true, 3);
+        r.relay.offer_paced(delta(8, 7), ROOM_BEHIND_KEY);
+        let step = VIDEO_RELAY_LOST_RECOVERY_SECONDS / 4.0;
+        for id in 9..12 {
+            advance(step);
+            r.relay.offer_paced(delta(id, id - 1), ROOM_BEHIND);
+        }
+        assert!(
+            r.server.reports().is_empty(),
+            "within its recovery window, the page counting nothing: still waiting"
+        );
+        advance(2.0 * step);
+        assert!(!r.relay.offer_paced(delta(12, 11), ROOM_BEHIND));
+        assert_eq!(
+            r.server.reports(),
+            vec![(5, false)],
+            "past it: told, the flight still full"
+        );
+    }
+
+    /// Room on a path no longer paced.
+    const UNPACED: BulkPacing = BulkPacing {
+        paced: false,
+        ..ROOMY
+    };
+
+    /// A run left out on the paced path that waits for nothing to be in flight on an encoder
+    /// keeping one reference is told as that path's though the path lapsed during the wait:
+    /// the encoder takes its own depth at the tell.
+    #[tokio::test]
+    async fn a_run_waiting_alone_is_told_as_the_paced_paths_after_the_path_lapsed() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.server.shallow.store(true, Ordering::Relaxed);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        run_behind(&r, 5, true, 3);
+        assert!(!r.relay.offer_paced(delta(8, 7), ROOM_BEHIND_KEY));
+        assert!(r.server.reports().is_empty(), "waits for nothing in flight");
+        r.relay.offer_paced(delta(9, 8), UNPACED);
+        assert_eq!(
+            r.server.reports(),
+            vec![(5, true)],
+            "told as the path lapsed"
+        );
+        assert_eq!(
+            *r.server.paced_reports.lock(),
+            vec![5],
+            "as the paced path's, so the encoder deepens"
+        );
+    }
+
+    /// The run the gate opens on the owner's paced path is that path's: told at the lift
+    /// after the path lapsed during the gate, the encoder takes its own depth. A run left
+    /// out on a path not paced, after a paced run ended, is not.
+    #[tokio::test]
+    async fn the_gates_run_on_a_paced_path_is_told_as_that_paths_at_the_lift() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        for n in 2..=3 {
+            r.relay.offer(delta(n, n - 1));
+        }
+        r.hand(3);
+        r.drained();
+        for n in 4..=5 {
+            r.relay.offer(delta(n, n - 1));
+        }
+        r.relay.flush_for_gate_paced(true, Some(delta(6, 5)), true);
+        for n in 7..=8 {
+            r.relay
+                .flush_for_gate_paced(true, Some(delta(n, n - 1)), false);
+        }
+        assert_eq!(r.relay.lost_first(), Some(4));
+        assert!(r.relay.ungate(true));
+        r.relay.offer(delta(9, 8));
+        assert_eq!(r.server.reports(), vec![(4, false)], "told at the lift");
+        assert_eq!(
+            *r.server.paced_reports.lock(),
+            vec![4],
+            "as the paced path's it was left on"
+        );
+        r.relay.offer(anchor(10, 1));
+        assert_eq!(r.relay.lost_first(), None, "predicted past");
+        r.hand(1);
+        r.drained();
+
+        r.relay
+            .flush_for_gate_paced(true, Some(delta(11, 10)), false);
+        assert!(r.relay.ungate(true));
+        r.relay.offer(delta(12, 11));
+        assert_eq!(
+            r.server.reports().iter().map(|r| r.0).collect::<Vec<_>>(),
+            vec![4, 11]
+        );
+        assert_eq!(
+            *r.server.paced_reports.lock(),
+            vec![4],
+            "a run left on a path not paced is not that path's"
+        );
+    }
+
+    /// A run the deep encoder still predicts past is told with room as ever, a key frame in
+    /// flight or not, within its reach or past it: its answer predicts past it, not a key frame
+    /// to keep alone.
+    #[tokio::test]
+    async fn a_cascades_run_the_encoder_predicts_past_is_told_with_room_behind_a_key_frame() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        run_behind(&r, 5, true, 3);
+        r.relay.offer_paced(delta(8, 7), ROOM_BEHIND_KEY);
+        assert_eq!(r.server.reports(), vec![(5, true)], "told at once");
+        r.relay.offer_paced(delta(9, 4), ROOMY);
+        r.hand(1);
+        r.drained();
+        assert_eq!(r.relay.lost_first(), None);
+
+        assert_eq!(cascade_bridge(&r, 25, TAKEN), (true, true));
+        let told = r.server.reports().len();
+        run_behind(&r, 40, true, REFERENCES as u16 - 2);
+        r.relay.offer_paced(delta(46, 45), ROOM_BEHIND_KEY);
+        assert_eq!(
+            r.server.reports()[told..],
+            [(40, false)],
+            "a run of REFERENCES - 1, past its reach: told at once"
+        );
+    }
+
+    /// Outside a cascade a run is told with room behind a key frame as before, whatever its
+    /// length.
+    #[tokio::test]
+    async fn outside_a_cascade_a_run_is_told_with_room_behind_a_key_frame() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.server.shallow.store(true, Ordering::Relaxed);
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        run_behind(&r, 5, false, 3);
+        r.relay.offer_paced(delta(8, 7), ROOM_BEHIND_KEY);
+        assert_eq!(r.server.reports(), vec![(5, true)]);
+        r.relay.offer_paced(delta(9, 3), ROOMY);
+        r.hand(1);
+        r.drained();
+        run_behind(&r, 20, false, VIDEO_RELAY_REACH_FRAMES as u16 + 2);
+        r.relay.offer_paced(delta(27, 26), ROOM_BEHIND_KEY);
+        assert_eq!(
+            r.server.reports(),
+            vec![(5, true), (20, false)],
+            "past its reach, told at once"
+        );
+    }
+
+    /// The frame predicting past a run told at its reach goes past the room where the writer
+    /// sends it behind what is in flight and its own crossing is shorter than a run takes to
+    /// reach its reach; a larger one is left out. Where the writer sends a frame with no rate
+    /// read off the path, nothing in flight holds it back, and it goes.
+    #[tokio::test]
+    async fn a_frame_predicting_past_a_run_goes_past_the_room_unless_it_is_known_not_to_cross_in_time()
+     {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        let reach = VIDEO_RELAY_REACH_FRAMES as u16;
+        let crossing = |frames: f64| BulkPacing {
+            crossing: Some(frames / 60.0),
+            ..HELD
+        };
+        assert!(
+            bridge(&r, 3, crossing(2.0)),
+            "a frame crossing in two frame intervals goes, the path full ahead of it"
+        );
+        assert!(
+            !bridge(&r, 20, crossing(f64::from(reach))),
+            "one crossing in as long as the run behind it takes to reach its reach: left out"
+        );
+        let unrated = BulkPacing {
+            crossing: None,
+            ..HELD
+        };
+        assert!(
+            bridge(&r, 40, unrated),
+            "a frame the writer sends on a path no stamp gave a rate for goes, a key frame not the newest in flight"
+        );
+    }
+
+    /// A frame the writer would keep until what is in flight is counted, behind a key frame
+    /// the path does not hold on time, is left out however small: it would go only once the
+    /// page counted the key frame, alone, the run behind it past its reach by then. So is one
+    /// behind a key frame on a path no stamp has given a rate yet.
+    #[tokio::test]
+    async fn a_force_the_writer_would_hold_behind_a_key_frame_is_declined() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        let held_back = BulkPacing {
+            crossing: Some(2.0 / 60.0),
+            takes: false,
+            ..HELD
+        };
+        assert!(
+            !bridge(&r, 3, held_back),
+            "behind a key frame the writer keeps it: left out"
+        );
+        let unrated = BulkPacing {
+            crossing: None,
+            takes: false,
+            ..HELD
+        };
+        assert!(
+            !bridge(&r, 20, unrated),
+            "a key frame in flight and no rate: left out"
+        );
+        assert!(
+            bridge(
+                &r,
+                40,
+                BulkPacing {
+                    takes: true,
+                    ..held_back
+                }
+            ),
+            "and the same frame goes where the writer sends it behind what is in flight"
+        );
+    }
+
+    /// A run on the owner's paced path that reaches its reach with no room is told while the
+    /// encoder still holds the frame before it, and the frame predicting past it goes whatever
+    /// the room. The next run is told so only once the page counted that frame: one that
+    /// reaches its reach before, and so passes it, waits for room as any other.
+    #[tokio::test]
+    async fn a_paced_owners_run_is_told_at_its_reach_and_one_frame_past_it_goes() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        let reach = VIDEO_RELAY_REACH_FRAMES as u16;
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        r.relay.offer_paced(delta(2, 1), ROOMY);
+        r.hand(1);
+        r.drained();
+        for n in 3..2 + reach {
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        assert!(r.server.reports().is_empty(), "a short run waits for room");
+        r.relay.offer_paced(delta(2 + reach, 1 + reach), HELD);
+        assert_eq!(
+            (r.server.reports(), r.server.paced_reports.lock().clone()),
+            (vec![(3, true)], vec![3]),
+            "at its reach it is told with no room"
+        );
+        let past = 3 + reach;
+        let asked = r.relay.offer_paced(delta(past, 2), HELD);
+        assert!(
+            !asked && r.ids() == vec![past] && r.relay.lost_first().is_none(),
+            "and the frame predicting past it goes whatever the room: {:?}",
+            r.ids()
+        );
+        r.hand(1);
+        r.drained();
+
+        let first = past + 1;
+        for n in first..first + reach - 1 {
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        let uncounted = BulkPacing {
+            counted: Some(past - 1),
+            ..HELD
+        };
+        r.relay
+            .offer_paced(delta(first + reach - 1, first + reach - 2), uncounted);
+        assert_eq!(
+            r.server.reports().len(),
+            1,
+            "the next run is not told at its reach while that frame is on its way"
+        );
+        let counted = BulkPacing {
+            counted: Some(past),
+            ..HELD
+        };
+        r.relay
+            .offer_paced(delta(first + reach, first + reach - 1), counted);
+        assert_eq!(
+            r.server.reports().len(),
+            1,
+            "nor past its reach once the page counted it"
+        );
+        let roomy = BulkPacing {
+            counted: Some(past),
+            ..ROOMY
+        };
+        r.relay
+            .offer_paced(delta(first + reach + 1, first + reach), roomy);
+        assert_eq!(
+            r.server.reports().last(),
+            Some(&(first, false)),
+            "it is told once there is room"
+        );
+        // The frame a `frame_num` wrap falls on goes too, room or not, and the next run
+        // starts past it.
+        let after = first + reach + 3;
+        r.relay.offer_paced(delta(after - 1, past), roomy);
+        r.relay.offer_paced(delta(after, after - 1), roomy);
+        assert_eq!(r.ids(), vec![after - 1, after]);
+        r.hand(2);
+        r.drained();
+
+        for n in after + 1..after + 1 + reach {
+            r.relay.offer_paced(delta(n, n - 1), counted);
+        }
+        assert_eq!(
+            r.server.reports().last(),
+            Some(&(after + 1, true)),
+            "a run that reaches its reach once that frame crossed is told with no room"
+        );
+        r.relay
+            .offer_paced(delta(after + 1 + reach, after), counted);
+        assert_eq!(r.ids(), vec![after + 1 + reach]);
+        assert!(
+            !r.server.runs().contains(&RunEvent::TimedOut),
+            "{:?}",
+            r.server.runs()
+        );
+    }
+
+    /// The frame sent whatever the room holds the next such frame back only until the page
+    /// counted it, however far the stream runs on after: frame ids wrap.
+    #[tokio::test]
+    async fn a_counted_frame_past_a_run_holds_no_later_run_back() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        let reach = VIDEO_RELAY_REACH_FRAMES as u16;
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        r.relay.offer_paced(delta(2, 1), ROOMY);
+        r.hand(1);
+        r.drained();
+        for n in 3..3 + reach {
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        let past = 3 + reach;
+        r.relay.offer_paced(delta(past, 2), HELD);
+        assert_eq!(r.ids(), vec![past]);
+        r.hand(1);
+        r.drained();
+        let counted = BulkPacing {
+            counted: Some(past),
+            ..ROOMY
+        };
+        r.relay.offer_paced(delta(past + 1, past), counted);
+        r.hand(1);
+        r.drained();
+
+        let far = past + 0x8000 + 2;
+        r.relay.offer(key(far));
+        r.hand(1);
+        r.drained();
+        let since = BulkPacing {
+            counted: Some(far),
+            ..HELD
+        };
+        for n in far + 1..far + 1 + reach {
+            r.relay.offer_paced(delta(n, n - 1), since);
+        }
+        assert_eq!(
+            r.server.reports().last(),
+            Some(&(far + 1, true)),
+            "half the frame ids on, a run is told at its reach: {:?}",
+            r.server.reports()
+        );
+    }
+
+    /// Where the display's encoder keeps one reference, a run on the owner's paced path waits
+    /// for room past its reach: the key frame that answers it would wait as its frames did.
+    #[tokio::test]
+    async fn a_paced_owners_run_waits_for_room_where_its_encoder_keeps_one_reference() {
+        reset_clock();
+        let r = rig(true, true, 100_000, None);
+        r.server.shallow.store(true, Ordering::Relaxed);
+        let reach = VIDEO_RELAY_REACH_FRAMES as u16;
+        r.relay.offer(key(1));
+        r.hand(1);
+        r.drained();
+        r.relay.offer_paced(delta(2, 1), ROOMY);
+        r.hand(1);
+        r.drained();
+        for n in 3..3 + 2 * reach {
+            r.relay.offer_paced(delta(n, n - 1), HELD);
+        }
+        assert!(r.server.reports().is_empty(), "{:?}", r.server.reports());
+        r.relay
+            .offer_paced(delta(3 + 2 * reach, 2 + 2 * reach), ROOMY);
+        assert_eq!(r.server.reports(), vec![(3, false)], "until there is room");
+    }
+
     #[tokio::test]
     async fn a_frame_num_wrap_makes_no_room_on_the_paced_owners_path() {
         reset_clock();
@@ -1850,19 +2775,20 @@ mod tests {
         r.relay.offer_paced(delta(2, 1), ROOMY);
         // The run passes the frame a `frame_num` wrap can fall on, which goes to a page
         // whatever its room where it can go at all: here it predicts from a frame left out.
+        // The encoder, which answers nothing in this rig, was told of the run at its reach.
         for n in 3..(WRAP as u16 + 4) {
             r.relay.offer_paced(delta(n, n - 1), HELD);
         }
         assert!(
-            r.ids() == vec![2] && r.server.reports().is_empty(),
-            "nothing is asked of the encoder for it: {:?}",
+            r.ids() == vec![2] && r.server.reports() == vec![(3, true)],
+            "nothing more is asked of the encoder for it: {:?}",
             r.server.reports()
         );
         r.hand(1);
         r.drained();
         r.relay
             .offer_paced(delta(WRAP as u16 + 4, WRAP as u16 + 3), ROOMY);
-        assert_eq!(r.server.reports().len(), 1, "until the path has room");
+        assert_eq!(r.server.reports().len(), 1, "nor once the path has room");
     }
 
     #[tokio::test]
