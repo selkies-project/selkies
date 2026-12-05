@@ -5,10 +5,10 @@
  */
 
 /*
- * Early-call check for the input interposer, run under its preload.
+ * Early-call check for the input and V4L2 interposers, run under one's preload.
  *
  * Built twice: with -DEARLY_CALLS_LIB as a shared library whose constructor
- * makes the calls the interposer hooks (an eventfd added to epoll, ioctl, open,
+ * makes the calls the interposers hook (an eventfd added to epoll, ioctl, open,
  * read, openat, and close), and without it as the program linked to that
  * library. The loader runs a preloaded library's constructor after those of
  * the program's own libraries, so the calls reach the interposer before its
