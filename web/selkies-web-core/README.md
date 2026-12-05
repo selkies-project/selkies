@@ -35,7 +35,7 @@ The worker paths are on by default and can be disabled with `?offscreen_worker=f
 
 The H.264 decoder is configured from the profile/level parsed from the stream's actual SPS (on Chromium) rather than a heuristic guess. The client can also ask the server for a fresh keyframe (`REQUEST_KEYFRAME`), e.g. after its decoder is recreated. The server-rendered cursor is automatically restored after a tab is backgrounded and woken (both WebSocket and WebRTC modes).
 
-Held keys are protected against loss: the client heartbeats each held key so the server can auto-release any key whose key-up was dropped, preventing stuck keys after network congestion or a tab switch.
+Held keys are protected against loss: the client heartbeats each held key so the server can auto-release any key whose key-up was dropped, preventing stuck keys after network congestion or a tab switch. A shortcut's key whose key-up the OS or a window manager swallowed (Alt+S, a desktop shortcut) is released once its modifiers are up and the autorepeat a held key keeps giving does not come; a key held across a modifier tap (walking on W across a crouch on Control) keeps repeating, and stays held.
 
 ---
 

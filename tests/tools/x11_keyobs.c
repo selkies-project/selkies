@@ -12,7 +12,9 @@
  *   x11_keyobs DISPLAY
  *
  * Prints {"kind": "ready"} once the window has the focus, then one line per
- * key event: {"press": true|false, "keycode": N, "group": G, "keysym": N}.
+ * key event: {"press": true|false, "keycode": N, "group": G, "keysym": N,
+ * "time": T}, T the server's millisecond timestamp, which an autorepeat's
+ * KeyRelease shares with the KeyPress after it.
  * A line "sync" on standard input has the server deliver every event it
  * holds first, answered by {"kind": "synced"} after them; the end of
  * standard input ends the program. Built and run by tests/lib/keys.ts.
@@ -43,9 +45,9 @@ static void drain(Display *dpy)
         KeySym ks = 0;
         char buf[16];
         XLookupString(&ev.xkey, buf, sizeof buf, &ks, NULL);
-        printf("{\"press\": %s, \"keycode\": %u, \"group\": %u, \"keysym\": %lu}\n",
+        printf("{\"press\": %s, \"keycode\": %u, \"group\": %u, \"keysym\": %lu, \"time\": %lu}\n",
                ev.type == KeyPress ? "true" : "false", ev.xkey.keycode,
-               (ev.xkey.state >> GROUP_SHIFT) & 3, (unsigned long)ks);
+               (ev.xkey.state >> GROUP_SHIFT) & 3, (unsigned long)ks, (unsigned long)ev.xkey.time);
     }
     fflush(stdout);
 }

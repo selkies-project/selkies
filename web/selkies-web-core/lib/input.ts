@@ -30,7 +30,9 @@
  * and `KeyboardUtil`, and what is held server-side is tracked per physical
  * code so a keyup releases what its keydown pressed. While anything is held a
  * `kh` heartbeat repeats the held keysyms so the server can release keys whose
- * keyup was lost, and modifiers a trusted event reports up are healed. IME
+ * keyup was lost, and modifiers a trusted event reports up are healed. A
+ * shortcut's key whose keyup the OS swallowed is let go once its modifiers
+ * are up and the autorepeat a held key would give is overdue. IME
  * composition streams the preedit as momentary presses diffed per codepoint;
  * a shortcut chord pressed mid-composition is held until the commit lands so
  * it applies after the text. A soft keyboard types into the off-screen assist
@@ -161,6 +163,37 @@ interface PendingChord {
     shift: boolean;
     /** When the chord arrived (`performance.now()`). */
     at: number;
+}
+
+/**
+ * The last key pressed, autorepeats aside (`Input._newestKey`): the one key
+ * the OS autorepeats.
+ */
+interface NewestKey {
+    /** Physical `event.code`. */
+    code: string;
+    /** When it went down (`event.timeStamp`). */
+    down: number;
+    /** Whether a trusted event pressed it; a press the page constructed never autorepeats. */
+    trusted: boolean;
+    /** When it last autorepeated, or null before its first autorepeat. */
+    repeat: number | null;
+    /** The shortcut modifiers (any but Shift) held server-side when it went down, while it is held as their chord key; else null. */
+    owners: Set<string> | null;
+    /** Armed while those modifiers are up and no autorepeat has yet shown the key still held (`Input._doubtChordKey`). */
+    doubt: ReturnType<typeof setTimeout> | null;
+}
+
+/** The OS autorepeat a session has shown (`Input._keyRepeat`), in milliseconds. */
+interface KeyRepeat {
+    /** Whether a writing-system key (`WRITING_KEY_CODE`) autorepeated with no Control, Alt or Meta held. */
+    writing: boolean;
+    /** Whether any other key autorepeated with no Control, Alt or Meta held. */
+    other: boolean;
+    /** The longest first-repeat delay measured, or null before one. */
+    delay: number | null;
+    /** The longest gap between two autorepeats measured, or null before one. */
+    interval: number | null;
 }
 
 /** A finger on the screen in touch mode (`Input._activeTouches`). */
@@ -415,6 +448,32 @@ const FLICK_INTERVAL_MIN_MS = 16;
  * the caret, so they land under the remote text field clicked into.
  */
 const COMPOSITION_LINE_PX = 24;
+
+/**
+ * Slack, in milliseconds, past the time a held key's next autorepeat is due
+ * before a chord key that gave none is let go (`Input._doubtChordKey`).
+ */
+const KEY_REPEAT_SLACK_MS = 50;
+
+/**
+ * The first-repeat delay assumed before the session has measured one, in
+ * milliseconds: the longest Windows offers. Erring long keeps a held key held.
+ */
+const KEY_REPEAT_DELAY_FALLBACK_MS = 1000;
+
+/**
+ * Longest first-repeat delay or autorepeat interval taken as a measurement,
+ * in milliseconds: the longest any OS offers. A longer gap is a stall, not
+ * the OS's timing.
+ */
+const KEY_REPEAT_SAMPLE_MAX_MS = 2000;
+
+/**
+ * The writing-system keys of the UI Events code set: letters, digits and
+ * punctuation. An OS can withhold autorepeat from these alone, as macOS's
+ * press-and-hold accent menu does while every other key repeats.
+ */
+const WRITING_KEY_CODE = /^(Key[A-Z]|Digit[0-9]|Backquote|Backslash|BracketLeft|BracketRight|Comma|Equal|IntlBackslash|IntlRo|IntlYen|Minus|Period|Quote|Semicolon|Slash)$/;
 
 /**
  * How long trackpad mode waits for the server's first pointer echo before it
@@ -1934,8 +1993,8 @@ export class Input {
     _momentaryChordMods!: Set<number>;
     _momentaryChordModsTimer!: ReturnType<typeof setTimeout> | null;
     _chordKeySent!: boolean;
-    /** Chord-pressed non-modifier key codes mapped to the shortcut-modifier codes held when they went down, so only releasing that chord's modifier cleans it up. */
-    _chordKeyCodes!: Map<string, Set<string>>;
+    _newestKey!: NewestKey | null;
+    _keyRepeat!: KeyRepeat;
     _lastTextInputCommit!: { data: string; at: number } | null;
     keyboardInputAssist!: HTMLInputElement | null;
     _assistTyped!: string;
@@ -2153,8 +2212,10 @@ export class Input {
         this._momentaryChordModsTimer = null;
         /** Whether the last keydown sent a key under a chord modifier, so the text echo that may follow it is a duplicate (`_chordEchoPending`). */
         this._chordKeySent = false;
-        /** Chord-pressed non-modifier key codes mapped to the shortcut-modifier codes held when they went down, so only releasing that chord's modifier cleans it up. */
-        this._chordKeyCodes = new Map();
+        /** The last key pressed, autorepeats aside, and whether it is held as a chord key (`_noteKeyPress`). */
+        this._newestKey = null;
+        /** The OS autorepeat this session has shown, which tells a chord key still held from one whose keyup was lost (`_doubtChordKey`). */
+        this._keyRepeat = { writing: false, other: false, delay: null, interval: null };
         /** Last textInput commit, so a compositionend carrying the same text right after stays clear-only (Blink chains both). */
         this._lastTextInputCommit = null;
         this.keyboardInputAssist = elementByTag('keyboard-input-assist', 'input');
@@ -2460,7 +2521,7 @@ export class Input {
             }
             finalKeysymToSend = this._keyDownList[code];
             delete this._keyDownList[code];
-            this._chordKeyCodes.delete(code);
+            if (this._newestKey?.code === code) this._trustChordKey(this._newestKey);
         }
         
         this.send((down ? "kd," : "ku,") + finalKeysymToSend);
@@ -2504,17 +2565,65 @@ export class Input {
         this.send("ku," + keysym);
     }
 
-    /** Records that a non-modifier key went out under a held or momentary chord modifier, for `_chordEchoPending`, and tracks held chord codes for lost-keyup cleanup. */
+    /**
+     * Records that a non-modifier key went out under a held or momentary
+     * chord modifier, for `_chordEchoPending`. Held under shortcut modifiers
+     * held server-side, the newest key keeps them as its owners, whose
+     * release `_doubtChordKey` follows.
+     * @param keysym
+     * @param code Physical `event.code` of a key held in `_keyDownList`.
+     */
     _noteChordKey(keysym: number, code?: string): void {
-        if (_isChordModifierKeysym(keysym) || !this._chordModifierHeld()) return;
+        if (_isChordModifierKeysym(keysym)) return;
+        const newest = this._newestKey;
+        if (newest && newest.code === code) newest.owners = null;
+        if (!this._chordModifierHeld()) return;
         this._chordKeySent = true;
-        if (!code || !(code in this._keyDownList)) return;
+        if (!newest || !newest.trusted || newest.code !== code || !(code in this._keyDownList)) return;
         const owners = new Set<string>();
         for (const modCode in this._keyDownList) {
             const modState = MODIFIER_STATE_BY_CODE[modCode];
             if (modState && modState !== 'Shift') owners.add(modCode);
         }
-        if (owners.size > 0) this._chordKeyCodes.set(code, owners);
+        if (owners.size > 0) newest.owners = owners;
+    }
+
+    /**
+     * Follows the OS autorepeat through a keydown, before anything handles
+     * it. A press makes its key the newest, the one key the OS autorepeats
+     * when a trusted event pressed it, and ends any doubt over the key before
+     * it, whose autorepeat it took over, modifiers included (Windows
+     * autorepeats a modifier pressed last). A trusted autorepeat with no
+     * Control, Alt or Meta held shows the OS repeats keys of its kind, and a
+     * trusted newest key's first autorepeat and the gaps between the next
+     * measure the delay and the interval (`_keyRepeat`); a gap longer than
+     * any OS offers is a stall and measures nothing.
+     * @param event
+     */
+    _noteKeyPress(event: KeyboardEvent): void {
+        const code = KeyboardUtil.getKeyCode(event);
+        // On performance.now()'s clock, which the doubt's timer is set by.
+        const now = performance.now();
+        const at = event.timeStamp > 0 && event.timeStamp <= now ? event.timeStamp : now;
+        const newest = this._newestKey;
+        if (!event.repeat) {
+            if (newest) this._trustChordKey(newest);
+            this._newestKey = { code, down: at, trusted: event.isTrusted === true, repeat: null, owners: null, doubt: null };
+            return;
+        }
+        if (!event.isTrusted) return;
+        if (!event.ctrlKey && !event.altKey && !event.metaKey) {
+            if (WRITING_KEY_CODE.test(code)) this._keyRepeat.writing = true;
+            else this._keyRepeat.other = true;
+        }
+        if (!newest || !newest.trusted || newest.code !== code) return;
+        const gap = at - (newest.repeat ?? newest.down);
+        if (gap > 0 && gap <= KEY_REPEAT_SAMPLE_MAX_MS) {
+            const repeat = this._keyRepeat;
+            if (newest.repeat === null) repeat.delay = Math.max(repeat.delay ?? 0, gap);
+            else repeat.interval = Math.max(repeat.interval ?? 0, gap);
+        }
+        newest.repeat = at;
     }
 
     /**
@@ -2633,7 +2742,7 @@ export class Input {
         this._sendKeyEvent(this._keyDownList[code], code, false);
         const modState = MODIFIER_STATE_BY_CODE[code];
         if (browser.isMac() && modState === 'Meta') this._releaseUnderCommand();
-        else if (modState && modState !== 'Shift') this._releaseStuckChordKeys();
+        else if (modState && modState !== 'Shift') this._doubtChordKey();
     }
 
     /**
@@ -2651,38 +2760,73 @@ export class Input {
     }
 
     /**
-     * Releases non-modifier keys that were pressed as shortcuts whose keyups
-     * the OS or browser can swallow (Alt+key on Windows/Linux, a WM-intercepted
-     * shortcut, a menu activation). A chord key is released only when no
-     * shortcut modifier it was pressed with is still held, so a chord on a
-     * different held modifier is spared; a physically held letter whose chord
-     * modifier was released may be released early.
+     * Doubts the newest key once the shortcut modifiers it went down under
+     * are all up. The OS or browser can swallow the keyup of a shortcut's key
+     * (Alt+key on Windows and Linux, a window manager's shortcut, a menu
+     * activation), which leaves the key held and the server repeating it; yet
+     * a game holds a movement key across a modifier tap (crouch + W), which
+     * has to stay held. A key still held keeps autorepeating, being the
+     * newest, so it is let go only once its next autorepeat is overdue: past
+     * the later of two intervals after the modifiers went up and an interval
+     * after its first autorepeat was due, plus `KEY_REPEAT_SLACK_MS`, by the
+     * session's measured timing (`_noteKeyPress`). It stays in the heartbeat
+     * until then, since the server lets go of a key whose heartbeat stops and
+     * presses it again only once the heartbeat is back, which a held key
+     * would feel as a stutter; a key whose keyup was lost is repeated by the
+     * server until then, once its server-side repeat delay has passed.
      *
-     * In gaming mode this cleanup is skipped: holding a movement key across a
-     * modifier tap (e.g. crouch + W) must not release the movement key.
+     * Where that call cannot be made nothing is doubted, and the key stays
+     * held until its own keyup: in gaming mode, before the session has shown
+     * a key of its kind autorepeating (`WRITING_KEY_CODE`), for a key the
+     * page pressed with a constructed event, and for a key another press
+     * followed, whose autorepeat that press took over (`_noteKeyPress` ends
+     * the doubt then too). A timer the page ran more than an interval late
+     * waits one interval more for an autorepeat queued behind it.
      */
-    _releaseStuckChordKeys(): void {
-        if (this.gamingMode) return;
-        for (const [code, owners] of Array.from(this._chordKeyCodes)) {
-            if (!(code in this._keyDownList)) {
-                this._chordKeyCodes.delete(code);
-                continue;
-            }
-            if (MODIFIER_STATE_BY_CODE[code]) continue;
-            let ownerHeld = false;
-            for (const owner of owners) {
-                if (owner in this._keyDownList) { ownerHeld = true; break; }
-            }
-            if (ownerHeld) continue;
-            console.log(`Input: Force-releasing stuck chord key: ${code}`);
-            this._sendKeyEvent(this._keyDownList[code], code, false);
+    _doubtChordKey(): void {
+        const newest = this._newestKey;
+        if (this.gamingMode || !newest || !newest.owners || newest.doubt !== null ||
+            !(newest.code in this._keyDownList)) return;
+        if (!(WRITING_KEY_CODE.test(newest.code) ? this._keyRepeat.writing : this._keyRepeat.other)) return;
+        for (const owner of newest.owners) {
+            if (owner in this._keyDownList) return;
         }
+        const delay = this._keyRepeat.delay ?? KEY_REPEAT_DELAY_FALLBACK_MS;
+        const interval = this._keyRepeat.interval ?? delay;
+        const now = performance.now();
+        const due = Math.max(now + 2 * interval, newest.down + delay + interval) + KEY_REPEAT_SLACK_MS;
+        const release = (rearmed: boolean): void => {
+            newest.doubt = null;
+            if (this._newestKey !== newest || this.gamingMode || !(newest.code in this._keyDownList)) return;
+            // A timer the page ran late can come before an autorepeat queued in time.
+            if (!rearmed && performance.now() - due > interval) {
+                newest.doubt = setTimeout((): void => { release(true); }, interval + KEY_REPEAT_SLACK_MS);
+                return;
+            }
+            console.log(`Input: Releasing chord key ${newest.code}: its modifiers are up and it stopped repeating.`);
+            this._sendKeyEvent(this._keyDownList[newest.code], newest.code, false);
+        };
+        newest.doubt = setTimeout((): void => { release(false); }, due - now);
     }
 
     /**
-     * Releases every held key and stops the heartbeat. The armed Windows AltGr
-     * timer is canceled so it cannot synthesize a Control keydown after the
-     * reset, while the page is hidden or detached.
+     * Ends the doubt over a key, and its standing as a chord key: it was
+     * released, it autorepeated as a held key does, or another press took its
+     * autorepeat over.
+     * @param key
+     */
+    _trustChordKey(key: NewestKey): void {
+        if (key.doubt !== null) clearTimeout(key.doubt);
+        key.doubt = null;
+        key.owners = null;
+    }
+
+    /**
+     * Releases every held key, forgets the newest key with any doubt over it
+     * (`_doubtChordKey`), and stops the heartbeat; the autorepeat timing
+     * measured stays, being the OS's. The armed Windows AltGr timer is
+     * canceled so it cannot synthesize a Control keydown after the reset,
+     * while the page is hidden or detached.
      */
     resetKeyboard(): void {
         this._stopKeyHeartbeat();
@@ -2693,7 +2837,8 @@ export class Input {
         }
         this._keyDownList = {};
         this._altKeysymByCode.clear();
-        this._chordKeyCodes.clear();
+        if (this._newestKey) this._trustChordKey(this._newestKey);
+        this._newestKey = null;
     }
 
     /**
@@ -2776,12 +2921,14 @@ export class Input {
     }
 
     /**
-     * Keydown handler, in order: the dashboard hotkeys, the native-input
-     * class, modifier healing (`_releaseDesyncedModifiers`), CapsLock, repeat
-     * suppression, the IME path, keysym resolution with the Windows AltGr and
-     * macOS remaps, and the send, wrapped in any chord modifiers the server
-     * is not holding. A key pressed again while held, and not as a repeat,
-     * lost its keyup, and is released before it goes down again.
+     * Keydown handler, in order: the autorepeat bookkeeping
+     * (`_noteKeyPress`), the dashboard hotkeys, the native-input class,
+     * modifier healing (`_releaseDesyncedModifiers`), the doubt an autorepeat
+     * ends (`_doubtChordKey`), CapsLock, repeat suppression, the IME path,
+     * keysym resolution with the Windows AltGr and macOS remaps, and the
+     * send, wrapped in any chord modifiers the server is not holding. A key
+     * pressed again while held, and not as a repeat, lost its keyup, and is
+     * released before it goes down again.
      *
      * Hotkeys come before the native-input class, which exempts plain typing,
      * not the chords. CapsLock is swallowed: case is already resolved into
@@ -2814,6 +2961,7 @@ export class Input {
      * still streams to the remote desktop.
      */
     _handleKeyDown(event: KeyboardEvent): void {
+        this._noteKeyPress(event);
         if (this._escapeHatch(event)) {
             _stopEvent(event);
             return;
@@ -2836,6 +2984,10 @@ export class Input {
         this._chordKeySent = false;
         this._releaseDesyncedModifiers(event);
         const keycode = KeyboardUtil.getKeyCode(event);
+        // An autorepeat shows a doubted key held, even one the heal above just doubted.
+        if (event.repeat && this._newestKey?.code === keycode && this._newestKey.doubt !== null) {
+            this._trustChordKey(this._newestKey);
+        }
         if (keycode === 'CapsLock' && KeyboardUtil.getKey(event) === 'CapsLock') {
             _stopEvent(event);
             return;
@@ -3074,7 +3226,7 @@ export class Input {
         const keysym = this._keyDownList[code];
         this._sendKeyEvent(keysym, code, false);
         const modState = MODIFIER_STATE_BY_CODE[code];
-        if (modState && modState !== 'Shift') this._releaseStuckChordKeys();
+        if (modState && modState !== 'Shift') this._doubtChordKey();
 
         if (browser.isWindows() && ((code === 'ShiftLeft') || (code === 'ShiftRight'))) {
             if ('ShiftRight' in this._keyDownList) {
