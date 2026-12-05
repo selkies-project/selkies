@@ -40,8 +40,8 @@ Selkies' own desktop shell, over HTTPS behind a login whose password you set
   reads beneath the user's own configuration through `XDG_CONFIG_DIRS` and
   `XDG_DATA_DIRS`, while the applications keep the user's XDG homes. On the
   session's own bus the settings daemons it activates, dconf and xfconfd,
-  keep GSettings and XFCE's settings in the quarantine as well, starting from
-  the user's, so a GNOME, MATE, or XFCE session takes the theme and the
+  keep GSettings and XFCE's settings in the quarantine as well, read over
+  the user's own, so a GNOME, MATE, or XFCE session takes the theme and the
   density there; under `--host`, whose bus is the host's, they are left
   alone, as are the `gtk.css` accent and `lxqt.conf` everywhere, an LXQt
   session taking a density through the X resources. `full` moves

@@ -581,7 +581,8 @@ impl Session {
     /// home in the quarantine, `root`, through service files in the session's runtime
     /// directory, before the bus starts ([`crate::quarantine::write_daemon_services`]). The
     /// applications keep the user's own homes: these daemons alone write the stores the desktop
-    /// reads its theme and density from, so those stores become the session's.
+    /// reads its theme and density from, so those stores become the session's, read over the
+    /// user's own (xfconfd's through `sh`, [`crate::quarantine::UserBeneath`]).
     fn settings_services(&mut self, root: &Path) {
         let mut data_dirs: Vec<PathBuf> = self
             .env
@@ -599,11 +600,18 @@ impl Session {
             }
         }
         let env = which("env");
+        let sh = which("sh");
+        let config = crate::quarantine::user_config_home(&|name: &str| self.env.get(name).cloned());
+        let beneath = sh
+            .as_deref()
+            .zip(config.as_deref())
+            .map(|(sh, config)| crate::quarantine::UserBeneath { sh, config });
         match crate::quarantine::write_daemon_services(
             &self.runtime_dir,
             root,
             &data_dirs,
             env.as_deref(),
+            beneath.as_ref(),
         ) {
             Ok(daemons) if !daemons.is_empty() => {
                 self.settings = Some((root.to_path_buf(), daemons));
@@ -2447,6 +2455,14 @@ mod tests {
         assert!(
             services(&isolated.runtime_dir).is_file(),
             "xfconfd gets a home of its own"
+        );
+        let service = fs::read_to_string(services(&isolated.runtime_dir)).unwrap();
+        assert!(
+            service.contains(&format!(
+                " sh '{}' /usr/lib/xfconfd",
+                home.path().join(".config").display()
+            )),
+            "and reads the user's own channels beneath it: {service}"
         );
         isolated.settings_daemons();
         assert!(

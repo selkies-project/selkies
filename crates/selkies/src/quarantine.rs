@@ -32,7 +32,7 @@
 //!   ([`SETTINGS_DAEMONS`], [`write_daemon_services`], [`settings_env`]): they alone write the
 //!   stores the desktop's theme and density live in, so GSettings and XFCE's settings become
 //!   the session's, starting from the user's (dconf reads the user's database beneath its own,
-//!   xfconfd's channels are copied in the first time), and the theme and the density keep
+//!   xfconfd the user's channels beneath its own), and the theme and the density keep
 //!   going there. What would still land in the user's own configuration is not written: the
 //!   `gtk.css` import, which GTK reads from the configuration home alone, `lxqt.conf`, a file
 //!   every LXQt application reads there, and GSettings and xfconf where the daemons are the
@@ -112,6 +112,12 @@ const HOMES: &[(&str, &str, &str)] = &[
 /// takes a path in its variables.
 pub(crate) fn usable(dir: PathBuf) -> Option<PathBuf> {
     (dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir)).then_some(dir)
+}
+
+/// The user's own configuration home in the environment `get` reads: `XDG_CONFIG_HOME`, else
+/// `~/.config`.
+pub fn user_config_home(get: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    user_home_dir(get, "XDG_CONFIG_HOME", ".config")
 }
 
 /// The XDG home `var` names in the environment `get` reads, else its default under the home;
@@ -280,26 +286,65 @@ fn exec_word(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// The settings daemon that keeps XFCE's settings.
+const XFCONF: &str = "org.xfce.Xfconf";
+
+/// The script `sh` runs xfconfd through: the user's own configuration home, its first argument,
+/// leads the directories the bus hands xfconfd (`/etc/xdg` where it hands none), ahead of the
+/// system's and beneath the daemon's own home.
+const XFCONF_BENEATH: &str = r#"XDG_CONFIG_DIRS="$1:${XDG_CONFIG_DIRS:-/etc/xdg}"; export XDG_CONFIG_DIRS; shift; exec "$@""#;
+
+/// Where the user's own XFCE settings come from beneath the quarantine's: the user's
+/// configuration home, put ahead of xfconfd's configuration directories through `sh`.
+pub struct UserBeneath<'a> {
+    pub sh: &'a Path,
+    pub config: &'a Path,
+}
+
 /// The service file that activates `name` as the system's `text` does, with the configuration
-/// home `home` given to it through `env`; `None` where `text` names no command.
-fn wrapped_service(name: &str, text: &str, env: &Path, home: &Path) -> Option<String> {
+/// home `home` given to it through `env`; `None` where `text` names no command. xfconfd reads a
+/// channel from every configuration directory beneath its home, when a client first asks for
+/// it, and writes only its home: given `beneath`, it reads the user's channels there, those
+/// written after the session started included (a session script seeding the panel's), and keeps
+/// what the session writes in the quarantine.
+fn wrapped_service(
+    name: &str,
+    text: &str,
+    env: &Path,
+    home: &Path,
+    beneath: Option<&UserBeneath<'_>>,
+) -> Option<String> {
     let exec = text
         .lines()
         .find_map(|line| line.trim().strip_prefix("Exec="))
         .map(str::trim)
         .filter(|exec| !exec.is_empty())?;
-    Some(format!(
-        "[D-BUS Service]\nName={name}\nExec={} {} {exec}\n",
+    let mut words = vec![
         exec_word(&env.to_string_lossy()),
         exec_word(&format!("XDG_CONFIG_HOME={}", home.display())),
+    ];
+    if name == XFCONF
+        && let Some(beneath) = beneath
+    {
+        words.extend([
+            exec_word(&beneath.sh.to_string_lossy()),
+            "-c".to_string(),
+            exec_word(XFCONF_BENEATH),
+            "sh".to_string(),
+            exec_word(&beneath.config.to_string_lossy()),
+        ]);
+    }
+    Some(format!(
+        "[D-BUS Service]\nName={name}\nExec={} {exec}\n",
+        words.join(" ")
     ))
 }
 
 /// Write the service files that give the [`SETTINGS_DAEMONS`] found along `data_dirs` the
 /// quarantine's [`settings_home`] into `dbus-1/services` of the session's runtime directory,
 /// which a session bus reads ahead of every other service directory, with the [`PROBE_NAME`]
-/// beside them. Returns the names given a service file, the probe's not among them; none
-/// without `env`.
+/// beside them, and xfconfd the user's own channels beneath ([`UserBeneath`]). Returns the
+/// names given a service file, the probe's not among them; none without `env`.
 ///
 /// # Errors
 /// The directory or a file could not be written.
@@ -308,6 +353,7 @@ pub fn write_daemon_services(
     root: &Path,
     data_dirs: &[PathBuf],
     env: Option<&Path>,
+    beneath: Option<&UserBeneath<'_>>,
 ) -> std::io::Result<Vec<String>> {
     let Some(env) = env else {
         return Ok(Vec::new());
@@ -325,7 +371,7 @@ pub fn write_daemon_services(
         else {
             continue;
         };
-        if let Some(service) = wrapped_service(name, &text, env, &home) {
+        if let Some(service) = wrapped_service(name, &text, env, &home, beneath) {
             std::fs::write(dir.join(&file), service)?;
             written.push(name.to_string());
         }
@@ -335,31 +381,6 @@ pub fn write_daemon_services(
         format!("[D-BUS Service]\nName={PROBE_NAME}\nExec=/bin/false\n"),
     )?;
     Ok(written)
-}
-
-/// Copy the user's own XFCE settings (`xfce4/xfconf/xfce-perchannel-xml` in `user_config`) into
-/// the quarantine's [`settings_home`] the first time, so the session's XFCE starts from them and
-/// then keeps its own. Returns whether they were copied.
-///
-/// # Errors
-/// A file could not be copied.
-pub fn seed_xfconf(user_config: &Path, root: &Path) -> std::io::Result<bool> {
-    const CHANNELS: &str = "xfce4/xfconf/xfce-perchannel-xml";
-    let target = settings_home(root).join(CHANNELS);
-    let Ok(entries) = std::fs::read_dir(user_config.join(CHANNELS)) else {
-        return Ok(false);
-    };
-    if target.exists() {
-        return Ok(false);
-    }
-    std::fs::create_dir_all(&target)?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "xml") && path.is_file() {
-            std::fs::copy(&path, target.join(entry.file_name()))?;
-        }
-    }
-    Ok(true)
 }
 
 /// The dconf profile of a session whose dconf keeps GSettings in the quarantine: writes go to a
@@ -398,12 +419,11 @@ fn base_dconf_profile(get: &impl Fn(&str) -> Option<String>) -> String {
 /// The variables that hand the session to its settings daemons once the bus has shown it reads
 /// their service files (`activatable` holds [`PROBE_NAME`]): `DCONF_PROFILE` naming a profile
 /// written into the quarantine ([`dconf_profile`]) where dconf was given a service file, and
-/// [`selkies_draw::dirs::SETTINGS_VAR`] naming the daemons' configuration home, with the user's
-/// XFCE settings seeded into it the first time ([`seed_xfconf`]). Empty where the bus does not
-/// read them, so the daemons stay the user's and their stores are left alone.
+/// [`selkies_draw::dirs::SETTINGS_VAR`] naming the daemons' configuration home. Empty where the
+/// bus does not read them, so the daemons stay the user's and their stores are left alone.
 ///
 /// # Errors
-/// The profile could not be written or the settings seeded.
+/// The profile could not be written.
 pub fn settings_env(
     root: &Path,
     daemons: &[String],
@@ -431,11 +451,6 @@ pub fn settings_env(
             "DCONF_PROFILE".to_string(),
             profile.to_string_lossy().into_owned(),
         ));
-    }
-    if daemons.iter().any(|name| name == "org.xfce.Xfconf")
-        && let Some(config) = &user_config
-    {
-        seed_xfconf(config, root)?;
     }
     vars.push((
         selkies_draw::dirs::SETTINGS_VAR.to_string(),
@@ -801,25 +816,57 @@ mod tests {
     #[test]
     fn a_settings_daemon_is_activated_as_the_system_does_in_a_home_of_the_quarantines() {
         let system = "[D-BUS Service]\nName=org.xfce.Xfconf\nExec=/usr/lib/xfce4/xfconf/xfconfd\n";
+        let home = Path::new("/home/it's/q/settings");
         assert_eq!(
-            wrapped_service(
-                "org.xfce.Xfconf",
-                system,
-                Path::new("/usr/bin/env"),
-                Path::new("/home/it's/q/settings"),
-            )
-            .as_deref(),
+            wrapped_service(XFCONF, system, Path::new("/usr/bin/env"), home, None).as_deref(),
             Some(
                 "[D-BUS Service]\nName=org.xfce.Xfconf\nExec='/usr/bin/env' \
                  'XDG_CONFIG_HOME=/home/it'\\''s/q/settings' /usr/lib/xfce4/xfconf/xfconfd\n"
             )
+        );
+        let beneath = UserBeneath {
+            sh: Path::new("/bin/sh"),
+            config: Path::new("/home/it's/.config"),
+        };
+        assert_eq!(
+            wrapped_service(
+                XFCONF,
+                system,
+                Path::new("/usr/bin/env"),
+                home,
+                Some(&beneath)
+            )
+            .as_deref(),
+            Some(
+                "[D-BUS Service]\nName=org.xfce.Xfconf\nExec='/usr/bin/env' \
+                 'XDG_CONFIG_HOME=/home/it'\\''s/q/settings' '/bin/sh' -c \
+                 'XDG_CONFIG_DIRS=\"$1:${XDG_CONFIG_DIRS:-/etc/xdg}\"; export XDG_CONFIG_DIRS; \
+                 shift; exec \"$@\"' sh '/home/it'\\''s/.config' /usr/lib/xfce4/xfconf/xfconfd\n"
+            )
+        );
+        let dconf = "[D-BUS Service]\nName=ca.desrt.dconf\nExec=/usr/libexec/dconf-service\n";
+        assert_eq!(
+            wrapped_service(
+                "ca.desrt.dconf",
+                dconf,
+                Path::new("/usr/bin/env"),
+                Path::new("/q"),
+                Some(&beneath)
+            )
+            .as_deref(),
+            Some(
+                "[D-BUS Service]\nName=ca.desrt.dconf\nExec='/usr/bin/env' 'XDG_CONFIG_HOME=/q' \
+                 /usr/libexec/dconf-service\n"
+            ),
+            "dconf reads the user's database through its profile"
         );
         assert_eq!(
             wrapped_service(
                 "x",
                 "[D-BUS Service]\nName=x\n",
                 Path::new("/e"),
-                Path::new("/h")
+                Path::new("/h"),
+                None
             ),
             None
         );
@@ -846,12 +893,18 @@ mod tests {
         let runtime = scratch.path("run");
         let dirs = [root.join("data"), scratch.path("share")];
         assert_eq!(
-            write_daemon_services(&runtime, &root, &dirs, None).unwrap(),
+            write_daemon_services(&runtime, &root, &dirs, None, None).unwrap(),
             Vec::<String>::new(),
             "no env, no service files"
         );
-        let written =
-            write_daemon_services(&runtime, &root, &dirs, Some(Path::new("/usr/bin/env"))).unwrap();
+        let written = write_daemon_services(
+            &runtime,
+            &root,
+            &dirs,
+            Some(Path::new("/usr/bin/env")),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             written,
             ["ca.desrt.dconf"],
@@ -865,35 +918,6 @@ mod tests {
         )));
         assert!(services.join(format!("{PROBE_NAME}.service")).is_file());
         assert!(!services.join("org.xfce.Xfconf.service").exists());
-    }
-
-    #[test]
-    fn the_users_xfce_settings_are_seeded_once() {
-        let scratch = crate::session_screens::testing::Scratch::new("quarantine-xfconf");
-        let user = scratch.path("config");
-        let channels = user.join("xfce4/xfconf/xfce-perchannel-xml");
-        std::fs::create_dir_all(&channels).unwrap();
-        std::fs::write(channels.join("xsettings.xml"), "mine").unwrap();
-        std::fs::write(channels.join("notes.txt"), "not a channel").unwrap();
-        let root = scratch.path("q");
-        assert!(seed_xfconf(&user, &root).unwrap());
-        let seeded = settings_home(&root).join("xfce4/xfconf/xfce-perchannel-xml");
-        assert_eq!(
-            std::fs::read_to_string(seeded.join("xsettings.xml")).unwrap(),
-            "mine"
-        );
-        assert!(!seeded.join("notes.txt").exists());
-        std::fs::write(seeded.join("xsettings.xml"), "the session's").unwrap();
-        std::fs::write(channels.join("xsettings.xml"), "changed").unwrap();
-        assert!(!seed_xfconf(&user, &root).unwrap(), "seeded once");
-        assert_eq!(
-            std::fs::read_to_string(seeded.join("xsettings.xml")).unwrap(),
-            "the session's"
-        );
-        assert_eq!(
-            std::fs::read_to_string(channels.join("xsettings.xml")).unwrap(),
-            "changed"
-        );
     }
 
     #[test]
@@ -944,9 +968,8 @@ mod tests {
             "the user has no database yet"
         );
         assert!(
-            settings
-                .join("xfce4/xfconf/xfce-perchannel-xml/xsettings.xml")
-                .is_file()
+            !settings.join("xfce4/xfconf").exists(),
+            "xfconfd reads the user's channels where they are, nothing is copied"
         );
     }
 
@@ -1054,6 +1077,7 @@ mod tests {
             &root,
             &[PathBuf::from("/usr/share")],
             env.as_deref(),
+            None,
         )
         .unwrap();
         let bus = Bus::start(&home, &runtime);
@@ -1114,6 +1138,113 @@ mod tests {
             "the user's database is untouched"
         );
         assert!(!home.join(".config/dconf/user.txt").exists());
+    }
+
+    /// The data directories the system's service files are looked for in: the test's own
+    /// `XDG_DATA_DIRS`, else the standard ones.
+    fn system_data_dirs() -> Vec<PathBuf> {
+        std::env::var("XDG_DATA_DIRS")
+            .ok()
+            .filter(|dirs| !dirs.is_empty())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string())
+            .split(':')
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    #[test]
+    fn a_session_bus_hands_xfconf_to_an_xfconfd_that_reads_the_users_channels_beneath_its_own() {
+        use crate::commands::sessions::which;
+        let data_dirs = system_data_dirs();
+        let (env, sh) = (which("env"), which("sh"));
+        if which("dbus-daemon").is_none()
+            || which("xfconf-query").is_none()
+            || env.is_none()
+            || sh.is_none()
+            || !data_dirs.iter().any(|dir| {
+                dir.join("dbus-1/services/org.xfce.Xfconf.service")
+                    .is_file()
+            })
+        {
+            eprintln!("skipped: needs dbus-daemon, xfconfd and xfconf-query");
+            return;
+        }
+        let scratch = crate::session_screens::testing::Scratch::new("quarantine-xfconf");
+        let home = scratch.0.clone();
+        let user = home.join(".config");
+        let root = scratch.path(".local/state/selkies/quarantine");
+        let runtime = scratch.path("session-run");
+        let beneath = UserBeneath {
+            sh: sh.as_deref().unwrap(),
+            config: &user,
+        };
+        let daemons =
+            write_daemon_services(&runtime, &root, &data_dirs, env.as_deref(), Some(&beneath))
+                .unwrap();
+        assert!(daemons.iter().any(|name| name == XFCONF));
+        let bus = Bus::start(&home, &runtime);
+        // Written once the session runs, as a session script seeds the panel's channel before
+        // the panel starts (Open OnDemand's XFCE script does, so the panel does not ask).
+        let channels = user.join("xfce4/xfconf/xfce-perchannel-xml");
+        std::fs::create_dir_all(&channels).unwrap();
+        let panel = channels.join("xfce4-panel.xml");
+        std::fs::write(
+            &panel,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <channel name=\"xfce4-panel\" version=\"1.0\">\n\
+             <property name=\"configver\" type=\"int\" value=\"2\"/>\n\
+             <property name=\"panels\" type=\"array\"><value type=\"int\" value=\"1\"/></property>\n\
+             </channel>\n",
+        )
+        .unwrap();
+        let before = std::fs::read(&panel).unwrap();
+        let query = |args: &[&str]| {
+            std::process::Command::new("xfconf-query")
+                .args(["-c", "xfce4-panel"])
+                .args(args)
+                .env_clear()
+                .envs(base_env(&home, &runtime))
+                .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+                .output()
+                .expect("xfconf-query runs")
+        };
+        let get = |property: &str| {
+            String::from_utf8_lossy(&query(&["-p", property]).stdout)
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            get("/configver"),
+            "2",
+            "the user's channel is read, though written after the session started"
+        );
+        let set = query(&["-p", "/configver", "-s", "3"]);
+        assert!(
+            set.status.success(),
+            "{}",
+            String::from_utf8_lossy(&set.stderr)
+        );
+        assert_eq!(get("/configver"), "3", "the session's own value wins");
+        assert!(
+            get("/panels").contains('1'),
+            "what the session left alone is still the user's"
+        );
+        // xfconfd writes a changed channel out a few seconds later.
+        let kept = settings_home(&root).join("xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !std::fs::read_to_string(&kept).is_ok_and(|text| text.contains("value=\"3\"")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write lands in the quarantine"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            std::fs::read(&panel).unwrap(),
+            before,
+            "the user's channel is untouched"
+        );
     }
 
     #[test]
