@@ -175,15 +175,25 @@ function wlTapper(cdp: CDPSession, keys: WlKeys): Tapper {
     };
 }
 
+/** What each page said on its console, for a check on what it sent the server. */
+const consoles = new WeakMap<Page, string[]>();
+
 async function openPage(browser: Browser, url: string, mode: string, layout: string, mac = false): Promise<Page> {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, locale: LOCALES[layout] });
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
     await ctx.addInitScript({ content: layoutJs(layout) });
     if (mac) await ctx.addInitScript({ content: MAC_INIT });
     const page = await ctx.newPage();
+    const said: string[] = [];
+    consoles.set(page, said);
+    page.on('console', (m) => said.push(m.text().slice(0, 200)));
     await page.goto(`${url}/`, { waitUntil: 'load' });
     return page;
 }
+
+/** The page's console lines on settings and its data channel, the last few, for a hint that never arrived. */
+const settingsTrail = (page: Page): string[] =>
+    (consoles.get(page) ?? []).filter((t) => /settings|channel|error/i.test(t)).slice(-6);
 
 /** A chord runner returning what the X window received. */
 function x11Chorder(cdp: CDPSession, obs: X11Keys): Chorder {
@@ -406,7 +416,8 @@ async function runX11(res: Checks, host: Host, mode: string): Promise<void> {
                 await sleep(500);
                 const page = await openPage(browser, url, mode, layout);
                 res.check(`${layout}: video flowing`, Boolean(await waitVideo(page, mode)));
-                res.check(`${layout}: hint noted, X11 keymap left to the deployment`, await host.saw(`keyboard layout hint '${layout}' noted (X11 keymap`, 15), '');
+                const noted = await host.saw(`keyboard layout hint '${layout}' noted (X11 keymap`, 15);
+                res.check(`${layout}: hint noted, X11 keymap left to the deployment`, noted, noted ? '' : settingsTrail(page));
                 await page.mouse.click(640, 360);
                 await sleep(500);
                 await checkProbes(res, layout, xkb, x11Tapper(await page.context().newCDPSession(page), obs), 8);
@@ -454,7 +465,8 @@ async function runWayland(res: Checks, host: Host, mode: string): Promise<void> 
             for (const [layout] of PROBES) {
                 const page = await openPage(browser, url, mode, layout);
                 res.check(`${layout}: video flowing`, Boolean(await waitVideo(page, mode)));
-                res.check(`${layout}: seat base layout follows the client hint`, await host.saw(`Wayland base layout set to '${layout}'`, 15), '');
+                const set = await host.saw(`Wayland base layout set to '${layout}'`, 15);
+                res.check(`${layout}: seat base layout follows the client hint`, set, set ? '' : settingsTrail(page));
                 await page.mouse.click(640, 360);
                 await sleep(500);
                 await checkProbes(res, layout, xkb, wlTapper(await page.context().newCDPSession(page), keys), 0);
