@@ -4945,6 +4945,20 @@ export class Input {
     }
 
     /**
+     * The transport connected again: a page that still holds pointer lock on
+     * the stream asks the new connection to composite the cursor again (`p,1`,
+     * `SET_NATIVE_CURSOR_RENDERING,1`). The lock hid the page's own cursor, and
+     * a server behind the new connection (a restart, a resize that replaced the
+     * capture) starts without the request the lock sent, so the locked pointer
+     * would move with no cursor drawn at all.
+     */
+    resumePointerLock(): void {
+        if (!this._isStreamLocked()) return;
+        this.send("p,1");
+        this.send("SET_NATIVE_CURSOR_RENDERING,1");
+    }
+
+    /**
      * Asks the server to echo the pointer, which trackpad mode draws the
      * cursor from (`onPointerEcho`), and has it composited into the video
      * instead when no echo comes within `POINTER_ECHO_WAIT_MS`. A toggle and a

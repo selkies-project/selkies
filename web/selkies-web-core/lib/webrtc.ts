@@ -941,7 +941,19 @@ export class WebRTCClient {
 
 	/**
 	 * Adopts the data channel the server created; once it opens, gzip is
-	 * offered with `_gz,1` when the engine has `CompressionStream`.
+	 * offered with `_gz,1` when the engine has `CompressionStream`, and
+	 * `ondatachannelopen` runs.
+	 *
+	 * Blink tells the page a channel the server opened is open as it hands it
+	 * over, whatever the state of the browser's own end of it. Where the SCTP
+	 * transport was not ready to send when the channel's OPEN arrived, that
+	 * end opens only once the transport is, and each send until then is
+	 * dropped with an `error` event as all that says so. What the open sends
+	 * (the gzip offer, the pad announce, the settings) is then lost, and the
+	 * session runs without it. The server speaks on the channel only once the
+	 * browser's end has acknowledged it, so a send that failed before the
+	 * server was first heard is taken for one of those, and the open runs
+	 * again at that first message, ahead of it.
 	 * @param event
 	 */
 	_onPeerdDataChannel(event: RTCDataChannelEvent): void {
@@ -951,21 +963,38 @@ export class WebRTCClient {
 			return;
 		}
 
-		this._send_channel = event.channel;
-		this._send_channel.binaryType = 'arraybuffer';
-		this._send_channel.onmessage = this._onPeerDataChannelMessage.bind(this);
-		this._send_channel.onopen = (): void => {
+		const channel = event.channel;
+		this._send_channel = channel;
+		channel.binaryType = 'arraybuffer';
+		let heard = false;
+		let lostAtOpen = false;
+		const opened = (): void => {
 			if (typeof CompressionStream !== 'undefined') {
-				this._send_channel!.send('_gz,1');
+				channel.send('_gz,1');
 			}
 			if (this.ondatachannelopen !== null)
 				this.ondatachannelopen();
 		};
-		this._send_channel.onclose = (): void => {
+		channel.onmessage = (message: MessageEvent<string | ArrayBuffer>): void => {
+			if (!heard) {
+				heard = true;
+				if (lostAtOpen && channel === this._send_channel && channel.readyState === 'open') {
+					this._setStatus("Data channel sends before it opened were lost; opening it again");
+					opened();
+				}
+			}
+			this._onPeerDataChannelMessage(message);
+		};
+		channel.onopen = opened;
+		channel.onclose = (): void => {
 			if (this.ondatachannelclose !== null)
 				this.ondatachannelclose();
 		};
-		this._send_channel.onerror = (event: RTCErrorEvent): void => {
+		channel.onerror = (event: RTCErrorEvent): void => {
+			if (!heard && channel.readyState === 'open') {
+				lostAtOpen = true;
+				return;
+			}
 			this._setError(`Unexpected error, data channel closed, ${event.error || 'unknown error'}`);
 		}
 	}

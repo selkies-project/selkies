@@ -1859,7 +1859,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			return;
 		}
 		if (webrtc) pushScalingDpi();
-		if (input) input.resumePointerEcho();
+		if (input) {
+			input.resumePointerEcho();
+			input.resumePointerLock();
+		}
 		if (window.manualResolution && manualWidth && manualHeight) {
 			console.log(`Applying manual resolution: ${manualWidth}x${manualHeight}`);
 			applyManualStyle(manualWidth, manualHeight, scaleLocal);
@@ -3468,7 +3471,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * Pulls the server clipboard once on connect (cache-only; the server
 			 * drops a viewer's `cr`), then restores the session settings and
 			 * starts the client metrics loop. Input is bound for the page
-			 * lifetime, so a reopened channel needs no rebind.
+			 * lifetime, so a reopened channel needs no rebind. It runs again on
+			 * the same channel when what it sent went out before the browser's
+			 * end of the channel was open (`WebRTCClient._onPeerdDataChannel`).
 			 */
 			webrtc.ondatachannelopen = (): void => {
 				console.log("Data channel opened");

@@ -94,6 +94,11 @@ pub const MAX_RECENT_CLIENTS: usize = 1000;
 const LOST_FRAME_FLOOR_S: f64 = 0.005;
 /// How long after one repair of a kind a page that does not own its display may ask another.
 const REPAIR_FLOOR_S: f64 = 1.0;
+/// How long an x264 session that took its own depth for its page's paced path waits with the
+/// path on time before it keeps one reference again; doubled at each return, and past the
+/// most the depth stays, so a path that narrows again and again settles deep.
+pub const PACED_DEPTH_HOLD_S: f64 = 10.0;
+pub const PACED_DEPTH_HOLD_MAX_S: f64 = 80.0;
 
 /// The periods the suites shorten; the defaults are the module's.
 #[derive(Clone, Copy, Debug)]
@@ -376,7 +381,7 @@ impl WsService {
     /// encoder that codes the two requests either side of a frame sends the page two key frames
     /// back to back; so this asks only where the relay has not, and the relay waits for it.
     pub(crate) fn schedule_idr_for_page(&self, client: ClientId, display_id: &str) {
-        self.deepen_references(display_id);
+        self.deepen_references(display_id, false);
         let relay = self
             .reg
             .lock()
@@ -410,24 +415,35 @@ impl WsService {
         owner + beside + viewers
     }
 
-    /// Two pages or more stream `display_id`: an encoder under the one-reference cap
-    /// (`capture_settings`) takes its own reference depth, so a page beside the owner that is
-    /// left frames is predicted past rather than sent a key frame. x264 reopens on its next
-    /// frame, which the key frame the page joins on shares; a hardware session restarts its
-    /// capture (`reconcile_reference_frames`). The depth stays when the display is down to one
-    /// page again, until its capture next starts or an x264 session next resizes
-    /// (`settle_depth_on_resize`).
-    fn deepen_references(&self, display_id: &str) {
-        if self.pages_streaming(display_id) < 2 {
-            return;
+    /// Two pages or more stream `display_id`, or where `paced` its owner's paced path was left
+    /// a run of frames (`ws::relay`): an encoder under the one-reference cap
+    /// (`capture_settings`) takes its own reference depth, so a page that is left frames is
+    /// predicted past rather than sent a key frame. With one reference each run of a paced path
+    /// costs a key frame, which at its coarsest takes the path longer than the next run lasts
+    /// (62 KB, 100 ms through 5 Mbit/s at 2560x1600), so the stream would be key frames alone,
+    /// at the rate they cross. x264 reopens on its next frame, which the key frame the
+    /// page joins on shares, or which ends the run; whether it reopens is returned. A hardware
+    /// session restarts its capture for pages (`reconcile_reference_frames`); for a paced path
+    /// only x264 deepens. A depth taken for pages stays when the display is down to one page
+    /// again, until its capture next starts or an x264 session next resizes
+    /// (`settle_depth_on_resize`); one taken for a paced path goes back once the path stays on
+    /// time (`settle_paced_depth`).
+    fn deepen_references(&self, display_id: &str, paced: bool) -> bool {
+        if !paced && self.pages_streaming(display_id) < 2 {
+            return false;
+        }
+        // x264 takes its depth in place; the other encoders under the cap keep anchors under
+        // it or name no reference to report a run against, and are answered as they were.
+        if paced && !self.encodes_with(display_id, "x264") {
+            return false;
         }
         let software = {
             let mut st = self.st.lock();
             let Some(instance) = st.instances.get_mut(display_id) else {
-                return;
+                return false;
             };
             if instance.settings.video_reference_frames != 1 {
-                return;
+                return false;
             }
             let settings = &mut instance.settings;
             let software = settings.use_cpu || settings.encode_node_index == -1;
@@ -435,14 +451,19 @@ impl WsService {
                 settings.video_reference_frames = 0;
             }
             if let Some(d) = st.displays.get_mut(display_id) {
-                d.deep_for_pages = true;
+                d.deepened = true;
+                d.deepened_for_path = paced.then(now);
             }
             software
         };
-        info!(target: "ws", "Display '{display_id}' streams to two pages or more; its encoder keeps its own reference depth.");
+        if paced {
+            info!(target: "ws", "Display '{display_id}' was left frames on its page's paced path; its encoder keeps its own reference depth.");
+        } else {
+            info!(target: "ws", "Display '{display_id}' streams to two pages or more; its encoder keeps its own reference depth.");
+        }
         if !software {
             self.schedule_reference_reconcile(display_id);
-            return;
+            return false;
         }
         let settings = self
             .st
@@ -450,15 +471,28 @@ impl WsService {
             .instances
             .get(display_id)
             .map(|i| i.settings.clone());
-        if let (Some(capture), Some(settings)) = (self.capture_of(display_id), settings)
-            && let Err(e) = capture.update_tunables(&settings)
-        {
-            warn!(target: "ws", "Display '{display_id}' could not take its encoder's own reference depth: {e}");
+        let (Some(capture), Some(settings)) = (self.capture_of(display_id), settings) else {
+            return false;
+        };
+        match capture.update_tunables(&settings) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(target: "ws", "Display '{display_id}' could not take its encoder's own reference depth: {e}");
+                false
+            }
         }
     }
 
-    /// A resize reopens a software encoder anyway: a depth it took for pages since gone
-    /// (`deepen_references`) ends with it.
+    /// Whether the display's capture describes its encoder as `name` (`StreamWatch`).
+    fn encodes_with(&self, display_id: &str, name: &str) -> bool {
+        let watch = self.reg.lock().watches.get(display_id).cloned();
+        watch
+            .and_then(|w| w.info())
+            .is_some_and(|info| info.get("encoder").and_then(Json::as_str) == Some(name))
+    }
+
+    /// A resize reopens a software encoder anyway: a depth it took for pages since gone, or for
+    /// a paced path (`deepen_references`), ends with it.
     fn settle_depth_on_resize(&self, display_id: &str, cs: &mut CaptureSettings) {
         let software = cs.use_cpu || cs.encode_node_index == -1;
         if cs.video_reference_frames != 0 || !software || self.pages_streaming(display_id) >= 2 {
@@ -466,10 +500,60 @@ impl WsService {
         }
         let mut st = self.st.lock();
         if let Some(d) = st.displays.get_mut(display_id)
-            && d.deep_for_pages
+            && d.deepened
         {
-            d.deep_for_pages = false;
+            d.deepened = false;
+            d.deepened_for_path = None;
             cs.video_reference_frames = 1;
+        }
+    }
+
+    /// An x264 session that took its own depth for its page's paced path (`deepen_references`)
+    /// keeps one reference again once the path has stayed on time for the display's hold, on
+    /// the key frame its reopen codes at that quiet moment, where one page streams it. Each
+    /// return doubles the hold; past `PACED_DEPTH_HOLD_MAX_S` the depth stays.
+    fn settle_paced_depth(&self, display_id: &str, client: &Client, shared: bool, at: f64) {
+        if shared {
+            return;
+        }
+        let hold = {
+            let st = self.st.lock();
+            match st.displays.get(display_id) {
+                Some(d) if d.paced_depth_hold_s <= PACED_DEPTH_HOLD_MAX_S => {
+                    match d.deepened_for_path {
+                        Some(since) if at - since >= d.paced_depth_hold_s => d.paced_depth_hold_s,
+                        _ => return,
+                    }
+                }
+                _ => return,
+            }
+        };
+        if client.paced_within(hold) {
+            return;
+        }
+        let settings = {
+            let mut st = self.st.lock();
+            let Some(instance) = st.instances.get_mut(display_id) else {
+                return;
+            };
+            let software = instance.settings.use_cpu || instance.settings.encode_node_index == -1;
+            if instance.settings.video_reference_frames != 0 || !software {
+                return;
+            }
+            instance.settings.video_reference_frames = 1;
+            let settings = instance.settings.clone();
+            if let Some(d) = st.displays.get_mut(display_id) {
+                d.deepened = false;
+                d.deepened_for_path = None;
+                d.paced_depth_hold_s *= 2.0;
+            }
+            settings
+        };
+        info!(target: "ws", "Display '{display_id}': its page's path stayed on time for {hold:.0} s; its encoder keeps one reference again.");
+        if let Some(capture) = self.capture_of(display_id)
+            && let Err(e) = capture.update_tunables(&settings)
+        {
+            warn!(target: "ws", "Display '{display_id}' could not go back to one reference: {e}");
         }
     }
 
@@ -2675,8 +2759,9 @@ impl WsService {
     /// 2560x1600 eight frames cost FFmpeg's decoder 0.3 ms a frame over one. TCP loses nothing,
     /// so one page's drop is rare and repaired by a key frame. A display two pages or more stream, where a page beside the owner on a
     /// narrower link is left frames, starts at the encoder's own depth, and a running one takes
-    /// it as the second page joins (`deepen_references`). The WebRTC pipeline keeps the depth for
-    /// the losses its NACK and FEC leave.
+    /// it as the second page joins (`deepen_references`); so does a software session once its
+    /// page's paced path is left frames. The WebRTC pipeline keeps the depth for the losses its
+    /// NACK and FEC leave.
     pub(crate) fn capture_settings(
         &self,
         display_id: &str,
@@ -2774,7 +2859,9 @@ impl WsService {
                 cs.video_reference_frames = 1;
             }
             if let Some(d) = self.st.lock().displays.get_mut(display_id) {
-                d.deep_for_pages = capped && shared;
+                d.deepened = capped && shared;
+                d.deepened_for_path = None;
+                d.paced_depth_hold_s = PACED_DEPTH_HOLD_S;
             }
         }
         Some(cs)
@@ -3102,7 +3189,7 @@ impl WsService {
         let nvenc = actual.info.hardware && actual.info.encoder == "NVENC";
         let shared = self.pages_streaming(display_id) >= 2;
         let software = !actual.info.hardware;
-        let (current, layout, deep_for_pages) = {
+        let (current, layout, deepened) = {
             let st = self.st.lock();
             (
                 st.instances.get(display_id).map(|instance| EncoderPolicy {
@@ -3111,15 +3198,13 @@ impl WsService {
                         || instance.settings.encode_node_index == -1,
                 }),
                 st.layouts.get(display_id).copied(),
-                st.displays
-                    .get(display_id)
-                    .is_some_and(|d| d.deep_for_pages),
+                st.displays.get(display_id).is_some_and(|d| d.deepened),
             )
         };
-        // A session that took its own depth for pages since gone keeps it until its capture
-        // next starts (`deepen_references`).
-        let kept = deep_for_pages
-            && current.is_some_and(|c| c.reference_frames == 0 && c.software == software);
+        // A session that took its own depth for pages since gone, or for a paced path, keeps
+        // it until its capture next starts (`deepen_references`).
+        let kept =
+            deepened && current.is_some_and(|c| c.reference_frames == 0 && c.software == software);
         let wanted = EncoderPolicy {
             reference_frames: u32::from(!(nvenc || shared || kept)),
             software,
@@ -3146,7 +3231,8 @@ impl WsService {
             self.start_backpressure_task(display_id);
         }
         if let Some(d) = self.st.lock().displays.get_mut(display_id) {
-            d.deep_for_pages = !nvenc && wanted.reference_frames == 0;
+            d.deepened = !nvenc && wanted.reference_frames == 0;
+            d.deepened_for_path = None;
         }
     }
 
@@ -3624,6 +3710,9 @@ impl WsService {
         if let Some(kbps) = outcome.applied_kbps {
             let kbps = kbps as i32;
             self.track_capture(display_id, |cs| cs.video_bitrate_kbps = kbps);
+        }
+        if let Some(client) = &client {
+            self.settle_paced_depth(display_id, client, shared, at);
         }
         if let (Some(kbps), Some(client)) = (outcome.cc_rate, client) {
             let dead = client
@@ -5065,9 +5154,19 @@ impl RelayHost for WsService {
         }
     }
 
-    fn relay_lost(&self, client: ClientId, display_id: &str, frame_id: u16, reach: bool) -> bool {
+    fn relay_lost(
+        &self,
+        client: ClientId,
+        display_id: &str,
+        frame_id: u16,
+        reach: bool,
+        paced: bool,
+    ) -> bool {
         if !reach && !self.repair_taken(client, display_id, "keyframe") {
             return false;
+        }
+        if paced && self.deepen_references(display_id, true) {
+            return true;
         }
         self.schedule_invalidation(display_id, i64::from(frame_id), true);
         true
