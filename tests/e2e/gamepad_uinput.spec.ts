@@ -175,15 +175,6 @@ async function runPlayerSlot(host: Host, mode: string, res: Checks): Promise<voi
             await sleep(250);
         }
         await sleep(500);
-        // A pad announced before the server has registered this link's slot
-        // is dropped by the slot gate, which knows of no slot to allow yet, and
-        // the button sends that follow still route by index -- so the pad
-        // drives its slot with no association recorded. The client's own
-        // repair is to announce again, which is what a re-attach does.
-        if (!(await host.log()).includes('virtual gamepad slot')) {
-            await within(page.evaluate('window.webrtcInput && window.webrtcInput.resyncGamepads && window.webrtcInput.resyncGamepads()'));
-            for (let i = 0; i < 20 && !(await host.log()).includes('virtual gamepad slot'); i++) await sleep(250);
-        }
         // What the page sent for its pad, so a missing association on the
         // server can be told from an announcement the client never made.
         sent = await within(page.evaluate(() => (window.__wireSent ?? []).filter((m): m is string => typeof m === 'string' && m.startsWith('js,'))));
