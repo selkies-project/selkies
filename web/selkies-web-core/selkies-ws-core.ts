@@ -3576,12 +3576,67 @@ async function declineUndecodableTenBit(reason: string): Promise<boolean> {
     console.warn(`[Selkies] 10-bit is off: this browser shows no 10-bit ${codec} picture.`);
     video_10bit = false;
     setBoolParam('video_10bit', false);
+    tenBitDeclinedAt = performance.now();
     sendFullSettingsUpdateToServer(reason);
     return true;
 }
 
+/** When `declineUndecodableTenBit` turned 10-bit off. */
+let tenBitDeclinedAt = Number.NEGATIVE_INFINITY;
+/** Whether `answerTenBitDecodeError` answered an error while the worker decoder sat disqualified. */
+let tenBitHeldWorker = false;
+
 /** Whether a refused codec string names a 4:4:4 profile. */
 const isFullColorProfile = (label: string): boolean => /^(avc1\.F4|hev1\.4\.|vp09\.01)/i.test(label);
+
+/**
+ * Whether a decoder's codec string names more than 8 bits: AV1 and VP9 by
+ * their depth, H.265 Main 10 and H.264 High 10 by their profile. The 4:4:4
+ * profiles carry either depth and read as 8 bits here.
+ */
+const isTenBitProfile = (label: string): boolean =>
+    /^(av01\.\d\.\d\d[MH]\.1[02]|vp09\.\d\d\.\d\d\.1[02]|hev1\.2\.|avc1\.6E)/i.test(label);
+
+/**
+ * Answers a decode error of a 10-bit stream where this engine shows no 10-bit
+ * picture of its codec by turning 10-bit off, as a refused configuration is
+ * answered (`answerRefusedCodec`). No decoder cures that, so the software
+ * retry is not taken: it would cure nothing and leave the tab decoding in
+ * software once the stream is back at 8 bits. An error while the decode probe
+ * has yet to answer waits on it, and the 10-bit stream still in flight once
+ * 10-bit is off is let go for as long as a software switch's settle. A server
+ * that holds 10-bit, or announced no backends to say the stream runs at 10
+ * bits, leaves the error to the ladder.
+ * @returns Whether the error is answered.
+ */
+function answerTenBitDecodeError(): boolean {
+    if (tenBitLocked || isSharedMode) return false;
+    const decoding = (decodeInWorker && !workerDecodeFailed ? workerKeyframeCodec : pageDecode.config && pageDecode.config.codec) || '';
+    if (!isTenBitProfile(decoding)) return false;
+    const codec = codecOfEncoder(currentEncoderMode);
+    const stream = serverTenBit();
+    if (tenBitDecoded(codec, !!(stream && stream.fullcolor)) === true) return false;
+    if (video_10bit) {
+        if (!stream) return false;
+        declineUndecodableTenBit(`no 10-bit picture of ${decoding}`);
+    } else if (performance.now() - tenBitDeclinedAt >= SOFTWARE_DECODE_SETTLE_MS) {
+        return false;
+    }
+    tenBitHeldWorker = tenBitHeldWorker || workerDecodeFailed;
+    return true;
+}
+
+/**
+ * Gives a worker decoder the refused 10-bit stream disqualified its turn back
+ * once the server says it streams 8 bits, as the software retry's restart
+ * would have: the server announces its settings after it restarts the
+ * stream, so what follows is the 8-bit one.
+ */
+function returnTenBitWorker(): void {
+    if (!tenBitHeldWorker || video_10bit) return;
+    tenBitHeldWorker = false;
+    if (workerDecodeFailed) restartDecodersForAcceleration();
+}
 
 /**
  * The codec-refusal ladder: rungs taken, the encoder asked for and not yet
@@ -8874,7 +8929,6 @@ class WorkerWebSocket {
               }
               const tbEntry = obj.settings && obj.settings.video_10bit;
               tenBitLocked = !!(tbEntry && tbEntry.locked);
-              if (video_10bit) declineUndecodableTenBit('10-bit the server announced is not decoded here');
               if (typeof window['video_streaming_mode'] === 'boolean') {
                   video_streaming_mode = window['video_streaming_mode'];
               }
@@ -8955,6 +9009,9 @@ class WorkerWebSocket {
                 const backends = obj.settings.encoder_backends.value;
                 encoderBackends = isEncoderBackends(backends) ? backends : null;
               }
+              // After the backend table, which says whether the stream runs at 10 bits at all.
+              if (video_10bit) declineUndecodableTenBit('10-bit the server announced is not decoded here');
+              returnTenBitWorker();
               if (typeof window['encoder'] === 'string') settleServerEncoder(window['encoder'], obj.settings.encoder);
               const serverForcesManual = obj.settings && obj.settings.manual_resolution && obj.settings.manual_resolution.value === true;
 
@@ -10730,6 +10787,10 @@ function restartDecodersForAcceleration(): void {
 function initiateFallback(error: Error | DOMException, context: string): void {
     if (error.name === 'QuotaExceededError' || (error.message && error.message.includes('reclaimed'))) {
         console.warn(`[initiateFallback] Ignoring soft error (Context: ${context}): Codec reclaimed by browser. Waiting for tab focus to re-initialize.`);
+        return;
+    }
+    if (!window.isFallingBack && answerTenBitDecodeError()) {
+        console.warn(`[initiateFallback] Decoder error (Context: ${context}) on a 10-bit stream this browser shows no picture of; 10-bit goes off, the decoder stays.`);
         return;
     }
     if (!softwareDecodeAttempted && !window.isFallingBack &&

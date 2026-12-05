@@ -24,7 +24,10 @@
 // them, and at 8 bits where neither does, and the run holds whichever applies.
 // A -cpu suffix forces the software encoder. ws-refused and wr-refused drive
 // an engine whose decoder gives no 10-bit picture back, whatever this one's
-// really does, and ws-default the server's own unlocked default against it.
+// really does, and ws-default the server's own unlocked default against it,
+// whose 10-bit stream reaches the page before the refusal reaches the server
+// where the engine answers late: the errors it raises there are the stream's,
+// not the decoder's, so the tab is left on the decoder the browser picks.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -66,6 +69,32 @@ const REFUSE_TEN_BIT_JS = String.raw`
 })();
 `;
 
+// The same engine, whose answer to the client's 10-bit question (the decode of
+// a 320x240 key frame) comes 1.5 s late, as a cold decoder's first can: the
+// server's own 10-bit stream then reaches the decoder before the refusal
+// reaches the server.
+const LATE_TEN_BIT_ANSWER_JS = String.raw`
+(() => {
+  if (typeof VideoDecoder === 'undefined') return;
+  const probe = (d) => d.__tenBit && d.__probe;
+  const configure = VideoDecoder.prototype.configure;
+  VideoDecoder.prototype.configure = function (cfg) {
+    this.__probe = !!cfg && cfg.codedWidth === 320 && cfg.codedHeight === 240;
+    return configure.call(this, cfg);
+  };
+  const decode = VideoDecoder.prototype.decode;
+  VideoDecoder.prototype.decode = function (chunk) {
+    if (probe(this)) return;
+    return decode.call(this, chunk);
+  };
+  const flush = VideoDecoder.prototype.flush;
+  VideoDecoder.prototype.flush = function () {
+    if (probe(this)) return new Promise((resolve) => setTimeout(resolve, 1500));
+    return flush.call(this);
+  };
+})();
+`;
+
 /** Stores the encoder, and 10-bit where asked, before the client's first line runs. */
 function initScript(mode: string, encoder: string, stored = true): string {
     return `
@@ -100,6 +129,25 @@ function stored10bit(page: Page): Promise<string | null> {
         const k = (location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_');
         return localStorage.getItem(k + '_video_10bit');
     }));
+}
+
+/** Why the tab decodes in software, where it has turned to software decode. */
+function softwareDecode(page: Page): Promise<string | null> {
+    return within(page.evaluate(() => {
+        const k = (location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_');
+        return sessionStorage.getItem(k + '_prefer_software_decode');
+    }));
+}
+
+/** Whether the page keeps 10-bit on, once the refusal has had `timeoutS` to land where it is due. */
+async function keeps10bit(page: Page, mode: string, refused: boolean, timeoutS = 15): Promise<boolean> {
+    for (const until = Date.now() + timeoutS * 1000; ;) {
+        const kept = mode === 'websockets'
+            ? (await stored10bit(page)) !== 'false'
+            : Boolean(await within(page.evaluate(() => window.video_10bit)));
+        if (!kept || !refused || Date.now() >= until) return kept;
+        await sleep(250);
+    }
 }
 
 /**
@@ -158,7 +206,8 @@ async function drive(res: Checks, url: string, host: Host, picture: Picture, d: 
     const browser = await launchBrowser(d.engine);
     try {
         const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
-        await ctx.addInitScript({ content: SETTINGS_JS + initScript(d.mode, encoder, d.stored) + (d.refused ? REFUSE_TEN_BIT_JS : '') });
+        const refuse = d.refused ? REFUSE_TEN_BIT_JS + (d.stored ? '' : LATE_TEN_BIT_ANSWER_JS) : '';
+        await ctx.addInitScript({ content: SETTINGS_JS + initScript(d.mode, encoder, d.stored) + refuse });
         const page = await ctx.newPage();
         const said: string[] = [];
         page.on('console', (m) => said.push(m.text()));
@@ -182,9 +231,7 @@ async function drive(res: Checks, url: string, host: Host, picture: Picture, d: 
                 picture.matches(await picture.wait(page)), encoderNow);
             return;
         }
-        const kept = d.mode === 'websockets'
-            ? (await stored10bit(page)) !== 'false'
-            : Boolean(await within(page.evaluate(() => window.video_10bit)));
+        const kept = await keeps10bit(page, d.mode, d.refused);
         if (d.refused) res.check(`[${tag}] an engine that shows no 10-bit picture has it turned off`, !kept, said.slice(-3));
         const want = kept && carried ? 10 : 8;
         const line = await waitDepth(host, want);
@@ -194,6 +241,15 @@ async function drive(res: Checks, url: string, host: Host, picture: Picture, d: 
         res.check(`[${tag}] the painted picture decodes`, picture.matches(sample), sample);
         const off = said.filter((t) => t.includes('10-bit is off'));
         if (d.mode === 'websockets') res.check(`[${tag}] turning it off is said once, and only then`, off.length === (kept ? 0 : 1), off.length ? off : kept);
+        // No decoder shows a picture the engine has no 10 bits for, so the
+        // refusal is no reason to retry on software decode, nor to keep the
+        // tab off its hardware decoder after.
+        if (d.refused && d.mode === 'websockets') {
+            const retried = said.filter((t) => t.includes('retrying on software decode'));
+            const software = await softwareDecode(page);
+            res.check(`[${tag}] the refusal is not taken for a decoder fault`, !retried.length && software === null,
+                retried.length ? retried.map((t) => t.slice(0, 100)) : software);
+        }
     } finally {
         await closeBrowser(browser);
     }
