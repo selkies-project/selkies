@@ -168,6 +168,10 @@ pub struct DisplayState {
     /// reference depth because two pages or more streamed the display, or its owner's paced
     /// path was left frames (`deepen_references`).
     pub deepened: bool,
+    /// When the depth was taken for a paced path, which gives it back once the path stays on
+    /// time (`WsService::settle_paced_depth`), and how long on time that takes.
+    pub deepened_for_path: Option<f64>,
+    pub paced_depth_hold_s: f64,
     pub position: String,
     pub video_active: bool,
     pub encoder: String,
@@ -221,6 +225,8 @@ impl DisplayState {
             height: 0,
             laid_out: None,
             deepened: false,
+            deepened_for_path: None,
+            paced_depth_hold_s: crate::ws::server::PACED_DEPTH_HOLD_S,
             position: "right".into(),
             video_active,
             encoder: seeds.encoder.clone(),

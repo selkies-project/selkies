@@ -441,8 +441,9 @@ Each is documented in full where named; read that before changing the subsystem.
   buffer of their own (libvpx, SVT-AV1 at a constant rate from 4.2, VA-API's VP8 and VP9, and its AV1 where the
   driver takes the session's picture headers) predict past it. x264 also takes its depth at the first run its
   owner's paced path is left, on the key frame that ends that run: a key frame for every run would cross the path
-  slower than the next run lasts. Where the session names no reference, the relay skips such a page ahead to the
-  next key frame instead (`crates/selkies/src/ws/relay.rs` module docblock).
+  slower than the next run lasts. It gives that depth back once the path has stayed on time for ten seconds, a wait
+  each return doubles; past 80 s it keeps it. Where the session names no reference, the relay skips such a page
+  ahead to the next key frame instead (`crates/selkies/src/ws/relay.rs` module docblock).
 - The webcam uplink mirrors the microphone: nothing about a frame is decoded or copied in the server
   (`web/selkies-web-core/lib/webcam-capture.ts` header, `crates/selkies/src/webcam` module docblock,
   `addons/v4l2-interposer/v4l2_interposer.c` header for the interposer's locking rules).

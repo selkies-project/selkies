@@ -2113,6 +2113,68 @@ async fn a_paced_paths_first_run_has_a_one_reference_encoder_take_its_own_depth(
     );
 }
 
+/// An x264 session that took its own depth for its page's paced path keeps one reference again
+/// once the path has stayed on time for the hold, which each return doubles; a path that narrows
+/// again and again leaves the depth for good once the hold passes its most.
+#[tokio::test]
+async fn a_paced_paths_depth_is_given_back_once_the_path_stays_on_time() {
+    use crate::ws::server::{PACED_DEPTH_HOLD_MAX_S, PACED_DEPTH_HOLD_S};
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
+    let frames = |rig: &Rig| {
+        rig.service.st.lock().instances[PRIMARY_DISPLAY]
+            .settings
+            .video_reference_frames
+    };
+    rig.service
+        .st
+        .lock()
+        .instances
+        .get_mut(PRIMARY_DISPLAY)
+        .unwrap()
+        .settings
+        .encode_node_index = -1;
+    describe_encoder(&rig, "x264", false);
+    let mut hold = PACED_DEPTH_HOLD_S;
+    let mut returns = 0;
+    while hold <= PACED_DEPTH_HOLD_MAX_S {
+        assert!(
+            rig.service
+                .relay_lost(owner.id(), PRIMARY_DISPLAY, 10, true, true)
+        );
+        assert_eq!(frames(&rig), 0, "deep for the paced path");
+        let tunables = capture.count("tunables");
+        let deepened = crate::ws::now();
+        rig.service
+            .backpressure_check(PRIMARY_DISPLAY, &link, deepened + hold - 1.0, 0.0)
+            .await;
+        assert_eq!(frames(&rig), 0, "within the hold of {hold} s");
+        rig.service
+            .backpressure_check(PRIMARY_DISPLAY, &link, deepened + hold + 0.5, 0.0)
+            .await;
+        assert_eq!(frames(&rig), 1, "after a hold of {hold} s on time");
+        assert_eq!(capture.count("tunables"), tunables + 1, "taken live");
+        returns += 1;
+        hold *= 2.0;
+    }
+    assert_eq!(returns, 4);
+    assert!(
+        rig.service
+            .relay_lost(owner.id(), PRIMARY_DISPLAY, 20, true, true)
+    );
+    rig.service
+        .backpressure_check(PRIMARY_DISPLAY, &link, crate::ws::now() + 1000.0, 0.0)
+        .await;
+    assert_eq!(
+        frames(&rig),
+        0,
+        "a path that kept narrowing keeps the depth"
+    );
+}
+
 /// Only a paced path's run on an x264 session that keeps one reference deepens it: a run the
 /// gate opened, a run on a deeper encoder, and one on any other encoder under the cap each reach
 /// the encoder as a loss.
