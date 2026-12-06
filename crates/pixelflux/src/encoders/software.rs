@@ -2344,7 +2344,7 @@ pub fn encode_cpu_from(
     requested_idr: bool,
 ) -> Vec<EncodedStripe> {
     #[cfg(not(feature = "gpl"))]
-    let _ = planes;
+    let _ = (planes, current);
     let codec = settings.codec;
     let scheduled = codec.is_video() && crate::pipeline::periodic_idr_due(settings, frame_counter);
     let n_processing_stripes = stripe_count(height, codec);
@@ -2380,6 +2380,7 @@ pub fn encode_cpu_from(
     // within its buffer, and OpenH264, which moves its quantizer only by a rebuild, past its frame
     // skip, a skipped frame telling nothing of the picture (`rc_bytes` 0).
     let converges = codec.is_video() && settings.video_cbr_mode;
+    #[cfg(feature = "gpl")]
     let motion_floor = if settings.video_min_qp > 0 || !converges {
         settings.video_min_qp
     } else {
@@ -2740,6 +2741,9 @@ pub fn encode_cpu_from(
                 hold = Some(refresh_crf);
             }
         }
+        // Only x264's refresh and the peak's spent cleanup read it.
+        #[cfg(not(feature = "gpl"))]
+        let _ = cleaning;
         // A constant-quality stripe is cleaned up through its session quality, as main's
         // paint-over was (`pipeline::decide_constant_quality`): x264's rate factor or
         // OpenH264's rebuild at the held index, where a key frame takes the library's intra
