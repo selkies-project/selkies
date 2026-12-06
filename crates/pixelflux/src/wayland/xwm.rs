@@ -781,6 +781,11 @@ impl XWaylandShellHandler for AppState {
 /// it; `None` drops the X11 ownership this side holds. A selection an X11 client took is
 /// never announced back, since only the compositor's own setters carry it and they reach no
 /// [`SelectionHandler`](smithay::wayland::selection::SelectionHandler).
+///
+/// The manager sends the ownership change before it returns (the fork's
+/// `X11Wm::new_selection` flushes its connection), so the X11 client that held the selection
+/// is told it lost it at once: one that pastes its own copy for as long as it owns the
+/// selection, as Wine does, would otherwise paste that until the manager's next X11 event.
 pub(crate) fn announce_selection(
     state: &mut AppState,
     selection: SelectionTarget,

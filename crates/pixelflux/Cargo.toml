@@ -125,7 +125,7 @@ openh264 = ["codec-sys/kvazaar"]
 # Selkies' fork: upstream 928d4a9b with the commits of its `selkies` branch on top.
 [dependencies.smithay]
 git = "https://github.com/selkies-project/smithay"
-rev = "dc48932e2fd0170670d80cc2a89319cdaa317664"
+rev = "e84120286a741eb7b2715b4fddf104067419f248"
 default-features = false
 features = [
     "backend_drm",

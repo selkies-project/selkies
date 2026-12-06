@@ -152,6 +152,7 @@ pub static SUITES: &[Suite] = &[
     suite(rust!("ack_latency.rs"), "integration", 300),
     suite(rust!("audit_webhook.rs"), "integration", 600),
     suite(rust!("clipboard_read_stall.rs"), "integration", 300),
+    suite(rust!("xwayland_selection.rs"), "integration", 300),
     suite(rust!("audio_start_stall.rs"), "integration", 300),
     suite(rust!("verbs_before_settings.rs"), "integration", 300),
     suite(rust!("protocol.rs"), "integration", 900),

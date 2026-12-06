@@ -104,16 +104,19 @@ impl Drop for Worker {
     }
 }
 
-/// An owner of CLIPBOARD on a display. Dropping it releases the selection: a connection left
+/// An owner of a selection on a display, CLIPBOARD unless it was made with
+/// [`SelectionOwner::serving_primary`]. Dropping it releases the selection: a connection left
 /// open would keep a window the owner with nobody answering, and wedge the next server's read.
 pub struct SelectionOwner {
     window: Window,
+    /// The selection owned, by name.
+    selection: &'static [u8],
     lost: Arc<AtomicBool>,
     _worker: Worker,
 }
 
-/// Own CLIPBOARD on `display` with a window of `connection`'s; that window.
-fn own_clipboard(connection: &RustConnection, root: Window) -> Option<Window> {
+/// Own the selection named `selection` on `display` with a window of `connection`'s; that window.
+fn own_selection(connection: &RustConnection, root: Window, selection: &[u8]) -> Option<Window> {
     let window = connection.generate_id().ok()?;
     connection
         .create_window(
@@ -130,14 +133,14 @@ fn own_clipboard(connection: &RustConnection, root: Window) -> Option<Window> {
             &CreateWindowAux::new(),
         )
         .ok()?;
-    let clipboard = connection
-        .intern_atom(false, b"CLIPBOARD")
+    let selection = connection
+        .intern_atom(false, selection)
         .ok()?
         .reply()
         .ok()?
         .atom;
     connection
-        .set_selection_owner(window, clipboard, x11rb::CURRENT_TIME)
+        .set_selection_owner(window, selection, x11rb::CURRENT_TIME)
         .ok()?;
     connection.flush().ok()?;
     Some(window)
@@ -156,10 +159,12 @@ impl SelectionOwner {
     /// When the display does not answer.
     pub fn silent(display: &str) -> SelectionOwner {
         let (connection, root) = open(display).expect("the X display, for a selection owner");
-        let window = own_clipboard(&connection, root).expect("CLIPBOARD, for a silent owner");
+        let window =
+            own_selection(&connection, root, b"CLIPBOARD").expect("CLIPBOARD, for a silent owner");
         // The connection is the ownership: it lives on a thread that only waits to be ended.
         SelectionOwner {
             window,
+            selection: b"CLIPBOARD",
             lost: Arc::new(AtomicBool::new(false)),
             _worker: Worker::start(move |stop| {
                 while !stop.load(Ordering::Relaxed) {
@@ -180,6 +185,17 @@ impl SelectionOwner {
             .expect("CLIPBOARD, for an owner that answers")
     }
 
+    /// Own PRIMARY on `display`, as a selection of text does, and hand `payload` to any
+    /// requestor, offering `UTF8_STRING`.
+    ///
+    /// # Panics
+    ///
+    /// When the display does not answer.
+    pub fn serving_primary(display: &str, payload: &[u8]) -> SelectionOwner {
+        SelectionOwner::offering_on(display, b"PRIMARY", &[], Some(payload))
+            .expect("PRIMARY, for an owner that answers")
+    }
+
     /// Own CLIPBOARD on `display` as an application does: `formats` are the targets offered, each
     /// answered with its own bytes, and `fallback`, where given, answers any other target,
     /// `UTF8_STRING` offered for it; without one another target is refused.
@@ -192,9 +208,20 @@ impl SelectionOwner {
         formats: &[(String, Vec<u8>)],
         fallback: Option<&[u8]>,
     ) -> Result<SelectionOwner, String> {
+        SelectionOwner::offering_on(display, b"CLIPBOARD", formats, fallback)
+    }
+
+    /// As [`SelectionOwner::offering`], for the selection named `selection`.
+    fn offering_on(
+        display: &str,
+        selection: &'static [u8],
+        formats: &[(String, Vec<u8>)],
+        fallback: Option<&[u8]>,
+    ) -> Result<SelectionOwner, String> {
         let (connection, root) =
             open(display).ok_or_else(|| format!("{display} did not answer"))?;
-        let window = own_clipboard(&connection, root).ok_or("CLIPBOARD could not be taken")?;
+        let window = own_selection(&connection, root, selection)
+            .ok_or_else(|| format!("{} could not be taken", String::from_utf8_lossy(selection)))?;
         let atom = |name: &[u8]| {
             connection
                 .intern_atom(false, name)
@@ -299,12 +326,13 @@ impl SelectionOwner {
         });
         Ok(SelectionOwner {
             window,
+            selection,
             lost,
             _worker: worker,
         })
     }
 
-    /// Whether this owner still holds CLIPBOARD on `display`: nothing took it since.
+    /// Whether this owner still holds its selection on `display`: nothing took it since.
     #[must_use]
     pub fn owns(&self, display: &str) -> bool {
         if self.lost.load(Ordering::Relaxed) {
@@ -312,14 +340,14 @@ impl SelectionOwner {
         }
         let asked = || -> Option<bool> {
             let (connection, _) = open(display)?;
-            let clipboard = connection
-                .intern_atom(false, b"CLIPBOARD")
+            let selection = connection
+                .intern_atom(false, self.selection)
                 .ok()?
                 .reply()
                 .ok()?
                 .atom;
             let owner = connection
-                .get_selection_owner(clipboard)
+                .get_selection_owner(selection)
                 .ok()?
                 .reply()
                 .ok()?

@@ -70,7 +70,7 @@ contains it.
 | CPython (`libpython`) | PSF-2.0 | permissive | both | extension module: symbols come from the hosting interpreter, nothing is linked | `pyo3` with `extension-module` |
 | glibc (`libc`, `libm`, `libpthread`, `libdl`) | LGPL-2.1-or-later | weak copyleft | both | linked shared libraries, as for every program; musllinux wheels use musl (MIT) | C runtime |
 | libgcc_s, libstdc++ | GPL-3.0-or-later WITH GCC-exception-3.1 | permissive in effect (the runtime library exception covers linked programs) | libgcc_s: both; libstdc++: whenever OpenH264 is compiled in, the only C++ code | linked shared libraries; excluded from the wheel | GCC runtime |
-| smithay (git dependency on Selkies' fork `selkies-project/smithay`, rev `dc48932e`) | MIT | permissive | both | Rust source, compiled in | the only non-crates.io crate; `deny.toml` allows exactly that repository |
+| smithay (git dependency on Selkies' fork `selkies-project/smithay`, rev `e8412028`) | MIT | permissive | both | Rust source, compiled in | the only non-crates.io crate; `deny.toml` allows exactly that repository |
 
 ## Rust crates
 
