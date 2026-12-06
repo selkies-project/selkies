@@ -420,8 +420,9 @@ impl Bus {
 
     /// The tree of the window of process `pid` titled `title`, placed where `placement` says,
     /// holding at most `budget` controls. The window is matched among the process's toplevel
-    /// objects by its title, else by the size of its client area, else by its title with
-    /// something written into its middle, else it is the only one.
+    /// objects by its title, else by the size of its client area where that size is no other
+    /// object's (two maximized windows share theirs), else by its title with something written
+    /// into its middle, else it is the only one.
     pub fn window_tree(
         &self,
         pid: u32,
@@ -477,9 +478,11 @@ impl Bus {
                     })
                 })
                 .or_else(|| {
-                    candidates
-                        .iter()
-                        .position(|(_, _, _, size)| size.is_some_and(|s| (s.w, s.h) == client))
+                    let fits = |(_, _, _, size): &(_, _, _, Option<Rect>)| {
+                        size.is_some_and(|s| (s.w, s.h) == client)
+                    };
+                    let first = candidates.iter().position(fits)?;
+                    (candidates.iter().rposition(fits) == Some(first)).then_some(first)
                 })
                 .or_else(|| {
                     candidates
