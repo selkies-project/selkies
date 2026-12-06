@@ -226,6 +226,16 @@ fn page_in_device_pixels(page: Rect, placement: &Placement) -> bool {
         || f64::from(page.y + page.h) > bottom + PAGE_SLACK
 }
 
+/// Whether an object named `name` is the window titled `title` with something written into its
+/// middle: Chromium names its window after the tab and what the tab is doing ("127.0.0.1 -
+/// Network error - Chromium") where it gives the window manager the tab alone ("127.0.0.1 -
+/// Chromium").
+fn title_around(name: &str, title: &str) -> bool {
+    title.rsplit_once(" - ").is_some_and(|(head, tail)| {
+        name.starts_with(&format!("{head} - ")) && name.ends_with(&format!(" - {tail}"))
+    })
+}
+
 /// Why a window has no tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Miss {
@@ -410,7 +420,8 @@ impl Bus {
 
     /// The tree of the window of process `pid` titled `title`, placed where `placement` says,
     /// holding at most `budget` controls. The window is matched among the process's toplevel
-    /// objects by its title, else by the size of its client area, else it is the only one.
+    /// objects by its title, else by the size of its client area, else by its title with
+    /// something written into its middle, else it is the only one.
     pub fn window_tree(
         &self,
         pid: u32,
@@ -469,6 +480,11 @@ impl Bus {
                     candidates
                         .iter()
                         .position(|(_, _, _, size)| size.is_some_and(|s| (s.w, s.h) == client))
+                })
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .position(|(_, _, name, _)| title_around(name, title))
                 })
                 .or((candidates.len() == 1).then_some(0))
                 .ok_or(Miss::Unmatched)?;
@@ -596,6 +612,15 @@ mod tests {
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn a_title_with_something_written_into_its_middle_is_the_same_window() {
+        let title = "127.0.0.1 - Chromium";
+        assert!(title_around("127.0.0.1 - Network error - Chromium", title));
+        assert!(!title_around("Probe - Chromium", title));
+        assert!(!title_around("127.0.0.1 - Network error - Firefox", title));
+        assert!(!title_around("Restore pages?", "Untitled"));
     }
 
     #[test]
