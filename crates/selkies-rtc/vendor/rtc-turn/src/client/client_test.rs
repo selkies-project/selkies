@@ -8,6 +8,16 @@ fn test_crypto_provider() -> std::sync::Arc<dyn crypto::RTCCryptoProvider> {
     crypto::default_provider().expect("a built-in crypto provider must be enabled for tests")
 }
 
+/// A key for the run, other than the one the client starts with.
+fn fresh_password() -> String {
+    let mut bytes = [0u8; 8];
+    test_crypto_provider()
+        .random()
+        .fill(&mut bytes)
+        .expect("random bytes");
+    hex::encode(bytes)
+}
+
 fn create_listening_test_client(rto_in_ms: u64) -> Result<(UdpSocket, Client)> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
 
@@ -1392,7 +1402,11 @@ fn test_forged_success_responses_are_discarded() -> Result<()> {
 /// Servers can't sign all of their errors. One that is signed has to be signed right, though.
 #[test]
 fn test_error_responses_may_be_unsigned() -> Result<()> {
-    for (password, accepted) in [(None, true), (Some("pass"), true), (Some("word"), false)] {
+    for (case, password, accepted) in [
+        ("unsigned", None, true),
+        ("signed with the key", Some("pass"), true),
+        ("signed with another key", Some("word"), false),
+    ] {
         for (mut test, request) in signed_requests()? {
             let error = build(
                 &[
@@ -1410,7 +1424,7 @@ fn test_error_responses_may_be_unsigned() -> Result<()> {
             assert_eq!(
                 !test.client.has_transaction(&request.transaction_id),
                 accepted,
-                "{} {password:?}",
+                "{} {case}",
                 request.typ.method
             );
         }
@@ -1451,11 +1465,12 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
     let mut test = TestClient::established()?;
     test.client.refresh_allocations(test.now)?;
     let request = test.request();
+    let replaced = fresh_password();
     test.client
-        .update_credentials("user".to_owned(), "new".to_owned())?;
+        .update_credentials("user".to_owned(), replaced.clone())?;
 
     let response = granted(&request, RELAYED, 300);
-    test.receive(TURN_SERVER, &build(&response, Some("new")))?;
+    test.receive(TURN_SERVER, &build(&response, Some(&replaced)))?;
     assert!(test.client.has_transaction(&request.transaction_id));
     test.receive(TURN_SERVER, &build(&response, Some("pass")))?;
     assert!(!test.client.has_transaction(&request.transaction_id));
@@ -1467,7 +1482,7 @@ fn test_response_to_a_request_signed_with_replaced_credentials() -> Result<()> {
     test.client.refresh_allocations(test.now)?;
     let request = test.request();
     let response = granted(&request, RELAYED, 300);
-    test.receive(TURN_SERVER, &build(&response, Some("new")))?;
+    test.receive(TURN_SERVER, &build(&response, Some(&replaced)))?;
     assert!(!test.client.has_transaction(&request.transaction_id));
     Ok(())
 }

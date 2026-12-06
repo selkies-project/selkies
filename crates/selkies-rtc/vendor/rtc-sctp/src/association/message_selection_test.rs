@@ -100,7 +100,7 @@ fn message_id_exhaustion_preserves_write_state_and_input() -> Result<()> {
         MessageId::new(u64::MAX - 1),
         a.pending_queue.peek().unwrap().message_id
     );
-    let sequence = a.transmit_streams.get(&1).map(|tx| tx.next_ssn);
+    let sequence = a.transmit_streams.get(&1).map(|tx| tx.next_sequence);
     a.stream(1)?
         .set_buffered_amount_high_threshold(queued.len() + 1)?;
     while a.poll().is_some() {}
@@ -114,7 +114,7 @@ fn message_id_exhaustion_preserves_write_state_and_input() -> Result<()> {
         ));
         assert_eq!(original, input, "a failed write must not consume input");
         assert_eq!(u64::MAX, a.next_message_id, "identities must not wrap");
-        assert_eq!(sequence, a.transmit_streams.get(&1).map(|tx| tx.next_ssn));
+        assert_eq!(sequence, a.transmit_streams.get(&1).map(|tx| tx.next_sequence));
         assert_eq!(queued.len(), a.stream(1)?.buffered_amount()?);
         assert_eq!(1, a.pending_queue.len());
         assert_eq!(queued.len(), a.pending_queue.get_num_bytes());

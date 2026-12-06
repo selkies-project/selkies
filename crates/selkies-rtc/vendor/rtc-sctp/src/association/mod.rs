@@ -3016,8 +3016,8 @@ impl Association {
                 .get(&c.stream_identifier)
                 .copied()
                 .ok_or_else(|| Error::OtherSctpErr("missing transmit stream".into()))?;
-            let ssn = tx.abandon_tail(message.id)?;
-            Some((c.stream_identifier, tx, ssn))
+            let sequence = tx.abandon_tail(message.id)?;
+            Some((c.stream_identifier, tx, sequence))
         } else {
             None
         };
@@ -3026,8 +3026,8 @@ impl Association {
             self.transmit_streams.insert(si, tx);
         }
         for mut c in tail {
-            if let Some((_, _, ssn)) = tail_state {
-                c.stream_sequence_number = ssn;
+            if let Some((_, _, sequence)) = tail_state {
+                c.stream_sequence_number = sequence;
                 c.tsn = self.generate_next_tsn();
                 inflight.push(c.tsn);
                 self.inflight_queue.push_no_check(c);
@@ -3449,14 +3449,14 @@ impl Association {
         let si = first.stream_identifier;
         let slot = self.transmit_streams.get_mut(&si);
         let mut tx = slot.as_deref().copied().unwrap_or_default();
-        let ssn = tx.assign_ssn(first)?;
+        let sequence = tx.assign_sequence(first)?;
         if let Some(mut c) = self.pending_queue.pop(beginning_fragment, unordered) {
             if let Some(slot) = slot {
                 *slot = tx;
             } else {
                 self.transmit_streams.insert(si, tx);
             }
-            c.stream_sequence_number = ssn;
+            c.stream_sequence_number = sequence;
             c.tsn = self.generate_next_tsn();
 
             // RTT baseline only; maxPacketLifeTime measures from `created_at`.

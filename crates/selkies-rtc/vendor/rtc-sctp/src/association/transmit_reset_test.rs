@@ -109,7 +109,7 @@ fn test_reset_result_renumbers_only_released_messages() -> Result<()> {
                     let now = Instant::now();
                     let ppi = PayloadProtocolIdentifier::Binary;
                     a.open_stream(1, ppi)?;
-                    a.transmit_streams.entry(1).or_default().next_ssn = initial_ssn;
+                    a.transmit_streams.entry(1).or_default().next_sequence = initial_ssn;
                     a.stream(1)?
                         .write_sctp(now, &Bytes::from_static(b"old"), ppi)?;
                     let old_tsn = transmitted_data(&a.gather_outbound(now).0)[0].tsn;
@@ -729,7 +729,7 @@ fn test_pending_reset_can_contain_two_stream_generations() -> Result<()> {
                             }
                         }
                     }
-                    assert_eq!(next_ssn, sender.transmit_streams[&1].next_ssn);
+                    assert_eq!(next_ssn, sender.transmit_streams[&1].next_sequence);
                     let mut receiver = timed_test_association();
                     receiver.peer_last_tsn = sent[0].tsn - 1;
                     for chunk in &sent {
