@@ -5645,6 +5645,7 @@ mod tests {
 pub(crate) mod gpu_tests {
     use super::*;
     use crate::encoders::reference::REFERENCE_FRAMES;
+    use std::path::Component;
 
     /// Test helper: H.264 full-frame capture settings at `w×h`, `fps`, CRF 25.
     fn settings(w: i32, h: i32, fps: f64) -> CaptureSettings {
@@ -5996,7 +5997,11 @@ pub(crate) mod gpu_tests {
             "init={init_ms:.1}ms grow(720p->1080p)={grow_ms:.1}ms shrink(1080p->480p)={shrink_ms:.1}ms"
         );
         if let Ok(path) = std::env::var("NVENC_TEST_DUMP") {
-            std::fs::write(&path, &stream).unwrap();
+            let dump = std::path::absolute(&path).unwrap();
+            if !(dump.is_absolute() && !dump.components().any(|c| c == Component::ParentDir)) {
+                panic!("NVENC_TEST_DUMP={path} names a parent directory");
+            }
+            std::fs::write(&dump, &stream).unwrap();
             println!("wrote {} bytes to {path}", stream.len());
         }
     }

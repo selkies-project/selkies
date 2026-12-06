@@ -46,8 +46,7 @@ pub(crate) fn rerun_alone(test: &str) -> bool {
     if std::env::var_os(CHILD).is_some() {
         return false;
     }
-    let exe = std::env::current_exe().expect("the test binary");
-    let output = std::process::Command::new(exe)
+    let output = std::process::Command::new("/proc/self/exe")
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
         .output()

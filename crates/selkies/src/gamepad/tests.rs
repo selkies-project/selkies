@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1591,6 +1591,13 @@ fn shim_child() {
                 break;
             }
             raw.extend_from_slice(&buf[..n]);
+        }
+        if !(collected.is_absolute() && !collected.components().any(|c| c == Component::ParentDir))
+        {
+            panic!(
+                "SELKIES_SHIM_COLLECTED={} is not an absolute path without '..'",
+                collected.display()
+            );
         }
         std::fs::write(&collected, &raw).unwrap();
         pad.close().await;

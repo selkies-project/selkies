@@ -274,6 +274,7 @@ impl Pair {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Component, Path};
 
     /// The events a device emits reach its consumer byte for byte.
     ///
@@ -288,11 +289,15 @@ mod tests {
     #[ignore]
     fn emitted_events_reach_the_device_byte_for_byte() {
         let path = std::env::var("UINPUT_SHIM_STREAM").expect("UINPUT_SHIM_STREAM");
+        let stream = Path::new(&path);
+        if !(stream.is_absolute() && !stream.components().any(|c| c == Component::ParentDir)) {
+            panic!("UINPUT_SHIM_STREAM={path} is not an absolute path without '..'");
+        }
         let keyboard = Device::keyboard().expect("the emulator serves /dev/uinput");
         keyboard.emit(EV_KEY, 30, 1).unwrap();
         keyboard.emit(EV_KEY, 30, 0).unwrap();
         drop(keyboard);
-        let raw = std::fs::read(&path).expect("event stream");
+        let raw = std::fs::read(stream).expect("event stream");
         let size = std::mem::size_of::<InputEvent>();
         let mut events: Vec<(u16, u16, i32)> = Vec::new();
         let mut at = 0;

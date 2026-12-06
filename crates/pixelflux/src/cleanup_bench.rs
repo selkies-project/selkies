@@ -43,6 +43,8 @@ use crate::fixtures::{Canvas, changed_blocks, paint_video};
 use crate::pipeline::X11Pipeline;
 use crate::webcam::decode::{Decoder, JpegDecoder, VideoDecoder};
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::Component;
 use std::time::Instant;
 
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -50,6 +52,19 @@ fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// Creates the file an output variable (`ROWS`, `STREAM`, `SOURCE`) names, a relative path taken
+/// against the working directory; one through `..` is refused.
+fn create_output(path: &str) -> std::io::Result<std::fs::File> {
+    let path = std::path::absolute(path)?;
+    if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "names a parent directory",
+        ));
+    }
+    std::fs::File::create(&path)
 }
 
 impl Canvas {
@@ -306,7 +321,7 @@ fn cleanup_bench() {
     let rows_path = std::env::var("PF_BENCH_ROWS").ok();
     let mut stream = std::env::var("PF_BENCH_STREAM")
         .ok()
-        .map(|path| std::fs::File::create(&path).unwrap_or_else(|e| panic!("{path}: {e}")));
+        .map(|path| create_output(&path).unwrap_or_else(|e| panic!("{path}: {e}")));
     let mut frame = vec![0u8; w * 4 * h];
     let mut previous = vec![0u8; w * 4 * h];
     let mut video_psnr: Vec<(i64, f64)> = Vec::new();
@@ -442,7 +457,9 @@ fn cleanup_bench() {
         ));
     }
     if let Ok(path) = std::env::var("PF_BENCH_SOURCE") {
-        std::fs::write(&path, &frame).unwrap_or_else(|e| panic!("{path}: {e}"));
+        create_output(&path)
+            .and_then(|mut file| file.write_all(&frame))
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
     }
     if let Some(path) = rows_path {
         let rows: Vec<String> = records
@@ -451,7 +468,9 @@ fn cleanup_bench() {
                 format!("[{rel},{bytes},\"{kinds}\",{ms:.2},{q:.3},{ss:.5}]")
             })
             .collect();
-        std::fs::write(&path, format!("[{}]\n", rows.join(","))).expect("rows");
+        create_output(&path)
+            .and_then(|mut file| file.write_all(format!("[{}]\n", rows.join(",")).as_bytes()))
+            .expect("rows");
     }
     let resume_at = still as i64;
     for (rel, bytes, kinds, ms, q, ss) in &records {

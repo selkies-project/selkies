@@ -371,6 +371,12 @@ async fn a_write_the_session_refuses_is_made_again_in_its_process() {
     let display = std::env::var("DISPLAY").expect("a display name");
     let written = PathBuf::from(std::env::var("DENSITY_WRITTEN").expect("the record"));
     let refused = PathBuf::from(std::env::var("DENSITY_REFUSED").expect("the refusal"));
+    if !(refused.is_absolute() && !refused.components().any(|c| c == Component::ParentDir)) {
+        panic!(
+            "DENSITY_REFUSED={} is not an absolute path without '..'",
+            refused.display()
+        );
+    }
     let stand_ins = home().join("stand-ins");
     std::fs::create_dir_all(&stand_ins).expect("stand-ins");
     std::fs::write(&refused, "").expect("refusal");

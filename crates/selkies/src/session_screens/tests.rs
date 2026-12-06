@@ -9,7 +9,7 @@
 //! verdict, and the apps runner (the `apps_local_repo` suite).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -866,6 +866,9 @@ async fn a_nested_labwc_follows_the_layout_passes_in_its_process() {
     crate::settings::install(Settings::parse(&["--wayland=true".to_string()], &|_| None));
     let runtime = std::env::var("XDG_RUNTIME_DIR").expect("a private runtime directory");
     let config = Path::new(&runtime).join("config");
+    if !(config.is_absolute() && !config.components().any(|c| c == Component::ParentDir)) {
+        panic!("XDG_RUNTIME_DIR={runtime} is not an absolute path without '..'");
+    }
     std::fs::create_dir_all(config.join("labwc")).expect("configuration");
     std::fs::write(
         config.join("labwc/rc.xml"),
