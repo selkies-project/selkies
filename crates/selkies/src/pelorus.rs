@@ -186,6 +186,12 @@ impl Unreadable {
                  --force-renderer-accessibility, or use a screenshot of the window."
                     .to_string(),
             ),
+            Unreadable::Miss(Miss::Unmatched) => (
+                StatusCode::CONFLICT,
+                "This application describes its windows, but none of them could be matched to this \
+                 one; use a screenshot of the window."
+                    .to_string(),
+            ),
             Unreadable::Miss(_) => (
                 StatusCode::CONFLICT,
                 "This application does not describe its window (it draws its own interface); use a \
