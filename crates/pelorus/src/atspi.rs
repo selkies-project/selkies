@@ -206,6 +206,26 @@ const TEXT_ROLES: &[&str] = &[
 /// The roles a toplevel window's object carries.
 const WINDOW_ROLES: &[&str] = &["frame", "dialog", "window", "file chooser", "alert"];
 
+/// How far, in the client's units, a page may reach past its client area and still count in
+/// them: the window manager's pixels divided by a fractional scale round either way.
+const PAGE_SLACK: f64 = 2.0;
+
+/// Whether a Chromium page whose rectangle is `page` counts in device pixels.
+///
+/// Chromium reports its own interface (tabs, toolbar, menus) in the client's units, which the
+/// output's scale multiplies, but a page (`document web` and everything under it) in device
+/// pixels, the scale already applied. A page fills the client area to its right and bottom
+/// edges, so in device pixels it reaches the scale times as far from the surface's corner as
+/// the client area does. The units are measured rather than assumed, so that a Chromium that
+/// counts its pages in the client's units keeps them.
+fn page_in_device_pixels(page: Rect, placement: &Placement) -> bool {
+    let units = |pixels: i32| f64::from(pixels) / placement.scale;
+    let right = units(placement.rect.x + placement.rect.w - placement.origin.0);
+    let bottom = units(placement.rect.y + placement.rect.h - placement.origin.1);
+    f64::from(page.x + page.w) > right + PAGE_SLACK
+        || f64::from(page.y + page.h) > bottom + PAGE_SLACK
+}
+
 /// Why a window has no tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Miss {
@@ -466,8 +486,9 @@ impl Bus {
         })
     }
 
-    /// One object and what shows beneath it, or `None` for one that is not showing. Boxed, as
-    /// a recursive future has to be.
+    /// One object and what shows beneath it, or `None` for one that is not showing. A Chromium
+    /// page in device pixels is placed at scale one, with everything under it. Boxed, as a
+    /// recursive future has to be.
     fn walk<'a>(
         &'a self,
         object: Object,
@@ -490,7 +511,16 @@ impl Bus {
             if name.trim().is_empty() {
                 name = self.text_property(&object, ACCESSIBLE, "Description").await;
             }
-            let bounds = match self.extents(&object, COORD_WINDOW).await {
+            let window = self.extents(&object, COORD_WINDOW).await;
+            let device = (toolkit == Toolkit::Chromium
+                && role == "document web"
+                && window.is_some_and(|page| page_in_device_pixels(page, placement)))
+            .then_some(Placement {
+                scale: 1.0,
+                ..*placement
+            });
+            let placement = device.as_ref().unwrap_or(placement);
+            let bounds = match window {
                 Some(window) if window.w > 0 && window.h > 0 => {
                     let screen = if placement.protocol == Protocol::X11 && toolkit != Toolkit::Gtk4
                     {
@@ -563,6 +593,31 @@ fn states_of(words: &[u32]) -> States {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn a_chromium_page_reaching_past_its_client_area_counts_in_device_pixels() {
+        // Chromium 158 at scale 1.75, maximized and unmaximized: its page as it reports it,
+        // then where a page in the client's units would lie.
+        let window = |rect, origin| Placement {
+            protocol: Protocol::Wayland,
+            rect,
+            origin,
+            scale: 1.75,
+        };
+        let maximized = window(rect(0, 0, 2560, 1344), (0, 0));
+        assert!(page_in_device_pixels(rect(0, 152, 2561, 1192), &maximized));
+        assert!(!page_in_device_pixels(rect(0, 87, 1463, 681), &maximized));
+        let unmaximized = window(rect(427, 224, 1706, 896), (399, 207));
+        assert!(page_in_device_pixels(
+            rect(28, 169, 1707, 744),
+            &unmaximized
+        ));
+        assert!(!page_in_device_pixels(rect(16, 97, 975, 425), &unmaximized));
+    }
 
     #[test]
     fn roles_are_named_by_their_number() {
