@@ -1970,6 +1970,36 @@ async fn actual_non_nvenc_sessions_keep_their_existing_reference_cap() {
     }
 }
 
+/// A page taking and releasing pointer lock switches the cursor between its overlay and the
+/// captured picture as a live tunable and nothing else: a reconfiguration would follow the
+/// layout again, which on Wayland starts the capture over and sets its encoder up again.
+#[tokio::test]
+async fn native_cursor_rendering_switches_live() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let composited = |rig: &Rig| {
+        rig.service.st.lock().instances[PRIMARY_DISPLAY]
+            .settings
+            .capture_cursor
+    };
+    let since = |n: usize| capture.calls.lock()[n..].to_vec();
+    assert!(!composited(&rig));
+
+    let before = capture.calls.lock().len();
+    owner.say("SET_NATIVE_CURSOR_RENDERING,1").await;
+    settle().await;
+    assert!(composited(&rig), "the cursor goes into the picture");
+    assert_eq!(since(before), ["tunables"], "as a live tunable alone");
+
+    let before = capture.calls.lock().len();
+    owner.say("SET_NATIVE_CURSOR_RENDERING,0").await;
+    settle().await;
+    assert!(!composited(&rig), "and back to the page's overlay");
+    assert_eq!(since(before), ["tunables"], "as a live tunable alone");
+}
+
 /// A second page on a display whose encoder keeps one reference has the encoder take its own
 /// depth in place, as a live tunable with no capture restart. The depth stays once the display
 /// is down to one page, through a reconcile, until the capture next starts.

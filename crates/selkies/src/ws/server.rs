@@ -1381,19 +1381,44 @@ impl WsService {
 
     /// Compose the cursor into the captured video instead of the client-drawn overlay, on every
     /// display's capture: `SET_NATIVE_CURSOR_RENDERING` and `p,N` are one tunable.
+    /// It is a live tunable, as it is to the WebRTC pipeline: a page takes and releases pointer
+    /// lock with it, and a reconfiguration would set every display's encoder up again each time,
+    /// a hardware encoder showing broken frames until its references refill. A capture that
+    /// cannot take it live is reconfigured as before.
     pub async fn set_native_cursor_rendering(&self, enabled: bool) {
-        let running = {
+        let running: Vec<String> = {
             let mut st = self.st.lock();
             if st.capture_cursor == enabled {
                 debug!(target: "ws", "Native cursor rendering: value {enabled} is already set.");
                 return;
             }
             st.capture_cursor = enabled;
-            !st.instances.is_empty()
+            st.instances.keys().cloned().collect()
         };
-        if running {
+        let mut failed = false;
+        for display_id in running {
+            let Some(capture) = self.capture_of(&display_id) else {
+                continue;
+            };
+            self.track_capture(&display_id, |cs| cs.capture_cursor = enabled);
+            let cs = self
+                .st
+                .lock()
+                .instances
+                .get(&display_id)
+                .map(|i| i.settings.clone());
+            if let Some(cs) = cs
+                && let Err(e) = capture.update_tunables(&cs)
+            {
+                warn!(target: "ws", "Cursor rendering could not change live for '{display_id}' ({e}).");
+                failed = true;
+            }
+        }
+        if failed {
             info!(target: "ws", "Cursor rendering changed, triggering display reconfiguration.");
             self.reconfigure_displays().await;
+        } else {
+            info!(target: "ws", "Cursor rendering changed live: composited into the picture {enabled}.");
         }
     }
 
