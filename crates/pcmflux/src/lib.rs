@@ -65,15 +65,10 @@ use pulse::sample::{Format, Spec};
 use pulse::stream::{FlagSet as StreamFlags, PeekResult, Stream};
 use pulse::time::MicroSeconds;
 
-/// Non-panicking `println!` replacement that swallows write errors (e.g. EPIPE) instead
-/// of panicking, so a broken output pipe can't unwind the capture thread or a callback.
-macro_rules! plog {
-    ($($arg:tt)*) => {{
-        use std::io::Write;
-        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
-    }};
-}
-/// Non-panicking `eprintln!` replacement — the stderr sibling of `plog!`.
+/// Non-panicking `eprintln!` replacement that swallows write errors (e.g. EPIPE) instead
+/// of panicking, so a broken output pipe can't unwind the capture or playback thread or a
+/// callback. All library diagnostics go to stderr so callers streaming binary or
+/// structured data on stdout are not corrupted.
 macro_rules! elog {
     ($($arg:tt)*) => {{
         use std::io::Write;
@@ -1896,7 +1891,7 @@ impl<'a> RunState<'a> {
         if requested != self.current_applied_bitrate {
             match self.encoder.set_bitrate(requested) {
                 Ok(()) => {
-                    plog!(
+                    elog!(
                         "[pcmflux] Dynamic Bitrate Update: {} -> {} kbps",
                         self.current_applied_bitrate / 1000,
                         requested / 1000
@@ -1929,7 +1924,7 @@ impl<'a> RunState<'a> {
             return;
         }
         if !self.first_sound_detected {
-            plog!("[pcmflux] First non-silent audio chunk detected! Encoding...");
+            elog!("[pcmflux] First non-silent audio chunk detected! Encoding...");
             self.first_sound_detected = true;
         }
 
@@ -2298,7 +2293,7 @@ fn capture_run(
             return;
         }
     };
-    plog!(
+    elog!(
         "[pcmflux] SUCCESS: Opus encoder created ({} ch).",
         settings.channels
     );
@@ -2472,7 +2467,7 @@ fn capture_run(
                         ever_connected = true;
                         inner.started_ok.store(true, Ordering::Release);
                         inner.start_state.store(ST_RUNNING, Ordering::Release);
-                        plog!(
+                        elog!(
                             "[pcmflux] Capture loop started. Device: {}, Rate: {}, Channels: {}, Bitrate: {} kbps, \
                              VBR: {}, Silence Gate: {}",
                             device.unwrap_or("system_default"),
@@ -2487,7 +2482,7 @@ fn capture_run(
                             }
                         );
                     } else {
-                        plog!("[pcmflux] audio capture reconnected; resuming.");
+                        elog!("[pcmflux] audio capture reconnected; resuming.");
                     }
                 }
                 Err(SessionOpenError::Aborted) => break,
@@ -2565,7 +2560,7 @@ fn capture_run(
                 } else {
                     0.0
                 };
-                plog!(
+                elog!(
                     "[pcmflux] Status | Read: {}, Silent: {} ({:.1}%), Encoded: {}, Rate: {:.2} kbps",
                     run.chunks_read,
                     run.chunks_silent,
@@ -2592,7 +2587,7 @@ fn capture_run(
             }
         ));
     } else {
-        plog!("[pcmflux] Stop requested. Cleaning up capture loop...");
+        elog!("[pcmflux] Stop requested. Cleaning up capture loop...");
         inner.started_ok.store(false, Ordering::Release);
         // A stop before the first session came up must also resolve the startup
         // handshake, or the waiting `start_capture` polls out with the run still STARTING.
@@ -2606,9 +2601,9 @@ fn capture_run(
     drop(delivery);
     let dropped = ring.dropped.load(Ordering::Relaxed);
     if dropped > 0 {
-        plog!("[pcmflux] Delivery ring dropped {dropped} stale frame(s) to a slow consumer.");
+        elog!("[pcmflux] Delivery ring dropped {dropped} stale frame(s) to a slow consumer.");
     }
-    plog!("[pcmflux] Audio capture loop finished. Resources released.");
+    elog!("[pcmflux] Audio capture loop finished. Resources released.");
 }
 
 /// One PulseAudio session for playback: mainloop, context, and the playback stream, all
@@ -2747,7 +2742,7 @@ fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQue
     };
 
     let device = settings.device_name.as_deref();
-    plog!(
+    elog!(
         "[pcmflux] Attempting to connect playback to PulseAudio device: {} (latency {}ms)",
         device.unwrap_or("system_default"),
         settings.latency_ms
@@ -2793,7 +2788,7 @@ fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQue
                         ever_connected = true;
                         inner.started_ok.store(true, Ordering::Release);
                         inner.start_state.store(ST_RUNNING, Ordering::Release);
-                        plog!(
+                        elog!(
                             "[pcmflux] Playback loop started. Device: {}, Rate: {}, Channels: {}, Latency: {}ms",
                             device.unwrap_or("system_default"),
                             settings.sample_rate,
@@ -2805,7 +2800,7 @@ fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQue
                         // would only push that much extra latency into the uplink.
                         queue.clear();
                         standing.reset();
-                        plog!("[pcmflux] audio playback reconnected; resuming.");
+                        elog!("[pcmflux] audio playback reconnected; resuming.");
                     }
                 }
                 Err(SessionOpenError::Aborted) => break,
@@ -2865,7 +2860,7 @@ fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQue
             }
         }
         if inner.debug_logging.load(Ordering::Relaxed) && last_pb_log.elapsed().as_secs() >= 1 {
-            plog!(
+            elog!(
                 "[pcmflux] Playback | writable_hits: {writable_hits}, bytes_written: {bytes_written}, queued: {}, standing depth cut: {bytes_cut}",
                 queue.buf.lock().map(|q| q.len()).unwrap_or(0)
             );
@@ -2883,7 +2878,7 @@ fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQue
             }
         ));
     } else {
-        plog!("[pcmflux] Stop requested. Cleaning up playback loop...");
+        elog!("[pcmflux] Stop requested. Cleaning up playback loop...");
         inner.started_ok.store(false, Ordering::Release);
         // A stop before the first session came up must also resolve the startup
         // handshake, so `worker_alive` stops reporting a STARTING run that will never run.
@@ -2893,7 +2888,7 @@ fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQue
         let _ = s.stream.disconnect();
     }
     drop(session);
-    plog!("[pcmflux] Audio playback loop finished. Resources released.");
+    elog!("[pcmflux] Audio playback loop finished. Resources released.");
 }
 
 /// A capture: one PulseAudio record stream encoded to Opus and delivered to an
