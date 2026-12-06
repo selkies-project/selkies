@@ -21,6 +21,7 @@
 //! stalled uplink holds back types once rather than a run.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Component;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -2382,13 +2383,18 @@ fn detect_app_compositor(capture: &str) -> Option<String> {
     detect_app_compositor_in(&runtime, capture)
 }
 
-/// `detect_app_compositor` over the runtime directory given.
+/// `detect_app_compositor` over the runtime directory given; `None` where it is not an absolute
+/// path free of `..`.
 pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<String> {
     let cap_base = std::path::Path::new(capture)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(capture)
         .to_string();
+    let runtime = std::path::Path::new(runtime);
+    if !(runtime.is_absolute() && !runtime.components().any(|c| c == Component::ParentDir)) {
+        return None;
+    }
     let entries = std::fs::read_dir(runtime).ok()?;
     let mut others: Vec<String> = entries
         .filter_map(|e| e.ok())

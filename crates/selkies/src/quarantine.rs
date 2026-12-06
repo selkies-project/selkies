@@ -254,6 +254,9 @@ pub fn prepare(
         user_home_dir(&get, "XDG_CONFIG_HOME", ".config"),
         wanted("XDG_CONFIG_HOME"),
     ) {
+        if !(user.is_absolute() && !user.components().any(|c| c == Component::ParentDir)) {
+            return Ok(());
+        }
         for name in CARRIED {
             let source = user.join(name);
             if source.is_file() {

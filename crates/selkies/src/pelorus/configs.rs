@@ -36,7 +36,7 @@
 //! sealed by one browser runs from that browser alone. Sealed and kept are exclusive: saving a
 //! key one way drops the other.
 
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::sync::Mutex;
 
 use axum::body::Bytes;
@@ -184,13 +184,25 @@ fn from_settings() -> Saved {
     }
 }
 
-/// The file the saved configurations are kept in: under `XDG_CONFIG_HOME`, else `~/.config`.
+/// The file the saved configurations are kept in: under `XDG_CONFIG_HOME`, else `~/.config`. A
+/// relative `XDG_CONFIG_HOME` is ignored, as the XDG Base Directory specification has it.
 fn path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
     Some(base.join("selkies").join("pelorus.json"))
+}
+
+/// The saved configurations the file holds; `None` where there is no file to read, its path is
+/// not absolute and free of `..`, or it does not parse.
+fn read_saved() -> Option<Vec<Saved>> {
+    let path = path()?;
+    if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The saved configurations, read from the file once and kept here after.
@@ -203,12 +215,7 @@ fn saved<T>(with: impl FnOnce(&mut Vec<Saved>) -> T) -> T {
         return with(&mut Vec::new());
     }
     let mut slot = SAVED.lock().unwrap_or_else(|p| p.into_inner());
-    let list = slot.get_or_insert_with(|| {
-        path()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Vec<Saved>>(&bytes).ok())
-            .unwrap_or_default()
-    });
+    let list = slot.get_or_insert_with(|| read_saved().unwrap_or_default());
     let before = list.clone();
     let result = with(list);
     if *list != before {
@@ -229,6 +236,10 @@ fn write(list: &[Saved]) {
         log::warn!(target: "pelorus", "model configurations are not kept: no configuration directory");
         return;
     };
+    if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
+        log::warn!(target: "pelorus", "model configurations are not kept: {} is not an absolute path without '..'", path.display());
+        return;
+    }
     let result = (|| {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
