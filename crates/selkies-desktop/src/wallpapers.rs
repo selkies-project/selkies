@@ -275,19 +275,20 @@ pub fn resolve(path: &Path, dark: bool, target: (u32, u32)) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// A temporary folder for a test, removed and made anew.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("selkies-wallpapers-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A fresh temporary folder for a test, removed when the returned guard drops.
+    fn scratch(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("selkies-wallpapers-{name}-"))
+            .tempdir()
+            .unwrap()
     }
 
     /// A package's picture follows the shape of the screen and the smallest that covers it,
     /// the dark ones for the dark variant and the light ones where it has no dark.
     #[test]
     fn a_package_shows_the_picture_that_fits_the_variant_and_the_screen() {
-        let dir = scratch("pick");
+        let tmp = scratch("pick");
+        let dir = tmp.path().to_path_buf();
         let package = dir.join("Next");
         for folder in ["contents/images", "contents/images_dark"] {
             std::fs::create_dir_all(package.join(folder)).unwrap();
@@ -324,6 +325,5 @@ mod tests {
             ("Next", Some("Someone"))
         );
         assert!(!entry.has_dark);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

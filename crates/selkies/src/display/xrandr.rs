@@ -504,15 +504,14 @@ mod tests {
         assert_eq!(parse_monitor_listing(text), ["screen", "selkies-display2"]);
     }
 
-    /// A stand-in `xrandr` printing `listing`, as an executable in a private directory.
-    fn stand_in(listing: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "selkies-xrandr-{}-{}",
-            std::process::id(),
-            listing.len()
-        ));
-        std::fs::create_dir_all(&dir).expect("tmpdir");
-        let script = dir.join("xrandr");
+    /// A stand-in `xrandr` printing `listing`, as an executable in a private directory that goes
+    /// when the returned guard drops.
+    fn stand_in(listing: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("selkies-xrandr-")
+            .tempdir()
+            .expect("tmpdir");
+        let script = dir.path().join("xrandr");
         std::fs::write(
             &script,
             format!("#!/bin/sh\ncat <<'LISTING'\n{listing}LISTING\n"),
@@ -520,19 +519,19 @@ mod tests {
         .expect("script");
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod");
-        script
+        (dir, script)
     }
 
     #[tokio::test]
     async fn listings_through_a_stand_in_xrandr() {
-        let script = stand_in(OUTPUTLESS);
+        let (dir, script) = stand_in(OUTPUTLESS);
         let info = get_new_res_from("1x1", script.to_str().expect("path")).await;
         assert_eq!(info.current, "1920x1080");
         assert_eq!(info.output, None);
         assert!(info.modes.is_empty());
-        let _ = std::fs::remove_dir_all(script.parent().expect("dir"));
+        drop(dir);
 
-        let script = stand_in(WITH_OUTPUT);
+        let (_dir, script) = stand_in(WITH_OUTPUT);
         let info = get_new_res_from("2560x1440", script.to_str().expect("path")).await;
         assert_eq!(
             (info.current.as_str(), info.output.as_deref()),
@@ -541,6 +540,5 @@ mod tests {
         assert_eq!(info.modes, ["1280x720", "8192x4096"]);
         assert_eq!(info.shown.as_deref(), Some("1280x720"));
         assert_eq!(info.fitted, "2560x1440");
-        let _ = std::fs::remove_dir_all(script.parent().expect("dir"));
     }
 }

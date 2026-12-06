@@ -1813,17 +1813,23 @@ struct Coturn {
     port: u16,
     tls_port: u16,
     certificate: rcgen::CertifiedKey<rcgen::KeyPair>,
-    dir: std::path::PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl Coturn {
     async fn start() -> Coturn {
-        let dir = std::env::temp_dir().join(format!("selkies-coturn-{}", stun::random_string(8)));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("selkies-coturn-")
+            .tempdir()
+            .unwrap();
         let certificate =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        std::fs::write(dir.join("cert.pem"), certificate.cert.pem()).unwrap();
-        std::fs::write(dir.join("key.pem"), certificate.signing_key.serialize_pem()).unwrap();
+        std::fs::write(dir.path().join("cert.pem"), certificate.cert.pem()).unwrap();
+        std::fs::write(
+            dir.path().join("key.pem"),
+            certificate.signing_key.serialize_pem(),
+        )
+        .unwrap();
         let (port, tls_port) = (free_tcp_port(), free_tcp_port());
         let fork = FORK.write().await;
         let child = tokio::process::Command::new("turnserver")
@@ -1847,10 +1853,13 @@ impl Coturn {
                 "--user=selkies:turnpass",
                 "--realm=selkies.test",
             ])
-            .arg(format!("--cert={}", dir.join("cert.pem").display()))
-            .arg(format!("--pkey={}", dir.join("key.pem").display()))
-            .arg(format!("--pidfile={}", dir.join("turn.pid").display()))
-            .arg(format!("--userdb={}", dir.join("turndb").display()))
+            .arg(format!("--cert={}", dir.path().join("cert.pem").display()))
+            .arg(format!("--pkey={}", dir.path().join("key.pem").display()))
+            .arg(format!(
+                "--pidfile={}",
+                dir.path().join("turn.pid").display()
+            ))
+            .arg(format!("--userdb={}", dir.path().join("turndb").display()))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -1870,7 +1879,7 @@ impl Coturn {
             port,
             tls_port,
             certificate,
-            dir,
+            _dir: dir,
         }
     }
 
@@ -1888,12 +1897,6 @@ impl Coturn {
             username: Some("selkies".into()),
             password: Some("turnpass".into()),
         }
-    }
-}
-
-impl Drop for Coturn {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

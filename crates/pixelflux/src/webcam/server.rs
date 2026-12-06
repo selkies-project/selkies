@@ -368,9 +368,11 @@ mod tests {
     #[test]
     fn the_socket_is_connectable_by_its_user_alone() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("pxwc-mode-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("pxwc-mode-")
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         let path = dir.join("cam.sock").to_string_lossy().into_owned();
         let old = unsafe { libc::umask(0) };
         let listener = UnixListener::bind(&path).unwrap();
@@ -381,7 +383,6 @@ mod tests {
         let _client = UnixStream::connect(&path).unwrap();
         let (peer, _) = listener.accept().unwrap();
         assert!(peer_is_session_user(peer.as_raw_fd()));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn recv_config(stream: &UnixStream) -> (Vec<u8>, RawFd) {
@@ -407,7 +408,8 @@ mod tests {
 
     #[test]
     fn handshake_fd_and_doorbells() {
-        let dir = std::env::temp_dir().join(format!("pxwc-{}", std::process::id()));
+        let scratch = tempfile::Builder::new().prefix("pxwc-").tempdir().unwrap();
+        let dir = scratch.path().join("pxwc");
         let path = dir.join("cam.sock");
         let ring = crate::memfd_create(c"t", libc::MFD_CLOEXEC);
         assert!(ring >= 0);
@@ -451,6 +453,5 @@ mod tests {
         drop(server);
         assert!(!path.exists());
         unsafe { libc::close(ring) };
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

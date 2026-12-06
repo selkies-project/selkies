@@ -731,8 +731,11 @@ mod tests {
 
     #[test]
     fn saves_keeping_other_lines() {
-        let dir = std::env::temp_dir().join(format!("selkies-desktop-config-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-desktop-config-")
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", &dir);
         }
@@ -752,7 +755,6 @@ mod tests {
         let values = parse(&std::fs::read_to_string(config_file()).unwrap());
         assert!(!values.contains_key("favorites"));
         assert_eq!(values.get("panel_position").map(String::as_str), Some("top"));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

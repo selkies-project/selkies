@@ -389,14 +389,11 @@ mod tests {
     #[test]
     fn watermark_upload_is_premultiplied_while_cpu_pixels_remain_straight() {
         let pixels = vec![255, 64, 32, 255, 255, 128, 64, 128, 255, 128, 64, 0];
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "pixelflux-watermark-{}-{nonce}.png",
-            std::process::id()
-        ));
+        let scratch = tempfile::Builder::new()
+            .prefix("pixelflux-watermark-")
+            .tempdir()
+            .unwrap();
+        let path = scratch.path().join("watermark.png");
         image::RgbaImage::from_raw(3, 1, pixels.clone())
             .unwrap()
             .save(&path)

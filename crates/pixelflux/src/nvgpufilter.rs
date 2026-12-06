@@ -849,8 +849,11 @@ mod tests {
     fn reachability_requires_open_not_existence() {
         assert!(path_opens(c"/dev/null"));
         assert!(!path_opens(c"/nonexistent/pixelflux-node"));
-        let path =
-            std::env::temp_dir().join(format!("pixelflux-unopenable-{}", std::process::id()));
+        let scratch = tempfile::Builder::new()
+            .prefix("pixelflux-unopenable-")
+            .tempdir()
+            .unwrap();
+        let path = scratch.path().join("node");
         std::fs::write(&path, b"").unwrap();
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o000))
             .unwrap();
@@ -858,6 +861,5 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             assert!(!path_opens(&cpath));
         }
-        std::fs::remove_file(&path).unwrap();
     }
 }

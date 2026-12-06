@@ -11529,8 +11529,11 @@ mod shm_usage_tests {
 
     #[test]
     fn only_allocated_blocks_count() {
-        let dir = std::env::temp_dir().join(format!("pixelflux-shm-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("pixelflux-shm-")
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         let path = dir.to_str().unwrap().to_string();
 
         std::fs::File::create(dir.join("sparse"))
@@ -11542,7 +11545,6 @@ mod shm_usage_tests {
         std::fs::write(dir.join("dense"), vec![0u8; 4 * 1024 * 1024]).unwrap();
         let dense = shm_usage_in(&path);
 
-        std::fs::remove_dir_all(&dir).ok();
         assert!(
             sparse < 1024 * 1024,
             "an 8 GiB sparse file counted {sparse} bytes"

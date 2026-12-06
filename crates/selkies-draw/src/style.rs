@@ -472,7 +472,11 @@ mod tests {
     /// to the environment; of two system directories the first wins.
     #[test]
     fn image_defaults_give_way_to_the_user_and_the_environment() {
-        let root = std::env::temp_dir().join(format!("selkies-draw-layers-{}", std::process::id()));
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-draw-layers-")
+            .tempdir()
+            .unwrap();
+        let root = scratch.path().to_path_buf();
         let (first, second) = (root.join("first"), root.join("second"));
         for (dir, text) in [
             (&first, "terminals = false\nfavorites = a.desktop\n"),
@@ -492,7 +496,6 @@ mod tests {
         assert_eq!(values["run_command"], "false");
         assert_eq!(values["favorites"], "b.desktop");
         assert_eq!(values["settings"], "false");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The window style keys parse as the shell's settings page writes them, out-of-range values

@@ -1426,34 +1426,26 @@ mod tests {
     const MS: f64 = 1_000_000.0;
 
     /// A directory of this test's own, removed with it.
-    struct Tree(PathBuf);
+    struct Tree(tempfile::TempDir);
 
     impl Tree {
         fn new(tag: &str) -> Self {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "selkies-stats-{tag}-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(
+                tempfile::Builder::new()
+                    .prefix(&format!("selkies-stats-{tag}-"))
+                    .tempdir()
+                    .unwrap(),
+            )
         }
 
         fn write(&self, rel: &str, text: &str) {
-            let path = self.0.join(rel);
+            let path = self.0.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
 
         fn path(&self, rel: &str) -> PathBuf {
-            self.0.join(rel)
-        }
-    }
-
-    impl Drop for Tree {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            self.0.path().join(rel)
         }
     }
 
@@ -1511,7 +1503,7 @@ mod tests {
     }
 
     fn usage_of(tree: &Tree, proc_cgroup: &str, clock: &Clock) -> SystemUsage {
-        SystemUsage::with_roots(&tree.0, &tree.path(proc_cgroup), clock.reader())
+        SystemUsage::with_roots(tree.0.path(), &tree.path(proc_cgroup), clock.reader())
     }
 
     #[test]

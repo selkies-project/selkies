@@ -570,7 +570,11 @@ mod tests {
     /// a nearer smaller one.
     #[test]
     fn the_chain_prefers_an_exact_size_anywhere_and_then_the_larger_file() {
-        let base = std::env::temp_dir().join(format!("selkies-icons-{}", std::process::id()));
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-icons-")
+            .tempdir()
+            .unwrap();
+        let base = scratch.path().to_path_buf();
         let first = base.join("first/16x16/apps");
         let second = base.join("second/32x32/apps");
         std::fs::create_dir_all(&first).unwrap();
@@ -616,7 +620,6 @@ mod tests {
             icons.find_in_chain("browser", 20),
             Some(second.join("browser.png"))
         );
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

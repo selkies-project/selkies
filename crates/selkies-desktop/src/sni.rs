@@ -1160,7 +1160,8 @@ mod tests {
 
     #[test]
     fn an_icon_named_in_the_items_own_directory_is_read_there_and_bounded() {
-        let dir = std::env::temp_dir().join(format!("selkies-sni-{}", std::process::id()));
+        let scratch = tempfile::Builder::new().prefix("selkies-sni-").tempdir().unwrap();
+        let dir = scratch.path().to_path_buf();
         let themed = dir.join("hicolor/48x48/apps");
         std::fs::create_dir_all(&themed).unwrap();
         let png = |w: u32| {
@@ -1190,7 +1191,6 @@ mod tests {
             ..ItemProps::default()
         };
         assert!(relative.into_item("k".into()).pixmap.is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

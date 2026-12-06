@@ -296,13 +296,16 @@ mod tests {
     /// A Desktop directory lists folders first, then files by name, with dotfiles left out.
     #[test]
     fn a_desktop_directory_lists_folders_first_and_hides_dotfiles() {
-        let dir = std::env::temp_dir().join(format!("selkies-desktop-folder-{}", std::process::id()));
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-desktop-folder-")
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         std::fs::create_dir_all(dir.join("zeta")).unwrap();
         std::fs::write(dir.join("alpha.txt"), b"a").unwrap();
         std::fs::write(dir.join(".hidden"), b"h").unwrap();
         let items = load(&dir, &[], &MimeDb::default());
         let names: Vec<&str> = items.iter().map(|i| i.file.as_str()).collect();
         assert_eq!(names, vec!["zeta", "alpha.txt"]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

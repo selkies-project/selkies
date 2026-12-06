@@ -1034,8 +1034,11 @@ mod tests {
     #[test]
     fn a_chromium_based_command_line_takes_the_accessibility_switch() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("selkies-draw-chromium-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-draw-chromium-")
+            .tempdir()
+            .unwrap();
+        let root = scratch.path().to_path_buf();
         let program = |dir: &str| {
             let dir = root.join(dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1058,7 +1061,6 @@ mod tests {
         let mut argv = vec![plain.clone()];
         describe_chromium(&mut argv);
         assert_eq!(argv, [plain.as_str()]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An Exec value splits on its quoting rules and its field codes expand or drop out.

@@ -463,9 +463,11 @@ mod tests {
 
     #[test]
     fn a_catalog_counts_as_present_only_where_it_can_be_read() {
-        let root =
-            std::env::temp_dir().join(format!("selkies-pelorus-apps-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-pelorus-apps-")
+            .tempdir()
+            .unwrap();
+        let root = scratch.path().to_path_buf();
         let file = root.join("m.yml");
         std::fs::write(&file, "include: []\n").unwrap();
         let path = |p: &Path| p.to_str().unwrap().to_string();
@@ -481,7 +483,6 @@ mod tests {
         assert!(!catalog_present(&AppsCatalog::Repo(path(
             &root.join("absent")
         ))));
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

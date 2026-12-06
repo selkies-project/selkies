@@ -479,14 +479,13 @@ pub(crate) mod testing {
         }
     }
 
-    /// The temp-dir root a suite works in, canonical and fresh.
+    /// The temp-dir root a suite works in, canonical, fresh, and left in place.
     pub fn scratch(prefix: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{prefix}-"))
+            .tempdir()
+            .unwrap()
+            .keep();
         std::fs::canonicalize(dir).unwrap()
     }
 

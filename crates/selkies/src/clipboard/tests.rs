@@ -2612,23 +2612,21 @@ async fn wl_copy(dir: &str, socket: &str, mime: &str, data: &[u8]) {
 /// it, and `wl-copy` follows its compositor.
 struct PrivateLabwc {
     child: std::process::Child,
-    dir: std::path::PathBuf,
+    dir: tempfile::TempDir,
 }
 
 impl PrivateLabwc {
     fn start() -> PrivateLabwc {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("after the epoch")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("clipboard-labwc-{}-{unique}", std::process::id()));
-        std::fs::create_dir(&dir).expect("runtime directory");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private");
+        let dir = tempfile::Builder::new()
+            .prefix("clipboard-labwc-")
+            .tempdir()
+            .expect("runtime directory");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private");
         let child = std::process::Command::new("labwc")
-            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_RUNTIME_DIR", dir.path())
             .env("WLR_BACKENDS", "headless")
             .env("WLR_RENDERER", "pixman")
             .env("LIBSEAT_BACKEND", "noop")
@@ -2641,7 +2639,7 @@ impl PrivateLabwc {
             .expect("labwc runs");
         let labwc = PrivateLabwc { child, dir };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !super::x11::socket_live(&labwc.dir.join("wayland-0")) {
+        while !super::x11::socket_live(&labwc.dir.path().join("wayland-0")) {
             assert!(Instant::now() < deadline, "labwc never listened");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -2649,12 +2647,12 @@ impl PrivateLabwc {
     }
 
     fn dir(&self) -> String {
-        self.dir.display().to_string()
+        self.dir.path().display().to_string()
     }
 
     /// The socket as pixelflux takes it, whatever this process's own runtime directory is.
     fn socket(&self) -> String {
-        self.dir.join("wayland-0").display().to_string()
+        self.dir.path().join("wayland-0").display().to_string()
     }
 }
 
@@ -2664,7 +2662,6 @@ impl Drop for PrivateLabwc {
         // SAFETY: kill has no memory preconditions, and the group is the one this test started.
         unsafe { libc::kill(-group, libc::SIGTERM) };
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

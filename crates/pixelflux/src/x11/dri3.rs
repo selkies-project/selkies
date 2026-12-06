@@ -1764,7 +1764,11 @@ mod gpu_tests {
             println!("no X root this host can paint (xsetroot, $DISPLAY); nothing to capture");
             return;
         }
-        let path = std::env::temp_dir().join("pixelflux-dri3-watermark.png");
+        let scratch = tempfile::Builder::new()
+            .prefix("pixelflux-dri3-")
+            .tempdir()
+            .unwrap();
+        let path = scratch.path().join("watermark.png");
         image::RgbaImage::from_pixel(96, 96, image::Rgba([MARK.0, MARK.1, MARK.2, ALPHA]))
             .save(&path)
             .expect("write the watermark");
@@ -1810,7 +1814,6 @@ mod gpu_tests {
                 want[i]
             );
         }
-        let _ = std::fs::remove_file(&path);
         println!("the server composited the watermark at ({mx},{my}) to Y/Cb/Cr {got:?}");
     }
 

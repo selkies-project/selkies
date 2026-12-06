@@ -1854,8 +1854,11 @@ mod tests {
     /// desktop's commands, the applications, and the window list, each listed once.
     #[test]
     fn an_images_menu_file_adds_its_entries_above_the_built_in_menu() {
-        let dir = std::env::temp_dir().join(format!("selkies-wm-menu-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-wm-menu-")
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         std::fs::write(
             dir.join("menu.xml"),
             r#"<openbox_menu xmlns="http://openbox.org/3.4/menu">
@@ -1872,7 +1875,6 @@ mod tests {
             ..Config::default()
         };
         let menus = Menus::load(&config);
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(menus.sources, vec![dir.join("menu.xml")]);
         let root = &menus.menus["root-menu"];
         assert_eq!(root.label, "Selkies", "the built-in root menu stays the root");

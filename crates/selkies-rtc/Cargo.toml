@@ -57,6 +57,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 crc32c = "0.6"
 rtc-rtp = "=0.21.2"
 rtc-rtcp = "=0.21.2"
+tempfile = "3"
 
 [[bench]]
 name = "hot_paths"

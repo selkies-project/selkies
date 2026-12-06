@@ -255,8 +255,11 @@ mod tests {
 
     #[test]
     fn round_trips_over_socket() {
-        let dir = std::env::temp_dir().join(format!("selkies-desktop-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-desktop-test-")
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         unsafe {
             std::env::set_var("XDG_RUNTIME_DIR", &dir);
             std::env::set_var("WAYLAND_DISPLAY", "test-0");
@@ -268,6 +271,5 @@ mod tests {
         assert_eq!(commands, vec![Command::ShowDesktop]);
         drop(server);
         assert!(!socket_path().exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

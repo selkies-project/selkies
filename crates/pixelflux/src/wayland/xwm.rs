@@ -1253,8 +1253,11 @@ mod tests {
 
     #[test]
     fn a_named_xwayland_is_found_first_and_a_missing_one_is_not_named() {
-        let dir = std::env::temp_dir().join(format!("pixelflux-xwayland-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("pixelflux-xwayland-")
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         let bin = dir.join("Xwayland");
         std::fs::write(&bin, "").unwrap();
         assert_eq!(
@@ -1270,6 +1273,5 @@ mod tests {
             None
         );
         assert_eq!(xwayland_path(None, Some("/usr/bin".into())), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

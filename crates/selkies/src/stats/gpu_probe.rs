@@ -579,7 +579,11 @@ mod tests {
 
     #[test]
     fn vendors_are_read_the_way_glvnd_reads_them() {
-        let tmp = std::env::temp_dir().join(format!("selkies-gpu-probe-{}", std::process::id()));
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-gpu-probe-")
+            .tempdir()
+            .unwrap();
+        let tmp = scratch.path().to_path_buf();
         let (etc, usr) = (tmp.join("etc"), tmp.join("usr"));
         let icd = |lib: &str| {
             format!(r#"{{"file_format_version": "1.0.0", "ICD": {{"library_path": "{lib}"}}}}"#)
@@ -629,7 +633,6 @@ mod tests {
             egl_vendors(&[tmp.join("none")], &none).is_empty(),
             "no directory at all is an empty list"
         );
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -645,7 +648,11 @@ mod tests {
 
     #[test]
     fn a_nodes_gpu_is_named_for_mesas_device_selection() {
-        let fake = std::env::temp_dir().join(format!("selkies-vk-select-{}", std::process::id()));
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-vk-select-")
+            .tempdir()
+            .unwrap();
+        let fake = scratch.path().to_path_buf();
         let device = fake.join("renderD128").join("device");
         std::fs::create_dir_all(&device).unwrap();
         std::fs::write(device.join("vendor"), "0x10de\n").unwrap();
@@ -662,7 +669,6 @@ mod tests {
             "",
             "a node whose device names no driver has none"
         );
-        let _ = std::fs::remove_dir_all(&fake);
     }
 
     #[test]

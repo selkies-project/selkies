@@ -6021,9 +6021,13 @@ mod tests {
     #[test]
     fn a_right_click_on_a_shell_icon_leaves_the_root_menu_closed() {
         let (mut engine, _) = engine();
-        let path = std::env::temp_dir().join(format!("selkies-wm-icons-{}", std::process::id()));
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-wm-icons-")
+            .tempdir()
+            .unwrap();
+        let path = scratch.path().join("icons");
         std::fs::write(&path, "10 10 96 104\n").unwrap();
-        engine.shell_icons_path = Some(path.clone());
+        engine.shell_icons_path = Some(path);
         let origin = engine
             .primary_output()
             .map(|o| (f64::from(o.rect.x), f64::from(o.rect.y)))
@@ -6047,7 +6051,6 @@ mod tests {
         assert!(engine.menu.is_none(), "the icon's click is the shell's");
         engine.pointer(right(400.0, 400.0, true), desktop);
         assert!(engine.menu.is_some(), "the desktop around it opens the root menu");
-        std::fs::remove_file(path).unwrap();
     }
 
     /// Switching to the application alone shows a minimized window again, since no taskbar is

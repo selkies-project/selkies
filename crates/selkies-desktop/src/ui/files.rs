@@ -2774,8 +2774,11 @@ mod tests {
     /// move, and one of files already in that folder asks nothing.
     #[test]
     fn a_drop_on_a_new_folder_asks_whether_to_copy_or_move() {
-        let dir = std::env::temp_dir().join(format!("selkies-desktop-drop-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-desktop-drop-")
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         let mut d = Desktop::load(false);
         let id = d.open_files(Some(dir.clone()), None);
         d.handle(Event::Configured {
@@ -2804,7 +2807,6 @@ mod tests {
         drop_at(&mut d, vec![PathBuf::from("/nonexistent/elsewhere/a.txt")]);
         let w = d.files.window(id).unwrap();
         assert_eq!(w.menu.as_ref().map(|m| m.rows.clone()), Some(drop_rows()));
-        assert_eq!(w.pending_drop.as_ref().map(|p| p.dest.clone()), Some(dir.clone()));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(w.pending_drop.as_ref().map(|p| p.dest.clone()), Some(dir));
     }
 }

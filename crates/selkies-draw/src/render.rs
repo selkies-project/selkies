@@ -1286,16 +1286,21 @@ mod tests {
         assert_eq!(dst, [200, 100, 50, 255]);
     }
 
-    /// Writes an SVG of a square filled through a class into the temporary directory.
-    fn square_svg(name: &str, style: &str, class: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("selkies-draw-{name}-{}.svg", std::process::id()));
+    /// Writes an SVG of a square filled through a class into a fresh temporary directory, which
+    /// goes when the returned guard drops.
+    fn square_svg(name: &str, style: &str, class: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("selkies-draw-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join(format!("{name}.svg"));
         let svg = format!(
             "<svg version=\"1.1\" viewBox=\"0 0 16 16\" xmlns=\"http://www.w3.org/2000/svg\">\
              <defs><style type=\"text/css\" id=\"current-color-scheme\">{style}</style></defs>\
              <rect width=\"16\" height=\"16\" class=\"{class}\" fill=\"currentColor\"/></svg>"
         );
         std::fs::write(&path, svg).unwrap();
-        path
+        (dir, path)
     }
 
     /// The center pixel of a pixmap, premultiplied.
@@ -1306,7 +1311,7 @@ mod tests {
 
     #[test]
     fn a_color_scheme_glyph_takes_the_color_it_is_drawn_in() {
-        let path = square_svg(
+        let (_dir, path) = square_svg(
             "scheme",
             ".ColorScheme-Text { color:#232629; }",
             "ColorScheme-Text",
@@ -1315,15 +1320,13 @@ mod tests {
         let (pix, applied) = load_svg_colored(&path, 16, rgb(0xee, 0xf0, 0xf2)).unwrap();
         assert!(applied);
         assert_eq!(center(&pix), (0xee, 0xf0, 0xf2, 255));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn a_full_color_icon_keeps_its_colors() {
-        let path = square_svg("full", ".accent { color:#3daee9; }", "accent");
+        let (_dir, path) = square_svg("full", ".accent { color:#3daee9; }", "accent");
         let (pix, applied) = load_svg_colored(&path, 16, rgb(255, 255, 255)).unwrap();
         assert!(!applied);
         assert_eq!(center(&pix), (0x3d, 0xae, 0xe9, 255));
-        std::fs::remove_file(path).unwrap();
     }
 }
