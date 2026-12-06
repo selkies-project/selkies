@@ -65,6 +65,8 @@ permissions:
 env:
   # The tag this run releases: the pushed one, or the one a manual run names
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  # Heads every pre-release's notes
+  PRERELEASE_NOTICE: "**Pre-releases may contain security vulnerabilities. We do not publish advisories for vulnerabilities introduced and fixed between consecutive versioned releases.**"
 
 jobs:
   check:
@@ -305,9 +307,13 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
           LATEST: ${{ needs.check.outputs.latest }}
           PYPI: ${{ needs.check.outputs.pypi }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
         run: |
           set -eu
           printf '<!-- selkies-release: latest=%s --><!-- selkies-release: pypi=%s -->\n' "${LATEST}" "${PYPI}" > release-body.md
+          if [ "${PRERELEASE}" = true ]; then
+            printf '\n%s\n' "${PRERELEASE_NOTICE}" >> release-body.md
+          fi
           notes="source/release-notes/${VERSION}.md"
           [ -f "${notes}" ] || notes="source/release-notes/$(echo "${VERSION}" | sed -E 's/((a|b|rc)[0-9]+|\.post[0-9]+|\.dev[0-9]+)$//').md"
           if [ -f "${notes}" ]; then

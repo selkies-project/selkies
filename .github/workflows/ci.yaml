@@ -31,6 +31,8 @@ permissions:
   contents: read
 
 env:
+  # Heads every pre-release's notes
+  PRERELEASE_NOTICE: "**Pre-releases may contain security vulnerabilities. We do not publish advisories for vulnerabilities introduced and fixed between consecutive versioned releases.**"
   PYTHON_VERSION: "3.12"
   NODE_VERSION: "26"
   # Linters are pinned to a minor line so a new rule in a released version
@@ -519,7 +521,10 @@ jobs:
           # A new tag at this commit rather than at the branch's head by the
           # time the media have built
           target_commitish: ${{ github.sha }}
-          body: ${{ github.event.head_commit.message }}
+          body: |
+            ${{ env.PRERELEASE_NOTICE }}
+
+            ${{ github.event.head_commit.message }}
           prerelease: true
           make_latest: false
           files: pre-release/*
