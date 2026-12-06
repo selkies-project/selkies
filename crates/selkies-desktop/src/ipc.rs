@@ -7,7 +7,7 @@
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -120,9 +120,13 @@ impl Server {
     /// Binds the control socket, replacing a stale one left by an earlier run.
     ///
     /// # Returns
-    /// The server, or `None` when the socket cannot be created.
+    /// The server, or `None` when the socket cannot be created or its path is not absolute and
+    /// free of `..`.
     pub fn bind() -> Option<Server> {
         let path = socket_path();
+        if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
+            return None;
+        }
         if path.exists() && UnixStream::connect(&path).is_err() {
             let _ = std::fs::remove_file(&path);
         }

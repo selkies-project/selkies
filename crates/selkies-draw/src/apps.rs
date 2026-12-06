@@ -22,7 +22,7 @@
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
@@ -618,9 +618,12 @@ fn scan_dir(
 }
 
 /// Reads the launchers on the user's desktop; these are shown as placed, so only the entry type
-/// is checked.
+/// is checked. A desktop directory whose path is not absolute and free of `..` holds none.
 fn load_desktop_dir(locales: &[String]) -> Vec<Entry> {
     let dir = desktop_dir();
+    if !(dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir)) {
+        return Vec::new();
+    }
     let Ok(read) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };

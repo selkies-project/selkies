@@ -708,13 +708,14 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<bool> {
 /// * `theme` - The interface colors.
 /// * `style` - The window style.
 fn write_theme(name: &str, theme: Theme, style: WindowStyle) -> std::io::Result<bool> {
+    let theme_dir = themes_dir().join(name);
+    if !(theme_dir.is_absolute() && !theme_dir.components().any(|c| c == Component::ParentDir)) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let mut changed = false;
     for sub in ["labwc", "openbox-3"] {
-        let dir = themes_dir().join(name).join(sub);
+        let dir = theme_dir.join(sub);
         let themerc_path = dir.join("themerc");
-        if !(themerc_path.is_absolute() && !themerc_path.components().any(|c| c == Component::ParentDir)) {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
         let ours = std::fs::read_to_string(&themerc_path).is_ok_and(|text| text.starts_with(MARKER));
         if !style.decorate {
             if ours {
@@ -731,11 +732,8 @@ fn write_theme(name: &str, theme: Theme, style: WindowStyle) -> std::io::Result<
             changed |= write_if_changed(&dir.join(file), &text)?;
         }
     }
-    if !style.decorate {
-        let parent = themes_dir().join(name);
-        if parent.is_dir() && std::fs::read_dir(&parent)?.next().is_none() {
-            let _ = std::fs::remove_dir(&parent);
-        }
+    if !style.decorate && theme_dir.is_dir() && std::fs::read_dir(&theme_dir)?.next().is_none() {
+        let _ = std::fs::remove_dir(&theme_dir);
     }
     Ok(changed)
 }

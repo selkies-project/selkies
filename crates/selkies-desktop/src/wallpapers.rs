@@ -22,7 +22,7 @@
 //! shows the other.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The image files a wallpaper can be, by extension.
 const IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
@@ -85,11 +85,16 @@ fn is_image(path: &Path) -> bool {
             .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Every wallpaper installed, the user's first, then by name.
+/// Every wallpaper installed, the user's first, then by name. A data directory whose path is not
+/// absolute and free of `..` is passed over, as the XDG Base Directory specification has a
+/// relative one ignored.
 pub fn list() -> Vec<WallpaperEntry> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for dir in data_dirs() {
+        if !(dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir)) {
+            continue;
+        }
         let mut found = Vec::new();
         for child in read_sorted(&dir.join("wallpapers")) {
             if is_package(&child) {
