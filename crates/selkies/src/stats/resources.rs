@@ -269,18 +269,10 @@ const NVIDIA_SMI_BASE_QUERY: &str = "utilization.gpu,memory.total,memory.used,pc
 const NVIDIA_SMI_QUERY: &str =
     "utilization.gpu,memory.total,memory.used,pci.bus_id,utilization.encoder,utilization.decoder";
 
-/// The first executable `name` on `PATH`.
+/// The first executable `name` in an absolute directory of `PATH`
+/// ([`crate::core::program_on_path`]).
 pub(crate) fn which_on_path(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::var_os("PATH")?
-        .to_string_lossy()
-        .split(':')
-        .map(|dir| Path::new(dir).join(name))
-        .find(|path| {
-            std::fs::metadata(path)
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        })
+    crate::core::program_on_path(name)
 }
 
 /// Run `command`, its exit code and stdout; `None` where it could not run or outlived

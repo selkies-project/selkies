@@ -44,23 +44,16 @@ pub fn read_entry(path: &Path) -> Entry {
     entry
 }
 
-/// The first executable `name` resolves to: as given when it carries a directory, else along
-/// `PATH`.
+/// The first executable `name` resolves to: as given when it carries a directory, else in an
+/// absolute directory of `PATH` ([`crate::core::program_on_path`]).
 pub fn which(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |path: &Path| {
-        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
     if name.contains('/') {
         let path = PathBuf::from(name);
-        return executable(&path).then_some(path);
+        return fs::metadata(&path)
+            .is_ok_and(|metadata| crate::core::is_program(&path, &metadata))
+            .then_some(path);
     }
-    std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| Path::new(dir).join(name))
-        .find(|path| executable(path))
+    crate::core::program_on_path(name)
 }
 
 /// The XDG data directories, the user's first: `XDG_DATA_HOME` or `~/.local/share`, then

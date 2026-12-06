@@ -102,17 +102,10 @@ pub async fn run_tool(
     }
 }
 
-/// Whether `program` is on `PATH`.
+/// Whether `program` is on `PATH`, in one of its absolute directories
+/// ([`crate::core::program_on_path`]).
 pub fn which(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            let candidate = dir.join(program);
-            std::fs::metadata(&candidate).is_ok_and(|m| {
-                m.is_file()
-                    && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
-            })
-        })
-    })
+    crate::core::program_on_path(program).is_some()
 }
 
 /// Run one `xrandr` command, returning success; failures are logged, not raised, so layout

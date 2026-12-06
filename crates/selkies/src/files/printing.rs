@@ -381,13 +381,12 @@ pub async fn handle_print_document(
     audited_file_response(&state, request.method(), request.headers(), serve).await
 }
 
-/// The first `name` on the `:`-separated `path` the caller may `access` with `mode`: a file, never
-/// a directory.
+/// The first `name` in an absolute directory of the `:`-separated `path` the caller may
+/// `access` with `mode`: a file, never a directory ([`crate::core::find_on_search_path`]).
 fn which_in(path: &str, name: &str, mode: AccessFlags) -> Option<PathBuf> {
-    path.split(':')
-        .filter(|d| !d.is_empty())
-        .map(|d| Path::new(d).join(name))
-        .find(|candidate| candidate.is_file() && nix::unistd::access(candidate, mode).is_ok())
+    crate::core::find_on_search_path(OsStr::new(path), name, |candidate, metadata| {
+        metadata.is_file() && nix::unistd::access(candidate, mode).is_ok()
+    })
 }
 
 /// The session's print queue (module docs).
