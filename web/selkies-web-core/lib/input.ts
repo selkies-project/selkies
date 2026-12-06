@@ -6061,7 +6061,11 @@ export class Input {
     _pointerLock(): void {
         this._relCarryX = 0;
         this._relCarryY = 0;
-        if (this._isStreamLocked()) {
+        const locked = this._isStreamLocked();
+        // Pointer lock belongs to gameplay: keep held keys out of desktop
+        // accent helpers while preserving IME composition outside the lock.
+        this.element.toggleAttribute('readonly', locked);
+        if (locked) {
             this.send("p,1");
             this.send("SET_NATIVE_CURSOR_RENDERING,1");
             this.cursorDiv.style.visibility = 'hidden';
@@ -6422,6 +6426,7 @@ export class Input {
         this._focusCompositionHost();
         this.listeners.push(addListener(this.element, 'resize', this._windowMath, this));
         this.listeners.push(addListener(document, 'pointerlockchange', this._pointerLock, this));
+        this.element.toggleAttribute('readonly', this._isStreamLocked());
         this.listeners.push(addListener(document, 'fullscreenchange', this._onFullscreenChange, this));
         this.listeners.push(addListener(window, 'resize', this._windowMath, this));
         this.listeners.push(addListener(window, 'resize', this._placeEchoCursor, this));
@@ -6572,6 +6577,7 @@ export class Input {
         removeListeners(this.listeners_context);
         this.listeners_context = [];
         this.element.style.cursor = 'auto';
+        this.element.removeAttribute('readonly');
         this.cursorDiv.style.display = 'none';
         this.send("kr");
         this.resetKeyboard();
