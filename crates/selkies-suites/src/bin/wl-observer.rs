@@ -26,6 +26,7 @@
 //!   rather than its own (Mutter shows none over a surface that sets none).
 
 use std::io::Read;
+use std::path::Component;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -185,6 +186,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Observer {
                         std::process::id(),
                         state.keymaps.len()
                     ));
+                    if !(path.is_absolute()
+                        && !path.components().any(|c| c == Component::ParentDir))
+                    {
+                        return;
+                    }
                     if std::fs::write(&path, &text).is_ok() {
                         emit(
                             "keymap",

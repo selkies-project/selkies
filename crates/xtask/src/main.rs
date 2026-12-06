@@ -24,7 +24,7 @@
 //! The sources are read as text and the crate graph through `cargo metadata`, so the tool
 //! depends on no crate of the workspace and builds without the native libraries they link.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 mod executable;
@@ -50,6 +50,12 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(prefix: &str) -> Result<Self, String> {
         let path = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+        if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
+            return Err(format!(
+                "{}: not an absolute path without '..'",
+                path.display()
+            ));
+        }
         std::fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self(path))
     }

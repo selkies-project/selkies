@@ -35,7 +35,7 @@ mod table;
 
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -582,12 +582,15 @@ pub fn main(args: &[String]) -> Result<bool, String> {
     }
     watch_interrupts();
     let tests = crate::repo().join("tests");
-    let workdir = PathBuf::from(std::env::var("E2E_WORKDIR").unwrap_or_else(|_| {
-        std::env::temp_dir()
-            .join("selkies-tests")
-            .to_string_lossy()
-            .into_owned()
-    }));
+    let workdir = std::env::var_os("E2E_WORKDIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| std::env::temp_dir().join("selkies-tests"), PathBuf::from);
+    if !(workdir.is_absolute() && !workdir.components().any(|c| c == Component::ParentDir)) {
+        return Err(format!(
+            "E2E_WORKDIR={} is not an absolute path without '..'",
+            workdir.display()
+        ));
+    }
     let _ = std::fs::create_dir_all(&workdir);
     let mut report = String::new();
     let (mut failures, mut skips, mut unobserved) = (Vec::new(), Vec::new(), Vec::<String>::new());

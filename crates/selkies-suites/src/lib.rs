@@ -49,7 +49,7 @@ pub mod wayland;
 pub mod x11;
 pub mod xvfb;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 pub use checks::Checks;
@@ -98,14 +98,12 @@ pub fn workdir() -> &'static Path {
         let dir = std::env::var_os("E2E_WORKDIR")
             .filter(|v| !v.is_empty())
             .map_or_else(|| std::env::temp_dir().join("selkies-tests"), PathBuf::from);
-        assert!(
-            dir.is_absolute()
-                && !dir
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir),
-            "E2E_WORKDIR={} is not an absolute path without '..'",
-            dir.display()
-        );
+        if !(dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir)) {
+            panic!(
+                "E2E_WORKDIR={} is not an absolute path without '..'",
+                dir.display()
+            );
+        }
         std::fs::create_dir_all(&dir).expect("the work directory");
         dir
     })
