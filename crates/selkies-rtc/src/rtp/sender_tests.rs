@@ -1787,6 +1787,70 @@ fn quiet_feedback_advances_deferred_and_pending_key_runs() {
 }
 
 #[test]
+fn a_page_asking_for_a_key_frame_out_of_a_dark_link_is_answered_by_the_frames_on_their_way() {
+    let beside = || {
+        let mut h = Harness::selective();
+        h.rec.0.lock().unwrap().beside = true;
+        h.s.names_references = true;
+        h
+    };
+    let mut h = beside();
+    let t = h.clock;
+    let dark = t - REQUEST_DARK_S - 0.01;
+    h.tr.twcc.set_link_times(dark, t);
+    pli(&mut h);
+    assert_eq!(plis(&h), 0, "no feedback while this sender sent");
+    h.tr.twcc.set_link_times(t - 0.05, t);
+    pli(&mut h);
+    assert_eq!(plis(&h), 1, "its repeat once the link is back");
+    h.tr.twcc.set_link_times(t - REQUEST_DARK_S + 0.05, t);
+    pli(&mut h);
+    assert_eq!(plis(&h), 2, "a silence shorter than the link's");
+    h.tr.twcc.set_link_times(dark, dark);
+    pli(&mut h);
+    assert_eq!(plis(&h), 3, "nothing sent since the last report");
+    h.tr.twcc.set_link_times(dark, t);
+    h.s.wire_lost_at = Some(t - 0.3);
+    pli(&mut h);
+    assert_eq!(plis(&h), 4, "a frame lost past repair");
+    h.s.wire_lost_at = None;
+    h.tr.twcc.set_link_times(t - 0.01, t);
+    h.tr.twcc.seed_sent(41, 1200, t - 0.1);
+    h.s.link_back = Some((t - 0.01, Some(41)));
+    pli(&mut h);
+    assert_eq!(
+        plis(&h),
+        4,
+        "the link back, and the frame sent through its silence still crossing it"
+    );
+    h.s.link_back = Some((t - 0.01, Some(99)));
+    pli(&mut h);
+    assert_eq!(plis(&h), 5, "the frame arrived");
+    h.s.link_back = Some((t - RESYNC_S - 0.01, Some(41)));
+    pli(&mut h);
+    assert_eq!(plis(&h), 6, "a crossing longer than any wait it answers");
+
+    let mut o = Harness::new(true, Some(false), true, "video/H264");
+    o.tr.twcc.set_link_times(dark, t);
+    pli(&mut o);
+    assert_eq!(plis(&o), 1, "the owner's request");
+    let mut a = Harness::selective();
+    a.s.names_references = true;
+    a.tr.twcc.set_link_times(dark, t);
+    pli(&mut a);
+    assert_eq!(plis(&a), 1, "a page alone on its stream");
+    let mut b = beside();
+    b.s.names_references = false;
+    b.tr.twcc.set_link_times(dark, t);
+    pli(&mut b);
+    assert_eq!(
+        plis(&b),
+        1,
+        "a page beside the owner its frames are not left out for"
+    );
+}
+
+#[test]
 fn a_loss_past_repair_is_resynced_from_the_newest_frame_held() {
     let frames = |h: &mut Harness| {
         for n in 1..6 {
@@ -3652,10 +3716,16 @@ struct PathRun {
     /// Frames the page received whole, and the median of how long after its capture each did.
     frames: usize,
     lag_s: f64,
-    /// Key frames the display's encoder coded, which its owner decodes too, and the page's PLIs.
+    /// Key frames the display's encoder coded, which its owner decodes too, the requests for one
+    /// the sender passed on to it, and the page's own requests (`PAGE_WAIT_S`).
     keys: usize,
     plis: usize,
+    waits: usize,
 }
+
+/// How long a libwebrtc page goes with no frame to decode before it asks for a key frame, and
+/// again each time as long after: three times the offer's 125 ms rtx-time.
+const PAGE_WAIT_S: f64 = 0.375;
 
 /// Stops of 0.1 to 0.25 s every 5 to 10 s from `from` to `to`, as the slow-page rig's
 /// relaystall.py makes them, from a fixed seed.
@@ -3685,8 +3755,16 @@ fn stops(from: f64, to: f64) -> Vec<(f64, f64)> {
 /// the page standing `beside` its display's owner or paced at a multiple of the target, measured
 /// past the first 8 s. A delta frame costs 16.7 KB, and 2 % more for each frame further back it
 /// predicts from, which puts a page paced at the multiple at the suite's own 480-490 frames in
-/// 30 s, 19-25 frames behind its owner, through that relay unstopped.
-fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64) -> PathRun {
+/// 30 s, 19-25 frames behind its owner, through that relay unstopped. The picture pauses at
+/// `holes`, where the encoder codes nothing, and the page asks for a key frame after
+/// `PAGE_WAIT_S` without a whole frame, its request crossing the relay as its feedback does.
+fn through_the_relay(
+    beside: bool,
+    stops: &[(f64, f64)],
+    holes: &[(f64, f64)],
+    slips: bool,
+    run_s: f64,
+) -> PathRun {
     const SETTLE_S: f64 = 8.0;
     const FEEDBACK_S: f64 = 0.1;
     let rec = Recorder::default();
@@ -3721,7 +3799,9 @@ fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64
     let mut feedback: VecDeque<RtcpPacket> = VecDeque::new();
     let mut run = PathRun::default();
     let (mut lags, mut delivered) = (Vec::new(), Vec::new());
-    let (mut frame, mut next_frame, mut next_audio, mut next_feedback) = (0u32, 0.0, 0.0, 0.0);
+    let (mut frame, mut tick, mut next_frame, mut next_audio, mut next_feedback) =
+        (0u32, 0u32, 0.0, 0.0, 0.0);
+    let (mut last_whole, mut last_wait) = (0.0f64, 0.0f64);
     let mut fb_count = 0u8;
     for step in 0..(run_s * 1000.0) as u32 {
         let now = f64::from(step) / 1000.0;
@@ -3741,9 +3821,12 @@ fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64
                 if let Some(&f) = tr.frame_of.get(&seq) {
                     let got = whole.entry(f).or_default();
                     *got += 1;
-                    if *got == tr.frame_packets[&f] && f64::from(f) / 60.0 >= SETTLE_S {
-                        run.frames += 1;
-                        lags.push(at - f64::from(f) / 60.0);
+                    if *got == tr.frame_packets[&f] {
+                        last_whole = at;
+                        if f64::from(f) / 60.0 >= SETTLE_S {
+                            run.frames += 1;
+                            lags.push(at - f64::from(f) / 60.0);
+                        }
                     }
                 }
                 let seq = usize::from(seq);
@@ -3769,6 +3852,16 @@ fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64
                 feedback.push_back(RtcpPacket::Rtpfb(RtpfbPacket::twcc(1, s.ssrc, fci)));
             }
         }
+        if last_whole > 0.0 && now - last_whole.max(last_wait) >= PAGE_WAIT_S {
+            last_wait = now;
+            run.waits += usize::from(settled);
+            feedback.push_back(RtcpPacket::Psfb(PsfbPacket {
+                fmt: RTCP_PSFB_PLI,
+                ssrc: 1,
+                media_ssrc: s.ssrc,
+                fci: vec![],
+            }));
+        }
         // The page's feedback crosses the relay too.
         if !tr.stopped {
             while let Some(packet) = feedback.pop_front() {
@@ -3787,7 +3880,8 @@ fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64
             tr.send_rtp(audio, Class::AUDIO, Some(seq), now);
         }
         if now >= next_frame {
-            next_frame = f64::from(frame + 1) / 60.0;
+            tick += 1;
+            next_frame = f64::from(tick) / 60.0;
             for event in rec.events() {
                 let mut words = event.split(' ');
                 match (
@@ -3803,26 +3897,28 @@ fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64
                 }
             }
             rec.clear();
-            let id = frame as u16;
-            let reference = window.code(id);
-            run.keys += usize::from(settled && reference.is_none());
-            let size = reference.map_or(60_000, |r| {
-                (16_700.0 * (1.0 + 0.02 * f64::from(id.wrapping_sub(r) - 1))) as usize
-            });
-            let mut data = match reference {
-                None => coded_key_frame(Some(8), true).to_vec(),
-                Some(_) => vec![0, 0, 0, 1, 0x41],
-            };
-            data.resize(data.len() + size, 0x88);
-            let encoded = EncodedFrame {
-                data: Bytes::from(data),
-                timestamp: frame * 1500,
-                keyframe: reference.is_none(),
-                dependency: Some((id, reference)),
-                ..Default::default()
-            };
-            s.push_frame(encoded, &mut tr, now);
-            frame += 1;
+            if !holes.iter().any(|&(a, b)| now >= a && now < b) {
+                let id = frame as u16;
+                let reference = window.code(id);
+                run.keys += usize::from(settled && reference.is_none());
+                let size = reference.map_or(60_000, |r| {
+                    (16_700.0 * (1.0 + 0.02 * f64::from(id.wrapping_sub(r) - 1))) as usize
+                });
+                let mut data = match reference {
+                    None => coded_key_frame(Some(8), true).to_vec(),
+                    Some(_) => vec![0, 0, 0, 1, 0x41],
+                };
+                data.resize(data.len() + size, 0x88);
+                let encoded = EncodedFrame {
+                    data: Bytes::from(data),
+                    timestamp: (tick - 1) * 1500,
+                    keyframe: reference.is_none(),
+                    dependency: Some((id, reference)),
+                    ..Default::default()
+                };
+                s.push_frame(encoded, &mut tr, now);
+                frame += 1;
+            }
         }
         tr.drain(now);
         let events = tr.pacer.take_events();
@@ -3839,9 +3935,30 @@ fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64
 }
 
 #[test]
+fn a_pause_in_the_picture_before_a_stop_on_the_path_costs_the_owner_no_key_frame() {
+    // Pauses in the picture, as the scene's while it replaces its buffers but longer, each running
+    // into a stop of the relay late enough that the page's wait falls inside it.
+    let holes: Vec<(f64, f64)> = (0..7)
+        .map(|k| 9.0 + 5.2 * f64::from(k))
+        .map(|a| (a, a + 0.35))
+        .collect();
+    let stops: Vec<(f64, f64)> = holes.iter().map(|&(a, _)| (a + 0.25, a + 0.5)).collect();
+    let beside = through_the_relay(true, &stops, &holes, false, 45.0);
+    assert!(
+        beside.waits >= holes.len(),
+        "the page went the libwebrtc wait without a frame each time: {beside:?}"
+    );
+    assert_eq!(
+        (beside.keys, beside.plis, beside.dropped),
+        (0, 0, 0),
+        "the frames sent through the silence answered it: {beside:?}"
+    );
+}
+
+#[test]
 fn a_page_beside_the_owner_waits_in_its_pacer_and_not_on_its_path() {
-    let multiple = through_the_relay(false, &[], false, 30.0);
-    let beside = through_the_relay(true, &[], false, 30.0);
+    let multiple = through_the_relay(false, &[], &[], false, 30.0);
+    let beside = through_the_relay(true, &[], &[], false, 30.0);
     assert!(
         multiple.relay_s > 0.4,
         "paced at a multiple of the target, the page's queue stands on its path: {multiple:?}"
@@ -3865,8 +3982,8 @@ fn a_page_beside_the_owner_waits_in_its_pacer_and_not_on_its_path() {
 #[test]
 fn a_stop_on_the_path_of_a_page_beside_the_owner_finds_room_on_it() {
     let stops = stops(8.0, 45.0);
-    let multiple = through_the_relay(false, &stops, false, 45.0);
-    let beside = through_the_relay(true, &stops, false, 45.0);
+    let multiple = through_the_relay(false, &stops, &[], false, 45.0);
+    let beside = through_the_relay(true, &stops, &[], false, 45.0);
     assert!(
         multiple.resumed_peak > 0.6,
         "a stop added to the queue standing on the path nears the relay's cap: {multiple:?}"
@@ -3882,8 +3999,8 @@ fn a_stop_on_the_path_of_a_page_beside_the_owner_finds_room_on_it() {
     );
     // The suite's relay delivers on its return what came due while it was stopped, which only a
     // relay holding that queue has to deliver; a stop that holds the link too costs either the same.
-    let multiple = through_the_relay(false, &stops, true, 45.0);
-    let beside = through_the_relay(true, &stops, true, 45.0);
+    let multiple = through_the_relay(false, &stops, &[], true, 45.0);
+    let beside = through_the_relay(true, &stops, &[], true, 45.0);
     assert!(
         beside.frames as f64 >= 0.99 * multiple.frames as f64
             && beside.lag_s < 0.75 * multiple.lag_s
