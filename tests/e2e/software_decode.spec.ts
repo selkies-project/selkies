@@ -680,7 +680,13 @@ async function blockHidden({ res: r, host, url }: Block): Promise<void> {
         const shown = await waitFor(page, (s) => s.decoded > hidden.decoded + 30, 15);
         r.check('hidden: shown, it decodes on', shown.decoded > hidden.decoded + 30, [hidden.decoded, shown.decoded]);
     } finally {
+        const closed = await host.mark();
         await client.browser.close();
+        // The server keeps the display for the closed page through its reconnect grace; a page
+        // connecting within it joins as a shared client, which pauses its own feed alone and
+        // logs no STOP_VIDEO of the display's. This page connects once the display is torn down,
+        // as a page opened later would, so it pauses as the display's owner on its own encoder.
+        await host.saw('Last client gone after the grace period', 15, closed);
     }
 
     const mark = await host.mark();
