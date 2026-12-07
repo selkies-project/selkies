@@ -77,7 +77,9 @@
 //! beside its display's owner (`SenderHooks::beside_owner`) is paced at what its path delivers
 //! (`Pacer::set_follows_path`, said with each transport-cc feedback and what it read of the
 //! path), so what waits for it waits in the pacer, which `forward` reads as it stands, and not
-//! on the path, which feedback reads a round trip late.
+//! on the path, which feedback reads a round trip late. Its H.264 frames are left out up to
+//! the wraps of the `frame_num` range its stream codes rather than the shortest one
+//! (`frame_num_wrap`), so the frames it is sent can fit its path.
 //!
 //! A still screen's path probe pads the video stream (`send_padding`) by resending its last
 //! packets on the RTX stream, as libwebrtc's payload padding does: of those carrying
@@ -144,7 +146,8 @@ pub const RESYNC_DARK_S: f64 = 0.25;
 pub const RESYNC_ANCHOR_S: f64 = 0.25;
 pub const HELD_S: f64 = 8.0;
 pub const FRAME_NUMBERS_MEMORY: usize = 4096;
-/// The shortest H.264 frame_num range, which every longer one is a multiple of.
+/// The shortest H.264 frame_num range, which every longer one is a multiple of: the wrap a
+/// peer keeps where its stream's own range is not read (`RtpSender::frame_num_wrap`).
 pub const FRAME_NUM_WRAP: usize = 16;
 /// Media packets per FlexFEC group at most; a group also closes with its frame.
 pub const FEC_GROUP_PACKETS: usize = 10;
@@ -552,6 +555,9 @@ pub struct RtpSender {
     /// This run already took one guarded repair window without resuming.
     repair_deferred: bool,
     since_key: usize,
+    /// The `frame_num` range the newest H.264 key frame's sequence parameter sets code
+    /// (`frame_num_range`).
+    frame_num_range: usize,
     resyncs: u64,
     anchored: bool,
     /// Whether the last frame named what it predicts from, so `forward` may leave frames out.
@@ -646,6 +652,7 @@ impl RtpSender {
             resync_told: false,
             repair_deferred: false,
             since_key: 0,
+            frame_num_range: FRAME_NUM_WRAP,
             resyncs: 0,
             anchored: false,
             names_references: false,
@@ -965,6 +972,41 @@ impl RtpSender {
             && self.hooks.beside_owner()
     }
 
+    /// The H.264 `frame_num` range whose wraps `forward` keeps and `repair` tells a run ahead
+    /// of: a decoder missing the frame whose `frame_num` wraps to 0 cannot tell how many it
+    /// missed, and drops pictures until a key frame. A peer whose pacer follows its path
+    /// (`follows_path`), which `forward` leaves frames out for to fit it, keeps the wraps of the
+    /// range its stream codes (`learn_frame_num_range`): kept at `FRAME_NUM_WRAP`, every
+    /// sixteenth frame and the runs told early ahead of it set a floor of about a quarter of the
+    /// frames, which a stream whose frames cost more the further back they predict fills a
+    /// narrow path with, so its queue grows past what any resync can answer. Any other peer keeps
+    /// the shortest range's wraps, which fall on every longer range's.
+    fn frame_num_wrap(&self) -> usize {
+        if self.follows_path() {
+            self.frame_num_range
+        } else {
+            FRAME_NUM_WRAP
+        }
+    }
+
+    /// Read the `frame_num` range an H.264 key frame's sequence parameter sets code: the
+    /// narrowest of them, and `FRAME_NUM_WRAP` where the frame carries none or one this cannot
+    /// read.
+    fn learn_frame_num_range(&mut self, data: &Bytes) {
+        let ranges: Option<Vec<usize>> = h264::split_bitstream(data)
+            .iter()
+            .filter(|nal| nal.first().is_some_and(|h| h & 0x1F == h264_skip::NAL_SPS))
+            .map(|nal| {
+                h264_skip::parse_sps(nal)
+                    .ok()
+                    .map(|(_, sps)| 1usize << sps.log2_max_frame_num)
+            })
+            .collect();
+        self.frame_num_range = ranges
+            .and_then(|r| r.into_iter().min())
+            .unwrap_or(FRAME_NUM_WRAP);
+    }
+
     fn far(&self, transport: &mut dyn SenderTransport, now: f64) -> bool {
         let (frames, wait, lost) = transport.video_backlog(now);
         frames >= RESYNC_FAR_FRAMES
@@ -1047,10 +1089,9 @@ impl RtpSender {
             return;
         }
         let (frames, wait, _) = transport.video_backlog(now);
+        let wrap = self.frame_num_wrap();
         let due = self.resync_run >= RESYNC_REACH_FRAMES
-            || (self.numbered()
-                && (FRAME_NUM_WRAP - self.since_key % FRAME_NUM_WRAP) % FRAME_NUM_WRAP
-                    <= RESYNC_WRAP_LEAD);
+            || (self.numbered() && (wrap - self.since_key % wrap) % wrap <= RESYNC_WRAP_LEAD);
         if (frames < RESYNC_ROOM_FRAMES && wait < RESYNC_LAG_S)
             || (due && !self.far(transport, now))
         {
@@ -1089,8 +1130,8 @@ impl RtpSender {
         self.since_key += 1;
         self.anchored = self.anchored || anchor;
         let sent = reference.is_none_or(|r| self.frame_numbers.contains(&r));
-        // In H.264 a frame where frame_num may wrap is never left out.
-        let kept = self.numbered() && self.since_key.is_multiple_of(FRAME_NUM_WRAP);
+        // In H.264 a frame where frame_num wraps is never left out.
+        let kept = self.numbered() && self.since_key.is_multiple_of(self.frame_num_wrap());
         if self.resync_since.is_some() {
             if sent && (!anchor || kept || self.anchor_room(transport, now)) {
                 self.close_run();
@@ -1762,6 +1803,9 @@ impl RtpSender {
         let mut standing_in = false;
         let descriptor = self.map.has_dependency_descriptor();
         self.names_references = frame.dependency.is_some();
+        if keyframe && self.numbered() {
+            self.learn_frame_num_range(&frame.data);
+        }
         if let (Some((frame_id, reference)), true) = (frame.dependency, self.numbers_frames()) {
             if self.forward(frame_id, reference, keyframe, frame.anchor, transport, now) {
                 described = self.describe(frame_id, reference, keyframe);

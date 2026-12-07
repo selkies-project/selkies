@@ -1360,6 +1360,96 @@ fn a_peer_without_room_is_left_frames_and_resynced() {
     assert!(h.rec.events().is_empty());
 }
 
+/// An H.264 key frame: a sequence parameter set coding `frame_num` in `log2_minus4 + 4` bits
+/// (none where `None`), cut to its first three bytes where `whole` is false, and an IDR slice.
+fn coded_key_frame(log2_minus4: Option<u32>, whole: bool) -> Bytes {
+    let mut out = Vec::new();
+    if let Some(minus4) = log2_minus4 {
+        let mut w = codecs::h264_skip::Writer::default();
+        w.u(8, 66);
+        w.u(16, 32);
+        w.ue(0);
+        w.ue(minus4);
+        w.ue(2);
+        w.ue(1);
+        w.u(1, 0);
+        w.ue(79);
+        w.ue(44);
+        w.u(1, 1);
+        w.u(1, 1);
+        w.u(1, 0);
+        w.u(1, 0);
+        w.raw(&[1]);
+        let mut sps = w.nal(0x67);
+        if !whole {
+            sps.truncate(3);
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&sps);
+    }
+    out.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00]);
+    Bytes::from(out)
+}
+
+#[test]
+fn a_page_beside_the_owner_keeps_only_the_wraps_of_the_frame_num_range_its_stream_codes() {
+    // Whether the frame `at` past a key frame coded `key` goes to a peer with no room for it.
+    let kept = |beside: bool, key: &Bytes, at: u16| {
+        let mut h = Harness::selective();
+        h.rec.0.lock().unwrap().beside = beside;
+        h.s.names_references = true;
+        h.s.learn_frame_num_range(key);
+        h.send(1, None, 10, true, false);
+        for n in 2..=at {
+            h.send(n, Some(n - 1), 10, false, false);
+        }
+        h.behind(RESYNC_ROOM_FRAMES, 0.0);
+        h.send(at + 1, Some(at), 0, false, false).is_some()
+    };
+    let wrap = FRAME_NUM_WRAP as u16;
+    assert!(
+        kept(true, &coded_key_frame(Some(0), true), wrap),
+        "a range of 16 wraps where the shortest does"
+    );
+    assert!(
+        !kept(true, &coded_key_frame(Some(12), true), wrap),
+        "a range of 65536 does not wrap there"
+    );
+    assert!(
+        !kept(true, &coded_key_frame(Some(8), true), wrap),
+        "nor does the 4096 a widened x264 stream codes"
+    );
+    assert!(
+        kept(true, &coded_key_frame(Some(8), true), 4096),
+        "which wraps 4096 frames past its key frame"
+    );
+    assert!(
+        kept(false, &coded_key_frame(Some(12), true), wrap),
+        "a peer whose pacer does not follow its path keeps the shortest range's wraps"
+    );
+    assert!(
+        kept(true, &coded_key_frame(None, true), wrap),
+        "a key frame without a sequence parameter set leaves the shortest range"
+    );
+    assert!(
+        kept(true, &coded_key_frame(Some(12), false), wrap),
+        "as does one whose set cannot be read"
+    );
+
+    // Nor is a run opened just ahead of the shortest range's wrap told at once.
+    let mut h = Harness::selective();
+    h.rec.0.lock().unwrap().beside = true;
+    h.s.names_references = true;
+    h.s.learn_frame_num_range(&coded_key_frame(Some(12), true));
+    h.send(1, None, 10, true, false);
+    for n in 2..wrap - 1 {
+        h.send(n, Some(n - 1), 10, false, false);
+    }
+    h.behind(RESYNC_ROOM_FRAMES, 0.0);
+    assert_eq!(h.send(wrap - 1, Some(wrap - 2), 0, false, false), None);
+    assert!(h.rec.events().is_empty(), "{:?}", h.rec.events());
+}
+
 #[test]
 fn a_frame_num_wrap_is_never_left_out() {
     let wrap = FRAME_NUM_WRAP as u16;
@@ -3590,7 +3680,7 @@ fn stops(from: f64, to: f64) -> Vec<(f64, f64)> {
 }
 
 /// `run_s` seconds of the slow-page suite's WebRTC block from its page's side: x264 at 60 fps and
-/// 8 Mbit/s, the page reading the dependency descriptor through a 2.5 Mbit/s relay stopped at
+/// 8 Mbit/s, its `frame_num` coded in 4096 values as pixelflux widens it, the page reading the dependency descriptor through a 2.5 Mbit/s relay stopped at
 /// `stops` (holding its link too where `slips`), with 128 kbit/s of audio beside the video, and
 /// the page standing `beside` its display's owner or paced at a multiple of the target, measured
 /// past the first 8 s. A delta frame costs 16.7 KB, and 2 % more for each frame further back it
@@ -3719,8 +3809,11 @@ fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64
             let size = reference.map_or(60_000, |r| {
                 (16_700.0 * (1.0 + 0.02 * f64::from(id.wrapping_sub(r) - 1))) as usize
             });
-            let mut data = vec![0, 0, 0, 1, if reference.is_none() { 0x65 } else { 0x41 }];
-            data.resize(5 + size, 0x88);
+            let mut data = match reference {
+                None => coded_key_frame(Some(8), true).to_vec(),
+                Some(_) => vec![0, 0, 0, 1, 0x41],
+            };
+            data.resize(data.len() + size, 0x88);
             let encoded = EncodedFrame {
                 data: Bytes::from(data),
                 timestamp: frame * 1500,
