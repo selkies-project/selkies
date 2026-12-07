@@ -19,7 +19,7 @@ use super::super::packet::{
     TRANSMISSION_OFFSET_URI, TRANSPORT_CC_URI, VIDEO_TIMING_URI,
 };
 use super::super::params::HeaderExtensionParameters;
-use super::super::rtcp::{PsfbPacket, ReceiverInfo, RtpfbPacket};
+use super::super::rtcp::{PsfbPacket, ReceiverInfo, RtpfbPacket, pack_twcc_fci};
 use super::*;
 
 /// A transport recording what it was handed; its refusals and backlog are the test's.
@@ -124,7 +124,7 @@ impl SenderTransport for FakeTransport {
             let (frames, wait) = self
                 .pacer
                 .as_ref()
-                .map_or((0, 0.0), |p| (p.frames_pending(), p.drain_s()));
+                .map_or((0, 0.0), |p| (p.frames_pending(), p.backlog_s()));
             return (
                 frames,
                 wait + self.twcc.path_queue_s(),
@@ -155,6 +155,7 @@ struct Shared {
     events: Vec<String>,
     log_sent: bool,
     selective: Option<bool>,
+    beside: bool,
     taken: bool,
     resync_wired: bool,
 }
@@ -190,6 +191,10 @@ impl SenderHooks for Recorder {
 
     fn selective(&self) -> Option<bool> {
         self.0.lock().unwrap().selective
+    }
+
+    fn beside_owner(&self) -> bool {
+        self.0.lock().unwrap().beside
     }
 
     fn on_resync(&mut self, frame_id: u16, reach: bool) -> Option<bool> {
@@ -1082,6 +1087,54 @@ fn a_real_pacer_cut_reaches_the_sender_through_the_verdict() {
     let sent = h.tr.rtp.len();
     h.s.push_frame(frame(3, None, true, 2_000), &mut h.tr, now);
     assert!(h.tr.rtp.len() > sent, "video flows on");
+}
+
+#[test]
+fn feedback_has_the_pacer_follow_the_path_of_a_page_beside_the_owner_it_leaves_frames_out_for() {
+    // Whether the pacer follows the path after a frame and the feedback acknowledging it.
+    let follows = |dd: bool, mime: &str, beside: bool, named: bool| {
+        let mut h = Harness::new(dd, Some(true), true, mime);
+        h.rec.0.lock().unwrap().beside = beside;
+        h.tr.pacer = Some(Pacer::new(8_000_000, h.clock));
+        h.tr.heard_at = 1e12;
+        let mut data = vec![0, 0, 0, 1, 0x65];
+        data.resize(5 + 6_000, 0x77);
+        let frame = EncodedFrame {
+            data: Bytes::from(data),
+            timestamp: 3000,
+            keyframe: true,
+            dependency: named.then_some((1, None)),
+            ..Default::default()
+        };
+        let now = h.clock;
+        h.s.push_frame(frame, &mut h.tr, now);
+        let sent = h.tr.attempts.len();
+        assert!(sent > 0);
+        let arrivals: Vec<Option<f64>> = (0..sent).map(|i| Some(1000.0 + i as f64 * 0.5)).collect();
+        let feedback = RtpfbPacket::twcc(1, h.s.ssrc, pack_twcc_fci(0, &arrivals, 0));
+        h.s.handle_rtcp(&RtcpPacket::Rtpfb(feedback), &mut h.tr, now + 0.05);
+        h.tr.pacer.as_ref().unwrap().follows_path()
+    };
+    assert!(
+        follows(true, "video/H264", true, true),
+        "a page beside the owner"
+    );
+    assert!(
+        follows(false, "video/H264", true, true),
+        "H.264 without the descriptor, which frames are left out for by number"
+    );
+    assert!(
+        !follows(true, "video/H264", false, true),
+        "the owner, or a page alone"
+    );
+    assert!(
+        !follows(true, "video/H264", true, false),
+        "frames naming no reference, which are never left out"
+    );
+    assert!(
+        !follows(false, "video/VP8", true, true),
+        "a VP8 peer without the descriptor, whose frames are never left out"
+    );
 }
 
 #[test]
@@ -3297,4 +3350,451 @@ fn a_report_on_an_older_sender_report_measures_the_round_trip() {
         h.s.rtt()
             .expect("the report on the older sender report measured nothing");
     assert!((rtt - 1.4).abs() < 0.01, "round trip {rtt}");
+}
+
+// ---- A page beside the owner on a narrow path
+
+/// The slow-page suite's relay toward its page (`tests/lib/udprelay.ts`'s `Shaper`): a FIFO
+/// draining at `rate_bps` whose departures are fixed as each datagram arrives, tail-dropped at
+/// `CAP_BYTES` counted until each one's delivery `DELAY_S` after it leaves. While its process is
+/// stopped, what reaches its socket waits there and nothing is delivered; once it runs again, Node
+/// reads the socket (the poll phase it stopped in) before the timers that came due free the count,
+/// and those deliver at once what came due meanwhile. Where `slips`, a stop holds the link as
+/// well, as a stalled link does: every departure still due moves on by the stop's length.
+struct Bottleneck {
+    rate_bps: f64,
+    free_at: f64,
+    held: usize,
+    /// (delivered at, bytes, transport-wide number) in delivery order.
+    out: VecDeque<(f64, usize, Option<u16>)>,
+    socket: VecDeque<(usize, Option<u16>)>,
+    dropped: usize,
+    /// The most it held once it ran again after a stop, its socket read.
+    resumed_peak: usize,
+    slips: bool,
+    /// When the stop that holds it began.
+    stopped_at: Option<f64>,
+}
+
+impl Bottleneck {
+    const CAP_BYTES: usize = 250_000;
+    const DELAY_S: f64 = 0.03;
+
+    fn new(rate_bps: f64) -> Self {
+        Self {
+            rate_bps,
+            free_at: 0.0,
+            held: 0,
+            out: VecDeque::new(),
+            socket: VecDeque::new(),
+            dropped: 0,
+            resumed_peak: 0,
+            slips: false,
+            stopped_at: None,
+        }
+    }
+
+    fn shape(&mut self, size: usize, seq: Option<u16>, now: f64) {
+        if self.held + size > Self::CAP_BYTES {
+            self.dropped += 1;
+            return;
+        }
+        self.held += size;
+        let depart = self.free_at.max(now) + size as f64 * 8.0 / self.rate_bps;
+        self.free_at = depart;
+        self.out.push_back((depart + Self::DELAY_S, size, seq));
+    }
+
+    fn arrive(&mut self, size: usize, seq: Option<u16>, stopped: bool, now: f64) {
+        if stopped {
+            self.stopped_at.get_or_insert(now);
+            self.socket.push_back((size, seq));
+        } else {
+            self.shape(size, seq, now);
+        }
+    }
+
+    /// Run the relay at `now`, handing what it delivers to `delivered` with when it arrived.
+    fn run(&mut self, now: f64, delivered: &mut Vec<(Option<u16>, f64)>) {
+        if let (true, Some(at)) = (self.slips, self.stopped_at.take()) {
+            let held = now - at;
+            for item in &mut self.out {
+                item.0 = item.0.max(at) + held;
+            }
+            self.free_at = self.free_at.max(at) + held;
+        }
+        self.stopped_at = None;
+        if !self.socket.is_empty() {
+            while let Some((size, seq)) = self.socket.pop_front() {
+                self.shape(size, seq, now);
+            }
+            self.resumed_peak = self.resumed_peak.max(self.held);
+        }
+        while let Some(&(at, size, seq)) = self.out.front() {
+            if at > now {
+                break;
+            }
+            self.out.pop_front();
+            self.held -= size;
+            delivered.push((seq, at.max(now - 0.001)));
+        }
+    }
+
+    /// Seconds of its link what it holds takes.
+    fn queue_s(&self) -> f64 {
+        self.held as f64 * 8.0 / self.rate_bps
+    }
+}
+
+/// x264's references: each frame predicts from the newest of the last `REFERENCE_FRAMES` it may,
+/// and a frame told lost takes itself and every later one out; with none left, a key frame.
+struct Window {
+    refs: VecDeque<u16>,
+    key: bool,
+}
+
+impl Window {
+    const REFERENCE_FRAMES: u16 = 8;
+
+    fn invalidate(&mut self, frame: u16) {
+        self.refs
+            .retain(|&id| frame.wrapping_sub(id).wrapping_sub(1) < 0x8000);
+        self.key |= self.refs.is_empty();
+    }
+
+    /// Frame `id`'s reference, `None` for a key frame.
+    fn code(&mut self, id: u16) -> Option<u16> {
+        self.refs
+            .retain(|&r| id.wrapping_sub(r) <= Self::REFERENCE_FRAMES);
+        let reference = if self.key {
+            None
+        } else {
+            self.refs.back().copied()
+        };
+        if reference.is_none() {
+            self.refs.clear();
+            self.key = false;
+        }
+        self.refs.push_back(id);
+        reference
+    }
+}
+
+/// The transport of the page's peer: the real pacer and transport-wide state in front of the
+/// relay, noting the frame (by RTP timestamp) of each video packet handed over.
+struct PathTransport {
+    twcc: TwccSender,
+    pacer: Pacer,
+    relay: Bottleneck,
+    stopped: bool,
+    frame_of: HashMap<u16, u32>,
+    frame_packets: HashMap<u32, usize>,
+    origin: u32,
+}
+
+impl PathTransport {
+    fn wire(&mut self, size: usize, seq: Option<u16>, now: f64) {
+        if let Some(seq) = seq {
+            self.twcc.released(seq, now);
+        }
+        self.relay.arrive(size, seq, self.stopped, now);
+    }
+
+    fn drain(&mut self, now: f64) {
+        let mut out = Vec::new();
+        self.pacer.drain(now, &mut out);
+        for item in out {
+            self.wire(item.data.len(), item.tag, now);
+        }
+    }
+}
+
+impl SenderTransport for PathTransport {
+    fn send_rtp(
+        &mut self,
+        packet: Datagram<'_>,
+        class: Class,
+        twcc_seq: Option<u16>,
+        now: f64,
+    ) -> Verdict {
+        let data = packet.to_vec();
+        if class == Class::Video
+            && let Some(seq) = twcc_seq
+        {
+            let ts = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            let frame = ts.wrapping_sub(self.origin) / 1500;
+            self.frame_of.insert(seq, frame);
+            *self.frame_packets.entry(frame).or_default() += 1;
+        }
+        let verdict = self.pacer.send(Bytes::from(data), class, twcc_seq, now);
+        if verdict == Verdict::SendNow {
+            self.wire(packet.len(), twcc_seq, now);
+        }
+        verdict
+    }
+
+    fn send_rtcp(&mut self, _compound: &[u8], _now: f64) {}
+
+    fn twcc(&mut self) -> &mut TwccSender {
+        &mut self.twcc
+    }
+
+    fn pacer(&mut self) -> Option<&mut Pacer> {
+        Some(&mut self.pacer)
+    }
+
+    fn peer_heard_at(&self) -> f64 {
+        f64::INFINITY
+    }
+}
+
+/// What a page received through `Bottleneck` once the stream settled (`through_the_relay`).
+#[derive(Debug, Default)]
+struct PathRun {
+    /// Datagrams the relay dropped.
+    dropped: usize,
+    /// The most the relay held as it ran again after a stop, as a share of its cap.
+    resumed_peak: f64,
+    /// The deepest queue it held outside the second after each stop, and the longest the pacer
+    /// held a packet back by what the sender reads of it.
+    relay_s: f64,
+    pacer_s: f64,
+    /// Frames the page received whole, and the median of how long after its capture each did.
+    frames: usize,
+    lag_s: f64,
+    /// Key frames the display's encoder coded, which its owner decodes too, and the page's PLIs.
+    keys: usize,
+    plis: usize,
+}
+
+/// Stops of 0.1 to 0.25 s every 5 to 10 s from `from` to `to`, as the slow-page rig's
+/// relaystall.py makes them, from a fixed seed.
+fn stops(from: f64, to: f64) -> Vec<(f64, f64)> {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut uniform = |lo: f64, hi: f64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        lo + (hi - lo) * (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (mut t, mut out) = (from, Vec::new());
+    loop {
+        t += uniform(5.0, 10.0);
+        let d = uniform(0.1, 0.25);
+        if t + d > to {
+            return out;
+        }
+        out.push((t, t + d));
+        t += d;
+    }
+}
+
+/// `run_s` seconds of the slow-page suite's WebRTC block from its page's side: x264 at 60 fps and
+/// 8 Mbit/s, the page reading the dependency descriptor through a 2.5 Mbit/s relay stopped at
+/// `stops` (holding its link too where `slips`), with 128 kbit/s of audio beside the video, and
+/// the page standing `beside` its display's owner or paced at a multiple of the target, measured
+/// past the first 8 s. A delta frame costs 16.7 KB, and 2 % more for each frame further back it
+/// predicts from, which puts a page paced at the multiple at the suite's own 480-490 frames in
+/// 30 s, 19-25 frames behind its owner, through that relay unstopped.
+fn through_the_relay(beside: bool, stops: &[(f64, f64)], slips: bool, run_s: f64) -> PathRun {
+    const SETTLE_S: f64 = 8.0;
+    const FEEDBACK_S: f64 = 0.1;
+    let rec = Recorder::default();
+    {
+        let mut shared = rec.0.lock().unwrap();
+        shared.selective = Some(true);
+        shared.taken = true;
+        shared.resync_wired = true;
+        shared.beside = beside;
+    }
+    let mut s = RtpSender::new(Kind::Video, Box::new(rec.clone()));
+    s.start(&parameters("video/H264", true)).unwrap();
+    let mut tr = PathTransport {
+        twcc: TwccSender::new(0.0),
+        pacer: Pacer::new(8_000_000, 0.0),
+        relay: Bottleneck {
+            slips,
+            ..Bottleneck::new(2.5e6)
+        },
+        stopped: false,
+        frame_of: HashMap::new(),
+        frame_packets: HashMap::new(),
+        origin: s.timestamp_origin,
+    };
+    let mut window = Window {
+        refs: VecDeque::new(),
+        key: true,
+    };
+    let mut arrived: Vec<Option<f64>> = Vec::new();
+    let mut whole: HashMap<u32, usize> = HashMap::new();
+    let (mut reported, mut seen): (usize, Option<usize>) = (0, None);
+    let mut feedback: VecDeque<RtcpPacket> = VecDeque::new();
+    let mut run = PathRun::default();
+    let (mut lags, mut delivered) = (Vec::new(), Vec::new());
+    let (mut frame, mut next_frame, mut next_audio, mut next_feedback) = (0u32, 0.0, 0.0, 0.0);
+    let mut fb_count = 0u8;
+    for step in 0..(run_s * 1000.0) as u32 {
+        let now = f64::from(step) / 1000.0;
+        let settled = now >= SETTLE_S;
+        if step == (SETTLE_S * 1000.0) as u32 {
+            tr.relay.dropped = 0;
+        }
+        tr.stopped = stops.iter().any(|&(a, b)| now >= a && now < b);
+        if settled && !stops.iter().any(|&(a, _)| now >= a && now < a + 1.0) {
+            run.relay_s = run.relay_s.max(tr.relay.queue_s());
+        }
+        if !tr.stopped {
+            delivered.clear();
+            tr.relay.run(now, &mut delivered);
+            for &(seq, at) in &delivered {
+                let Some(seq) = seq else { continue };
+                if let Some(&f) = tr.frame_of.get(&seq) {
+                    let got = whole.entry(f).or_default();
+                    *got += 1;
+                    if *got == tr.frame_packets[&f] && f64::from(f) / 60.0 >= SETTLE_S {
+                        run.frames += 1;
+                        lags.push(at - f64::from(f) / 60.0);
+                    }
+                }
+                let seq = usize::from(seq);
+                if arrived.len() <= seq {
+                    arrived.resize(seq + 1, None);
+                }
+                arrived[seq] = Some(at);
+                seen = Some(seen.map_or(seq, |s| s.max(seq)));
+                // libwebrtc reports a packet arriving behind its feedback's window by moving the
+                // window back to it.
+                reported = reported.min(seq);
+            }
+        }
+        if now >= next_feedback {
+            next_feedback += FEEDBACK_S;
+            if let Some(seen) = seen.filter(|&s| s >= reported) {
+                let arrivals: Vec<Option<f64>> = (reported..=seen)
+                    .map(|i| arrived[i].map(|t| 5_000_000.0 + t * 1000.0))
+                    .collect();
+                let fci = pack_twcc_fci(reported as u16, &arrivals, fb_count);
+                fb_count = fb_count.wrapping_add(1);
+                reported = seen + 1;
+                feedback.push_back(RtcpPacket::Rtpfb(RtpfbPacket::twcc(1, s.ssrc, fci)));
+            }
+        }
+        // The page's feedback crosses the relay too.
+        if !tr.stopped {
+            while let Some(packet) = feedback.pop_front() {
+                s.handle_rtcp(&packet, &mut tr, now);
+            }
+        }
+        if now >= next_audio {
+            next_audio += 0.02;
+            let seq = tr.twcc.next(320, now);
+            let header = [0x80u8, 111, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let payload = [Bytes::from(vec![0u8; 308])];
+            let audio = Datagram {
+                header: &header,
+                payload: &payload,
+            };
+            tr.send_rtp(audio, Class::AUDIO, Some(seq), now);
+        }
+        if now >= next_frame {
+            next_frame = f64::from(frame + 1) / 60.0;
+            for event in rec.events() {
+                let mut words = event.split(' ');
+                match (
+                    words.next(),
+                    words.next().and_then(|w| w.parse::<u16>().ok()),
+                ) {
+                    (Some("resync" | "lost_frame"), Some(id)) => window.invalidate(id),
+                    (Some("pli"), _) => {
+                        window.key = true;
+                        run.plis += usize::from(settled);
+                    }
+                    _ => {}
+                }
+            }
+            rec.clear();
+            let id = frame as u16;
+            let reference = window.code(id);
+            run.keys += usize::from(settled && reference.is_none());
+            let size = reference.map_or(60_000, |r| {
+                (16_700.0 * (1.0 + 0.02 * f64::from(id.wrapping_sub(r) - 1))) as usize
+            });
+            let mut data = vec![0, 0, 0, 1, if reference.is_none() { 0x65 } else { 0x41 }];
+            data.resize(5 + size, 0x88);
+            let encoded = EncodedFrame {
+                data: Bytes::from(data),
+                timestamp: frame * 1500,
+                keyframe: reference.is_none(),
+                dependency: Some((id, reference)),
+                ..Default::default()
+            };
+            s.push_frame(encoded, &mut tr, now);
+            frame += 1;
+        }
+        tr.drain(now);
+        let events = tr.pacer.take_events();
+        s.apply_pacer_events(events, &mut tr.twcc);
+        if settled {
+            run.pacer_s = run.pacer_s.max(tr.pacer.backlog_s());
+        }
+    }
+    run.dropped = tr.relay.dropped;
+    run.resumed_peak = tr.relay.resumed_peak as f64 / Bottleneck::CAP_BYTES as f64;
+    lags.sort_by(f64::total_cmp);
+    run.lag_s = lags.get(lags.len() / 2).copied().unwrap_or(f64::INFINITY);
+    run
+}
+
+#[test]
+fn a_page_beside_the_owner_waits_in_its_pacer_and_not_on_its_path() {
+    let multiple = through_the_relay(false, &[], false, 30.0);
+    let beside = through_the_relay(true, &[], false, 30.0);
+    assert!(
+        multiple.relay_s > 0.4,
+        "paced at a multiple of the target, the page's queue stands on its path: {multiple:?}"
+    );
+    assert!(
+        beside.relay_s < 0.15 && beside.pacer_s < 0.4,
+        "paced at what the path delivers, it waits in the pacer: {beside:?}"
+    );
+    assert!(
+        beside.frames as f64 >= 0.99 * multiple.frames as f64
+            && beside.lag_s < 0.75 * multiple.lag_s,
+        "as many frames, sooner: {beside:?} {multiple:?}"
+    );
+    assert_eq!(
+        (beside.keys, beside.plis, beside.dropped),
+        (0, 0, 0),
+        "{beside:?}"
+    );
+}
+
+#[test]
+fn a_stop_on_the_path_of_a_page_beside_the_owner_finds_room_on_it() {
+    let stops = stops(8.0, 45.0);
+    let multiple = through_the_relay(false, &stops, false, 45.0);
+    let beside = through_the_relay(true, &stops, false, 45.0);
+    assert!(
+        multiple.resumed_peak > 0.6,
+        "a stop added to the queue standing on the path nears the relay's cap: {multiple:?}"
+    );
+    assert!(
+        beside.resumed_peak < 0.5 && beside.dropped == 0,
+        "with the queue in the pacer, the stop leaves the relay room: {beside:?}"
+    );
+    assert_eq!((beside.keys, beside.plis), (0, 0), "{beside:?}");
+    assert!(
+        beside.lag_s < 0.75 * multiple.lag_s,
+        "{beside:?} {multiple:?}"
+    );
+    // The suite's relay delivers on its return what came due while it was stopped, which only a
+    // relay holding that queue has to deliver; a stop that holds the link too costs either the same.
+    let multiple = through_the_relay(false, &stops, true, 45.0);
+    let beside = through_the_relay(true, &stops, true, 45.0);
+    assert!(
+        beside.frames as f64 >= 0.99 * multiple.frames as f64
+            && beside.lag_s < 0.75 * multiple.lag_s
+            && beside.resumed_peak < 0.5,
+        "{beside:?} {multiple:?}"
+    );
 }

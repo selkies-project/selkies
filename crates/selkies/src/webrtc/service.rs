@@ -1846,6 +1846,10 @@ impl EngineHost for WebRtcService {
         self.peer_owns(peer)
     }
 
+    fn peer_beside_owner(&self, peer: &str) -> bool {
+        self.beside_owner(peer)
+    }
+
     async fn video_consumer_active(&self, peer: &str, display: &str, active: bool) {
         self.handle_video_consumer_active(peer, display, active)
             .await;

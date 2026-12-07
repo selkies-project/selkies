@@ -2473,6 +2473,47 @@ async fn gates_secure_mode_reads_the_live_table() {
 // The owner model, over real peers.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_only_a_page_streaming_beside_the_owner_is_beside_it() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.peer("a", ClientType::Controller, "primary").await;
+    rig.peer("b", ClientType::Controller, "primary").await;
+    rig.peer("v", ClientType::Viewer, "primary").await;
+    {
+        let mut st = rig.service.st.lock();
+        for (peer, tab) in [("a", "tab-a"), ("b", "tab-b"), ("v", "tab-v")] {
+            st.peer_tabs.insert(peer.into(), Some(tab.into()));
+        }
+    }
+    let beside = |peer: &str| EngineHost::peer_beside_owner(rig.service.as_ref(), peer);
+    assert!(
+        !beside("a") && !beside("b") && !beside("v"),
+        "with no owner known, every page owns the display"
+    );
+    rig.service
+        .st
+        .lock()
+        .owner_tabs
+        .insert("primary".into(), "tab-a".into());
+    assert!(!beside("a"), "the owner");
+    assert!(
+        beside("b") && beside("v"),
+        "a controller and a viewer beside it"
+    );
+    rig.service
+        .engine
+        .stop_rtc_connection("a", "controller")
+        .await;
+    rig.service.engine.stop_rtc_connection("v", "viewer").await;
+    assert!(
+        !beside("b"),
+        "a page left alone, the owner's tab still known, is the one its stream is for"
+    );
+    rig.service.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_a_page_beside_it_is_held_back_until_it_owns_the_display() {
     let rig = Rig::new(
         (1920, 1080),

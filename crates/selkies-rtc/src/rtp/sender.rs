@@ -73,7 +73,11 @@
 //! run. A pacer GOP reset is handed to the sender the same way (`pacer_resync`), a loss past
 //! repair is resynced from the newest frame the peer holds (`resync_held`), and which frames
 //! a peer holds is read from transport-cc (`confirm`). An H.264 peer without the descriptor
-//! is sent a skipped picture in place of each frame left out (`stand_in`).
+//! is sent a skipped picture in place of each frame left out (`stand_in`). A peer served so
+//! beside its display's owner (`SenderHooks::beside_owner`) is paced at what its path delivers
+//! (`Pacer::set_follows_path`, said with each transport-cc feedback and what it read of the
+//! path), so what waits for it waits in the pacer, which `forward` reads as it stands, and not
+//! on the path, which feedback reads a round trip late.
 //!
 //! A still screen's path probe pads the video stream (`send_padding`) by resending its last
 //! packets on the RTX stream, as libwebrtc's payload padding does: of those carrying
@@ -104,7 +108,7 @@ use super::rtcp::{
     RTCP_PSFB_APP, RTCP_PSFB_FIR, RTCP_PSFB_PLI, RTCP_RTPFB_NACK, RTCP_RTPFB_TWCC, RtcpPacket,
     SenderInfo, SourceInfo, XrPacket, unpack_remb_fci,
 };
-use super::twcc::TwccSender;
+use super::twcc::{MIN_GOODPUT_SAMPLE_BYTES, TwccSender};
 
 pub const RTT_ALPHA: f64 = 0.85;
 /// The sender reports a receiver report's LSR is matched against. One goes out every 0.5 to
@@ -306,13 +310,13 @@ pub trait SenderTransport {
     fn peer_heard_at(&self) -> f64;
 
     /// The frames whose last packet waits in the pacer; how long a packet handed over now waits
-    /// to reach the peer: what the pacer holds takes to leave, and the queue the newest
-    /// transport-cc feedback found standing on the path; and the seconds since a feedback last
-    /// reported a packet the wire lost.
+    /// to reach the peer: what the pacer holds takes to leave (`Pacer::backlog_s`), and the
+    /// queue the newest transport-cc feedback found standing on the path; and the seconds since
+    /// a feedback last reported a packet the wire lost.
     fn video_backlog(&mut self, now: f64) -> (usize, f64, f64) {
         let (frames, mut wait) = self
             .pacer()
-            .map_or((0, 0.0), |p| (p.frames_pending(), p.drain_s()));
+            .map_or((0, 0.0), |p| (p.frames_pending(), p.backlog_s()));
         let twcc = self.twcc();
         wait += twcc.path_queue_s();
         (frames, wait, now - twcc.lost_at())
@@ -349,6 +353,11 @@ pub trait SenderHooks {
     /// the engine never says, which serves it every frame.
     fn selective(&self) -> Option<bool> {
         None
+    }
+    /// Whether this peer streams its display beside the display's owner, whose stream the
+    /// encoder runs at, rather than its own.
+    fn beside_owner(&self) -> bool {
+        false
     }
     /// Told a run's first frame is lost and whether the run is within the encoder's reach;
     /// whether the encoder took it. `None` where unwired, which raises `lost_frame`.
@@ -545,6 +554,8 @@ pub struct RtpSender {
     since_key: usize,
     resyncs: u64,
     anchored: bool,
+    /// Whether the last frame named what it predicts from, so `forward` may leave frames out.
+    names_references: bool,
     unheld: VecDeque<Unheld>,
     stall_since: Option<f64>,
     stall_last: f64,
@@ -637,6 +648,7 @@ impl RtpSender {
             since_key: 0,
             resyncs: 0,
             anchored: false,
+            names_references: false,
             unheld: VecDeque::with_capacity(UNHELD_MAX),
             stall_since: None,
             stall_last: 0.0,
@@ -941,6 +953,16 @@ impl RtpSender {
     /// a frame left out before it is packed; its frames carry no descriptor.
     fn numbers_frames(&self) -> bool {
         self.map.has_dependency_descriptor() || self.numbered()
+    }
+
+    /// Whether this peer's pacer keeps to what its path delivers: a video peer beside its
+    /// display's owner whose frames `forward` may leave out, which it reads from what waits
+    /// there. A peer it cannot leave frames out for would only overflow the pacer.
+    fn follows_path(&self) -> bool {
+        self.kind == Kind::Video
+            && self.names_references
+            && self.numbers_frames()
+            && self.hooks.beside_owner()
     }
 
     fn far(&self, transport: &mut dyn SenderTransport, now: f64) -> bool {
@@ -1739,6 +1761,7 @@ impl RtpSender {
         let mut described: Option<(u16, Option<u16>)> = None;
         let mut standing_in = false;
         let descriptor = self.map.has_dependency_descriptor();
+        self.names_references = frame.dependency.is_some();
         if let (Some((frame_id, reference)), true) = (frame.dependency, self.numbers_frames()) {
             if self.forward(frame_id, reference, keyframe, frame.anchor, transport, now) {
                 described = self.describe(frame_id, reference, keyframe);
@@ -2124,10 +2147,17 @@ impl RtpSender {
                     .unwrap_or(0.0);
                 let steer = transport.twcc().process_feedback(&fb.fci, now, probe);
                 let queue_s = transport.twcc().feedback_queue_s();
+                let delivered = transport
+                    .twcc()
+                    .estimate()
+                    .filter(|e| e.bytes_acked >= MIN_GOODPUT_SAMPLE_BYTES && e.goodput_bps > 0)
+                    .map(|e| e.goodput_bps as f64);
+                let follows = self.follows_path();
                 if let (Some(steer), Some(pacer)) = (steer, transport.pacer()) {
                     pacer.set_goodput_bps(steer.goodput_bps, now);
                     pacer.set_link_bps(steer.link_bps, now);
-                    pacer.set_path_queue(queue_s, now);
+                    pacer.set_follows_path(follows, now);
+                    pacer.set_path_queue(queue_s, delivered, now);
                 }
                 if !self.unheld.is_empty() {
                     self.confirm(transport, now);

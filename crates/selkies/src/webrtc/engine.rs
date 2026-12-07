@@ -140,6 +140,10 @@ pub trait EngineHost: Send + Sync + 'static {
     fn peer_owns_display(&self, _peer: &str) -> bool {
         true
     }
+    /// Whether a peer streams its display beside the display's owner, streaming it too.
+    fn peer_beside_owner(&self, _peer: &str) -> bool {
+        false
+    }
     /// One peer's tab pause.
     async fn video_consumer_active(&self, _peer: &str, _display: &str, _active: bool) {}
     /// One peer's audio pause.
@@ -2070,6 +2074,12 @@ impl SenderHooks for VideoSenderHooks {
         self.engine
             .upgrade()
             .map(|e| !e.host().peer_owns_display(&self.peer))
+    }
+
+    fn beside_owner(&self) -> bool {
+        self.engine
+            .upgrade()
+            .is_some_and(|e| e.host().peer_beside_owner(&self.peer))
     }
 
     fn on_resync(&mut self, frame_id: u16, reach: bool) -> Option<bool> {
