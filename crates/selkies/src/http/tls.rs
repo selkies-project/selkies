@@ -545,6 +545,19 @@ mod tests {
         fs::write(key, key_pair.serialize_pem()).unwrap();
     }
 
+    /// The provider the listener and the server's own clients (the audit webhook, the model API)
+    /// are built on offers the hybrid X25519MLKEM768 first: rustls' `prefer-post-quantum`
+    /// feature, which its default features carry, else a client sends its classical share first.
+    #[test]
+    fn the_crypto_provider_offers_the_hybrid_group_first() {
+        let groups: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+    }
+
     #[test]
     fn a_pair_loads_from_separate_files_and_from_one_combined_file() {
         let work = tempfile_dir("selkies-pem-");

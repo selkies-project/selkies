@@ -2963,6 +2963,124 @@ async fn an_https_port_serves_tls_beside_a_plain_http_port() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The HTTPS listener settles on the hybrid X25519MLKEM768 with a client that offers it, alone
+/// or first as browsers do, so a session recorded today stays sealed against a quantum computer,
+/// and still serves a client that offers a classical group alone, over TLS 1.3 or 1.2.
+#[tokio::test]
+async fn the_https_listener_settles_on_the_hybrid_group_and_serves_classical_clients() {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::{NamedGroup, ProtocolVersion};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = super::testing::tempfile_dir("selkies-http-groups-");
+    let https_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = HttpConfig {
+        listen: ListenConfig {
+            addr: "127.0.0.1".into(),
+            port: 0,
+            ..ListenConfig::default()
+        },
+        port_given: true,
+        https_port,
+        tls: super::tls::TlsConfig {
+            enable_https: false,
+            cert: dir.join("cert.pem").to_string_lossy().into_owned(),
+            key: dir.join("cert.key").to_string_lossy().into_owned(),
+            reload_interval: 0,
+        },
+        ..HttpConfig::default()
+    };
+    let state = AppState::new(config, FixedSupervisor::new(None, &[]));
+    let server = super::Server::start(&state, build(state.clone(), Vec::new()))
+        .await
+        .expect("server");
+    let [_, secure] = server.local_addrs() else {
+        panic!("two listeners: {}", server.endpoint());
+    };
+    let secure = *secure;
+    let minted = rustls::pki_types::CertificateDer::from_pem_file(dir.join("cert.pem"))
+        .expect("the certificate is minted at the configured path");
+    let tls13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    let tls12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    let clients = [
+        (
+            "hybrid alone",
+            vec![kx_group::X25519MLKEM768],
+            tls13,
+            (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768),
+        ),
+        (
+            "every group, the hybrid first",
+            default_provider().kx_groups,
+            rustls::DEFAULT_VERSIONS,
+            (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768),
+        ),
+        (
+            "X25519 alone",
+            vec![kx_group::X25519],
+            tls13,
+            (ProtocolVersion::TLSv1_3, NamedGroup::X25519),
+        ),
+        (
+            "P-256 alone",
+            vec![kx_group::SECP256R1],
+            tls13,
+            (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1),
+        ),
+        (
+            "TLS 1.2",
+            default_provider().kx_groups,
+            tls12,
+            (ProtocolVersion::TLSv1_2, NamedGroup::X25519),
+        ),
+    ];
+    for (label, kx_groups, versions, expected) in clients {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(minted.clone()).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups,
+            ..default_provider()
+        };
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stream = tokio::net::TcpStream::connect(secure).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(
+                rustls::pki_types::ServerName::IpAddress(secure.ip().into()),
+                stream,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (_, connection) = tls.get_ref();
+        let settled = (
+            connection.protocol_version(),
+            connection
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+        );
+        assert_eq!(settled, (Some(expected.0), Some(expected.1)), "{label}");
+        tls.write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = tls.read_to_end(&mut reply).await;
+        assert!(
+            reply.starts_with(b"HTTP/1.1 200"),
+            "{label}: {}",
+            String::from_utf8_lossy(&reply)
+        );
+    }
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An upload over the server's own TLS lands whole under its name, a small one and one large
 /// enough to be gauged on the requester's session socket alike, nothing of its staging left.
 #[tokio::test]
