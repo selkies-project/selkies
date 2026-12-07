@@ -111,18 +111,25 @@ fn system_roots() -> Result<rustls::RootCertStore, IceError> {
     Ok(roots)
 }
 
+/// The TLS of a `turns:` connection, trusting `roots`: the provider's groups in its order, the
+/// hybrid X25519MLKEM768 first (the crate's `prefer-post-quantum` feature), then the classical
+/// ones a server without it takes.
+pub(super) fn tls_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig, IceError> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| IceError::Config(format!("TURN TLS: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
 /// Open TLS to `host` over `stream`, trusting `roots`.
 async fn connect_tls(
     stream: TcpStream,
     host: &str,
     roots: rustls::RootCertStore,
 ) -> Result<Box<dyn ServerStream>, IceError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| IceError::Config(format!("TURN TLS: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = tls_config(roots)?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| IceError::Config(format!("TURN TLS server name {host:?}: {e}")))?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));

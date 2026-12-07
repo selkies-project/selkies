@@ -1969,6 +1969,69 @@ async fn turn_relays_over_udp_tcp_and_tls() {
     coturn.stop().await;
 }
 
+/// A `turns:` connection settles on the hybrid X25519MLKEM768 with a server that has it, even
+/// one that ranks it below the classical groups, so what the relay carries is sealed against a
+/// quantum computer too, and still completes with a server that has a classical group alone.
+#[tokio::test]
+async fn a_turns_connection_settles_on_the_hybrid_group_and_takes_a_classical_server() {
+    use rustls::NamedGroup;
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    use rustls::pki_types::{PrivateKeyDer, ServerName};
+
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate.cert.der().clone()).unwrap();
+    let client = Arc::new(super::turn::tls_config(roots).unwrap());
+    let classical = [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    for (server_groups, expected) in [
+        (
+            [&classical[..], &[kx_group::X25519MLKEM768]].concat(),
+            NamedGroup::X25519MLKEM768,
+        ),
+        (vec![kx_group::X25519MLKEM768], NamedGroup::X25519MLKEM768),
+        (vec![kx_group::X25519], NamedGroup::X25519),
+        (vec![kx_group::SECP256R1], NamedGroup::secp256r1),
+    ] {
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: server_groups,
+            ..default_provider()
+        };
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.cert.der().clone()],
+                PrivateKeyDer::Pkcs8(certificate.signing_key.serialize_der().into()),
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let accepted = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await.map(drop)
+        });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(client.clone())
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .unwrap_or_else(|e| panic!("{expected:?}: {e}"));
+        accepted.await.unwrap().unwrap();
+        let (_, connection) = tls.get_ref();
+        assert_eq!(
+            connection
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(expected)
+        );
+        assert_eq!(
+            connection.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+    }
+}
+
 /// A relay that lands after the checks began joins them: the server's host candidate and the
 /// client's are kept apart, so only the trickled relay can carry the pair, which the client
 /// learns as a candidate after the server's end of gathering.

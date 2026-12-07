@@ -32,7 +32,9 @@ rtc-mdns = "=0.21.2"
 sansio = "1"
 base64 = "0.23"
 percent-encoding = "2"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# prefer-post-quantum: a `turns:` connection offers the hybrid X25519MLKEM768 first whatever else
+# the build enables, as the server's own clients do through rustls' defaults.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "0.8"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 aws-lc-sys = "0.47"
