@@ -573,8 +573,12 @@ for (const [engineName, steps] of Object.entries(DEAD_KEY)) {
 
 // A shortcut's key whose keyup the OS swallowed has to be let go once its
 // modifier is up, and a key held across a modifier tap (crouch on Control,
-// walk on W) has to stay held: the autorepeat a held key keeps giving tells
-// them apart, timed here as an OS with a 120 ms delay and a 30 ms interval.
+// walk on W) has to stay held. A press that autorepeated is a hold: the
+// repeats it keeps giving prove it, so it stays until its autorepeat is
+// overdue. A press that gave none was tapped, not held -- a foreground hold
+// autorepeats within one OS delay, so by the time a modifier goes up over a
+// tap there is nothing to wait on -- and it goes at once, timed here as an
+// OS with a 120 ms delay and a 30 ms interval.
 
 /** One timed step: a press, an autorepeat or a release of a key typing `char`, then a wait in ms. */
 type Timed = [action: 'down' | 'repeat' | 'up', code: string, char: string, ms: number];
@@ -627,27 +631,35 @@ const KS = { a: 0x61, s: 0x73, w: 0x77 };
 const count = (sent: string[], msg: string): number => sent.filter((m) => m === msg).length;
 
 let sent = await timedWire([...WARM, ['down', 'AltLeft', 'Alt', 0], ['down', 'KeyS', 's', 20], ['up', 'AltLeft', 'Alt', 0]]);
-check('Alt+S with its S keyup lost lets S go once its autorepeat is overdue',
+check('Alt+S with its S keyup lost lets S go at once where it never autorepeated',
       count(sent, `kd,${KS.s}`) === 1 && count(sent, `ku,${KS.s}`) === 1, sent.join(' '));
 sent = await timedWire([...WARM, ['down', 'AltLeft', 'Alt', 0], ['down', 'KeyS', 's', 20], ['up', 'AltLeft', 'Alt', 0]],
                        { gaming: true });
 check('in gaming mode S stays held', !sent.includes(`ku,${KS.s}`), sent.join(' '));
+// A press that gave no autorepeat is a tap, even under a modifier: it goes
+// at once once the modifier is up. A genuine hold shorter than one OS delay
+// overlapped with a modifier tap takes the same path and is re-pressed by
+// its next repeat; holds that repeat -- what a foreground hold always does
+// within one OS delay -- keep the overdue path below, and gaming mode keeps
+// everything.
 sent = await timedWire([['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20], ['up', 'ControlLeft', 'Control', 0]]);
-check('with no autorepeat seen, W held across Control stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
+check('with no autorepeat seen, a W that never autorepeated goes at once',
+      count(sent, `kd,${KS.w}`) === 1 && count(sent, `ku,${KS.w}`) === 1, sent.join(' '));
 sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20], ['up', 'ControlLeft', 'Control', 0]],
                        { constructed: ['KeyW'] });
 check('a W the page pressed, which never autorepeats, held across Control stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
 // macOS's press-and-hold: arrows repeat, letters do not.
 sent = await timedWire([...heldKey('ArrowLeft', 'ArrowLeft'),
                         ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20], ['up', 'ControlLeft', 'Control', 0]]);
-check('with only a non-letter seen autorepeating, W held across Control stays held',
-      !sent.includes(`ku,${KS.w}`), sent.join(' '));
+check('with only a non-letter seen autorepeating, a W that never autorepeated goes at once',
+      count(sent, `kd,${KS.w}`) === 1 && count(sent, `ku,${KS.w}`) === 1, sent.join(' '));
 sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', REPEAT_DELAY_MS],
                         ...repeats('KeyW', 'w', 3), ['up', 'ControlLeft', 'Control', 0], ...repeats('KeyW', 'w', 10)]);
 check('W repeating as Control goes up stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
 sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20],
                         ['up', 'ControlLeft', 'Control', REPEAT_DELAY_MS - 20], ...repeats('KeyW', 'w', 10)]);
-check('W with Control up before its first autorepeat stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
+check('W with Control up before its first autorepeat goes at once, then repeats on',
+      count(sent, `kd,${KS.w}`) === 2 && count(sent, `ku,${KS.w}`) === 1, sent.join(' '));
 sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20],
                         ['down', 'KeyA', 'a', REPEAT_DELAY_MS], ...repeats('KeyA', 'a', 3),
                         ['up', 'ControlLeft', 'Control', 0], ...repeats('KeyA', 'a', 10)]);
