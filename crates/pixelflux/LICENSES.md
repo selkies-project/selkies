@@ -197,7 +197,7 @@ tree, prints the full table of each configuration; the table below merges the tw
 | ordered-stream | 0.2.0 | MIT OR Apache-2.0 | permissive | both |  |
 | paste | 1.0.15 | MIT OR Apache-2.0 | permissive | both |  |
 | pastey | 0.1.1 | MIT OR Apache-2.0 | permissive | both |  |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | permissive | both |  |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | permissive | both |  |
 | pixelflux | 0.0.0 | MPL-2.0 | permissive (file-level copyleft) | both |  |
 | pixman | 0.2.1 | MIT | permissive | both |  |
 | pixman-sys | 0.1.0 | MIT | permissive | both | libpixman-1 (MIT, permissive) |
@@ -231,7 +231,7 @@ tree, prints the full table of each configuration; the table below merges the tw
 | serde | 1.0.229 | MIT OR Apache-2.0 | permissive | both |  |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | permissive | both |  |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | permissive | both |  |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | permissive | both |  |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | permissive | both |  |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 | permissive | both |  |
 | simd-adler32 | 0.3.10 | MIT | permissive | both |  |
 | simd_helpers | 0.1.0 | MIT | permissive | both |  |
