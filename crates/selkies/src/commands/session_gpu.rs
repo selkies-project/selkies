@@ -13,11 +13,9 @@
 //!    without the loader files that point the vendor-neutral loaders at them: the glvnd EGL
 //!    vendor file, the Vulkan ICD file, the OpenCL ICD, and the GBM backend under the
 //!    directory libgbm loads backends from. Without them EGL, Vulkan, and GBM never reach the
-//!    GPU, the probe below included. The files are written into the session's runtime directory
-//!    and the loaders are pointed at it through their environment
-//!    ([`driver_files`]), never into `/etc` or `/usr`, so nothing of this needs root and a host
-//!    whose files are in place is left as it is: a file is written only where the system has
-//!    none and the library it names is installed.
+//!    GPU, the probe below included. The launcher writes missing loader files into the session's
+//!    runtime directory and sets the loaders' environment ([`driver_files`]). The GBM loader
+//!    searches the directory holding the NVIDIA backend before the rest of its session path.
 //! 2. **The probe.** `selkies gpu-probe` ([`crate::stats::gpu_probe`]) brings the compositor's
 //!    renderer and each vendor's EGL up the way the session will, in child processes of its own
 //!    since a driver may crash or wedge in the attempt, and reports what came up ([`probe`]).
@@ -149,14 +147,29 @@ fn vulkan_api_version() -> String {
         .unwrap_or_else(|| "1.1.0".to_string())
 }
 
-/// What libgbm searches for backends where `GBM_BACKENDS_PATH` is unset: its own directory's
-/// `gbm`, for every library directory that has one.
-fn gbm_backend_dirs() -> Vec<PathBuf> {
-    library_dirs()
-        .into_iter()
-        .map(|d| d.join("gbm"))
-        .filter(|d| d.is_dir())
-        .collect()
+/// Search once for the NVIDIA GBM backend and put the first match ahead of the search list.
+/// `GBM_BACKENDS_PATH` replaces Mesa's built-in search path, so a default search includes the
+/// usual `gbm` directories as well as library directories that may hold a standalone backend.
+/// A miss only rules out this list. Leave Mesa to use the inherited environment or its own
+/// defaults, which can point to backends outside the launcher's list.
+fn nvidia_gbm_path(library_dirs: &[PathBuf], configured: Option<&str>) -> Option<String> {
+    let search: Vec<_> = match configured.filter(|path| !path.is_empty()) {
+        Some(path) => std::env::split_paths(path).collect(),
+        None => library_dirs
+            .iter()
+            .map(|dir| dir.join("gbm"))
+            .chain(library_dirs.iter().cloned())
+            .filter(|dir| dir.is_dir())
+            .collect(),
+    };
+    let found = search
+        .iter()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find(|dir| dir.join("nvidia-drm_gbm.so").is_file())?;
+    std::env::join_paths(std::iter::once(found).chain(&search))
+        .ok()?
+        .into_string()
+        .ok()
 }
 
 /// A colon-separated list with `first` ahead of the existing `rest`, each once.
@@ -237,30 +250,8 @@ pub fn driver_files(runtime_dir: &Path, get: impl Fn(&str) -> Option<String>) ->
         }
     }
 
-    let backends = gbm_backend_dirs();
-    let backend = "nvidia-drm_gbm.so";
-    let loaded = backends.iter().any(|d| d.join(backend).exists());
-    let found = library_dirs()
-        .into_iter()
-        .flat_map(|d| [d.join("gbm").join(backend), d.join(backend)])
-        .find(|p| p.exists());
-    if let (false, Some(found)) = (loaded, found) {
-        let dir = root.join("gbm");
-        let link = dir.join(backend);
-        if fs::create_dir_all(&dir).is_ok()
-            && (link.exists() || std::os::unix::fs::symlink(&found, &link).is_ok())
-        {
-            // GBM_BACKENDS_PATH replaces libgbm's own directory, where Mesa keeps its backend.
-            let rest = get("GBM_BACKENDS_PATH")
-                .map(|v| v.split(':').map(str::to_string).collect::<Vec<_>>())
-                .unwrap_or_else(|| {
-                    backends
-                        .iter()
-                        .map(|d| d.to_string_lossy().into_owned())
-                        .collect()
-                });
-            env.insert("GBM_BACKENDS_PATH".into(), prepend_path(&dir, rest));
-        }
+    if let Some(path) = nvidia_gbm_path(&library_dirs(), get("GBM_BACKENDS_PATH").as_deref()) {
+        env.insert("GBM_BACKENDS_PATH".into(), path);
     }
     env
 }
