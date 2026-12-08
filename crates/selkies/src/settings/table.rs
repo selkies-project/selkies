@@ -300,7 +300,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "printing_enabled",
         kind: Kind::Bool,
         default: "True",
-        help: "Hand the documents printed in the session to the browser: a job printed to the session's Selkies queue lands in the print spool as a PDF, and the page opens it in the browser's print dialog. Off refuses the documents and shows no printer section.",
+        help: "Hand the documents printed in the session to the browser: a job printed to the session's print queue lands in the print spool as a PDF, and the page opens it in the browser's print dialog. Off refuses the documents and shows no printer section.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -315,6 +315,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         kind: Kind::Str,
         default: "",
         help: "Directory the session's print queue writes finished jobs into as PDFs, watched for documents to hand to the browser and created at startup when missing; a document is removed once a page has taken it. Empty (default) uses selkies/print under $XDG_STATE_HOME, or under ~/.local/state when that is unset.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "print_queue_name",
+        kind: Kind::Str,
+        default: "Selkies",
+        help: "Name of the session's CUPS print queue and its description shown in application print dialogs. Runs of spaces or hyphens become single hyphens in the CUPS queue identifier (with leading and trailing hyphens trimmed) while the description keeps them; control characters and characters outside ASCII letters, digits, hyphens, and underscores are left out of the identifier, and a value that leaves no valid identifier falls back to Selkies.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2869,6 +2883,10 @@ impl Settings {
 
     pub fn print_spool_path(&self) -> &str {
         self.str_value("print_spool_path")
+    }
+
+    pub fn print_queue_name(&self) -> &str {
+        self.str_value("print_queue_name")
     }
 
     pub fn file_transfer_limit_mbps(&self) -> f64 {

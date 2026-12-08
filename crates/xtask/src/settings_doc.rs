@@ -204,6 +204,7 @@ const SECTIONS: &[Section] = &[
             "file_transfer_limit_mbps",
             "printing_enabled",
             "print_spool_path",
+            "print_queue_name",
             "apps_repo_folder",
             "apps_catalog",
         ],
