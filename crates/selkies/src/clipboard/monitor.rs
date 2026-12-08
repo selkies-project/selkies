@@ -408,40 +408,55 @@ impl Clipboard {
                     },
                 }
             } else if let Some((queue, display)) = &app_watch {
-                match queue.recv(TICK).await {
-                    // No mimes is a cleared selection: nothing to settle and re-read.
-                    Some(mimes) => Pass {
-                        changed: true,
-                        from_edge: !mimes.is_empty(),
+                tokio::select! {
+                    item = queue.recv(TICK) => match item {
+                        // No mimes is a cleared selection: nothing to settle and re-read.
+                        Some(mimes) => Pass {
+                            changed: true,
+                            from_edge: !mimes.is_empty(),
+                            native: None,
+                        },
+                        None => {
+                            // A watch on a dead compositor never fires again; a dead socket drops
+                            // the detection so the loop re-arms.
+                            if self.session.invalidate_app_display_if_dead(display)
+                                || self.session.app_display() != *display
+                            {
+                                app_watch = None;
+                                app_watch_wait = APP_WATCH_RETRY_INITIAL;
+                                discover_wait = APP_WATCH_RETRY_INITIAL;
+                            }
+                            Pass {
+                                changed: false,
+                                from_edge: false,
+                                native: None,
+                            }
+                        }
+                    },
+                    _ = self.app_compositor_notify.notified() => Pass {
+                        changed: false,
+                        from_edge: false,
                         native: None,
                     },
-                    None => {
-                        // A watch on a dead compositor never fires again; a dead socket drops
-                        // the detection so the loop re-arms.
-                        if self.session.invalidate_app_display_if_dead(display)
-                            || self.session.app_display() != *display
-                        {
-                            app_watch = None;
-                            app_watch_wait = APP_WATCH_RETRY_INITIAL;
-                            discover_wait = APP_WATCH_RETRY_INITIAL;
-                        }
-                        Pass {
-                            changed: false,
-                            from_edge: false,
-                            native: None,
-                        }
-                    }
                 }
             } else if separate {
                 // Poll rung (no data-control watch yet); retries arming on a short backoff while
                 // the nested compositor comes up, then settles to a tick if it lacks data-control.
                 let wait = app_watch_wait;
-                app_watch_wait = next_backoff(app_watch_wait);
-                tokio::time::sleep(wait).await;
-                Pass {
-                    changed: true,
-                    from_edge: false,
-                    native: None,
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {
+                        app_watch_wait = next_backoff(app_watch_wait);
+                        Pass {
+                            changed: true,
+                            from_edge: false,
+                            native: None,
+                        }
+                    }
+                    _ = self.app_compositor_notify.notified() => Pass {
+                        changed: false,
+                        from_edge: false,
+                        native: None,
+                    },
                 }
             } else if wayland {
                 // Neither watch armed yet (compositor briefly absent).

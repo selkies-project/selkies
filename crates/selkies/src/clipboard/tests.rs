@@ -1822,9 +1822,16 @@ async fn a_nested_compositor_without_data_control_is_polled_and_said_once() {
     );
 }
 
+async fn wait_for_watches(comp: &FakeCompositor, want: usize, within: Duration) -> usize {
+    let deadline = Instant::now() + within;
+    while comp.watches.lock().len() < want && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    comp.watches.lock().len()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_nested_compositor_starting_late_arms_clipboard_watch_within_backoff() {
-    // Configured app compositor that does not answer yet at startup.
+async fn a_configured_app_compositor_answering_late_arms_watch_within_backoff() {
     let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
     *comp.dc_error.lock() = Some("connect failed".into());
     let h = nested_handler(controller(), comp.clone(), false);
@@ -1835,101 +1842,89 @@ async fn a_nested_compositor_starting_late_arms_clipboard_watch_within_backoff()
         "no watch while compositor is not answering"
     );
     *comp.dc_error.lock() = None;
-    let deadline = Instant::now() + Duration::from_millis(900);
-    while comp.watches.lock().is_empty() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
     assert_eq!(
-        comp.watches.lock().len(),
+        wait_for_watches(&comp, 1, Duration::from_millis(900)).await,
         1,
         "configured compositor watch arms on the short backoff instead of waiting 2 s"
     );
     stop_monitor(&h, task).await;
+}
 
-    // Auto-detected app compositor appearing after the monitor started on the capture sink.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_detected_app_compositor_arms_watch_on_startup_discovery_backoff() {
     let session = FakeSession::wayland(false, "wayland-0");
-    let comp2 = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
-    let h2 = Clipboard::new(
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
+    let h = Clipboard::new(
         controller(),
         session.clone(),
-        Some(comp2.clone()),
+        Some(comp.clone()),
         policy("true", false),
     );
-    let task2 = tokio::spawn(h2.clone().run_monitor());
+    let task = tokio::spawn(h.clone().run_monitor());
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
-        comp2.watches.lock().is_empty(),
+        comp.watches.lock().is_empty(),
         "starts on capture sink before nested compositor exists"
     );
     session.separate.store(true, Ordering::Relaxed);
-    let deadline2 = Instant::now() + Duration::from_millis(900);
-    while comp2.watches.lock().is_empty() && Instant::now() < deadline2 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
     assert_eq!(
-        comp2.watches.lock().len(),
+        wait_for_watches(&comp, 1, Duration::from_millis(900)).await,
         1,
         "auto-detected nested compositor watch arms on the startup discovery backoff"
     );
-    stop_monitor(&h2, task2).await;
+    stop_monitor(&h, task).await;
+}
 
-    // Notification from input adoption wakes a settled capture-sink monitor immediately
-    // (past the ~3.1 s startup backoff where the loop is on its steady-state 2 s tick).
-    let session3 = FakeSession::wayland(false, "wayland-0");
-    let comp3 = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
-    let h3 = Clipboard::new(
+#[tokio::test(flavor = "multi_thread")]
+async fn notify_app_compositor_wakes_a_settled_capture_sink_monitor() {
+    let session = FakeSession::wayland(false, "wayland-0");
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
+    let h = Clipboard::new(
         controller(),
-        session3.clone(),
-        Some(comp3.clone()),
+        session.clone(),
+        Some(comp.clone()),
         policy("true", false),
     );
-    let task3 = tokio::spawn(h3.clone().run_monitor());
+    let task = tokio::spawn(h.clone().run_monitor());
+    // Wait past the ~3.1 s startup backoff so the loop is on its steady-state 2 s tick.
     tokio::time::sleep(Duration::from_millis(3400)).await;
-    assert!(comp3.watches.lock().is_empty());
-    session3.separate.store(true, Ordering::Relaxed);
-    h3.notify_app_compositor();
-    let deadline3 = Instant::now() + Duration::from_millis(300);
-    while comp3.watches.lock().is_empty() && Instant::now() < deadline3 {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    assert!(comp.watches.lock().is_empty());
+    session.separate.store(true, Ordering::Relaxed);
+    h.notify_app_compositor();
     assert_eq!(
-        comp3.watches.lock().len(),
+        wait_for_watches(&comp, 1, Duration::from_millis(300)).await,
         1,
         "notify_app_compositor wakes a settled monitor immediately"
     );
-    stop_monitor(&h3, task3).await;
+    stop_monitor(&h, task).await;
+}
 
-    // A nested compositor that dies and restarts resets the discovery backoff instead of
-    // waiting a full 2 s tick once it comes back.
-    let session4 = FakeSession::wayland(true, "wayland-0");
-    let comp4 = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
-    let h4 = Clipboard::new(
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_app_compositor_rearms_watch_on_reset_backoff() {
+    let session = FakeSession::wayland(true, "wayland-0");
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
+    let h = Clipboard::new(
         controller(),
-        session4.clone(),
-        Some(comp4.clone()),
+        session.clone(),
+        Some(comp.clone()),
         policy("true", false),
     );
-    let task4 = tokio::spawn(h4.clone().run_monitor());
-    let deadline4 = Instant::now() + Duration::from_millis(500);
-    while comp4.watches.lock().is_empty() && Instant::now() < deadline4 {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    assert_eq!(comp4.watches.lock().len(), 1);
-    session4.dead.store(true, Ordering::Relaxed);
-    session4.separate.store(false, Ordering::Relaxed);
+    let task = tokio::spawn(h.clone().run_monitor());
+    assert_eq!(
+        wait_for_watches(&comp, 1, Duration::from_millis(500)).await,
+        1
+    );
+    session.dead.store(true, Ordering::Relaxed);
+    session.separate.store(false, Ordering::Relaxed);
     // Wait for the 2 s app_watch tick to observe the dead socket and drop back to capture sink.
     tokio::time::sleep(Duration::from_millis(2300)).await;
-    session4.separate.store(true, Ordering::Relaxed);
-    let deadline4b = Instant::now() + Duration::from_millis(900);
-    while comp4.watches.lock().len() < 2 && Instant::now() < deadline4b {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    session.separate.store(true, Ordering::Relaxed);
     assert_eq!(
-        comp4.watches.lock().len(),
+        wait_for_watches(&comp, 2, Duration::from_millis(900)).await,
         2,
         "restarted nested compositor re-arms on the reset short backoff"
     );
-    stop_monitor(&h4, task4).await;
+    stop_monitor(&h, task).await;
 }
 
 // --- typing ---------------------------------------------------------------------------------
