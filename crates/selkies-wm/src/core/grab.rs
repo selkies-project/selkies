@@ -183,17 +183,90 @@ pub fn edge_for(rect: Rect, x: f64, y: f64) -> ResizeEdge {
     }
 }
 
+/// An X11 client's pixel rectangle behind the integer logical layout, including the
+/// original edge and size of a drag. X11 size hints describe a lattice in these units.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PixelResize {
+    pub(super) scale: i32,
+    pub(super) hints: SizeHints,
+    pub(super) logical: Rect,
+    pub(super) pixels: Rect,
+    pub(super) start: Rect,
+    pub(super) saved: Option<Rect>,
+}
+
+impl PixelResize {
+    pub(super) fn new(scale: i32, hints: SizeHints, pixels: Rect) -> Self {
+        Self {
+            scale,
+            hints,
+            logical: Self::to_logical(pixels, scale),
+            pixels,
+            start: pixels,
+            saved: None,
+        }
+    }
+
+    fn to_logical(pixels: Rect, scale: i32) -> Rect {
+        let len = |v: i32| (v + scale - 1).div_euclid(scale);
+        Rect::new(
+            pixels.x.div_euclid(scale),
+            pixels.y.div_euclid(scale),
+            len(pixels.w),
+            len(pixels.h),
+        )
+    }
+
+    /// Preserve sub-logical remainders on axes the policy has not changed.
+    pub(super) fn place(&mut self, rect: Rect) -> Rect {
+        let scale = self.scale;
+        let keep = |new, old, exact| if new == old { exact } else { new * scale };
+        self.pixels = Rect::new(
+            keep(rect.x, self.logical.x, self.pixels.x),
+            keep(rect.y, self.logical.y, self.pixels.y),
+            keep(rect.w, self.logical.w, self.pixels.w),
+            keep(rect.h, self.logical.h, self.pixels.h),
+        );
+        self.logical = rect;
+        self.pixels
+    }
+
+    /// Drag from the actual client edges and snap once in X11 pixels, including the
+    /// opposite edge for a drag from the left or top. The logical layout encloses the client.
+    pub(super) fn resize(&mut self, grab: &Grab, x: f64, y: f64, edge: ResizeEdge) -> Rect {
+        let scale = f64::from(self.scale);
+        let native = Grab {
+            origin: (grab.origin.0 * scale, grab.origin.1 * scale),
+            start: self.start,
+            ..grab.clone()
+        };
+        let rect = constrain_with_floor(
+            dragged(&native, x * scale, y * scale),
+            &self.hints,
+            edge,
+            MIN_SIZE * self.scale,
+        );
+        self.logical = Self::to_logical(rect, self.scale);
+        self.pixels = rect;
+        self.logical
+    }
+}
+
 /// Smallest a client is ever sized.
 pub const MIN_SIZE: i32 = 32;
 
 /// A client rectangle with the size hints applied: the minimum and maximum, then the increments
 /// from the base size, the side the edge keeps still staying still.
 pub fn constrain(rect: Rect, hints: &SizeHints, edge: ResizeEdge) -> Rect {
+    constrain_with_floor(rect, hints, edge, MIN_SIZE)
+}
+
+fn constrain_with_floor(rect: Rect, hints: &SizeHints, edge: ResizeEdge, default_min: i32) -> Rect {
     let mut r = rect;
     let (min_w, min_h) = hints
         .min
         .map(|m| (m.w.max(1), m.h.max(1)))
-        .unwrap_or((MIN_SIZE, MIN_SIZE));
+        .unwrap_or((default_min, default_min));
     let (max_w, max_h) = hints
         .max
         .map(|m| (m.w.max(min_w), m.h.max(min_h)))
