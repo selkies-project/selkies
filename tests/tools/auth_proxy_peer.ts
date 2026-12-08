@@ -53,6 +53,7 @@ interface Seen {
 
 /** What the upstream saw of one upgrade. */
 interface Upgraded {
+    url: string;
     headers: IncomingHttpHeaders;
     received: Buffer[];
     closed: boolean;
@@ -109,7 +110,7 @@ export async function startUpstream(): Promise<Upstream> {
         });
     });
     server.on('upgrade', (req, socket, head) => {
-        const record: Upgraded = { headers: req.headers, received: [head], closed: false };
+        const record: Upgraded = { url: req.url ?? '', headers: req.headers, received: [head], closed: false };
         up.upgrades.push(record);
         socket.on('close', () => { record.closed = true; });
         socket.on('data', (chunk: Buffer) => {
@@ -280,9 +281,10 @@ export function statusOf(head: string | null): number {
  * The request head of a WebSocket upgrade.
  * @param auth The `Authorization` value to send, none for null.
  * @param headers Headers added to the head, or replacing the default of the same name in its place.
+ * @param target The request target.
  * @returns The head text, ending the headers.
  */
-function upgradeHead(auth: string | null, headers: Readonly<Record<string, string>>): string {
+function upgradeHead(auth: string | null, headers: Readonly<Record<string, string>>, target: string): string {
     const fields: Record<string, string> = {
         Host: PUBLIC_HOST,
         Upgrade: 'websocket',
@@ -294,17 +296,18 @@ function upgradeHead(auth: string | null, headers: Readonly<Record<string, strin
         ...(auth === null ? {} : { Authorization: auth }),
         ...headers,
     };
-    return ['GET /ws/stream?room=1 HTTP/1.1', ...Object.entries(fields).map(([name, value]) => `${name}: ${value}`), '', ''].join('\r\n');
+    return [`GET ${target} HTTP/1.1`, ...Object.entries(fields).map(([name, value]) => `${name}: ${value}`), '', ''].join('\r\n');
 }
 
 /**
  * Upgrade through the proxy with `auth`, the head and `EARLY` in one write.
  * @param headers Headers the head carries beyond its defaults, or in place of the default of the same name.
+ * @param target The request target.
  * @returns The connection after the proxy has answered or closed.
  */
-export async function upgrade(proxy: AuthProxy, auth: string | null, headers: Readonly<Record<string, string>> = {}): Promise<Raw> {
+export async function upgrade(proxy: AuthProxy, auth: string | null, headers: Readonly<Record<string, string>> = {}, target = '/ws/stream?room=1'): Promise<Raw> {
     const raw = await Raw.open(proxy);
-    raw.socket.write(Buffer.concat([Buffer.from(upgradeHead(auth, headers), 'latin1'), EARLY]));
+    raw.socket.write(Buffer.concat([Buffer.from(upgradeHead(auth, headers, target), 'latin1'), EARLY]));
     await until(() => raw.head !== null || raw.closed);
     return raw;
 }

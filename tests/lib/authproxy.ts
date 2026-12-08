@@ -28,6 +28,13 @@
  * untouched. Every failure closes both ends of the
  * connection it happened on and is kept in {@link AuthProxy.errors} for the
  * caller to read.
+ *
+ * With a {@link Handoff} the proxy runs the deployment WebKit needs, since it
+ * attaches no Basic credentials to a WebSocket handshake: the server behind
+ * holds the same login, the proxy passes `Authorization` on with every
+ * request, and an upgrade to one of the handoff's paths goes to the server
+ * without the proxy's check, the server checking it against the cookie its
+ * Basic-authenticated page load set.
  * @module
  */
 
@@ -50,6 +57,17 @@ const BAD_GATEWAY = 'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection
 
 /** Headers the proxy sets itself, and the credential it consumes: never taken from the client. */
 const OWN_HEADERS = new Set(['authorization', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']);
+
+/**
+ * A login the server behind holds too, and the WebSocket handshake paths the
+ * proxy leaves to it.
+ */
+export interface Handoff {
+    /** The username and password both the proxy and the server ask for. */
+    readonly login: { username: string; password: string };
+    /** The paths, without a query, whose upgrades go to the server unchecked by the proxy. */
+    readonly handshakes: readonly string[];
+}
 
 /** Headers that describe one hop: not carried onto the upstream request or back from its response. */
 const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'te', 'expect']);
@@ -124,20 +142,23 @@ export class AuthProxy {
     private readonly server: Server;
     private readonly upstream: number;
     private readonly expected: Buffer;
+    private readonly handoff: Handoff | undefined;
     private readonly sockets = new Set<Socket>();
     private readonly failures: string[] = [];
     private served = 0;
     private upgraded = 0;
+    private handedOff = 0;
     private denials = 0;
     private stopping = false;
     private stopped: Promise<void> | null = null;
 
-    private constructor(server: Server, upstream: number, port: number, certificate: string) {
+    private constructor(server: Server, upstream: number, port: number, certificate: string, handoff: Handoff | undefined) {
         this.server = server;
         this.upstream = upstream;
         this.url = `https://127.0.0.1:${port}`;
         this.certificate = certificate;
-        this.httpCredentials = { username: 'selkies', password: randomBytes(18).toString('base64url') };
+        this.handoff = handoff;
+        this.httpCredentials = handoff ? { ...handoff.login } : { username: 'selkies', password: randomBytes(18).toString('base64url') };
         const { username, password } = this.httpCredentials;
         this.expected = digest(`Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`);
         server.on('connection', (socket) => { this.track(socket); });
@@ -153,10 +174,13 @@ export class AuthProxy {
     /**
      * Listen on a free loopback port and relay to `upstream` on `127.0.0.1`.
      * @param upstream The port of the plain HTTP server behind the proxy.
+     * @param handoff The login the server holds too and the handshakes left
+     * to it; without one the proxy alone authenticates, with a credential of
+     * its own.
      * @returns The listening proxy.
      * @throws {Error} When the certificate cannot be made or the port bound.
      */
-    static async start(upstream: number): Promise<AuthProxy> {
+    static async start(upstream: number, handoff?: Handoff): Promise<AuthProxy> {
         const { key, cert } = await ephemeralIdentity();
         const server = createServer({ key, cert });
         await new Promise<void>((resolve, reject) => {
@@ -165,7 +189,7 @@ export class AuthProxy {
         });
         const address: AddressInfo | string | null = server.address();
         if (address === null || typeof address !== 'object') throw new Error('the proxy has no port');
-        return new AuthProxy(server, upstream, address.port, cert);
+        return new AuthProxy(server, upstream, address.port, cert, handoff);
     }
 
     /** The authenticated requests relayed so far. */
@@ -173,9 +197,14 @@ export class AuthProxy {
         return this.served;
     }
 
-    /** The authenticated upgrades relayed so far. */
+    /** The upgrades relayed so far: authenticated, or handed off to the server's own check. */
     get upgrades(): number {
         return this.upgraded;
+    }
+
+    /** Of {@link upgrades}, those handed to the server unchecked by the proxy. */
+    get handedOffUpgrades(): number {
+        return this.handedOff;
     }
 
     /** The requests and upgrades denied for their credentials so far. */
@@ -219,8 +248,9 @@ export class AuthProxy {
 
     /**
      * The request's headers as the upstream gets them, as a flat name/value
-     * list in the client's own spelling and order: without the credential,
-     * any forwarding header, the hop's own headers, and those its
+     * list in the client's own spelling and order: without the credential
+     * (kept with a handoff, whose server checks the same login), any
+     * forwarding header, the hop's own headers, and those its
      * `Connection` nominates, and with the proxy's forwarding headers. An
      * upgrade (`keep`) is the one exception to the hop filtering: its
      * `Connection` and `Upgrade` are the point, so they stay, as the client
@@ -233,6 +263,7 @@ export class AuthProxy {
             hop.delete('upgrade');
         }
         const drop = new Set([...OWN_HEADERS, ...hop]);
+        if (this.handoff) drop.delete('authorization');
         const headers = without(req.rawHeaders, drop);
         headers.push('X-Forwarded-For', req.socket.remoteAddress ?? '', 'X-Forwarded-Proto', 'https');
         if (req.headers.host !== undefined) headers.push('X-Forwarded-Host', req.headers.host);
@@ -301,12 +332,15 @@ export class AuthProxy {
             this.record('client upgrade', e);
             socket.destroy();
         });
-        if (!this.authorized(req)) {
+        const path = (req.url ?? '/').split('?')[0] ?? '/';
+        const handedOff = this.handoff?.handshakes.includes(path) === true;
+        if (!handedOff && !this.authorized(req)) {
             this.denials++;
             socket.end(DENIED);
             return;
         }
         this.upgraded++;
+        if (handedOff) this.handedOff++;
         const upstream = connect(this.upstream, '127.0.0.1');
         this.track(upstream);
         let linked = false;

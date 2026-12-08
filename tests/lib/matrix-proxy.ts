@@ -14,6 +14,12 @@
  * A {@link Front} is what every URL of a cell is built from; behind the proxy
  * the server's own address is used by nothing.
  *
+ * WebKit attaches no Basic credentials to a WebSocket handshake, so behind a
+ * proxy that demands its own login it never opens a socket. Its cells run the
+ * deployment the documentation gives for that ({@link handoffFor}): the server
+ * holds the proxy's login and checks the handshakes, which the proxy leaves
+ * to it.
+ *
  * Over WebSockets a frame counts as decoded output when {@link sinkProbe}
  * finds it in the sink the page is showing: a `<video>` that holds a current
  * frame (a draw of it onto a scratch canvas is not transparent), the worker's
@@ -27,10 +33,14 @@
  * @module
  */
 
+import { randomBytes } from 'node:crypto';
+import { request as httpsRequest } from 'node:https';
+
 import { request, type APIRequestContext, type BrowserContextOptions, type Page } from '@playwright/test';
 
 import { fields, type Fields } from '../../web/selkies-web-core/lib/narrow.ts';
-import { AuthProxy } from './authproxy.ts';
+import { AuthProxy, type Handoff } from './authproxy.ts';
+import type { Engine } from './browsers.ts';
 import type { Checks } from './checks.ts';
 import { sleep } from './env.ts';
 import type { Started } from './host.ts';
@@ -57,6 +67,8 @@ export interface Front {
 /** A front that is the authenticated proxy. */
 export interface ProxiedFront extends Front {
     readonly proxy: AuthProxy;
+    /** What the proxy leaves to the server, when anything. */
+    readonly handoff: Handoff | undefined;
 }
 
 /** @param server The started server. @returns A front on its own plain address. */
@@ -72,13 +84,43 @@ export function directFront(server: Started): Front {
     };
 }
 
+/** The server's WebSocket handshake routes, which a {@link Handoff} leaves to it. */
+export const HANDSHAKES: readonly string[] = ['/api/websockets', '/api/ws', '/api/webrtc/signaling', '/api/webrtc/signaling/'];
+
+/**
+ * The handoff a proxied cell of `engine` runs: WebKit's, which attaches no
+ * Basic credentials to a handshake, with a login made for the run; none for
+ * the engines that do, whose cells keep the proxy's login alone.
+ * @param engine The cell's browser.
+ * @returns The handoff, or undefined.
+ */
+export function handoffFor(engine: Engine): Handoff | undefined {
+    if (engine !== 'webkit') return undefined;
+    return { login: { username: 'selkies', password: randomBytes(18).toString('base64url') }, handshakes: HANDSHAKES };
+}
+
+/**
+ * The server settings that give it the handoff's login.
+ * @param handoff The handoff, or none.
+ * @returns The environment, empty without one.
+ */
+export function handoffEnv(handoff: Handoff | undefined): Record<string, string> {
+    if (!handoff) return {};
+    return {
+        SELKIES_ENABLE_BASIC_AUTH: 'true',
+        SELKIES_BASIC_AUTH_USER: handoff.login.username,
+        SELKIES_BASIC_AUTH_PASSWORD: handoff.login.password,
+    };
+}
+
 /**
  * Put the authenticated TLS proxy in front of `server`.
- * @param server The started server.
+ * @param server The started server, holding the handoff's login when there is one.
+ * @param handoff The login and handshakes the proxy leaves to the server, from {@link handoffFor}.
  * @returns The front; its `close` stops the proxy.
  */
-export async function frontBehindProxy(server: Started): Promise<ProxiedFront> {
-    const proxy = await AuthProxy.start(server.port);
+export async function frontBehindProxy(server: Started, handoff?: Handoff): Promise<ProxiedFront> {
+    const proxy = await AuthProxy.start(server.port, handoff);
     const httpCredentials = { ...proxy.httpCredentials, origin: new URL(proxy.url).origin };
     let rest: APIRequestContext;
     try {
@@ -89,6 +131,7 @@ export async function frontBehindProxy(server: Started): Promise<ProxiedFront> {
     }
     return {
         proxy,
+        handoff,
         url: proxy.url,
         client: { httpCredentials, ignoreHTTPSErrors: true },
         get: async (route) => {
@@ -112,8 +155,43 @@ export async function frontBehindProxy(server: Started): Promise<ProxiedFront> {
 }
 
 /**
+ * Open a WebSocket handshake to `path` through the proxy with no credential
+ * and no cookie, as a page of another browser profile would.
+ * @param origin The proxy's origin.
+ * @param path The handshake route.
+ * @param ca The proxy's certificate, the client's only authority.
+ * @returns The status answered: 101 where the socket opened.
+ */
+function handshakeStatus(origin: string, path: string, ca: string): Promise<number> {
+    return new Promise((resolve, reject) => {
+        const req = httpsRequest(`${origin}${path}`, {
+            ca,
+            headers: {
+                Connection: 'Upgrade',
+                Upgrade: 'websocket',
+                'Sec-WebSocket-Version': '13',
+                'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+                Origin: origin,
+            },
+            signal: AbortSignal.timeout(10_000),
+        });
+        req.once('upgrade', (answer, socket) => {
+            socket.destroy();
+            resolve(answer.statusCode ?? 101);
+        });
+        req.once('response', (answer) => {
+            answer.resume();
+            resolve(answer.statusCode ?? 0);
+        });
+        req.once('error', reject);
+        req.end();
+    });
+}
+
+/**
  * The proxy must refuse a request without credentials and one with wrong ones,
- * and answer the credentials it issued.
+ * and answer the credentials it issued; a handshake it leaves to the server
+ * must be refused there without them.
  * @param res The cell's checks.
  * @param front The proxied front.
  */
@@ -134,6 +212,12 @@ export async function refusalChecks(res: Checks, front: ProxiedFront): Promise<v
         await Promise.all([anon.dispose(), wrong.dispose()]);
     }
     res.check('proxy: refusals counted', proxy.rejected >= 3, proxy.rejected);
+    if (front.handoff) {
+        for (const path of front.handoff.handshakes) {
+            const status = await handshakeStatus(proxy.url, path, proxy.certificate);
+            res.check(`proxy: unauthenticated handshake ${path} refused behind it`, status !== 101 && status >= 400, status);
+        }
+    }
     const status = (await front.get('/api/status')).status;
     res.check('proxy: authenticated api/status is 200', status === 200, status);
 }
@@ -215,7 +299,7 @@ export async function waitDecodedFrame(page: Page, mode: string, timeoutS = 30):
 /**
  * What only holds behind the proxy once the stream runs: the server encodes in
  * software, the browser's own sockets passed the proxy with the credentials it
- * cached, the page is a secure context, and a reload decodes a frame again
+ * cached (or, handed off, the server's check), the page is a secure context, and a reload decodes a frame again
  * through a new upgrade.
  * @param res The cell's checks.
  * @param front The proxied front.
@@ -228,6 +312,9 @@ export async function streamChecks(res: Checks, front: ProxiedFront, page: Page,
     res.check('proxy: software encoder reported', typeof info.encoder === 'string' && info.encoder !== '' && info.hardware === false,
         { encoder: info.encoder, hardware: info.hardware, codec: info.codec });
     res.check('proxy: browser upgraded the socket', proxy.upgrades >= 1, { upgrades: proxy.upgrades, rejected: proxy.rejected, requests: proxy.requests });
+    if (front.handoff) {
+        res.check('proxy: the server checked the handed-off handshake', proxy.handedOffUpgrades >= 1, proxy.handedOffUpgrades);
+    }
     res.check('proxy: page is a secure context', await within(page.evaluate(() => window.isSecureContext)) === true, front.url);
     res.check('proxy: a decoded frame is shown', await waitDecodedFrame(page, mode, 15) !== null, mode);
     const before = proxy.upgrades;

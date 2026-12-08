@@ -20,7 +20,10 @@
  * upgrade carries its protocol headers, its `Connection` and `Upgrade`, and the
  * bytes sent after them to the upstream, without the hop headers or what its
  * `Connection` nominates, and then relays both ways intact;
- * an upstream that cannot be reached is a 502 and an error the proxy
+ * with a handoff, the proxy asks for the login it was given and passes it on
+ * with every request, and an upgrade to a listed path (its query aside)
+ * reaches the upstream without credentials while every other upgrade is still
+ * checked; an upstream that cannot be reached is a 502 and an error the proxy
  * records; and stopping the proxy destroys every open socket and frees the
  * port.
  *
@@ -175,6 +178,41 @@ async function auditHopsAndTrailers(proxy: AuthProxy, up: Upstream): Promise<voi
         `trailer ${String(sent.trailers['x-sum'])}`);
 }
 
+/** A handoff: the given login asked for and passed on, a listed handshake left to the upstream, any other still checked. */
+async function auditHandoff(): Promise<void> {
+    const login = { username: 'handoff', password: randomBytes(12).toString('base64url') };
+    const handed = await startUpstream();
+    const proxy = await AuthProxy.start(handed.port, { login, handshakes: ['/ws/stream'] });
+    const opened: Raw[] = [];
+    try {
+        checks.check('a handoff proxy asks for the login it was given',
+            proxy.httpCredentials.username === login.username && proxy.httpCredentials.password === login.password);
+        const credential = basic(login.username, login.password);
+        const answer = await ask(proxy, { method: 'GET', path: '/page', headers: { Host: PUBLIC_HOST, Authorization: credential } });
+        const seen = handed.seen[0];
+        checks.check('a handoff proxy passes the login on with a request',
+            answer.status === 201 && seen?.headers.authorization === credential, seen?.headers.authorization === undefined ? 'not forwarded' : 'forwarded');
+        const refused = await ask(proxy, { method: 'GET', path: '/page', headers: { Host: PUBLIC_HOST } });
+        checks.check('a handoff proxy still denies a request without the login', refused.status === 401 && handed.seen.length === 1, `status ${refused.status}`);
+        const left = await upgrade(proxy, null);
+        opened.push(left);
+        checks.check('a listed handshake without credentials reaches the upstream, its query kept',
+            statusOf(left.head) === 101 && handed.upgrades.length === 1 && handed.upgrades[0]?.url === '/ws/stream?room=1',
+            `status ${statusOf(left.head)}, ${String(handed.upgrades[0]?.url)}`);
+        const other = await upgrade(proxy, null, {}, '/ws/other');
+        opened.push(other);
+        checks.check('an unlisted handshake without credentials is denied',
+            statusOf(other.head) === 401 && handed.upgrades.length === 1, `status ${statusOf(other.head)}`);
+        checks.check('only the handed-off upgrade is counted as one',
+            proxy.upgrades === 1 && proxy.handedOffUpgrades === 1, `${proxy.upgrades} relayed, ${proxy.handedOffUpgrades} handed off`);
+    } finally {
+        for (const raw of opened) await raw.shut();
+        await proxy.stop();
+        for (const s of handed.sockets) s.destroy();
+        await new Promise<void>((resolve) => { handed.server.close(() => { resolve(); }); });
+    }
+}
+
 /** An upstream that cannot be reached: a 502 over HTTP, a close for an upgrade, and an error recorded. */
 async function auditUnreachable(): Promise<void> {
     const proxy = await AuthProxy.start(await deadPort());
@@ -263,6 +301,7 @@ try {
     live = await auditUpgradeValid(proxy, up);
     await auditHopsAndTrailers(proxy, up);
     await auditPlainRefused(proxy, up);
+    await auditHandoff();
     await auditUnreachable();
     await auditStop();
 } catch (e) {
