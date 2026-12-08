@@ -408,8 +408,9 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Escape a directive value for CUPS `printers.conf` (`cupsFileGetConf` treats any unescaped `#`
-/// as an inline comment to end of line and unescapes `\#` back to `#`).
+/// Escape a directive value for CUPS `printers.conf` (matching `cupsFilePutConf`: `cupsFileGetConf`
+/// treats unescaped `#` as an inline comment to end of line and strips only a `\` immediately
+/// before `#`, leaving `\\` and `\n` literal).
 fn escape_cups_conf_value(value: &str) -> String {
     value.replace('#', "\\#")
 }
@@ -1106,114 +1107,56 @@ mod tests {
 
     #[test]
     fn queue_names_sanitize_for_cups_while_keeping_display_info() {
-        assert_eq!(
-            queue_names("Selkies"),
-            ("Selkies".into(), "Selkies printer".into()),
-            "the default keeps the historic queue name and description"
-        );
-        assert_eq!(
-            queue_names(""),
-            ("Selkies".into(), "Selkies printer".into()),
-            "empty falls back to the default"
-        );
-        assert_eq!(
-            queue_names("   \n\t  "),
-            ("Selkies".into(), "Selkies printer".into()),
-            "whitespace-only falls back to the default"
-        );
-        assert_eq!(
-            queue_names("Local printer"),
-            ("Local-printer".into(), "Local printer".into()),
-            "spaces become hyphens in the queue name and stay in Info"
-        );
-        assert_eq!(
-            queue_names("  Choose   printer  "),
-            ("Choose-printer".into(), "Choose printer".into()),
-            "repeated and surrounding spaces collapse"
-        );
-        assert_eq!(
-            queue_names("Office_Printer 2"),
-            ("Office_Printer-2".into(), "Office_Printer 2".into())
-        );
-        assert_eq!(
-            queue_names("selkies"),
-            ("selkies".into(), "selkies".into()),
-            "non-default casing keeps its configured Info"
-        );
-        assert_eq!(
-            queue_names("Selkies printer"),
-            ("Selkies-printer".into(), "Selkies printer".into())
-        );
-        assert_eq!(
-            queue_names("Local-printer"),
-            ("Local-printer".into(), "Local-printer".into())
-        );
-        assert_eq!(
-            queue_names("My_Printer"),
-            ("My_Printer".into(), "My_Printer".into())
-        );
-        assert_eq!(
-            queue_names("Foo / Bar"),
-            ("Foo-Bar".into(), "Foo / Bar".into())
-        );
-        assert_eq!(
-            queue_names("A---B"),
-            ("A-B".into(), "A---B".into()),
-            "repeated hyphens collapse in the identifier"
-        );
-        assert_eq!(
-            queue_names("_foo_"),
-            ("_foo_".into(), "_foo_".into()),
-            "underscores are kept while leading and trailing hyphens are trimmed"
-        );
-        assert_eq!(
-            queue_names("---"),
-            ("Selkies".into(), "---".into()),
-            "only hyphens leaves an empty identifier and falls back to Selkies"
-        );
-        assert_eq!(queue_names("___"), ("___".into(), "___".into()));
-        assert_eq!(queue_names("123"), ("123".into(), "123".into()));
-        assert_eq!(
-            queue_names("Printer #1"),
-            ("Printer-1".into(), "Printer #1".into())
-        );
-        assert_eq!(
-            escape_cups_conf_value("Printer #1"),
-            "Printer \\#1",
-            "hashes are escaped so CUPS does not treat them as inline comments"
-        );
-        assert_eq!(escape_cups_conf_value("#1 Printer"), "\\#1 Printer");
-        assert_eq!(escape_cups_conf_value("a\\#b"), "a\\\\#b");
-        assert_eq!(
-            queue_names("Local\nDeviceURI file:/tmp/pwn"),
+        let cases = [
+            ("Selkies", "Selkies", "Selkies printer"),
+            ("", "Selkies", "Selkies printer"),
+            ("   \n\t  ", "Selkies", "Selkies printer"),
+            ("Local printer", "Local-printer", "Local printer"),
+            ("  Choose   printer  ", "Choose-printer", "Choose printer"),
+            ("Office_Printer 2", "Office_Printer-2", "Office_Printer 2"),
+            ("selkies", "selkies", "selkies"),
+            ("Selkies printer", "Selkies-printer", "Selkies printer"),
+            ("Local-printer", "Local-printer", "Local-printer"),
+            ("My_Printer", "My_Printer", "My_Printer"),
+            ("Foo / Bar", "Foo-Bar", "Foo / Bar"),
+            ("A---B", "A-B", "A---B"),
+            ("_foo_", "_foo_", "_foo_"),
+            ("---", "Selkies", "---"),
+            ("___", "___", "___"),
+            ("123", "123", "123"),
+            ("Printer #1", "Printer-1", "Printer #1"),
             (
-                "Local-DeviceURI-filetmppwn".into(),
-                "Local DeviceURI file:/tmp/pwn".into()
+                "Local\nDeviceURI file:/tmp/pwn",
+                "Local-DeviceURI-filetmppwn",
+                "Local DeviceURI file:/tmp/pwn",
             ),
-            "newlines cannot inject a printers.conf directive and slashes cannot traverse paths"
-        );
+            ("../../../..", "Selkies", "../../../.."),
+            ("ローカルプリンター", "Selkies", "ローカルプリンター"),
+        ];
+        for (input, want_queue, want_info) in cases {
+            assert_eq!(
+                queue_names(input),
+                (want_queue.into(), want_info.into()),
+                "input {input:?}"
+            );
+        }
+
+        for (raw, escaped) in [
+            ("Printer #1", r"Printer \#1"),
+            ("#1 Printer", r"\#1 Printer"),
+            (r"a\#b", r"a\\#b"),
+            (r"a\nb", r"a\nb"),
+        ] {
+            assert_eq!(escape_cups_conf_value(raw), escaped, "raw {raw:?}");
+        }
+
+        let (q, info) = queue_names(&"a".repeat(200));
         assert_eq!(
-            queue_names("../../../.."),
-            ("Selkies".into(), "../../../..".into()),
-            "a name with no identifier characters falls back to Selkies for the queue"
+            (q.len(), info.len()),
+            (MAX_QUEUE_NAME_LEN, MAX_QUEUE_NAME_LEN)
         );
-        assert_eq!(
-            queue_names("ローカルプリンター"),
-            ("Selkies".into(), "ローカルプリンター".into()),
-            "non-ASCII labels keep their Info description while using a valid ASCII CUPS queue name"
-        );
-        let long = "a".repeat(200);
-        let (q, info) = queue_names(&long);
-        assert_eq!(q.len(), MAX_QUEUE_NAME_LEN);
-        assert_eq!(info.len(), MAX_QUEUE_NAME_LEN);
-        let long_utf8 = "あ".repeat(50);
-        let (q_utf8, info_utf8) = queue_names(&long_utf8);
-        assert_eq!(q_utf8, "Selkies");
-        assert_eq!(
-            info_utf8.len(),
-            126,
-            "multi-byte UTF-8 truncates cleanly on a character boundary within 127 bytes"
-        );
+        let (q_utf8, info_utf8) = queue_names(&"あ".repeat(50));
+        assert_eq!((q_utf8.as_str(), info_utf8.len()), ("Selkies", 126));
     }
 
     #[test]
