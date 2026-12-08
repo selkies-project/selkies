@@ -56,18 +56,15 @@ function buildInterposer(): string {
     return so;
 }
 
-// A standard pad whose motors record what they are asked to play, in the
-// shape the engine gives its pads: `vibrationActuator` for Chromium and
-// WebKit, Gecko's `hapticActuators` otherwise. A hidden pad is reported only
-// once `__connectPad` announces it, so a test chooses when the page takes its
-// slot.
 /**
  * A trail of what the page did with its pad and its input channel, kept in
- * `window.__padTrail`, for a check whose effect never played to print: the
+ * `window.__padTrail`, for a check whose effect never played or ran late to print: the
  * pad, slot and role lines it logged, each `js,`, `SETTINGS`, `cr` and gzip
  * offer it sent with the channel's state, the channel's open, error and first
- * message, and a send that threw. The server's log says what arrived; this
- * says what left.
+ * message, a send that threw, each `rumble` message as it arrived, and every
+ * stretch of 50 ms or more the page's timers did not run. The server's log
+ * says what arrived; this says what left, and whether a late effect waited on
+ * the wire or on the page.
  */
 const PAD_TRAIL_INIT = `
 window.__padTrail = [];
@@ -90,6 +87,8 @@ window.__padTrail = [];
       try { return send.call(this, d); } catch (e) { note('send threw ' + this.label + ' ' + (e && e.name)); throw e; }
     };
   }
+  let last = performance.now();
+  setInterval(() => { const at = performance.now(); if (at - last >= 50) note('stall ' + Math.round(at - last) + ' ms'); last = at; }, 10);
   const PC = window.RTCPeerConnection;
   if (PC) {
     const Tapped = function (...args) {
@@ -101,6 +100,7 @@ window.__padTrail = [];
         ch.addEventListener('error', (ev) => note('error ' + ch.label + ' ' + ch.readyState + ' ' + (ev.error ? ev.error.message : '')));
         const first = () => { note('first message ' + ch.label); ch.removeEventListener('message', first); };
         ch.addEventListener('message', first);
+        ch.addEventListener('message', (m) => { if (typeof m.data === 'string' && m.data.includes('rumble,')) note('rumble ' + m.data.slice(0, 80)); });
       });
       return pc;
     };
@@ -111,6 +111,11 @@ window.__padTrail = [];
 })();
 `;
 
+// A standard pad whose motors record what they are asked to play, in the
+// shape the engine gives its pads: `vibrationActuator` for Chromium and
+// WebKit, Gecko's `hapticActuators` otherwise. A hidden pad is reported only
+// once `__connectPad` announces it, so a test chooses when the page takes its
+// slot.
 const padInit = (gecko: boolean, hidden: boolean): string => `
 window.__rumble = [];
 const gecko = ${gecko};
@@ -317,11 +322,16 @@ async function press(page: Page): Promise<void> {
 
 const short = (v: unknown): string => JSON.stringify(v);
 
+/** The page's trail (`PAD_TRAIL_INIT`), for a check that failed. */
+async function printTrail(tag: string, page: Page): Promise<void> {
+    process.stdout.write(`      ${tag} page trail: ${short(await evalJs(page, 'window.__padTrail'))}\n`);
+}
+
 async function pads(url: string, mode: string, preload: string, runtime: string, res: Checks): Promise<void> {
     for (const engine of ['chromium', 'firefox', 'webkit'] as const) {
         const tag = `${engine} ${mode}`;
         const gecko = engine === 'firefox';
-        const opened = await openPage(engine, url, mode, '', padInit(gecko, false));
+        const opened = await openPage(engine, url, mode, '', PAD_TRAIL_INIT + padInit(gecko, false));
         const closers = [opened];
         const { page } = opened;
         try {
@@ -352,7 +362,9 @@ async function pads(url: string, mode: string, preload: string, runtime: string,
             res.check(`${tag}: the page plays the application's rumble on its pad`, want, `${short(all.slice(0, 3))}, ${round(lag, 1)} ms after the write`);
             const stop = stops[0] ?? null;
             const held = stop && first ? num(stop[0]) - num(first[0]) : null;
-            res.check(`${tag}: and stops it when the effect has run`, held !== null && held >= 350 && held <= 480, `after ${round(held)} ms`);
+            const stopped = held !== null && held >= 350 && held <= 480;
+            res.check(`${tag}: and stops it when the effect has run`, stopped, `after ${round(held)} ms`);
+            if (!want || !stopped) await printTrail(tag, page);
             if (other !== null) {
                 const heard = await calls(other);
                 res.check(`${tag}: a page driving another slot hears none of it`, heard.length === 0, heard);
@@ -415,7 +427,7 @@ async function lostOpen(url: string, mode: string, preload: string, runtime: str
 
 async function takeover(url: string, mode: string, preload: string, runtime: string, res: Checks): Promise<void> {
     const tag = `chromium ${mode}`;
-    let first: Opened | null = await openPage('chromium', url, mode, '', padInit(false, false));
+    let first: Opened | null = await openPage('chromium', url, mode, '', PAD_TRAIL_INIT + padInit(false, false));
     let app: EndlessApp | null = null;
     try {
         await waitVideo(first.page, mode);
@@ -426,6 +438,7 @@ async function takeover(url: string, mode: string, preload: string, runtime: str
         let [plays] = playsAndStops(await calls(first.page));
         const lease = (c: Call | undefined): boolean => c !== undefined && c[3] === 1 && c[4] === 0.5 && c[5] === 2000;
         res.check(`${tag}: an effect without an end plays for a lease at a time`, lease(plays[0]), plays.slice(0, 1));
+        if (!lease(plays[0])) await printTrail(tag, first.page);
         await first.close();
         first = null;
         await sleep(1000);
@@ -465,7 +478,7 @@ async function takeover(url: string, mode: string, preload: string, runtime: str
 async function touch(url: string, mode: string, preload: string, runtime: string, res: Checks, dashboard: string, engines: readonly Engine[]): Promise<void> {
     for (const engine of engines) {
         const tag = `${engine} ${mode} ${dashboard}`;
-        const opened = await openPage(engine, url, mode, '', VIBRATE_INIT, true);
+        const opened = await openPage(engine, url, mode, '', PAD_TRAIL_INIT + VIBRATE_INIT, true);
         const { page } = opened;
         try {
             await waitVideo(page, mode);
@@ -505,10 +518,13 @@ async function touch(url: string, mode: string, preload: string, runtime: string
             const on = vibes.find((v) => num(v[1]) > 0) ?? null;
             const off = on ? (vibes.find((v) => num(v[0]) > num(on[0]) && v[1] === 0) ?? null) : null;
             const lag = on && played !== null ? (num(on[0]) / 1000 + offset - played) * 1000 : null;
-            res.check(`${tag}: the touch gamepad vibrates the device for the effect's length`, on !== null && num(on[1]) >= 380 && num(on[1]) <= 400,
+            const vibrated = on !== null && num(on[1]) >= 380 && num(on[1]) <= 400;
+            res.check(`${tag}: the touch gamepad vibrates the device for the effect's length`, vibrated,
                 `${short(vibes.slice(0, 3))}, ${round(lag, 1)} ms after the write`);
             const held = off && on ? num(off[0]) - num(on[0]) : null;
-            res.check(`${tag}: and stops it when the effect has run`, held !== null && held >= 350 && held <= 480, `after ${round(held)} ms`);
+            const stopped = held !== null && held >= 350 && held <= 480;
+            res.check(`${tag}: and stops it when the effect has run`, stopped, `after ${round(held)} ms`);
+            if (!vibrated || !stopped) await printTrail(tag, page);
         } finally {
             await opened.close();
         }
@@ -580,9 +596,7 @@ async function dashboards(host: Host, mode: string, preload: string, res: Checks
                 const lag = plays.length ? (num(plays[0][0]) / 1000 + offset - played) * 1000 : null;
                 res.check(`${tag}: the page plays the application's endless effect`, lag !== null && lag < 400,
                     plays.length ? `${round(lag, 1)} ms after the write` : `nothing in 3 s; pads ${short(await evalJs(page, PAD_STATE))}`);
-                if (!plays.length) {
-                    process.stdout.write(`      ${tag} page trail: ${short(await evalJs(page, 'window.__padTrail'))}\n`);
-                }
+                if (!plays.length) await printTrail(tag, page);
                 const clicked = await clickRumbleToggle(page, dashboard);
                 res.check(`${tag}: the dashboard offers a Rumble toggle`, clicked, clicked);
                 await sleep(600);
