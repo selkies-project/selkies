@@ -39,6 +39,10 @@ x11rb::atom_manager! {
         WM_TAKE_FOCUS,
         _NET_ACTIVE_WINDOW,
         _NET_SUPPORTING_WM_CHECK,
+        _NET_WM_WINDOW_TYPE,
+        _NET_WM_WINDOW_TYPE_UTILITY,
+        _NET_WM_WINDOW_TYPE_DIALOG,
+        _MOTIF_WM_HINTS,
     }
 }
 
@@ -139,6 +143,13 @@ impl Client {
     /// The same, at `at` where given (a position the user chose, which the manager keeps), its
     /// requests left unflushed.
     fn map_unflushed(&self, name: &str, at: Option<(i16, i16)>, width: u16, height: u16) -> Window {
+        let window = self.create_toplevel(name, at, width, height);
+        self.conn.map_window(window).expect("map");
+        window
+    }
+
+    /// Create a toplevel so the client can set its ICCCM and EWMH properties before mapping.
+    fn create_toplevel(&self, name: &str, at: Option<(i16, i16)>, width: u16, height: u16) -> Window {
         let window = self.conn.generate_id().expect("id");
         let (x, y) = at.unwrap_or((0, 0));
         self.conn
@@ -186,7 +197,6 @@ impl Client {
             ));
             hints.set_normal_hints(&self.conn, window).expect("normal hints");
         }
-        self.conn.map_window(window).expect("map");
         window
     }
 
@@ -261,15 +271,19 @@ impl Client {
         self.root_window(self.atoms._NET_ACTIVE_WINDOW)
     }
 
-    /// The frame the manager put `window` in, as the root's child: its rectangle.
-    fn frame(&self, window: Window) -> (i32, i32, i32, i32) {
-        let frame = self
-            .conn
+    /// The frame the manager reparented a client into.
+    fn frame_window(&self, window: Window) -> Window {
+        self.conn
             .query_tree(window)
             .expect("tree")
             .reply()
             .expect("tree")
-            .parent;
+            .parent
+    }
+
+    /// The frame the manager put `window` in, as the root's child: its rectangle.
+    fn frame(&self, window: Window) -> (i32, i32, i32, i32) {
+        let frame = self.frame_window(window);
         let g = self
             .conn
             .get_geometry(frame)
@@ -442,6 +456,98 @@ fn a_window_made_active_holds_the_input_focus() {
     );
     client.holds_focus(first, "the first window, clicked behind a mapping");
     assert_ne!(client.input_focus(), third);
+    let origin = client
+        .conn
+        .translate_coordinates(third, client.root, 0, 0)
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert_eq!((origin.dst_x, origin.dst_y), at);
+    manager.stop();
+}
+
+/// Recover the frame's position at its first map from the root's ordered events. Querying
+/// its geometry after the map would also pass if the manager moved an already visible frame.
+fn first_frame_origin(observer: &RustConnection, frame: Window) -> (i16, i16) {
+    observer.sync().expect("sync root events");
+    let mut at = None;
+    while let Some(event) = observer.poll_for_event().expect("root event") {
+        match event {
+            Event::CreateNotify(e) if e.window == frame => at = Some((e.x, e.y)),
+            Event::ConfigureNotify(e) if e.window == frame => at = Some((e.x, e.y)),
+            Event::MapNotify(e) if e.window == frame => return at.expect("frame created before map"),
+            _ => {}
+        }
+    }
+    panic!("no first map for {frame:#x}");
+}
+
+/// Borderless transient windows must open at their requested root coordinates on the first map.
+#[test]
+fn positioned_transients_keep_the_client_origin() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let manager = start_manager(&display, &client);
+    let owner = client.map("owner", 480, 320);
+    client.holds_focus(owner, "the owner");
+    let (observer, _) = x11rb::connect(Some(&display)).expect("connect observer");
+    observer
+        .change_window_attributes(
+            client.root,
+            &xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+        )
+        .expect("watch frame events")
+        .check()
+        .expect("select root events");
+
+    for kind in [
+        client.atoms._NET_WM_WINDOW_TYPE_UTILITY,
+        client.atoms._NET_WM_WINDOW_TYPE_DIALOG,
+    ] {
+        let at = (618, 447);
+        let panel = client.create_toplevel("panel", Some(at), 160, 120);
+        client
+            .conn
+            .change_property32(
+                PropMode::REPLACE,
+                panel,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[owner],
+            )
+            .unwrap();
+        client
+            .conn
+            .change_property32(
+                PropMode::REPLACE,
+                panel,
+                client.atoms._NET_WM_WINDOW_TYPE,
+                AtomEnum::ATOM,
+                &[kind],
+            )
+            .unwrap();
+        // The client draws this panel without a title bar, so the frame and client origins coincide.
+        let motif = client.atoms._MOTIF_WM_HINTS;
+        client
+            .conn
+            .change_property32(PropMode::REPLACE, panel, motif, motif, &[2, 0, 0, 0, 0])
+            .expect("disable decorations");
+        client.conn.map_window(panel).unwrap();
+        assert!(client.until(Duration::from_secs(3), |c| {
+            c.conn
+                .get_window_attributes(panel)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .map_state
+                == xproto::MapState::VIEWABLE
+        }));
+        let frame = client.frame_window(panel);
+        assert_eq!(first_frame_origin(&observer, frame), at);
+        let (x, y, _, _) = client.frame(panel);
+        assert_eq!((x, y), (i32::from(at.0), i32::from(at.1)));
+        client.conn.destroy_window(panel).unwrap();
+    }
     manager.stop();
 }
 
