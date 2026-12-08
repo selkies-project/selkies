@@ -289,7 +289,7 @@ impl Props<'_> {
 
     /// `WM_NORMAL_HINTS`: the size hints and whether a position was asked for.
     pub fn normal_hints(&self, window: Window) -> (SizeHints, bool) {
-        let values = self.cardinals(window, self.atoms.WM_NORMAL_HINTS, self.atoms.WM_NORMAL_HINTS);
+        let values = self.cardinals(window, self.atoms.WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS);
         if values.len() < 15 {
             return (SizeHints::default(), false);
         }
