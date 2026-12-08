@@ -471,7 +471,8 @@ pub async fn run() -> Result<(), String> {
         ) {
             Ok(watcher) => {
                 files_state.set_print_watching(true);
-                let mut queue = files::printing::PrintQueue::new(spool);
+                let mut queue = files::printing::PrintQueue::new(spool)
+                    .with_name(settings().print_queue_name());
                 queue.start().await;
                 print_queue = Some(queue);
                 print_watcher = Some(watcher);

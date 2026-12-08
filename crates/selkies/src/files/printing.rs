@@ -6,8 +6,8 @@
 
 //! Documents printed in the session, on their way to a browser.
 //!
-//! The session's print queue, Selkies, is a CUPS scheduler run as this user whose backend
-//! writes each job as a PDF into the print spool. The spool is watched, every document that
+//! The session's print queue (named Selkies by default, configurable via `print_queue_name`) is a
+//! CUPS scheduler run as this user whose backend writes each job as a PDF into the print spool. The spool is watched, every document that
 //! lands whole is announced to the controller pages of the active transport, and a page
 //! fetches it once through `GET /api/print/{name}`, which takes it out of the spool. The spool
 //! therefore holds what no page has taken yet, and a page connecting later is told about that
@@ -52,6 +52,13 @@ use crate::http::auth::Grant;
 /// one moved in from elsewhere is complete at once, one being written in place is opened or
 /// modified well within this.
 pub const SETTLE_SECONDS: f64 = 0.5;
+/// Default CUPS queue identifier when `print_queue_name` is unset or sanitizes to empty.
+pub const DEFAULT_QUEUE_NAME: &str = "Selkies";
+/// Default CUPS `Info` description for the default `Selkies` queue.
+pub const DEFAULT_QUEUE_INFO: &str = "Selkies printer";
+/// Maximum queue identifier and description length in bytes (CUPS's `< 128`-byte name check /
+/// RFC 8011 `name(127)`).
+const MAX_QUEUE_NAME_LEN: usize = 127;
 
 /// The queue's CUPS backend, written into the scheduler's private tree.
 const BACKEND: &[u8] = include_bytes!("../../assets/cups/backend");
@@ -389,6 +396,72 @@ fn which_in(path: &str, name: &str, mode: AccessFlags) -> Option<PathBuf> {
     })
 }
 
+/// Truncate `s` to at most `max_bytes` bytes on a UTF-8 character boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Escape a directive value for CUPS `printers.conf` (`cupsFileGetConf` treats any unescaped `#`
+/// as an inline comment to end of line and unescapes `\#` back to `#`).
+fn escape_cups_conf_value(value: &str) -> String {
+    value.replace('#', "\\#")
+}
+
+/// Derive `(queue_name, info)` for CUPS `printers.conf` and `ppd/<queue_name>.ppd` from the
+/// configured `print_queue_name`.
+///
+/// The `Info` description strips control characters and collapses whitespace into single spaces so
+/// it stays on one directive line while preserving spaces and non-ASCII labels that print dialogs
+/// display. The CUPS queue identifier keeps only ASCII letters, digits, `-`, and `_` (turning runs
+/// of whitespace or `-` into a single `-` and trimming leading/trailing `-`), capped to CUPS's
+/// 127-byte name limit, so it can carry neither spaces nor path/directive metacharacters. An empty
+/// description falls back to `("Selkies", "Selkies printer")`, the literal `"Selkies"` keeps
+/// `"Selkies printer"` as its description, and a description whose identifier sanitizes to empty
+/// falls back to `"Selkies"` for the queue while keeping the cleaned description.
+pub fn queue_names(configured: &str) -> (String, String) {
+    let cleaned: String = configured
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let info: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let info = truncate_utf8(&info, MAX_QUEUE_NAME_LEN).trim().to_string();
+    if info.is_empty() {
+        return (DEFAULT_QUEUE_NAME.into(), DEFAULT_QUEUE_INFO.into());
+    }
+
+    // `info` is already <= MAX_QUEUE_NAME_LEN bytes and each char pushes at most one ASCII byte.
+    let mut queue = String::with_capacity(info.len());
+    let mut prev_dash = false;
+    for c in info.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            queue.push(c);
+            prev_dash = false;
+        } else if (c == '-' || c.is_whitespace()) && !queue.is_empty() && !prev_dash {
+            queue.push('-');
+            prev_dash = true;
+        }
+    }
+    let queue = queue.trim_matches('-').to_string();
+    let queue = if queue.is_empty() {
+        DEFAULT_QUEUE_NAME.to_string()
+    } else {
+        queue
+    };
+    let info = if info == DEFAULT_QUEUE_NAME {
+        DEFAULT_QUEUE_INFO.to_string()
+    } else {
+        info
+    };
+    (queue, info)
+}
+
 /// The session's print queue (module docs).
 pub struct PrintQueue {
     /// The scheduler's state root.
@@ -397,6 +470,10 @@ pub struct PrintQueue {
     pub socket: PathBuf,
     /// Where the backend writes finished jobs.
     pub spool: PathBuf,
+    /// The CUPS queue identifier (sanitized; no spaces or path separators).
+    pub name: String,
+    /// The CUPS `Info` description shown in print dialogs.
+    pub info: String,
     /// The paper the queue defaults to.
     pub paper: String,
     process: Option<tokio::process::Child>,
@@ -437,9 +514,19 @@ impl PrintQueue {
             socket: root.join("cups.sock"),
             root,
             spool,
+            name: DEFAULT_QUEUE_NAME.into(),
+            info: DEFAULT_QUEUE_INFO.into(),
             paper: "A4".into(),
             process: None,
         }
+    }
+
+    /// Set the queue's CUPS name and `Info` description from `configured` ([`queue_names`]).
+    pub fn with_name(mut self, configured: &str) -> Self {
+        let (name, info) = queue_names(configured);
+        self.name = name;
+        self.info = info;
+        self
     }
 
     /// `(cupsd, server bin, data dir)` of the release bundle's CUPS, else of the installed
@@ -553,10 +640,30 @@ impl PrintQueue {
             pdf_passthrough(&ppd)
         };
         if !requested.is_empty() && size.is_none() {
-            log::warn!(target: "printing", "PAPERSIZE={requested} names no size the Selkies queue offers; it stays on A4");
+            log::warn!(target: "printing", "PAPERSIZE={requested} names no size the {} queue offers; it stays on A4", self.name);
         }
         self.paper = size.unwrap_or_else(|| "A4".into());
-        std::fs::write(self.root.join("ppd/Selkies.ppd"), ppd)?;
+        let ppd_dir = self.root.join("ppd");
+        let ppd_meta = std::fs::symlink_metadata(&ppd_dir)?;
+        if !ppd_meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is not a real directory", ppd_dir.display()),
+            ));
+        }
+        if let Ok(entries) = std::fs::read_dir(&ppd_dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|ext| ext == "ppd")
+                    && entry.file_type().is_ok_and(|t| !t.is_dir())
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let staged_ppd = ppd_dir.join(format!(".{}.ppd.new", self.name));
+        let target_ppd = ppd_dir.join(format!("{}.ppd", self.name));
+        std::fs::write(&staged_ppd, ppd)?;
+        std::fs::rename(&staged_ppd, &target_ppd)?;
         let root = self.root.display();
         let files_conf = format!(
             "ServerRoot {root}\nServerBin {root}/bin\nDataDir {}\nStateDir {root}/state\nCacheDir {root}/cache\nRequestRoot {root}/spool\nTempDir {root}/tmp\nLogFileGroup {}\nAccessLog {root}/access.log\nPageLog {root}/page.log\nErrorLog {root}/error.log\n",
@@ -568,7 +675,9 @@ impl PrintQueue {
             self.socket.display()
         );
         let printers_conf = format!(
-            "<DefaultPrinter Selkies>\nInfo Selkies printer\nLocation In the browser\nDeviceURI selkies:{}\nState Idle\nAccepting Yes\nShared No\nJobSheets none none\nErrorPolicy retry-job\n</DefaultPrinter>\n",
+            "<DefaultPrinter {}>\nInfo {}\nLocation In the browser\nDeviceURI selkies:{}\nState Idle\nAccepting Yes\nShared No\nJobSheets none none\nErrorPolicy retry-job\n</DefaultPrinter>\n",
+            self.name,
+            escape_cups_conf_value(&self.info),
             self.spool.display()
         );
         std::fs::write(self.root.join("cups-files.conf"), files_conf)?;
@@ -676,8 +785,8 @@ impl PrintQueue {
         }
         log::info!(
             target: "printing",
-            "Print queue Selkies listening on {}, spooling to {}, on {} paper",
-            self.socket.display(), self.spool.display(), self.paper
+            "Print queue {} listening on {}, spooling to {}, on {} paper",
+            self.name, self.socket.display(), self.spool.display(), self.paper
         );
         true
     }
@@ -992,6 +1101,160 @@ mod tests {
             queue.claim_root().is_err(),
             "a link planted at its name is refused"
         );
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn queue_names_sanitize_for_cups_while_keeping_display_info() {
+        assert_eq!(
+            queue_names("Selkies"),
+            ("Selkies".into(), "Selkies printer".into()),
+            "the default keeps the historic queue name and description"
+        );
+        assert_eq!(
+            queue_names(""),
+            ("Selkies".into(), "Selkies printer".into()),
+            "empty falls back to the default"
+        );
+        assert_eq!(
+            queue_names("   \n\t  "),
+            ("Selkies".into(), "Selkies printer".into()),
+            "whitespace-only falls back to the default"
+        );
+        assert_eq!(
+            queue_names("Local printer"),
+            ("Local-printer".into(), "Local printer".into()),
+            "spaces become hyphens in the queue name and stay in Info"
+        );
+        assert_eq!(
+            queue_names("  Choose   printer  "),
+            ("Choose-printer".into(), "Choose printer".into()),
+            "repeated and surrounding spaces collapse"
+        );
+        assert_eq!(
+            queue_names("Office_Printer 2"),
+            ("Office_Printer-2".into(), "Office_Printer 2".into())
+        );
+        assert_eq!(
+            queue_names("selkies"),
+            ("selkies".into(), "selkies".into()),
+            "non-default casing keeps its configured Info"
+        );
+        assert_eq!(
+            queue_names("Selkies printer"),
+            ("Selkies-printer".into(), "Selkies printer".into())
+        );
+        assert_eq!(
+            queue_names("Local-printer"),
+            ("Local-printer".into(), "Local-printer".into())
+        );
+        assert_eq!(
+            queue_names("My_Printer"),
+            ("My_Printer".into(), "My_Printer".into())
+        );
+        assert_eq!(
+            queue_names("Foo / Bar"),
+            ("Foo-Bar".into(), "Foo / Bar".into())
+        );
+        assert_eq!(
+            queue_names("A---B"),
+            ("A-B".into(), "A---B".into()),
+            "repeated hyphens collapse in the identifier"
+        );
+        assert_eq!(
+            queue_names("_foo_"),
+            ("_foo_".into(), "_foo_".into()),
+            "underscores are kept while leading and trailing hyphens are trimmed"
+        );
+        assert_eq!(
+            queue_names("---"),
+            ("Selkies".into(), "---".into()),
+            "only hyphens leaves an empty identifier and falls back to Selkies"
+        );
+        assert_eq!(queue_names("___"), ("___".into(), "___".into()));
+        assert_eq!(queue_names("123"), ("123".into(), "123".into()));
+        assert_eq!(
+            queue_names("Printer #1"),
+            ("Printer-1".into(), "Printer #1".into())
+        );
+        assert_eq!(
+            escape_cups_conf_value("Printer #1"),
+            "Printer \\#1",
+            "hashes are escaped so CUPS does not treat them as inline comments"
+        );
+        assert_eq!(escape_cups_conf_value("#1 Printer"), "\\#1 Printer");
+        assert_eq!(escape_cups_conf_value("a\\#b"), "a\\\\#b");
+        assert_eq!(
+            queue_names("Local\nDeviceURI file:/tmp/pwn"),
+            (
+                "Local-DeviceURI-filetmppwn".into(),
+                "Local DeviceURI file:/tmp/pwn".into()
+            ),
+            "newlines cannot inject a printers.conf directive and slashes cannot traverse paths"
+        );
+        assert_eq!(
+            queue_names("../../../.."),
+            ("Selkies".into(), "../../../..".into()),
+            "a name with no identifier characters falls back to Selkies for the queue"
+        );
+        assert_eq!(
+            queue_names("ローカルプリンター"),
+            ("Selkies".into(), "ローカルプリンター".into()),
+            "non-ASCII labels keep their Info description while using a valid ASCII CUPS queue name"
+        );
+        let long = "a".repeat(200);
+        let (q, info) = queue_names(&long);
+        assert_eq!(q.len(), MAX_QUEUE_NAME_LEN);
+        assert_eq!(info.len(), MAX_QUEUE_NAME_LEN);
+        let long_utf8 = "あ".repeat(50);
+        let (q_utf8, info_utf8) = queue_names(&long_utf8);
+        assert_eq!(q_utf8, "Selkies");
+        assert_eq!(
+            info_utf8.len(),
+            126,
+            "multi-byte UTF-8 truncates cleanly on a character boundary within 127 bytes"
+        );
+    }
+
+    #[test]
+    fn prepare_writes_custom_queue_name_and_replaces_stale_ppd() {
+        let tmp = scratch();
+        let server_bin = tmp.join("server-bin");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(server_bin.join("filter")).unwrap();
+        std::fs::create_dir_all(server_bin.join("daemon")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let root = tmp.join("cups");
+        let spool = tmp.join("spool");
+
+        let mut default_q = PrintQueue::with_root(spool.clone(), root.clone());
+        default_q.prepare(&server_bin, &data_dir).unwrap();
+        assert!(root.join("ppd/Selkies.ppd").is_file());
+        let conf = std::fs::read_to_string(root.join("printers.conf")).unwrap();
+        assert!(conf.contains("<DefaultPrinter Selkies>\nInfo Selkies printer\n"));
+
+        let mut custom_q = PrintQueue::with_root(spool.clone(), root.clone()).with_name("Local #1");
+        custom_q.prepare(&server_bin, &data_dir).unwrap();
+        assert!(
+            !root.join("ppd/Selkies.ppd").exists(),
+            "stale PPD from a previous queue name is removed"
+        );
+        assert!(root.join("ppd/Local-1.ppd").is_file());
+        let conf = std::fs::read_to_string(root.join("printers.conf")).unwrap();
+        assert!(conf.contains("<DefaultPrinter Local-1>\nInfo Local \\#1\n"));
+        assert!(!conf.contains("<DefaultPrinter Selkies>"));
+
+        // A symlinked ppd directory is refused rather than traversed.
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::remove_dir_all(root.join("ppd")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("ppd")).unwrap();
+        let mut sym_q = PrintQueue::with_root(spool, root).with_name("Local printer");
+        assert!(
+            sym_q.prepare(&server_bin, &data_dir).is_err(),
+            "a symlinked ppd directory is refused"
+        );
+
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
