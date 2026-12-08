@@ -123,7 +123,7 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, with_states,
+            SurfaceAttributes, get_role, with_states,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState},
@@ -137,8 +137,8 @@ use smithay::{
             },
         },
         shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
+            PopupSurface, PositionerState, ToplevelSurface, XDG_POPUP_ROLE, XdgPopupSurfaceData,
+            XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
         },
         shm::{BufferAccessError, ShmHandler, ShmState, with_buffer_contents},
     },
@@ -1457,6 +1457,12 @@ impl WlrLayerShellHandler for AppState {
         }
     }
 
+    /// Register a popup whose parent was just attached to a `wlr-layer-shell` surface,
+    /// constraining its positioner to that output before sending the initial configure.
+    fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        self.register_new_popup(popup);
+    }
+
     fn layer_destroyed(&mut self, _surface: WlrLayerSurface) {
         for node in &self.output_nodes {
             let mut map = layer_map_for_output(&node.output);
@@ -1556,8 +1562,7 @@ impl CompositorHandler for AppState {
             });
             *offset += delta.unwrap_or_default();
         }
-        // A popup created without a parent, as a layer surface's always is, joins its parent's
-        // popups when it maps.
+        // Advance PopupManager's per-surface commit state for tracked popups and their roots.
         self.popups.commit(surface);
 
         for node in &self.output_nodes {
@@ -3880,6 +3885,190 @@ impl PointerWarpHandler for AppState {
     }
 }
 
+/// Translate an output bounding rectangle from Space logical coordinates into the coordinate
+/// system of a popup's immediate parent geometry (`bounds.loc - root_loc - parent_offset`), as
+/// [`PositionerState::get_unconstrained_geometry`] expects.
+fn popup_constraint_target(
+    mut bounds: Rectangle<i32, Logical>,
+    root_loc: Point<i32, Logical>,
+    parent_offset: Point<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    bounds.loc.x = bounds
+        .loc
+        .x
+        .saturating_sub(parent_offset.x)
+        .saturating_sub(root_loc.x);
+    bounds.loc.y = bounds
+        .loc
+        .y
+        .saturating_sub(parent_offset.y)
+        .saturating_sub(root_loc.y);
+    bounds
+}
+
+/// Pick the single output rectangle that should constrain a toplevel popup.
+///
+/// Constraining against one output rather than the merged bounding box of every output a window
+/// touches keeps popups out of off-screen voids between staggered or differently sized displays,
+/// and prevents a window's CSD shadow from letting a submenu spill into an adjacent display.
+/// Prefers an output that overlaps `window_geo` and contains `anchor_point`, then the output with
+/// the largest intersection area with `window_geo`, then any output containing `anchor_point`, and
+/// finally `preferred` or the first output.
+fn select_popup_output_bounds(
+    outputs: &[Rectangle<i32, Logical>],
+    anchor_point: Point<i32, Logical>,
+    window_geo: Rectangle<i32, Logical>,
+    preferred: Option<Rectangle<i32, Logical>>,
+) -> Option<Rectangle<i32, Logical>> {
+    let overlap_area = |geo: Rectangle<i32, Logical>| -> i64 {
+        geo.intersection(window_geo)
+            .map_or(0, |r| i64::from(r.size.w) * i64::from(r.size.h))
+    };
+    if let Some(&geo) = outputs
+        .iter()
+        .find(|&&geo| geo.contains(anchor_point) && overlap_area(geo) > 0)
+    {
+        return Some(geo);
+    }
+    if let Some(geo) = outputs
+        .iter()
+        .filter_map(|&geo| {
+            let area = overlap_area(geo);
+            (area > 0).then_some((area, geo))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, geo)| geo)
+    {
+        return Some(geo);
+    }
+    if let Some(&geo) = outputs.iter().find(|geo| geo.contains(anchor_point)) {
+        return Some(geo);
+    }
+    preferred.or_else(|| outputs.first().copied())
+}
+
+/// Walk `popup`'s ancestor chain to its root toplevel or layer surface, accumulating the
+/// configured location of each intermediate popup relative to its parent.
+///
+/// Uses each ancestor's pending or latest sent server state rather than `last_acked` alone so a
+/// child popup created or repositioned while its parent's configure is still in flight still gets
+/// the parent's updated offset.
+fn popup_root_and_offset(popup: &PopupSurface) -> Option<(WlSurface, Point<i32, Logical>)> {
+    let mut parent = popup.get_parent_surface()?;
+    let mut offset: Point<i32, Logical> = (0, 0).into();
+    while get_role(&parent) == Some(XDG_POPUP_ROLE) {
+        let (loc, next_parent) = with_states(&parent, |states| {
+            let Some(data) = states.data_map.get::<XdgPopupSurfaceData>() else {
+                return (Point::default(), None);
+            };
+            let attrs = data.lock().unwrap();
+            let loc = attrs
+                .server_pending
+                .as_ref()
+                .map(|s| s.geometry.loc)
+                .unwrap_or_else(|| attrs.current_server_state().geometry.loc);
+            (loc, attrs.parent.clone())
+        });
+        offset.x = offset.x.saturating_add(loc.x);
+        offset.y = offset.y.saturating_add(loc.y);
+        parent = next_parent?;
+    }
+    Some((parent, offset))
+}
+
+impl AppState {
+    /// Output bounds and root-surface geometry origin (both in Space logical coordinates) for a
+    /// popup whose root surface is `root`: a mapped toplevel window (selecting a single output via
+    /// [`select_popup_output_bounds`]) or a mapped layer surface on its owning output.
+    fn popup_root_bounds(
+        &self,
+        root: &WlSurface,
+        parent_offset: Point<i32, Logical>,
+        anchor_rect: Rectangle<i32, Logical>,
+    ) -> Option<(Rectangle<i32, Logical>, Point<i32, Logical>)> {
+        if let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.wl_surface().as_deref() == Some(root))
+        {
+            let window_loc = self.space.element_location(window)?;
+            let window_geo = Rectangle::new(window_loc, window.geometry().size);
+            let outputs: Vec<Rectangle<i32, Logical>> = self
+                .output_nodes
+                .iter()
+                .filter(|n| n.owner.is_none())
+                .filter_map(OutputNode::logical_geometry)
+                .collect();
+            let preferred = self
+                .node_idx_for_id(self.screen_id_of(window_output_id(window)))
+                .and_then(|i| self.output_nodes[i].logical_geometry())
+                .or_else(|| {
+                    self.output_nodes
+                        .first()
+                        .and_then(OutputNode::logical_geometry)
+                });
+            let anchor_point = Point::from((
+                window_loc
+                    .x
+                    .saturating_add(parent_offset.x)
+                    .saturating_add(anchor_rect.loc.x)
+                    .saturating_add(anchor_rect.size.w / 2),
+                window_loc
+                    .y
+                    .saturating_add(parent_offset.y)
+                    .saturating_add(anchor_rect.loc.y)
+                    .saturating_add(anchor_rect.size.h / 2),
+            ));
+            let bounds = select_popup_output_bounds(&outputs, anchor_point, window_geo, preferred)?;
+            return Some((bounds, window_loc));
+        }
+        self.output_nodes
+            .iter()
+            .filter(|n| n.owner.is_none())
+            .find_map(|node| {
+                let map = layer_map_for_output(&node.output);
+                let layer = map.layer_for_surface(root, WindowSurfaceType::TOPLEVEL)?;
+                let output_geo = node.logical_geometry()?;
+                let layer_geo = map.layer_geometry(layer)?;
+                let root_loc = Point::from((
+                    output_geo.loc.x.saturating_add(layer_geo.loc.x),
+                    output_geo.loc.y.saturating_add(layer_geo.loc.y),
+                ));
+                Some((output_geo, root_loc))
+            })
+    }
+
+    /// Constrain `popup`'s pending geometry against the output bounds of its root window or layer
+    /// surface using its positioner's `flip`, `slide`, and `resize` adjustments.
+    fn unconstrain_popup(&self, popup: &PopupSurface) {
+        let Some((root, parent_offset)) = popup_root_and_offset(popup) else {
+            return;
+        };
+        let anchor_rect = popup.with_pending_state(|state| state.positioner.anchor_rect);
+        let Some((bounds, root_loc)) = self.popup_root_bounds(&root, parent_offset, anchor_rect)
+        else {
+            return;
+        };
+        let target = popup_constraint_target(bounds, root_loc, parent_offset);
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+    }
+
+    /// Constrain a newly parented popup, track it in `PopupManager` once, and send its initial
+    /// configure. Ignores duplicate calls for an already-tracked popup.
+    fn register_new_popup(&mut self, popup: PopupSurface) {
+        if self.popups.find_popup(popup.wl_surface()).is_some() {
+            return;
+        }
+        self.unconstrain_popup(&popup);
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup.clone())) {
+            eprintln!("[Wayland] Failed to track popup: {err:?}");
+        }
+        let _ = popup.send_configure();
+    }
+}
+
 /// xdg-shell protocol: toplevel and popup lifecycle.
 impl XdgShellHandler for AppState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -3948,14 +4137,18 @@ impl XdgShellHandler for AppState {
             states.data_map.insert_if_missing(|| handle)
         });
     }
-    /// Register a new popup (menu, tooltip, combo-box list) with the `PopupManager` so it
-    /// takes part in grab and dismissal handling, then send the initial configure xdg-shell requires
-    /// before the client is allowed to draw it.
+    /// Register a new popup (menu, tooltip, combo-box list) with the `PopupManager`, constrain
+    /// its positioner against the display bounds of its root window or layer surface, and send
+    /// the initial configure xdg-shell requires before the client is allowed to draw it.
+    ///
+    /// A popup created without a parent (as `wlr-layer-shell` clients do before calling
+    /// `zwlr_layer_surface_v1.get_popup`) is deferred until [`WlrLayerShellHandler::new_popup`]
+    /// attaches its layer-surface parent, so its initial configure carries constrained bounds.
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
-            eprintln!("Failed to track popup: {:?}", err);
+        if surface.get_parent_surface().is_none() {
+            return;
         }
-        let _ = surface.send_configure();
+        self.register_new_popup(surface);
     }
     /// Popup grab: find the popup's root surface and its window or layer surface, then install a
     /// popup grab so dismissal and pointer routing behave correctly.
@@ -3987,19 +4180,21 @@ impl XdgShellHandler for AppState {
             let _ = self.popups.grab_popup(root, kind, &self.seat, serial);
         }
     }
-    /// Re-track a popup whose position changed (e.g. a submenu flipping sides to stay
-    /// on-screen) so the `PopupManager` follows its new geometry, then echo the client's reposition
-    /// token back to confirm the move took effect.
+    /// Apply a client's new positioner (e.g. a submenu moving or flipping sides to stay
+    /// on-screen), constrain it against the display bounds, and echo the reposition token with a
+    /// configure event.
     fn reposition_request(
         &mut self,
         surface: PopupSurface,
-        _positioner: PositionerState,
+        positioner: PositionerState,
         token: u32,
     ) {
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
-            eprintln!("Failed to track popup: {:?}", err);
-        }
-        let _ = surface.send_repositioned(token);
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
+        });
+        self.unconstrain_popup(&surface);
+        surface.send_repositioned(token);
     }
     /// Client fullscreen request: always granted at the compositor's forced-fullscreen
     /// geometry (the CURRENT logical size), so the toggle gets a definite answer. A request
@@ -4585,5 +4780,211 @@ mod pointer_share_tests {
             }
         }
         writer.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod popup_constraint_tests {
+    use super::{popup_constraint_target, select_popup_output_bounds};
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::{
+        Anchor, ConstraintAdjustment, Gravity,
+    };
+    use smithay::utils::{Logical, Point, Rectangle};
+    use smithay::wayland::shell::xdg::PositionerState;
+
+    fn submenu_positioner(
+        anchor_rect: Rectangle<i32, Logical>,
+        rect_size: (i32, i32),
+        adjustments: ConstraintAdjustment,
+    ) -> PositionerState {
+        PositionerState {
+            rect_size: rect_size.into(),
+            anchor_rect,
+            anchor_edges: Anchor::TopRight,
+            gravity: Gravity::BottomRight,
+            constraint_adjustment: adjustments,
+            offset: (0, 0).into(),
+            reactive: false,
+            parent_size: None,
+            parent_configure: None,
+        }
+    }
+
+    /// A submenu opened from a menu near the right edge of a maximized window flips to the left
+    /// side of its parent menu so it stays inside the display bounds.
+    #[test]
+    fn nested_submenu_near_right_edge_flips_left_inside_display() {
+        let display = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let window_loc: Point<i32, Logical> = (0, 0).into();
+        // Parent 3-dot menu sits at (1612, 48) with width 300 (right edge 1912).
+        let parent_menu_offset: Point<i32, Logical> = (1612, 48).into();
+        let target = popup_constraint_target(display, window_loc, parent_menu_offset);
+
+        let pos = submenu_positioner(
+            Rectangle::new((0, 160).into(), (300, 32).into()),
+            (260, 400),
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY,
+        );
+        // Without unconstraining, the submenu extends past 1920 (1612 + 300 + 260 = 2172).
+        let raw = pos.get_geometry();
+        assert_eq!(raw.loc, (300, 160).into());
+
+        let constrained = pos.get_unconstrained_geometry(target);
+        assert_eq!(
+            constrained,
+            Rectangle::new((-260, 160).into(), (260, 400).into()),
+            "submenu flips to the left of the parent menu instead of extending off-screen"
+        );
+        let screen_x = window_loc.x + parent_menu_offset.x + constrained.loc.x;
+        assert!(screen_x >= 0 && screen_x + constrained.size.w <= 1920);
+    }
+
+    /// A submenu opened from a non-maximized window placed near the right and bottom edges flips
+    /// horizontally and slides vertically within that output's bounds.
+    #[test]
+    fn popup_on_offset_window_respects_window_location_and_bottom_edge() {
+        let display = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let window_loc: Point<i32, Logical> = (2640, 180).into();
+        let parent_menu_offset: Point<i32, Logical> = (900, 500).into();
+        let target = popup_constraint_target(display, window_loc, parent_menu_offset);
+
+        let pos = submenu_positioner(
+            Rectangle::new((0, 150).into(), (280, 32).into()),
+            (260, 350),
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY,
+        );
+        let constrained = pos.get_unconstrained_geometry(target);
+        let screen_x = window_loc.x + parent_menu_offset.x + constrained.loc.x;
+        let screen_y = window_loc.y + parent_menu_offset.y + constrained.loc.y;
+        assert_eq!(constrained.loc.x, -260);
+        assert!(screen_x >= 1920 && screen_x + constrained.size.w <= 3840);
+        assert!(screen_y >= 0 && screen_y + constrained.size.h <= 1080);
+    }
+
+    /// A submenu with plenty of room on the right keeps its requested right-hand placement.
+    #[test]
+    fn submenu_with_room_keeps_requested_side() {
+        let display = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let target = popup_constraint_target(display, (100, 100).into(), (200, 48).into());
+        let pos = submenu_positioner(
+            Rectangle::new((0, 100).into(), (240, 32).into()),
+            (220, 300),
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY,
+        );
+        assert_eq!(
+            pos.get_unconstrained_geometry(target),
+            Rectangle::new((240, 100).into(), (220, 300).into())
+        );
+    }
+
+    /// Differently sized side-by-side outputs constrain a popup to the output holding its anchor
+    /// rather than a merged bounding box that includes an off-screen void below the shorter display.
+    #[test]
+    fn staggered_outputs_constrain_to_anchor_output_without_dead_zone() {
+        let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::new((1920, 0).into(), (1280, 720).into());
+        let window_geo = Rectangle::new((1600, 0).into(), (1500, 720).into());
+        let anchor_point: Point<i32, Logical> = (2900, 600).into();
+
+        let bounds =
+            select_popup_output_bounds(&[left, right], anchor_point, window_geo, Some(left))
+                .expect("should pick the right output");
+        assert_eq!(bounds, right);
+
+        let target = popup_constraint_target(bounds, window_geo.loc, (1200, 480).into());
+        let pos = submenu_positioner(
+            Rectangle::new((0, 100).into(), (280, 32).into()),
+            (240, 300),
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY,
+        );
+        let constrained = pos.get_unconstrained_geometry(target);
+        let screen_y = window_geo.loc.y + 480 + constrained.loc.y;
+        assert!(
+            screen_y >= 0 && screen_y + constrained.size.h <= 720,
+            "popup stays inside the 720px-tall right output instead of extending into the void"
+        );
+    }
+
+    /// A window contained strictly on the left output keeps its popups on that output even when an
+    /// anchor sits flush on the seam between two side-by-side displays.
+    #[test]
+    fn adjacent_output_does_not_leak_popup_from_single_output_window() {
+        let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let window_geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        // Zero-width anchor flush at x = 1920 falls inside right.contains(), but window_geo only
+        // overlaps left.
+        let bounds =
+            select_popup_output_bounds(&[left, right], (1920, 200).into(), window_geo, Some(left))
+                .expect("should pick the window's output");
+        assert_eq!(bounds, left);
+    }
+
+    /// A window spanning two outputs constrains each popup to whichever output holds its anchor.
+    #[test]
+    fn spanning_window_picks_output_containing_popup_anchor() {
+        let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let window_geo = Rectangle::new((960, 100).into(), (1920, 800).into());
+
+        assert_eq!(
+            select_popup_output_bounds(&[left, right], (1200, 300).into(), window_geo, Some(left)),
+            Some(left)
+        );
+        assert_eq!(
+            select_popup_output_bounds(&[left, right], (2400, 300).into(), window_geo, Some(left)),
+            Some(right)
+        );
+    }
+
+    /// A popup anchored to a layer surface on a non-primary output cancels the output origin and
+    /// flips inside that output's bounds.
+    #[test]
+    fn layer_surface_popup_on_non_primary_output_stays_within_its_output() {
+        let output_geo = Rectangle::new((1920, 0).into(), (1280, 800).into());
+        let layer_geo = Rectangle::new((0, 0).into(), (1280, 32).into());
+        let root_loc = output_geo.loc + layer_geo.loc;
+        let target = popup_constraint_target(output_geo, root_loc, (0, 0).into());
+
+        let pos = PositionerState {
+            rect_size: (260, 200).into(),
+            anchor_rect: Rectangle::new((1200, 0).into(), (80, 32).into()),
+            anchor_edges: Anchor::BottomLeft,
+            gravity: Gravity::BottomRight,
+            constraint_adjustment: ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideX,
+            offset: (0, 0).into(),
+            reactive: false,
+            parent_size: None,
+            parent_configure: None,
+        };
+        let constrained = pos.get_unconstrained_geometry(target);
+        let screen_x = root_loc.x + constrained.loc.x;
+        assert!(screen_x >= 1920 && screen_x + constrained.size.w <= 3200);
+    }
+
+    /// A deeply nested submenu opening leftward near the left display edge flips back right, and
+    /// a tall menu near the bottom flips or resizes to stay inside the display height.
+    #[test]
+    fn deep_submenu_flips_back_right_at_left_edge_and_resizes_vertically() {
+        let display = Rectangle::new((0, 0).into(), (800, 600).into());
+        let target = popup_constraint_target(display, (0, 0).into(), (120, 420).into());
+        let pos = PositionerState {
+            rect_size: (220, 500).into(),
+            anchor_rect: Rectangle::new((0, 0).into(), (180, 32).into()),
+            anchor_edges: Anchor::TopLeft,
+            gravity: Gravity::BottomLeft,
+            constraint_adjustment: ConstraintAdjustment::FlipX
+                | ConstraintAdjustment::SlideY
+                | ConstraintAdjustment::ResizeY,
+            offset: (0, 0).into(),
+            reactive: false,
+            parent_size: None,
+            parent_configure: None,
+        };
+        let constrained = pos.get_unconstrained_geometry(target);
+        let screen_x = 120 + constrained.loc.x;
+        let screen_y = 420 + constrained.loc.y;
+        assert!(screen_x >= 0 && screen_x + constrained.size.w <= 800);
+        assert!(screen_y >= 0 && screen_y + constrained.size.h <= 600);
     }
 }
