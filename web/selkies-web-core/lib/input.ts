@@ -6057,6 +6057,11 @@ export class Input {
      * Pointer lock change: reports it to the server (`p`,
      * `SET_NATIVE_CURSOR_RENDERING`), resets the relative carry, and swaps the
      * page-drawn cursor for the server-composited one: hidden while locked.
+     * Held keys stay held either way: the page keeps the keyboard across a
+     * lock change and hears every keyup, so a key held through a locked drag
+     * (W while the camera turns) is still down once the lock ends. A key
+     * whose keyup is lost is the heartbeat's to release, and a fullscreen
+     * transition releases its own (`_onFullscreenChange`).
      */
     _pointerLock(): void {
         this._relCarryX = 0;
@@ -6068,7 +6073,6 @@ export class Input {
         } else {
             this.send("p,0");
             this.send("SET_NATIVE_CURSOR_RENDERING,0");
-            this.resetKeyboard();
             this.cursorDiv.style.visibility = 'visible';
         }
     }
