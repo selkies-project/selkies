@@ -64,8 +64,11 @@ const WL_RESET_WAIT: Duration = Duration::from_secs(5);
 const WL_KEYMAP_RETRY: Duration = Duration::from_secs(5);
 /// How long a compositor without the virtual-keyboard protocol is left unprobed.
 const WL_TYPER_RETRY: Duration = Duration::from_secs(30);
-/// How long the app-compositor auto-detect's negative result stands.
-const APP_WL_NEGCACHE_TTL: Duration = Duration::from_secs(2);
+/// Initial negative-cache TTL for app-compositor auto-detect: short while a nested compositor
+/// may still be starting beside the capture socket, doubling to [`APP_WL_NEGCACHE_MAX`].
+const APP_WL_NEGCACHE_INITIAL: Duration = Duration::from_millis(100);
+/// Steady-state ceiling for the app-compositor auto-detect negative cache.
+const APP_WL_NEGCACHE_MAX: Duration = Duration::from_secs(2);
 /// How long a key's text batch waits for the next key before it types.
 const WL_TEXT_FLUSH_AFTER: Duration = Duration::from_millis(50);
 /// How long after a failed attempt the input X connection is tried again.
@@ -210,6 +213,7 @@ pub(crate) struct State {
     pub app_wl_cached: Option<String>,
     pub app_wl_negcache: Option<String>,
     pub app_wl_negcache_at: Option<Instant>,
+    pub app_wl_negcache_ttl: Duration,
     pub app_wl_is_separate: bool,
     pub system_dpi: f64,
     pub cursor_size_cap: u32,
@@ -268,6 +272,7 @@ impl State {
             app_wl_cached: None,
             app_wl_negcache: None,
             app_wl_negcache_at: None,
+            app_wl_negcache_ttl: APP_WL_NEGCACHE_INITIAL,
             app_wl_is_separate: false,
             system_dpi: 96.0,
             cursor_size_cap: max_cursor,
@@ -1534,22 +1539,29 @@ impl Dispatcher {
     /// `XDG_RUNTIME_DIR` besides the capture compositor's (a numbered `wayland-<N>` over a
     /// differently named relay); else the capture socket. With no capture socket known there is
     /// nothing to tell a nested compositor from, so nothing is detected. A distinct result is cached
-    /// permanently; the capture fallback is negative-cached with a short TTL, so a nested
-    /// compositor that appears after startup is still picked up within a couple of seconds
-    /// without relisting per call.
+    /// permanently; the capture fallback is negative-cached on a short backoff starting at
+    /// `APP_WL_NEGCACHE_INITIAL` (100 ms) and doubling to `APP_WL_NEGCACHE_MAX` (2 s), so a nested
+    /// compositor that starts right after the capture socket is picked up quickly without relisting
+    /// per call once a plain session has settled.
     pub fn app_wayland_display(&self) -> String {
-        {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        self.app_wayland_display_in(&runtime)
+    }
+
+    /// [`Self::app_wayland_display`] scanning `runtime` when auto-detecting a nested compositor.
+    pub(crate) fn app_wayland_display_in(&self, runtime: &str) -> String {
+        let prev_negcache_at = {
             let st = self.state.lock();
             if let Some(cached) = &st.app_wl_cached {
                 return cached.clone();
             }
             if let (Some(neg), Some(at)) = (&st.app_wl_negcache, st.app_wl_negcache_at)
-                && at.elapsed() < APP_WL_NEGCACHE_TTL
+                && at.elapsed() < st.app_wl_negcache_ttl
             {
                 return neg.clone();
             }
-        }
-        self.state.lock().app_wl_negcache_at = Some(Instant::now());
+            st.app_wl_negcache_at
+        };
         let capture = self.wayland_display_name();
         let override_ = self.cfg.app_wayland_display.trim();
         if !override_.is_empty() {
@@ -1558,13 +1570,30 @@ impl Dispatcher {
         if capture.is_empty() {
             return capture;
         }
-        let resolved = detect_app_compositor(&capture);
+        let resolved = detect_app_compositor_in(runtime, &capture);
         if let Some(resolved) = resolved
             && resolved != capture
         {
             return self.adopt_app_wl_display(&resolved, &capture, "auto-detected");
         }
-        self.state.lock().app_wl_negcache = Some(capture.clone());
+        let mut st = self.state.lock();
+        if let Some(cached) = &st.app_wl_cached {
+            return cached.clone();
+        }
+        // Only advance the backoff once per expired probe window so concurrent callers do not
+        // double the TTL multiple times for the same miss.
+        if st.app_wl_negcache_at == prev_negcache_at {
+            let next_ttl = if st.app_wl_negcache.is_some() {
+                st.app_wl_negcache_ttl
+                    .saturating_mul(2)
+                    .min(APP_WL_NEGCACHE_MAX)
+            } else {
+                APP_WL_NEGCACHE_INITIAL
+            };
+            st.app_wl_negcache = Some(capture.clone());
+            st.app_wl_negcache_at = Some(Instant::now());
+            st.app_wl_negcache_ttl = next_ttl;
+        }
         capture
     }
 
@@ -1575,8 +1604,13 @@ impl Dispatcher {
         let separate = resolved != capture;
         {
             let mut st = self.state.lock();
+            if st.app_wl_cached.as_deref() == Some(resolved) {
+                return resolved.to_string();
+            }
             st.app_wl_cached = Some(resolved.to_string());
             st.app_wl_negcache = None;
+            st.app_wl_negcache_at = None;
+            st.app_wl_negcache_ttl = APP_WL_NEGCACHE_INITIAL;
             st.app_wl_is_separate = separate;
         }
         if separate {
@@ -1585,6 +1619,7 @@ impl Dispatcher {
                 seat.set_app_wayland_display(resolved.to_string());
             }
             self.host.app_compositor_adopted(resolved);
+            self.clipboard().notify_app_compositor();
             if let Some(me) = self.me.upgrade()
                 && tokio::runtime::Handle::try_current().is_ok()
             {
@@ -1603,6 +1638,7 @@ impl Dispatcher {
             st.app_wl_is_separate = false;
             st.app_wl_negcache = None;
             st.app_wl_negcache_at = None;
+            st.app_wl_negcache_ttl = APP_WL_NEGCACHE_INITIAL;
             cached
         };
         if let (Some(cached), Some(seat)) = (cached, &self.seat) {
@@ -2345,6 +2381,15 @@ impl Session for Dispatcher {
         if wl_socket_live(&path) {
             return false;
         }
+        // An explicitly configured socket cannot auto-detect to anything else: tear down any
+        // dead watch so the clipboard monitor retries arming it, without repeatedly dropping and
+        // re-adopting the same configured display.
+        if !self.cfg.app_wayland_display.trim().is_empty() {
+            if let Some(seat) = &self.seat {
+                seat.clipboard_unwatch_app(display.to_string());
+            }
+            return true;
+        }
         info!(target: "input", "Wayland app compositor '{display}' no longer answers; re-detecting.");
         self.invalidate_app_wl_display();
         true
@@ -2375,16 +2420,8 @@ fn parse_layout_hint(hint: &str) -> Option<(String, String)> {
     Some((layout.trim().to_string(), variant.trim().to_string()))
 }
 
-/// The other live `wayland-*` socket in `XDG_RUNTIME_DIR` beside the capture compositor's.
-fn detect_app_compositor(capture: &str) -> Option<String> {
-    let runtime = std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|r| !r.is_empty())?;
-    detect_app_compositor_in(&runtime, capture)
-}
-
-/// `detect_app_compositor` over the runtime directory given; `None` where it is not an absolute
-/// path free of `..`.
+/// `detect_app_compositor_in` scans the runtime directory given for the other live `wayland-*`
+/// socket besides `capture`; `None` where it is not an absolute path free of `..`.
 pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<String> {
     let cap_base = std::path::Path::new(capture)
         .file_name()

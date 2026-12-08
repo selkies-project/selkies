@@ -185,6 +185,9 @@ pub trait ClipboardSink: Send + Sync {
     /// Type `text` by pasting it through the session clipboard, the chord riding `keys`; true
     /// once the chord is sent.
     async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> bool;
+    /// Wake the clipboard monitor when a separate app compositor is adopted so it arms its
+    /// selection watch without waiting out the current tick.
+    fn notify_app_compositor(&self) {}
 }
 
 #[async_trait]
@@ -200,6 +203,10 @@ impl ClipboardSink for Arc<Clipboard> {
 
     async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> bool {
         self.inject_text_via_clipboard(text, keys).await
+    }
+
+    fn notify_app_compositor(&self) {
+        Clipboard::notify_app_compositor(self);
     }
 }
 

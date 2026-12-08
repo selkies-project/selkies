@@ -20,8 +20,9 @@
 //! keeps the sink across capture stops and starts, and every registration stages a fresh read
 //! of the whole current selection, which is delivered but is not a copy anyone made. The
 //! data-control watch is armed inside the loop, so a nested session appearing after startup,
-//! or restarting on a new socket, is picked up, and an X11 desktop's Xwayland is watched from
-//! the moment the server answers. A selection that goes empty, or unreadable, after a secret
+//! or restarting on a new socket, is picked up on a short backoff (and woken immediately when
+//! input adopts it) rather than waiting out a full tick, and an X11 desktop's Xwayland is watched
+//! from the moment the server answers. A selection that goes empty, or unreadable, after a secret
 //! was broadcast is broadcast as an empty secret, so the clients take the secret back as the
 //! session's clipboard lets it go.
 
@@ -35,10 +36,18 @@ use super::{Clipboard, Delivery, Entry, Payload, X11Monitor, native_payload};
 
 /// A tick of the loop: the longest any rung waits for an event before it looks around.
 const TICK: Duration = Duration::from_secs(2);
+/// Initial wait on Wayland while a nested app compositor may still be starting or before its
+/// data-control watch has armed; doubles on each pass up to [`TICK`].
+const APP_WATCH_RETRY_INITIAL: Duration = Duration::from_millis(100);
 /// Re-reads the monitor gives one selection-change edge whose read came back empty, before
 /// treating the selection as genuinely empty.
 const REREAD_ATTEMPTS: u32 = 2;
 const REREAD_DELAY: Duration = Duration::from_millis(250);
+
+/// Double `wait` up to [`TICK`].
+fn next_backoff(wait: Duration) -> Duration {
+    wait.saturating_mul(2).min(TICK)
+}
 
 /// What a pass found: whether the selection changed, whether an edge (not a poll) said so,
 /// and the compositor delivery when that is what fired.
@@ -130,10 +139,10 @@ impl Clipboard {
 
     /// Selection-change signals from the app compositor over the data-control client; the
     /// signal queue, or None when no watch could be armed, in which case the loop polls that
-    /// compositor and retries the arm each tick. The watch itself only reports a failed
-    /// handshake on its own thread, so the same handshake is made here first: a compositor
-    /// that offers neither `ext-` nor `zwlr-data-control` is known at arm time instead of
-    /// leaving a watch that never fires. Each failure is logged once.
+    /// compositor and retries the arm on a short backoff up to a tick. The watch itself only
+    /// reports a failed handshake on its own thread, so the same handshake is made here first: a
+    /// compositor that offers neither `ext-` nor `zwlr-data-control` is known at arm time instead
+    /// of leaving a watch that never fires. Each failure is logged once.
     pub(super) async fn arm_app_compositor_watch(&self) -> Option<Arc<Delivery<Vec<String>>>> {
         let comp = self.compositor.clone()?;
         let display = self.session.app_display();
@@ -181,15 +190,16 @@ impl Clipboard {
     async fn wait_x11_or_compositor(
         x11: &X11Monitor,
         queue: &Delivery<Vec<Entry>>,
+        timeout: Duration,
     ) -> (bool, Option<Vec<Entry>>) {
         tokio::select! {
-            raised = x11.changed().wait(TICK) => {
+            raised = x11.changed().wait(timeout) => {
                 if raised {
                     x11.changed().take();
                 }
                 (raised, None)
             }
-            item = queue.recv(TICK) => match item {
+            item = queue.recv(timeout) => match item {
                 Some(entries) => (true, Some(entries)),
                 None => (false, None),
             },
@@ -235,6 +245,10 @@ impl Clipboard {
         // arm is not a copy anyone made.
         let mut wl_native_armed = wl_native_queue.is_some();
         let mut app_watch: Option<(Arc<Delivery<Vec<String>>>, String)> = None;
+        let mut last_separate_display: Option<String> = None;
+        let mut was_separate = false;
+        let mut discover_wait = APP_WATCH_RETRY_INITIAL;
+        let mut app_watch_wait = APP_WATCH_RETRY_INITIAL;
         let mut first_pass = true;
         let mut had_consumers = false;
         let mut reread_pending = 0u32;
@@ -242,6 +256,7 @@ impl Clipboard {
         while self.running.load(Ordering::Relaxed) {
             let separate = wayland && self.has_separate_app_compositor();
             if separate {
+                discover_wait = APP_WATCH_RETRY_INITIAL;
                 if let Some(monitor) = x11.take() {
                     // A nested session compositor appeared: its XWM bridges its own Xwayland,
                     // so the app-compositor watch takes over.
@@ -249,18 +264,33 @@ impl Clipboard {
                     *self.x11.monitor.lock() = None;
                 }
                 let display = self.session.app_display();
-                if app_watch.as_ref().is_none_or(|(_, d)| *d != display)
+                if last_separate_display.as_deref() != Some(display.as_str()) {
+                    app_watch = None;
+                    app_watch_wait = APP_WATCH_RETRY_INITIAL;
+                    last_separate_display = Some(display.clone());
+                }
+                if app_watch.is_none()
                     && let Some(queue) = self.arm_app_compositor_watch().await
                 {
                     app_watch = Some((queue, display));
+                    app_watch_wait = APP_WATCH_RETRY_INITIAL;
                 }
-            } else if wayland && wl_native_queue.is_none() {
-                // Direct mode reached only now (a nested compositor died or never appeared):
-                // arm the compositor sink late.
-                wl_native_queue = self.arm_wayland_native();
-                wl_native_armed = wl_native_queue.is_some();
+            } else if wayland {
+                if was_separate || app_watch.is_some() {
+                    app_watch = None;
+                    last_separate_display = None;
+                    discover_wait = APP_WATCH_RETRY_INITIAL;
+                    app_watch_wait = APP_WATCH_RETRY_INITIAL;
+                }
+                if wl_native_queue.is_none() {
+                    // Direct mode reached only now (a nested compositor died or never appeared):
+                    // arm the compositor sink late.
+                    wl_native_queue = self.arm_wayland_native();
+                    wl_native_armed = wl_native_queue.is_some();
+                }
             }
-            if wayland && x11.is_none() {
+            was_separate = separate;
+            if wayland && !separate && x11.is_none() {
                 x11 = self.ensure_x11_monitor().await;
             }
             let pass = if first_pass {
@@ -304,11 +334,42 @@ impl Clipboard {
                         }
                     }
                 } else if let Some(queue) = &wl_native_queue {
-                    let (changed, native) = Self::wait_x11_or_compositor(&monitor, queue).await;
-                    Pass {
-                        changed,
-                        from_edge: changed && native.is_none(),
-                        native,
+                    tokio::select! {
+                        (changed, native) = Self::wait_x11_or_compositor(&monitor, queue, discover_wait) => {
+                            if !changed {
+                                discover_wait = next_backoff(discover_wait);
+                            }
+                            Pass {
+                                changed,
+                                from_edge: changed && native.is_none(),
+                                native,
+                            }
+                        }
+                        _ = self.app_compositor_notify.notified() => Pass {
+                            changed: false,
+                            from_edge: false,
+                            native: None,
+                        },
+                    }
+                } else if wayland {
+                    tokio::select! {
+                        changed = monitor.changed().wait(discover_wait) => {
+                            if changed {
+                                monitor.changed().take();
+                            } else {
+                                discover_wait = next_backoff(discover_wait);
+                            }
+                            Pass {
+                                changed,
+                                from_edge: changed,
+                                native: None,
+                            }
+                        }
+                        _ = self.app_compositor_notify.notified() => Pass {
+                            changed: false,
+                            from_edge: false,
+                            native: None,
+                        },
                     }
                 } else {
                     let changed = monitor.changed().wait(TICK).await;
@@ -324,13 +385,23 @@ impl Clipboard {
             } else if let Some(queue) = wl_native_queue.as_ref().filter(|_| !separate) {
                 // Not re-armed on idle: re-registering would stage a full selection read
                 // every tick.
-                match queue.recv(TICK).await {
-                    Some(entries) => Pass {
-                        changed: true,
-                        from_edge: false,
-                        native: Some(entries),
+                tokio::select! {
+                    item = queue.recv(discover_wait) => match item {
+                        Some(entries) => Pass {
+                            changed: true,
+                            from_edge: false,
+                            native: Some(entries),
+                        },
+                        None => {
+                            discover_wait = next_backoff(discover_wait);
+                            Pass {
+                                changed: false,
+                                from_edge: false,
+                                native: None,
+                            }
+                        }
                     },
-                    None => Pass {
+                    _ = self.app_compositor_notify.notified() => Pass {
                         changed: false,
                         from_edge: false,
                         native: None,
@@ -351,6 +422,8 @@ impl Clipboard {
                             || self.session.app_display() != *display
                         {
                             app_watch = None;
+                            app_watch_wait = APP_WATCH_RETRY_INITIAL;
+                            discover_wait = APP_WATCH_RETRY_INITIAL;
                         }
                         Pass {
                             changed: false,
@@ -360,9 +433,11 @@ impl Clipboard {
                     }
                 }
             } else if separate {
-                // Poll rung (no data-control watch); the arm above is retried every tick and
-                // takes over the moment one holds.
-                tokio::time::sleep(TICK).await;
+                // Poll rung (no data-control watch yet); retries arming on a short backoff while
+                // the nested compositor comes up, then settles to a tick if it lacks data-control.
+                let wait = app_watch_wait;
+                app_watch_wait = next_backoff(app_watch_wait);
+                tokio::time::sleep(wait).await;
                 Pass {
                     changed: true,
                     from_edge: false,
@@ -370,7 +445,13 @@ impl Clipboard {
                 }
             } else if wayland {
                 // Neither watch armed yet (compositor briefly absent).
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                let wait = discover_wait.min(Duration::from_millis(500));
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {
+                        discover_wait = next_backoff(discover_wait);
+                    }
+                    _ = self.app_compositor_notify.notified() => {}
+                }
                 Pass {
                     changed: false,
                     from_edge: false,

@@ -2292,6 +2292,127 @@ fn which_socket_input_and_clipboard_are_aimed_at() {
 }
 
 #[tokio::test]
+async fn a_nested_compositor_appearing_after_startup_is_adopted_within_backoff() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct NotifySink(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl super::ClipboardSink for NotifySink {
+        async fn handle(&self, _conn: ConnId, _msg: &str) {}
+        async fn paste_hold(&self, _keysym: u32) {}
+        async fn paste_text(&self, _text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> bool {
+            false
+        }
+        fn notify_app_compositor(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (runtime, mut listeners) = live_sockets(&["wayland-1"]);
+    let seat = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let cfg = InputConfig {
+        is_wayland: true,
+        wayland_socket: Some("wayland-1".into()),
+        ..Default::default()
+    };
+    let (h, rec) = dispatcher(cfg, Some(seat as Arc<dyn WaylandSeat>));
+    let notified = Arc::new(AtomicUsize::new(0));
+    h.set_clipboard(Arc::new(NotifySink(notified.clone())));
+
+    assert_eq!(h.app_wayland_display_in(&runtime.text()), "wayland-1");
+    assert_eq!(
+        h.state.lock().app_wl_negcache_ttl,
+        Duration::from_millis(100)
+    );
+
+    // A nested compositor starts right after the first probe.
+    listeners.push(
+        std::os::unix::net::UnixListener::bind(runtime.path("wayland-0")).expect("bind nested"),
+    );
+    {
+        let mut st = h.state.lock();
+        st.app_wl_negcache_at = Some(Instant::now());
+        st.app_wl_negcache_ttl = Duration::from_secs(10);
+    }
+    assert_eq!(
+        h.app_wayland_display_in(&runtime.text()),
+        "wayland-1",
+        "an active negative cache shields back-to-back calls"
+    );
+    {
+        let mut st = h.state.lock();
+        st.app_wl_negcache_ttl = Duration::from_millis(100);
+        st.app_wl_negcache_at = Some(Instant::now());
+    }
+
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    assert_eq!(
+        h.app_wayland_display_in(&runtime.text()),
+        "wayland-0",
+        "the nested compositor is adopted after the initial 100 ms backoff, not 2 s later"
+    );
+    assert!(h.has_separate_app_compositor());
+    assert_eq!(
+        notified.load(Ordering::Relaxed),
+        1,
+        "adopting the nested compositor wakes the clipboard monitor"
+    );
+    assert!(
+        rec.calls().contains(&"adopted wayland-0".to_string()),
+        "the transport hears: {:?}",
+        rec.calls()
+    );
+
+    // Repeated misses on a plain session double the negative cache up to 2 s.
+    let (plain, _plain_listeners) = live_sockets(&["wayland-1"]);
+    let seat2 = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let (h2, _) = dispatcher(
+        InputConfig {
+            is_wayland: true,
+            wayland_socket: Some("wayland-1".into()),
+            ..Default::default()
+        },
+        Some(seat2 as Arc<dyn WaylandSeat>),
+    );
+    let expected = [100, 200, 400, 800, 1600, 2000, 2000];
+    for want_ms in expected {
+        h2.state.lock().app_wl_negcache_at = None;
+        assert_eq!(h2.app_wayland_display_in(&plain.text()), "wayland-1");
+        assert_eq!(
+            h2.state.lock().app_wl_negcache_ttl,
+            Duration::from_millis(want_ms)
+        );
+    }
+
+    // An explicitly configured display that is not live yet reports dead to the clipboard
+    // monitor without dropping and repeatedly re-adopting the cached configuration.
+    let seat3 = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let (h3, rec3) = dispatcher(
+        InputConfig {
+            is_wayland: true,
+            app_wayland_display: plain.path("missing-wayland-0").display().to_string(),
+            wayland_socket: Some("wayland-1".into()),
+            ..Default::default()
+        },
+        Some(seat3 as Arc<dyn WaylandSeat>),
+    );
+    let configured = h3.app_wayland_display_in(&plain.text());
+    assert!(crate::clipboard::Session::invalidate_app_display_if_dead(
+        &*h3,
+        &configured
+    ));
+    assert_eq!(h3.app_wayland_display_in(&plain.text()), configured);
+    assert_eq!(
+        rec3.calls()
+            .iter()
+            .filter(|c| c.starts_with("adopted "))
+            .count(),
+        1,
+        "explicitly configured display is adopted once, not re-adopted on every dead check"
+    );
+    drop(listeners);
+}
+
+#[tokio::test]
 async fn the_configured_socket_wins_and_the_session_hears() {
     let seat = Arc::new(FakeSeat::new(&keymap_text("us")));
     let cfg = InputConfig {
