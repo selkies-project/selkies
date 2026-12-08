@@ -5,20 +5,24 @@ Subject: [PATCH] Copy large changes whole and changed luma with the SIMD copy
 
 The changed-macroblock copy took a frame that mostly changed through the C copies, at 0.62 ms
 for 2496x1536 of 2560x1600 where the whole-frame SIMD copy takes 0.36: a frame where more than
-half the macroblocks changed copies whole again. A luma run is widened to even macroblocks,
-which copies current pixels since the source holds the whole picture, and taken by the SIMD
-copy at the 32-byte alignment it stores at; the chroma interleave keeps the C copy, the SIMD
+half the macroblocks changed copies whole again. A luma run is widened to whole 64-byte spans
+(four 8-bit macroblocks, two at high bit depth), which copies current pixels since the source
+holds the whole picture, and taken by the SIMD copy: the AVX-512 one stores aligned 64-byte
+vectors, a run's last one whole, so a narrower span faults where it starts 32 bytes into a
+vector and zeroes the pixels past its end. The chroma interleave keeps the C copy, the SIMD
 one coming out different on a run.
 
-Every stream checked before comes out bit for bit the same. Alternating runs at 2560x1600: a
-frame changed but for a 32-pixel margin took a median 7.74 ms with the fallback against 8.01
-without, and a 256x256 change 2.86 against 2.83.
+Every stream checked before comes out bit for bit the same, and a run of any start, width and
+right edge codes the same bits with and without AVX-512, 4:2:0 and 4:4:4, 8-bit and 10-bit.
+Alternating runs at 2560x1600, with runs widened to even macroblocks: a frame changed but for a
+32-pixel margin took a median 7.74 ms with the fallback against 8.01 without, and a 256x256
+change 2.86 against 2.83.
 ---
- common/frame.c | 17 +++++++++++++----
- 1 file changed, 13 insertions(+), 4 deletions(-)
+ common/frame.c | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
 
 diff --git a/common/frame.c b/common/frame.c
-index 6014e2d..ea893c8 100644
+index 6014e2d..4216610 100644
 --- a/common/frame.c
 +++ b/common/frame.c
 @@ -395,6 +395,12 @@ static int frame_copy_changed( x264_t *h, x264_frame_t *dst, x264_picture_t *src
@@ -34,18 +38,21 @@ index 6014e2d..ea893c8 100644
  
      uint8_t *pix[3];
      int stride[3];
-@@ -411,14 +417,17 @@ static int frame_copy_changed( x264_t *h, x264_frame_t *dst, x264_picture_t *src
+@@ -411,14 +417,20 @@ static int frame_copy_changed( x264_t *h, x264_frame_t *dst, x264_picture_t *src
                  x++;
                  continue;
              }
 -            int x0 = x;
-+            /* The source holds the whole current picture, so a run widened to even macroblocks
-+             * copies current pixels: the 32-byte alignment the SIMD luma copy stores at. The
-+             * chroma interleave takes the C copy, the SIMD one coming out different on a run. */
-+            int x0 = x & ~1;
++            /* The source holds the whole current picture, so a run widened to whole 64-byte
++             * spans copies current pixels. The AVX-512 copy stores aligned 64-byte vectors, its
++             * last one whole: a narrower span would fault on a 32-byte start or zero the pixels
++             * past its end. The chroma interleave takes the C copy, the SIMD one coming out
++             * different on a run. */
++            const int span = 64 / (16*SIZEOF_PIXEL);
++            int x0 = x & ~(span - 1);
              while( x < mb_w && (changed[x + y*mb_w] > held) )
                  x++;
-+            x = X264_MIN( (x + 1) & ~1, mb_w );
++            x = X264_MIN( (x + span - 1) & ~(span - 1), mb_w );
              int cols = X264_MIN( 16*(x - x0), h->param.i_width - 16*x0 );
              if( cols <= 0 || rows <= 0 )
                  continue;
@@ -55,7 +62,7 @@ index 6014e2d..ea893c8 100644
                                (pixel*)pix[0] + 16*x0 + 16*y*(stride[0]/SIZEOF_PIXEL), stride[0]/SIZEOF_PIXEL, cols, rows );
              if( planar420 )
                  x264_plane_copy_interleave_c( dst->plane[1] + 16*x0 + 8*y*dst->i_stride[1], dst->i_stride[1],
-@@ -427,7 +436,7 @@ static int frame_copy_changed( x264_t *h, x264_frame_t *dst, x264_picture_t *src
+@@ -427,7 +439,7 @@ static int frame_copy_changed( x264_t *h, x264_frame_t *dst, x264_picture_t *src
                                               (cols+1)>>1, (rows+1)>>1 );
              else
                  for( int p = 1; p < 3; p++ )
