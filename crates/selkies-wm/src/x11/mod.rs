@@ -796,8 +796,11 @@ impl Manager {
         let protocols = props.protocols(window);
         let take_focus = protocols.contains(&self.atoms.WM_TAKE_FOCUS);
         let (mut info, focus_via_protocol) = props.window_info(window, id, rect, parent, output, take_focus);
-        info.hints = self.logical_hints(info.hints);
+        let native_hints = info.hints;
+        info.hints = self.logical_hints(native_hints);
         if let Some(client) = self.clients.get_mut(&window) {
+            self.engine
+                .x11_size_hints(id, native_hints, self.scale, client.frame.client);
             client.protocols = protocols;
         }
         self.engine.set_x11_focus_via_protocol(id, focus_via_protocol);
@@ -812,11 +815,8 @@ impl Manager {
         if scale == self.scale {
             return;
         }
-        let pixel_rects: Vec<(Window, Rect)> = self
-            .clients
-            .iter()
-            .map(|(w, c)| (*w, self.to_pixels(c.rect)))
-            .collect();
+        let pixel_rects: Vec<(Window, Rect)> =
+            self.clients.iter().map(|(w, c)| (*w, c.frame.client)).collect();
         log::info!(target: "wm", "scale {scale} from Xft.dpi; the frames follow");
         self.scale = scale;
         self.cursor_cache.clear();
@@ -1346,7 +1346,8 @@ impl Manager {
         let protocols = props.protocols(window);
         let take_focus = protocols.contains(&self.atoms.WM_TAKE_FOCUS);
         let (mut info, focus_via_protocol) = props.window_info(window, id, rect, parent, output, take_focus);
-        info.hints = self.logical_hints(info.hints);
+        let native_hints = info.hints;
+        info.hints = self.logical_hints(native_hints);
         let strut = props.strut(window);
         let background = self.conn.setup().roots[self.screen].black_pixel;
         // Shape detection compares against the client's current pixel size before its first resize.
@@ -1391,7 +1392,13 @@ impl Manager {
             self.publish_outputs();
         }
         log::debug!(target: "wm", "window {id} ({}) managed: {}x{} at {},{}", info.app_id, rect.w, rect.h, rect.x, rect.y);
-        self.dispatch(Event::Added(info));
+        // The first configure must still see the exact pixel rectangle the client supplied.
+        let mut commands = Vec::new();
+        self.engine.handle(Event::Added(info), &mut commands);
+        self.engine.x11_size_hints(id, native_hints, self.scale, pixels);
+        for command in commands {
+            self.apply(command);
+        }
         self.engine.set_x11_focus_via_protocol(id, focus_via_protocol);
         self.publish_icon_geometry(window, id);
         let rect = self.clients.get(&window).map(|c| c.rect).unwrap_or(rect);
@@ -1752,7 +1759,10 @@ impl Manager {
         };
         client.rect = rect;
         let scale = self.scale;
-        let pixels = Rect::new(rect.x * scale, rect.y * scale, rect.w * scale, rect.h * scale);
+        let pixels = self
+            .engine
+            .x11_place_pixels(client.id, rect)
+            .unwrap_or_else(|| Rect::new(rect.x * scale, rect.y * scale, rect.w * scale, rect.h * scale));
         let extents = Extents {
             top: client.extents.top * scale,
             left: client.extents.left * scale,
