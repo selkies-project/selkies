@@ -36,7 +36,9 @@ const rules = {
 
 // typescript-eslint parses through the TypeScript 6 JS API, which the
 // `typescript` package here is (the @typescript/typescript6 shim); `tsc` is
-// the native TypeScript 7 compiler from @typescript/native. See package.json.
+// the native TypeScript 7 compiler from `@selkies/tsc` (the alias must sort
+// before `@typescript/old` so `node_modules/.bin/tsc` stays on TypeScript 7).
+// See package.json.
 const tsRules = {
   ...jsRecommended,
   ...tsRecommended,
