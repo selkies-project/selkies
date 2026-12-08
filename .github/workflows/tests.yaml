@@ -40,6 +40,10 @@ on:
         description: JSON list of the shards to deal the selected suites into, e.g. "[1]" for one job
         type: string
         default: '[1, 2, 3]'
+    secrets:
+      CODECOV_TOKEN:
+        description: Uploads coverage, test results and bundle statistics to Codecov; a run without it uploads tokenless where Codecov allows that (a fork's) and skips the rest
+        required: false
   schedule:
     # Nightly full browser matrix
     - cron: "0 4 * * *"
@@ -107,6 +111,14 @@ jobs:
       # The driver fails the run on a suite that skips as a whole
       - name: Run the unit tier
         run: cargo xtask suites --tier unit --junit unit-report.xml
+      - name: Upload the unit results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          files: unit-report.xml
+          flags: unit
 
   # The Python the tree ships outside the wheel, the devcontainer's wheel
   # selector, holds to the oldest interpreter ruff.toml targets and runs on the
@@ -203,6 +215,8 @@ jobs:
         env:
           # For the controller database's lookups (gendb.ts)
           GH_TOKEN: ${{ github.token }}
+          # The builds' vite configs upload their bundle statistics when it is set
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         run: ./scripts/ci/build-web.sh
       - name: Install the server's toolchain and libraries
         run: scripts/ci/server-build-deps.sh
@@ -226,6 +240,23 @@ jobs:
         run: cargo test --locked --workspace
       - name: cargo test (vendored rtc crates)
         run: scripts/ci/test-vendored.sh
+      # The same tests again under instrumentation, which the plain run above
+      # gates; coverage never fails the run
+      - name: Coverage
+        id: coverage
+        if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+        continue-on-error: true
+        run: |
+          rustup component add llvm-tools
+          scripts/ci/retry.sh 5 60 cargo install --locked cargo-llvm-cov --version 0.9.4
+          cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
+      - name: Upload the coverage to Codecov
+        if: ${{ steps.coverage.outcome == 'success' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
+          flags: rust
       # The virtual webcam below the transports (crates/selkies/tests/webcam_device.rs): read
       # through the interposer by its probe, ffmpeg and v4l2-ctl, and from the camera's PipeWire
       # node, which a session daemon with its session manager links; every check has to run
@@ -688,6 +719,14 @@ jobs:
           args=(--tier "${TIERS}" --shard "${SHARD}" --junit suites-report.xml)
           if [ -n "${SUITES}" ]; then args+=(--match "${SUITES}"); fi
           cargo xtask suites "${args[@]}"
+      - name: Upload the suite results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          files: suites-report.xml
+          flags: suites
       - name: Collect the server logs
         if: always()
         run: |

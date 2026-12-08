@@ -326,6 +326,8 @@ jobs:
       tiers: unit or integration
       # The jobs above put them in this run's artifacts
       wheels_ready: true
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   # One browser cell per transport and backend, and the cells that first
   # caught regressions the integration tier cannot see, in one job beside the
@@ -346,6 +348,8 @@ jobs:
         or test_regressions-pacer or (test_slow_page-websockets and not wayland)
       shards: '[1]'
       wheels_ready: true
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   toolchain:
     name: Bundle toolchain (${{ matrix.libc }}, ${{ matrix.arch }})
