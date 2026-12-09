@@ -2793,3 +2793,58 @@ fn i965_before_skylake_codes_a_constant_rate_without_a_buffer() {
         }
     }
 }
+
+/// The images the stood-in driver makes for the predicted frame `enc` codes at `t`.
+fn images_for(enc: &mut VaapiEncoder, t: u64) -> usize {
+    let before = mock::with(|d| d.images.len());
+    encode(enc, t, false);
+    mock::with(|d| d.images.len()) - before
+}
+
+/// A session on one of Mesa's drivers reads no reconstruction back: the surface holds none
+/// there, and an image derived from it leaves storage behind that Mesa does not free. It says
+/// it measures nothing, and a frame it is asked to measure derives no image.
+#[test]
+fn a_mesa_session_reads_no_reconstruction_back() {
+    let mut driver = Driver::generous();
+    driver.vendor = Some(c"Mesa Gallium driver for AMD Radeon Pro VII (radeonsi, vega20)");
+    mock::reset(driver);
+    let mut enc = session(Codec::H264, true);
+    assert!(!enc.measures(), "a session on Mesa measures nothing");
+    encode(&mut enc, 0, true);
+    let plain = images_for(&mut enc, 1);
+    enc.measure();
+    assert_eq!(images_for(&mut enc, 2), plain, "a measured frame's images");
+    assert_eq!(enc.last_psnr(), None);
+}
+
+/// A session whose reconstruction gave no reading is not asked for another: the first
+/// measured frame derives an image, finds no layout it reads, and the session measures
+/// nothing from then on, so a later frame it is asked to measure derives none.
+#[test]
+fn an_unreadable_reconstruction_is_read_once() {
+    mock::reset(Driver::generous());
+    let mut enc = session(Codec::H264, true);
+    assert!(
+        enc.measures(),
+        "a session measures until a surface is unreadable"
+    );
+    encode(&mut enc, 0, true);
+    let plain = images_for(&mut enc, 1);
+    enc.measure();
+    assert_eq!(
+        images_for(&mut enc, 2),
+        plain + 1,
+        "the first measured frame"
+    );
+    assert!(
+        !enc.measures(),
+        "the stood-in driver's image is no layout the session reads"
+    );
+    enc.measure();
+    assert_eq!(
+        images_for(&mut enc, 3),
+        plain,
+        "a frame measured after that"
+    );
+}
