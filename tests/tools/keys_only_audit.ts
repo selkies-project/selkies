@@ -12,7 +12,10 @@
  * setting makes the overlay read-only, which offers no helper a key while
  * `keydown` and `keyup` still reach the page. It is off unless chosen or set,
  * since read-only ends composition too; the overlay follows it at once and an
- * input attached later starts from it.
+ * input attached later starts from it. A field made read-only mid-composition
+ * may never be sent its `compositionend`, so turning the setting on abandons a
+ * composition under way in the overlay itself: the preedit is erased and the
+ * keys after it are keys again.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -79,5 +82,40 @@ function makeInput(): { input: Input; attributes: Set<string> } {
     check('turned off, the overlay is editable again', !attributes.has('readonly') && !held(),
           [...attributes].join(','));
 }
+
+// --- a composition under way ------------------------------------------------
+/** An `Input` mid-composition that records the momentary keys it sends. */
+function composing(preedit: string, inAssist = false): { input: Input; keys: number[] } {
+    Input.keysOnly = false;
+    const { input } = makeInput();
+    const keys: number[] = [];
+    input.isComposing = true;
+    input._assistComposing = inAssist;
+    input.compositionString = inAssist ? '' : preedit;
+    input._pendingChord = null;
+    input._lastTextInputCommit = null;
+    input._sendMomentaryKey = (keysym: number): void => { keys.push(keysym); };
+    input._clearCompositionHostSoon = (): void => {};
+    input._guac_markEvent = (): boolean => true;
+    return { input, keys };
+}
+const BACKSPACE = 0xff08;
+{
+    const { input, keys } = composing('\u306b\u307b');
+    input.setKeysOnly(true);
+    check('turned on mid-composition, the preedit streamed so far is erased',
+          keys.length === 2 && keys.every((k) => k === BACKSPACE), keys.join(','));
+    check('and nothing composes any more, so the next key is a key',
+          !input.isComposing && input.compositionString === '', `${input.isComposing} "${input.compositionString}"`);
+    input._compositionEnd(standIn<CompositionEvent>({ data: '\u65e5\u672c' }));
+    check('an end that arrives after all sends nothing', keys.length === 2, keys.join(','));
+}
+{
+    const { input, keys } = composing('', true);
+    input.setKeysOnly(true);
+    check('a composition in the assist field is left alone', input.isComposing && input._assistComposing && keys.length === 0,
+          `${input.isComposing} ${keys.join(',')}`);
+}
+Input.keysOnly = false;
 
 process.exit(failed ? 1 : 0);
