@@ -386,11 +386,20 @@ export const MAC_CMD_AS_CTRL_SPEC: SettingSpec = boolSpec("mac_cmd_as_ctrl", tru
 export const MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC: SettingSpec = boolSpec("mac_ctrl_click_as_right_click", false,
     (value, _ctx, io) => io.postToCore({ type: "setMacCtrlClickAsRightClick", value }));
 
+/**
+ * Whether the keyboard is taken as keys only, the overlay read-only so no
+ * text helper of the client desktop is offered a key. Off unless chosen or
+ * set otherwise, since it ends composition through a client input method.
+ * The core owns it, applying and persisting it on the propagated message.
+ */
+export const KEYBOARD_KEYS_ONLY_SPEC: SettingSpec = boolSpec("keyboard_keys_only", false,
+    (value, _ctx, io) => io.postToCore({ type: "setKeyboardKeysOnly", value }));
+
 const SETTING_SPECS: SettingSpec[] = [
     HIDPI_SPEC, RATE_CONTROL_SPEC, USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC,
     VIDEO_STREAMING_MODE_SPEC, USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, CPU_ENCODE_THREADING_SPEC,
     FORCE_ALIGNED_RESOLUTION_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC,
-    MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
+    MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC,
 ];
 
 /**

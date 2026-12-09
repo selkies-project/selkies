@@ -101,6 +101,9 @@ All messages sent to the client must be JavaScript objects with a `type` propert
 *   **`setMacCtrlClickAsRightClick`**
     *   **Payload:** `{ type: 'setMacCtrlClickAsRightClick', value: <boolean> }`
     *   **Description:** Whether a macOS Control-click is sent as a right click, with Control released, rather than as Control and the left button. Persisted as the user's `mac_ctrl_click_as_right_click` choice.
+*   **`setKeyboardKeysOnly`**
+    *   **Payload:** `{ type: 'setKeyboardKeysOnly', value: <boolean> }`
+    *   **Description:** Whether the keyboard is taken as keys only, the overlay read-only so no text helper of the client desktop is offered a key. Persisted as the user's `keyboard_keys_only` choice.
 *   **`touchinput:trackpad` / `touchinput:touch`**
     *   **Payload:** `{ type: 'touchinput:trackpad' }` or `{ type: 'touchinput:touch' }`
     *   **Description:** Switches touch interaction between relative trackpad mode and absolute touch mode.

@@ -69,7 +69,7 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setTrackpadSpeed`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setTrackpadSpeed`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
  * `pipelineStatusUpdate`, `effectiveCursorState`, `scalingDpiFollowed`,
@@ -98,7 +98,7 @@ import { installAuthGuard } from './lib/auth-guard.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, resolveBoolean, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, resolveBoolean, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC } from './lib/conditional-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isMacDesktop, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
@@ -826,6 +826,18 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			input.setMacCtrlClickAsRightClick(macCtrlClickAsRightClick);
 		}
 	}
+	/**
+	 * Whether the keyboard is taken as keys only, resolved off the shared
+	 * ladder on every settings payload, then updated by a dashboard pick
+	 * (persisted) or a server-pushed value (not persisted).
+	 */
+	let keyboardKeysOnly = false;
+	/** Applies the keys-only setting to the input handler. */
+	function applyKeyboardKeysOnly(): void {
+		if (input && typeof input.setKeysOnly === 'function') {
+			input.setKeysOnly(keyboardKeysOnly);
+		}
+	}
 	/** Whether the client keeps its own chords rather than passing them on. */
 	let keyboardShortcuts = true;
 	let printJobs: PrintJobs | null = null;
@@ -871,6 +883,18 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function resolvedMacCtrlClickAsRightClick(serverSettings: Record<string, ServerSettingEntry>): boolean {
 		return resolveBoolean(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, serverSettings, { macDesktop: isMacDesktop() },
+			(key: string): string | null => getStringParam(key, null));
+	}
+
+	/**
+	 * The `keyboard_keys_only` the deployment implies, off the shared ladder,
+	 * resolved here for the reason `mac_cmd_as_ctrl` is: the keyboard is taken
+	 * from the stream, whether or not a settings panel ever mounts.
+	 * @param serverSettings The `server_settings` payload.
+	 * @returns
+	 */
+	function resolvedKeyboardKeysOnly(serverSettings: Record<string, ServerSettingEntry>): boolean {
+		return resolveBoolean(KEYBOARD_KEYS_ONLY_SPEC, serverSettings, {},
 			(key: string): string | null => getStringParam(key, null));
 	}
 
@@ -2343,6 +2367,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					console.warn("Invalid value received for setMacCtrlClickAsRightClick:", message.value);
 				}
 				break;
+			case 'setKeyboardKeysOnly':
+				if (typeof message.value === 'boolean') {
+					keyboardKeysOnly = message.value;
+					setBoolParam('keyboard_keys_only', message.value);
+					applyKeyboardKeysOnly();
+				} else {
+					console.warn("Invalid value received for setKeyboardKeysOnly:", message.value);
+				}
+				break;
 			case 'touchinput:trackpad':
 				if (input && typeof input.setTrackpadMode === 'function') {
 					trackpadMode = true;
@@ -2499,6 +2532,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			// Never persisted: only the setMacCtrlClickAsRightClick message persists.
 			macCtrlClickAsRightClick = !!settings.mac_ctrl_click_as_right_click;
 			applyMacCtrlClickAsRightClick();
+		}
+		if (settings.keyboard_keys_only !== undefined) {
+			// Never persisted: only the setKeyboardKeysOnly message persists.
+			keyboardKeysOnly = !!settings.keyboard_keys_only;
+			applyKeyboardKeysOnly();
 		}
 		if (settings.rate_control_mode !== undefined) {
 			rateControlMode = String(settings.rate_control_mode);
@@ -3320,6 +3358,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			applyRawPointerMotion();
 			applyMacCmdAsCtrl();
 			applyMacCtrlClickAsRightClick();
+			applyKeyboardKeysOnly();
 			applyTrackpadSpeed();
 			applyGamepadRumble();
 			window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
@@ -3868,6 +3907,11 @@ perms = parsed;
 				if (ctrlClickAsRightClick !== macCtrlClickAsRightClick) {
 					macCtrlClickAsRightClick = ctrlClickAsRightClick;
 					applyMacCtrlClickAsRightClick();
+				}
+				const keysOnly = resolvedKeyboardKeysOnly(obj.settings);
+				if (keysOnly !== keyboardKeysOnly) {
+					keyboardKeysOnly = keysOnly;
+					applyKeyboardKeysOnly();
 				}
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {
