@@ -5151,7 +5151,8 @@ export class Input {
 
     /**
      * Applies the keys-only setting to the overlay at once, so it holds for
-     * the next key without a reattach.
+     * the next key without a reattach. Turned on, it abandons a composition
+     * under way in the overlay first (`_abandonOverlayComposition`).
      * @param enabled
      */
     setKeysOnly(enabled: boolean): void {
@@ -5159,7 +5160,25 @@ export class Input {
         if (Input.keysOnly === want) return;
         Input.keysOnly = want;
         console.log(`Input: keyboard taken as ${want ? 'keys only' : 'keys and composed text'}.`);
+        if (want) this._abandonOverlayComposition();
         this._applyKeysOnly();
+    }
+
+    /**
+     * Ends a composition under way in the overlay as a cancel: the preedit
+     * streamed so far is erased and the state lowered. A field made read-only
+     * mid-composition may never be sent its `compositionend`, and the keys
+     * after it would then be taken for the input method's and dropped. An end
+     * that does arrive finds nothing composing and does nothing. A composition
+     * in the assist field is left alone, that field staying editable.
+     */
+    _abandonOverlayComposition(): void {
+        if (!this.isComposing || this._assistComposing) return;
+        this._updateCompositionText("");
+        this.isComposing = false;
+        this.compositionString = "";
+        this._pendingChord = null;
+        this._clearCompositionHostSoon();
     }
 
     /** Makes the overlay read-only while the keyboard is keys only (`keysOnly`), and editable otherwise. */
