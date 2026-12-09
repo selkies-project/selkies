@@ -189,6 +189,7 @@ const SECTIONS: &[Section] = &[
             "keyboard_shortcuts",
             "mac_cmd_as_ctrl",
             "mac_ctrl_click_as_right_click",
+            "keyboard_keys_only",
             "atspi_caret",
         ],
     },

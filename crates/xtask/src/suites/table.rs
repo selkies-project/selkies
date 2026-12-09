@@ -87,6 +87,7 @@ pub static SUITES: &[Suite] = &[
         selectors: &[],
         name: Some("unit/test_held_input_release"),
     },
+    suite("tools/keys_only_audit.ts", "unit", 120),
     suite("tools/relative_motion_audit.ts", "unit", 120),
     Suite {
         path: "tools/touch_gesture_audit.ts",

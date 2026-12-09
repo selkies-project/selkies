@@ -748,6 +748,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "keyboard_keys_only",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Take the keyboard as keys only: the client's text field over the stream is read-only, so the client desktop's text helpers (an input method, a hold-for-accents popup) are never offered a key, and a held key keeps repeating into the session. Turn it on for a session that is played rather than typed in, where such a helper otherwise swallows held letters; composing text through a client input method then stops, while typed characters and the on-screen keyboard keep working. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "atspi_caret",
         kind: Kind::Bool,
         default: "False",
@@ -2999,6 +3013,10 @@ impl Settings {
 
     pub fn mac_ctrl_click_as_right_click(&self) -> BoolSetting {
         self.bool_setting("mac_ctrl_click_as_right_click")
+    }
+
+    pub fn keyboard_keys_only(&self) -> BoolSetting {
+        self.bool_setting("keyboard_keys_only")
     }
 
     pub fn atspi_caret(&self) -> BoolSetting {

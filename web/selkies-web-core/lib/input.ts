@@ -2314,6 +2314,20 @@ export class Input {
     static macCtrlClickAsRightClick = false;
 
     /**
+     * Whether the keyboard is taken as keys only: the `keyboard_keys_only`
+     * setting, which the core pushes through `setKeysOnly`. The overlay is the
+     * focused text field the client's input method composes in, and a text
+     * helper of the client desktop that acts on a held key (an input method,
+     * a hold-for-accents popup) takes the key there before the page hears its
+     * repeats, so a letter held to walk does nothing. On, the overlay is
+     * read-only: no helper is offered a key, `keydown` and `keyup` still
+     * reach the page, and a held key repeats into the session. Off by
+     * default, since read-only also ends composition through a client input
+     * method; a soft keyboard types into the assist field either way.
+     */
+    static keysOnly = false;
+
+    /**
      * Set the first time an engine refuses raw movement, so the option costs one
      * refused request per page whatever the setting says.
      */
@@ -5135,6 +5149,24 @@ export class Input {
         console.log(`Input: macOS Control-click sent as ${want ? 'a right click' : 'Control and a left click'}.`);
     }
 
+    /**
+     * Applies the keys-only setting to the overlay at once, so it holds for
+     * the next key without a reattach.
+     * @param enabled
+     */
+    setKeysOnly(enabled: boolean): void {
+        const want = !!enabled;
+        if (Input.keysOnly === want) return;
+        Input.keysOnly = want;
+        console.log(`Input: keyboard taken as ${want ? 'keys only' : 'keys and composed text'}.`);
+        this._applyKeysOnly();
+    }
+
+    /** Makes the overlay read-only while the keyboard is keys only (`keysOnly`), and editable otherwise. */
+    _applyKeysOnly(): void {
+        this.element.toggleAttribute('readonly', Input.keysOnly);
+    }
+
     /** Switches between the CSS cursor and the page-drawn cursor canvas. */
     async setUseBrowserCursors(enabled: boolean): Promise<void> {
         const newMode = !!enabled;
@@ -6423,6 +6455,7 @@ export class Input {
         }
         Input._attachedInstance = this;
         this._watchCursorScale();
+        this._applyKeysOnly();
         this._focusCompositionHost();
         this.listeners.push(addListener(this.element, 'resize', this._windowMath, this));
         this.listeners.push(addListener(document, 'pointerlockchange', this._pointerLock, this));
