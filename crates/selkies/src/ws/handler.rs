@@ -1011,6 +1011,9 @@ impl Connection {
         let id = self.client.id;
         let exists = service.st.lock().displays.contains_key(display_id);
         if exists {
+            if self.initial_settings_processed && service.reg.lock().owns(id, display_id) {
+                return;
+            }
             debug!(target: "ws", "Client is taking over existing display '{display_id}'. Updating state for new connection.");
             service.seat_display_page(display_id, id, self.tab_id.clone());
             // Only a page's first SETTINGS reactivates video; a later one must not resurrect a

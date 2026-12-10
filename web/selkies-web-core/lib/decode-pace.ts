@@ -84,6 +84,22 @@ export class DecodePace {
   }
 
   /**
+   * Starts the pace from a rate a previous session settled on, rather than
+   * from nothing: the session opens there without falling behind first, and
+   * the usual lifts and regrets move it from there. The wait before the first
+   * lift always starts fresh at `LIFT_S`, so a device that got faster climbs
+   * back without carrying an earlier session's backoff.
+   * @param fps The remembered pace, in frames per second.
+   */
+  public seed(fps: number): void {
+    this.reset();
+    if (!Number.isFinite(fps) || fps <= 0) return;
+    const clamped = Math.round(fps);
+    if (clamped >= CAP_CEILING) return;
+    this.cap = Math.max(CAP_FLOOR, clamped);
+  }
+
+  /**
    * A frame the gate decided on.
    * @param backlog Frames the decoder had yet to decode then.
    * @param dropped Whether the gate let it, or the backlog, go.
