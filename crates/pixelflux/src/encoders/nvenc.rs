@@ -2289,12 +2289,15 @@ impl NvencEncoder {
 
         crate::nvgpufilter::install();
 
-        static LEAK_ONCE: std::sync::Once = std::sync::Once::new();
-        LEAK_ONCE.call_once(|| {
-            std::mem::forget(egl.clone());
-            std::mem::forget(cuda.clone());
-            std::mem::forget(nvenc_lib.clone());
-        });
+        type Libraries = (
+            Option<Arc<EglFunctions>>,
+            Arc<CudaFunctions>,
+            Arc<NvencLibrary>,
+        );
+        /// The first libraries loaded, which stay for the process: each reload of the driver's
+        /// leaks its file descriptors
+        static RESIDENT: std::sync::OnceLock<Libraries> = std::sync::OnceLock::new();
+        RESIDENT.get_or_init(|| (egl.clone(), cuda.clone(), nvenc_lib.clone()));
 
         unsafe {
             let res = (cuda.cuInit)(0);

@@ -84,5 +84,4 @@ COPY --from=codecs /opt/selkies-toolchain/ /opt/selkies-toolchain/
 COPY --from=libraries /opt/selkies-toolchain/ /opt/selkies-toolchain/
 # The key of the files it was built from, which a bundle build compares with its
 # tree's before it takes anything from here
-COPY . /toolchain/
-RUN sh /toolchain/infra/bundle/toolchain.sh key > "${SELKIES_TOOLCHAIN}/key"
+RUN --mount=type=bind,target=/tmp/tree sh /tmp/tree/infra/bundle/toolchain.sh key > "${SELKIES_TOOLCHAIN}/key"

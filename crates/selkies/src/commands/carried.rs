@@ -277,7 +277,7 @@ impl Archive {
             let path = dir.join(path);
             if let Some(parent) = path.parent() {
                 DirBuilder::new()
-                    .mode(0o755)
+                    .mode(0o700)
                     .recursive(true)
                     .create(parent)?;
             }
