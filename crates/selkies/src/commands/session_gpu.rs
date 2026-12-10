@@ -13,9 +13,11 @@
 //!    without the loader files that point the vendor-neutral loaders at them: the glvnd EGL
 //!    vendor file, the Vulkan ICD file, the OpenCL ICD, and the GBM backend under the
 //!    directory libgbm loads backends from. Without them EGL, Vulkan, and GBM never reach the
-//!    GPU, the probe below included. The launcher writes missing loader files into the session's
-//!    runtime directory and sets the loaders' environment ([`driver_files`]). The GBM loader
-//!    searches the directory holding the NVIDIA backend before the rest of its session path.
+//!    GPU, the probe below included. The files are written into the session's runtime directory
+//!    and the loaders are pointed at it through their environment
+//!    ([`driver_files`]), never into `/etc` or `/usr`, so nothing of this needs root and a host
+//!    whose files are in place is left as it is: a file is written only where the system has
+//!    none and the library it names is installed.
 //! 2. **The probe.** `selkies gpu-probe` ([`crate::stats::gpu_probe`]) brings the compositor's
 //!    renderer and each vendor's EGL up the way the session will, in child processes of its own
 //!    since a driver may crash or wedge in the attempt, and reports what came up ([`probe`]).
@@ -147,29 +149,36 @@ fn vulkan_api_version() -> String {
         .unwrap_or_else(|| "1.1.0".to_string())
 }
 
-/// Search once for the NVIDIA GBM backend and put the first match ahead of the search list.
-/// `GBM_BACKENDS_PATH` replaces Mesa's built-in search path, so a default search includes the
-/// usual `gbm` directories as well as library directories that may hold a standalone backend.
-/// A miss only rules out this list. Leave Mesa to use the inherited environment or its own
-/// defaults, which can point to backends outside the launcher's list.
-fn nvidia_gbm_path(library_dirs: &[PathBuf], configured: Option<&str>) -> Option<String> {
-    let search: Vec<_> = match configured.filter(|path| !path.is_empty()) {
-        Some(path) => std::env::split_paths(path).collect(),
-        None => library_dirs
-            .iter()
-            .map(|dir| dir.join("gbm"))
-            .chain(library_dirs.iter().cloned())
-            .filter(|dir| dir.is_dir())
+/// Every library directory's `gbm`, the directories libgbm loads backends from on one system or
+/// another.
+fn gbm_backend_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
+        .map(|d| d.join("gbm"))
+        .filter(|d| d.is_dir())
+        .collect()
+}
+
+/// The NVIDIA GBM backend where it is installed in `dirs` (or their `gbm`) but libgbm would not
+/// load it: outside `GBM_BACKENDS_PATH` where that is set, else outside the `gbm` beside the
+/// first libgbm in `dirs`, which is the one directory Mesa's libgbm searches by default. Where
+/// no libgbm is found, any library directory's `gbm` counts.
+fn unseen_nvidia_gbm_backend(dirs: &[PathBuf], configured: Option<&str>) -> Option<PathBuf> {
+    let backend = "nvidia-drm_gbm.so";
+    let searched: Vec<PathBuf> = match configured.filter(|v| !v.is_empty()) {
+        Some(v) => std::env::split_paths(v)
+            .filter(|d| !d.as_os_str().is_empty())
             .collect(),
+        None => match dirs.iter().find(|d| d.join("libgbm.so.1").exists()) {
+            Some(own) => vec![own.join("gbm")],
+            None => gbm_backend_dirs(dirs),
+        },
     };
-    let found = search
-        .iter()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .find(|dir| dir.join("nvidia-drm_gbm.so").is_file())?;
-    std::env::join_paths(std::iter::once(found).chain(&search))
-        .ok()?
-        .into_string()
-        .ok()
+    if searched.iter().any(|d| d.join(backend).exists()) {
+        return None;
+    }
+    dirs.iter()
+        .flat_map(|d| [d.join("gbm").join(backend), d.join(backend)])
+        .find(|p| p.exists())
 }
 
 /// A colon-separated list with `first` ahead of the existing `rest`, each once.
@@ -250,8 +259,24 @@ pub fn driver_files(runtime_dir: &Path, get: impl Fn(&str) -> Option<String>) ->
         }
     }
 
-    if let Some(path) = nvidia_gbm_path(&library_dirs(), get("GBM_BACKENDS_PATH").as_deref()) {
-        env.insert("GBM_BACKENDS_PATH".into(), path);
+    let dirs = library_dirs();
+    let configured = get("GBM_BACKENDS_PATH");
+    if let Some(found) = unseen_nvidia_gbm_backend(&dirs, configured.as_deref()) {
+        let dir = root.join("gbm");
+        let link = dir.join("nvidia-drm_gbm.so");
+        if fs::create_dir_all(&dir).is_ok()
+            && (link.exists() || std::os::unix::fs::symlink(&found, &link).is_ok())
+        {
+            // GBM_BACKENDS_PATH replaces libgbm's own directory, where Mesa keeps its backend.
+            let rest = match configured {
+                Some(v) => v.split(':').map(str::to_string).collect::<Vec<_>>(),
+                None => gbm_backend_dirs(&dirs)
+                    .iter()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .collect(),
+            };
+            env.insert("GBM_BACKENDS_PATH".into(), prepend_path(&dir, rest));
+        }
     }
     env
 }
@@ -467,6 +492,62 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"").unwrap();
+    }
+
+    #[test]
+    fn the_nvidia_gbm_backend_beside_libgbm_is_left_where_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (own, other) = (tmp.path().join("lib/triplet"), tmp.path().join("lib"));
+        touch(&own.join("libgbm.so.1"));
+        touch(&own.join("gbm/nvidia-drm_gbm.so"));
+        touch(&other.join("gbm/nvidia-drm_gbm.so"));
+        assert_eq!(unseen_nvidia_gbm_backend(&[own, other], None), None);
+    }
+
+    #[test]
+    fn an_nvidia_gbm_backend_outside_libgbms_own_directory_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (own, other) = (tmp.path().join("lib/triplet"), tmp.path().join("lib"));
+        touch(&own.join("libgbm.so.1"));
+        touch(&own.join("gbm/dri_gbm.so"));
+        touch(&other.join("gbm/nvidia-drm_gbm.so"));
+        let dirs = [own.clone(), other.clone()];
+        let found = Some(other.join("gbm/nvidia-drm_gbm.so"));
+        assert_eq!(unseen_nvidia_gbm_backend(&dirs, None), found);
+        assert_eq!(unseen_nvidia_gbm_backend(&dirs, Some("")), found);
+        let elsewhere = own.join("gbm").to_string_lossy().into_owned();
+        assert_eq!(unseen_nvidia_gbm_backend(&dirs, Some(&elsewhere)), found);
+        let listed = format!("{elsewhere}:{}", other.join("gbm").display());
+        assert_eq!(unseen_nvidia_gbm_backend(&dirs, Some(&listed)), None);
+    }
+
+    #[test]
+    fn a_standalone_nvidia_gbm_backend_is_found_and_none_is_not_invented() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = tmp.path().join("lib");
+        touch(&own.join("libgbm.so.1"));
+        assert_eq!(
+            unseen_nvidia_gbm_backend(std::slice::from_ref(&own), None),
+            None
+        );
+        touch(&own.join("nvidia-drm_gbm.so"));
+        assert_eq!(
+            unseen_nvidia_gbm_backend(std::slice::from_ref(&own), None),
+            Some(own.join("nvidia-drm_gbm.so"))
+        );
+    }
+
+    #[test]
+    fn without_libgbm_any_library_directorys_gbm_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, other) = (tmp.path().join("lib/triplet"), tmp.path().join("lib"));
+        touch(&other.join("gbm/nvidia-drm_gbm.so"));
+        assert_eq!(unseen_nvidia_gbm_backend(&[first, other], None), None);
     }
 
     #[test]
