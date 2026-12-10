@@ -39,7 +39,8 @@ pub fn routes() -> Routes<Arc<WebRtcService>> {
         .get("/api/webrtc/signaling/", Access::Socket, signaling_handler)
 }
 
-/// `GET /api/ws`: refuse while this transport is inactive, answer the probe, and upgrade.
+/// `GET /api/ws`: refuse while this transport is inactive, answer the probe, and upgrade once
+/// the encoder menu holds the host's answer ([`crate::settings::encoder_probe`]).
 pub async fn signaling_handler(
     State(service): State<Arc<WebRtcService>>,
     parts: Parts,
@@ -91,6 +92,7 @@ pub async fn signaling_handler(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    crate::settings::encoder_probe::resolved().await;
     upgrade.on_upgrade(move |ws| serve_signaling(registry, ws, raddr, host, ceiling))
 }
 

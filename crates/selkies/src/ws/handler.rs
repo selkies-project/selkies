@@ -131,7 +131,8 @@ pub fn routes() -> Routes<Arc<WsService>> {
 }
 
 /// `GET /api/websockets`: refuse when this transport is not the active mode, answer the
-/// reconnect probe, and upgrade. Secure mode lets the token govern; elsewhere only a
+/// reconnect probe, and upgrade once the encoder menu holds the host's answer
+/// ([`crate::settings::encoder_probe`]). Secure mode lets the token govern; elsewhere only a
 /// controller's credential picks its role by the query, and any other is a viewer.
 pub async fn websocket_handler(
     State(service): State<Arc<WsService>>,
@@ -173,6 +174,7 @@ pub async fn websocket_handler(
         )
     };
     let peer = PeerInfo::of(&parts);
+    crate::settings::encoder_probe::resolved().await;
     upgrade
         .protocols([SESSION_TOKEN_PROTOCOL])
         .max_message_size(WS_MAX_MESSAGE_BYTES)

@@ -265,6 +265,7 @@ async fn handle_metrics(State(state): State<AppState>) -> Response {
 /// reports. Controller-only (`Grant`), never cached; the short server-log tail is included only
 /// for the operator/owner when secure mode is active.
 async fn handle_diagnostics(State(state): State<AppState>, grant: Grant) -> Response {
+    crate::settings::encoder_probe::resolved().await;
     let (gpu, settings_json, startup) = match crate::settings::try_settings() {
         Some(settings_snap) => (
             settings_snap.diagnostics_gpu(),

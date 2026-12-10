@@ -8,9 +8,9 @@
 //! active streaming service (websockets or webrtc), so only one owns capture at a time.
 //!
 //! `run` publishes the socket directories the interposers read, waits for the app's ready
-//! file, settles the desktop's density on X11 before any page can compare against it, probes
-//! the encoders this host serves once (off the runtime, since the probe opens the GPU), logs
-//! the one startup line, switches to the configured mode, opens the Computer Use listener
+//! file, settles the desktop's density on X11 before any page can compare against it, starts
+//! the probe of the encoders this host serves beside the compositor, the window manager, and
+//! the listener (`settings::encoder_probe`), logs the one startup line, switches to the configured mode, opens the Computer Use listener
 //! where a bind names one, and serves until SIGTERM, SIGHUP, or Ctrl-C, when the first signal
 //! wins and the teardown runs once.
 
@@ -234,9 +234,7 @@ pub async fn run() -> Result<(), String> {
         }
     }
 
-    tokio::task::spawn_blocking(|| crate::settings::settings_mut().resolve_encoder_backends())
-        .await
-        .map_err(|e| e.to_string())?;
+    crate::settings::encoder_probe::start();
     tokio::task::spawn_blocking(bring_up_wayland)
         .await
         .map_err(|e| e.to_string())?;
