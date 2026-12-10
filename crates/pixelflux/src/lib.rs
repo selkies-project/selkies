@@ -7966,7 +7966,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                         return;
                     }
                     state.release_grab_across_screens(&pointer, &under, serial, time);
-                    let entered = pointer.current_focus() != under.as_ref().map(|(t, _)| t.clone());
+                    let focus_before = pointer.current_focus();
                     pointer.motion(
                         state,
                         under.clone(),
@@ -7979,8 +7979,11 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     // A nested wlroots session takes its cursor position from motion
                     // events alone, so the position the enter carried must be repeated
                     // or its cursor stays behind until the next move -- and a button
-                    // landing first presses at that stale spot.
-                    if entered && under.is_some() {
+                    // landing first presses at that stale spot. Only repeat when focus
+                    // actually changed: while a grab holds its target, a different
+                    // surface passing under the pointer emits no enter.
+                    if pointer.current_focus() != focus_before && pointer.current_focus().is_some()
+                    {
                         pointer.motion(
                             state,
                             under.clone(),
@@ -8054,7 +8057,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     }
 
                     state.release_grab_across_screens(&pointer, &under, serial, time);
-                    let entered = pointer.current_focus() != under.as_ref().map(|(t, _)| t.clone());
+                    let focus_before = pointer.current_focus();
                     pointer.motion(
                         state,
                         under.clone(),
@@ -8066,7 +8069,8 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     );
                     // Same repeat as the absolute arm: an entered nested session
                     // learns the position only from a motion event.
-                    if entered && under.is_some() {
+                    if pointer.current_focus() != focus_before && pointer.current_focus().is_some()
+                    {
                         pointer.motion(
                             state,
                             under.clone(),

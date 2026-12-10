@@ -26,7 +26,7 @@ use gbm::{BufferObject, Device as RawGbmDevice};
 use std::sync::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use smithay::backend::renderer::utils::RendererSurfaceState;
+use smithay::backend::renderer::utils::{RendererSurfaceState, RendererSurfaceStateUserData};
 use smithay::backend::input::InputTime;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{ Buffer, Fourcc};
@@ -104,8 +104,8 @@ use smithay::{
             AxisFrame, ButtonEvent, CursorIcon, CursorImageAttributes, CursorImageStatus, Focus,
             GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
             GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
-            GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData, MotionEvent,
-            PointerTarget, RelativeMotionEvent,
+            GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData, MotionEvent, PointerGrab,
+            PointerInnerHandle, PointerTarget, RelativeMotionEvent,
         },
         touch::{DownEvent, FrameMarker, OrientationEvent, ShapeEvent, TouchTarget, UpEvent},
     },
@@ -123,7 +123,7 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, get_role, with_states,
+            SurfaceAttributes, TraversalAction, get_role, with_states, with_surface_tree_downward,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState},
@@ -1621,6 +1621,23 @@ impl CompositorHandler for AppState {
             }
         }
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        // A hovered subsurface that detaches its buffer (such as an overlay plane a nested
+        // compositor retires) stays alive as a `wl_surface` while no longer mapped; refocus an
+        // ungrabbed pointer at once so focus returns to the surface underneath.
+        let subsurface_unmapped = self.seat.get_pointer().is_some_and(|pointer| {
+            !pointer.is_grabbed()
+                && matches!(
+                    pointer.current_focus(),
+                    Some(FocusTarget::Subsurface(ref focused, _)) if focused == surface
+                )
+                && !smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
+                    s.buffer().is_some()
+                })
+                .unwrap_or(false)
+        });
+        if subsurface_unmapped {
+            self.refocus_pointer();
+        }
         if let Some((icon, offset)) = self.dnd_icon.as_mut()
             && icon == surface
         {
@@ -2244,6 +2261,67 @@ impl AppState {
         })?;
         let loc = self.space.element_location(menu)? - menu.geometry().loc;
         Some((FocusTarget::Window(menu.clone()), loc.to_f64()))
+    }
+
+    /// Live global logical origin of a focus target, or `None` when it is no longer mapped.
+    ///
+    /// Used during a pointer click grab so a grabbed subsurface or window that moves while the
+    /// pointer lies outside its bounds still receives surface-local coordinates relative to its
+    /// current position rather than the stale position captured at press time.
+    pub(crate) fn focus_target_location(
+        &self,
+        target: &FocusTarget,
+    ) -> Option<Point<f64, Logical>> {
+        match target {
+            FocusTarget::Window(window) => {
+                let loc = self.space.element_location(window)? - window.geometry().loc;
+                Some(loc.to_f64())
+            }
+            FocusTarget::LayerSurface(layer) => self.output_nodes.iter().find_map(|node| {
+                let bbox = layer_map_for_output(&node.output).layer_geometry(layer)?;
+                Some((bbox.loc + Point::<i32, Logical>::from(node.pos)).to_f64())
+            }),
+            FocusTarget::Popup(popup) => self.popup_location(popup),
+            FocusTarget::Subsurface(subsurface, owner) => {
+                let owner_origin = self.focus_target_location(owner)?.to_i32_round();
+                let root = owner.wl_surface()?;
+                surface_origin_in_tree(&root, owner_origin, subsurface).map(Point::to_f64)
+            }
+        }
+    }
+
+    /// Live global logical origin of a mapped popup, walking the mapped windows and layer
+    /// surfaces that can own it.
+    fn popup_location(&self, target: &PopupKind) -> Option<Point<f64, Logical>> {
+        for window in self.space.elements() {
+            let Some(root) = window.wl_surface() else {
+                continue;
+            };
+            let Some(origin) = self.space.element_location(window) else {
+                continue;
+            };
+            if let Some((popup, location)) =
+                PopupManager::popups_for_surface(&root).find(|(p, _)| p == target)
+            {
+                return Some((origin + location - popup.geometry().loc).to_f64());
+            }
+        }
+        for node in &self.output_nodes {
+            let output_origin = Point::<i32, Logical>::from(node.pos);
+            let layer_map = layer_map_for_output(&node.output);
+            for layer in layer_map.layers() {
+                let Some(bbox) = layer_map.layer_geometry(layer) else {
+                    continue;
+                };
+                let origin = bbox.loc + output_origin;
+                if let Some((popup, location)) =
+                    PopupManager::popups_for_surface(layer.wl_surface()).find(|(p, _)| p == target)
+                {
+                    return Some((origin + location - popup.geometry().loc).to_f64());
+                }
+            }
+        }
+        None
     }
 
     /// Hands pointer focus to what now lies under a still pointer once a window maps, unmaps,
@@ -3395,6 +3473,228 @@ impl FocusTarget {
     }
 }
 
+/// Global logical origin of `target` inside `root`'s mapped surface tree, where `root` sits at
+/// `root_origin`.
+///
+/// Traverses down through mapped `surface_view` offsets and skips unmapped branches (surfaces
+/// with no attached buffer), returning `None` if `target` has detached its buffer or left the
+/// tree.
+pub(crate) fn surface_origin_in_tree(
+    root: &WlSurface,
+    root_origin: Point<i32, Logical>,
+    target: &WlSurface,
+) -> Option<Point<i32, Logical>> {
+    let found = std::cell::RefCell::new(None);
+    with_surface_tree_downward(
+        root,
+        root_origin,
+        |surface, states, loc: &Point<i32, Logical>| {
+            if found.borrow().is_some() {
+                return TraversalAction::SkipChildren;
+            }
+            let Some(view) = states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .and_then(|data| data.lock().unwrap().view())
+            else {
+                return TraversalAction::SkipChildren;
+            };
+            let at = *loc + view.offset;
+            if surface == target {
+                *found.borrow_mut() = Some(at);
+                TraversalAction::SkipChildren
+            } else {
+                TraversalAction::DoChildren(at)
+            }
+        },
+        |_, _, _| {},
+        |_, _, _| found.borrow().is_none(),
+    );
+    found.into_inner()
+}
+
+/// Implicit pointer click grab that tracks the grabbed surface's live origin on every motion.
+///
+/// Smithay's default `ClickGrab` updates its stored surface origin only when the hit test
+/// under the pointer still returns the exact same target. During a drag started on a moving
+/// subsurface (such as a nested compositor's overlay plane), the pointer routinely outruns or
+/// leaves the subsurface, freezing the stored origin while the client repositions the
+/// subsurface and causing surface-local coordinates to jump by the stale-vs-live offset. When
+/// a grabbed subsurface unmaps mid-drag (null buffer), the grab re-anchors to its owning
+/// surface so motion stays aligned instead of targeting a detached subsurface.
+struct LiveClickGrab {
+    start_data: GrabStartData<AppState>,
+    focus: Option<(FocusTarget, Point<f64, Logical>)>,
+}
+
+impl LiveClickGrab {
+    fn new(start_data: GrabStartData<AppState>) -> Self {
+        Self {
+            focus: start_data.focus.clone(),
+            start_data,
+        }
+    }
+}
+
+/// Refresh a click grab's stored `(target, origin)` before delivering motion.
+///
+/// Always queries `live_origin` for the held target so a moving subsurface or window never
+/// delivers coordinates relative to its stale press-time origin when the pointer moves outside
+/// it. If a held subsurface has unmapped (returning `None`), re-anchors the grab to its owning
+/// surface when that owner is still mapped.
+fn resolve_click_grab_focus<F>(
+    grab_focus: &mut Option<(FocusTarget, Point<f64, Logical>)>,
+    under_focus: Option<&(FocusTarget, Point<f64, Logical>)>,
+    mut live_origin: F,
+) where
+    F: FnMut(&FocusTarget) -> Option<Point<f64, Logical>>,
+{
+    let Some((grab_target, grab_location)) = grab_focus.as_mut() else {
+        return;
+    };
+    if let Some(live) = live_origin(grab_target) {
+        *grab_location = live;
+    } else if let FocusTarget::Subsurface(_, owner) = grab_target {
+        let owner_target = owner.owner().clone();
+        if let Some(owner_loc) = live_origin(&owner_target) {
+            *grab_target = owner_target;
+            *grab_location = owner_loc;
+        }
+    } else if let Some((new_target, new_location)) = under_focus
+        && *new_target == *grab_target
+    {
+        *grab_location = *new_location;
+    }
+}
+
+impl PointerGrab<AppState> for LiveClickGrab {
+    fn motion(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        resolve_click_grab_focus(&mut self.focus, focus.as_ref(), |target| {
+            data.focus_target_location(target)
+        });
+        handle.motion(data, self.focus.clone(), event);
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, data, event.serial, event.time, false);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        details: AxisFrame,
+    ) {
+        handle.axis(data, details);
+    }
+
+    fn frame(&mut self, data: &mut AppState, handle: &mut PointerInnerHandle<'_, AppState>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &GrabStartData<AppState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut AppState) {}
+}
+
 /// The popup of `root`, whose popups are placed from `origin`, that lies under the logical
 /// point `p`, as a focus target with the popup's own origin.
 fn popup_under(
@@ -3886,6 +4186,10 @@ impl SeatHandler for AppState {
     type TouchFocus = FocusTarget;
     fn seat_state(&mut self) -> &mut SeatState<AppState> {
         &mut self.seat_state
+    }
+
+    fn click_grab(&mut self, start_data: GrabStartData<Self>) -> impl PointerGrab<Self> {
+        LiveClickGrab::new(start_data)
     }
 
     /// A client requested a cursor change (named, hidden, or surface-backed): retain it as
@@ -5070,5 +5374,339 @@ mod popup_constraint_tests {
         let screen_y = 420 + constrained.loc.y;
         assert!(screen_x >= 0 && screen_x + constrained.size.w <= 800);
         assert!(screen_y >= 0 && screen_y + constrained.size.h <= 600);
+    }
+}
+
+#[cfg(test)]
+mod subsurface_click_grab_tests {
+    use super::{FocusTarget, resolve_click_grab_focus, surface_origin_in_tree};
+    use smithay::backend::renderer::utils::on_commit_buffer_handler;
+    use smithay::desktop::Window;
+    use smithay::reexports::wayland_server::{
+        Client, Display, Resource,
+        backend::{ClientData, ClientId, DisconnectReason},
+        protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+    };
+    use smithay::utils::{Logical, Point};
+    use smithay::wayland::seat::WaylandFocus;
+    use smithay::wayland::{
+        buffer::BufferHandler,
+        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+        },
+        shm::{ShmHandler, ShmState},
+    };
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::{
+            wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+            wl_subsurface, wl_surface,
+        },
+    };
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    #[derive(Default)]
+    struct TestClientData(CompositorClientState);
+    impl ClientData for TestClientData {
+        fn initialized(&self, _client_id: ClientId) {}
+        fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    }
+
+    struct ServerState {
+        compositor: CompositorState,
+        shm: ShmState,
+        xdg: XdgShellState,
+        window: Option<Window>,
+        surfaces: Vec<WlSurface>,
+    }
+
+    impl CompositorHandler for ServerState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClientData>().unwrap().0
+        }
+        fn commit(&mut self, surface: &WlSurface) {
+            on_commit_buffer_handler::<Self>(surface);
+            if !self.surfaces.iter().any(|s| s == surface) {
+                self.surfaces.push(surface.clone());
+            }
+        }
+    }
+    impl BufferHandler for ServerState {
+        fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    }
+    impl ShmHandler for ServerState {
+        fn shm_state(&self) -> &ShmState {
+            &self.shm
+        }
+    }
+    impl XdgShellHandler for ServerState {
+        fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+            &mut self.xdg
+        }
+        fn new_toplevel(&mut self, surface: ToplevelSurface) {
+            surface.send_configure();
+            self.window = Some(Window::new_wayland_window(surface));
+        }
+        fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+        fn grab(
+            &mut self,
+            _surface: PopupSurface,
+            _seat: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
+            _serial: smithay::utils::Serial,
+        ) {
+        }
+        fn reposition_request(
+            &mut self,
+            _surface: PopupSurface,
+            _positioner: PositionerState,
+            _token: u32,
+        ) {
+        }
+    }
+    smithay::delegate_dispatch2!(ServerState);
+
+    struct ClientState;
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    macro_rules! noop_dispatch {
+        ($($ty:ty),* $(,)?) => {
+            $(
+                impl Dispatch<$ty, ()> for ClientState {
+                    fn event(
+                        _: &mut Self,
+                        _: &$ty,
+                        _: <$ty as wayland_client::Proxy>::Event,
+                        _: &(),
+                        _: &Connection,
+                        _: &QueueHandle<Self>,
+                    ) {
+                    }
+                }
+            )*
+        };
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
+        fn event(
+            _: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+            }
+        }
+    }
+    noop_dispatch!(
+        wl_compositor::WlCompositor,
+        wl_subcompositor::WlSubcompositor,
+        wl_shm::WlShm,
+        wl_shm_pool::WlShmPool,
+        wl_buffer::WlBuffer,
+        wl_surface::WlSurface,
+        wl_subsurface::WlSubsurface,
+        xdg_wm_base::XdgWmBase,
+        xdg_toplevel::XdgToplevel,
+    );
+
+    fn pump(
+        display: &mut Display<ServerState>,
+        server: &mut ServerState,
+        conn: &Connection,
+        queue: &mut wayland_client::EventQueue<ClientState>,
+        client: &mut ClientState,
+    ) {
+        conn.flush().unwrap();
+        for _ in 0..4 {
+            display.dispatch_clients(server).unwrap();
+            display.flush_clients().unwrap();
+            let _ = conn.prepare_read().and_then(|g| g.read().ok());
+            queue.dispatch_pending(client).unwrap();
+            conn.flush().unwrap();
+        }
+    }
+
+    fn make_shm_buffer(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<ClientState>,
+        width: i32,
+        height: i32,
+    ) -> (
+        tempfile::NamedTempFile,
+        wl_shm_pool::WlShmPool,
+        wl_buffer::WlBuffer,
+    ) {
+        let stride = width * 4;
+        let size = (stride * height) as usize;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&vec![0xffu8; size]).unwrap();
+        let pool = shm.create_pool(tmp.as_file().as_fd(), size as i32, qh, ());
+        let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+        (tmp, pool, buffer)
+    }
+
+    /// A grabbed subsurface that moves while the pointer lies outside it receives its live
+    /// origin rather than the press-time origin, and unmapping it mid-drag re-anchors the
+    /// grab to its owning window.
+    #[test]
+    fn moving_or_unmapping_a_grabbed_subsurface_keeps_pointer_coordinates_aligned() {
+        let mut display: Display<ServerState> = Display::new().unwrap();
+        let mut dh = display.handle();
+        let compositor = CompositorState::new::<ServerState>(&dh);
+        let shm = ShmState::new::<ServerState>(&dh, vec![]);
+        let xdg = XdgShellState::new::<ServerState>(&dh);
+        let mut server = ServerState {
+            compositor,
+            shm,
+            xdg,
+            window: None,
+            surfaces: Vec::new(),
+        };
+
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        server_sock.set_nonblocking(true).unwrap();
+        client_sock.set_nonblocking(true).unwrap();
+        dh.insert_client(server_sock, Arc::new(TestClientData::default()))
+            .unwrap();
+
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let (globals, mut queue) = std::thread::scope(|s| {
+            let server_handle = s.spawn(|| {
+                for _ in 0..20 {
+                    let _ = display.dispatch_clients(&mut server);
+                    let _ = display.flush_clients();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let res = registry_queue_init::<ClientState>(&conn).unwrap();
+            server_handle.join().unwrap();
+            res
+        });
+        let qh = queue.handle();
+        let mut client = ClientState;
+
+        let wl_comp: wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+        let wl_subcomp: wl_subcompositor::WlSubcompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+        let wl_shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=5, ()).unwrap();
+
+        let root_c = wl_comp.create_surface(&qh, ());
+        let xdg_surf = wm_base.get_xdg_surface(&root_c, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        root_c.commit();
+        pump(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+        let sub_c = wl_comp.create_surface(&qh, ());
+        let subsurface = wl_subcomp.get_subsurface(&sub_c, &root_c, &qh, ());
+        subsurface.set_position(100, 100);
+
+        let grandchild_c = wl_comp.create_surface(&qh, ());
+        let grandchild_sub = wl_subcomp.get_subsurface(&grandchild_c, &sub_c, &qh, ());
+        grandchild_sub.set_position(25, 40);
+
+        let (_f1, _p1, root_buf) = make_shm_buffer(&wl_shm, &qh, 1920, 1080);
+        let (_f2, _p2, sub_buf) = make_shm_buffer(&wl_shm, &qh, 400, 200);
+        let (_f3, _p3, grand_buf) = make_shm_buffer(&wl_shm, &qh, 50, 50);
+        grandchild_c.attach(Some(&grand_buf), 0, 0);
+        grandchild_c.commit();
+        sub_c.attach(Some(&sub_buf), 0, 0);
+        sub_c.commit();
+        root_c.attach(Some(&root_buf), 0, 0);
+        root_c.commit();
+
+        pump(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+        let window = server.window.clone().expect("toplevel should be created");
+        let root_s = window.wl_surface().unwrap().into_owned();
+        let root_origin: Point<i32, Logical> = (0, 0).into();
+        let others: Vec<WlSurface> = server
+            .surfaces
+            .iter()
+            .filter(|s| s.id() != root_s.id())
+            .cloned()
+            .collect();
+        assert_eq!(others.len(), 2);
+        let (sub_s, grand_s) = if surface_origin_in_tree(&root_s, root_origin, &others[0])
+            == Some((100, 100).into())
+        {
+            (others[0].clone(), others[1].clone())
+        } else {
+            (others[1].clone(), others[0].clone())
+        };
+        assert_eq!(
+            surface_origin_in_tree(&root_s, root_origin, &sub_s),
+            Some((100, 100).into())
+        );
+        assert_eq!(
+            surface_origin_in_tree(&root_s, root_origin, &grand_s),
+            Some((125, 140).into())
+        );
+
+        let owner_target = FocusTarget::Window(window);
+        let sub_target = FocusTarget::Subsurface(sub_s.clone(), Box::new(owner_target.clone()));
+        let mut grab_focus = Some((sub_target.clone(), (100.0, 100.0).into()));
+
+        // Move the overlay subsurface to the bottom of the screen while the pointer drags
+        // outside it (so hit-testing now returns the owning root window instead of the
+        // subsurface).
+        subsurface.set_position(0, 2110);
+        root_c.commit();
+        pump(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+        let under_root = (owner_target.clone(), (0.0, 0.0).into());
+        resolve_click_grab_focus(&mut grab_focus, Some(&under_root), |target| match target {
+            FocusTarget::Window(_) => Some(root_origin.to_f64()),
+            FocusTarget::Subsurface(sub, _) => {
+                surface_origin_in_tree(&root_s, root_origin, sub).map(Point::to_f64)
+            }
+            _ => None,
+        });
+
+        let (held_target, held_origin) = grab_focus.clone().unwrap();
+        assert_eq!(held_target, sub_target);
+        assert_eq!(held_origin, (0.0, 2110.0).into());
+        // Global pointer (500, 400) -> subsurface-local (500, -1710); adding the client's
+        // live subsurface offset (0, 2110) recovers (500, 400) with zero off-screen jump.
+        let pointer_global: Point<f64, Logical> = (500.0, 400.0).into();
+        let sent_local = pointer_global - held_origin;
+        assert_eq!(sent_local + Point::from((0.0, 2110.0)), pointer_global);
+
+        // Detach the subsurface's buffer mid-drag (null buffer commit): the subsurface stays
+        // alive as a wl_surface, so the grab must re-anchor cleanly to the owning window.
+        sub_c.attach(None, 0, 0);
+        sub_c.commit();
+        root_c.commit();
+        pump(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+        assert_eq!(surface_origin_in_tree(&root_s, root_origin, &sub_s), None);
+
+        resolve_click_grab_focus(&mut grab_focus, Some(&under_root), |target| match target {
+            FocusTarget::Window(_) => Some(root_origin.to_f64()),
+            FocusTarget::Subsurface(sub, _) => {
+                surface_origin_in_tree(&root_s, root_origin, sub).map(Point::to_f64)
+            }
+            _ => None,
+        });
+        assert_eq!(grab_focus, Some((owner_target, (0.0, 0.0).into())));
     }
 }
