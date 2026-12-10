@@ -12,10 +12,11 @@
  * `serverSettings` (the server's settings payload, per key a `value`,
  * `allowed`, `min`/`max`, `default`, `locked`, and `overridden`),
  * `effectiveCursorState`, `scalingDpiFollowed` (the UI-scaling default the
- * core re-derived), `displayRefresh` (the display's measured refresh, also
- * `window.displayRefreshRate`, which the frame-rate slider offers as a stop of
- * its own), and `audioDeviceSelected`. Changes go back as
- * `window.postMessage` messages: `settings` (debounced key/value batches the
+ * core re-derived), `screenScalingChanged` (the UI scaling and HiDPI the core
+ * applied for the screen the window moved to), `displayRefresh` (the
+ * display's measured refresh, also `window.displayRefreshRate`, which the
+ * frame-rate slider offers as a stop of its own), and `audioDeviceSelected`.
+ * Changes go back as `window.postMessage` messages: `settings` (debounced key/value batches the
  * core forwards to the server), `mode`, `setScaleLocally`,
  * `setManualResolution`, `resetResolutionToWindow`, `setAntiAliasing`, and
  * whatever the shared conditional-setting specs post. The transport is seeded
@@ -457,12 +458,17 @@ export function useStreamSettings() {
         if (message.type === "scalingDpiFollowed" && typeof message.value === "number" && readStored("scaling_dpi") === null) {
             setSelectedDpi(message.value);
         }
+        // The window moved to another screen: the core applied that screen's picks.
+        if (message.type === "screenScalingChanged") {
+            if (typeof message.scaling_dpi === "number") setSelectedDpi(message.scaling_dpi);
+            if (typeof message.use_css_scaling === "boolean") setHidpiEnabled(!message.use_css_scaling);
+        }
         // Echo of this dashboard's own pick: the picker shows what the core was told.
         if (message.type === "audioDeviceSelected" && message.deviceId) {
             if (message.context === "input") setSelectedInputDeviceId(String(message.deviceId));
             else if (message.context === "output") setSelectedOutputDeviceId(String(message.deviceId));
         }
-    }), []);
+    }), [setHidpiEnabled]);
 
     // Seeding and re-clamping write state rather than deriving in render:
     // every value stays editable afterwards, so recomputing would discard edits.

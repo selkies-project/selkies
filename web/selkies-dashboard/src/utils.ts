@@ -10,7 +10,8 @@
  * Storage keys: every localStorage key is prefixed with the storage namespace
  * the streaming cores derive from the page URL (`lib/util.ts`), and the
  * per-display settings gain a `_display2` suffix on the secondary display,
- * selected by the `#display2` URL hash. The route prefix is the cores'
+ * selected by the `#display2` URL hash, and the scaling picks name the screen
+ * the window is on (`lib/screen-scaling.ts`). The route prefix is the cores'
  * derivation too, so the dashboard and both cores agree on all of them.
  *
  * Core state cache: the core broadcasts `serverSettings` once per connection
@@ -27,6 +28,7 @@ import { urlFragmentKeyword } from "../../selkies-web-core/lib/page-url.ts";
 import { hardwareKeyboard } from "../../selkies-web-core/lib/hardware-keyboard.ts";
 import type { ServerSettingEntry } from "../../selkies-web-core/lib/conditional-settings.ts";
 import { isRecord } from "../../selkies-web-core/lib/narrow.ts";
+import { screenScopedKey } from "../../selkies-web-core/lib/screen-scaling.ts";
 
 export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName };
 
@@ -62,13 +64,14 @@ export const isViewerUrlMode =
 
 const storageAppName = getStorageAppName();
 
-/** The localStorage key for a setting on this display. */
+/**
+ * The localStorage key for a setting on this display, and for the scaling
+ * picks on the screen the window is on now (`screenScopedKey`).
+ */
 export function getPrefixedKey(key: string): string {
   const prefixedKey = `${storageAppName}_${key}`;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    return `${prefixedKey}_display2`;
-  }
-  return prefixedKey;
+  return screenScopedKey(key, (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+    ? `${prefixedKey}_display2` : prefixedKey);
 }
 
 /** Reads a stored boolean, `fallback` where nothing is stored. */

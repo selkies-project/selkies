@@ -81,7 +81,8 @@
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), and posts
  * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`,
  * `systemApps`, `stats` (to the parent window), `clientRoleUpdate`,
- * `effectiveCursorState`, `scalingDpiFollowed`, `trackpadModeUpdate`,
+ * `effectiveCursorState`, `scalingDpiFollowed`,
+ * `screenScalingChanged` (lib/screen-scaling.ts), `trackpadModeUpdate`,
  * `clipboardContentUpdate`, the clipboard preview of lib/clipboard-sync.ts,
  * `fileUpload`, `displayRefresh` (the display's measured refresh,
  * lib/display-refresh.ts), `toggleDashboard`, and `toggleTouchGamepad`. The
@@ -159,6 +160,8 @@ import { createChunkStamp } from './lib/chunk-stamp.ts';
 import { createFrameFit } from './lib/fit-frame.ts';
 import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
 import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
+import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
+import type { ScreenWatch } from './lib/screen-scaling.ts';
 import { DecodePace } from './lib/decode-pace.ts';
 import { DecodeGate } from './lib/decode-gate.ts';
 import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
@@ -863,6 +866,41 @@ function maybeFollowDpr(): void {
   lastFollowedDpr = dpr;
   if (followDerivedDpi('devicePixelRatio changed')) {
     sendFullSettingsUpdateToServer('devicePixelRatio changed');
+  }
+}
+
+/** The watch over which screen the window is on, while input is initialized. */
+let screenWatch: ScreenWatch | null = null;
+/**
+ * Applies the scaling picks of the screen the window moved to: the
+ * operator's `scaling_dpi`, else its stored UI-scaling pick, else the derived
+ * default, and its HiDPI choice off the shared ladder (lib/screen-scaling.ts
+ * keys both per screen). A HiDPI change goes through `setUseCssScaling`,
+ * which re-requests the stream and pushes the settings with the new DPI; a
+ * DPI change alone is pushed here. Neither is stored, since the keys now name
+ * the new screen and hold its own picks. The values in force are posted as
+ * `screenScalingChanged` for the dashboards. Viewers change nothing.
+ * @param screenId The screen the window is on now.
+ * @param previous The screen it was on.
+ */
+function followScreenScaling(screenId: string, previous: string): void {
+  if (isSharedMode || clientRole === 'viewer') return;
+  const dpi = operatorScalingDpi(lastServerSettings)
+    ?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
+  const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
+  lastFollowedDpr = window.devicePixelRatio || 1;
+  console.log(`Screen changed from ${previous} to ${screenId}: scaling_dpi ${dpi}, HiDPI ${css ? 'off' : 'on'}.`);
+  const dpiChanged = dpi !== scalingDPI;
+  scalingDPI = dpi;
+  window.postMessage({ type: 'screenScalingChanged', scaling_dpi: dpi, use_css_scaling: css }, window.location.origin);
+  if (css !== useCssScaling) {
+    receiveMessage({ origin: window.location.origin, data: { type: 'setUseCssScaling', value: css, persist: false } });
+  } else if (dpiChanged) {
+    followStreamDensity();
+    if (useCssScaling && !window.manual_resolution && typeof handleResizeUI_globalRef === 'function') {
+      handleResizeUI_globalRef();
+    }
+    sendFullSettingsUpdateToServer('screen changed');
   }
 }
 let antiAliasingEnabled = true;
@@ -1613,101 +1651,62 @@ let overlayInput: HTMLInputElement;
 let rateControlMode = 'cbr';
 
 /**
- * Reads an integer setting from localStorage under the app prefix; keys in
- * `PER_DISPLAY_SETTINGS` carry a `_display2` suffix on the secondary display.
- * The get/set helpers below share that key scheme.
+ * The localStorage key a setting is stored under: the app prefix, a
+ * `_display2` suffix for keys in `PER_DISPLAY_SETTINGS` on the secondary
+ * display, and the screen for keys kept per screen (lib/screen-scaling.ts).
+ * The get/set helpers below all read and write through it.
+ * @param key The setting's storage name.
+ * @returns The key.
+ */
+const prefixedStorageKey = (key: string): string => {
+  const prefixedKey = `${storageAppName}_${key}`;
+  return screenScopedKey(key, (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+    ? `${prefixedKey}_${displayId}` : prefixedKey);
+};
+/**
+ * Reads an integer setting from localStorage (`prefixedStorageKey`).
  * @param key
  * @param default_value Returned when the key is unset.
  * @returns
  */
 const getIntParam = <D extends number | null>(key: string, default_value: D): number | D => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  const value = window.localStorage.getItem(finalKey);
+  const value = window.localStorage.getItem(prefixedStorageKey(key));
   return (value === null || value === undefined) ? default_value : parseInt(value);
 };
 /** Float variant of getIntParam, for range settings with fractional bounds. */
 const getFloatParam = <D>(key: string, default_value: D): number | D => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  const value = window.localStorage.getItem(finalKey);
+  const value = window.localStorage.getItem(prefixedStorageKey(key));
   const parsed = parseFloat(value ?? '');
   return (value === null || value === undefined || isNaN(parsed)) ? default_value : parsed;
 };
-/** Stores an integer setting; `null` removes the key. */
-const setIntParam = (key: string, value: number | string | null | undefined): void => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
+/** Stores a setting's value as a string; `null` removes the key. */
+const setParam = (key: string, value: number | boolean | string | null | undefined): void => {
+  const finalKey = prefixedStorageKey(key);
   if (value === null || value === undefined) {
     window.localStorage.removeItem(finalKey);
   } else {
     safeSetItem(finalKey, value.toString());
   }
 };
-/** The localStorage key a setting is stored under, display suffix included. */
-const prefixedStorageKey = (key: string): string => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  return (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
-    ? `${prefixedKey}_${displayId}` : prefixedKey;
-};
+/** Stores an integer setting; `null` removes the key. */
+const setIntParam = (key: string, value: number | string | null | undefined): void => setParam(key, value);
 /** Reads a boolean setting stored as `'true'`/`'false'`. */
 const getBoolParam = <D>(key: string, default_value: D): boolean | D => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  const v = window.localStorage.getItem(finalKey);
+  const v = window.localStorage.getItem(prefixedStorageKey(key));
   if (v === null) {
     return default_value;
   }
   return v.toString().toLowerCase() === 'true';
 };
 /** Stores a boolean setting; `null` removes the key. */
-const setBoolParam = (key: string, value: boolean | string | null | undefined): void => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  if (value === null || value === undefined) {
-    window.localStorage.removeItem(finalKey);
-  } else {
-    safeSetItem(finalKey, value.toString());
-  }
-};
+const setBoolParam = (key: string, value: boolean | string | null | undefined): void => setParam(key, value);
 /** Reads a string setting. */
 const getStringParam = <D>(key: string, default_value: D): string | D => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  const value = window.localStorage.getItem(finalKey);
+  const value = window.localStorage.getItem(prefixedStorageKey(key));
   return (value === null || value === undefined) ? default_value : value;
 };
 /** Stores a string setting; `null` removes the key. */
-const setStringParam = (key: string, value: string | number | null | undefined): void => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  if (value === null || value === undefined) {
-    window.localStorage.removeItem(finalKey);
-  } else {
-    safeSetItem(finalKey, value.toString());
-  }
-};
+const setStringParam = (key: string, value: string | number | null | undefined): void => setParam(key, value);
 /**
  * An encoder a fallback chose (the pre-flight's JPEG, a refusal-ladder rung, a
  * crash-ladder step) is stored where a pick is, since the payloads and both
@@ -1883,17 +1882,11 @@ function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEn
   console.log("Sanitizing and storing settings based on server payload.");
   const changes: Record<string, unknown> = {};
 
-  const storageKeyFor = (key: string): string => {
-    const prefixedKey = `${storageAppName}_${key}`;
-    return (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
-      ? `${prefixedKey}_${displayId}` : prefixedKey;
-  };
-
   for (const key in serverSettings) {
     if (!Object.prototype.hasOwnProperty.call(serverSettings, key)) continue;
     const setting = serverSettings[key];
     const storeKey = storageKeyForServerKey(key);
-    const finalKey = storageKeyFor(storeKey);
+    const finalKey = prefixedStorageKey(storeKey);
     const wasUnset = window.localStorage.getItem(finalKey) === null;
 
     if (setting.min !== undefined && setting.max !== undefined) {
@@ -3976,16 +3969,9 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
     const settingsToSend: Record<string, unknown> = {};
     const dpr = streamDensity();
     reportedStreamDensity = dpr;
-    const storedKey = (key: string): string => {
-        let finalKey = `${storageAppName}_${key}`;
-        if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-            finalKey = `${finalKey}_${displayId}`;
-        }
-        return finalKey;
-    };
-    const hasStoredParam = (key: string): boolean => window.localStorage.getItem(storedKey(key)) !== null
+    const hasStoredParam = (key: string): boolean => window.localStorage.getItem(prefixedStorageKey(key)) !== null
         && (!EXPLICIT_ONLY_SETTINGS.includes(key) || postedExplicitOnly.has(key)
-            || window.localStorage.getItem(`${storedKey(key)}_explicit_choice`) === 'true');
+            || window.localStorage.getItem(`${prefixedStorageKey(key)}_explicit_choice`) === 'true');
     const storedEntries: [string, () => unknown][] = [
         ['video_crf', (): number | null => getIntParam('video_crf', 25)],
         ['encoder', (): string => getStringParam('encoder', 'h264enc')],
@@ -5244,7 +5230,11 @@ const initializeInput = (): void => {
   };
 
   handleResizeUI_globalRef = handleResizeUI;
-  originalWindowResizeHandler = debounce((): void => { maybeFollowDpr(); handleResizeUI(); }, 500);
+  // Every path that may mean another screen asks the watch first, so the new
+  // screen's scaling is in force before the stream is sized for it.
+  screenWatch?.stop();
+  screenWatch = watchScreen(followScreenScaling);
+  originalWindowResizeHandler = debounce((): void => { screenWatch?.check(); maybeFollowDpr(); handleResizeUI(); }, 500);
 
   /**
    * Re-runs the automatic resize when devicePixelRatio changes. The stream
@@ -5258,6 +5248,7 @@ const initializeInput = (): void => {
   const watchDevicePixelRatio = (): void => {
     let mql: MediaQueryList | null = null;
     const onDprChange = (): void => {
+      screenWatch?.check();
       maybeFollowDpr();
       if (typeof handleResizeUI_globalRef === 'function') handleResizeUI_globalRef();
       arm();
@@ -10692,6 +10683,8 @@ function cleanup(): void {
   if (window.isCleaningUp) return;
   window.isCleaningUp = true;
   console.log("Cleanup: Starting cleanup process...");
+  screenWatch?.stop();
+  screenWatch = null;
   if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
 
   if (websocket) {
