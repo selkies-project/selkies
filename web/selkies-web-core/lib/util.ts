@@ -14,6 +14,7 @@
  */
 
 import { H264_ANNEXB_SAMPLE, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS, TEN_BIT_SAMPLES, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor } from './wire-codecs.ts';
+import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
@@ -586,6 +587,264 @@ export function forgetCcStart(displayId: string | null | undefined): void {
   try {
     window.localStorage.removeItem(ccStartKey(displayId));
   } catch (e) { /* nothing kept */ }
+}
+
+/**
+ * How long a remembered decode pace stands before expiring, so a temporary
+ * slowdown or hardware change outside the browser never holds a device back
+ * indefinitely.
+ */
+export const DECODE_PACE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Maximum stream configurations kept in storage per origin namespace. */
+const DECODE_PACE_MAX_ENTRIES = 16;
+
+/** Whether the browser decoded the stream in hardware, in software, or has not said. */
+export type DecodePacePath = 'hardware' | 'software' | 'unknown';
+
+/** Stream parameters that decide how fast a browser's video decoder runs. */
+export interface DecodePaceStream {
+  /** Encoder name or normalized codec (`h264`, `h265`, `vp8`, `vp9`, `av1`). */
+  encoder: string;
+  /** Coded width in physical pixels. */
+  width: number;
+  /** Coded height in physical pixels. */
+  height: number;
+  /** Whether 4:4:4 chroma subsampling is active. */
+  fullcolor: boolean;
+  /** Whether 10-bit video is active. */
+  tenBit: boolean;
+}
+
+/** A remembered decode pace and the decode path that observed it. */
+export interface RecalledDecodePace {
+  /** Remembered decode pace, in frames per second. */
+  fps: number;
+  /** Decoder path recorded alongside the pace. */
+  path: DecodePacePath;
+}
+
+/** Minimal storage surface read and written by decode-pace persistence. */
+export type DecodePaceStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+/** Optional overrides for decode-pace storage helpers, used by unit audits. */
+export interface DecodePaceStoreOptions {
+  /** Current timestamp in epoch milliseconds. */
+  now?: number;
+  /** Browser version string to match against stored entries. */
+  userAgent?: string;
+  /** Backing storage object in place of `window.localStorage`. */
+  storage?: DecodePaceStorage;
+  /** Origin/path namespace in place of `getStorageAppName()`. */
+  appName?: string;
+}
+
+interface StoredDecodePaceEntry {
+  fps: number;
+  at: number;
+  path: DecodePacePath;
+  ua: string;
+}
+
+/** Valid normalized stream sub-key stored under `<origin>_decode_pace`. */
+const DECODE_PACE_KEY_RE = /^(?:h264|h265|vp8|vp9|av1)_[1-9]\d*x[1-9]\d*_(?:420|444)_(?:8b|10b)$/;
+
+function isDecodePacePath(value: unknown): value is DecodePacePath {
+  return value === 'hardware' || value === 'software' || value === 'unknown';
+}
+
+function decodePaceStorageKey(appName?: string): string {
+  return `${appName !== undefined ? appName : getStorageAppName()}_decode_pace`;
+}
+
+function decodePaceBrowserTag(userAgent?: string): string {
+  if (userAgent !== undefined) return userAgent;
+  return typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
+}
+
+function decodePaceStorage(options?: DecodePaceStoreOptions): DecodePaceStorage | null {
+  if (options && options.storage) return options.storage;
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The per-stream key within the origin's remembered decode-pace map, covering
+ * the codec, physical resolution, 4:4:4 chroma, and 10-bit depth. Returns null
+ * for non-video modes (such as JPEG) or missing dimensions.
+ * @param stream Stream characteristics that determine decode cost.
+ * @returns Stable sub-key for the stream, or null where decode pacing does not apply.
+ */
+export function decodePaceStreamKey(stream: DecodePaceStream): string | null {
+  const codec = codecOfEncoder(stream.encoder);
+  if (!codec || codec === 'jpeg') return null;
+  if (!Number.isFinite(stream.width) || !Number.isFinite(stream.height) || stream.width <= 0 || stream.height <= 0) {
+    return null;
+  }
+  const key = `${codec}_${Math.round(stream.width)}x${Math.round(stream.height)}_${stream.fullcolor ? '444' : '420'}_${stream.tenBit ? '10b' : '8b'}`;
+  return DECODE_PACE_KEY_RE.test(key) ? key : null;
+}
+
+function readDecodePaceMap(storage: DecodePaceStorage, key: string): Map<string, StoredDecodePaceEntry> {
+  const entries = new Map<string, StoredDecodePaceEntry>();
+  try {
+    const raw: unknown = JSON.parse(storage.getItem(key) || 'null');
+    if (!isRecord(raw)) return entries;
+    for (const [streamKey, value] of Object.entries(raw)) {
+      if (!DECODE_PACE_KEY_RE.test(streamKey) || !isRecord(value)) continue;
+      if (typeof value.fps !== 'number' || !Number.isFinite(value.fps)) continue;
+      if (typeof value.at !== 'number' || !Number.isFinite(value.at)) continue;
+      if (!isDecodePacePath(value.path)) continue;
+      if (typeof value.ua !== 'string') continue;
+      entries.set(streamKey, { fps: value.fps, at: value.at, path: value.path, ua: value.ua });
+    }
+  } catch { /* unreadable storage reads as empty */ }
+  return entries;
+}
+
+function writeDecodePaceMap(
+  storage: DecodePaceStorage,
+  key: string,
+  entries: Map<string, StoredDecodePaceEntry>,
+  now: number,
+  ua: string,
+): void {
+  const fresh: Array<[string, StoredDecodePaceEntry]> = [];
+  for (const [streamKey, entry] of entries) {
+    if (entry.ua !== ua) continue;
+    if (now < entry.at || now - entry.at >= DECODE_PACE_TTL_MS) continue;
+    if (entry.fps < CAP_FLOOR || entry.fps >= CAP_CEILING) continue;
+    fresh.push([streamKey, entry]);
+  }
+  fresh.sort((a, b) => b[1].at - a[1].at);
+  const kept = fresh.slice(0, DECODE_PACE_MAX_ENTRIES);
+  try {
+    if (kept.length === 0) storage.removeItem(key);
+    else storage.setItem(key, JSON.stringify(Object.fromEntries(kept)));
+  } catch { /* no storage: every session starts unpaced */ }
+}
+
+/**
+ * Persists the decode pace a session settled on for a given stream so the next
+ * session can open there without repeating the initial backlog and drop cycle.
+ * @param stream Stream characteristics (codec, resolution, 4:4:4, 10-bit).
+ * @param fps Settled pace in frames per second.
+ * @param [path] Whether the decoder ran in hardware, software, or unknown.
+ * @param [options] Optional clock, browser tag, and storage overrides.
+ */
+export function rememberDecodePace(
+  stream: DecodePaceStream,
+  fps: number,
+  path: DecodePacePath = 'unknown',
+  options?: DecodePaceStoreOptions,
+): void {
+  const streamKey = decodePaceStreamKey(stream);
+  if (!streamKey || !Number.isFinite(fps) || fps <= 0) return;
+  const rounded = Math.round(fps);
+  if (rounded >= CAP_CEILING) {
+    forgetDecodePace(stream, options);
+    return;
+  }
+  const storage = decodePaceStorage(options);
+  if (!storage) return;
+  const key = decodePaceStorageKey(options?.appName);
+  const now = options?.now !== undefined ? options.now : Date.now();
+  const ua = decodePaceBrowserTag(options?.userAgent);
+  const entries = readDecodePaceMap(storage, key);
+  entries.set(streamKey, {
+    fps: Math.max(CAP_FLOOR, rounded),
+    at: now,
+    path,
+    ua,
+  });
+  writeDecodePaceMap(storage, key, entries, now, ua);
+}
+
+/**
+ * Fills in a stored pace's decode path once the browser reports whether it
+ * decoded in hardware or software, without extending the entry's expiry.
+ * @param stream Stream characteristics.
+ * @param path Resolved decode path.
+ * @param [options] Optional clock, browser tag, and storage overrides.
+ */
+export function updateDecodePacePath(
+  stream: DecodePaceStream,
+  path: DecodePacePath,
+  options?: DecodePaceStoreOptions,
+): void {
+  if (path === 'unknown') return;
+  const streamKey = decodePaceStreamKey(stream);
+  if (!streamKey) return;
+  const storage = decodePaceStorage(options);
+  if (!storage) return;
+  const key = decodePaceStorageKey(options?.appName);
+  const now = options?.now !== undefined ? options.now : Date.now();
+  const ua = decodePaceBrowserTag(options?.userAgent);
+  const entries = readDecodePaceMap(storage, key);
+  const existing = entries.get(streamKey);
+  if (!existing || existing.path !== 'unknown' || existing.ua !== ua) return;
+  if (now < existing.at || now - existing.at >= DECODE_PACE_TTL_MS) return;
+  entries.set(streamKey, { ...existing, path });
+  writeDecodePaceMap(storage, key, entries, now, ua);
+}
+
+/**
+ * Recalls the remembered decode pace for a stream, or null if none is stored,
+ * it has expired, the browser version changed, or the decode path switched
+ * between hardware and software. Invalidated entries are removed from storage.
+ * @param stream Stream characteristics.
+ * @param [path] Known current decode path, or `'unknown'` before the first frame.
+ * @param [options] Optional clock, browser tag, and storage overrides.
+ * @returns The remembered pace and its recorded decode path, or null.
+ */
+export function recalledDecodePace(
+  stream: DecodePaceStream,
+  path: DecodePacePath = 'unknown',
+  options?: DecodePaceStoreOptions,
+): RecalledDecodePace | null {
+  const streamKey = decodePaceStreamKey(stream);
+  if (!streamKey) return null;
+  const storage = decodePaceStorage(options);
+  if (!storage) return null;
+  const key = decodePaceStorageKey(options?.appName);
+  const now = options?.now !== undefined ? options.now : Date.now();
+  const ua = decodePaceBrowserTag(options?.userAgent);
+  const entries = readDecodePaceMap(storage, key);
+  const entry = entries.get(streamKey);
+  if (!entry) return null;
+  const expired = now < entry.at || now - entry.at >= DECODE_PACE_TTL_MS;
+  const browserChanged = entry.ua !== ua;
+  const pathChanged = path !== 'unknown' && entry.path !== 'unknown' && entry.path !== path;
+  const outOfRange = entry.fps < CAP_FLOOR || entry.fps >= CAP_CEILING;
+  if (expired || browserChanged || pathChanged || outOfRange) {
+    entries.delete(streamKey);
+    writeDecodePaceMap(storage, key, entries, now, ua);
+    return null;
+  }
+  return { fps: entry.fps, path: entry.path };
+}
+
+/**
+ * Drops the remembered decode pace for a single stream, leaving other codecs
+ * and resolutions intact.
+ * @param stream Stream characteristics.
+ * @param [options] Optional clock, browser tag, and storage overrides.
+ */
+export function forgetDecodePace(stream: DecodePaceStream, options?: DecodePaceStoreOptions): void {
+  const streamKey = decodePaceStreamKey(stream);
+  if (!streamKey) return;
+  const storage = decodePaceStorage(options);
+  if (!storage) return;
+  const key = decodePaceStorageKey(options?.appName);
+  const now = options?.now !== undefined ? options.now : Date.now();
+  const ua = decodePaceBrowserTag(options?.userAgent);
+  const entries = readDecodePaceMap(storage, key);
+  if (!entries.has(streamKey)) return;
+  entries.delete(streamKey);
+  writeDecodePaceMap(storage, key, entries, now, ua);
 }
 
 /**

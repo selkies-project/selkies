@@ -143,7 +143,7 @@ import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -1215,6 +1215,7 @@ const rememberSoftwareDecode = (enabled: boolean, why: string = ''): void => {
     try { videoWorker.postMessage({ type: 'wireHints', software: enabled }); } catch (e) { /* respawns fresh */ }
   }
   preferSoftwareDecode = enabled;
+  if (enabled) reconcileDecodePacePath('software');
   try {
     if (enabled) window.sessionStorage.setItem(SOFTWARE_DECODE_KEY, fallbackStamp(why));
     else window.sessionStorage.removeItem(SOFTWARE_DECODE_KEY);
@@ -1343,9 +1344,27 @@ let framerateAsked: number | null = null;
  * it keeps up with any: the video worker's where it decodes, else `pagePace`,
  * the page's own full-frame decoder's. The server runs the display's capture
  * no faster (`DECODE_PACE`) while this page's socket lasts, and the rate the
- * page chose stays what it asks for.
+ * page chose stays what it asks for. A settled pace is kept in `localStorage`
+ * per origin, codec, resolution, 4:4:4, and 10-bit so the next session starts
+ * there instead of repeating the initial backlog and drop cycle.
  */
 let decodePace: number | null = null;
+/** Active stream whose decode pace `decodePace`, `pagePace`, and the worker track. */
+let decodePaceStream: DecodePaceStream | null = null;
+/** Sub-key of `decodePaceStream` in storage, null where decode pacing does not apply. */
+let decodePaceKey: string | null = null;
+/**
+ * Decode path recorded with the active pace (or observed while pacing); if the
+ * live decoder later reports the opposite path (hardware vs software), the
+ * remembered pace is forgotten and lifted at once.
+ */
+let decodePaceObservedPath: DecodePacePath | null = null;
+/** Last coded video dimensions reported by the active worker or page decoder. */
+let decodedStreamWidth = 0;
+let decodedStreamHeight = 0;
+/** Stream dimensions asked for in the latest initial SETTINGS payload. */
+let requestedStreamWidth = 0;
+let requestedStreamHeight = 0;
 const pagePace = new DecodePace();
 /** What the page's own full-frame decoder does with each frame, as the video worker's does (lib/decode-gate.ts). */
 const pageGate = new DecodeGate();
@@ -1353,12 +1372,151 @@ const pageGate = new DecodeGate();
 function sendDecodePace(): void {
   if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`DECODE_PACE ${decodePace || 0}`);
 }
+/** Whether this page owns a display and may persist or assert a decode pace. */
+function canPersistDecodePace(): boolean {
+  return !isSharedMode && clientRole !== 'viewer';
+}
+/** The stream frame rate this page asked the server for, or 0 where unset. */
+function effectiveDecodePaceLimit(): number {
+  const rate = framerateAsked !== null ? framerateAsked : framerate;
+  return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : 0;
+}
+/** Whether the active WebCodecs decoder is known to run in hardware or software. */
+function currentDecodePath(): DecodePacePath {
+  if (!isVideoEncoder(currentEncoderMode)) return 'unknown';
+  const decode = videoDivertOn ? workerDecode : pageDecode;
+  // Wait for either a forced/refused hardware path or a decoded frame before
+  // trusting MediaCapabilities, which can report powerEfficient on streams the
+  // engine actually decodes in software (I420).
+  if (!preferSoftwareDecode && decode.hardware !== false && decode.format === undefined) return 'unknown';
+  return webcodecsDecoder({
+    forcedSoftware: preferSoftwareDecode,
+    hardwareSupported: decode.hardware,
+    format: decode.format,
+    capable: decodeCapable.efficient,
+  }).decoder;
+}
+/** Builds the current stream key tuple for decode-pace persistence. */
+function currentDecodePaceStream(override?: Partial<DecodePaceStream>): DecodePaceStream {
+  let width = override?.width !== undefined ? override.width : decodedStreamWidth;
+  let height = override?.height !== undefined ? override.height : decodedStreamHeight;
+  if (!(width > 0 && height > 0)) {
+    if (window.manual_resolution && manual_width != null && manual_height != null) {
+      width = alignResolution(manual_width);
+      height = alignResolution(manual_height);
+    } else if (requestedStreamWidth > 0 && requestedStreamHeight > 0) {
+      width = requestedStreamWidth;
+      height = requestedStreamHeight;
+    } else {
+      width = 0;
+      height = 0;
+    }
+  }
+  return {
+    encoder: override?.encoder !== undefined ? override.encoder : currentEncoderMode,
+    width,
+    height,
+    fullcolor: override?.fullcolor !== undefined ? override.fullcolor : video_fullcolor,
+    tenBit: override?.tenBit !== undefined ? override.tenBit : video_10bit,
+  };
+}
+/** Resets or seeds both the page's and the video worker's `DecodePace` state. */
+function resetDecodersPace(seedFps: number | null): void {
+  if (seedFps !== null) {
+    pagePace.seed(seedFps);
+    if (videoWorker) videoWorker.postMessage({ type: 'decodePaceSeed', fps: seedFps });
+  } else {
+    pagePace.reset();
+    if (videoWorker) videoWorker.postMessage({ type: 'decodePaceReset' });
+  }
+}
+/** Clears cached per-stream decoder facts ahead of a codec, chroma, or bit-depth switch. */
+function clearObservedDecodeFacts(): void {
+  workerDecode.format = undefined;
+  workerDecode.hardware = null;
+  pageDecode.format = undefined;
+  pageDecode.hardware = null;
+  pageDecode.probed = '';
+}
+/** Applies a stream-switch pace transition to both decoders and, if requested, the server. */
+function applyDecodePaceTransition(target: number | null, message: string | null, sendNow: boolean): void {
+  resetDecodersPace(target);
+  const changed = decodePace !== target;
+  decodePace = target;
+  if (changed && message) console.info(message);
+  if (sendNow && changed) sendDecodePace();
+}
+/**
+ * Switches the active decode-pace tracking to `stream` without erasing the
+ * previous stream's stored pace. If the new stream has an unexpired remembered
+ * pace below the requested frame rate, seeds both decoders from it and sends
+ * `DECODE_PACE`; otherwise lifts any carry-over pace from the old stream.
+ * @param stream Stream parameters now active.
+ * @param [sendNow] Whether to transmit `DECODE_PACE` immediately when the pace changes.
+ */
+function syncDecodePaceForStream(stream: DecodePaceStream, sendNow: boolean = true): void {
+  if (!canPersistDecodePace()) return;
+  const nextKey = decodePaceStreamKey(stream);
+  decodePaceStream = nextKey ? stream : null;
+  if (nextKey === decodePaceKey) return;
+  decodePaceKey = nextKey;
+  decodePaceObservedPath = null;
+  if (!nextKey) {
+    applyDecodePaceTransition(null, null, sendNow);
+    return;
+  }
+  const initialPath: DecodePacePath = preferSoftwareDecode ? 'software' : 'unknown';
+  const recalled = recalledDecodePace(stream, initialPath);
+  const limit = effectiveDecodePaceLimit();
+  if (recalled !== null && (limit <= 0 || recalled.fps < limit)) {
+    decodePaceObservedPath = initialPath !== 'unknown' ? initialPath : recalled.path;
+    if (initialPath !== 'unknown' && recalled.path === 'unknown') updateDecodePacePath(stream, initialPath);
+    applyDecodePaceTransition(recalled.fps, `[decode] starting from remembered pace ${recalled.fps} fps for ${nextKey}.`, sendNow);
+  } else {
+    applyDecodePaceTransition(null, '[decode] the stream changed; the frame rate is the chosen one again.', sendNow);
+  }
+}
+/**
+ * Checks a newly resolved hardware/software decode verdict against the path
+ * recorded for the active pace. When the path changes (for example software to
+ * hardware after a driver or browser change), the remembered pace is forgotten
+ * and lifted at once so the stream is not held back.
+ * @param livePath Resolved decode path for the active stream.
+ */
+function reconcileDecodePacePath(livePath: DecodePacePath): void {
+  if (!canPersistDecodePace() || livePath === 'unknown' || !decodePaceStream) return;
+  if (decodePaceObservedPath !== null && decodePaceObservedPath !== 'unknown' && decodePaceObservedPath !== livePath) {
+    const was = decodePaceObservedPath;
+    forgetDecodePace(decodePaceStream);
+    decodePaceObservedPath = livePath;
+    resetDecodersPace(null);
+    if (decodePace !== null) {
+      decodePace = null;
+      console.info(`[decode] decoder path changed (${was} to ${livePath}); forgetting remembered pace.`);
+      sendDecodePace();
+    }
+    return;
+  }
+  if (decodePaceObservedPath === null || decodePaceObservedPath === 'unknown') {
+    decodePaceObservedPath = livePath;
+    updateDecodePacePath(decodePaceStream, livePath);
+  }
+}
 /** Takes a pace a decoder asked for; null lifts it. */
 function followDecodePace(fps: number | null): void {
   decodePace = fps;
   console.info(fps === null ? '[decode] the decoder keeps up; the frame rate is the chosen one again.'
     : `[decode] the decoder keeps up with ${fps} fps; asking for that.`);
   sendDecodePace();
+  if (!canPersistDecodePace() || !decodePaceStream) return;
+  const limit = effectiveDecodePaceLimit();
+  if (fps === null || (limit > 0 && fps >= limit)) {
+    forgetDecodePace(decodePaceStream);
+  } else {
+    const livePath = currentDecodePath();
+    if (livePath !== 'unknown') decodePaceObservedPath = livePath;
+    rememberDecodePace(decodePaceStream, fps, livePath);
+  }
 }
 setInterval((): void => {
   if (decodeInWorker || !isVideoEncoder(currentEncoderMode)) return;
@@ -1512,19 +1670,22 @@ function describeClient(): void {
   if (probe && canvas && canvas.width > 0) {
     decodeCapable.ask({ type: 'file', video: { contentType: `video/${codec === 'vp8' ? 'webm' : 'mp4'}; codecs="${probe}"`,
       width: canvas.width, height: canvas.height, bitrate: videoBitrate * 1000, framerate: framerate || 60 } },
-    `${probe}:${canvas.width}x${canvas.height}`);
+    `${probe}:${canvas.width}x${canvas.height}`, describeClient);
   }
+  const verdict = webcodecsDecoder({
+    forcedSoftware: preferSoftwareDecode && !jpeg,
+    hardwareSupported: jpeg ? null : decode.hardware,
+    format: jpeg ? undefined : decode.format,
+    capable: jpeg ? null : decodeCapable.efficient,
+  });
+  const decodePathConfirmed = !jpeg && (preferSoftwareDecode || decode.hardware === false || decode.format !== undefined);
+  if (decodePathConfirmed) reconcileDecodePacePath(verdict.decoder);
   streamStats.setClient(Object.assign({
     codec: codecOfEncoder(currentEncoderMode) || currentEncoderMode,
     resolution: canvas && canvas.width > 0 ? `${canvas.width}x${canvas.height}` : '',
     sink: currentSink.split(/ \u2014 |; /)[0].replace(/\.$/, ''),
     decode_path: jpeg ? jpegDecodePath() : '',
-  }, webcodecsDecoder({
-    forcedSoftware: preferSoftwareDecode && !jpeg,
-    hardwareSupported: jpeg ? null : decode.hardware,
-    format: jpeg ? undefined : decode.format,
-    capable: jpeg ? null : decodeCapable.efficient,
-  })));
+  }, verdict));
 }
 
 /**
@@ -2084,9 +2245,7 @@ const gate = new DecodeGate();
 // The frame rate the page asks the server for while the decoder cannot keep up (lib/decode-pace.ts).
 const pace = new DecodePace();
 function resetPace() {
-  const was = pace.cap;
   pace.reset();
-  if (was !== null) self.postMessage({ type: 'decodePace', fps: null });
 }
 // Decode figures, gathered only while the page has its stats open and posted as it samples.
 let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
@@ -2231,6 +2390,8 @@ function closeDecoder() {
   if (dec) { try { if (dec.state !== 'closed') dec.close(); } catch (_) {} dec = null; }
   gate.configured();
   wireCodec = null; wireW = 0; wireH = 0; wireDesc = null;
+  statsFormat = undefined; statsHardware = null; statsProbed = null;
+  toldFormat = undefined; toldHardware = null;
 }
 
 function configureDecoder(codec, w, h, software, description) {
@@ -2529,6 +2690,7 @@ self.onmessage = (e) => {
   if (m.type === 'decoderConfig') { configureDecoder(m.codec, m.codedWidth, m.codedHeight, m.software, m.description || null); return; }
   if (m.type === 'closeDecoder') { closeDecoder(); return; }
   if (m.type === 'decodePaceReset') { pace.reset(); return; }
+  if (m.type === 'decodePaceSeed') { pace.seed(m.fps); return; }
   if (m.type === 'statsOpen') { setStatsOpen(!!m.open); return; }
   if (m.type === 'decodeStats') { postDecodeStats(); return; }
   if (m.type === 'chunk') {
@@ -2930,6 +3092,7 @@ function ensureVideoWorker(): boolean {
     videoWorker = new Worker(workerURL);
     URL.revokeObjectURL(workerURL);
     if (streamStats.open) videoWorker.postMessage({ type: 'statsOpen', open: true });
+    if (decodePace !== null) videoWorker.postMessage({ type: 'decodePaceSeed', fps: decodePace });
     videoWorkerInFlight = 0;
     wireSocketToVideoWorker();
     videoWorker.onerror = (e: ErrorEvent): void => { console.warn('video worker error:', e && e.message); deactivateVideoWorker(); };
@@ -3000,6 +3163,11 @@ function ensureVideoWorker(): boolean {
         return;
       }
       if (m.type === 'wireDims') {
+        if (m.w > 0 && m.h > 0) {
+          decodedStreamWidth = m.w;
+          decodedStreamHeight = m.h;
+          syncDecodePaceForStream(currentDecodePaceStream({ width: m.w, height: m.h }));
+        }
         // A shared viewer's geometry comes from the wire; diverted, the wire
         // is only visible here.
         if (isSharedMode && m.w > 0 && m.h > 0 &&
@@ -6049,11 +6217,15 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
       // A rate the user chose is tried as chosen; the decoder asks again if it cannot keep up.
       pagePace.reset();
       if (videoWorker) videoWorker.postMessage({ type: 'decodePaceReset' });
+      if (decodePaceStream) forgetDecodePace(decodePaceStream);
       if (decodePace !== null) followDecodePace(null);
     }
     storeString('framerate', followsDisplay ? FRAMERATE_DISPLAY : String(parseFloat(String(settings.framerate))));
     const rate = followsDisplay ? requestedStreamFramerate() : parseFloat(String(settings.framerate));
-    if (typeof rate === 'number' && Number.isFinite(rate)) framerate = rate;
+    if (typeof rate === 'number' && Number.isFinite(rate)) {
+      framerate = rate;
+      framerateAsked = rate;
+    }
     settingsChanged = true;
   }
   if (settings.webcam_encoder !== undefined) {
@@ -6081,6 +6253,8 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     }
     if (currentEncoderMode !== newEncoderSetting) {
         currentEncoderMode = newEncoderSetting;
+        clearObservedDecodeFacts();
+        syncDecodePaceForStream(currentDecodePaceStream(), send);
         updateVideoDivert();
         storeString('encoder', currentEncoderMode);
         settingsChanged = true;
@@ -6102,15 +6276,27 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     settingsChanged = true;
   }
   if (settings.video_fullcolor !== undefined) {
-    video_fullcolor = !!settings.video_fullcolor;
+    const nextFullcolor = !!settings.video_fullcolor;
+    const fullcolorChanged = nextFullcolor !== video_fullcolor;
+    video_fullcolor = nextFullcolor;
     storeBool('video_fullcolor', video_fullcolor);
     settingsChanged = true;
     clearAllVncStripeDecoders();
+    if (fullcolorChanged) {
+      clearObservedDecodeFacts();
+      syncDecodePaceForStream(currentDecodePaceStream(), send);
+    }
   }
   if (settings.video_10bit !== undefined) {
-    video_10bit = !!settings.video_10bit;
+    const nextTenBit = !!settings.video_10bit;
+    const tenBitChanged = nextTenBit !== video_10bit;
+    video_10bit = nextTenBit;
     storeBool('video_10bit', video_10bit);
     settingsChanged = true;
+    if (tenBitChanged) {
+      clearObservedDecodeFacts();
+      syncDecodePaceForStream(currentDecodePaceStream(), send);
+    }
   }
   if (settings.video_streaming_mode !== undefined) {
     video_streaming_mode = !!settings.video_streaming_mode;
@@ -8111,6 +8297,29 @@ class WorkerWebSocket {
       }
       settingsToSend['audioRedundancy'] = true;
 
+      const initialWidth = window.manual_resolution && manual_width != null && manual_height != null
+        ? alignResolution(manual_width)
+        : Number(settingsToSend['initialClientWidth'] || 0);
+      const initialHeight = window.manual_resolution && manual_width != null && manual_height != null
+        ? alignResolution(manual_height)
+        : Number(settingsToSend['initialClientHeight'] || 0);
+      requestedStreamWidth = initialWidth;
+      requestedStreamHeight = initialHeight;
+      if (decodedStreamWidth !== initialWidth || decodedStreamHeight !== initialHeight) {
+        decodedStreamWidth = 0;
+        decodedStreamHeight = 0;
+      }
+      const initialEncoder = typeof settingsToSend.encoder === 'string' ? settingsToSend.encoder : currentEncoderMode;
+      const initialFullcolor = typeof settingsToSend.video_fullcolor === 'boolean' ? settingsToSend.video_fullcolor : video_fullcolor;
+      const initialTenBit = typeof settingsToSend.video_10bit === 'boolean' ? settingsToSend.video_10bit : video_10bit;
+      syncDecodePaceForStream({
+        encoder: initialEncoder,
+        width: initialWidth,
+        height: initialHeight,
+        fullcolor: initialFullcolor,
+        tenBit: initialTenBit,
+      }, false);
+
       try {
         const settingsJson = JSON.stringify(settingsToSend);
         const message = `SETTINGS,${settingsJson}`;
@@ -8357,6 +8566,12 @@ class WorkerWebSocket {
             }
             const workerCodec = workerKeyframeCodec || wireCodecString(video_frame_type_byte, null, stripeWidth, stripeHeight);
             if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival)) {
+                if (workerDecoderW > 0 && workerDecoderH > 0
+                    && (decodedStreamWidth !== workerDecoderW || decodedStreamHeight !== workerDecoderH)) {
+                    decodedStreamWidth = workerDecoderW;
+                    decodedStreamHeight = workerDecoderH;
+                    syncDecodePaceForStream(currentDecodePaceStream({ width: workerDecoderW, height: workerDecoderH }));
+                }
                 return;
             }
         }
@@ -8392,10 +8607,11 @@ class WorkerWebSocket {
                     error: (e: DOMException): void => handleStripeDecodeError(e, vncStripeYStart)
                 });
                 if (vncStripeYStart === 0) pageGate.configured();
-                if (pagePace.cap !== null && !decodeInWorker && decoderInfo
-                    && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight)) {
-                    pagePace.reset();
-                    followDecodePace(null);
+                if (vncStripeYStart === 0 && !decodeInWorker && stripeWidth > 0 && stripeHeight > 0
+                    && (decodedStreamWidth !== stripeWidth || decodedStreamHeight !== stripeHeight)) {
+                    decodedStreamWidth = stripeWidth;
+                    decodedStreamHeight = stripeHeight;
+                    syncDecodePaceForStream(currentDecodePaceStream({ width: stripeWidth, height: stripeHeight }));
                 }
                 const dynamicCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
                 const framed = h264Framing() === 'avcc' && dynamicCodec.startsWith('avc1');
@@ -8929,6 +9145,7 @@ class WorkerWebSocket {
                   console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
                   enableAutoResize();
               }
+              syncDecodePaceForStream(currentDecodePaceStream());
           }
           else if (obj.type === 'server_apps') {
             if (obj.apps && Array.isArray(obj.apps)) {

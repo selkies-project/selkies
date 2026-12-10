@@ -1030,6 +1030,34 @@ async fn the_decode_pace_holds_the_capture_and_never_outlives_its_page() {
             .has("KILL a new primary client connected connection killed")
             .await
     );
+    successor.say("DECODE_PACE 38").await;
+    settle().await;
+    assert!(
+        capture.has("framerate 38"),
+        "a reconnecting owner asserting its remembered pace holds capture immediately"
+    );
+    assert_eq!(
+        rig.service.st.lock().displays[PRIMARY_DISPLAY].framerate,
+        60.0,
+        "without overwriting the rate the page asked for"
+    );
+    successor.say(r#"SETTINGS,{"video_crf":28}"#).await;
+    settle().await;
+    assert_eq!(
+        rig.service.st.lock().displays[PRIMARY_DISPLAY].decode_pace,
+        Some(38.0),
+        "a live SETTINGS update from the same owner must not wipe its decode pace"
+    );
+    successor.say(r#"SETTINGS,{"framerate":30}"#).await;
+    settle().await;
+    assert!(
+        capture.has("framerate 30"),
+        "a lower chosen framerate is never raised by a higher remembered pace"
+    );
+    assert_eq!(
+        rig.service.st.lock().displays[PRIMARY_DISPLAY].capture_fps(),
+        30.0
+    );
 }
 
 #[tokio::test]
