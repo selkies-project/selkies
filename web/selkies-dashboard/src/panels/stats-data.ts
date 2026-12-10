@@ -21,6 +21,7 @@
 import * as React from "react";
 import { STATS_EVENT, type StreamClient, type StreamInfo, type StreamSample } from "../../../selkies-web-core/lib/stream-stats.ts";
 import { seriesOf, streamMeters, streamReport, streamRows, streamStrip, streamTiles } from "../../../selkies-web-core/lib/stream-stats-view.ts";
+import { collectDiagnosticsBundle, formatDiagnosticsBundle } from "../../../selkies-web-core/lib/diagnostics.ts";
 import { useSettings } from "@/state/settings-context";
 import { t } from "@/i18n";
 
@@ -249,6 +250,74 @@ export function useCopyReport(snapshot: Snapshot | null): { copied: boolean; cop
     }
   };
   return { copied, copy };
+}
+
+/** State and actions for previewing, copying, and downloading a redacted session diagnostics bundle. */
+export interface DiagnosticsDialogState {
+  open: boolean;
+  loading: boolean;
+  bundleText: string;
+  copied: boolean;
+  openPreview: () => Promise<void>;
+  close: () => void;
+  copyBundle: () => Promise<void>;
+  downloadBundle: () => void;
+}
+
+/**
+ * Collects the combined server + browser diagnostics bundle on demand so the
+ * user can review the redacted JSON before copying or downloading it.
+ * @returns Preview dialog state and copy/download actions.
+ */
+export function useDiagnosticsBundle(): DiagnosticsDialogState {
+  const [open, setOpen] = React.useState(false);
+  const [loading, setLoading] = React.useState(false);
+  const [bundleText, setBundleText] = React.useState("");
+  const [copied, setCopied] = React.useState(false);
+
+  const openPreview = async () => {
+    setOpen(true);
+    setLoading(true);
+    setCopied(false);
+    try {
+      const bundle = await collectDiagnosticsBundle();
+      setBundleText(formatDiagnosticsBundle(bundle));
+    } catch (e) {
+      console.warn("Could not collect diagnostics:", e);
+      setBundleText(JSON.stringify({ error: String(e) }, null, 2));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const close = () => setOpen(false);
+
+  const copyBundle = async () => {
+    if (!bundleText) return;
+    try {
+      await navigator.clipboard.writeText(bundleText);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch (e) {
+      console.warn("Could not copy diagnostics:", e);
+    }
+  };
+
+  const downloadBundle = () => {
+    if (!bundleText) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const blob = new Blob([bundleText], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `selkies-diagnostics-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  return { open, loading, bundleText, copied, openPreview, close, copyBundle, downloadBundle };
 }
 
 /**

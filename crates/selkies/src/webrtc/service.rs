@@ -1489,6 +1489,55 @@ impl WebRtcService {
         }
     }
 
+    /// Snapshot of active WebRTC displays (`stream_info`, `stream_stats`), host stats, and
+    /// session counts for `GET /api/diagnostics` (never includes TURN credentials or ICE IPs).
+    pub async fn diagnostics(&self) -> Json {
+        let host = self.deps.stats.host_stats();
+        let pipelines: Vec<(String, Arc<dyn MediaPipeline>)> = {
+            let st = self.st.lock();
+            st.pipelines
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let mut displays = Vec::with_capacity(pipelines.len());
+        for (display_id, pipeline) in pipelines {
+            let watch = pipeline.stream_watch();
+            let info = watch.as_ref().and_then(|w| w.info());
+            let mut stats = watch.as_ref().map(|w| w.rates()).unwrap_or_default();
+            if pipeline.video_bitrate() > 0.0 {
+                stats.insert(
+                    "target_mbps".into(),
+                    json!((pipeline.video_bitrate() / 10.0).round() / 100.0),
+                );
+            }
+            displays.push(json!({
+                "display": display_id,
+                "rc_mode": pipeline.rc_mode(),
+                "stream_info": info,
+                "stream_stats": stats,
+            }));
+        }
+        displays.sort_by(|a, b| {
+            a["display"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["display"].as_str().unwrap_or(""))
+        });
+        let sessions = self.engine.sessions().await;
+        let roles: Vec<String> = sessions
+            .iter()
+            .filter_map(|s| s.get("role").and_then(Json::as_str).map(String::from))
+            .collect();
+        json!({
+            "transport": "webrtc",
+            "host": host,
+            "displays": displays,
+            "sessions_count": sessions.len(),
+            "session_roles": roles,
+        })
+    }
+
     /// Tell the controller pages a printed document waits in the spool.
     pub fn announce_print_document(&self, name: &str, size: u64) {
         self.engine.send_print_document(name, size, None);

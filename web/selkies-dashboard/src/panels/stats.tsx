@@ -42,12 +42,13 @@
  * @module
  */
 import * as React from "react";
-import { Check, ChevronDown, ChevronUp, CircleCheck, Copy, Dot, Mic, TriangleAlert, Video } from "lucide-react";
+import { Bug, Check, ChevronDown, ChevronUp, CircleCheck, Copy, Dot, Download, Mic, TriangleAlert, Video } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { FloatingPanel } from "@/panels/floating-panel";
 import { SectionAccordion, SectionItem } from "@/panels/section-accordion";
-import { meterLabel, snapshotGauges, snapshotMeters, snapshotRows, snapshotStrip, snapshotTiles, useCopyReport, useStatsFramerate, useStatsGraphs, useStreamSnapshot, type GaugeSpec, type GraphData, type Snapshot, type Status, type StatusMarkComponent } from "@/panels/stats-data";
+import { meterLabel, snapshotGauges, snapshotMeters, snapshotRows, snapshotStrip, snapshotTiles, useCopyReport, useDiagnosticsBundle, useStatsFramerate, useStatsGraphs, useStreamSnapshot, type DiagnosticsDialogState, type GaugeSpec, type GraphData, type Snapshot, type Status, type StatusMarkComponent } from "@/panels/stats-data";
 import { graphPath } from "../../../selkies-web-core/lib/stream-stats-view.ts";
 import { getPrefixedKey } from "@/utils";
 import { t } from "@/i18n";
@@ -351,6 +352,42 @@ function HeaderButton({ label, onClick, children }: { label: string; onClick: ()
 }
 
 /**
+ * Preview dialog for a redacted session diagnostics bundle so the user can
+ * inspect everything before copying or downloading it for a bug report.
+ * @param props Diagnostics collection state and copy/download actions.
+ */
+function DiagnosticsDialog({ diag }: { diag: DiagnosticsDialogState }) {
+  return (
+    <Dialog open={diag.open} onOpenChange={(nextOpen) => { if (!nextOpen) diag.close(); }}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>{t("sections.stats.diagnosticsTitle")}</DialogTitle>
+          <DialogDescription>{t("sections.stats.diagnosticsPrivacyNote")}</DialogDescription>
+        </DialogHeader>
+        <div className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3">
+          <pre className="whitespace-pre-wrap break-words font-mono text-xs text-foreground">
+            {diag.loading ? t("sections.stats.diagnosticsLoading") : diag.bundleText}
+          </pre>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" size="sm" onClick={diag.close}>
+            {t("sections.stats.diagnosticsClose")}
+          </Button>
+          <Button variant="outline" size="sm" disabled={diag.loading || !diag.bundleText} onClick={() => void diag.copyBundle()}>
+            {diag.copied ? <Check className="me-1.5 h-3.5 w-3.5 text-[var(--stat-good)]" /> : <Copy className="me-1.5 h-3.5 w-3.5" />}
+            {diag.copied ? t("sections.stats.diagnosticsCopied") : t("sections.stats.diagnosticsCopy")}
+          </Button>
+          <Button size="sm" disabled={diag.loading || !diag.bundleText} onClick={diag.downloadBundle}>
+            <Download className="me-1.5 h-3.5 w-3.5" />
+            {t("sections.stats.diagnosticsDownload")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
  * Renders the stats, compact or detailed by its own toggle, telling the core
  * the stats are on screen for as long as it is mounted in a visible tab.
  * @param props `bar` draws the stats for a layout's bar instead: the sidebar
@@ -364,6 +401,7 @@ export function StreamStats({ bar }: { bar?: boolean }) {
   const snapshot = useStreamSnapshot(true);
   const graphs = useStatsGraphs(snapshot, framerate);
   const { copied, copy } = useCopyReport(snapshot);
+  const diag = useDiagnosticsBundle();
   const { stream: streamGauges, meters: meterGauges } = snapshotGauges(snapshot, graphs, framerate);
 
   if (bar) {
@@ -404,6 +442,9 @@ export function StreamStats({ bar }: { bar?: boolean }) {
         <div data-drag-handle className="flex items-center justify-between select-none cursor-grab active:cursor-grabbing">
           <h3 className="text-sm font-semibold text-card-foreground pointer-events-none">{t("sections.stats.title")}</h3>
           <div className="ms-auto flex items-center gap-1">
+            <HeaderButton label={t("sections.stats.diagnosticsLabel")} onClick={() => void diag.openPreview()}>
+              <Bug className="h-3 w-3" />
+            </HeaderButton>
             <HeaderButton label={t("sections.stats.copyLabel")} onClick={copy}>
               {copied ? <Check className="h-3 w-3 text-[var(--stat-good)]" /> : <Copy className="h-3 w-3" />}
             </HeaderButton>
@@ -432,6 +473,7 @@ export function StreamStats({ bar }: { bar?: boolean }) {
 
         <Uplinks latest={snapshot ? snapshot.latest : null} />
       </div>
+      <DiagnosticsDialog diag={diag} />
     </div>
   );
 }
@@ -490,6 +532,7 @@ export function StatsSection({ active }: { active: boolean }) {
   const snapshot = useStreamSnapshot(active);
   const graphs = useStatsGraphs(snapshot, useStatsFramerate());
   const { copied, copy } = useCopyReport(snapshot);
+  const diag = useDiagnosticsBundle();
   if (!snapshot) return null;
   const { latest } = snapshot;
   const meters = snapshotMeters(snapshot);
@@ -526,6 +569,11 @@ export function StatsSection({ active }: { active: boolean }) {
           {latest.webcam && <div>{t("topMenu.webcam")}: {latest.webcam}</div>}
         </div>
       )}
+      <Button variant="outline" size="sm" className="w-full" onClick={() => void diag.openPreview()}>
+        <Bug className="me-1.5 h-3.5 w-3.5" />
+        {t("sections.stats.diagnosticsLabel")}
+      </Button>
+      <DiagnosticsDialog diag={diag} />
     </div>
   );
 }
