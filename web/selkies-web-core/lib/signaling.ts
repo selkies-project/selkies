@@ -48,13 +48,9 @@
  * @module
  */
 
-import { pageTabId, recalledCcStart } from './util.ts';
+import { pageTabId, randomId, recalledCcStart } from './util.ts';
 import { type Fields, fields, isRecord, numberOr, oneOf, stringOr } from './narrow.ts';
 
-/** A secret naming the page's session to the server, which resumes it after a cut. */
-function newResumeKey(): string {
-    return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
-}
 
 /** First signaling retry after a failure, doubled per failure up to RETRY_MAX_MS. */
 const RETRY_FIRST_MS = 400;
@@ -130,7 +126,7 @@ export class WebRTCSignaling {
     onresumed: (() => void) | null = null;
 
     /** The key the hello names; a new session gets a new one. */
-    resume_key = newResumeKey();
+    resume_key = randomId();
 
     /** A resume under way, and the lines it holds back until the server answers it. */
     _resuming = false;
@@ -464,7 +460,7 @@ export class WebRTCSignaling {
                 this.connect();
             } else {
                 console.log("Reconnecting due to server-side connection closure.");
-                this.resume_key = newResumeKey();
+                this.resume_key = randomId();
                 this.ondisconnect(true);
             }
         }
@@ -504,7 +500,7 @@ export class WebRTCSignaling {
             clearTimeout(this._retry_timer);
             this._retry_timer = null;
         }
-        this.resume_key = newResumeKey();
+        this.resume_key = randomId();
         this._resuming = false;
         this._resume_lines = [];
         try { if (this._ws_conn) this._ws_conn.close(); } catch (e) { /* already closing */ }

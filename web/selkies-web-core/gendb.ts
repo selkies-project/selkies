@@ -136,11 +136,11 @@ function githubToken(): string | undefined {
   return process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
 }
 
-// The object name a GitHub API answer carries as `sha`; undefined where it carries none.
+// The object name a GitHub API answer carries as `sha`; undefined where it carries none or not a 40-hex one.
 async function shaOf(response: Response): Promise<string | undefined> {
   const answer: unknown = await response.json();
   if (typeof answer !== 'object' || answer === null || !('sha' in answer)) return undefined;
-  return typeof answer.sha === 'string' ? answer.sha : undefined;
+  return typeof answer.sha === 'string' ? /^[0-9a-f]{40}$/.exec(answer.sha)?.[0] : undefined;
 }
 
 // The branch's newest commit as git's HTTP ref advertisement names it.

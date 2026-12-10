@@ -513,6 +513,15 @@ export function isMacDesktop(): boolean {
 }
 
 /**
+ * 128 random bits as hex, from the platform's CSPRNG, which pages served over
+ * plain HTTP have too (unlike `crypto.randomUUID`).
+ * @returns 32 lowercase hex digits.
+ */
+export function randomId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
  * This browser tab's id, kept in its sessionStorage: a reload of the page keeps
  * it and another tab has its own, which is how the server tells a page taking
  * its own display back from another page joining it.
@@ -523,8 +532,7 @@ export function pageTabId(): string | null {
   try {
     let id = window.sessionStorage.getItem(key);
     if (!id) {
-      id = (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID()
-        : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+      id = randomId();
       window.sessionStorage.setItem(key, id);
     }
     return id;

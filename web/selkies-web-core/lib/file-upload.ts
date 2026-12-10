@@ -34,6 +34,7 @@
  * @module
  */
 import { sessionAuthHeaders } from './session-token.ts';
+import { randomId } from './util.ts';
 import { elementByTag, isTag, messageOf } from './narrow.ts';
 
 const UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
@@ -149,9 +150,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
                     report('progress', { progress });
                 });
             } else {
-                const transferId = (window.crypto && crypto.randomUUID)
-                    ? crypto.randomUUID()
-                    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+                const transferId = randomId();
                 for (let offset = 0; offset < file.size;) {
                     const end = Math.min(offset + UPLOAD_CHUNK_BYTES, file.size);
                     const headers: Record<string, string> = {

@@ -125,13 +125,13 @@ let mode: StreamingCore | null | void = null;
 
 /**
  * Resolves the transport to start: the injected runtime mode, else the last
- * session's persisted mode, else WebSockets.
+ * session's persisted mode; WebSockets where neither names a transport.
  * @returns `"webrtc"` or `"websockets"`.
  */
 function determineStreamingMode(): string {
     const runtimeMode = (typeof window !== 'undefined' && window.__SELKIES_STREAMING_MODE__) ? window.__SELKIES_STREAMING_MODE__ : undefined;
-    const lastSessionMode = localStorage.getItem(getPrefixedKey('stream_mode'));
-    const finalMode = runtimeMode ? runtimeMode : (lastSessionMode ? lastSessionMode : STREAM_MODE_WEBSOCKETS);
+    const wanted = runtimeMode || localStorage.getItem(getPrefixedKey('stream_mode'));
+    const finalMode = [STREAM_MODE_WEBRTC, STREAM_MODE_WEBSOCKETS].find((m) => m === wanted) ?? STREAM_MODE_WEBSOCKETS;
     console.log(`Streaming mode determined to be: ${finalMode}`);
     return finalMode;
 }
