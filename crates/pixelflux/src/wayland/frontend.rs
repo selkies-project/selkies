@@ -1518,6 +1518,9 @@ impl CompositorHandler for AppState {
     ///      the client's geometry still drifts more than a pixel from the expected fullscreen size,
     ///      send one corrective configure. Finally give the new window keyboard focus so input lands
     ///      on it at once.
+    ///
+    /// An ungrabbed pointer on a subsurface whose branch just lost its buffer (an overlay plane a
+    /// nested compositor retires stays a live `wl_surface`) refocuses at once, onto what is under it.
     fn commit(&mut self, surface: &WlSurface) {
         // New content (a buffer or damage) on any surface but the cursor's, read before the
         // renderer state takes it: the captures render it as it lands (`serve_changes`) and the
@@ -1621,19 +1624,12 @@ impl CompositorHandler for AppState {
             }
         }
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
-        // A hovered subsurface that detaches its buffer (such as an overlay plane a nested
-        // compositor retires) stays alive as a `wl_surface` while no longer mapped; refocus an
-        // ungrabbed pointer at once so focus returns to the surface underneath.
         let subsurface_unmapped = self.seat.get_pointer().is_some_and(|pointer| {
             !pointer.is_grabbed()
                 && matches!(
                     pointer.current_focus(),
-                    Some(FocusTarget::Subsurface(ref focused, _)) if focused == surface
+                    Some(FocusTarget::Subsurface(ref focused, _)) if unmapped_under(focused, surface)
                 )
-                && !smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
-                    s.buffer().is_some()
-                })
-                .unwrap_or(false)
         });
         if subsurface_unmapped {
             self.refocus_pointer();
@@ -3473,6 +3469,20 @@ impl FocusTarget {
     }
 }
 
+/// Whether `focused` is `committed` or lies under it, and `committed` holds no buffer now, which
+/// unmaps its whole branch.
+pub(crate) fn unmapped_under(focused: &WlSurface, committed: &WlSurface) -> bool {
+    std::iter::successors(
+        Some(focused.clone()),
+        smithay::wayland::compositor::get_parent,
+    )
+    .any(|s| s == *committed)
+        && !smithay::backend::renderer::utils::with_renderer_surface_state(committed, |s| {
+            s.buffer().is_some()
+        })
+        .unwrap_or(false)
+}
+
 /// Global logical origin of `target` inside `root`'s mapped surface tree, where `root` sits at
 /// `root_origin`.
 ///
@@ -3544,7 +3554,6 @@ impl LiveClickGrab {
 /// surface when that owner is still mapped.
 fn resolve_click_grab_focus<F>(
     grab_focus: &mut Option<(FocusTarget, Point<f64, Logical>)>,
-    under_focus: Option<&(FocusTarget, Point<f64, Logical>)>,
     mut live_origin: F,
 ) where
     F: FnMut(&FocusTarget) -> Option<Point<f64, Logical>>,
@@ -3560,10 +3569,6 @@ fn resolve_click_grab_focus<F>(
             *grab_target = owner_target;
             *grab_location = owner_loc;
         }
-    } else if let Some((new_target, new_location)) = under_focus
-        && *new_target == *grab_target
-    {
-        *grab_location = *new_location;
     }
 }
 
@@ -3572,12 +3577,10 @@ impl PointerGrab<AppState> for LiveClickGrab {
         &mut self,
         data: &mut AppState,
         handle: &mut PointerInnerHandle<'_, AppState>,
-        focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        _focus: Option<(FocusTarget, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        resolve_click_grab_focus(&mut self.focus, focus.as_ref(), |target| {
-            data.focus_target_location(target)
-        });
+        resolve_click_grab_focus(&mut self.focus, |target| data.focus_target_location(target));
         handle.motion(data, self.focus.clone(), event);
     }
 
@@ -5379,7 +5382,7 @@ mod popup_constraint_tests {
 
 #[cfg(test)]
 mod subsurface_click_grab_tests {
-    use super::{FocusTarget, resolve_click_grab_focus, surface_origin_in_tree};
+    use super::{FocusTarget, resolve_click_grab_focus, surface_origin_in_tree, unmapped_under};
     use smithay::backend::renderer::utils::on_commit_buffer_handler;
     use smithay::desktop::Window;
     use smithay::reexports::wayland_server::{
@@ -5666,15 +5669,11 @@ mod subsurface_click_grab_tests {
         let sub_target = FocusTarget::Subsurface(sub_s.clone(), Box::new(owner_target.clone()));
         let mut grab_focus = Some((sub_target.clone(), (100.0, 100.0).into()));
 
-        // Move the overlay subsurface to the bottom of the screen while the pointer drags
-        // outside it (so hit-testing now returns the owning root window instead of the
-        // subsurface).
         subsurface.set_position(0, 2110);
         root_c.commit();
         pump(&mut display, &mut server, &conn, &mut queue, &mut client);
 
-        let under_root = (owner_target.clone(), (0.0, 0.0).into());
-        resolve_click_grab_focus(&mut grab_focus, Some(&under_root), |target| match target {
+        resolve_click_grab_focus(&mut grab_focus, |target| match target {
             FocusTarget::Window(_) => Some(root_origin.to_f64()),
             FocusTarget::Subsurface(sub, _) => {
                 surface_origin_in_tree(&root_s, root_origin, sub).map(Point::to_f64)
@@ -5685,22 +5684,22 @@ mod subsurface_click_grab_tests {
         let (held_target, held_origin) = grab_focus.clone().unwrap();
         assert_eq!(held_target, sub_target);
         assert_eq!(held_origin, (0.0, 2110.0).into());
-        // Global pointer (500, 400) -> subsurface-local (500, -1710); adding the client's
-        // live subsurface offset (0, 2110) recovers (500, 400) with zero off-screen jump.
         let pointer_global: Point<f64, Logical> = (500.0, 400.0).into();
         let sent_local = pointer_global - held_origin;
         assert_eq!(sent_local + Point::from((0.0, 2110.0)), pointer_global);
 
-        // Detach the subsurface's buffer mid-drag (null buffer commit): the subsurface stays
-        // alive as a wl_surface, so the grab must re-anchor cleanly to the owning window.
         sub_c.attach(None, 0, 0);
         sub_c.commit();
         root_c.commit();
         pump(&mut display, &mut server, &conn, &mut queue, &mut client);
 
         assert_eq!(surface_origin_in_tree(&root_s, root_origin, &sub_s), None);
+        assert!(unmapped_under(&sub_s, &sub_s));
+        assert!(unmapped_under(&grand_s, &sub_s));
+        assert!(!unmapped_under(&grand_s, &root_s));
+        assert!(!unmapped_under(&root_s, &sub_s));
 
-        resolve_click_grab_focus(&mut grab_focus, Some(&under_root), |target| match target {
+        resolve_click_grab_focus(&mut grab_focus, |target| match target {
             FocusTarget::Window(_) => Some(root_origin.to_f64()),
             FocusTarget::Subsurface(sub, _) => {
                 surface_origin_in_tree(&root_s, root_origin, sub).map(Point::to_f64)
