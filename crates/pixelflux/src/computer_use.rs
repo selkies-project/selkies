@@ -745,8 +745,8 @@ struct CuActionRequest {
     quiet_ms: Option<u64>,
 }
 
-fn ok_json() -> String {
-    let counter = crate::screen_change::global().counter(0);
+fn ok_json(display: u32) -> String {
+    let counter = crate::screen_change::global().counter(display);
     format!("{{\"result\":\"ok\",\"change_counter\":{counter}}}")
 }
 
@@ -837,9 +837,9 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                     ));
                 }
             }
+            let counter = crate::screen_change::global().counter(display);
             let png = b.screenshot_png(display)?;
             let b64 = BASE64.encode(&png);
-            let counter = crate::screen_change::global().counter(display);
             Ok(format!(
                 "{{\"data\":\"{}\",\"change_counter\":{counter}}}",
                 b64
@@ -850,7 +850,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
             let coord = req.coordinate.ok_or("Missing coordinate")?;
             let (fx, fy) = handle_coord(coord);
             b.mouse_move(fx, fy);
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "left_click" | "right_click" | "middle_click" => {
@@ -879,7 +879,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 sleep_ms(10);
                 b.key(sc, false);
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "double_click" | "triple_click" => {
@@ -907,7 +907,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 sleep_ms(10);
                 b.key(sc, false);
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "left_click_drag" => {
@@ -922,17 +922,17 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
             b.mouse_move(ex, ey);
             sleep_ms(30);
             b.button(CuButton::Left, false);
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "left_mouse_down" => {
             b.button(CuButton::Left, true);
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "left_mouse_up" => {
             b.button(CuButton::Left, false);
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "type" => {
@@ -951,7 +951,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 match crate::wayland::vkclient::type_text_to(&sock, text) {
                     Ok(()) => {
                         *FAILED_SOCK.lock().unwrap() = None;
-                        return Ok(ok_json());
+                        return Ok(ok_json(req.display.unwrap_or(0)));
                     }
                     Err(e) => {
                         let mut last = FAILED_SOCK.lock().unwrap();
@@ -1004,7 +1004,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                     }
                 });
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "key" => {
@@ -1079,7 +1079,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                     b.key(sc, false);
                 }
             });
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "hold_key" => {
@@ -1106,7 +1106,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                     b.key(m, false);
                 }
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "scroll" => {
@@ -1141,7 +1141,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 sleep_ms(10);
                 b.key(sc, false);
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "cursor_position" => {
@@ -1168,7 +1168,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 Ok(wait_result_json(res))
             } else {
                 sleep_ms((duration * 1000.0) as u64);
-                Ok(ok_json())
+                Ok(ok_json(req.display.unwrap_or(0)))
             }
         }
 
@@ -1198,8 +1198,8 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
             let bottom = clamp(y1.round() as u32, top + 1, dh as u32);
             let crop_w = right - left;
             let crop_h = bottom - top;
-            let png = b.screenshot_png(display)?;
             let counter = crate::screen_change::global().counter(display);
+            let png = b.screenshot_png(display)?;
             if crop_w > 0
                 && crop_h > 0
                 && let Ok(img) = image::load_from_memory(&png)
@@ -1901,6 +1901,14 @@ mod tests {
         assert_eq!(reply["elapsed_ms"], 0);
         assert_eq!(reply["change_counter"], start + 1);
         assert_eq!(reply["region"], serde_json::json!([10, 20, 210, 170]));
+
+        // Plain `wait` answers with the counter of the display it names.
+        let req: CuActionRequest = serde_json::from_str(&format!(
+            r#"{{"action":"wait","display":{display},"duration":0.01}}"#
+        ))
+        .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&handle_action(req, &backend)).unwrap();
+        assert_eq!(reply["change_counter"], start + 1);
 
         // Non-finite durations clamp cleanly rather than panicking.
         assert_eq!(clamp_wait_seconds(Some(f64::NAN), 1.0), 1.0);
