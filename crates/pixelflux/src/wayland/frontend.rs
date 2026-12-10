@@ -1557,6 +1557,7 @@ impl CompositorHandler for AppState {
                         .element_location(w)
                         .map(|loc| (loc, w.geometry().size))
                 });
+            let placed = root_origin.is_some();
             if let Some((loc, size)) = root_origin {
                 if rects.is_empty() && size.w > 0 && size.h > 0 {
                     rects.push(crate::screen_change::ChangeRect {
@@ -1597,8 +1598,7 @@ impl CompositorHandler for AppState {
                     if rects.is_empty() {
                         crate::screen_change::global().note_change(node.id, None);
                     } else {
-                        // A display counts only the damage on it.
-                        let on_display: Vec<_> = match bounds {
+                        let on_display: Vec<_> = match bounds.filter(|_| placed) {
                             Some(b) => rects.iter().filter_map(|r| r.clipped(b)).collect(),
                             None => rects.clone(),
                         };

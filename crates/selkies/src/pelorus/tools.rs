@@ -840,8 +840,8 @@ async fn screenshot(args: &Json) -> Output {
     }
     let Some(id) = args.get("window").filter(|v| !v.is_null()) else {
         return match tokio::task::spawn_blocking(|| {
-            let png = pixelflux::screenshot_png(0).map_err(|e| e.to_string())?;
             let counter = pixelflux::computer_use::screen_change_counter(0);
+            let png = pixelflux::screenshot_png(0).map_err(|e| e.to_string())?;
             Ok::<_, String>((png, counter))
         })
         .await
