@@ -235,6 +235,8 @@ jobs:
         run: cargo test --locked -p pixelflux --test wire_header -- --include-ignored
       - name: A withdrawn cursor sink hands the cursor back, on X11 and the compositor
         run: cargo test --locked -p pixelflux --test cursor_handoff -- --include-ignored
+      - name: The agent's wait sees what an X11 window draws
+        run: cargo test --locked -p pixelflux --test screen_change_x11 -- --include-ignored
       - name: Each frame's capture and encode instants, on X11 and the compositor
         # Optimized: the bound on a 720p frame's host leg is a real build's, and an
         # unoptimized X11 conversion alone exceeds it

@@ -108,12 +108,17 @@ pub(crate) fn ensure_x11_change_watcher() {
                 let _ = ready_tx.send(false);
                 return;
             };
+            // The server reports the whole root damaged as the watch is created, which is no change.
+            let _ = damage.take_reported(&conn);
             let _ = conn.flush();
             X11_WATCHER_RUNNING.store(true, Ordering::Release);
             let _ = ready_tx.send(true);
 
             loop {
-                if !super::readable(&conn, Duration::from_secs(5)) {
+                // A report read while the connection waited for a reply sits in x11rb's queue,
+                // where the socket's readiness cannot show it, and the server sends no other
+                // until it is taken.
+                if !damage.reported_anew(&conn) && !super::readable(&conn, Duration::from_secs(5)) {
                     // Check liveness on idle ticks so a dead display clears the flag.
                     if conn
                         .get_input_focus()
