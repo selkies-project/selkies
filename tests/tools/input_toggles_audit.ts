@@ -43,6 +43,7 @@ function rig(attached = true): {
         setMacCmdAsCtrl: log('setMacCmdAsCtrl'),
         setMacCtrlClickAsRightClick: log('setMacCtrlClickAsRightClick'),
         setKeysOnly: log('setKeysOnly'),
+        setMacOptionAsAlt: log('setMacOptionAsAlt'),
     };
     const toggles = createInputToggles({
         handler: () => (attached ? handler : null),
@@ -146,7 +147,8 @@ for (const toggle of INPUT_TOGGLES) {
     toggles.applyAll();
     check('without a handler the values are kept, and a handler made later is given them',
           JSON.stringify(calls) === JSON.stringify(['setRawPointerMotion(true)', 'setMacCmdAsCtrl(true)',
-                                                    'setMacCtrlClickAsRightClick(true)', 'setKeysOnly(true)']), calls);
+                                                    'setMacCtrlClickAsRightClick(true)', 'setKeysOnly(true)',
+                                                    'setMacOptionAsAlt(false)']), calls);
 }
 
 process.exit(failed ? 1 : 0);

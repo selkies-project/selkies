@@ -776,6 +776,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "mac_option_as_alt",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Send an Apple client's Option keys as Alt_L and Alt_R so Alt shortcuts (such as M-f/M-b in a terminal or Alt+letter bindings) reach the session as Alt chords instead of macOS level-3 composition. Off, Option composes special characters and dead-key accents from the client layout. On, Option-composed characters and Option dead keys are no longer typed from the Mac. Only Apple clients read it. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "atspi_caret",
         kind: Kind::Bool,
         default: "False",
@@ -3035,6 +3049,10 @@ impl Settings {
 
     pub fn keyboard_keys_only(&self) -> BoolSetting {
         self.bool_setting("keyboard_keys_only")
+    }
+
+    pub fn mac_option_as_alt(&self) -> BoolSetting {
+        self.bool_setting("mac_option_as_alt")
     }
 
     pub fn atspi_caret(&self) -> BoolSetting {

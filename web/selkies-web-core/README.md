@@ -104,6 +104,9 @@ All messages sent to the client must be JavaScript objects with a `type` propert
 *   **`setKeyboardKeysOnly`**
     *   **Payload:** `{ type: 'setKeyboardKeysOnly', value: <boolean> }`
     *   **Description:** Whether the keyboard is taken as keys only, the overlay read-only so no text helper of the client desktop is offered a key. Persisted as the user's `keyboard_keys_only` choice.
+*   **`setMacOptionAsAlt`**
+    *   **Payload:** `{ type: 'setMacOptionAsAlt', value: <boolean> }`
+    *   **Description:** Whether a macOS Option key is sent as `Alt_L`/`Alt_R` so Option chords reach the session as Alt shortcuts instead of level-3 composition. Persisted as the user's `mac_option_as_alt` choice.
 *   **`touchinput:trackpad` / `touchinput:touch`**
     *   **Payload:** `{ type: 'touchinput:trackpad' }` or `{ type: 'touchinput:touch' }`
     *   **Description:** Switches touch interaction between relative trackpad mode and absolute touch mode.

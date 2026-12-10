@@ -254,6 +254,8 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   // Offered only where Control-click is the right click.
   r.macCtrlClickAsRightClick = isSettingRenderable(s.mac_ctrl_click_as_right_click) && isMacDesktop();
   r.keyboardKeysOnly = isSettingRenderable(s.keyboard_keys_only);
+  // Offered only where Option acts as level-3 shift instead of Alt.
+  r.macOptionAsAlt = isSettingRenderable(s.mac_option_as_alt) && isMacDesktop();
   r.videoBitrate = isSettingRenderable(s.video_bitrate);
   r.audioBitrate = isSettingRenderable(s.audio_bitrate);
   // The HiDPI toggle drives use_css_scaling, inverted.

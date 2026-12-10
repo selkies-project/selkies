@@ -16,12 +16,13 @@
 import type { Input } from './input.ts';
 import {
   resolveBoolean, KEYBOARD_KEYS_ONLY_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
-  RAW_POINTER_MOTION_SPEC, type ServerSettingEntry, type SettingSpec,
+  MAC_OPTION_AS_ALT_SPEC, RAW_POINTER_MOTION_SPEC, type ServerSettingEntry, type SettingSpec,
 } from './conditional-settings.ts';
 import { isMacDesktop } from './util.ts';
 
 /** The input handler's setters the toggles are applied through. */
-type ToggleSetter = 'setRawPointerMotion' | 'setMacCmdAsCtrl' | 'setMacCtrlClickAsRightClick' | 'setKeysOnly';
+type ToggleSetter = 'setRawPointerMotion' | 'setMacCmdAsCtrl' | 'setMacCtrlClickAsRightClick' | 'setKeysOnly'
+  | 'setMacOptionAsAlt';
 
 /** A toggle: its setting, the dashboard message that picks it, and the handler's setter. */
 interface InputToggle {
@@ -36,6 +37,7 @@ export const INPUT_TOGGLES: readonly InputToggle[] = [
   { spec: MAC_CMD_AS_CTRL_SPEC, message: 'setMacCmdAsCtrl', setter: 'setMacCmdAsCtrl' },
   { spec: MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, message: 'setMacCtrlClickAsRightClick', setter: 'setMacCtrlClickAsRightClick' },
   { spec: KEYBOARD_KEYS_ONLY_SPEC, message: 'setKeyboardKeysOnly', setter: 'setKeysOnly' },
+  { spec: MAC_OPTION_AS_ALT_SPEC, message: 'setMacOptionAsAlt', setter: 'setMacOptionAsAlt' },
 ];
 
 /** A core's toggles. */
