@@ -2294,8 +2294,8 @@ impl NvencEncoder {
             Arc<CudaFunctions>,
             Arc<NvencLibrary>,
         );
-        /// The first libraries loaded, which stay for the process: each reload of the driver's
-        /// leaks its file descriptors
+        /// The first libraries loaded, which stay loaded for the process rather than closing with
+        /// the last session
         static RESIDENT: std::sync::OnceLock<Libraries> = std::sync::OnceLock::new();
         RESIDENT.get_or_init(|| (egl.clone(), cuda.clone(), nvenc_lib.clone()));
 
