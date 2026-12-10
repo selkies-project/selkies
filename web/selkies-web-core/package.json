@@ -26,6 +26,7 @@
     "typescript": "^7.0.2"
   },
   "overrides": {
+    "css-what": "^8.1.0",
     "@codecov/bundler-plugin-core": {
       "zod": "^4.6.6"
     }

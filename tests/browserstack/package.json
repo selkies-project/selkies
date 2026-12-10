@@ -16,6 +16,7 @@
     "typescript": "^7.0.2"
   },
   "overrides": {
+    "css-what": "^8.1.0",
     "readdir-glob": "^4.0.0"
   }
 }
