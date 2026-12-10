@@ -123,6 +123,10 @@ const safeSetItem = (key: string, value: string): void => {
 
 let mode: StreamingCore | null | void = null;
 
+/** The transport `value` names, if it names one. */
+const transportNamed = (value: unknown): string | undefined =>
+    [STREAM_MODE_WEBRTC, STREAM_MODE_WEBSOCKETS].find((m) => m === value);
+
 /**
  * Resolves the transport to start: the injected runtime mode, else the last
  * session's persisted mode; WebSockets where neither names a transport.
@@ -131,7 +135,7 @@ let mode: StreamingCore | null | void = null;
 function determineStreamingMode(): string {
     const runtimeMode = (typeof window !== 'undefined' && window.__SELKIES_STREAMING_MODE__) ? window.__SELKIES_STREAMING_MODE__ : undefined;
     const wanted = runtimeMode || localStorage.getItem(getPrefixedKey('stream_mode'));
-    const finalMode = [STREAM_MODE_WEBRTC, STREAM_MODE_WEBSOCKETS].find((m) => m === wanted) ?? STREAM_MODE_WEBSOCKETS;
+    const finalMode = transportNamed(wanted) ?? STREAM_MODE_WEBSOCKETS;
     console.log(`Streaming mode determined to be: ${finalMode}`);
     return finalMode;
 }
@@ -147,10 +151,10 @@ function determineStreamingMode(): string {
 function handleMessage(event: MessageEvent<{ type?: string; mode?: string }>): void {
     if (event.origin !== window.location.origin) return;
     const message = event.data;
-    if (message.mode !== undefined && message.type === "mode") {
-        if (![STREAM_MODE_WEBRTC, STREAM_MODE_WEBSOCKETS].includes(message.mode)) return;
-        console.log(`Switching streaming mode to: ${message.mode}`);
-        safeSetItem(getPrefixedKey('stream_mode'), message.mode);
+    const mode = message.type === "mode" ? transportNamed(message.mode) : undefined;
+    if (mode) {
+        console.log(`Switching streaming mode to: ${mode}`);
+        safeSetItem(getPrefixedKey('stream_mode'), mode);
 
         setTimeout(() => {
             window.location.reload();

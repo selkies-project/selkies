@@ -155,7 +155,7 @@ async function advertisedCommit(): Promise<string> {
 // folder: tar entries are a 512-byte header (name, octal size, type, and a
 // ustar name prefix) and the content padded to 512 bytes.
 async function archivedCopy(commit: string): Promise<Buffer> {
-  const url = `${CODELOAD}/${DB_REPO}/tar.gz/${commit}`;
+  const url = `${CODELOAD}/${DB_REPO}/tar.gz/${encodeURIComponent(commit)}`;
   const tar = zlib.gunzipSync(Buffer.from(await (await fetchOk(url)).arrayBuffer()));
   const field = (from: number, length: number) => tar.toString('latin1', from, from + length).split('\0')[0];
   for (let at = 0; at + 512 <= tar.length && tar[at] !== 0; ) {
@@ -184,7 +184,8 @@ async function main() {
     try {
       try {
         commit = await shaOf(await fetchOk(`${API}/repos/${DB_REPO}/commits/${DB_BRANCH}`, headers));
-        reference = Buffer.from(await (await fetchOk(`${API}/repos/${DB_REPO}/contents/${DB_FILE}?ref=${commit}`,
+        if (!commit) throw new Error(`no commit name for ${DB_BRANCH}`);
+        reference = Buffer.from(await (await fetchOk(`${API}/repos/${DB_REPO}/contents/${DB_FILE}?ref=${encodeURIComponent(commit)}`,
           { ...headers, Accept: 'application/vnd.github.raw+json' })).arrayBuffer());
         referenceName = "GitHub's API copy";
       } catch (error) {
@@ -194,7 +195,7 @@ async function main() {
         reference = await archivedCopy(commit);
         referenceName = "the commit's tarball copy";
       }
-      const url = `https://raw.githubusercontent.com/${DB_REPO}/${commit}/${DB_FILE}`;
+      const url = `https://raw.githubusercontent.com/${DB_REPO}/${encodeURIComponent(commit)}/${DB_FILE}`;
       console.log(`Fetching controller DB from ${url}...`);
       body = Buffer.from(await (await fetchOk(url)).arrayBuffer());
       break;
