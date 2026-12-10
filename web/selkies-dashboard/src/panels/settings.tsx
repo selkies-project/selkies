@@ -225,6 +225,11 @@ export function DisplaySettings() {
           title={t(s.keyboardKeysOnly ? 'sections.screen.keyboardKeysOnlyDisableTitle' : 'sections.screen.keyboardKeysOnlyEnableTitle')}
           checked={s.keyboardKeysOnly} onToggle={s.toggleKeyboardKeysOnly} />
       )}
+      {s.show.macOptionAsAlt && (
+        <SwitchRow id="macOptionAsAltToggle" label={t('sections.screen.macOptionAsAltLabel')}
+          title={t(s.macOptionAsAlt ? 'sections.screen.macOptionAsAltDisableTitle' : 'sections.screen.macOptionAsAltEnableTitle')}
+          checked={s.macOptionAsAlt} onToggle={s.toggleMacOptionAsAlt} />
+      )}
       {s.show.hidpi && (
         <SwitchRow id="hidpiToggle" label={t('sections.screen.hidpiLabel')} title={s.hidpiDisabledReason ? t(s.hidpiDisabledReason) : undefined}
           checked={s.hidpiEnabled} onToggle={s.toggleHidpi} disabled={s.hidpiDisabledReason !== null} />

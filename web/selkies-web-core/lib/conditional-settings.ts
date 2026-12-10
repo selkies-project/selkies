@@ -395,11 +395,20 @@ export const MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC: SettingSpec = boolSpec("mac_ctr
 export const KEYBOARD_KEYS_ONLY_SPEC: SettingSpec = boolSpec("keyboard_keys_only", false,
     (value, _ctx, io) => io.postToCore({ type: "setKeyboardKeysOnly", value }));
 
+/**
+ * Whether a macOS Option key is sent as Alt instead of level-3 character
+ * composition. Off unless chosen or set otherwise; only Apple clients read it,
+ * and only a macOS panel offers it. The core owns it, applying and persisting
+ * it on the propagated message.
+ */
+export const MAC_OPTION_AS_ALT_SPEC: SettingSpec = boolSpec("mac_option_as_alt", false,
+    (value, _ctx, io) => io.postToCore({ type: "setMacOptionAsAlt", value }));
+
 const SETTING_SPECS: SettingSpec[] = [
     HIDPI_SPEC, RATE_CONTROL_SPEC, USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC,
     VIDEO_STREAMING_MODE_SPEC, USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, CPU_ENCODE_THREADING_SPEC,
     FORCE_ALIGNED_RESOLUTION_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC,
-    MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC,
+    MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
 ];
 
 /**

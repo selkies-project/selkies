@@ -1990,6 +1990,8 @@ export class Input {
     _altKeysymByCode!: Map<string, number | null>;
     isComposing!: boolean;
     compositionString!: string;
+    _suppressDeadComposition!: boolean;
+    _suppressDeadCompositionArmedAt!: number;
     _pendingChord!: PendingChord | null;
     _momentaryChordMods!: Set<number>;
     _momentaryChordModsTimer!: ReturnType<typeof setTimeout> | null;
@@ -2202,6 +2204,10 @@ export class Input {
         this._altKeysymByCode = new Map();
         this.isComposing = false;
         this.compositionString = "";
+        /** True while suppressing a macOS Option dead-key composition under `macOptionAsAlt`. */
+        this._suppressDeadComposition = false;
+        /** Timestamp of a macOS Option dead-key keydown that may trigger a composition immediately after. */
+        this._suppressDeadCompositionArmedAt = 0;
         /** Shortcut chord that arrived mid-composition, held until the commit lands so it applies after the text. */
         this._pendingChord = null;
         /**
@@ -2327,6 +2333,17 @@ export class Input {
      * method; a soft keyboard types into the assist field either way.
      */
     static keysOnly = false;
+
+    /**
+     * Whether an Apple client's Option keys reach the session as `Alt_L` and
+     * `Alt_R` rather than as macOS level-3 composition: the `mac_option_as_alt`
+     * setting, which the core pushes through `setMacOptionAsAlt`. Off by
+     * default, so Option+key composes special characters and dead-key accents
+     * from the client layout. On, both Option keys emit Alt and Option chords
+     * (including dead keys such as Option+E on US layouts and ASCII Option
+     * symbols on international layouts) arrive as Alt shortcuts.
+     */
+    static macOptionAsAlt = false;
 
     /**
      * Set the first time an engine refuses raw movement, so the option costs one
@@ -2863,6 +2880,8 @@ export class Input {
         }
         this._keyDownList = {};
         this._altKeysymByCode.clear();
+        this._suppressDeadComposition = false;
+        this._suppressDeadCompositionArmedAt = 0;
         if (this._newestKey) this._trustChordKey(this._newestKey);
         this._newestKey = null;
     }
@@ -3027,13 +3046,15 @@ export class Input {
         }
         if (this.isComposing || event.isComposing || event.keyCode === 229) {
             const armedCtrl = this._altGrArmed;
+            const optionDeadChord = event.key === 'Dead' &&
+                this._macOptionAsAltActive(event) && _altPositionHeld(event);
             // A dead key composes with the key after it: macOS Option+E is
-            // the acute accent's, never Alt+E.
-            if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl) &&
-                event.key !== 'Dead' && !this._composesText(event)) {
+            // the acute accent's, never Alt+E, unless mac_option_as_alt is on.
+            if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl || optionDeadChord) &&
+                (event.key !== 'Dead' || optionDeadChord) && !this._composesText(event)) {
                 const chordKeysym = KeyboardUtil.getKeysymFromCode(event.code);
                 if (chordKeysym) {
-                    if (this.isComposing || event.isComposing) {
+                    if ((this.isComposing || event.isComposing) && !optionDeadChord) {
                         this._pendingChord = {
                             keysym: chordKeysym,
                             ctrl: event.ctrlKey || armedCtrl, alt: event.altKey,
@@ -3041,13 +3062,26 @@ export class Input {
                             at: performance.now(),
                         };
                     } else {
+                        if (optionDeadChord) {
+                            if (this.isComposing) {
+                                // WebKit starts the dead-key composition and streams its
+                                // accent before keydown arrives: erase it and suppress the
+                                // rest of this composition.
+                                this._updateCompositionText("");
+                                this._suppressDeadComposition = true;
+                            } else {
+                                this._suppressDeadCompositionArmedAt = performance.now();
+                            }
+                        }
                         if (this._altGrArmed) {
                             this._altGrArmed = false;
                             clearTimeout(this._altGrTimeout);
                         }
                         const missingMods = this._missingChordModifiers({
-                            ctrl: event.ctrlKey || armedCtrl, alt: event.altKey,
-                            meta: event.metaKey, shift: event.shiftKey,
+                            ctrl: event.ctrlKey || armedCtrl,
+                            alt: event.altKey || optionDeadChord,
+                            meta: event.metaKey && !this._commandIsControl(),
+                            shift: event.shiftKey,
                         });
                         this._noteMomentaryChordMods(missingMods);
                         for (const m of missingMods) this.send("kd," + m);
@@ -3063,6 +3097,14 @@ export class Input {
         const code = KeyboardUtil.getKeyCode(event);
         let keysym = KeyboardUtil.getKeysym(event);
 
+        // Gecko reports a macOS Option dead key outside the IME guard (keyCode 0,
+        // isComposing false) with key === 'Dead', which yields a null keysym.
+        if (keysym === null && event.key === 'Dead' &&
+            this._macOptionAsAltActive(event) && _altPositionHeld(event)) {
+            keysym = KeyboardUtil.getKeysymFromCode(event.code);
+            this._suppressDeadCompositionArmedAt = performance.now();
+        }
+
         if (this._altGrArmed) {
             this._altGrArmed = false;
             clearTimeout(this._altGrTimeout);
@@ -3074,12 +3116,22 @@ export class Input {
         }
 
         if (keysym !== null && !this._composesText(event) &&
-            (event.ctrlKey || event.metaKey || event.altKey)) {
+            (event.ctrlKey || event.metaKey || event.altKey ||
+                (this._macOptionAsAltActive(event) && _altPositionHeld(event)))) {
             const kchar = KeyboardUtil.getKey(event);
-            if (typeof kchar === 'string' && [...kchar].length === 1 &&
-                kchar.codePointAt(0)! > 0x7f) {
-                const positional = KeyboardUtil.getKeysymFromCode(event.code);
-                if (positional) keysym = positional;
+            if (typeof kchar === 'string' && [...kchar].length === 1) {
+                const cp = kchar.codePointAt(0)!;
+                // On international macOS layouts Option+letter/digit can emit an ASCII symbol
+                // (e.g. DE Option+L -> '@', Option+5 -> '['); recover the base physical key
+                // when mac_option_as_alt turns Option into Alt.
+                const macOptionRemappedAscii = this._macOptionAsAltActive(event) &&
+                    _altPositionHeld(event) &&
+                    (event.code.startsWith('Key') || event.code.startsWith('Digit')) &&
+                    !/^[A-Za-z0-9]$/.test(kchar);
+                if (cp > 0x7f || macOptionRemappedAscii) {
+                    const positional = KeyboardUtil.getKeysymFromCode(event.code);
+                    if (positional) keysym = positional;
+                }
             }
         }
 
@@ -3113,16 +3165,24 @@ export class Input {
         }
 
         if ((browser.isMac() || browser.isIOS()) && _isPhysicalKey(event)) {
-            switch (keysym) {
-                // Command stands in for Alt only while it stands in for Control:
-                // sent as itself, it has to arrive as the Super it is.
-                case KeyTable.XK_Super_L:
-                    if (Input.macCmdAsCtrl) keysym = KeyTable.XK_Alt_L;
-                    break;
-                // X11 convention maps the right Command key onto Super_L.
-                case KeyTable.XK_Super_R: keysym = KeyTable.XK_Super_L; break;
-                case KeyTable.XK_Alt_L: keysym = KeyTable.XK_Mode_switch; break;
-                case KeyTable.XK_Alt_R: keysym = KeyTable.XK_ISO_Level3_Shift; break;
+            if (Input.macOptionAsAlt && (code === 'AltLeft' || code === 'AltRight')) {
+                // Normalize Blink, Gecko (AltGraph), and WebKit (Meta_L/R) Option presses
+                // to Alt_L / Alt_R so both shortcut recorders and Alt chords receive Alt.
+                keysym = code === 'AltLeft' ? KeyTable.XK_Alt_L : KeyTable.XK_Alt_R;
+            } else {
+                switch (keysym) {
+                    // Command stands in for Alt only while it stands in for Control and
+                    // Option is not already mapped to Alt: otherwise Command stays Super_L
+                    // (and still swaps to Control_L on Cmd+key) so Cmd+Option never collides
+                    // on Alt_L.
+                    case KeyTable.XK_Super_L:
+                        if (Input.macCmdAsCtrl && !Input.macOptionAsAlt) keysym = KeyTable.XK_Alt_L;
+                        break;
+                    // X11 convention maps the right Command key onto Super_L.
+                    case KeyTable.XK_Super_R: keysym = KeyTable.XK_Super_L; break;
+                    case KeyTable.XK_Alt_L: keysym = KeyTable.XK_Mode_switch; break;
+                    case KeyTable.XK_Alt_R: keysym = KeyTable.XK_ISO_Level3_Shift; break;
+                }
             }
         }
 
@@ -3172,13 +3232,14 @@ export class Input {
         // its autorepeats as another; Blink's keyup then finds nothing held.
         const tap = browser.isMac() && event.metaKey && _isPhysicalKey(event) &&
             keysym !== null && !MODIFIER_STATE_BY_CODE[code];
+        const macAltHeld = this._macOptionAsAltActive(event) && _altPositionHeld(event);
         // Meta is exempt while the macOS Cmd-to-Ctrl swap carries the chord.
         if (keysym !== null && !MODIFIER_STATE_BY_CODE[code] &&
-            (event.ctrlKey || event.altKey || event.metaKey) &&
+            (event.ctrlKey || event.altKey || event.metaKey || macAltHeld) &&
             !this._composesText(event)) {
             const missingMods = this._missingChordModifiers({
                 ctrl: event.ctrlKey,
-                alt: event.altKey,
+                alt: event.altKey || macAltHeld,
                 meta: event.metaKey && !this._commandIsControl(),
                 shift: event.shiftKey,
             });
@@ -3333,6 +3394,14 @@ export class Input {
         this.compositionString = "";
         this._lastTextInputCommit = null;
         this._pendingChord = null;
+        if (this._suppressDeadCompositionArmedAt > 0 &&
+            (performance.now() - this._suppressDeadCompositionArmedAt) < 150) {
+            this._suppressDeadComposition = true;
+            this._suppressDeadCompositionArmedAt = 0;
+        } else {
+            this._suppressDeadComposition = false;
+            this._suppressDeadCompositionArmedAt = 0;
+        }
     }
 
     /**
@@ -3366,6 +3435,7 @@ export class Input {
     _compositionUpdate(event: CompositionEvent): void {
         if (!this._guac_markEvent(event)) return;
         if (!this.isComposing) return;
+        if (this._suppressDeadComposition) return;
         this._updateCompositionText(event.data);
     }
 
@@ -3379,6 +3449,14 @@ export class Input {
     _compositionEnd(event: CompositionEvent): void {
         if (!this._guac_markEvent(event)) return;
         if (!this.isComposing) return;
+        if (this._suppressDeadComposition) {
+            this._suppressDeadComposition = false;
+            this._suppressDeadCompositionArmedAt = 0;
+            this.isComposing = false;
+            this.compositionString = "";
+            this._clearCompositionHostSoon();
+            return;
+        }
         if (this._pendingChord !== null) {
             setTimeout((): void => this._flushPendingChord(), 0);
         }
@@ -3492,6 +3570,10 @@ export class Input {
      */
     _handleTextInput(event: InputEvent): void {
         if (!event.data) return;
+        if (this._suppressDeadComposition) {
+            this._clearCompositionHostSoon();
+            return;
+        }
         if (this._chordEchoPending()) return;
         if (this.isComposing && this.compositionString === event.data) {
             // Blink's last update carried the commit, so the server holds it already.
@@ -3600,6 +3682,11 @@ export class Input {
         return _altPositionHeld(event) && this._altShiftsLevel(event);
     }
 
+    /** Whether the current physical keyboard event runs with macOS Option mapped to Alt. */
+    _macOptionAsAltActive(event: KeyboardEvent): boolean {
+        return (browser.isMac() || browser.isIOS()) && Input.macOptionAsAlt && _isPhysicalKey(event);
+    }
+
     /**
      * Whether every Alt-position key down is a level shift rather than Alt.
      * This client wraps Alt_L around a chord because it read the Alt-position
@@ -3607,11 +3694,13 @@ export class Input {
      * `getKeysym` remaps put macOS Option on Mode_switch, ISO_Level3_Shift, or
      * Meta_L there, and only Alt_L/Alt_R name the action modifier. With
      * nothing resolved for it -- a keydown an IME or an OS grab swallowed --
-     * only an engine's own `AltGraph` says it shifted a level.
+     * only an engine's own `AltGraph` says it shifted a level, unless
+     * `mac_option_as_alt` explicitly maps Option to Alt.
      * @param event
      * @returns
      */
     _altShiftsLevel(event: KeyboardEvent): boolean {
+        if (this._macOptionAsAltActive(event)) return false;
         if (this._altKeysymByCode.size === 0) {
             return typeof event.getModifierState === 'function' &&
                 event.getModifierState('AltGraph');
@@ -5197,6 +5286,28 @@ export class Input {
     /** Makes the overlay read-only while the keyboard is keys only (`keysOnly`), and editable otherwise. */
     _applyKeysOnly(): void {
         this.element.toggleAttribute('readonly', Input.keysOnly);
+    }
+
+    /**
+     * Applies the Option-as-Alt setting. Any Option key currently held is
+     * released first and cleared from `_altKeysymByCode` so toggling live
+     * cannot leave `Mode_switch`, `Meta_L`, or `Alt_L`/`Alt_R` stuck.
+     * @param enabled
+     */
+    setMacOptionAsAlt(enabled: boolean): void {
+        const want = !!enabled;
+        if (Input.macOptionAsAlt === want) return;
+        Input.macOptionAsAlt = want;
+        console.log(`Input: macOS Option sent as ${want ? 'Alt' : 'level shift'}.`);
+        for (const option of ['AltLeft', 'AltRight']) {
+            const held = this._keyDownList[option];
+            if (held) {
+                this._sendKeyEvent(held, option, false);
+            }
+            this._altKeysymByCode.delete(option);
+        }
+        this._suppressDeadComposition = false;
+        this._suppressDeadCompositionArmedAt = 0;
     }
 
     /** Switches between the CSS cursor and the page-drawn cursor canvas. */
