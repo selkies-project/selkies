@@ -3126,7 +3126,7 @@ export class Input {
                 // when mac_option_as_alt turns Option into Alt.
                 const macOptionRemappedAscii = this._macOptionAsAltActive(event) &&
                     _altPositionHeld(event) &&
-                    (event.code.startsWith('Key') || event.code.startsWith('Digit')) &&
+                    (code.startsWith('Key') || code.startsWith('Digit')) &&
                     !/^[A-Za-z0-9]$/.test(kchar);
                 if (cp > 0x7f || macOptionRemappedAscii) {
                     const positional = KeyboardUtil.getKeysymFromCode(event.code);
@@ -3310,6 +3310,7 @@ export class Input {
         }
 
         this._altKeysymByCode.delete(code);
+        if (event.key === 'Dead') this._suppressDeadCompositionArmedAt = 0;
         const keysym = this._keyDownList[code];
         this._sendKeyEvent(keysym, code, false);
         const modState = MODIFIER_STATE_BY_CODE[code];

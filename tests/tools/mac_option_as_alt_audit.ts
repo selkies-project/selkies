@@ -302,6 +302,23 @@ function makeInput(platform: string, on: boolean, userAgent?: string): { input: 
         JSON.stringify(sent));
 }
 
+// 9b. An IME composition starting just after an Option dead key's keyup is the user's own, not the dead key's.
+{
+    const { input } = makeInput('MacIntel', true);
+    now += 10;
+    input._handleKeyDown(keyEvent('keydown', { key: 'AltGraph', code: 'AltLeft', location: 1, altGraph: true }));
+    now += 10;
+    input._handleKeyDown(keyEvent('keydown', { key: 'Dead', code: 'KeyE', keyCode: 0, alt: true, altGraph: true }));
+    now += 10;
+    input._handleKeyUp(keyEvent('keyup', { key: 'Dead', code: 'KeyE', keyCode: 0, alt: true, altGraph: true }));
+    now += 10;
+    input._handleKeyUp(keyEvent('keyup', { key: 'AltGraph', code: 'AltLeft', location: 1 }));
+    now += 20;
+    input._compositionStart(compEvent('compositionstart', ''));
+    check('an IME composition right after an Option dead key is not suppressed',
+        input._suppressDeadComposition === false, String(input._suppressDeadComposition));
+}
+
 // 10. Cmd+Option+Z with both macCmdAsCtrl and macOptionAsAlt keeps Command on Super_L without Alt_L collision.
 {
     const { input, sent } = makeInput('MacIntel', true);
