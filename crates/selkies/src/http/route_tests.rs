@@ -4302,7 +4302,7 @@ async fn diagnostics_route_enforces_controller_access_and_gates_server_log_in_se
             .as_object()
             .unwrap(),
     );
-    let app = TestServer::start(build(state, vec![])).await;
+    let app = TestServer::start(build(state.clone(), vec![])).await;
 
     let anon = app.call("GET", "/api/diagnostics", &[]).await;
     assert_eq!(anon.status, 401);
@@ -4347,5 +4347,95 @@ async fn diagnostics_route_enforces_controller_access_and_gates_server_log_in_se
     let master_json: serde_json::Value = serde_json::from_str(&master.body).unwrap();
     assert!(master_json["server_log"].is_array());
     assert!(master_json["server_log_omitted"].is_null());
+
+    state.tokens.provision(
+        json!({CTRL: {"role": "controller"}, VIEW: {"role": "viewer"}, "unit-roleless-token": {}})
+            .as_object()
+            .unwrap(),
+    );
+    let path = "/api/diagnostics";
+    let (ctrl_query, view_query) = (
+        format!("{path}?token={CTRL}"),
+        format!("{path}?token={VIEW}"),
+    );
+    let (ctrl_cookie, view_cookie, roleless) =
+        (cookie(CTRL), cookie(VIEW), bearer("unit-roleless-token"));
+    for (label, path, headers, status) in [
+        (
+            "controller cookie",
+            path,
+            vec![("cookie", ctrl_cookie.as_str())],
+            200,
+        ),
+        (
+            "controller cookie from another site",
+            path,
+            vec![
+                ("cookie", ctrl_cookie.as_str()),
+                ("origin", "https://evil.example"),
+            ],
+            200,
+        ),
+        ("controller ?token=", ctrl_query.as_str(), vec![], 200),
+        (
+            "viewer cookie",
+            path,
+            vec![("cookie", view_cookie.as_str())],
+            403,
+        ),
+        ("viewer ?token=", view_query.as_str(), vec![], 403),
+        (
+            "roleless Bearer",
+            path,
+            vec![("authorization", roleless.as_str())],
+            403,
+        ),
+    ] {
+        let r = app.call("GET", path, &headers).await;
+        assert_eq!(r.status, status, "{label}");
+        if status == 200 {
+            let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            assert!(
+                body["server_log"].is_null(),
+                "{label}: only the operator reads the log"
+            );
+            assert!(
+                r.header("access-control-allow-origin").is_none(),
+                "{label}: no page of another site reads it"
+            );
+        }
+    }
+    app.stop().await;
+
+    let state = AppState::new(
+        HttpConfig {
+            master_token: String::new(),
+            enable_basic_auth: true,
+            basic_auth_viewonly_password: VIEW_PASSWORD.clone(),
+            ..secure_config()
+        },
+        FixedSupervisor::new(Some("websockets"), &["websockets"]),
+    );
+    let app = TestServer::start(build(state, vec![])).await;
+    let r = app
+        .call(
+            "GET",
+            path,
+            &[("authorization", &basic("user", &VIEW_PASSWORD))],
+        )
+        .await;
+    assert_eq!(
+        r.status, 403,
+        "the view-only password cannot read diagnostics"
+    );
+    let r = app
+        .call("GET", path, &[("authorization", &basic("user", &PASSWORD))])
+        .await;
+    assert_eq!(r.status, 200, "Basic reads diagnostics");
+    let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert!(
+        body["server_log"].is_array(),
+        "outside secure mode the log comes along"
+    );
     app.stop().await;
 }

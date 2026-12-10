@@ -2194,11 +2194,11 @@ mod tests {
             &[],
         );
         let diag = Json::Object(s.diagnostics_settings());
-        let serialized = diag.to_string();
-        for secret in secrets {
+        for (name, value) in diag.as_object().unwrap() {
+            let value = value.to_string();
             assert!(
-                !serialized.contains(secret),
-                "diagnostics leaked secret {secret:?} in {serialized}"
+                !secrets.iter().any(|secret| value.contains(secret)),
+                "{name} is not redacted"
             );
         }
         assert_eq!(diag["master_token"], json!("[redacted]"));
