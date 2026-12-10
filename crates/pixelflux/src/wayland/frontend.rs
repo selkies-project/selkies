@@ -1535,29 +1535,20 @@ impl CompositorHandler for AppState {
                 let scale = current.buffer_scale.max(1);
                 let mut rects = Vec::new();
                 for dmg in &current.damage {
-                    let (x, y, w, h) = match *dmg {
+                    let (x, y, w, h, scale) = match *dmg {
                         smithay::wayland::compositor::Damage::Surface(r) => {
-                            (r.loc.x, r.loc.y, r.size.w, r.size.h)
+                            (r.loc.x, r.loc.y, r.size.w, r.size.h, 1)
                         }
-                        smithay::wayland::compositor::Damage::Buffer(r) => (
-                            r.loc.x / scale,
-                            r.loc.y / scale,
-                            (r.size.w + scale - 1) / scale,
-                            (r.size.h + scale - 1) / scale,
-                        ),
+                        smithay::wayland::compositor::Damage::Buffer(r) => {
+                            (r.loc.x, r.loc.y, r.size.w, r.size.h, scale)
+                        }
                     };
-                    if w > 0 && h > 0 {
-                        rects.push(crate::screen_change::ChangeRect {
-                            x,
-                            y,
-                            width: w as u32,
-                            height: h as u32,
-                        });
-                    }
+                    rects.extend(crate::screen_change::ChangeRect::from_damage(
+                        x, y, w, h, scale,
+                    ));
                 }
                 Some(rects)
             });
-        let new_content = commit_damage.is_some();
         // Under host capture the host's frames are what is captured, and they mark their own.
         if let Some(mut rects) = commit_damage
             && self.host.is_none()
@@ -1592,14 +1583,32 @@ impl CompositorHandler for AppState {
                 .iter()
                 .map(|node| shows_surface(&self.space, &node.output, &root))
                 .collect();
+            let bounds: Vec<Option<crate::screen_change::ChangeRect>> = self
+                .output_nodes
+                .iter()
+                .map(|node| {
+                    let g = self.space.output_geometry(&node.output)?;
+                    Some(crate::screen_change::ChangeRect {
+                        x: g.loc.x,
+                        y: g.loc.y,
+                        width: u32::try_from(g.size.w).ok()?,
+                        height: u32::try_from(g.size.h).ok()?,
+                    })
+                })
+                .collect();
             let on_root = root == *surface;
             let root = root.id();
-            for (node, shown) in self.output_nodes.iter_mut().zip(shown) {
+            for ((node, shown), bounds) in self.output_nodes.iter_mut().zip(shown).zip(bounds) {
                 if shown {
                     if rects.is_empty() {
                         crate::screen_change::global().note_change(node.id, None);
                     } else {
-                        crate::screen_change::global().note_damage(node.id, &rects);
+                        // A display counts only the damage on it.
+                        let on_display: Vec<_> = match bounds {
+                            Some(b) => rects.iter().filter_map(|r| r.clipped(b)).collect(),
+                            None => rects.clone(),
+                        };
+                        crate::screen_change::global().note_damage(node.id, &on_display);
                     }
                 }
                 if let Some(cap) = node.capture.as_mut() {
@@ -1611,7 +1620,6 @@ impl CompositorHandler for AppState {
                 }
             }
         }
-        let _ = new_content;
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
         if let Some((icon, offset)) = self.dnd_icon.as_mut()
             && icon == surface

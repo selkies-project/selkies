@@ -66,6 +66,37 @@ impl ChangeRect {
         u64::from(self.width).saturating_mul(u64::from(self.height))
     }
 
+    /// Damage given at `scale` (buffer pixels; 1 for surface coordinates), rounded out to the
+    /// surface's coordinates. Whole-surface damage (`i32::MAX` wide, as clients send it) stays
+    /// positive.
+    pub fn from_damage(x: i32, y: i32, w: i32, h: i32, scale: i32) -> Option<Self> {
+        let scale = i64::from(scale.max(1));
+        let len = |v: i32| u32::try_from((i64::from(v) + scale - 1) / scale).ok();
+        let (width, height) = (len(w)?, len(h)?);
+        (width > 0 && height > 0).then(|| Self {
+            x: i32::try_from(i64::from(x).div_euclid(scale)).unwrap_or(i32::MIN),
+            y: i32::try_from(i64::from(y).div_euclid(scale)).unwrap_or(i32::MIN),
+            width,
+            height,
+        })
+    }
+
+    /// The part of `self` inside `bounds`, if any.
+    pub fn clipped(self, bounds: Self) -> Option<Self> {
+        let x0 = i64::from(self.x).max(i64::from(bounds.x));
+        let y0 = i64::from(self.y).max(i64::from(bounds.y));
+        let x1 = (i64::from(self.x) + i64::from(self.width))
+            .min(i64::from(bounds.x) + i64::from(bounds.width));
+        let y1 = (i64::from(self.y) + i64::from(self.height))
+            .min(i64::from(bounds.y) + i64::from(bounds.height));
+        (x1 > x0 && y1 > y0).then(|| Self {
+            x: i32::try_from(x0).unwrap_or(i32::MAX),
+            y: i32::try_from(y0).unwrap_or(i32::MAX),
+            width: u32::try_from(x1 - x0).unwrap_or(u32::MAX),
+            height: u32::try_from(y1 - y0).unwrap_or(u32::MAX),
+        })
+    }
+
     /// Smallest rectangle enclosing both `self` and `other`.
     pub fn union(self, other: Self) -> Self {
         if self.width == 0 || self.height == 0 {
@@ -434,6 +465,56 @@ pub fn global() -> &'static ScreenChangeTracker {
 mod tests {
     use super::*;
     use std::thread;
+
+    /// Whole-buffer damage at any scale converts without overflow and, clipped to a display,
+    /// covers that display.
+    #[test]
+    fn whole_buffer_damage_counts_as_the_display_it_covers() {
+        let display = ChangeRect {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        for scale in [1, 2, 3] {
+            let whole = ChangeRect::from_damage(0, 0, i32::MAX, i32::MAX, scale).unwrap();
+            assert!(
+                whole.width > 0 && whole.height > 0,
+                "scale {scale}: {whole:?}"
+            );
+            let placed = ChangeRect {
+                x: 1900,
+                y: -10,
+                ..whole
+            };
+            assert_eq!(
+                placed.clipped(display),
+                Some(display),
+                "scale {scale}: {placed:?}"
+            );
+            let tracker = ScreenChangeTracker::new();
+            assert!(tracker.note_damage(2, &[placed.clipped(display).unwrap()]));
+            assert_eq!(tracker.counter(2), 1);
+        }
+        assert_eq!(
+            ChangeRect::from_damage(3, 5, 3, 3, 2),
+            Some(ChangeRect {
+                x: 1,
+                y: 2,
+                width: 2,
+                height: 2
+            })
+        );
+        assert_eq!(ChangeRect::from_damage(0, 0, 0, 4, 2), None);
+        assert_eq!(ChangeRect::from_damage(0, 0, -4, 4, 1), None);
+        let beside = ChangeRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(beside.clipped(display), None);
+    }
 
     /// A tiny blinking caret below the pixel threshold never moves the counter or wakes wait.
     #[test]
