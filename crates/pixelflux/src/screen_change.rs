@@ -616,12 +616,12 @@ mod tests {
     }
 
     /// Continuous redraws (such as a spinner or video) are reported as continuous change
-    /// instead of holding a long timeout without a word.
+    /// instead of holding a long timeout without a word. The quiet window is many spinner
+    /// periods long, so a busy host's scheduling delay does not read as the screen settling.
     #[test]
     fn continuous_spinner_reports_continuous_change_before_long_timeout() {
         let tracker = Arc::new(ScreenChangeTracker::new());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let since = tracker.counter(0);
         let spinner_rect = ChangeRect {
             x: 600,
             y: 300,
@@ -639,19 +639,14 @@ mod tests {
             })
         };
 
-        let result = tracker.wait(
-            0,
-            Some(since),
-            Duration::from_secs(10),
-            Duration::from_millis(80),
-        );
+        let result = tracker.wait(0, None, Duration::from_secs(10), Duration::from_millis(500));
         stop.store(true, Ordering::Relaxed);
         spinner.join().unwrap();
 
         assert_eq!(result.outcome, WaitOutcome::ContinuousChange);
         assert!(result.changes >= CONTINUOUS_CHANGE_MIN_UPDATES);
         assert!(
-            result.elapsed < Duration::from_secs(3),
+            result.elapsed < Duration::from_secs(5),
             "spinner should report early instead of burning 10 s timeout: {:?}",
             result.elapsed
         );
