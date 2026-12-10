@@ -11,7 +11,7 @@
 //! so a session that is not on localhost needs TLS before those work at all. Turning HTTPS on
 //! is otherwise a two-step job (make a certificate, then point at it), so [`build`] uses the
 //! configured `https_cert`/`https_key` pair when both files exist and otherwise
-//! [`make_self_signed_cert`]: a P-256 pair for `localhost`, the host's name, and the loopback
+//! [`make_self_signed_cert`]: a P-384 pair for `localhost`, the host's name, and the loopback
 //! addresses under both spellings (a published container port is what most deployments type,
 //! and a certificate naming only `localhost` fails hostname verification at 127.0.0.1),
 //! written to the configured path when its directory is writable and to the user's state
@@ -239,7 +239,7 @@ pub fn make_self_signed_cert(cfg: &TlsConfig) -> Result<(PathBuf, PathBuf), TlsE
         }
     }
     let (dns, addresses) = self_signed_names();
-    let key_pair = rcgen::KeyPair::generate()?;
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
     let mut sans = Vec::new();
     for name in &dns {
