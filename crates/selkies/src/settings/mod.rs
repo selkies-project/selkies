@@ -31,6 +31,7 @@
 //! - An override set to `""` means the built-in default; list types keep their explicit
 //!   `""`/`"none"` = disable semantics.
 
+pub mod encoder_probe;
 pub mod table;
 
 use std::collections::{HashMap, HashSet};
@@ -485,7 +486,7 @@ pub struct Settings {
     allowed: HashMap<&'static str, Vec<String>>,
     /// Each range's initial value after the override.
     default_value: HashMap<&'static str, Num>,
-    /// The hardware probe of the encode node, once `resolve_encoder_backends` ran.
+    /// The hardware probe of the encode node, once `narrow_encoders` took it.
     hardware: Option<HardwareProbe>,
     operator_encoder_allowed: Option<Vec<String>>,
     operator_encoder_value: Option<String>,
@@ -1042,7 +1043,7 @@ impl Settings {
     }
 
     /// The backends that serve each video codec on this host, by codec name, or `None`
-    /// before `resolve_encoder_backends` ran, so no consumer hides a choice on a guess.
+    /// before `narrow_encoders` took the probe, so no consumer hides a choice on a guess.
     pub fn encoder_backends(&self) -> Option<HashMap<&'static str, CodecBackends>> {
         let hardware = self.hardware.as_ref()?;
         let software = software_encoders();
@@ -1219,15 +1220,22 @@ impl Settings {
         )
     }
 
-    /// Learn once, at startup, which encoders this host serves, and narrow the encoder menu
-    /// to them: an operator's pick that is not served falls back to the lowest served rung
-    /// with a warning, and a menu narrowed to nothing reverts to every served encoder.
+    /// Probe the encode node in place and narrow the encoder menu to what it serves
+    /// ([`Settings::narrow_encoders`]); the server runs the probe beside its startup instead
+    /// ([`encoder_probe::start`]).
     pub fn resolve_encoder_backends(&mut self) {
-        let auto_gpu = self.str_value("auto_gpu").to_string();
-        self.hardware = Some(match self.encode_node_index() {
+        let probe = match self.encode_node_index() {
             None => HardwareProbe::default(),
-            Some(node) => hardware_probe(node, &auto_gpu),
-        });
+            Some(node) => hardware_probe(node, self.str_value("auto_gpu")),
+        };
+        self.narrow_encoders(probe);
+    }
+
+    /// Take the hardware probe of the encode node and narrow the encoder menu to the encoders
+    /// this host serves: an operator's pick that is not served falls back to the lowest served
+    /// rung with a warning, and a menu narrowed to nothing reverts to every served encoder.
+    pub fn narrow_encoders(&mut self, probe: HardwareProbe) {
+        self.hardware = Some(probe);
         let operator_allowed = self
             .operator_encoder_allowed
             .clone()
