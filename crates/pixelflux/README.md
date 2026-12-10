@@ -708,13 +708,15 @@ curl -s -X POST http://localhost:5000/computer-use \
 # → X=500,Y=300
 ```
 
-**`wait`** - Pause execution for the specified duration (seconds). Durations are capped at 100 seconds.
+**`wait`** - Pause execution for the specified duration (seconds). Durations are capped at 100 seconds. Pass `until_change: true` or `since: <change_counter>` (from an earlier reply) to return as soon as the screen changes and holds still for `quiet_ms` (default 200 ms, 50–5000 ms), or report `"continuous_change"` when an animation such as a spinner never settles:
 
 ```bash
 curl -s -X POST http://localhost:5000/computer-use \
   -H "Authorization: Bearer $PIXELFLUX_CU_TOKEN" -H 'Content-Type: application/json' \
   -d '{"action":"wait","duration":0.5}'
 ```
+
+**`wait_for_change`** - Always performs the change-driven wait (default `duration: 10`, optional `since`, `quiet_ms`, and `display`), returning `status` (`"changed"`, `"continuous_change"`, or `"unchanged"`), `change_counter`, `changes`, `elapsed_ms`, and `region` when coordinates were reported. Every action reply also includes `change_counter`, and `screenshot` accepts optional `since` to skip PNG encoding (`{"unchanged":true,"change_counter":N}`) when nothing changed.
 
 **`zoom`** - Capture and return a cropped base64-encoded PNG of the specified framebuffer region (`[left, top, right, bottom]`):
 

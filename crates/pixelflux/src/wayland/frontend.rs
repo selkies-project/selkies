@@ -1520,17 +1520,73 @@ impl CompositorHandler for AppState {
     ///      on it at once.
     fn commit(&mut self, surface: &WlSurface) {
         // New content (a buffer or damage) on any surface but the cursor's, read before the
-        // renderer state takes it: the captures render it as it lands (`serve_changes`).
-        let new_content = with_states(surface, |states| {
-            states.role != Some("cursor_image") && {
+        // renderer state takes it: the captures render it as it lands (`serve_changes`) and the
+        // change tracker records significant damage even when no stream is capturing.
+        let commit_damage: Option<Vec<crate::screen_change::ChangeRect>> =
+            with_states(surface, |states| {
+                if states.role == Some("cursor_image") {
+                    return None;
+                }
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
-                current.buffer.is_some() || !current.damage.is_empty()
-            }
-        });
+                if current.buffer.is_none() && current.damage.is_empty() {
+                    return None;
+                }
+                let scale = current.buffer_scale.max(1);
+                let mut rects = Vec::new();
+                for dmg in &current.damage {
+                    let (x, y, w, h) = match *dmg {
+                        smithay::wayland::compositor::Damage::Surface(r) => {
+                            (r.loc.x, r.loc.y, r.size.w, r.size.h)
+                        }
+                        smithay::wayland::compositor::Damage::Buffer(r) => (
+                            r.loc.x / scale,
+                            r.loc.y / scale,
+                            (r.size.w + scale - 1) / scale,
+                            (r.size.h + scale - 1) / scale,
+                        ),
+                    };
+                    if w > 0 && h > 0 {
+                        rects.push(crate::screen_change::ChangeRect {
+                            x,
+                            y,
+                            width: w as u32,
+                            height: h as u32,
+                        });
+                    }
+                }
+                Some(rects)
+            });
+        let new_content = commit_damage.is_some();
         // Under host capture the host's frames are what is captured, and they mark their own.
-        if new_content && self.host.is_none() {
+        if let Some(mut rects) = commit_damage
+            && self.host.is_none()
+        {
             let root = callback_root(&self.popups, surface);
+            let root_origin = self
+                .space
+                .elements()
+                .find(|w| w.wl_surface().as_deref() == Some(&root))
+                .and_then(|w| {
+                    self.space
+                        .element_location(w)
+                        .map(|loc| (loc, w.geometry().size))
+                });
+            if let Some((loc, size)) = root_origin {
+                if rects.is_empty() && size.w > 0 && size.h > 0 {
+                    rects.push(crate::screen_change::ChangeRect {
+                        x: loc.x,
+                        y: loc.y,
+                        width: size.w as u32,
+                        height: size.h as u32,
+                    });
+                } else {
+                    for rect in &mut rects {
+                        rect.x = rect.x.saturating_add(loc.x);
+                        rect.y = rect.y.saturating_add(loc.y);
+                    }
+                }
+            }
             let shown: Vec<bool> = self
                 .output_nodes
                 .iter()
@@ -1539,6 +1595,13 @@ impl CompositorHandler for AppState {
             let on_root = root == *surface;
             let root = root.id();
             for (node, shown) in self.output_nodes.iter_mut().zip(shown) {
+                if shown {
+                    if rects.is_empty() {
+                        crate::screen_change::global().note_change(node.id, None);
+                    } else {
+                        crate::screen_change::global().note_damage(node.id, &rects);
+                    }
+                }
                 if let Some(cap) = node.capture.as_mut() {
                     if shown {
                         cap.note_commit(&root, on_root);
@@ -1548,6 +1611,7 @@ impl CompositorHandler for AppState {
                 }
             }
         }
+        let _ = new_content;
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
         if let Some((icon, offset)) = self.dnd_icon.as_mut()
             && icon == surface
@@ -1635,6 +1699,18 @@ impl CompositorHandler for AppState {
                 })
                 .unwrap_or(false);
             if !has_buffer {
+                let loc = self.space.element_location(&window);
+                let size = window.geometry().size;
+                let region = loc.and_then(|l| {
+                    (size.w > 0 && size.h > 0).then_some(crate::screen_change::ChangeRect {
+                        x: l.x,
+                        y: l.y,
+                        width: size.w as u32,
+                        height: size.h as u32,
+                    })
+                });
+                let output_id = window_output_id(&window);
+                crate::screen_change::global().note_change(output_id, region);
                 self.space.unmap_elem(&window);
                 if let Some(id) = window_meta(&window).map(|m| m.id) {
                     crate::wayland::foreign_toplevel::remove(self, id);

@@ -892,6 +892,7 @@ impl XwmHandler for AppState {
         self.space.map_element(window, location, true);
         self.refocus_pointer();
         for node in &mut self.output_nodes {
+            crate::screen_change::global().note_change(node.id, None);
             if let Some(cap) = node.capture.as_mut() {
                 cap.note_change();
             }
@@ -998,6 +999,7 @@ impl XwmHandler for AppState {
             self.space
                 .map_element(window, root_location(&surface), false);
             for node in &mut self.output_nodes {
+                crate::screen_change::global().note_change(node.id, None);
                 if let Some(cap) = node.capture.as_mut() {
                     cap.note_change();
                 }

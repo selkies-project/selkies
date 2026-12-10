@@ -149,7 +149,7 @@ With `--computer-use-token` (`SELKIES_COMPUTER_USE_TOKEN`) set, the server answe
 
 | Endpoint | What it does |
 | --- | --- |
-| `POST /api/computer-use` | Runs one action, its JSON body naming it: `screenshot`, `zoom`, `cursor_position`, `mouse_move`, the clicks and drags, `scroll`, `key`, `hold_key`, `type`, and `wait`. The [pixelflux reference](https://github.com/selkies-project/selkies/blob/main/crates/pixelflux/README.md#computer-use-interface-x11-and-wayland) lists each action's fields and replies |
+| `POST /api/computer-use` | Runs one action, its JSON body naming it: `screenshot`, `zoom`, `cursor_position`, `mouse_move`, the clicks and drags, `scroll`, `key`, `hold_key`, `type`, `wait`, and `wait_for_change`. Every reply includes `change_counter`, which `wait` (opt-in via `since` or `until_change`), `wait_for_change`, and `screenshot` (`since`) accept. The [pixelflux reference](https://github.com/selkies-project/selkies/blob/main/crates/pixelflux/README.md#computer-use-interface-x11-and-wayland) lists each action's fields and replies |
 | `POST /api/recording` | Starts the recording described above; the Computer Use token is accepted here as the master token is |
 | `DELETE /api/recording` | Stops it and reports the finished file |
 | `GET /api/recording` | The recording under way or the last one finished |
