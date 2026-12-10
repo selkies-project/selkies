@@ -12,13 +12,13 @@ use std::thread;
 use std::time::Duration;
 
 use pixelflux::computer_use::wait_for_screen_change;
-use pixelflux::screen_change::WaitOutcome;
+use pixelflux::screen_change::{ChangeRect, WaitOutcome};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, WindowClass,
 };
 
-/// A window mapped on a still root ends the wait once it is drawn, well before the wait's
+/// A window mapped on a still root ends the wait with the window's area, well before the wait's
 /// timeout; while it keeps drawing, each wait in turn sees the screen move past the counter the
 /// last one returned.
 #[test]
@@ -66,9 +66,17 @@ fn the_wait_sees_a_window_drawn_and_each_change_after_it() {
     let mapped =
         wait_for_screen_change(0, None, Duration::from_secs(6), Duration::from_millis(200));
     assert_eq!(mapped.outcome, WaitOutcome::Changed, "{mapped:?}");
-    assert!(
-        (Duration::from_millis(500)..Duration::from_secs(3)).contains(&mapped.elapsed),
-        "{mapped:?}"
+    assert!(mapped.elapsed < Duration::from_secs(3), "{mapped:?}");
+    let window = ChangeRect {
+        x: 50,
+        y: 50,
+        width: 200,
+        height: 200,
+    };
+    assert_eq!(
+        mapped.region,
+        Some(window),
+        "the window's area, not the whole root"
     );
     let mut since = mapped.counter;
     for turn in 0..8 {
