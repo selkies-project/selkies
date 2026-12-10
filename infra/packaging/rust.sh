@@ -29,8 +29,8 @@ fi
 libc=gnu
 if ldd --version 2>&1 | grep -qi musl; then libc=musl; fi
 url="https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-${libc}/rustup-init"
-curl -fsSL --retry 5 -o /tmp/rustup-init "${url}"
-echo "$(curl -fsSL --retry 5 "${url}.sha256" | cut -d' ' -f1)  /tmp/rustup-init" | sha256sum -c -
+curl --proto '=https' -fsSL --retry 5 -o /tmp/rustup-init "${url}"
+echo "$(curl --proto '=https' -fsSL --retry 5 "${url}.sha256" | cut -d' ' -f1)  /tmp/rustup-init" | sha256sum -c -
 chmod +x /tmp/rustup-init
 /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
 rm -f /tmp/rustup-init

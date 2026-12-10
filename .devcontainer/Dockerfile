@@ -86,7 +86,7 @@ RUN /tmp/install-desktop-environment.sh
 # defaults file keeps it from writing its own. NodeSource's Node.js is
 # preferred over the distribution's, as its setup script would.
 RUN key() { \
-        curl -fsSL --retry 5 --retry-delay 3 --retry-connrefused --retry-max-time 180 "$1" | sudo tee "$3" > /dev/null && \
+        curl --proto '=https' -fsSL --retry 5 --retry-delay 3 --retry-connrefused --retry-max-time 180 "$1" | sudo tee "$3" > /dev/null && \
         [ "$(gpg --show-keys --with-colons "$3" | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }')" = "$2" ] || \
         { echo "$1 is not the key $2" >&2; sudo rm -f "$3"; return 1; }; \
     } && \

@@ -21,7 +21,7 @@ trap 'rm -rf "${work}"' EXIT
 
 release() {
     # The latest release's tag, from where GitHub redirects /releases/latest to
-    latest="$(curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' \
+    latest="$(curl --proto '=https' -fsSL --retry 3 -o /dev/null -w '%{url_effective}' \
         https://github.com/EmbarkStudios/cargo-deny/releases/latest)" || return 1
     version="${latest##*/}"
     case "${version}" in

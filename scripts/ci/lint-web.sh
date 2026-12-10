@@ -23,7 +23,7 @@ pkg=web/selkies-dashboard
 if [ ! -d "${pkg}/node_modules" ]; then
     # Retried like build-web.sh's install: npm gives a failed registry
     # fetch two attempts and no more.
-    (cd "${pkg}" && npm ci --no-audit --no-fund \
+    (cd "${pkg}" && npm ci --ignore-scripts --no-audit --no-fund \
         --fetch-retries=5 --fetch-retry-maxtimeout=120000)
 fi
 
@@ -31,7 +31,7 @@ fi
 # declares, so its dependencies are installed before either runs.
 core=web/selkies-web-core
 if [ ! -x "${core}/node_modules/.bin/tsc" ]; then
-    (cd "${core}" && npm ci --no-audit --no-fund \
+    (cd "${core}" && npm ci --ignore-scripts --no-audit --no-fund \
         --fetch-retries=5 --fetch-retry-maxtimeout=120000)
 fi
 
@@ -48,7 +48,7 @@ echo "eslint: web/selkies-web-core web/universal-touch-gamepad"
 # carry.
 site=website
 if [ ! -x "${site}/node_modules/.bin/tsc" ]; then
-    (cd "${site}" && npm ci --no-audit --no-fund \
+    (cd "${site}" && npm ci --ignore-scripts --no-audit --no-fund \
         --fetch-retries=5 --fetch-retry-maxtimeout=120000)
 fi
 
@@ -56,7 +56,7 @@ fi
 # the tests package's install
 suites=tests
 if [ ! -x "${suites}/node_modules/.bin/tsc" ]; then
-    (cd "${suites}" && npm ci --no-audit --no-fund \
+    (cd "${suites}" && npm ci --ignore-scripts --no-audit --no-fund \
         --fetch-retries=5 --fetch-retry-maxtimeout=120000)
 fi
 
@@ -64,7 +64,7 @@ fi
 # own install
 smoke=tests/browserstack
 if [ ! -x "${smoke}/node_modules/.bin/tsc" ]; then
-    (cd "${smoke}" && npm ci --no-audit --no-fund \
+    (cd "${smoke}" && npm ci --ignore-scripts --no-audit --no-fund \
         --fetch-retries=5 --fetch-retry-maxtimeout=120000)
 fi
 

@@ -141,7 +141,7 @@ jobs:
           # The checkout is this job's own, so it is stamped in place
           sh infra/packaging/stamp-version.sh . "${SELKIES_VERSION}"
           sed -i "s|^version =.*|version = \"${SELKIES_VERSION}\"|" pyproject.toml
-          python3 -m pip install --quiet "maturin>=1.9,<2"
+          python3 -m pip install --quiet --only-binary :all: "maturin==1.16.0"
           maturin sdist --out wheelhouse
           ls -la wheelhouse/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

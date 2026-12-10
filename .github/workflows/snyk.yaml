@@ -50,8 +50,8 @@ jobs:
         # The stable release, checked against the SHA-256 Snyk publishes beside it
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL --retry 8 --retry-delay 30 -o snyk-linux https://downloads.snyk.io/cli/stable/snyk-linux
-          curl -fsSL --retry 8 --retry-delay 30 -o snyk-linux.sha256 https://downloads.snyk.io/cli/stable/snyk-linux.sha256
+          curl --proto '=https' -fsSL --retry 8 --retry-delay 30 -o snyk-linux https://downloads.snyk.io/cli/stable/snyk-linux
+          curl --proto '=https' -fsSL --retry 8 --retry-delay 30 -o snyk-linux.sha256 https://downloads.snyk.io/cli/stable/snyk-linux.sha256
           sha256sum -c snyk-linux.sha256
           install -m 0755 snyk-linux snyk
 
@@ -96,8 +96,8 @@ jobs:
         # The stable release, checked against the SHA-256 Snyk publishes beside it
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL --retry 8 --retry-delay 30 -o snyk-linux https://downloads.snyk.io/cli/stable/snyk-linux
-          curl -fsSL --retry 8 --retry-delay 30 -o snyk-linux.sha256 https://downloads.snyk.io/cli/stable/snyk-linux.sha256
+          curl --proto '=https' -fsSL --retry 8 --retry-delay 30 -o snyk-linux https://downloads.snyk.io/cli/stable/snyk-linux
+          curl --proto '=https' -fsSL --retry 8 --retry-delay 30 -o snyk-linux.sha256 https://downloads.snyk.io/cli/stable/snyk-linux.sha256
           sha256sum -c snyk-linux.sha256
           install -m 0755 snyk-linux snyk
 

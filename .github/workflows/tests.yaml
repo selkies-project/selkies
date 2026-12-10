@@ -182,7 +182,8 @@ jobs:
           allow-prereleases: true
       # The selector reads wheel tags with packaging
       - name: Install packaging for the wheel selector
-        run: scripts/ci/retry.sh 5 60 python3 -m pip install packaging
+        run: |
+          scripts/ci/retry.sh 5 60 python3 -m pip install --only-binary :all: packaging==26.3
       # What the suites' crate links
       - name: Install the Wayland client library
         run: sudo apt-get install --no-install-recommends -y libwayland-dev
@@ -536,7 +537,8 @@ jobs:
           echo "SELKIES_TEST_SERVER=${server}" >> "$GITHUB_ENV"
       - name: Install Jupyter for the Jupyter suite
         if: contains(inputs.tiers || 'integration or e2e', 'e2e')
-        run: scripts/ci/retry.sh 5 60 python -m pip install jupyter-server jupyter-server-proxy
+        run: |
+          scripts/ci/retry.sh 5 60 python -m pip install --only-binary :all: --require-hashes -r requirements.txt
       - name: Install the pixelflux and pcmflux wheels the soak tier drives
         if: contains(inputs.tiers || '', 'soak')
         run: |
@@ -579,7 +581,7 @@ jobs:
       # libraries the Chromium install below brings.
       - name: Install the browser suites' packages
         working-directory: tests
-        run: ../scripts/ci/retry.sh 5 60 npm ci --no-audit --no-fund
+        run: ../scripts/ci/retry.sh 5 60 npm ci --ignore-scripts --no-audit --no-fund
       # The Rust suites (crates/selkies-suites), and suites-host, the program of
       # that crate the Playwright suites start their servers through, depend on
       # no crate of the workspace, so they build here without the server's
@@ -646,7 +648,7 @@ jobs:
       # WebRTC-transport suites; only the browser matrix needs the other engines
       - name: Install Chromium
         working-directory: tests
-        run: npx playwright install --with-deps chromium
+        run: ./node_modules/.bin/playwright install --with-deps chromium
       # Release Chrome alongside it: its media stack differs from Chromium's,
       # and E2E_CHROME is what points the suites at a system browser. From
       # Google's apt repository, its key checked against the fingerprint Google
@@ -667,7 +669,7 @@ jobs:
       - name: Install WebKit
         if: contains(inputs.tiers || 'integration or e2e', 'e2e')
         working-directory: tests
-        run: npx playwright install --with-deps webkit
+        run: ./node_modules/.bin/playwright install --with-deps webkit
       # Release Firefox, which the suites drive over WebDriver BiDi as they do
       # locally: Playwright's own Firefox build holds a large WebSocket send in
       # its automation layer when the cores are busy, and a camera on the JPEG

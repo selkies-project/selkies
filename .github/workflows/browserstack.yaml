@@ -90,11 +90,11 @@ jobs:
           echo "SELKIES_TEST_SERVER=${server}" >> "$GITHUB_ENV"
       - name: Install the suite
         working-directory: tests/browserstack
-        run: npm ci --no-audit --no-fund --fetch-retries=5 --fetch-retry-maxtimeout=120000
+        run: npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=5 --fetch-retry-maxtimeout=120000
       # BrowserStack publishes no checksum for it, so the run logs the one it got
       - name: Fetch BrowserStack Local
         run: |
-          scripts/ci/retry.sh 5 60 curl -fsSL -o "${RUNNER_TEMP}/BrowserStackLocal.zip" \
+          scripts/ci/retry.sh 5 60 curl --proto '=https' -fsSL -o "${RUNNER_TEMP}/BrowserStackLocal.zip" \
             https://www.browserstack.com/browserstack-local/BrowserStackLocal-linux-x64.zip
           sha256sum "${RUNNER_TEMP}/BrowserStackLocal.zip"
           unzip -q -o "${RUNNER_TEMP}/BrowserStackLocal.zip" -d "${RUNNER_TEMP}/browserstack-local"

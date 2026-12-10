@@ -30,7 +30,7 @@ case "$(uname -m)" in
 esac
 
 XML="https://aus5.mozilla.org/update/3/GMP/128.0/20240101000000/${TARGET}/en-US/release/default/default/default/update.xml"
-ENTRY="$(curl -fsSL "${XML}" | tr '>' '\n' | grep 'id="gmp-gmpopenh264"')"
+ENTRY="$(curl --proto '=https' -fsSL "${XML}" | tr '>' '\n' | grep 'id="gmp-gmpopenh264"')"
 
 attr() { printf '%s' "${ENTRY}" | sed -n "s/.*[[:space:]]$1=\"\([^\"]*\)\".*/\1/p"; }
 URL="$(attr URL)"
@@ -49,7 +49,7 @@ fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
-curl -fsSL -o "${TMP}/gmp.zip" "${URL}"
+curl --proto '=https' -fsSL -o "${TMP}/gmp.zip" "${URL}"
 
 GOT="$(sha512sum "${TMP}/gmp.zip" | cut -d' ' -f1)"
 [ "${GOT}" = "${WANT}" ] || {

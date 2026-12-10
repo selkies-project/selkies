@@ -23,7 +23,7 @@ PREFIX="$(mkdir -p "${1:?usage: pipewire.sh <prefix>}" && readlink -f "$1")"
 MAJOR=1 MINOR=4 MICRO=2
 SHA256="4712aada64b9b49ad41fbb8b440914481432a560f2619ffbdd49461f8d22994f"
 WORK="$(mktemp -d)"
-curl -fsSL --retry 8 --retry-delay 30 --connect-timeout 30 -o "${WORK}/pipewire.tar.gz" \
+curl --proto '=https' -fsSL --retry 8 --retry-delay 30 --connect-timeout 30 -o "${WORK}/pipewire.tar.gz" \
     "https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/${MAJOR}.${MINOR}.${MICRO}/pipewire-${MAJOR}.${MINOR}.${MICRO}.tar.gz"
 echo "${SHA256}  ${WORK}/pipewire.tar.gz" | sha256sum -c -
 mkdir -p "${WORK}/src" "${PREFIX}/include/pipewire-0.3" "${PREFIX}/include/spa-0.2"

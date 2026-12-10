@@ -45,8 +45,8 @@ else
     url="https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init"
     work="$(mktemp -d)"
     trap 'rm -rf "${work}"' EXIT
-    curl -fsSL --retry 5 -o "${work}/rustup-init" "${url}"
-    echo "$(curl -fsSL --retry 5 "${url}.sha256" | cut -d' ' -f1)  ${work}/rustup-init" | sha256sum -c -
+    curl --proto '=https' -fsSL --retry 5 -o "${work}/rustup-init" "${url}"
+    echo "$(curl --proto '=https' -fsSL --retry 5 "${url}.sha256" | cut -d' ' -f1)  ${work}/rustup-init" | sha256sum -c -
     chmod +x "${work}/rustup-init"
     "${work}/rustup-init" -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
         --component rustfmt,clippy

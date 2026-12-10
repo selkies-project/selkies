@@ -38,7 +38,7 @@ WORK="$(mktemp -d)"
 
 # fetch <url> <sha256> <dir>: the archive checked and unpacked into <dir>
 fetch() {
-    curl -fsSL --retry 8 --retry-delay 30 --connect-timeout 30 -o "${WORK}/archive.tar.bz2" "$1"
+    curl --proto '=https' -fsSL --retry 8 --retry-delay 30 --connect-timeout 30 -o "${WORK}/archive.tar.bz2" "$1"
     echo "$2  ${WORK}/archive.tar.bz2" | sha256sum -c -
     mkdir -p "$3"
     tar -xjf "${WORK}/archive.tar.bz2" -C "$3" --strip-components=1
