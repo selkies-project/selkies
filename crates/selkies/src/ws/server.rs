@@ -3960,6 +3960,55 @@ impl WsService {
         }
     }
 
+    /// Snapshot of active WebSockets displays (`stream_info`, `stream_stats`, link RTT/hold),
+    /// host resource stats, and session counts for `GET /api/diagnostics`.
+    pub async fn diagnostics(&self) -> Json {
+        let host = self.deps.stats.host_stats();
+        let watches: Vec<(String, Arc<StreamWatch>)> = {
+            let reg = self.reg.lock();
+            reg.watches
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let mut displays = Vec::with_capacity(watches.len());
+        for (display_id, watch) in watches {
+            let info = watch.info();
+            let mut stats = watch.rates();
+            if let Some(link) = self.link(&display_id) {
+                let link = link.lock();
+                stats.insert(
+                    "rtt_ms".into(),
+                    json!((link.smoothed_rtt * 10.0).round() / 10.0),
+                );
+                stats.insert("throttled".into(), json!(!link.backpressure_enabled));
+            }
+            displays.push(json!({
+                "display": display_id,
+                "stream_info": info,
+                "stream_stats": stats,
+            }));
+        }
+        displays.sort_by(|a, b| {
+            a["display"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["display"].as_str().unwrap_or(""))
+        });
+        let clients = self.clients();
+        let roles: Vec<String> = clients
+            .iter()
+            .map(|c| format!("{:?}", c.perms().role))
+            .collect();
+        json!({
+            "transport": "websockets",
+            "host": host,
+            "displays": displays,
+            "sessions_count": roles.len(),
+            "session_roles": roles,
+        })
+    }
+
     /// Start the resource monitor and the audio fan-out with the first connection.
     pub(crate) fn start_singletons(&self) {
         let start_monitor = {

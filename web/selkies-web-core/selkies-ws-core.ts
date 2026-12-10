@@ -150,6 +150,7 @@ import {
 // The same module by source, for the video worker's own copy of it.
 import wireCodecsSource from './lib/wire-codecs.ts?raw';
 import { StreamStats, DecodeCapability, webcodecsDecoder, FIRST_SAMPLE_MS } from './lib/stream-stats.ts';
+import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 // The decode gate, likewise by source, for the worker's own copy of it.
 import decodeGateSource from './lib/decode-gate.ts?raw';
 import decodePaceSource from './lib/decode-pace.ts?raw';
@@ -282,6 +283,18 @@ function extractOpusFrames(arrayBuffer: ArrayBuffer): ArrayBuffer[] {
  * described in the module docblock.
  */
 export default function websockets(): void {
+installConsoleDiagnostics();
+window.selkiesCollectTransportDiagnostics = (): Promise<Record<string, unknown>> => {
+  const latest = window.stream_stats?.latest ?? null;
+  return Promise.resolve({
+    transport: 'websockets',
+    fps: window.fps ?? null,
+    rtt_ms: latest?.rtt_ms ?? null,
+    throttled: latest?.throttled ?? null,
+    audio_buffer_s: window.currentAudioBufferDuration ?? null,
+    audio_dropped: window.currentAudioDropped ?? null,
+  });
+};
 let isSecondaryDisplayConnected = false;
 /** Display rectangles (+ per-page scale) from the last DISPLAY_CONFIG_UPDATE. */
 let latestDisplayLayouts: DisplayLayouts | null = null;

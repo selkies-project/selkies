@@ -4288,3 +4288,64 @@ async fn a_controllers_route_outside_the_api_takes_a_controllers_credential() {
         "past the gate, the route's own check refuses a request no principal reached"
     );
 }
+
+/// `GET /api/diagnostics` refuses anonymous and viewer callers, redacts secrets, and gates the
+/// server-log tail to the operator/master token when secure mode is active.
+#[tokio::test]
+async fn diagnostics_route_enforces_controller_access_and_gates_server_log_in_secure_mode() {
+    let state = AppState::new(
+        secure_config(),
+        FixedSupervisor::new(Some("websockets"), &["websockets", "webrtc"]),
+    );
+    state.tokens.provision(
+        json!({CTRL: {"role": "controller"}, VIEW: {"role": "viewer"}})
+            .as_object()
+            .unwrap(),
+    );
+    let app = TestServer::start(build(state, vec![])).await;
+
+    let anon = app.call("GET", "/api/diagnostics", &[]).await;
+    assert_eq!(anon.status, 401);
+
+    let viewer = app
+        .call(
+            "GET",
+            "/api/diagnostics",
+            &[("authorization", &bearer(VIEW))],
+        )
+        .await;
+    assert_eq!(viewer.status, 403);
+
+    let ctrl = app
+        .call(
+            "GET",
+            "/api/diagnostics",
+            &[("authorization", &bearer(CTRL))],
+        )
+        .await;
+    assert_eq!(ctrl.status, 200, "{}", ctrl.body);
+    assert!(
+        ctrl.header("cache-control")
+            .is_some_and(|v| v.contains("no-store"))
+    );
+    let ctrl_json: serde_json::Value = serde_json::from_str(&ctrl.body).unwrap();
+    assert_eq!(ctrl_json["server"]["mode"], json!("websockets"));
+    assert!(ctrl_json["server_log"].is_null());
+    assert_eq!(
+        ctrl_json["server_log_omitted"],
+        json!("owner_only_in_secure_mode")
+    );
+
+    let master = app
+        .call(
+            "GET",
+            "/api/diagnostics",
+            &[("authorization", &bearer(MASTER))],
+        )
+        .await;
+    assert_eq!(master.status, 200, "{}", master.body);
+    let master_json: serde_json::Value = serde_json::from_str(&master.body).unwrap();
+    assert!(master_json["server_log"].is_array());
+    assert!(master_json["server_log_omitted"].is_null());
+    app.stop().await;
+}

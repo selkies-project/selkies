@@ -618,6 +618,10 @@ impl crate::http::supervisor::StreamingService for RtcStreaming {
     async fn disconnect_session(&self, id: &str) -> bool {
         self.service.engine().disconnect_peer(id)
     }
+
+    async fn diagnostics(&self) -> Json {
+        self.service.diagnostics().await
+    }
 }
 
 /// Resolve the RTC configuration from its prioritized sources, hand it to the service, and start

@@ -31,7 +31,9 @@
   every request it passes to a principal: anonymous where no credential was checked, a viewer, or a controller
   holding a grant nothing else makes; the access every route declares where it is registered in `access.rs`, which
   the gate reads a path's credentials from and every route checks the principal against again behind it; the token
-  endpoint and table in `tokens.rs`, the operator routes in `routes.rs`, the web client in `static_files.rs`: a
+  endpoint and table in `tokens.rs`, the operator routes in `routes.rs` — including `GET /api/diagnostics`, which is
+  controller-only (`Access::Controller`), redacts all tokens, passwords, TURN credentials, and TURN/STUN addresses,
+  and gates the bounded server-log tail to the operator/master token when secure mode is active — the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings and the one file `ui_icon` names served under the client's three fixed
   icon names alone),

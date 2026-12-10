@@ -405,6 +405,29 @@ export function canDecodeTenBit(codec: string, fullcolor = false): Promise<boole
 export const tenBitDecoded = (codec: string, fullcolor = false): boolean | undefined => tenBitAnswers[tenBitFormat(codec, fullcolor)];
 
 /**
+ * Snapshot of the codec/decoder probes this page has already settled, without
+ * triggering any new probe. Used by the session diagnostics bundle.
+ * @returns Probed WebCodecs support, H.264 framing, 4:4:4, and 10-bit answers.
+ */
+export function decoderDiagnostics(): {
+    webCodecs: boolean;
+    audioDecoder: boolean;
+    video: Record<string, boolean | null> | null;
+    h264Framing: string;
+    fullColor: Record<string, boolean>;
+    tenBit: Record<string, boolean>;
+} {
+    return {
+        webCodecs: typeof VideoDecoder !== "undefined",
+        audioDecoder: typeof AudioDecoder !== "undefined",
+        video: decoderSupport ? { ...decoderSupport } : null,
+        h264Framing: h264FramingAnswer,
+        fullColor: { ...fullColorAnswers },
+        tenBit: { ...tenBitAnswers },
+    };
+}
+
+/**
  * Directory this document is served from, without a trailing slash (`''` at
  * the server root). Every request the client builds hangs off it, so a
  * deployment reverse-proxied under a subfolder reaches its own routes, and an

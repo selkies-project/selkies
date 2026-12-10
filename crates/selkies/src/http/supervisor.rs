@@ -42,6 +42,10 @@ pub trait StreamingService: Send + Sync {
     async fn sessions(&self) -> Vec<Json>;
     /// Close one page's connection; false for an unknown id.
     async fn disconnect_session(&self, id: &str) -> bool;
+    /// Snapshot of this service's displays (`stream_info`, `stream_stats`) and host stats.
+    async fn diagnostics(&self) -> Json {
+        Json::Object(serde_json::Map::new())
+    }
 }
 
 struct Active {
@@ -184,6 +188,13 @@ impl Supervisor for ModeSupervisor {
         match self.active_service() {
             Some(service) => service.disconnect_session(id).await,
             None => false,
+        }
+    }
+
+    async fn diagnostics(&self) -> Json {
+        match self.active_service() {
+            Some(service) => service.diagnostics().await,
+            None => Json::Object(serde_json::Map::new()),
         }
     }
 }

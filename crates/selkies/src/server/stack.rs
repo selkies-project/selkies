@@ -70,6 +70,13 @@ impl StreamingService for LateService {
             None => false,
         }
     }
+
+    async fn diagnostics(&self) -> Json {
+        match self.0.get() {
+            Some(service) => service.diagnostics().await,
+            None => Json::Object(serde_json::Map::new()),
+        }
+    }
 }
 
 /// The WebSockets transport as the supervisor drives it: the input stack comes up with the
@@ -116,6 +123,10 @@ impl StreamingService for WsStreaming {
 
     async fn disconnect_session(&self, id: &str) -> bool {
         self.service.disconnect_session(id).await
+    }
+
+    async fn diagnostics(&self) -> Json {
+        self.service.diagnostics().await
     }
 }
 

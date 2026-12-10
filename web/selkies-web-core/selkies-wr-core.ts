@@ -122,9 +122,11 @@ import { isRoleVerdict } from './lib/input.ts';
 import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { errorName, messageOf, stringOr } from './lib/narrow.ts';
+import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
 installAuthGuard();
 installSessionCookie();
+installConsoleDiagnostics();
 
 /**
  * Local keyboard layout hint, resolved once at script init so it is ready by
@@ -300,6 +302,61 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let logEntries: string[] = [];
 	let debugEntries: string[] = [];
 	window.selkiesLogs = { log: logEntries, debug: debugEntries };
+	window.selkiesCollectTransportDiagnostics = async (): Promise<Record<string, unknown>> => {
+		const latest = window.stream_stats?.latest ?? null;
+		const base: Record<string, unknown> = {
+			transport: 'webrtc',
+			status,
+			encoder: encoder || null,
+			rate_control_mode: rateControlMode,
+			fps: window.fps ?? null,
+			rtt_ms: latest?.rtt_ms ?? null,
+		};
+		if (activeWebrtcClient && activeWebrtcClient.peerConnection) {
+			try {
+				const stats = await activeWebrtcClient.getConnectionStats();
+				const video = stats.reports.videoRTP;
+				const audio = stats.reports.audioRTP;
+				const pair = stats.reports.selectedCandidatePairId
+					? stats.reports.candidatePairs[stats.reports.selectedCandidatePairId]
+					: undefined;
+				const localCandidate = pair?.localCandidateId
+					? stats.reports.localCandidates[pair.localCandidateId]
+					: undefined;
+				const remoteCandidate = pair?.remoteCandidateId
+					? stats.reports.remoteCandidates[pair.remoteCandidateId]
+					: undefined;
+				const videoCodec = video?.codecId
+					? stats.reports.codecs[video.codecId]?.mimeType ?? null
+					: (stats.video.codecName || null);
+				const audioCodec = audio?.codecId
+					? stats.reports.codecs[audio.codecId]?.mimeType ?? null
+					: null;
+				base.webrtc = {
+					connection_state: activeWebrtcClient.peerConnection.connectionState,
+					ice_connection_state: activeWebrtcClient.peerConnection.iceConnectionState,
+					rtt_ms: typeof pair?.currentRoundTripTime === 'number'
+						? Math.round(pair.currentRoundTripTime * 1000 * 10) / 10 : null,
+					packets_lost: (video?.packetsLost ?? 0) + (audio?.packetsLost ?? 0),
+					nack_count: video?.nackCount ?? 0,
+					pli_count: video?.pliCount ?? 0,
+					frames_dropped: video?.framesDropped ?? 0,
+					freezes: video?.freezeCount ?? 0,
+					jitter_buffer_ms: video?.jitterBufferEmittedCount
+						? Math.round((1000 * (video.jitterBufferDelay ?? 0) / video.jitterBufferEmittedCount) * 100) / 100
+						: null,
+					video_codec: videoCodec,
+					audio_codec: audioCodec,
+					local_candidate_type: localCandidate?.candidateType ?? null,
+					remote_candidate_type: remoteCandidate?.candidateType ?? null,
+					protocol: remoteCandidate?.protocol ?? localCandidate?.protocol ?? null,
+				};
+			} catch {
+				// Peer connection closed or unavailable during stats read.
+			}
+		}
+		return base;
+	};
 	let status = 'connecting';
 	let clipboardStatus = 'disabled';
 	/** Server-synced direction gates: in is client to server, out is server to client. */
