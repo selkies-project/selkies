@@ -27,10 +27,10 @@
 # them alone: its context is the list `toolchain.sh files` prints, never the
 # tree.
 ARG TARGET
-FROM quay.io/pypa/manylinux2014_x86_64:2026.12.03-1@sha256:f692870e18898b109597578301d09967789cc5f83d1efaf16bfe2f5c2a995e41 AS glibc-x86_64
-FROM quay.io/pypa/manylinux_2_28_aarch64:2026.12.04-1@sha256:d2e43b82ee3779a47db865c05ac239870f58f7426be9ac1ef83058917cffa518 AS glibc-aarch64
-FROM quay.io/pypa/musllinux_1_2_x86_64:2026.12.03-1@sha256:3495f9c992e23298820077d621694d4ce4b74879b211d2f657e3260c89d07bf5 AS musl-x86_64
-FROM quay.io/pypa/musllinux_1_2_aarch64:2026.12.04-1@sha256:2ed5ad6d8e543d9b68ff5603cd4d3ca067bbc2c629c2b7d1333bca7158a4f8e1 AS musl-aarch64
+FROM quay.io/pypa/manylinux2014_x86_64:2026.12.09-1@sha256:cc6823d5b35a317f75c55431a036eb74dbf8b1e2d1bcdc46da5a6d3033e61e9c AS glibc-x86_64
+FROM quay.io/pypa/manylinux_2_28_aarch64:2026.12.09-1@sha256:dfe4867a17a887bb249f5a293a001e063c4a2a28b063b1a3a6d72f479cada460 AS glibc-aarch64
+FROM quay.io/pypa/musllinux_1_2_x86_64:2026.12.09-1@sha256:dda7de39913af3c23f545dac5f73eca70a05ca8b030f518c587f8abd740ee3d0 AS musl-x86_64
+FROM quay.io/pypa/musllinux_1_2_aarch64:2026.12.09-1@sha256:9f39d449253e828321c748953154385febda6a1b71e4d03fec13a58294371a39 AS musl-aarch64
 
 FROM ${TARGET} AS tools
 ENV SELKIES_TOOLCHAIN="/opt/selkies-toolchain" RUSTUP_HOME="/opt/rust/rustup" CARGO_HOME="/opt/rust/cargo"
