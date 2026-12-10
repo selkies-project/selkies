@@ -108,7 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -261,7 +261,7 @@ jobs:
       # externally managed)
       - name: Set up uv
         if: matrix.python-version == '3.9'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Set up Python 3.9
@@ -395,7 +395,7 @@ jobs:
           fi
       - name: Free disk space
         if: steps.image.outputs.published == 'false' && github.repository == 'selkies-project/selkies' && github.event_name == 'push'
-        uses: endersonmenezes/free-disk-space@24d3e2af1fe79ccdde8844605337a8835e20d012 # v4
+        uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4
         with:
           remove_android: true
           remove_dotnet: true

@@ -72,7 +72,7 @@ jobs:
           echo "${LIBC} on ${ARCH}: ${platform}, checked on ${host}"
           echo "floor_host=${host}" >> "$GITHUB_OUTPUT"
       - name: Free disk space
-        uses: endersonmenezes/free-disk-space@24d3e2af1fe79ccdde8844605337a8835e20d012 # v4
+        uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4
         with:
           remove_android: true
           remove_dotnet: true
