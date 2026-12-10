@@ -73,6 +73,7 @@
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
  * `pipelineStatusUpdate`, `effectiveCursorState`, `scalingDpiFollowed`,
+ * `screenScalingChanged` (lib/screen-scaling.ts),
  * `serverSettings`, `clipboardContentUpdate`, `fileUpload` warnings, `trackpadModeUpdate`,
  * `clientRoleUpdate`, `displayRefresh` (the same refresh), `toggleDashboard`,
  * `toggleTouchGamepad`, `transportAdvice`. The frame rate asked for follows the display's refresh
@@ -108,6 +109,8 @@ import { forwardAppsEvent } from './lib/app-commands.ts';
 import { StreamStats, DecodeCapability, webrtcDecoder, FIRST_SAMPLE_MS } from './lib/stream-stats.ts';
 import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
 import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
+import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
+import type { ScreenWatch } from './lib/screen-scaling.ts';
 import { DISPLAY_SETTINGS, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
 import type { ClipboardChannelMessage, CursorData, DisplayConfig, DisplaySettingsPayload, PrintDocument, SettingsPayload } from './lib/webrtc.ts';
 import type { ClipboardDigest, ClipboardSkip } from './lib/clipboard-sync.ts';
@@ -739,12 +742,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
 		'video_bitrate', 'force_aligned_resolution', 'scaling_dpi'
 	];
+	/**
+	 * The localStorage key a setting is stored under: the app prefix, a
+	 * `_display2` suffix for keys in `PER_DISPLAY_SETTINGS` on the second
+	 * display, and the screen for keys kept per screen (lib/screen-scaling.ts).
+	 */
 	const storageKeyFor = (key: string): string => {
 		const prefixedKey = `${storageAppName}_${key}`;
-		if (storageDisplayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-			return `${prefixedKey}_${storageDisplayId}`;
-		}
-		return prefixedKey;
+		return screenScopedKey(key, (storageDisplayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+			? `${prefixedKey}_${storageDisplayId}` : prefixedKey);
 	};
 	// A tab that holds nothing gets its picks back (lib/held-settings.ts).
 	restoreHeldPicks(storageKeyFor, storageAppName);
@@ -1778,6 +1784,42 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	}
 
 	/**
+	 * Applies the scaling picks of the screen the window moved to: the
+	 * operator's `scaling_dpi`, else its stored UI-scaling pick, else the
+	 * derived default, and its HiDPI choice off the shared ladder
+	 * (lib/screen-scaling.ts keys both per screen). A HiDPI change goes
+	 * through `setUseCssScaling`, which re-requests the stream and pushes the
+	 * new DPI; a DPI change alone is pushed here. Neither is stored, since the
+	 * keys now name the new screen and hold its own picks. The values in force
+	 * are posted as `screenScalingChanged` for the dashboards. Viewers change
+	 * nothing.
+	 * @param screenId The screen the window is on now.
+	 * @param previous The screen it was on.
+	 */
+	function followScreenScaling(screenId: string, previous: string): void {
+		if (isSharedMode || clientRole === CLIENT_VIEWER) return;
+		const dpi = operatorScalingDpi(lastServerSettings)
+			?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
+		const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
+		lastFollowedDpr = window.devicePixelRatio || 1;
+		console.log(`Screen changed from ${previous} to ${screenId}: scaling_dpi ${dpi}, HiDPI ${css ? 'off' : 'on'}.`);
+		const dpiChanged = dpi !== scalingDPI;
+		scalingDPI = dpi;
+		window.postMessage({ type: 'screenScalingChanged', scaling_dpi: dpi, use_css_scaling: css }, window.location.origin);
+		if (css !== useCssScaling) {
+			window.postMessage({ type: 'setUseCssScaling', value: css, persist: false }, window.location.origin);
+		} else if (dpiChanged) {
+			followStreamDensity();
+			pushScalingDpi();
+			if (useCssScaling && !window.manualResolution && input) handleResizeUI();
+		}
+	}
+	// Every path that may mean another screen asks the watch first, so the new
+	// screen's scaling is in force before the stream is sized for it. Started
+	// by initialize and stopped by cleanup.
+	let screenWatch: ScreenWatch | null = null;
+
+	/**
 	 * The stream resolution `sendResolutionToServer` asks for `width` x `height`,
 	 * with the density it multiplied them by.
 	 * @param width
@@ -1847,6 +1889,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/** Debounces window resizes into handleResizeUI. */
 	function resizeStart(): void {
+		screenWatch?.check();
 		maybeFollowDpr();
 		rtime = new Date();
 		if (rtimeout === false) {
@@ -1906,6 +1949,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const watchDevicePixelRatio = (): void => {
 		let mql: MediaQueryList | null = null;
 		const onDprChange = (): void => {
+			screenWatch?.check();
 			maybeFollowDpr();
 			if (!window.manualResolution && !isSharedMode) { resizeStart(); }
 			arm();
@@ -3242,6 +3286,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			videoBitRate = getIntParam('video_bitrate', videoBitRate);
 			videoFramerate = getFloatParam('framerate', videoFramerate);
 			audioBitRate = getIntParam('audio_bitrate', audioBitRate);
+			screenWatch?.stop();
+			screenWatch = watchScreen(followScreenScaling);
 			if (!isSharedMode && !displayRefresh) {
 				window.displayRefreshRate = null;
 				displayRefresh = watchDisplayRefresh((rate: number): void => {
@@ -4095,6 +4141,8 @@ perms = parsed;
 			appName = null;
 			videoBitRate = 8000;
 			videoFramerate = 60;
+			screenWatch?.stop();
+			screenWatch = null;
 			if (displayRefresh) displayRefresh.stop();
 			displayRefresh = framerateSpan = framerateAsked = null;
 			audioBitRate = 128000;
