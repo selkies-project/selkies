@@ -2965,13 +2965,20 @@ async fn an_https_port_serves_tls_beside_a_plain_http_port() {
 
 /// The HTTPS listener settles on the hybrid X25519MLKEM768 with a client that offers it, alone
 /// or first as browsers do, so a session recorded today stays sealed against a quantum computer,
-/// and still serves a client that offers a classical group alone, over TLS 1.3 or 1.2.
+/// and still serves a client that offers a classical group alone, over TLS 1.3 or 1.2. TLS 1.2,
+/// which has no hybrid, takes the provider's first classical group.
 #[tokio::test]
 async fn the_https_listener_settles_on_the_hybrid_group_and_serves_classical_clients() {
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
     use rustls::pki_types::pem::PemObject;
     use rustls::{NamedGroup, ProtocolVersion};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let classical = default_provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .find(|name| *name != NamedGroup::X25519MLKEM768)
+        .expect("a classical group");
     let dir = super::testing::tempfile_dir("selkies-http-groups-");
     let https_port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -3035,7 +3042,7 @@ async fn the_https_listener_settles_on_the_hybrid_group_and_serves_classical_cli
             "TLS 1.2",
             default_provider().kx_groups,
             tls12,
-            (ProtocolVersion::TLSv1_2, NamedGroup::X25519),
+            (ProtocolVersion::TLSv1_2, classical),
         ),
     ];
     for (label, kx_groups, versions, expected) in clients {
