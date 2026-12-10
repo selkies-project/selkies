@@ -162,6 +162,8 @@ pub mod recorder;
 pub mod recording_sink;
 /// What each capture streams and how it got there, as values a caller reads.
 pub mod report;
+/// Per-display visual change counter and quiet-settling wait shared by Wayland and X11.
+pub mod screen_change;
 /// What a capture hands its consumer, and the traits a consumer implements to receive it.
 pub mod sink;
 /// Kernel uinput devices, the first rung of host-capture input injection.
@@ -8473,6 +8475,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 return;
             };
             // A host frame landing in a period a frame already took waits for the next to open.
+            crate::screen_change::global().note_change(id, None);
             if let Some(cap) = state
                 .output_nodes
                 .iter_mut()
@@ -8634,7 +8637,8 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 let post_input = state
                     .last_input_at
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
-                let idle = if !state.copy_sessions.is_empty() || post_input {
+                let waiting = crate::screen_change::global().has_active_waiters();
+                let idle = if !state.copy_sessions.is_empty() || post_input || waiting {
                     Duration::from_millis(16)
                 } else {
                     IDLE_FRAME_INTERVAL

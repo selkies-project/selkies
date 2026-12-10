@@ -460,6 +460,7 @@ fn uninstall(state: &mut AppState) {
         state.place_window_on_output(&window, output);
     }
     for node in &mut state.output_nodes {
+        crate::screen_change::global().note_change(node.id, None);
         if let Some(cap) = node.capture.as_mut() {
             cap.needs_full_render = true;
             cap.note_change();
@@ -1523,6 +1524,7 @@ pub fn mark_dirty(state: &mut AppState) {
         wm.dirty = true;
     }
     for node in &mut state.output_nodes {
+        crate::screen_change::global().note_change(node.id, None);
         if let Some(cap) = node.capture.as_mut() {
             cap.note_change();
         }

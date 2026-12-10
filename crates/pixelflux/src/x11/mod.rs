@@ -389,7 +389,7 @@ fn try_rebuild_channel(
 ///
 /// Reporting is one notification per non-empty region: the server stays quiet until the region
 /// is subtracted, which is what [`Self::clear`] does to re-arm the next report.
-struct RootDamage {
+pub(super) struct RootDamage {
     id: Damage,
     /// The XFixes region [`Self::take`] moves a report's damage into, to read where the root
     /// changed; None where the server's XFixes has no regions.
@@ -403,7 +403,7 @@ struct RootDamage {
 }
 
 impl RootDamage {
-    fn create(conn: &RustConnection, root: Window) -> Option<Self> {
+    pub(super) fn create(conn: &RustConnection, root: Window) -> Option<Self> {
         conn.damage_query_version(1, 1).ok()?.reply().ok()?;
         let id = conn.generate_id().ok()?;
         conn.damage_create(id, root, ReportLevel::NON_EMPTY)
@@ -490,7 +490,7 @@ impl RootDamage {
     }
 
     /// [`Self::take`] of what the server reported alone, leaving a held change where it is.
-    fn take_reported(&self, conn: &RustConnection) -> Option<Vec<Rectangle>> {
+    pub(super) fn take_reported(&self, conn: &RustConnection) -> Option<Vec<Rectangle>> {
         if !self.reported_anew(conn) {
             return Some(Vec::new());
         }
@@ -580,7 +580,7 @@ pub(crate) fn frame_rects(
 }
 
 /// Wait for the connection to carry something, for at most `timeout`.
-fn readable(conn: &RustConnection, timeout: Duration) -> bool {
+pub(super) fn readable(conn: &RustConnection, timeout: Duration) -> bool {
     let mut poll = libc::pollfd {
         fd: conn.stream().as_raw_fd(),
         events: libc::POLLIN,
