@@ -779,7 +779,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "mac_option_as_alt",
         kind: Kind::Bool,
         default: "False",
-        help: "Send an Apple client's Option keys as Alt_L and Alt_R so Alt shortcuts (such as M-f/M-b in a terminal or Alt+letter bindings) reach the session as Alt chords instead of macOS level-3 composition. Off, Option composes special characters and dead-key accents from the client layout. On, Option-composed characters and Option dead keys are no longer typed from the Mac. Only Apple clients read it. Clients may override per user unless the value is locked.",
+        help: "Send an Apple client's Option keys as Alt_L and Alt_R so Alt shortcuts (such as M-f/M-b in a terminal or Alt+letter bindings) reach the session as Alt chords instead of macOS level-3 composition. Off, Option composes special characters and dead-key accents from the client layout. On, Option-composed characters and Option dead keys are no longer typed from the Mac, and with mac_cmd_as_ctrl on as well, Command+Option chords arrive as Super+Alt chords rather than Control+Alt. Only Apple clients read it. Clients may override per user unless the value is locked.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
