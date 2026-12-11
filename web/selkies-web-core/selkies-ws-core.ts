@@ -1498,7 +1498,13 @@ function syncDecodePaceForStream(stream: DecodePaceStream, sendNow: boolean = tr
   if (!canPersistDecodePace()) return;
   const nextKey = decodePaceStreamKey(stream);
   decodePaceStream = nextKey ? stream : null;
-  if (nextKey === decodePaceKey) return;
+  if (nextKey === decodePaceKey) {
+    const limit = effectiveDecodePaceLimit();
+    if (decodePace !== null && limit > 0 && decodePace >= limit) {
+      applyDecodePaceTransition(null, null, sendNow);
+    }
+    return;
+  }
   decodePaceKey = nextKey;
   decodePaceObservedPath = null;
   if (!nextKey) {
@@ -2283,10 +2289,8 @@ let mode = null, oc = null, ctx = null, writer = null, closed = false, presented
 let dec = null, decConfig = null;
 const gate = new DecodeGate();
 // The frame rate the page asks the server for while the decoder cannot keep up (lib/decode-pace.ts).
+// The page owns stream transitions and seeds or resets this instance when the stream changes.
 const pace = new DecodePace();
-function resetPace() {
-  pace.reset();
-}
 // Decode figures, gathered only while the page has its stats open and posted as it samples.
 let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
 // What reaches the screen from here (lib/present-meter.ts): a canvas draw lands
@@ -2435,9 +2439,6 @@ function closeDecoder() {
 }
 
 function configureDecoder(codec, w, h, software, description) {
-  // Another picture size costs the decoder another rate; a new codec string
-  // alone, such as the level a lower rate declares, does not.
-  if (decConfig && (decConfig.codedWidth !== w || decConfig.codedHeight !== h)) resetPace();
   closeDecoder();
   try {
     dec = new VideoDecoder({ output: (f) => {
@@ -3668,6 +3669,8 @@ async function declineUndecodableFullColor(reason: string): Promise<boolean> {
     console.warn(`[Selkies] full color (4:4:4) is off: this browser decodes ${codec} 4:2:0 only.`);
     video_fullcolor = false;
     setBoolParam('video_fullcolor', false);
+    clearObservedDecodeFacts();
+    syncDecodePaceForStream(currentDecodePaceStream());
     sendFullSettingsUpdateToServer(reason);
     return true;
 }
@@ -3723,6 +3726,8 @@ async function declineUndecodableTenBit(reason: string): Promise<boolean> {
     video_10bit = false;
     setBoolParam('video_10bit', false);
     tenBitDeclinedAt = performance.now();
+    clearObservedDecodeFacts();
+    syncDecodePaceForStream(currentDecodePaceStream());
     sendFullSettingsUpdateToServer(reason);
     return true;
 }
@@ -3932,6 +3937,8 @@ function stepRefusalLadder(label: string, codec: string): void {
         codecRefusalPending = next;
         console.warn(`This browser has no decoder for ${label}; switching to the ${next} encoder.`);
         currentEncoderMode = next;
+        clearObservedDecodeFacts();
+        syncDecodePaceForStream(currentDecodePaceStream());
         storeFallbackEncoder(next, `no decoder for ${label}`);
         // The worker takes the next stream from its first frame, whatever the
         // refused one did to it; the refused stream's stragglers it drops.
@@ -9052,6 +9059,7 @@ class WorkerWebSocket {
                   const newEnc = window['encoder'];
                   console.log(`Server settings switch encoder ${currentEncoderMode} -> ${newEnc}.`);
                   currentEncoderMode = newEnc;
+                  clearObservedDecodeFacts();
                   updateVideoDivert();
                   clearAllVncStripeDecoders();
                   cleanupJpegStripeQueue();
