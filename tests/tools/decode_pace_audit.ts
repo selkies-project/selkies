@@ -21,8 +21,9 @@ import {
 import { isRecord } from '../../web/selkies-web-core/lib/narrow.ts';
 import {
   DECODE_PACE_TTL_MS, decodePaceStreamKey, forgetDecodePace, recalledDecodePace,
-  rememberDecodePace, updateDecodePacePath, type DecodePaceStorage, type DecodePaceStream,
+  rememberDecodePace, updateDecodePacePath, type DecodePaceStream,
 } from '../../web/selkies-web-core/lib/util.ts';
+import type { StandIn } from './stand_in.ts';
 
 let failed = 0;
 
@@ -194,126 +195,143 @@ function run(pace: DecodePace, seconds: number, { fps = 60, backlog = 0, drops =
   check('seeding NaN leaves the pace unpaced', pace.cap === null, pace.cap);
 }
 
-/** In-memory Storage implementation for persistence checks. */
-function makeStorage(): { storage: DecodePaceStorage; data: Map<string, string> } {
+{
   const data = new Map<string, string>();
-  return {
-    data,
-    storage: {
+  const baseNow = 1_700_000_000_000;
+  const uaV1 = 'Mozilla/5.0 Firefox/136.0';
+  const uaV2 = 'Mozilla/5.0 Firefox/137.0';
+  let clock = baseNow;
+  const fakeLocation = { origin: 'https://host-a.example', pathname: '/' };
+  const fakeNav: { userAgent: string } = { userAgent: uaV1 };
+  const fakeWindow = {
+    location: fakeLocation,
+    localStorage: {
       getItem: (k: string): string | null => data.get(k) ?? null,
       setItem: (k: string, v: string): void => { data.set(k, v); },
       removeItem: (k: string): void => { data.delete(k); },
     },
-  };
-}
-
-{
-  const { storage, data } = makeStorage();
-  const baseNow = 1_700_000_000_000;
-  const uaV1 = 'Mozilla/5.0 Firefox/136.0';
-  const uaV2 = 'Mozilla/5.0 Firefox/137.0';
-  const opts = (overrides?: { now?: number; userAgent?: string; appName?: string }) => ({
-    storage,
-    appName: overrides?.appName ?? 'https___host-a.example_',
-    userAgent: overrides?.userAgent ?? uaV1,
-    now: overrides?.now ?? baseNow,
+  } satisfies StandIn<Window>;
+  const realWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const realNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const realNow = Date.now;
+  Object.defineProperty(globalThis, 'window', { value: fakeWindow, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'navigator', {
+    value: fakeNav satisfies StandIn<Navigator>, configurable: true, writable: true,
   });
+  Date.now = (): number => clock;
 
-  const uhdH264: DecodePaceStream = { encoder: 'h264enc', width: 3840, height: 2160, fullcolor: false, tenBit: false };
-  const uhdH264Norm: DecodePaceStream = { encoder: 'h264', width: 3840, height: 2160, fullcolor: false, tenBit: false };
-  const fhdH264: DecodePaceStream = { encoder: 'h264enc', width: 1920, height: 1080, fullcolor: false, tenBit: false };
-  const uhdAv1: DecodePaceStream = { encoder: 'av1enc', width: 3840, height: 2160, fullcolor: false, tenBit: false };
-  const uhd444: DecodePaceStream = { encoder: 'h264enc', width: 3840, height: 2160, fullcolor: true, tenBit: false };
-  const uhd10b: DecodePaceStream = { encoder: 'h264enc', width: 3840, height: 2160, fullcolor: false, tenBit: true };
-  const jpegStream: DecodePaceStream = { encoder: 'jpeg', width: 3840, height: 2160, fullcolor: false, tenBit: false };
+  try {
+    const uhdH264: DecodePaceStream = { encoder: 'h264enc', width: 3840, height: 2160, fullcolor: false, tenBit: false };
+    const uhdH264Norm: DecodePaceStream = { encoder: 'h264', width: 3840, height: 2160, fullcolor: false, tenBit: false };
+    const fhdH264: DecodePaceStream = { encoder: 'h264enc', width: 1920, height: 1080, fullcolor: false, tenBit: false };
+    const uhdAv1: DecodePaceStream = { encoder: 'av1enc', width: 3840, height: 2160, fullcolor: false, tenBit: false };
+    const uhd444: DecodePaceStream = { encoder: 'h264enc', width: 3840, height: 2160, fullcolor: true, tenBit: false };
+    const uhd10b: DecodePaceStream = { encoder: 'h264enc', width: 3840, height: 2160, fullcolor: false, tenBit: true };
+    const jpegStream: DecodePaceStream = { encoder: 'jpeg', width: 3840, height: 2160, fullcolor: false, tenBit: false };
 
-  check('non-video JPEG and zero-size streams have no pace key',
-    decodePaceStreamKey(jpegStream) === null
-    && decodePaceStreamKey({ ...uhdH264, width: 0 }) === null,
-    decodePaceStreamKey(jpegStream));
+    check('non-video JPEG and zero-size streams have no pace key',
+      decodePaceStreamKey(jpegStream) === null
+      && decodePaceStreamKey({ ...uhdH264, width: 0 }) === null,
+      decodePaceStreamKey(jpegStream));
 
-  rememberDecodePace(uhdH264, 38, 'software', opts());
-  const hit = recalledDecodePace(uhdH264Norm, 'unknown', opts());
-  check('remembered pace recalls for the same origin, normalized codec, resolution, 4:4:4, and 10-bit',
-    hit !== null && hit.fps === 38 && hit.path === 'software', JSON.stringify(hit));
+    rememberDecodePace(uhdH264, 38, 'software');
+    const hit = recalledDecodePace(uhdH264Norm, 'unknown');
+    check('remembered pace recalls for the same origin, normalized codec, resolution, 4:4:4, and 10-bit',
+      hit !== null && hit.fps === 38 && hit.path === 'software', JSON.stringify(hit));
 
-  check('another resolution does not inherit the pace',
-    recalledDecodePace(fhdH264, 'unknown', opts()) === null,
-    JSON.stringify(recalledDecodePace(fhdH264, 'unknown', opts())));
-  check('another codec does not inherit the pace',
-    recalledDecodePace(uhdAv1, 'unknown', opts()) === null,
-    JSON.stringify(recalledDecodePace(uhdAv1, 'unknown', opts())));
-  check('4:4:4 does not inherit a 4:2:0 pace',
-    recalledDecodePace(uhd444, 'unknown', opts()) === null,
-    JSON.stringify(recalledDecodePace(uhd444, 'unknown', opts())));
-  check('10-bit does not inherit an 8-bit pace',
-    recalledDecodePace(uhd10b, 'unknown', opts()) === null,
-    JSON.stringify(recalledDecodePace(uhd10b, 'unknown', opts())));
-  check('another origin does not inherit the pace',
-    recalledDecodePace(uhdH264, 'unknown', opts({ appName: 'https___host-b.example_' })) === null,
-    JSON.stringify(recalledDecodePace(uhdH264, 'unknown', opts({ appName: 'https___host-b.example_' }))));
+    check('another resolution does not inherit the pace',
+      recalledDecodePace(fhdH264, 'unknown') === null,
+      JSON.stringify(recalledDecodePace(fhdH264, 'unknown')));
+    check('another codec does not inherit the pace',
+      recalledDecodePace(uhdAv1, 'unknown') === null,
+      JSON.stringify(recalledDecodePace(uhdAv1, 'unknown')));
+    check('4:4:4 does not inherit a 4:2:0 pace',
+      recalledDecodePace(uhd444, 'unknown') === null,
+      JSON.stringify(recalledDecodePace(uhd444, 'unknown')));
+    check('10-bit does not inherit an 8-bit pace',
+      recalledDecodePace(uhd10b, 'unknown') === null,
+      JSON.stringify(recalledDecodePace(uhd10b, 'unknown')));
+    fakeLocation.origin = 'https://host-b.example';
+    check('another origin does not inherit the pace',
+      recalledDecodePace(uhdH264, 'unknown') === null,
+      JSON.stringify(recalledDecodePace(uhdH264, 'unknown')));
+    fakeLocation.origin = 'https://host-a.example';
 
-  const justBeforeExpiry = recalledDecodePace(uhdH264, 'software', opts({ now: baseNow + DECODE_PACE_TTL_MS - 1 }));
-  check('a remembered pace holds until its expiry time',
-    justBeforeExpiry !== null && justBeforeExpiry.fps === 38, JSON.stringify(justBeforeExpiry));
-  const atExpiry = recalledDecodePace(uhdH264, 'software', opts({ now: baseNow + DECODE_PACE_TTL_MS }));
-  check('an expired pace returns null and is pruned from storage',
-    atExpiry === null && data.size === 0, `${JSON.stringify(atExpiry)} keys=${data.size}`);
+    clock = baseNow + DECODE_PACE_TTL_MS - 1;
+    const justBeforeExpiry = recalledDecodePace(uhdH264, 'software');
+    check('a remembered pace holds until its expiry time',
+      justBeforeExpiry !== null && justBeforeExpiry.fps === 38, JSON.stringify(justBeforeExpiry));
+    clock = baseNow + DECODE_PACE_TTL_MS;
+    const atExpiry = recalledDecodePace(uhdH264, 'software');
+    check('an expired pace returns null and is pruned from storage',
+      atExpiry === null && data.size === 0, `${JSON.stringify(atExpiry)} keys=${data.size}`);
 
-  rememberDecodePace(uhdH264, 38, 'software', opts());
-  rememberDecodePace(uhdAv1, 24, 'software', opts());
-  const hwSwitch = recalledDecodePace(uhdH264, 'hardware', opts());
-  const av1Still = recalledDecodePace(uhdAv1, 'software', opts());
-  check('a hardware/software path change forgets only that stream while keeping others',
-    hwSwitch === null && av1Still !== null && av1Still.fps === 24,
-    `hwSwitch=${JSON.stringify(hwSwitch)} av1=${JSON.stringify(av1Still)}`);
+    clock = baseNow;
+    rememberDecodePace(uhdH264, 38, 'software');
+    rememberDecodePace(uhdAv1, 24, 'software');
+    const hwSwitch = recalledDecodePace(uhdH264, 'hardware');
+    const av1Still = recalledDecodePace(uhdAv1, 'software');
+    check('a hardware/software path change forgets only that stream while keeping others',
+      hwSwitch === null && av1Still !== null && av1Still.fps === 24,
+      `hwSwitch=${JSON.stringify(hwSwitch)} av1=${JSON.stringify(av1Still)}`);
 
-  rememberDecodePace(uhdH264, 38, 'software', opts());
-  const upgraded = recalledDecodePace(uhdH264, 'unknown', opts({ userAgent: uaV2 }));
-  check('a browser version change forgets remembered paces',
-    upgraded === null && data.size === 0, `${JSON.stringify(upgraded)} keys=${data.size}`);
+    rememberDecodePace(uhdH264, 38, 'software');
+    fakeNav.userAgent = uaV2;
+    const upgraded = recalledDecodePace(uhdH264, 'unknown');
+    check('a browser version change forgets remembered paces',
+      upgraded === null && data.size === 0, `${JSON.stringify(upgraded)} keys=${data.size}`);
+    fakeNav.userAgent = uaV1;
 
-  rememberDecodePace(uhdH264, 36, 'unknown', opts());
-  updateDecodePacePath(uhdH264, 'software', opts({ now: baseNow + 60_000 }));
-  const filled = recalledDecodePace(uhdH264, 'software', opts({ now: baseNow + 60_000 }));
-  const stillExpiresOnOriginal = recalledDecodePace(uhdH264, 'software', opts({ now: baseNow + DECODE_PACE_TTL_MS }));
-  check('resolving an unknown path fills it without extending the original expiry',
-    filled !== null && filled.path === 'software' && stillExpiresOnOriginal === null,
-    `filled=${JSON.stringify(filled)} atOriginalExpiry=${JSON.stringify(stillExpiresOnOriginal)}`);
+    rememberDecodePace(uhdH264, 36, 'unknown');
+    clock = baseNow + 60_000;
+    updateDecodePacePath(uhdH264, 'software');
+    const filled = recalledDecodePace(uhdH264, 'software');
+    clock = baseNow + DECODE_PACE_TTL_MS;
+    const stillExpiresOnOriginal = recalledDecodePace(uhdH264, 'software');
+    check('resolving an unknown path fills it without extending the original expiry',
+      filled !== null && filled.path === 'software' && stillExpiresOnOriginal === null,
+      `filled=${JSON.stringify(filled)} atOriginalExpiry=${JSON.stringify(stillExpiresOnOriginal)}`);
 
-  rememberDecodePace(uhdH264, 38, 'software', opts());
-  rememberDecodePace(uhdAv1, 24, 'software', opts());
-  forgetDecodePace(uhdH264, opts());
-  check('forgetting one stream leaves other codecs intact',
-    recalledDecodePace(uhdH264, 'software', opts()) === null
-    && recalledDecodePace(uhdAv1, 'software', opts())?.fps === 24,
-    JSON.stringify(recalledDecodePace(uhdAv1, 'software', opts())));
-  forgetDecodePace(uhdAv1, opts());
-  check('forgetting the last stream removes the storage key', data.size === 0, `keys=${data.size}`);
+    clock = baseNow;
+    rememberDecodePace(uhdH264, 38, 'software');
+    rememberDecodePace(uhdAv1, 24, 'software');
+    forgetDecodePace(uhdH264);
+    check('forgetting one stream leaves other codecs intact',
+      recalledDecodePace(uhdH264, 'software') === null
+      && recalledDecodePace(uhdAv1, 'software')?.fps === 24,
+      JSON.stringify(recalledDecodePace(uhdAv1, 'software')));
+    forgetDecodePace(uhdAv1);
+    check('forgetting the last stream removes the storage key', data.size === 0, `keys=${data.size}`);
 
-  for (let i = 0; i < 25; i++) {
-    rememberDecodePace(
-      { encoder: 'h264enc', width: 1280 + i * 16, height: 720, fullcolor: false, tenBit: false },
-      35,
+    for (let i = 0; i < 25; i++) {
+      clock = baseNow + i * 1000;
+      rememberDecodePace(
+        { encoder: 'h264enc', width: 1280 + i * 16, height: 720, fullcolor: false, tenBit: false },
+        35,
+        'software',
+      );
+    }
+    const raw: unknown = JSON.parse(data.get('https___host-a.example__decode_pace') || '{}');
+    const count = isRecord(raw) ? Object.keys(raw).length : -1;
+    clock = baseNow + 25_000;
+    const newest = recalledDecodePace(
+      { encoder: 'h264enc', width: 1280 + 24 * 16, height: 720, fullcolor: false, tenBit: false },
       'software',
-      opts({ now: baseNow + i * 1000 }),
     );
+    const oldest = recalledDecodePace(
+      { encoder: 'h264enc', width: 1280, height: 720, fullcolor: false, tenBit: false },
+      'software',
+    );
+    check('stored streams are bounded by recency across resizes',
+      count > 0 && count <= 16 && newest?.fps === 35 && oldest === null,
+      `count=${count} newest=${JSON.stringify(newest)} oldest=${JSON.stringify(oldest)}`);
+  } finally {
+    Date.now = realNow;
+    if (realWindow) Object.defineProperty(globalThis, 'window', realWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (realNavigator) Object.defineProperty(globalThis, 'navigator', realNavigator);
+    else Reflect.deleteProperty(globalThis, 'navigator');
   }
-  const raw: unknown = JSON.parse(data.get('https___host-a.example__decode_pace') || '{}');
-  const count = isRecord(raw) ? Object.keys(raw).length : -1;
-  const newest = recalledDecodePace(
-    { encoder: 'h264enc', width: 1280 + 24 * 16, height: 720, fullcolor: false, tenBit: false },
-    'software',
-    opts({ now: baseNow + 25_000 }),
-  );
-  const oldest = recalledDecodePace(
-    { encoder: 'h264enc', width: 1280, height: 720, fullcolor: false, tenBit: false },
-    'software',
-    opts({ now: baseNow + 25_000 }),
-  );
-  check('stored streams are bounded by recency across resizes',
-    count > 0 && count <= 16 && newest?.fps === 35 && oldest === null,
-    `count=${count} newest=${JSON.stringify(newest)} oldest=${JSON.stringify(oldest)}`);
 }
 
 process.exitCode = failed ? 1 : 0;
