@@ -12,13 +12,20 @@
 // a cancel answers the application cancelled. The session bus is the suite's
 // own, which starts no installed portal.
 //
-// websockets / webrtc: the window manager's portal, on X11.
-// wayland: the same on the server's compositor, over websockets.
-// alone: no window manager, the server's own portal, over websockets.
+// A dialog waiting while the page reloads shows on the reloaded page. A
+// taken save's folder goes; an opened file's stays for its application until
+// the next run, which clears it. A page with no dashboard declines, so its
+// dialogs are cancelled at once rather than left to the timeouts.
+//
+// websockets: the window manager's portal, on X11, the sidebar layout.
+// webrtc: the same with the sidebar hidden.
+// wayland: the server's compositor, over websockets, the edge layout.
+// alone: no window manager, the server's own portal, over websockets, the
+// toolbar layout.
 import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 import type { Page } from '@playwright/test';
@@ -26,7 +33,7 @@ import { test } from '@playwright/test';
 
 import { isRecord } from '../../web/selkies-web-core/lib/narrow.ts';
 import { Checks } from '../lib/checks.ts';
-import { DASHBOARD_DIST, suiteOf } from '../lib/env.ts';
+import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin } from '../lib/host.ts';
 import { launchClient } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
@@ -78,19 +85,21 @@ async function button(page: Page, name: string) {
     return control;
 }
 
-async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm }: { mode: string; wayland: boolean; wm: boolean }): Promise<void> {
+interface Round { mode: string; wayland: boolean; wm: boolean; ui: Record<string, string> }
+
+async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, ui }: Round): Promise<void> {
     const bus = await privateBus();
     const apps: ChildProcess[] = [];
+    const session = { SELKIES_FILE_DIALOGS: 'true', DBUS_SESSION_BUS_ADDRESS: bus.address, ...(wm ? { SELKIES_WM: 'true' } : {}) };
+    const server = { label: tag, mode, wayland, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, ...ui, ...session } };
+    const waitVideo = (page: Page) => (mode === 'webrtc' ? waitWrVideo(page, 90) : waitWsVideo(page, 60));
+    let openedFolder = '';
     try {
-        const { url } = await host.start({
-            label: tag, mode, wayland,
-            env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_FILE_DIALOGS: 'true', DBUS_SESSION_BUS_ADDRESS: bus.address, ...(wm ? { SELKIES_WM: 'true' } : {}) },
-        });
+        const { url } = await host.start(server);
         const client = await launchClient(url, { mode });
         try {
             const { page } = client;
-            const video = mode === 'webrtc' ? await waitWrVideo(page, 90) : await waitWsVideo(page, 60);
-            res.check(`[${tag}] video flows`, Boolean(video), '');
+            res.check(`[${tag}] video flows`, Boolean(await waitVideo(page)), '');
 
             const open = application(bus.address, ['OpenFile', 'open1']);
             apps.push(open.process);
@@ -103,6 +112,7 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm }
             res.check(`[${tag}] an open hands the application the file picked in the page`,
                 opened.code === 0 && opened.uris[0]?.endsWith('/picked%20file.txt') && openedBytes === 'picked bytes', opened);
             res.check(`[${tag}] and the prompt goes`, (await page.getByRole('dialog').count()) === 0, '');
+            if (opened.uris.length === 1) openedFolder = dirname(pathOf(opened.uris[0]));
 
             const save = application(bus.address, ['SaveFile', 'save1', 'report.txt']);
             apps.push(save.process);
@@ -120,6 +130,9 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm }
             res.check(`[${tag}] a save comes down with what the application wrote`,
                 saved.code === 0 && file.suggestedFilename() === 'report.txt' && downloaded === 'written by the application',
                 { saved, name: file.suggestedFilename(), downloaded });
+            const saveFolder = saved.uris.length === 1 ? dirname(pathOf(saved.uris[0])) : '';
+            res.check(`[${tag}] and its folder goes once taken`, saveFolder !== '' && !existsSync(saveFolder), saveFolder);
+            res.check(`[${tag}] while the opened file stays for its application`, existsSync(openedFolder), openedFolder);
 
             const cancel = application(bus.address, ['OpenFile', 'cancel1']);
             apps.push(cancel.process);
@@ -127,8 +140,34 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm }
             await (await button(page, 'Cancel')).click();
             const cancelled = await within(cancel.answer, 'the portal', 30);
             res.check(`[${tag}] a cancel answers the application cancelled`, cancelled.code === 1 && cancelled.uris.length === 0, cancelled);
+
+            const reload = application(bus.address, ['OpenFile', 'reload1']);
+            apps.push(reload.process);
+            await within(reload.asked, 'the application', 15);
+            await button(page, 'Cancel');
+            await page.reload({ waitUntil: 'load' });
+            await waitVideo(page);
+            await (await button(page, 'Cancel')).click();
+            const reloaded = await within(reload.answer, 'the portal', 30);
+            res.check(`[${tag}] a dialog waiting through a reload shows on the reloaded page`, reloaded.code === 1, reloaded);
         } finally {
             await client.browser.close();
+        }
+        await host.stop();
+        const again = await host.start({ label: `${tag}-again`, mode, wayland, env: session });
+        for (const until = Date.now() + 5000; Date.now() < until && existsSync(openedFolder);) await sleep(100);
+        res.check(`[${tag}] the next run clears what the last one opened`, openedFolder !== '' && !existsSync(openedFolder), openedFolder);
+        const bare = await launchClient(again.url, { mode });
+        try {
+            await waitVideo(bare.page);
+            const declined = application(bus.address, ['OpenFile', 'bare1']);
+            apps.push(declined.process);
+            const asked = Date.now();
+            const answer = await within(declined.answer, 'the portal', 30);
+            const seconds = (Date.now() - asked) / 1000;
+            res.check(`[${tag}] a page without the dashboard declines, cancelling at once`, answer.code === 1 && seconds < 5, { answer, seconds });
+        } finally {
+            await bare.browser.close();
         }
     } finally {
         for (const app of apps) app.kill();
@@ -137,11 +176,11 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm }
     }
 }
 
-const ROUNDS: Record<string, { mode: string; wayland: boolean; wm: boolean }> = {
-    websockets: { mode: 'websockets', wayland: false, wm: true },
-    webrtc: { mode: 'webrtc', wayland: false, wm: true },
-    wayland: { mode: 'websockets', wayland: true, wm: true },
-    alone: { mode: 'websockets', wayland: false, wm: false },
+const ROUNDS: Record<string, Round> = {
+    websockets: { mode: 'websockets', wayland: false, wm: true, ui: {} },
+    webrtc: { mode: 'webrtc', wayland: false, wm: true, ui: { SELKIES_UI_SHOW_SIDEBAR: 'false' } },
+    wayland: { mode: 'websockets', wayland: true, wm: true, ui: { SELKIES_UI_LAYOUT: 'edge' } },
+    alone: { mode: 'websockets', wayland: false, wm: false, ui: { SELKIES_UI_LAYOUT: 'wish' } },
 };
 
 for (const [which, round_] of Object.entries(ROUNDS)) {

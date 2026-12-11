@@ -7,12 +7,13 @@
 //! The session's file dialogs, answered from the browser (`file_dialogs`).
 //!
 //! Applications that open or save files through the desktop portal's
-//! `org.freedesktop.portal.FileChooser` (Chromium and Firefox by default, GTK 4, GTK 3 and KDE
-//! where told to) get their dialog from the page of whoever controls the session. [`Chooser`]
-//! serves that interface at [`VERSION`] on the portal's connection: the window manager's
-//! ([`portal_hook`]), or one of its own where no window manager or desktop keeps the portal
-//! ([`serve_alone`]). Each call answers through a `Request` object as the portal defines it: the
-//! call returns the object's path at once, and the object's `Response` signal carries the outcome.
+//! `org.freedesktop.portal.FileChooser` (Chromium and Firefox by default; GTK 3, GTK 4 and KDE
+//! applications where told to) get their dialog from the page of whoever controls the session.
+//! [`Chooser`] serves that interface at [`VERSION`] on the portal's connection: the window
+//! manager's ([`portal_hook`]), or one of its own where no window manager or desktop keeps the
+//! portal ([`serve_alone`]). Each call answers through a `Request` object as the portal defines
+//! it: the call returns the object's path at once, and the object's `Response` signal carries the
+//! outcome.
 //!
 //! The pages hear of a dialog through `file_dialog` announcements, each with an `event`: `ask`
 //! to the primary display's controller pages, and to a page that connects while it waits
@@ -28,12 +29,16 @@
 //!   print spool tells ([`SpoolWatcher`]), the page is told (`saved`) and takes it
 //!   (`GET .../file`) as a download. It takes the download direction.
 //!
-//! Chromium and GTK 4 show no dialog of their own once the portal has taken one, so a dialog
-//! nobody can answer is cancelled rather than left waiting: transfers off in its direction, no
-//! controller page told, none connected for [`NO_PAGE_GRACE`], no answer within
-//! [`ANSWER_TIMEOUT`], or the application closing the request. An answer or a cancel withdraws
+//! An application whose dialog the portal took shows none of its own, so a dialog nobody can
+//! answer is cancelled rather than left waiting: transfers off in its direction, no controller
+//! page told, every one declining it (`{"action": "decline"}`, from a page with no prompt to show
+//! it), none connected for [`NO_PAGE_GRACE`], no answer within [`ANSWER_TIMEOUT`], or the
+//! application closing the request. An answer or a cancel withdraws
 //! the prompt from every page (`closed`). The private folders sit under the runtime
-//! directory, a folder per dialog readable by this user alone.
+//! directory, else the user's state directory, a folder per dialog readable by this user alone.
+//! A cancelled dialog's folder goes at once, a save's once the page has taken its file or
+//! [`ANSWER_TIMEOUT`] after it was accepted, and an open's, which its application may read at any
+//! time, when the next run starts ([`clear_earlier_runs`]).
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
@@ -107,6 +112,8 @@ struct Waiting {
     name: String,
     /// Whether an open takes more than one file.
     multiple: bool,
+    /// How many pages said they have no prompt to show it.
+    declined: usize,
     answer: oneshot::Sender<Answer>,
 }
 
@@ -424,19 +431,32 @@ fn new_id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
 
-/// Where the dialogs' private folders go: under the runtime directory, else the temporary one.
+/// Where the dialogs' private folders go: under the runtime directory, else under the user's
+/// state directory, never a directory other users share.
 fn dialogs_root() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|d| !d.is_empty())
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("selkies-file-dialogs")
+    match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        Some(runtime) => PathBuf::from(runtime).join("selkies-file-dialogs"),
+        None => selkies_draw::dirs::state_home().join("selkies/file-dialogs"),
+    }
+}
+
+/// Remove the folders an earlier run left: the files its dialogs opened, which no page can reach.
+pub fn clear_earlier_runs() {
+    remove_folder(&dialogs_root());
+}
+
+/// Drop a save that was never written or never fetched: its watcher, entry, and folder.
+fn expire_save(id: &str) {
+    if let Some(saving) = BROKER.lock().saving.remove(id) {
+        remove_folder(&saving.folder);
+    }
 }
 
 /// Announce a dialog: its id, the receiver its answer arrives on, and the runtime that waits for
 /// it; the answer at once where none can come.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the dialogs' own folders under the runtime directory, never a path a request names"
+    reason = "the dialogs' own folders, never a path a request names"
 )]
 fn ask(
     mode: Mode,
@@ -481,7 +501,7 @@ fn ask(
         "name": if mode == Mode::Save { name.as_str() } else { "" },
     });
     if sessions.announce("file_dialog", payload.clone()) == 0 {
-        let _ = std::fs::remove_dir_all(&folder);
+        remove_folder(&folder);
         info!(target: "files", "A file dialog was cancelled: no controlling page is connected");
         return Err(Answer::Cancelled);
     }
@@ -494,6 +514,7 @@ fn ask(
             folder,
             name,
             multiple,
+            declined: 0,
             answer: tx,
         },
     );
@@ -529,10 +550,6 @@ async fn watch(id: String, sessions: Arc<dyn SessionDirectory>) {
 
 /// End a waiting dialog with `answer` and withdraw its prompt from every page; the dialog, or
 /// `None` where it no longer waits.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the dialogs' own folders under the runtime directory, never a path a request names"
-)]
 fn settle(id: &str, answer: Answer) -> Option<(Mode, PathBuf, String)> {
     let (waiting, sessions) = {
         let mut broker = BROKER.lock();
@@ -545,7 +562,7 @@ fn settle(id: &str, answer: Answer) -> Option<(Mode, PathBuf, String)> {
         (waiting, sessions)
     };
     if matches!(answer, Answer::Cancelled | Answer::Failed) {
-        let _ = std::fs::remove_dir_all(&waiting.folder);
+        remove_folder(&waiting.folder);
     }
     let _ = waiting.answer.send(answer);
     if let Some(sessions) = sessions {
@@ -610,6 +627,21 @@ pub async fn handle_answer(
     };
     let done = match body.get("action").and_then(Json::as_str) {
         Some("cancel") => settle(&id, Answer::Cancelled).is_some(),
+        Some("decline") => {
+            let pages = state.hooks().sessions.map_or(0, |s| s.controller_pages());
+            let everyone = match BROKER.lock().waiting.get_mut(&id) {
+                Some(waiting) => {
+                    waiting.declined += 1;
+                    waiting.declined >= pages
+                }
+                None => return json_error(StatusCode::NOT_FOUND, "No such file dialog"),
+            };
+            if everyone {
+                info!(target: "files", "A file dialog was cancelled: no page connected can show it");
+                settle(&id, Answer::Cancelled);
+            }
+            true
+        }
         Some("open") => {
             let Some((folder, _, multiple)) = waiting(&id, Mode::Open) else {
                 return json_error(StatusCode::NOT_FOUND, "No such file dialog");
@@ -700,9 +732,17 @@ fn watch_save(id: &str, folder: &Path, name: &str) {
             watcher,
         },
     );
+    if let Some(runtime) = BROKER.lock().runtime.clone() {
+        let id = id.to_string();
+        runtime.spawn(async move {
+            tokio::time::sleep(ANSWER_TIMEOUT).await;
+            expire_save(&id);
+        });
+    }
 }
 
-/// `GET /api/file-dialog/{id}/file`: the file a save wrote, once, as a download.
+/// `GET /api/file-dialog/{id}/file`: the file a save wrote, once, as a download, its folder
+/// removed once the response holds the file open.
 pub async fn handle_file(
     State(state): State<Arc<FilesState>>,
     _grant: Grant,
@@ -725,7 +765,7 @@ pub async fn handle_file(
     let Some(saving) = saved else {
         return json_error(StatusCode::NOT_FOUND, "No saved file");
     };
-    let root = FileRoot::new(saving.folder);
+    let root = FileRoot::new(saving.folder.clone());
     let Some(pinned) = root
         .resolve_name(&saving.name)
         .and_then(|full| root.pin(&full).ok())
@@ -741,7 +781,18 @@ pub async fn handle_file(
         remove: false,
         extra: vec![(header::CONTENT_DISPOSITION, disposition)],
     };
-    audited_file_response(&state, request.method(), request.headers(), serve).await
+    let response = audited_file_response(&state, request.method(), request.headers(), serve).await;
+    remove_folder(&saving.folder);
+    response
+}
+
+/// Remove a dialog's folder, or the dialogs' root, with what it holds.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the dialogs' own folders, never a path a request names"
+)]
+fn remove_folder(folder: &Path) {
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[cfg(test)]
@@ -1210,6 +1261,44 @@ mod tests {
             StatusCode::NOT_FOUND,
             "taken once"
         );
+        assert!(
+            !dialogs_root().join(&id).exists(),
+            "and its folder goes with it"
+        );
+
+        let request = app
+            .ask(
+                "SaveFile",
+                "unwritten1",
+                HashMap::from([("current_name", Variant::from("never.txt"))]),
+            )
+            .await;
+        let id = dialog_id(&pages);
+        post(
+            &files,
+            Who::Controller,
+            &format!("/file-dialog/{id}/answer"),
+            &json,
+            r#"{"action":"save"}"#,
+        )
+        .await;
+        assert_eq!(app.response(&request).await.0, 0);
+        expire_save(&id);
+        assert!(
+            !dialogs_root().join(&id).exists(),
+            "a save never written goes when it expires"
+        );
+        assert_eq!(
+            get(
+                &files,
+                Who::Controller,
+                &format!("/file-dialog/{id}/file"),
+                &[]
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
 
         let request = app.ask("OpenFile", "closed1", HashMap::new()).await;
         let id = dialog_id(&pages);
@@ -1231,6 +1320,29 @@ mod tests {
 
         let request = app.ask("SaveFiles", "many1", HashMap::new()).await;
         assert_eq!(app.response(&request).await, (2, Vec::new()));
+
+        pages.count.store(2, std::sync::atomic::Ordering::Relaxed);
+        let request = app.ask("OpenFile", "declined1", HashMap::new()).await;
+        let id = dialog_id(&pages);
+        let decline = format!("/file-dialog/{id}/answer");
+        let declined = r#"{"action":"decline"}"#;
+        assert_eq!(
+            post(&files, Who::Controller, &decline, &json, declined).await,
+            StatusCode::OK
+        );
+        assert!(
+            BROKER.lock().waiting.contains_key(&id),
+            "one page declining leaves the dialog to the other"
+        );
+        assert_eq!(
+            post(&files, Who::Controller, &decline, &json, declined).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.response(&request).await,
+            (1, Vec::new()),
+            "every page declining cancels it"
+        );
 
         pages.count.store(0, std::sync::atomic::Ordering::Relaxed);
         let request = app.ask("OpenFile", "nopage1", HashMap::new()).await;

@@ -431,6 +431,7 @@ pub async fn run() -> Result<(), String> {
         wayland_output_id: Some(|name: &str| crate::display::wayland_output_id(Some(name))),
     };
     files_state.set_hooks(hooks);
+    files::dialogs::clear_earlier_runs();
     files::dialogs::attach(&files_state);
     if let Some(audit) = http::audit::current() {
         crate::webcam::demand::install_audit_sink(Arc::new(stack::DemandAudit(audit)));

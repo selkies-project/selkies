@@ -6,7 +6,8 @@
 
 /**
  * What a page does with the session's file dialogs (lib/file-dialogs.ts): an
- * application's dialog goes to the dashboards, their answer goes to the
+ * application's dialog goes to the dashboards once their prompt listens, or
+ * is declined by a page with none, their answer goes to the
  * server (an open's files uploaded first, through the upload path), a save
  * this page accepted comes down as a download and no other does, and a
  * dialog closed elsewhere takes no answer from here.
@@ -26,6 +27,7 @@ const listeners: MessageListener[] = [];
 const fetched: Array<{ url: string; init?: RequestInit }> = [];
 const clicked: Array<{ href: string; download: string }> = [];
 let failUploads = false;
+let promptable = true;
 
 Object.assign(globalThis, {
     window: {
@@ -56,6 +58,7 @@ const dialogs = createFileDialogs({
             return Promise.resolve();
         },
     }),
+    canPrompt: () => promptable,
 });
 
 let failed = 0;
@@ -69,10 +72,14 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 20));
 const reset = (): void => { posted.length = 0; fetched.length = 0; uploads.length = 0; clicked.length = 0; };
 
-/** A dashboard's answer, as the window delivers it. */
-function dashboard(data: Record<string, unknown>, origin = ORIGIN): void {
-    for (const fn of listeners) fn({ origin, data: { type: 'fileDialogAnswer', ...data } });
+/** A window message from a dashboard. */
+function message(data: Record<string, unknown>, origin = ORIGIN): void {
+    for (const fn of listeners) fn({ origin, data });
 }
+
+/** A dashboard's answer, as the window delivers it. */
+const dashboard = (data: Record<string, unknown>, origin = ORIGIN): void => message({ type: 'fileDialogAnswer', ...data }, origin);
+const shownIds = (): unknown[] => posted.filter((m) => m.type === 'fileDialog').map((m) => isRecord(m.request) ? m.request.id : null);
 
 /** The JSON bodies posted to a dialog's answer route. */
 function answers(id: string): unknown[] {
@@ -89,6 +96,27 @@ function picked(name: string, relative = ''): File {
 
 const ask = (id: string, fields: Record<string, unknown>): void =>
     dialogs.receive({ event: 'ask', id, title: 'Open', accept_label: '', accept: ['.txt'], name: '', ...fields });
+
+{
+    reset();
+    ask('early', { mode: 'open' });
+    message({ type: 'fileDialogReady' }, 'https://other.example');
+    check('a dialog asked before the prompt listens waits for it', shownIds().length === 0, shownIds());
+    message({ type: 'fileDialogReady' });
+    check('and goes to it once it says it listens', JSON.stringify(shownIds()) === '["early"]', shownIds());
+    dashboard({ id: 'early', action: 'cancel' });
+    await settle();
+}
+
+{
+    reset();
+    promptable = false;
+    ask('none', { mode: 'open' });
+    await settle();
+    promptable = true;
+    check('a page with no prompt declines the dialog', JSON.stringify(answers('none')) === '[{"action":"decline"}]'
+        && shownIds().length === 0, answers('none'));
+}
 
 {
     reset();

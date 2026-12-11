@@ -12,7 +12,11 @@
  * both transports, with an `event`:
  *
  * - `ask`: an application's open or save dialog, handed to the dashboards as a
- *   `fileDialog` window message. A dashboard answers with `fileDialogAnswer`
+ *   `fileDialog` window message once the dashboard's prompt says it listens
+ *   (`fileDialogReady`), so a dialog that arrives while the page loads waits
+ *   for it. A page with no prompt to show, such as one without the dashboard,
+ *   declines, and a dialog every controlling page declines is cancelled.
+ *   A dashboard answers with `fileDialogAnswer`
  *   (`{id, action: 'open', files}`, `{id, action: 'save'}`, or `{id, action:
  *   'cancel'}`). An open's files are uploaded into the dialog's private folder
  *   through the upload path, whose progress the dashboards show as any
@@ -68,13 +72,21 @@ function pickedPath(file: File): string {
  * Creates the handler and starts listening for the dashboards' answers.
  * @param hooks
  * @param hooks.uploader The core's uploader, whose upload path an open's files take.
+ * @param hooks.canPrompt Whether this page has a dashboard to show a dialog:
+ *   by default whether the dashboard mounted its root, which it does before
+ *   the core can take any message.
  * @returns The handler.
  */
-export function createFileDialogs({ uploader }: { uploader: Pick<FileUploader, 'uploadFileObject'> }): FileDialogs {
+export function createFileDialogs({ uploader, canPrompt = () => document.getElementById('dashboard-root') !== null }: {
+    uploader: Pick<FileUploader, 'uploadFileObject'>;
+    canPrompt?: () => boolean;
+}): FileDialogs {
     /** The dialogs this page was asked, by id. */
     const asked = new Map<string, FileDialogRequest>();
     /** The saves this page accepted, whose file it takes. */
     const accepted = new Set<string>();
+    /** Whether the dashboard's prompt listens. */
+    let ready = false;
 
     const toDashboards = (message: Record<string, unknown>): void => window.postMessage(message, window.location.origin);
     const route = (id: string, leaf: string): string =>
@@ -144,7 +156,13 @@ export function createFileDialogs({ uploader }: { uploader: Pick<FileUploader, '
     }
 
     window.addEventListener('message', (event: MessageEvent) => {
-        if (event.origin !== window.location.origin || !isRecord(event.data) || event.data.type !== 'fileDialogAnswer') return;
+        if (event.origin !== window.location.origin || !isRecord(event.data)) return;
+        if (event.data.type === 'fileDialogReady') {
+            ready = true;
+            for (const request of asked.values()) toDashboards({ type: 'fileDialog', request });
+            return;
+        }
+        if (event.data.type !== 'fileDialogAnswer') return;
         const { id, action, files } = event.data;
         if (typeof id !== 'string' || (action !== 'open' && action !== 'save' && action !== 'cancel')) return;
         const picked = Array.isArray(files) ? files.filter((f): f is File => f instanceof File) : undefined;
@@ -167,8 +185,12 @@ export function createFileDialogs({ uploader }: { uploader: Pick<FileUploader, '
                     name: typeof message.name === 'string' ? message.name : '',
                 };
                 if (asked.has(id)) return;
+                if (!canPrompt()) {
+                    post(id, { action: 'decline' }).catch(() => {});
+                    return;
+                }
                 asked.set(id, request);
-                toDashboards({ type: 'fileDialog', request });
+                if (ready) toDashboards({ type: 'fileDialog', request });
             } else if (message.event === 'closed') {
                 asked.delete(id);
                 toDashboards({ type: 'fileDialogClosed', id });

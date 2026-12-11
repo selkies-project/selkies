@@ -9,7 +9,8 @@
  * messages, `lib/file-dialogs.ts`): an application in the session opens or
  * saves a file, and the user answers here. It listens from the page's root,
  * beside the notices, so it shows whatever the layout, a hidden sidebar
- * included. An open picks files, or a folder, on this computer through the
+ * included, and tells the core once it listens (`fileDialogReady`), which then
+ * hands it the dialogs that arrived before. An open picks files, or a folder, on this computer through the
  * browser's own picker, which only a click may open; a save accepts, and the
  * file comes down as a download once the application has written it. Dialogs
  * that arrive while one shows wait their turn; closing the prompt cancels its
@@ -34,14 +35,18 @@ export function FileDialogPrompt() {
   const [queue, setQueue] = useState<FileDialogRequest[]>([]);
   const picker = useRef<HTMLInputElement>(null);
 
-  useEffect(() => onCoreMessage((message) => {
-    const { request, id } = message;
-    if (message.type === "fileDialog" && isRequest(request)) {
-      setQueue((waiting) => (waiting.some((r) => r.id === request.id) ? waiting : [...waiting, request]));
-    } else if (message.type === "fileDialogClosed" && typeof id === "string") {
-      setQueue((waiting) => waiting.filter((r) => r.id !== id));
-    }
-  }), []);
+  useEffect(() => {
+    const stop = onCoreMessage((message) => {
+      const { request, id } = message;
+      if (message.type === "fileDialog" && isRequest(request)) {
+        setQueue((waiting) => (waiting.some((r) => r.id === request.id) ? waiting : [...waiting, request]));
+      } else if (message.type === "fileDialogClosed" && typeof id === "string") {
+        setQueue((waiting) => waiting.filter((r) => r.id !== id));
+      }
+    });
+    window.postMessage({ type: "fileDialogReady" }, window.location.origin);
+    return stop;
+  }, []);
 
   const request = queue[0];
   useEffect(() => {
