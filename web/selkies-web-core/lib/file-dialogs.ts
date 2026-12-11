@@ -55,6 +55,9 @@ export interface FileDialogs {
     receive: (message: unknown) => void;
 }
 
+/** The ids the server gives its dialogs, the only ones a route of theirs is built from. */
+const DIALOG_ID = /^[0-9a-f]{32}$/;
+
 /** A file the browser's save picker gave, as this module writes it. */
 interface SaveTarget {
     createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
@@ -204,7 +207,7 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
         }
         if (event.data.type !== 'fileDialogAnswer') return;
         const { id, action, files, handle, session, name } = event.data;
-        if (typeof id !== 'string' || (action !== 'open' && action !== 'save' && action !== 'cancel')) return;
+        if (typeof id !== 'string' || !DIALOG_ID.test(id) || (action !== 'open' && action !== 'save' && action !== 'cancel')) return;
         const picked = Array.isArray(files) ? files.filter((f): f is File => f instanceof File) : undefined;
         const inSession = Array.isArray(session) ? session.filter((p): p is string => typeof p === 'string') : session;
         void answer({
@@ -216,7 +219,7 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
 
     return {
         receive(message: unknown): void {
-            if (!isRecord(message) || typeof message.id !== 'string') return;
+            if (!isRecord(message) || typeof message.id !== 'string' || !DIALOG_ID.test(message.id)) return;
             const { id } = message;
             if (message.event === 'ask' && (message.mode === 'open' || message.mode === 'save')) {
                 const request: FileDialogRequest = {

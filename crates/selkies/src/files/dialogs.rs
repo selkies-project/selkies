@@ -530,26 +530,35 @@ fn ask(
 /// Cancel a waiting dialog once its answer is overdue or no controller page stays connected.
 async fn watch(id: String, sessions: Arc<dyn SessionDirectory>) {
     let asked = Instant::now();
-    let mut alone_since: Option<Instant> = None;
+    let mut alone_since = None;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if !BROKER.lock().waiting.contains_key(&id) {
             return;
         }
         let now = Instant::now();
-        let overdue = now.duration_since(asked) >= ANSWER_TIMEOUT;
-        if sessions.controller_pages() == 0 {
-            alone_since.get_or_insert(now);
+        alone_since = if sessions.controller_pages() == 0 {
+            alone_since.or(Some(now))
         } else {
-            alone_since = None;
-        }
-        let deserted = alone_since.is_some_and(|since| now.duration_since(since) >= NO_PAGE_GRACE);
-        if overdue || deserted {
-            info!(target: "files", "A file dialog was cancelled: {}",
-                if overdue { "no page answered in time" } else { "no controlling page is connected" });
+            None
+        };
+        if let Some(why) = given_up(asked, alone_since, now) {
+            info!(target: "files", "A file dialog was cancelled: {why}");
             settle(&id, Answer::Cancelled);
             return;
         }
+    }
+}
+
+/// Why a dialog asked at `asked` is given up at `now`, if it is: no answer within
+/// [`ANSWER_TIMEOUT`], or no controlling page since `alone_since` for [`NO_PAGE_GRACE`].
+fn given_up(asked: Instant, alone_since: Option<Instant>, now: Instant) -> Option<&'static str> {
+    if now.duration_since(asked) >= ANSWER_TIMEOUT {
+        Some("no page answered in time")
+    } else if alone_since.is_some_and(|since| now.duration_since(since) >= NO_PAGE_GRACE) {
+        Some("no controlling page is connected")
+    } else {
+        None
     }
 }
 
@@ -898,6 +907,21 @@ mod tests {
             request_path(":1.42", "tok_9").unwrap().as_str(),
             "/org/freedesktop/portal/desktop/request/1_42/tok_9"
         );
+    }
+
+    #[test]
+    fn a_dialog_is_given_up_when_nobody_can_answer_it() {
+        let asked = Instant::now();
+        let second = Duration::from_secs(1);
+        assert_eq!(given_up(asked, None, asked + ANSWER_TIMEOUT - second), None);
+        assert!(given_up(asked, None, asked + ANSWER_TIMEOUT).is_some());
+        let left = asked + Duration::from_secs(5);
+        assert_eq!(
+            given_up(asked, Some(left), left + NO_PAGE_GRACE - second),
+            None,
+            "a page may come back"
+        );
+        assert!(given_up(asked, Some(left), left + NO_PAGE_GRACE).is_some());
     }
 
     #[test]
@@ -1438,6 +1462,27 @@ mod tests {
         pages.count.store(2, std::sync::atomic::Ordering::Relaxed);
         let request = app.ask("OpenFile", "declined1", HashMap::new()).await;
         let id = dialog_id(&pages);
+        assert!(
+            pending_announcements()
+                .iter()
+                .any(|(kind, payload)| kind == "file_dialog" && payload["id"] == id.as_str()),
+            "a page that connects is told of a waiting dialog"
+        );
+        let version: OwnedVariant = app
+            .connection
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.portal.FileChooser", "version"),
+            )
+            .await
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        assert_eq!(u32::try_from(&*version).unwrap(), VERSION);
         let decline = format!("/file-dialog/{id}/answer");
         let declined = r#"{"action":"decline"}"#;
         assert_eq!(

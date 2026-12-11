@@ -3005,3 +3005,43 @@ async fn the_color_scheme_is_the_primary_pages_alone() {
     );
     rig.service.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announcements_reach_the_primary_displays_controllers_alone() {
+    let rig = clip_rig();
+    let (_, mut controller) = clip_peer(&rig, "c", ClientType::Controller).await;
+    let (_, mut viewer) = clip_peer(&rig, "v", ClientType::Viewer).await;
+    start(&rig.engine, "d2", ClientType::Controller, "display2").await;
+    let (second, mut second_rx) = ChannelTx::recording();
+    rig.engine.peers.lock().get_mut("d2").unwrap().channel = Some(second);
+    for (_, peer) in rig.engine.peers.lock().iter_mut() {
+        peer.state = crate::webrtc::peer::PeerState::Connected;
+    }
+    let payload = json!({"event": "closed", "id": "x"});
+    assert_eq!(
+        rig.engine.send_announcement("file_dialog", &payload, None),
+        1
+    );
+    assert_eq!(
+        typed(&mut controller),
+        vec![json!({"type": "file_dialog", "data": payload})]
+    );
+    assert!(typed(&mut viewer).is_empty(), "a viewer is told nothing");
+    assert!(
+        typed(&mut second_rx).is_empty(),
+        "nor a second display's page"
+    );
+
+    let (only, mut only_rx) = ChannelTx::recording();
+    assert_eq!(
+        rig.engine
+            .send_announcement("file_dialog", &payload, Some(&only)),
+        1
+    );
+    assert_eq!(
+        typed(&mut only_rx).len(),
+        1,
+        "a page that connects is told alone"
+    );
+    assert!(typed(&mut controller).is_empty());
+}
