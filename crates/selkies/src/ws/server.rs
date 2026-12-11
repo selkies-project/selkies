@@ -2105,20 +2105,27 @@ impl WsService {
         });
     }
 
-    /// Tell every controller page a printed document waits in the spool.
-    pub async fn announce_print_document(&self, name: &str, size: u64) {
-        let targets: Vec<Arc<Client>> = {
-            let reg = self.reg.lock();
-            let secondary = reg.secondary_owners();
-            reg.clients
-                .values()
-                .filter(|c| !secondary.contains(&c.id) && !c.is_viewer())
-                .cloned()
-                .collect()
-        };
-        let message =
-            json!({"type": "print_document", "name": name, "size_bytes": size}).to_string();
-        self.tell(&targets, &message).await;
+    /// The primary display's controller pages.
+    pub fn controller_targets(&self) -> Vec<Arc<Client>> {
+        let reg = self.reg.lock();
+        let secondary = reg.secondary_owners();
+        reg.clients
+            .values()
+            .filter(|c| !secondary.contains(&c.id) && !c.is_viewer())
+            .cloned()
+            .collect()
+    }
+
+    /// Tell every controller page `kind` with its `payload` ([`announcement`]); how many were
+    /// told. Returns at once.
+    pub fn announce(&self, kind: &str, payload: Json) -> usize {
+        let targets = self.controller_targets();
+        let told = targets.len();
+        let message = announcement(kind, payload);
+        let service = self.arc();
+        self.runtime
+            .spawn(async move { service.tell(&targets, &message).await });
+        told
     }
 
     /// The pages on this transport for `/api/sessions`, each with the round trip measured now:
@@ -5543,4 +5550,14 @@ impl crate::http::tokens::ReconcileHook for WsService {
 /// Unix time, re-exported for the handler's session records.
 pub(crate) fn session_time() -> f64 {
     unix_now()
+}
+
+/// The WebSockets text of an announcement: its payload's fields beside a `type` of `kind`.
+pub(crate) fn announcement(kind: &str, payload: Json) -> String {
+    let mut fields = match payload {
+        Json::Object(fields) => fields,
+        _ => Map::new(),
+    };
+    fields.insert("type".to_string(), Json::String(kind.to_string()));
+    Json::Object(fields).to_string()
 }

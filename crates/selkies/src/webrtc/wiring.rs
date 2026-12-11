@@ -794,10 +794,16 @@ impl crate::files::SessionDirectory for RtcSessions {
             .collect()
     }
 
-    fn announce_print_document(&self, name: &str, size_bytes: u64) {
-        if let Some(service) = self.service.get() {
-            service.announce_print_document(name, size_bytes);
-        }
+    fn announce(&self, kind: &str, payload: serde_json::Value) -> usize {
+        self.service
+            .get()
+            .map_or(0, |service| service.announce(kind, &payload))
+    }
+
+    fn controller_pages(&self) -> usize {
+        self.service
+            .get()
+            .map_or(0, |service| service.controller_pages())
     }
 }
 

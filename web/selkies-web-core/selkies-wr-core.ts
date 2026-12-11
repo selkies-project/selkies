@@ -106,6 +106,7 @@ import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
+import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
 import { StreamStats, DecodeCapability, webrtcDecoder, FIRST_SAMPLE_MS } from './lib/stream-stats.ts';
 import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
@@ -2574,6 +2575,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const handleFileInputChange = fileUploader.handleFileInputChange;
 	const handleDragOver = fileUploader.handleDragOver;
 	const handleDrop = fileUploader.handleDrop;
+	/** The session's file dialogs answered from this page (`lib/file-dialogs.ts`). */
+	const fileDialogs = createFileDialogs({ uploader: fileUploader });
 
 	/**
 	 * Reads the pixel format the received video decodes to (`webrtcDecoder`):
@@ -3603,6 +3606,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc.onprintdocument = (doc: PrintDocument): void => {
 				// A second display page is the same browser as the primary one.
 				if (printJobs && !urlFragmentKeyword().startsWith('#display2')) printJobs.announce(doc.name, doc.size_bytes);
+			};
+			webrtc.onfiledialog = (message: Record<string, unknown>): void => {
+				if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(message);
 			};
 			webrtc.onsystemaction = (action: string): void => {
 				if (action.startsWith('rumble,')) {

@@ -24,7 +24,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Instant;
 
 use log::{debug, info, warn};
-use selkies_draw::appearance::portal::Portal;
+use selkies_draw::appearance::portal::{FileChooserHook, Portal};
 use selkies_draw::appearance::toolkits::{self, Decision};
 use selkies_draw::appearance::{browser_scheme_changes, follows_browser};
 use selkies_draw::style;
@@ -68,7 +68,9 @@ pub fn browser_scheme(scheme: BrowserScheme) -> bool {
 /// # Arguments
 /// * `env` - The session's environment, whose bus the portal is served on and `gsettings` writes
 ///   through; the device interposers it preloads into applications are left out of the tools'.
-pub fn start(env: &SessionEnv) {
+/// * `file_chooser` - The FileChooser the portal serves in place of its version-only one, where
+///   the session's file dialogs are answered.
+pub fn start(env: &SessionEnv, file_chooser: Option<FileChooserHook>) {
     let (queue, schemes) = mpsc::channel();
     if QUEUE.set(queue).is_err() {
         return;
@@ -78,7 +80,7 @@ pub fn start(env: &SessionEnv) {
     let watch = ThemeWatch::new();
     let decision = apply_toolkits(&watch, &vars);
     let portal = match env.get("DBUS_SESSION_BUS_ADDRESS").filter(|a| !a.is_empty()) {
-        Some(address) => Portal::start(&decision, Some(address))
+        Some(address) => Portal::start(&decision, Some(address), file_chooser)
             .inspect_err(|e| debug!(target: "wm", "The Settings portal is not served: {e}"))
             .ok(),
         None => {

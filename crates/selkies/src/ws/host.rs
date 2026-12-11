@@ -354,8 +354,9 @@ pub trait Supervisor: Send + Sync {
     /// Whether any client is connected, for the idle shutdown gate.
     fn set_clients_present(&self, present: bool);
 
-    /// Printed documents waiting in the spool, `(name, size_bytes)` each.
-    fn pending_print_documents(&self) -> Vec<(String, u64)>;
+    /// What waits for a controller page that connects now, `(kind, payload)` each: the printed
+    /// documents in the spool and the open file dialogs.
+    fn pending_announcements(&self) -> Vec<(String, serde_json::Value)>;
 }
 
 /// Why the plane asked a display's encoder for a key frame: the `cause` label of the

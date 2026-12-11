@@ -52,6 +52,7 @@ use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
+use super::confine::FileRoot;
 use super::confine::WalkError;
 use super::pacing::{SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged};
 use super::{ChunkState, FilesState, RequestAuth, json_error, strerror};
@@ -151,6 +152,19 @@ pub async fn handle_upload(
     _grant: Grant,
     request: Request,
 ) -> Response {
+    let enabled = state.config.uploads && !state.config.file_manager_path.is_empty();
+    let root = state.root.clone();
+    upload_into(&state, &root, enabled, request).await
+}
+
+/// An upload of either shape (module docs) under `root`, which `X-Upload-Path` is relative to;
+/// refused where not `enabled`.
+pub async fn upload_into(
+    state: &Arc<FilesState>,
+    root: &FileRoot,
+    enabled: bool,
+    request: Request,
+) -> Response {
     let auth = RequestAuth::of(request.extensions());
     let socket = request
         .extensions()
@@ -175,19 +189,19 @@ pub async fn handle_upload(
                 .into_owned()
         })
         .unwrap_or_default();
-    if !state.config.uploads || state.config.file_manager_path.is_empty() {
-        return failed(&state, &rel, "uploads disabled", StatusCode::FORBIDDEN);
+    if !enabled {
+        return failed(state, &rel, "uploads disabled", StatusCode::FORBIDDEN);
     }
     let parts = match super::file_parts(&rel) {
         Some(parts) if !parts.is_empty() => parts,
-        _ => return failed(&state, &rel, "invalid upload path", StatusCode::BAD_REQUEST),
+        _ => return failed(state, &rel, "invalid upload path", StatusCode::BAD_REQUEST),
     };
-    let mut dest = state.root.base().to_path_buf();
+    let mut dest = root.base().to_path_buf();
     for part in &parts {
         dest.push(part);
     }
-    if !state.root.within(&dest) || state.root.at_file_root(&dest) {
-        return failed(&state, &rel, "invalid upload path", StatusCode::BAD_REQUEST);
+    if !root.within(&dest) || root.at_file_root(&dest) {
+        return failed(state, &rel, "invalid upload path", StatusCode::BAD_REQUEST);
     }
     let leaf = parts.last().cloned().unwrap_or_default();
     let name = parts.join("/");
@@ -199,7 +213,7 @@ pub async fn handle_upload(
     let offset_header = headers.get("x-upload-offset").and_then(|v| v.to_str().ok());
     if upload_id.is_some() != offset_header.is_some() {
         return failed(
-            &state,
+            state,
             &rel,
             "X-Upload-Id and X-Upload-Offset must be sent together",
             StatusCode::BAD_REQUEST,
@@ -223,7 +237,7 @@ pub async fn handle_upload(
                 }
                 Err(_) => {
                     return failed(
-                        &state,
+                        state,
                         &rel,
                         "malformed chunk headers",
                         StatusCode::BAD_REQUEST,
@@ -232,7 +246,7 @@ pub async fn handle_upload(
             },
             (None, _) => {
                 return failed(
-                    &state,
+                    state,
                     &rel,
                     "malformed chunk headers",
                     StatusCode::BAD_REQUEST,
@@ -241,21 +255,16 @@ pub async fn handle_upload(
         }
     }
 
-    let root = state.root.clone();
+    let root = root.clone();
     let dirs: Vec<String> = parts[..parts.len() - 1].to_vec();
     let parent_fd = match tokio::task::spawn_blocking(move || root.open_dir_fd(&dirs, true)).await {
         Ok(Ok(fd)) => Arc::new(fd),
         Ok(Err(WalkError::Escape(_))) => {
-            return failed(
-                &state,
-                &rel,
-                "path escape rejected",
-                StatusCode::BAD_REQUEST,
-            );
+            return failed(state, &rel, "path escape rejected", StatusCode::BAD_REQUEST);
         }
         Ok(Err(WalkError::Io(e))) => {
             return failed(
-                &state,
+                state,
                 &rel,
                 &format!("mkdir failed: {}", strerror(&e)),
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -263,7 +272,7 @@ pub async fn handle_upload(
         }
         Err(_) => {
             return failed(
-                &state,
+                state,
                 &rel,
                 "mkdir failed",
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -279,7 +288,7 @@ pub async fn handle_upload(
     let Some(upload_id) = upload_id else {
         let staging = staging_leaf_name();
         let written = match stream_upload_body(
-            &state, &auth, socket, small, declared, body, &staging, &parent_fd, false,
+            state, &auth, socket, small, declared, body, &staging, &parent_fd, false,
         )
         .await
         {
@@ -287,7 +296,7 @@ pub async fn handle_upload(
             Err(e) => {
                 let (fd, leaf) = (parent_fd.clone(), staging.clone());
                 let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
-                return failed(&state, &rel, &e, StatusCode::BAD_REQUEST);
+                return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
             }
         };
         let (fd, staging_leaf, dest_leaf) = (parent_fd.clone(), staging.clone(), leaf.clone());
@@ -298,7 +307,7 @@ pub async fn handle_upload(
             let (fd, leaf) = (parent_fd.clone(), staging.clone());
             let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
             return failed(
-                &state,
+                state,
                 &rel,
                 &format!("finalize failed: {}", strerror(&e)),
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -312,7 +321,7 @@ pub async fn handle_upload(
         return axum::Json(json!({"status": "success", "bytes": written})).into_response();
     };
 
-    expire_stale_chunked_uploads(&state);
+    expire_stale_chunked_uploads(state);
     let final_slice = headers
         .get("x-upload-final")
         .map(|v| v.as_bytes() == b"1")
@@ -363,7 +372,7 @@ pub async fn handle_upload(
                 }
                 drop(table);
                 return failed(
-                    &state,
+                    state,
                     &rel,
                     &format!("chunk sequence mismatch at offset {offset}; transfer discarded"),
                     StatusCode::CONFLICT,
@@ -376,7 +385,7 @@ pub async fn handle_upload(
     };
 
     let written = match stream_upload_body(
-        &state,
+        state,
         &auth,
         socket,
         small,
@@ -390,14 +399,14 @@ pub async fn handle_upload(
     {
         Ok(written) => written,
         Err(e) => {
-            discard_chunked_upload(&state, &dest, &parent_fd, &part_leaf);
-            return failed(&state, &rel, &e, StatusCode::BAD_REQUEST);
+            discard_chunked_upload(state, &dest, &parent_fd, &part_leaf);
+            return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
         }
     };
     let received = {
         let mut table = state.chunked.lock();
         let Some(entry) = table.get_mut(&dest) else {
-            return failed(&state, &rel, "transfer discarded", StatusCode::CONFLICT);
+            return failed(state, &rel, "transfer discarded", StatusCode::CONFLICT);
         };
         entry.offset = offset + written;
         entry.ts = monotonic();
@@ -411,9 +420,9 @@ pub async fn handle_upload(
             .into_response();
     }
     if total.is_some_and(|t| t != received) {
-        discard_chunked_upload(&state, &dest, &parent_fd, &part_leaf);
+        discard_chunked_upload(state, &dest, &parent_fd, &part_leaf);
         return failed(
-            &state,
+            state,
             &rel,
             &format!(
                 "size mismatch: received {received}, expected {}",
@@ -426,9 +435,9 @@ pub async fn handle_upload(
     if let Ok(Err(e)) =
         tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf)).await
     {
-        discard_chunked_upload(&state, &dest, &parent_fd, &part_leaf);
+        discard_chunked_upload(state, &dest, &parent_fd, &part_leaf);
         return failed(
-            &state,
+            state,
             &rel,
             &format!("finalize failed: {}", strerror(&e)),
             StatusCode::INTERNAL_SERVER_ERROR,

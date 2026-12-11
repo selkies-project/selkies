@@ -167,6 +167,7 @@ import { DecodePace } from './lib/decode-pace.ts';
 import { DecodeGate } from './lib/decode-gate.ts';
 import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
+import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
 import type { ClipboardDigest, ClipboardSkip, LocalClipboardSender } from './lib/clipboard-sync.ts';
 import type { DisplayRefreshWatch } from './lib/display-refresh.ts';
@@ -324,7 +325,7 @@ interface SocketClose {
 /** A JSON message from the server on the session socket, by its `type`. */
 /** The JSON messages the server sends over the socket, by `type`. */
 const SERVER_MESSAGE_TYPES: readonly string[] = ['stream_info', 'stream_stats', 'display_settings', 'server_settings',
-  'server_apps', 'print_document', 'pipeline_status', 'stream_resolution'];
+  'server_apps', 'print_document', 'file_dialog', 'pipeline_status', 'stream_resolution'];
 
 /**
  * Whether a parsed socket message is one the server sends: a known `type`
@@ -343,6 +344,7 @@ function isServerMessage(value: unknown): value is ServerMessage {
     case 'server_apps':
     case 'pipeline_status': return true;
     case 'print_document': return typeof value.name === 'string' && typeof value.size_bytes === 'number';
+    case 'file_dialog': return typeof value.id === 'string';
     case 'stream_resolution': return dimension(value.width) && dimension(value.height);
     default: return false;
   }
@@ -368,6 +370,7 @@ type ServerMessage =
   | { type: 'display_settings' | 'server_settings'; settings: Record<string, ServerSettingEntry> }
   | { type: 'server_apps'; apps?: unknown }
   | ({ type: 'print_document' } & PrintDocument)
+  | { type: 'file_dialog'; id: string }
   | { type: 'pipeline_status'; video?: boolean; audio?: boolean }
   | { type: 'stream_resolution'; displayId?: string; width: number | string; height: number | string };
 
@@ -4811,6 +4814,8 @@ const handleRequestFileUpload = fileUploader.handleRequestFileUpload;
 const handleFileInputChange = fileUploader.handleFileInputChange;
 const handleDragOver = fileUploader.handleDragOver;
 const handleDrop = fileUploader.handleDrop;
+/** The session's file dialogs answered from this page (lib/file-dialogs.ts). */
+const fileDialogs = createFileDialogs({ uploader: fileUploader });
 
 /** Requests a screen wake lock so the device does not sleep mid-session. */
 const requestWakeLock = async (): Promise<void> => {
@@ -8935,6 +8940,8 @@ class WorkerWebSocket {
           } else if (obj.type === 'print_document') {
             // A second display page is the same browser as the primary one.
             if (!urlFragmentKeyword().startsWith('#display2')) printJobs.announce(obj.name, obj.size_bytes);
+          } else if (obj.type === 'file_dialog') {
+            if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(obj);
           } else if (obj.type === 'pipeline_status') {
             let statusChanged = false;
             if (obj.video !== undefined && obj.video !== isVideoPipelineActive) {

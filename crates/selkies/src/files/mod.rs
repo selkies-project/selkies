@@ -31,6 +31,7 @@
 pub mod apps;
 pub mod archive;
 pub mod confine;
+pub mod dialogs;
 pub mod index;
 pub mod index_html;
 pub mod manager;
@@ -75,6 +76,8 @@ pub struct FilesConfig {
     pub downloads: bool,
     /// The operator's cap on every file transfer together, 0 for none.
     pub file_transfer_limit_mbps: f64,
+    /// The session's file dialogs are answered from the browser.
+    pub file_dialogs: bool,
     pub printing_enabled: bool,
     /// `print_spool_path` as configured, empty for the XDG state default.
     pub print_spool_path: String,
@@ -96,6 +99,7 @@ impl FilesConfig {
             uploads: transfers.iter().any(|t| t == "upload"),
             downloads: transfers.iter().any(|t| t == "download"),
             file_transfer_limit_mbps: s.file_transfer_limit_mbps(),
+            file_dialogs: s.file_dialogs().on,
             printing_enabled: s.printing_enabled().on,
             print_spool_path: s.print_spool_path().to_string(),
             apps_catalog: s.apps_catalog_source(),
@@ -112,8 +116,11 @@ impl FilesConfig {
 pub trait SessionDirectory: Send + Sync {
     /// Every session connection of the active transport that a transfer may gauge.
     fn uplink_sessions(&self) -> Vec<UplinkSession>;
-    /// Tell the controller pages of the primary display that a printed document is waiting.
-    fn announce_print_document(&self, name: &str, size_bytes: u64);
+    /// Tell the controller pages of the primary display `kind` (`print_document`,
+    /// `file_dialog`, ...) with its `payload`; how many pages were told.
+    fn announce(&self, kind: &str, payload: Json) -> usize;
+    /// How many controller pages of the primary display are connected.
+    fn controller_pages(&self) -> usize;
 }
 
 /// Where the audit events go ([`crate::http::audit::Audit`]): the fields never carry content.
@@ -394,6 +401,21 @@ pub fn routes() -> Routes<Arc<FilesState>> {
         )
         .get("/files/", download, index::handle_index_root)
         .get("/files/{*path}", download, index::handle_index)
+        .post(
+            "/file-dialog/{id}/upload",
+            controller_json("View-only credentials cannot answer file dialogs"),
+            dialogs::handle_upload,
+        )
+        .post(
+            "/file-dialog/{id}/answer",
+            controller_json("View-only credentials cannot answer file dialogs"),
+            dialogs::handle_answer,
+        )
+        .get(
+            "/file-dialog/{id}/file",
+            controller_json("View-only credentials cannot take saved files"),
+            dialogs::handle_file,
+        )
         .get(
             "/print/{name}",
             controller("View-only credentials cannot take printed documents"),
@@ -620,6 +642,12 @@ pub(crate) mod testing {
             }]
         }
 
-        fn announce_print_document(&self, _name: &str, _size_bytes: u64) {}
+        fn announce(&self, _kind: &str, _payload: Json) -> usize {
+            0
+        }
+
+        fn controller_pages(&self) -> usize {
+            0
+        }
     }
 }

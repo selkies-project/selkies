@@ -79,7 +79,7 @@ xkbcommon = { version = "0.9", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 # `selkies session` asks its own session bus which names it activates (`quarantine`), and the
 # window manager tells it the displays the services it starts are to use (`wm`)
-zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
 
 [build-dependencies]
 # build.rs packs the web client into the executable (build/web_bundle.rs)

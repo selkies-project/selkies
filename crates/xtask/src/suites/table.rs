@@ -89,6 +89,7 @@ pub static SUITES: &[Suite] = &[
     },
     suite("tools/keys_only_audit.ts", "unit", 120),
     suite("tools/input_toggles_audit.ts", "unit", 120),
+    suite("tools/file_dialogs_audit.ts", "unit", 120),
     suite("tools/relative_motion_audit.ts", "unit", 120),
     Suite {
         path: "tools/touch_gesture_audit.ts",
@@ -671,6 +672,13 @@ pub static SUITES: &[Suite] = &[
         tier: "e2e",
         timeout: 1200,
         selectors: &["websockets", "webrtc", "policy"],
+        name: None,
+    },
+    Suite {
+        path: "e2e/file_dialogs.spec.ts",
+        tier: "e2e",
+        timeout: 900,
+        selectors: &["websockets", "webrtc", "wayland", "alone"],
         name: None,
     },
     Suite {

@@ -1711,15 +1711,25 @@ impl RtcEngine {
         }
     }
 
-    /// Tell the primary's controller pages, or one channel, that a printed document waits.
-    pub fn send_print_document(&self, name: &str, size: u64, channel: Option<&ChannelTx>) {
-        let payload = json!({"name": name, "size_bytes": size});
+    /// Tell the primary's controller pages, or one channel, `kind` with its `payload`
+    /// (`print_document`, `file_dialog`, ...); how many were told.
+    pub fn send_announcement(
+        &self,
+        kind: &str,
+        payload: &Json,
+        channel: Option<&ChannelTx>,
+    ) -> usize {
         match channel {
-            Some(channel) => channel.send_typed("print_document", &payload),
+            Some(channel) => {
+                channel.send_typed(kind, payload);
+                1
+            }
             None => {
-                for (_, channel) in self.controller_channels(Some("primary"), false) {
-                    channel.send_typed("print_document", &payload);
+                let channels = self.controller_channels(Some("primary"), false);
+                for (_, channel) in &channels {
+                    channel.send_typed(kind, payload);
                 }
+                channels.len()
             }
         }
     }

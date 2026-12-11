@@ -1,0 +1,158 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+// The session's file dialogs answered from the browser (`file_dialogs`), end
+// to end. An application's portal call (the suites' `portal-call` on the
+// session bus) raises the dashboard's prompt. An open answered with a file
+// picked in the page hands the application the uploaded bytes; a save accepted
+// in the page comes down as a download carrying what the application wrote;
+// a cancel answers the application cancelled. The session bus is the suite's
+// own, which starts no installed portal.
+//
+// websockets / webrtc: the window manager's portal, on X11.
+// wayland: the same on the server's compositor, over websockets.
+// alone: no window manager, the server's own portal, over websockets.
+import { type ChildProcess, spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+
+import type { Page } from '@playwright/test';
+import { test } from '@playwright/test';
+
+import { isRecord } from '../../web/selkies-web-core/lib/narrow.ts';
+import { Checks } from '../lib/checks.ts';
+import { DASHBOARD_DIST, suiteOf } from '../lib/env.ts';
+import { Host, suitesBin } from '../lib/host.ts';
+import { launchClient } from '../lib/page.ts';
+import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
+
+/** A session bus of the suite's own, which activates nothing. */
+async function privateBus(): Promise<{ address: string; stop: () => void }> {
+    const dir = mkdtempSync(join(tmpdir(), 'selkies-dialogs-bus-'));
+    const config = join(dir, 'session.conf');
+    writeFileSync(config, `<busconfig><type>session</type><listen>unix:tmpdir=${dir}</listen>`
+        + '<policy context="default"><allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>');
+    const daemon = spawn('dbus-daemon', [`--config-file=${config}`, '--nofork', '--print-address=1'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const address = await new Promise<string>((resolve, reject) => {
+        createInterface({ input: daemon.stdout }).once('line', (line) => resolve(line.trim()));
+        daemon.once('error', reject);
+    });
+    return { address, stop: () => { daemon.kill(); rmSync(dir, { recursive: true, force: true }); } };
+}
+
+/** An application's dialog: `asked` once the call returned, then the portal's answer. */
+function application(bus: string, args: string[]): { asked: Promise<void>; answer: Promise<{ code: number; uris: string[] }>; process: ChildProcess } {
+    const process = spawn(suitesBin('portal-call'), args, { env: { ...globalThis.process.env, DBUS_SESSION_BUS_ADDRESS: bus }, stdio: ['ignore', 'pipe', 'inherit'] });
+    const lines = createInterface({ input: process.stdout });
+    let asked!: () => void;
+    const askedPromise = new Promise<void>((resolve) => { asked = resolve; });
+    const answer = new Promise<{ code: number; uris: string[] }>((resolve, reject) => {
+        lines.on('line', (line) => {
+            if (line === 'asked') asked();
+            else resolve(answerOf(line));
+        });
+        process.once('exit', (code) => reject(new Error(`portal-call exited ${code}`)));
+    });
+    return { asked: askedPromise, answer, process };
+}
+
+/** The portal's answer `portal-call` printed. */
+function answerOf(line: string): { code: number; uris: string[] } {
+    const value: unknown = JSON.parse(line);
+    if (!isRecord(value) || typeof value.code !== 'number' || !Array.isArray(value.uris)) throw new Error(`not an answer: ${line}`);
+    return { code: value.code, uris: value.uris.filter((u): u is string => typeof u === 'string') };
+}
+
+/** The path a `file://` URI names. */
+const pathOf = (uri: string): string => decodeURIComponent(new URL(uri).pathname);
+
+/** The prompt's button named `name`, once it shows. */
+async function button(page: Page, name: string) {
+    const control = page.getByRole('dialog').getByRole('button', { name });
+    await control.waitFor({ timeout: 15000 });
+    return control;
+}
+
+async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm }: { mode: string; wayland: boolean; wm: boolean }): Promise<void> {
+    const bus = await privateBus();
+    const apps: ChildProcess[] = [];
+    try {
+        const { url } = await host.start({
+            label: tag, mode, wayland,
+            env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_FILE_DIALOGS: 'true', DBUS_SESSION_BUS_ADDRESS: bus.address, ...(wm ? { SELKIES_WM: 'true' } : {}) },
+        });
+        const client = await launchClient(url, { mode });
+        try {
+            const { page } = client;
+            const video = mode === 'webrtc' ? await waitWrVideo(page, 90) : await waitWsVideo(page, 60);
+            res.check(`[${tag}] video flows`, Boolean(video), '');
+
+            const open = application(bus.address, ['OpenFile', 'open1']);
+            apps.push(open.process);
+            await within(open.asked, 'the application', 15);
+            const choose = await button(page, 'Choose from this computer');
+            const [chooser] = await Promise.all([page.waitForEvent('filechooser'), choose.click()]);
+            await chooser.setFiles({ name: 'picked file.txt', mimeType: 'text/plain', buffer: Buffer.from('picked bytes') });
+            const opened = await within(open.answer, 'the portal', 30);
+            const openedBytes = opened.uris.length === 1 ? readFileSync(pathOf(opened.uris[0]), 'utf8') : '';
+            res.check(`[${tag}] an open hands the application the file picked in the page`,
+                opened.code === 0 && opened.uris[0]?.endsWith('/picked%20file.txt') && openedBytes === 'picked bytes', opened);
+            res.check(`[${tag}] and the prompt goes`, (await page.getByRole('dialog').count()) === 0, '');
+
+            const save = application(bus.address, ['SaveFile', 'save1', 'report.txt']);
+            apps.push(save.process);
+            await within(save.asked, 'the application', 15);
+            const download = page.waitForEvent('download', { timeout: 30000 });
+            await (await button(page, 'Save to this computer')).click();
+            const saved = await within(save.answer, 'the portal', 30);
+            if (saved.code === 0 && saved.uris.length === 1) {
+                const target = pathOf(saved.uris[0]);
+                writeFileSync(`${target}.part`, 'written by the application');
+                renameSync(`${target}.part`, target);
+            }
+            const file = await download;
+            const downloaded = readFileSync(await file.path(), 'utf8');
+            res.check(`[${tag}] a save comes down with what the application wrote`,
+                saved.code === 0 && file.suggestedFilename() === 'report.txt' && downloaded === 'written by the application',
+                { saved, name: file.suggestedFilename(), downloaded });
+
+            const cancel = application(bus.address, ['OpenFile', 'cancel1']);
+            apps.push(cancel.process);
+            await within(cancel.asked, 'the application', 15);
+            await (await button(page, 'Cancel')).click();
+            const cancelled = await within(cancel.answer, 'the portal', 30);
+            res.check(`[${tag}] a cancel answers the application cancelled`, cancelled.code === 1 && cancelled.uris.length === 0, cancelled);
+        } finally {
+            await client.browser.close();
+        }
+    } finally {
+        for (const app of apps) app.kill();
+        await host.stop();
+        bus.stop();
+    }
+}
+
+const ROUNDS: Record<string, { mode: string; wayland: boolean; wm: boolean }> = {
+    websockets: { mode: 'websockets', wayland: false, wm: true },
+    webrtc: { mode: 'webrtc', wayland: false, wm: true },
+    wayland: { mode: 'websockets', wayland: true, wm: true },
+    alone: { mode: 'websockets', wayland: false, wm: false },
+};
+
+for (const [which, round_] of Object.entries(ROUNDS)) {
+    test(which, async () => {
+        const res = new Checks(`file-dialogs-${which}`);
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            await round(host, res, which, round_);
+        } finally {
+            await host.close();
+        }
+        res.finish();
+    });
+}

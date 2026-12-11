@@ -1570,7 +1570,7 @@ mod probe {
             self.0.lock().clone()
         }
         fn set_clients_present(&self, _present: bool) {}
-        fn pending_print_documents(&self) -> Vec<(String, u64)> {
+        fn pending_announcements(&self) -> Vec<(String, serde_json::Value)> {
             Vec::new()
         }
     }

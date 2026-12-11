@@ -1,0 +1,92 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * The prompt for the session's file dialogs (the core's `fileDialog`
+ * messages, `lib/file-dialogs.ts`): an application in the session opens or
+ * saves a file, and the user answers here. It listens from the page's root,
+ * beside the notices, so it shows whatever the layout, a hidden sidebar
+ * included. An open picks files, or a folder, on this computer through the
+ * browser's own picker, which only a click may open; a save accepts, and the
+ * file comes down as a download once the application has written it. Dialogs
+ * that arrive while one shows wait their turn; closing the prompt cancels its
+ * dialog, and `fileDialogClosed` withdraws one answered elsewhere.
+ * @module
+ */
+import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { t } from "@/i18n";
+import { onCoreMessage } from "@/utils";
+import type { FileDialogRequest } from "../../../selkies-web-core/lib/file-dialogs.ts";
+import { isRecord } from "../../../selkies-web-core/lib/narrow.ts";
+
+/** Whether a message's `request` is a dialog the core passed on. */
+function isRequest(value: unknown): value is FileDialogRequest {
+  return isRecord(value) && typeof value.id === "string" && (value.mode === "open" || value.mode === "save");
+}
+
+/** Renders the first waiting dialog's prompt, or nothing. */
+export function FileDialogPrompt() {
+  const [queue, setQueue] = useState<FileDialogRequest[]>([]);
+  const picker = useRef<HTMLInputElement>(null);
+
+  useEffect(() => onCoreMessage((message) => {
+    const { request, id } = message;
+    if (message.type === "fileDialog" && isRequest(request)) {
+      setQueue((waiting) => (waiting.some((r) => r.id === request.id) ? waiting : [...waiting, request]));
+    } else if (message.type === "fileDialogClosed" && typeof id === "string") {
+      setQueue((waiting) => waiting.filter((r) => r.id !== id));
+    }
+  }), []);
+
+  const request = queue[0];
+  useEffect(() => {
+    if (picker.current) picker.current.webkitdirectory = !!request?.directory;
+  }, [request]);
+  if (!request) return null;
+
+  const answer = (action: "open" | "save" | "cancel", files?: File[]) => {
+    window.postMessage({ type: "fileDialogAnswer", id: request.id, action, files }, window.location.origin);
+    setQueue((waiting) => waiting.filter((r) => r.id !== request.id));
+  };
+  const opening = request.mode === "open";
+  const fallbackTitle = opening ? t("fileDialog.openTitle") : t("fileDialog.saveTitle");
+  const description = opening
+    ? t("fileDialog.openDescription")
+    : t("fileDialog.saveDescription", { name: request.name });
+  let action = t("fileDialog.save");
+  if (opening) action = request.directory ? t("fileDialog.chooseFolder") : t("fileDialog.choose");
+
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) answer("cancel"); }}>
+      <DialogContent className="allow-native-input">
+        <DialogHeader>
+          <DialogTitle>{request.title || fallbackTitle}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <input
+          ref={picker}
+          type="file"
+          className="hidden"
+          multiple={request.multiple}
+          accept={request.accept.join(",") || undefined}
+          onChange={(event) => {
+            const files = Array.from(event.target.files ?? []);
+            event.target.value = "";
+            if (files.length) answer("open", files);
+          }}
+        />
+        <DialogFooter>
+          <Button variant="outline" onClick={() => answer("cancel")}>{t("fileDialog.cancel")}</Button>
+          <Button onClick={() => (opening ? picker.current?.click() : answer("save"))}>
+            {request.accept_label || action}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

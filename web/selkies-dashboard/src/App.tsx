@@ -10,7 +10,8 @@
  * stream settings, and under them the layout the page shows beside what
  * every layout shares: the dialogs, the stats over the stream (the layout's
  * own, from its registry entry), the placement
- * arrows, the on-screen keyboard button, the notices, and the toaster. The
+ * arrows, the on-screen keyboard button, the notices, the prompt for the
+ * session's file dialogs, and the toaster. The
  * chrome is portaled into the dashboard root main.tsx creates over the
  * stream; a viewer, or `ui_show_sidebar` off, gets no layout at all, only
  * the floating touch-gamepad toggle on a touch client.
@@ -22,6 +23,7 @@ import { ThemeProvider } from "@/components/ui/theme-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Apps } from "@/panels/apps";
 import { FilesDialog } from "@/panels/files";
+import { FileDialogPrompt } from "@/panels/file-dialogs";
 import { VirtualKeyboardButton } from "@/panels/gamepads";
 import { ConnectionIndicator, Notices, Toaster } from "@/panels/notices";
 import { ViewerControls } from "@/panels/viewer-controls";
@@ -71,6 +73,7 @@ export default function App({ dashboardRoot }: AppProps) {
             {ReactDOM.createPortal(<Chrome />, dashboardRoot)}
             <ConnectionIndicator />
             <Notices />
+            <FileDialogPrompt />
             <Toaster />
           </TooltipProvider>
         </SettingsProvider>

@@ -494,10 +494,10 @@ impl Connection {
             return self.handshake_failed();
         }
         if !perms.is_viewer() {
-            for (name, size) in service.deps.supervisor.pending_print_documents() {
-                let message = json!({"type": "print_document", "name": name, "size_bytes": size});
+            for (kind, payload) in service.deps.supervisor.pending_announcements() {
+                let message = super::server::announcement(&kind, payload);
                 self.client
-                    .send_live(Frame::text(message.to_string()), "Control message")
+                    .send_live(Frame::text(message), "Control message")
                     .await
                     .ok();
             }

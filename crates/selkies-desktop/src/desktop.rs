@@ -654,7 +654,7 @@ impl Desktop {
             crate::i18n::select(config.language.as_deref());
             crate::wmtheme::apply(&config);
             if let Some(decision) = apply_toolkits(&config) {
-                portal = selkies_draw::appearance::portal::Portal::start(&decision, None)
+                portal = selkies_draw::appearance::portal::Portal::start(&decision, None, None)
                     .inspect_err(|error| debug_line(&format!("not serving the settings portal: {error}")))
                     .ok();
             }

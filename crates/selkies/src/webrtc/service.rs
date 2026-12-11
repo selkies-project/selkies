@@ -1538,9 +1538,16 @@ impl WebRtcService {
         })
     }
 
-    /// Tell the controller pages a printed document waits in the spool.
-    pub fn announce_print_document(&self, name: &str, size: u64) {
-        self.engine.send_print_document(name, size, None);
+    /// Tell the controller pages `kind` with its `payload`; how many were told.
+    pub fn announce(&self, kind: &str, payload: &Json) -> usize {
+        self.engine.send_announcement(kind, payload, None)
+    }
+
+    /// How many controller pages of the primary display are connected.
+    pub fn controller_pages(&self) -> usize {
+        self.engine
+            .controller_channels(Some("primary"), false)
+            .len()
     }
 
     // Shutdown.
@@ -1789,8 +1796,9 @@ impl EngineHost for WebRtcService {
         channel.send_typed("display_config_update", &self.display_config_payload());
         if client_type == ClientType::Controller {
             if display == "primary" {
-                for (name, size) in self.deps.supervisor.pending_print_documents() {
-                    self.engine.send_print_document(&name, size, Some(channel));
+                for (kind, payload) in self.deps.supervisor.pending_announcements() {
+                    self.engine
+                        .send_announcement(&kind, &payload, Some(channel));
                 }
             }
             if let Some(info) = self

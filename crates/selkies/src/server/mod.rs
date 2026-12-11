@@ -242,6 +242,11 @@ pub async fn run() -> Result<(), String> {
     tokio::task::spawn_blocking(move || crate::wm::start(is_wayland))
         .await
         .map_err(|e| e.to_string())?;
+    if !settings().wm().on && !settings().desktop().on {
+        tokio::task::spawn_blocking(files::dialogs::serve_alone)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     let cfg = HttpConfig::from_settings(&settings());
     http::audit::install(http::audit::AuditConfig {
@@ -426,6 +431,7 @@ pub async fn run() -> Result<(), String> {
         wayland_output_id: Some(|name: &str| crate::display::wayland_output_id(Some(name))),
     };
     files_state.set_hooks(hooks);
+    files::dialogs::attach(&files_state);
     if let Some(audit) = http::audit::current() {
         crate::webcam::demand::install_audit_sink(Arc::new(stack::DemandAudit(audit)));
     }
@@ -461,9 +467,13 @@ pub async fn run() -> Result<(), String> {
         let announce = files_state.clone();
         match files::printing::SpoolWatcher::start(
             spool.clone(),
+            |name| files::printing::document_name(name).is_some(),
             Arc::new(move |name: &str, size: u64| {
                 if let Some(sessions) = announce.hooks().sessions {
-                    sessions.announce_print_document(name, size);
+                    sessions.announce(
+                        "print_document",
+                        serde_json::json!({"name": name, "size_bytes": size}),
+                    );
                 }
             }),
         ) {

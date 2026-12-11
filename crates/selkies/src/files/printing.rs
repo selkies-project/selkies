@@ -193,13 +193,17 @@ const WATCH_MASK: u32 =
     libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_OPEN | libc::IN_MODIFY | libc::IN_CLOSE_WRITE;
 
 impl SpoolWatcher {
-    /// Watch `spool`, creating it where missing, and call `on_document` for each whole
-    /// document; fails where inotify cannot watch the directory.
+    /// Watch `spool`, creating it where missing, and call `on_document` for each whole file
+    /// whose name `accepts` takes; fails where inotify cannot watch the directory.
     #[expect(
         clippy::disallowed_methods,
         reason = "the print spool the settings name"
     )]
-    pub fn start(spool: PathBuf, on_document: OnDocument) -> std::io::Result<SpoolWatcher> {
+    pub fn start(
+        spool: PathBuf,
+        accepts: fn(&str) -> bool,
+        on_document: OnDocument,
+    ) -> std::io::Result<SpoolWatcher> {
         std::fs::create_dir_all(&spool)?;
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
@@ -221,7 +225,7 @@ impl SpoolWatcher {
                 .name("selkies-spool".into())
                 .spawn(move || read_events(fd, &stop, &tx))?
         };
-        let task = tokio::spawn(announce_loop(rx, spool, on_document));
+        let task = tokio::spawn(announce_loop(rx, spool, accepts, on_document));
         Ok(SpoolWatcher {
             stop,
             reader: Some(reader),
@@ -292,11 +296,12 @@ fn read_events(fd: i32, stop: &AtomicBool, tx: &tokio::sync::mpsc::UnboundedSend
 async fn announce_loop(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<(u32, String)>,
     spool: PathBuf,
+    accepts: fn(&str) -> bool,
     on_document: OnDocument,
 ) {
     let mut settling: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
     while let Some((mask, name)) = rx.recv().await {
-        if mask & libc::IN_ISDIR != 0 {
+        if mask & libc::IN_ISDIR != 0 || !accepts(&name) {
             continue;
         }
         if let Some(timer) = settling.remove(&name) {
@@ -316,11 +321,8 @@ async fn announce_loop(
     }
 }
 
-/// Announce `name` where it is a document still in the spool.
+/// Announce `name` where it is still in the spool.
 fn announce(spool: &Path, name: &str, on_document: &OnDocument) {
-    if document_name(name).is_none() {
-        return;
-    }
     let Ok(meta) = std::fs::metadata(spool.join(name)) else {
         return;
     };
@@ -953,6 +955,7 @@ mod tests {
         let sink = seen.clone();
         let mut watcher = SpoolWatcher::start(
             spool.clone(),
+            |name| document_name(name).is_some(),
             Arc::new(move |name: &str, size| sink.lock().push((name.into(), size))),
         )
         .unwrap();

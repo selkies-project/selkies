@@ -297,6 +297,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "file_dialogs",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Answer the session's file open and save dialogs from the browser: applications that open and save files through the desktop portal (Chromium, Firefox, GTK 4) ask the controlling page, which uploads the files picked on the client into a private folder for an open and hands a saved file to the browser as a download. Opening takes the upload direction of file_transfers and saving the download direction; a dialog nobody can answer is cancelled. Chromium routes downloads through these dialogs only where it asks where to save each file (its PromptForDownloadLocation policy).",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "printing_enabled",
         kind: Kind::Bool,
         default: "True",
@@ -2889,6 +2903,10 @@ impl Settings {
 
     pub fn file_transfers(&self) -> &[String] {
         self.list_value("file_transfers")
+    }
+
+    pub fn file_dialogs(&self) -> BoolSetting {
+        self.bool_setting("file_dialogs")
     }
 
     pub fn printing_enabled(&self) -> BoolSetting {

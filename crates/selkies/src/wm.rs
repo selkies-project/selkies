@@ -376,7 +376,7 @@ pub fn start(is_wayland: bool) {
         env.set(selkies_draw::apps::DESCRIBED_ENV, "1");
         selkies_draw::apps::describe_applications();
     }
-    selkies_wm::appearance::start(&env);
+    selkies_wm::appearance::start(&env, crate::files::dialogs::portal_hook());
     let env = Arc::new(Mutex::new(env));
     let session_env = env.clone();
     let session_control = control.clone();
@@ -578,7 +578,7 @@ mod tests {
         let address = address.trim().to_string();
         let mut env = SessionEnv::new(None, None);
         env.set("DBUS_SESSION_BUS_ADDRESS", &address);
-        selkies_wm::appearance::start(&env);
+        selkies_wm::appearance::start(&env, None);
 
         let config = style::desktop_config_file();
         let value = |key: &str| {

@@ -32,12 +32,15 @@
 //! starting, and with it the file dialogs of every application that opens
 //! files through the portal alone.  The name is held allowing replacement,
 //! so a portal started later with `--replace` takes it over.  Only the
-//! Settings interface is implemented.
+//! Settings interface is implemented here.
 //! Chromium and Electron read it only once the portal answers the `version`
 //! of `org.freedesktop.portal.FileChooser`, so that interface is served with
 //! a version and nothing else ([`FILE_CHOOSER_VERSION`]): version 1, below the
 //! 3 Chromium's portal dialogs need, so it keeps its own dialogs, as does a
-//! toolkit that probes any other portal interface and finds none.
+//! toolkit that probes any other portal interface and finds none.  A caller
+//! that answers file dialogs itself hands its own FileChooser in instead
+//! ([`FileChooserHook`]), and one with no appearance to keep serves that
+//! interface alone ([`Portal::file_chooser_only`]).
 //!
 //! zbus serves calls on its own executor thread, so the decision sits behind
 //! a mutex the interface reads and [`Portal::update`] replaces; each call
@@ -47,19 +50,27 @@
 //! is served and the caller is told why.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zbus::connection::Builder;
 use zbus::fdo::RequestNameFlags;
 use zbus::object_server::{InterfaceRef, SignalEmitter};
-use zbus::{OwnedVariant, Variant};
+use zbus::{Connection, OwnedVariant, Variant};
 
 use super::toolkits::Decision;
 
 /// The well-known name of the portal frontend.
 const NAME: &str = "org.freedesktop.portal.Desktop";
 /// The object the portal interfaces sit on.
-const PATH: &str = "/org/freedesktop/portal/desktop";
+pub const PATH: &str = "/org/freedesktop/portal/desktop";
+
+/// Serves a caller's own `org.freedesktop.portal.FileChooser` at [`PATH`] on the portal's
+/// connection, in place of the version-only one; run before the name is requested, so no
+/// application finds the portal without it.
+pub type FileChooserHook =
+    Box<dyn FnOnce(Connection) -> Pin<Box<dyn Future<Output = zbus::Result<()>> + Send>> + Send>;
 /// The version of the Settings interface served, the one with `ReadOne`.
 const VERSION: u32 = 2;
 /// The `org.freedesktop.portal.FileChooser` version advertised: present, so
@@ -241,11 +252,11 @@ impl Settings {
 
 /// The Settings portal on the session bus, served while this value lives.
 pub struct Portal {
-    /// The served interface, through which its signals are emitted; it
-    /// holds the connection, and with it the name.
-    interface: InterfaceRef<Settings>,
-    /// The decision the interface reads.
-    decision: Arc<Mutex<Decision>>,
+    /// The connection, and with it the name.
+    _connection: Connection,
+    /// The served Settings interface, through which its signals are emitted, and the decision
+    /// it reads; `None` where the portal answers file dialogs alone.
+    settings: Option<(InterfaceRef<Settings>, Arc<Mutex<Decision>>)>,
 }
 
 impl Portal {
@@ -254,36 +265,63 @@ impl Portal {
     /// # Arguments
     /// * `decision` - The decision to serve first.
     /// * `address` - The session bus, or `None` for the one `DBUS_SESSION_BUS_ADDRESS` names.
+    /// * `file_chooser` - The caller's own FileChooser, or `None` for the version-only one.
     ///
     /// # Errors
     /// There is no bus, it refused the connection, another process holds the portal's name
-    /// ([`zbus::Error::NameTaken`]), or the bus starts a portal of its own on demand
-    /// ([`zbus::Error::Failure`]).
-    pub fn start(decision: &Decision, address: Option<&str>) -> zbus::Result<Portal> {
-        let builder = match address {
+    /// ([`zbus::Error::NameTaken`]), the bus starts a portal of its own on demand
+    /// ([`zbus::Error::Failure`]), or `file_chooser` failed.
+    pub fn start(
+        decision: &Decision,
+        address: Option<&str>,
+        file_chooser: Option<FileChooserHook>,
+    ) -> zbus::Result<Portal> {
+        Portal::serve(Portal::builder(address), Some(decision), file_chooser)
+    }
+
+    /// Serves the portal with a caller's FileChooser and no Settings, for a session whose
+    /// appearance nothing here keeps; errors as [`Portal::start`]'s.
+    pub fn file_chooser_only(address: Option<&str>, file_chooser: FileChooserHook) -> zbus::Result<Portal> {
+        Portal::serve(Portal::builder(address), None, Some(file_chooser))
+    }
+
+    /// A connection to the bus `address` names, else the session's.
+    fn builder(address: Option<&str>) -> Builder<'_> {
+        match address {
             Some(address) => Builder::address(address),
             None => Builder::session(),
-        };
-        Portal::serve(builder, decision)
+        }
     }
 
     /// Serves the portal on the bus a builder connects to.
     ///
     /// # Errors
     /// The connection's failure, [`zbus::Error::NameTaken`] when the
-    /// portal's name has an owner, or [`zbus::Error::Failure`] when the bus
-    /// can activate a portal of its own.
-    fn serve(builder: Builder<'_>, decision: &Decision) -> zbus::Result<Portal> {
-        let decision = Arc::new(Mutex::new(decision.clone()));
-        let settings = Settings {
-            decision: decision.clone(),
-        };
+    /// portal's name has an owner, [`zbus::Error::Failure`] when the bus
+    /// can activate a portal of its own, or `file_chooser`'s.
+    fn serve(
+        builder: Builder<'_>,
+        decision: Option<&Decision>,
+        file_chooser: Option<FileChooserHook>,
+    ) -> zbus::Result<Portal> {
+        let decision = decision.map(|decision| Arc::new(Mutex::new(decision.clone())));
         zbus::block_on(async {
-            let connection = builder
-                .serve_at(PATH, settings)
-                .serve_at(PATH, FileChooser)
-                .build()
-                .await?;
+            let mut builder = builder;
+            if let Some(decision) = &decision {
+                builder = builder.serve_at(
+                    PATH,
+                    Settings {
+                        decision: decision.clone(),
+                    },
+                );
+            }
+            if file_chooser.is_none() {
+                builder = builder.serve_at(PATH, FileChooser);
+            }
+            let connection = builder.build().await?;
+            if let Some(serve) = file_chooser {
+                serve(connection.clone()).await?;
+            }
             let activatable = zbus::fdo::DBusProxy::new(&connection)
                 .await?
                 .list_activatable_names()
@@ -299,8 +337,17 @@ impl Portal {
                     RequestNameFlags::DO_NOT_QUEUE | RequestNameFlags::ALLOW_REPLACEMENT,
                 )
                 .await?;
-            let interface = connection.object_server().interface::<_, Settings>(PATH).await?;
-            Ok(Portal { interface, decision })
+            let settings = match decision {
+                Some(decision) => Some((
+                    connection.object_server().interface::<_, Settings>(PATH).await?,
+                    decision,
+                )),
+                None => None,
+            };
+            Ok(Portal {
+                _connection: connection,
+                settings,
+            })
         })
     }
 
@@ -312,8 +359,11 @@ impl Portal {
     /// # Errors
     /// A signal could not be sent; the new decision is served all the same.
     pub fn update(&mut self, decision: &Decision) -> zbus::Result<()> {
+        let Some((interface, shared)) = &self.settings else {
+            return Ok(());
+        };
         let before = {
-            let mut shared = self.decision.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
             let before = settings(&shared);
             *shared = decision.clone();
             before
@@ -324,7 +374,7 @@ impl Portal {
             .collect();
         zbus::block_on(async {
             for (namespace, key, setting) in &changed {
-                self.interface
+                interface
                     .setting_changed(namespace, key, setting.variant())
                     .await?;
             }
@@ -456,7 +506,7 @@ mod tests {
             return;
         };
         assert!(matches!(
-            Portal::serve(bus.builder(), &decision(true)),
+            Portal::serve(bus.builder(), Some(&decision(true)), None),
             Err(zbus::Error::Failure(_))
         ));
         let client = zbus::block_on(bus.builder().build()).unwrap();
@@ -471,6 +521,80 @@ mod tests {
             !owned,
             "the installed portal's name stays free for the bus to start it"
         );
+    }
+
+    /// A FileChooser of a caller's, at a version of its own.
+    struct CallersChooser;
+
+    #[zbus::interface(name = "org.freedesktop.portal.FileChooser")]
+    impl CallersChooser {
+        #[zbus(property(emits_changed_signal = "const"), name = "version")]
+        fn version(&self) -> u32 {
+            4
+        }
+    }
+
+    /// The version of `interface` the portal on `bus` answers, if it serves one.
+    fn served_version(bus: &Bus, interface: &str) -> Option<u32> {
+        let client = zbus::block_on(bus.builder().build()).ok()?;
+        zbus::block_on(async {
+            let reply = client
+                .call_method(
+                    Some(NAME),
+                    PATH,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(interface, "version"),
+                )
+                .await
+                .ok()?;
+            let value: OwnedVariant = reply.body().deserialize().ok()?;
+            u32::try_from(&*value).ok()
+        })
+    }
+
+    #[test]
+    fn a_callers_file_chooser_takes_the_version_only_ones_place() {
+        let Some(bus) = Bus::start() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let hook: FileChooserHook = Box::new(|connection: Connection| {
+            Box::pin(async move {
+                connection.object_server().at(PATH, CallersChooser).await?;
+                Ok(())
+            })
+        });
+        let _portal = Portal::serve(bus.builder(), Some(&decision(true)), Some(hook)).unwrap();
+        assert_eq!(
+            served_version(&bus, "org.freedesktop.portal.FileChooser"),
+            Some(4)
+        );
+        assert_eq!(
+            served_version(&bus, "org.freedesktop.portal.Settings"),
+            Some(VERSION)
+        );
+    }
+
+    #[test]
+    fn a_file_chooser_alone_serves_no_settings() {
+        let Some(bus) = Bus::start() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let hook: FileChooserHook = Box::new(|connection: Connection| {
+            Box::pin(async move {
+                connection.object_server().at(PATH, CallersChooser).await?;
+                Ok(())
+            })
+        });
+        let mut portal = Portal::serve(bus.builder(), None, Some(hook)).unwrap();
+        assert_eq!(
+            served_version(&bus, "org.freedesktop.portal.FileChooser"),
+            Some(4)
+        );
+        assert_eq!(served_version(&bus, "org.freedesktop.portal.Settings"), None);
+        assert!(portal.update(&decision(false)).is_ok(), "an update is a no-op");
     }
 
     #[test]
@@ -492,7 +616,7 @@ mod tests {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
-        let mut portal = Portal::serve(bus.builder(), &decision(true)).unwrap();
+        let mut portal = Portal::serve(bus.builder(), Some(&decision(true)), None).unwrap();
         let client = zbus::block_on(bus.builder().build()).unwrap();
 
         let reply = call(&client, SETTINGS, "ReadOne", &(APPEARANCE, "color-scheme")).unwrap();
@@ -551,7 +675,7 @@ mod tests {
         );
 
         assert!(matches!(
-            Portal::serve(bus.builder(), &decision(true)),
+            Portal::serve(bus.builder(), Some(&decision(true)), None),
             Err(zbus::Error::NameTaken)
         ));
 
