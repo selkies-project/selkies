@@ -22,7 +22,9 @@
  *   through the upload path, whose progress the dashboards show as any
  *   upload's, then named to the server, which hands them to the application.
  * - `saved`: the file a save wrote landed whole. Only the page that accepted
- *   the save takes it, as a download.
+ *   the save takes it: into the file the dashboard picked with the browser's
+ *   save picker where it answered with one (`handle`), else, or where writing
+ *   there fails, as a download.
  * - `closed`: another page answered, the application gave up, or nobody
  *   answered in time; passed on as `fileDialogClosed` so the prompt goes.
  * @module
@@ -51,11 +53,26 @@ export interface FileDialogs {
     receive: (message: unknown) => void;
 }
 
+/** A file the browser's save picker gave, as this module writes it. */
+interface SaveTarget {
+    createWritable: () => Promise<{ write: (data: Blob) => Promise<void>; close: () => Promise<void> }>;
+}
+
+/**
+ * Whether a value is a file the browser's save picker gave.
+ * @param value The answer's `handle`.
+ * @returns Whether it is one.
+ */
+function isSaveTarget(value: unknown): value is SaveTarget {
+    return isRecord(value) && typeof value.createWritable === 'function';
+}
+
 /** What a dashboard's answer may carry. */
 interface Answer {
     id: string;
     action: 'open' | 'save' | 'cancel';
     files?: File[];
+    handle?: SaveTarget;
 }
 
 /**
@@ -83,8 +100,8 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
 }): FileDialogs {
     /** The dialogs this page was asked, by id. */
     const asked = new Map<string, FileDialogRequest>();
-    /** The saves this page accepted, whose file it takes. */
-    const accepted = new Set<string>();
+    /** The saves this page accepted, whose file it takes, with the file picked for each, if any. */
+    const accepted = new Map<string, SaveTarget | undefined>();
     /** Whether the dashboard's prompt listens. */
     let ready = false;
 
@@ -107,7 +124,7 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
      * application is never left waiting on this page.
      * @param answer The dashboard's answer.
      */
-    async function answer({ id, action, files }: Answer): Promise<void> {
+    async function answer({ id, action, files, handle }: Answer): Promise<void> {
         const request = asked.get(id);
         if (!request) return;
         asked.delete(id);
@@ -122,7 +139,7 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
                     : picked.map(pickedPath);
                 await post(id, { action: 'open', paths });
             } else if (action === 'save' && request.mode === 'save') {
-                accepted.add(id);
+                accepted.set(id, handle);
                 await post(id, { action: 'save' });
             } else {
                 await post(id, { action: 'cancel' });
@@ -140,11 +157,24 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
      * @param name The file's name.
      */
     async function download(id: string, name: string): Promise<void> {
-        if (!accepted.delete(id)) return;
+        if (!accepted.has(id)) return;
+        const target = accepted.get(id);
+        accepted.delete(id);
         try {
             const response = await fetch(route(id, 'file'), { headers: sessionAuthHeaders(), credentials: 'same-origin' });
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            const url = URL.createObjectURL(await response.blob());
+            const blob = await response.blob();
+            if (target) {
+                try {
+                    const writable = await target.createWritable();
+                    await writable.write(blob);
+                    await writable.close();
+                    return;
+                } catch (e) {
+                    console.warn(`The file picked for ${name} was not written, so it comes down instead: ${errorMessage(e)}`);
+                }
+            }
+            const url = URL.createObjectURL(blob);
             const link = document.createElement('a');
             link.href = url;
             link.download = name;
@@ -163,10 +193,10 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
             return;
         }
         if (event.data.type !== 'fileDialogAnswer') return;
-        const { id, action, files } = event.data;
+        const { id, action, files, handle } = event.data;
         if (typeof id !== 'string' || (action !== 'open' && action !== 'save' && action !== 'cancel')) return;
         const picked = Array.isArray(files) ? files.filter((f): f is File => f instanceof File) : undefined;
-        void answer({ id, action, files: picked });
+        void answer({ id, action, files: picked, handle: isSaveTarget(handle) ? handle : undefined });
     });
 
     return {

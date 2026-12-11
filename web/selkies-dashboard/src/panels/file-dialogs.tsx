@@ -11,8 +11,10 @@
  * beside the notices, so it shows whatever the layout, a hidden sidebar
  * included, and tells the core once it listens (`fileDialogReady`), which then
  * hands it the dialogs that arrived before. An open picks files, or a folder, on this computer through the
- * browser's own picker, which only a click may open; a save accepts, and the
- * file comes down as a download once the application has written it. Dialogs
+ * browser's own picker, which only a click may open; a save opens the
+ * browser's save picker where it has one (`showSaveFilePicker`, Chromium's),
+ * whose file the core writes once the application has, and elsewhere accepts,
+ * the file coming down as a download. Closing the save picker cancels. Dialogs
  * that arrive while one shows wait their turn; closing the prompt cancels its
  * dialog, and `fileDialogClosed` withdraws one answered elsewhere.
  * @module
@@ -24,6 +26,9 @@ import { t } from "@/i18n";
 import { onCoreMessage } from "@/utils";
 import type { FileDialogRequest } from "../../../selkies-web-core/lib/file-dialogs.ts";
 import { isRecord } from "../../../selkies-web-core/lib/narrow.ts";
+
+/** The browser's save picker, where it has one. */
+type SavePicker = (options: { suggestedName?: string }) => Promise<FileSystemFileHandle>;
 
 /** Whether a message's `request` is a dialog the core passed on. */
 function isRequest(value: unknown): value is FileDialogRequest {
@@ -54,9 +59,24 @@ export function FileDialogPrompt() {
   }, [request]);
   if (!request) return null;
 
-  const answer = (action: "open" | "save" | "cancel", files?: File[]) => {
-    window.postMessage({ type: "fileDialogAnswer", id: request.id, action, files }, window.location.origin);
+  const answer = (action: "open" | "save" | "cancel", files?: File[], handle?: FileSystemFileHandle) => {
+    window.postMessage({ type: "fileDialogAnswer", id: request.id, action, files, handle }, window.location.origin);
     setQueue((waiting) => waiting.filter((r) => r.id !== request.id));
+  };
+  // A picker the page may not open here (a frame of another site's) refuses, and the save comes
+  // down as a download instead.
+  const save = async () => {
+    const pick = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
+    let handle: FileSystemFileHandle | undefined;
+    try {
+      handle = await pick?.call(window, { suggestedName: request.name || undefined });
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") {
+        answer("cancel");
+        return;
+      }
+    }
+    answer("save", undefined, handle);
   };
   const opening = request.mode === "open";
   const fallbackTitle = opening ? t("fileDialog.openTitle") : t("fileDialog.saveTitle");
@@ -87,7 +107,7 @@ export function FileDialogPrompt() {
         />
         <DialogFooter>
           <Button variant="outline" onClick={() => answer("cancel")}>{t("fileDialog.cancel")}</Button>
-          <Button onClick={() => (opening ? picker.current?.click() : answer("save"))}>
+          <Button onClick={() => (opening ? picker.current?.click() : void save())}>
             {request.accept_label || action}
           </Button>
         </DialogFooter>

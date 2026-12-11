@@ -300,7 +300,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "file_dialogs",
         kind: Kind::Bool,
         default: "False",
-        help: "Answer the session's file open and save dialogs from the browser: applications that open and save files through the desktop portal (Chromium and Firefox by default; GTK and KDE applications where told to, as the usage guide lists) ask the controlling page, which uploads the files picked on the client into a private folder for an open and hands a saved file to the browser as a download. Opening takes the upload direction of file_transfers and saving the download direction; a dialog nobody can answer is cancelled. Chromium routes downloads through these dialogs only where it asks where to save each file (its PromptForDownloadLocation policy).",
+        help: "Answer the session's file open and save dialogs from the browser: applications that open and save files through the desktop portal (Chromium and Firefox by default; GTK and KDE applications where told to, as the usage guide lists) ask the controlling page, which uploads the files picked on the client into a private folder for an open and hands a saved file to the browser, into the file picked in its save dialog where it has one, else as a download. Opening takes the upload direction of file_transfers and saving the download direction; a dialog nobody can answer is cancelled. Chromium routes downloads through these dialogs only where it asks where to save each file (its PromptForDownloadLocation policy).",
         env_vars: &[],
         allowed: &[],
         value_range: None,

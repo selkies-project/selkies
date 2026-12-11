@@ -27,7 +27,8 @@
 //! - A save: the page accepts (`{"action": "save"}`), the application gets a path in the private
 //!   folder under the name it proposed, and once the file written there lands whole, as the
 //!   print spool tells ([`SpoolWatcher`]), the page is told (`saved`) and takes it
-//!   (`GET .../file`) as a download. It takes the download direction.
+//!   (`GET .../file`), into the file picked in the browser's save picker or as a download. It
+//!   takes the download direction.
 //!
 //! An application whose dialog the portal took shows none of its own, so a dialog nobody can
 //! answer is cancelled rather than left waiting: transfers off in its direction, no controller

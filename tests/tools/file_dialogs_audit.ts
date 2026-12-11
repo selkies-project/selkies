@@ -6,11 +6,11 @@
 
 /**
  * What a page does with the session's file dialogs (lib/file-dialogs.ts): an
- * application's dialog goes to the dashboards once their prompt listens, or
- * is declined by a page with none, their answer goes to the
- * server (an open's files uploaded first, through the upload path), a save
- * this page accepted comes down as a download and no other does, and a
- * dialog closed elsewhere takes no answer from here.
+ * application's dialog goes to the dashboards once their prompt listens, or is
+ * declined by a page with none; their answer goes to the server (an open's
+ * files uploaded first, through the upload path); a save this page accepted is
+ * written into the file picked for it, or comes down as a download, and no
+ * other does; and a dialog closed elsewhere takes no answer from here.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -182,6 +182,32 @@ const ask = (id: string, fields: Record<string, unknown>): void =>
     dialogs.receive({ event: 'saved', id: 'e', name: 'out.txt', size_bytes: 11 });
     await settle();
     check('and only once', clicked.length === 1, clicked.length);
+}
+
+{
+    reset();
+    const written: string[] = [];
+    const picker = {
+        createWritable: () => Promise.resolve({
+            write: async (data: Blob): Promise<void> => { written.push(await data.text()); },
+            close: (): Promise<void> => Promise.resolve(),
+        }),
+    };
+    ask('p', { mode: 'save', name: 'pick.txt' });
+    dashboard({ id: 'p', action: 'save', handle: picker });
+    await settle();
+    dialogs.receive({ event: 'saved', id: 'p', name: 'pick.txt', size_bytes: 11 });
+    await settle();
+    check('a save answered with a picked file is written into it', JSON.stringify(written) === '["saved bytes"]' && clicked.length === 0,
+        { written, clicked });
+
+    reset();
+    ask('q', { mode: 'save', name: 'pick.txt' });
+    dashboard({ id: 'q', action: 'save', handle: { createWritable: () => Promise.reject(new Error('revoked')) } });
+    await settle();
+    dialogs.receive({ event: 'saved', id: 'q', name: 'pick.txt', size_bytes: 11 });
+    await settle();
+    check('and comes down instead where it cannot be written', clicked.length === 1 && clicked[0].download === 'pick.txt', clicked);
 }
 
 {

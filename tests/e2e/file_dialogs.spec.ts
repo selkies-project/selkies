@@ -8,8 +8,8 @@
 // to end. An application's portal call (the suites' `portal-call` on the
 // session bus) raises the dashboard's prompt. An open answered with a file
 // picked in the page hands the application the uploaded bytes; a save accepted
-// in the page comes down as a download carrying what the application wrote;
-// a cancel answers the application cancelled. The session bus is the suite's
+// in the page reaches the browser with what the application wrote; a cancel
+// answers the application cancelled. The session bus is the suite's
 // own, which starts no installed portal.
 //
 // A dialog waiting while the page reloads shows on the reloaded page. A
@@ -17,11 +17,15 @@
 // the next run, which clears it. A page with no dashboard declines, so its
 // dialogs are cancelled at once rather than left to the timeouts.
 //
-// websockets: the window manager's portal, on X11, the sidebar layout.
-// webrtc: the same with the sidebar hidden.
-// wayland: the server's compositor, over websockets, the edge layout.
+// websockets: the window manager's portal, on X11, the sidebar layout, a
+// browser with a save picker (the save goes into the file picked there, and
+// closing the picker cancels).
+// webrtc: the same with the sidebar hidden and no save picker (the save comes
+// down as a download).
+// wayland: the server's compositor, over websockets, the edge layout, a save
+// picker.
 // alone: no window manager, the server's own portal, over websockets, the
-// toolbar layout.
+// toolbar layout, no save picker.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -75,6 +79,24 @@ function answerOf(line: string): { code: number; uris: string[] } {
     return { code: value.code, uris: value.uris.filter((u): u is string => typeof u === 'string') };
 }
 
+// The browser's save picker as a page script stands it in: the file it gives
+// is a real one, in the origin's private file system, which the test reads.
+const PICKER_JS = `window.__picked = [];
+window.showSaveFilePicker = async (options) => {
+    window.__picked.push(options.suggestedName);
+    return (await navigator.storage.getDirectory()).getFileHandle(options.suggestedName, { create: true });
+};`;
+const PICKER_CLOSED_JS = 'window.showSaveFilePicker = () => Promise.reject(new DOMException("closed", "AbortError"));';
+// A browser with no save picker, as Firefox and Safari are.
+const NO_PICKER_JS = 'window.showSaveFilePicker = undefined;';
+const READ_PICKED_JS = `async (name) => {
+    try {
+        return await (await (await (await navigator.storage.getDirectory()).getFileHandle(name)).getFile()).text();
+    } catch {
+        return '';
+    }
+}`;
+
 /** The path a `file://` URI names. */
 const pathOf = (uri: string): string => decodeURIComponent(new URL(uri).pathname);
 
@@ -85,9 +107,9 @@ async function button(page: Page, name: string) {
     return control;
 }
 
-interface Round { mode: string; wayland: boolean; wm: boolean; ui: Record<string, string> }
+interface Round { mode: string; wayland: boolean; wm: boolean; ui: Record<string, string>; picker: boolean }
 
-async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, ui }: Round): Promise<void> {
+async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, ui, picker }: Round): Promise<void> {
     const bus = await privateBus();
     const apps: ChildProcess[] = [];
     const session = { SELKIES_FILE_DIALOGS: 'true', DBUS_SESSION_BUS_ADDRESS: bus.address, ...(wm ? { SELKIES_WM: 'true' } : {}) };
@@ -114,10 +136,11 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, 
             res.check(`[${tag}] and the prompt goes`, (await page.getByRole('dialog').count()) === 0, '');
             if (opened.uris.length === 1) openedFolder = dirname(pathOf(opened.uris[0]));
 
+            await page.evaluate(picker ? PICKER_JS : NO_PICKER_JS);
             const save = application(bus.address, ['SaveFile', 'save1', 'report.txt']);
             apps.push(save.process);
             await within(save.asked, 'the application', 15);
-            const download = page.waitForEvent('download', { timeout: 30000 });
+            const download = picker ? null : page.waitForEvent('download', { timeout: 30000 });
             await (await button(page, 'Save to this computer')).click();
             const saved = await within(save.answer, 'the portal', 30);
             if (saved.code === 0 && saved.uris.length === 1) {
@@ -125,11 +148,31 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, 
                 writeFileSync(`${target}.part`, 'written by the application');
                 renameSync(`${target}.part`, target);
             }
-            const file = await download;
-            const downloaded = readFileSync(await file.path(), 'utf8');
-            res.check(`[${tag}] a save comes down with what the application wrote`,
-                saved.code === 0 && file.suggestedFilename() === 'report.txt' && downloaded === 'written by the application',
-                { saved, name: file.suggestedFilename(), downloaded });
+            if (download) {
+                const file = await download;
+                const downloaded = readFileSync(await file.path(), 'utf8');
+                res.check(`[${tag}] a save comes down with what the application wrote`,
+                    saved.code === 0 && file.suggestedFilename() === 'report.txt' && downloaded === 'written by the application',
+                    { saved, name: file.suggestedFilename(), downloaded });
+            } else {
+                let written = '';
+                for (const until = Date.now() + 15000; Date.now() < until && written === '';) {
+                    written = String(await page.evaluate(`(${READ_PICKED_JS})('report.txt')`));
+                    if (written === '') await sleep(200);
+                }
+                const proposed = await page.evaluate('window.__picked');
+                res.check(`[${tag}] a save goes into the file picked in the browser's save picker`,
+                    saved.code === 0 && written === 'written by the application' && JSON.stringify(proposed) === '["report.txt"]',
+                    { written, proposed, saved });
+
+                await page.evaluate(PICKER_CLOSED_JS);
+                const closed = application(bus.address, ['SaveFile', 'save2', 'other.txt']);
+                apps.push(closed.process);
+                await within(closed.asked, 'the application', 15);
+                await (await button(page, 'Save to this computer')).click();
+                const answer = await within(closed.answer, 'the portal', 30);
+                res.check(`[${tag}] closing the save picker cancels the dialog`, answer.code === 1, answer);
+            }
             const saveFolder = saved.uris.length === 1 ? dirname(pathOf(saved.uris[0])) : '';
             res.check(`[${tag}] and its folder goes once taken`, saveFolder !== '' && !existsSync(saveFolder), saveFolder);
             res.check(`[${tag}] while the opened file stays for its application`, existsSync(openedFolder), openedFolder);
@@ -177,10 +220,10 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, 
 }
 
 const ROUNDS: Record<string, Round> = {
-    websockets: { mode: 'websockets', wayland: false, wm: true, ui: {} },
-    webrtc: { mode: 'webrtc', wayland: false, wm: true, ui: { SELKIES_UI_SHOW_SIDEBAR: 'false' } },
-    wayland: { mode: 'websockets', wayland: true, wm: true, ui: { SELKIES_UI_LAYOUT: 'edge' } },
-    alone: { mode: 'websockets', wayland: false, wm: false, ui: { SELKIES_UI_LAYOUT: 'wish' } },
+    websockets: { mode: 'websockets', wayland: false, wm: true, ui: {}, picker: true },
+    webrtc: { mode: 'webrtc', wayland: false, wm: true, ui: { SELKIES_UI_SHOW_SIDEBAR: 'false' }, picker: false },
+    wayland: { mode: 'websockets', wayland: true, wm: true, ui: { SELKIES_UI_LAYOUT: 'edge' }, picker: true },
+    alone: { mode: 'websockets', wayland: false, wm: false, ui: { SELKIES_UI_LAYOUT: 'wish' }, picker: false },
 };
 
 for (const [which, round_] of Object.entries(ROUNDS)) {
