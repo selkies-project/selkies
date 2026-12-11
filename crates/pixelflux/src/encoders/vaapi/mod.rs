@@ -3740,7 +3740,8 @@ mod tests {
     /// encoder kept as its reference, over two seconds of `moving_picture` at a constant rate
     /// with the one reference a WebSockets page streams with, since every frame after one the
     /// decoder rebuilds otherwise predicts from the difference until a key frame. Every codec
-    /// the device opens has its reconstruction read and compared.
+    /// the device opens has its reconstruction read and compared, where the driver gives a
+    /// reading of one (`Device::reads_reconstructions`).
     #[test]
     #[ignore]
     fn vaapi_reconstruction_matches_the_decoder() {
@@ -3767,6 +3768,10 @@ mod tests {
                 }
             };
             opened += 1;
+            if !enc.measures() {
+                println!("{codec:?} on {}: no reconstruction to read", enc.vendor());
+                continue;
+            }
             let mut dec = VideoDecoder::new(codec).expect("decoder");
             let (mut compared, mut apart, mut worst) = (0usize, 0usize, 0u8);
             for t in 0..120usize {
