@@ -99,8 +99,9 @@ import { installAuthGuard } from './lib/auth-guard.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, resolveBoolean, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC } from './lib/conditional-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isMacDesktop, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
+import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC } from './lib/conditional-settings.ts';
+import { createInputToggles } from './lib/input-toggles.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
@@ -573,14 +574,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	let useBrowserCursors = true;
 	/**
-	 * Whether pointer lock asks for raw (unaccelerated) movement: seeded from
-	 * localStorage over the platform default on connect, resolved through the
-	 * shared ladder on every settings payload (`resolvedRawPointerMotion`),
-	 * then updated by a dashboard pick (persisted) or a server-pushed value
-	 * (not persisted, so a later server-side change stays re-pushable).
-	 */
-	let rawPointerMotion = true;
-	/**
 	 * Whether a secondary display page is connected (server display-config
 	 * broadcast). Multi-monitor forces browser-cursor rendering: the
 	 * server-drawn cursor overlay tracks only one capture region.
@@ -839,13 +832,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		} catch (e) { /* postMessage unavailable */ }
 	}
 
-	/** Applies the raw pointer motion setting to the input handler. */
-	function applyRawPointerMotion(): void {
-		if (input && typeof input.setRawPointerMotion === 'function') {
-			input.setRawPointerMotion(rawPointerMotion);
-		}
-	}
-
 	/** How far the trackpad moves the pointer: the dashboards' pick, persisted here. */
 	let trackpadSpeed = 1;
 	/** Applies the trackpad speed to the input handler. */
@@ -864,43 +850,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
-	/**
-	 * Whether a macOS Command chord is sent as its Control chord, resolved off
-	 * the shared ladder on every settings payload, then updated by a dashboard
-	 * pick (persisted) or a server-pushed value (not persisted).
-	 */
-	let macCmdAsCtrl = true;
-	/** Applies the Command-as-Control setting to the input handler. */
-	function applyMacCmdAsCtrl(): void {
-		if (input && typeof input.setMacCmdAsCtrl === 'function') {
-			input.setMacCmdAsCtrl(macCmdAsCtrl);
-		}
-	}
-
-	/**
-	 * Whether a macOS Control-click is sent as a right click, resolved off the
-	 * shared ladder on every settings payload, then updated by a dashboard
-	 * pick (persisted) or a server-pushed value (not persisted).
-	 */
-	let macCtrlClickAsRightClick = false;
-	/** Applies the Control-click-as-right-click setting to the input handler. */
-	function applyMacCtrlClickAsRightClick(): void {
-		if (input && typeof input.setMacCtrlClickAsRightClick === 'function') {
-			input.setMacCtrlClickAsRightClick(macCtrlClickAsRightClick);
-		}
-	}
-	/**
-	 * Whether the keyboard is taken as keys only, resolved off the shared
-	 * ladder on every settings payload, then updated by a dashboard pick
-	 * (persisted) or a server-pushed value (not persisted).
-	 */
-	let keyboardKeysOnly = false;
-	/** Applies the keys-only setting to the input handler. */
-	function applyKeyboardKeysOnly(): void {
-		if (input && typeof input.setKeysOnly === 'function') {
-			input.setKeysOnly(keyboardKeysOnly);
-		}
-	}
 	/** Whether the client keeps its own chords rather than passing them on. */
 	let keyboardShortcuts = true;
 	let printJobs: PrintJobs | null = null;
@@ -911,55 +860,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
-	/**
-	 * The `raw_pointer_motion` the deployment implies, off the shared ladder: a
-	 * locked or operator value, else the client's stored pick, else the platform
-	 * default (off on macOS). Resolved here because pointer lock is taken from
-	 * the stream, whether or not a settings panel ever mounts.
-	 * @param serverSettings The `server_settings` payload.
-	 * @returns
-	 */
-	function resolvedRawPointerMotion(serverSettings: Record<string, ServerSettingEntry>): boolean {
-		return resolveBoolean(RAW_POINTER_MOTION_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-			(key: string): string | null => getStringParam(key, null));
-	}
-
-	/**
-	 * The `mac_cmd_as_ctrl` the deployment implies, off the shared ladder.
-	 * Resolved here for the reason raw pointer motion is: the keyboard is taken
-	 * from the stream, whether or not a settings panel ever mounts.
-	 * @param serverSettings The `server_settings` payload.
-	 * @returns
-	 */
-	function resolvedMacCmdAsCtrl(serverSettings: Record<string, ServerSettingEntry>): boolean {
-		return resolveBoolean(MAC_CMD_AS_CTRL_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-			(key: string): string | null => getStringParam(key, null));
-	}
-
-	/**
-	 * The `mac_ctrl_click_as_right_click` the deployment implies, off the
-	 * shared ladder, resolved here for the reason `mac_cmd_as_ctrl` is: the
-	 * pointer is taken from the stream, whether or not a settings panel ever
-	 * mounts.
-	 * @param serverSettings The `server_settings` payload.
-	 * @returns
-	 */
-	function resolvedMacCtrlClickAsRightClick(serverSettings: Record<string, ServerSettingEntry>): boolean {
-		return resolveBoolean(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-			(key: string): string | null => getStringParam(key, null));
-	}
-
-	/**
-	 * The `keyboard_keys_only` the deployment implies, off the shared ladder,
-	 * resolved here for the reason `mac_cmd_as_ctrl` is: the keyboard is taken
-	 * from the stream, whether or not a settings panel ever mounts.
-	 * @param serverSettings The `server_settings` payload.
-	 * @returns
-	 */
-	function resolvedKeyboardKeysOnly(serverSettings: Record<string, ServerSettingEntry>): boolean {
-		return resolveBoolean(KEYBOARD_KEYS_ONLY_SPEC, serverSettings, {},
-			(key: string): string | null => getStringParam(key, null));
-	}
+	/** The input handler's on/off settings: raw pointer motion is seeded from its stored pick on connect. */
+	const inputToggles = createInputToggles({
+		handler: () => input,
+		readStored: (key: string): string | null => getStringParam(key, null),
+		store: setBoolParam,
+	});
 
 	/**
 	 * The `use_css_scaling` the deployment implies, off the shared ladder: a
@@ -2130,6 +2036,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			return;
 		}
 		let message = event.data;
+		if (inputToggles.pick(message.type, message.value)) return;
 		switch(message.type) {
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
@@ -2423,15 +2330,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					console.warn("Invalid value received for setUseBrowserCursors:", message.value);
 				}
 				break;
-			case 'setRawPointerMotion':
-				if (typeof message.value === 'boolean') {
-					rawPointerMotion = message.value;
-					setBoolParam('raw_pointer_motion', message.value);
-					applyRawPointerMotion();
-				} else {
-					console.warn("Invalid value received for setRawPointerMotion:", message.value);
-				}
-				break;
 			case 'setTrackpadSpeed':
 				if (typeof message.value === 'number' && Number.isFinite(message.value)) {
 					trackpadSpeed = message.value;
@@ -2448,33 +2346,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					applyGamepadRumble();
 				} else {
 					console.warn("Invalid value received for setGamepadRumble:", message.value);
-				}
-				break;
-			case 'setMacCmdAsCtrl':
-				if (typeof message.value === 'boolean') {
-					macCmdAsCtrl = message.value;
-					setBoolParam('mac_cmd_as_ctrl', message.value);
-					applyMacCmdAsCtrl();
-				} else {
-					console.warn("Invalid value received for setMacCmdAsCtrl:", message.value);
-				}
-				break;
-			case 'setMacCtrlClickAsRightClick':
-				if (typeof message.value === 'boolean') {
-					macCtrlClickAsRightClick = message.value;
-					setBoolParam('mac_ctrl_click_as_right_click', message.value);
-					applyMacCtrlClickAsRightClick();
-				} else {
-					console.warn("Invalid value received for setMacCtrlClickAsRightClick:", message.value);
-				}
-				break;
-			case 'setKeyboardKeysOnly':
-				if (typeof message.value === 'boolean') {
-					keyboardKeysOnly = message.value;
-					setBoolParam('keyboard_keys_only', message.value);
-					applyKeyboardKeysOnly();
-				} else {
-					console.warn("Invalid value received for setKeyboardKeysOnly:", message.value);
 				}
 				break;
 			case 'touchinput:trackpad':
@@ -2619,26 +2490,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			useBrowserCursors = !!settings.use_browser_cursors;
 			applyEffectiveCursorSetting();
 		}
-		if (settings.raw_pointer_motion !== undefined) {
-			// Never persisted: only the setRawPointerMotion message persists.
-			rawPointerMotion = !!settings.raw_pointer_motion;
-			applyRawPointerMotion();
-		}
-		if (settings.mac_cmd_as_ctrl !== undefined) {
-			// Never persisted: only the setMacCmdAsCtrl message persists.
-			macCmdAsCtrl = !!settings.mac_cmd_as_ctrl;
-			applyMacCmdAsCtrl();
-		}
-		if (settings.mac_ctrl_click_as_right_click !== undefined) {
-			// Never persisted: only the setMacCtrlClickAsRightClick message persists.
-			macCtrlClickAsRightClick = !!settings.mac_ctrl_click_as_right_click;
-			applyMacCtrlClickAsRightClick();
-		}
-		if (settings.keyboard_keys_only !== undefined) {
-			// Never persisted: only the setKeyboardKeysOnly message persists.
-			keyboardKeysOnly = !!settings.keyboard_keys_only;
-			applyKeyboardKeysOnly();
-		}
+		// Never persisted: only a dashboard pick persists a toggle.
+		inputToggles.push(settings);
 		if (settings.rate_control_mode !== undefined) {
 			rateControlMode = String(settings.rate_control_mode);
 			webrtc!.sendDataChannelMessage(`_rc,${rateControlMode}`);
@@ -3314,7 +3167,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			antiAliasingEnabled = getBoolParam('antiAliasingEnabled', true);
 			trackpadMode = getBoolParam('trackpadMode', false);
 			useBrowserCursors = getBoolParam('use_browser_cursors', true);
-			rawPointerMotion = getBoolParam('raw_pointer_motion', Input.rawPointerMotion);
+			inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input.rawPointerMotion));
 			trackpadSpeed = getFloatParam('trackpad_speed', 1);
 			gamepadRumble = getBoolParam('gamepad_rumble', true);
 			force_aligned_resolution = getBoolParam('force_aligned_resolution', false);
@@ -3458,10 +3311,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 			if (trackpadMode) input.setTrackpadMode(true);
 			applyEffectiveCursorSetting();
-			applyRawPointerMotion();
-			applyMacCmdAsCtrl();
-			applyMacCtrlClickAsRightClick();
-			applyKeyboardKeysOnly();
+			inputToggles.applyAll();
 			applyTrackpadSpeed();
 			applyGamepadRumble();
 			window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
@@ -3996,26 +3846,7 @@ perms = parsed;
 				if (ebc && typeof ebc.value === 'boolean') {
 					enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
 				}
-				const rawMotion = resolvedRawPointerMotion(obj.settings);
-				if (rawMotion !== rawPointerMotion) {
-					rawPointerMotion = rawMotion;
-					applyRawPointerMotion();
-				}
-				const cmdAsCtrl = resolvedMacCmdAsCtrl(obj.settings);
-				if (cmdAsCtrl !== macCmdAsCtrl) {
-					macCmdAsCtrl = cmdAsCtrl;
-					applyMacCmdAsCtrl();
-				}
-				const ctrlClickAsRightClick = resolvedMacCtrlClickAsRightClick(obj.settings);
-				if (ctrlClickAsRightClick !== macCtrlClickAsRightClick) {
-					macCtrlClickAsRightClick = ctrlClickAsRightClick;
-					applyMacCtrlClickAsRightClick();
-				}
-				const keysOnly = resolvedKeyboardKeysOnly(obj.settings);
-				if (keysOnly !== keyboardKeysOnly) {
-					keyboardKeysOnly = keysOnly;
-					applyKeyboardKeysOnly();
-				}
+				inputToggles.resolve(obj.settings);
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {
 					window.postMessage({ type: 'setUseCssScaling', value: cssScaling }, window.location.origin);

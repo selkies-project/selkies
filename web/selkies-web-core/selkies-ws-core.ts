@@ -140,9 +140,10 @@ import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, resolveBoolean, isEncoderBackends, tenBitStream, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC } from './lib/conditional-settings.ts';
+import { createInputToggles } from './lib/input-toggles.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isMacDesktop, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -932,20 +933,6 @@ function applyEffectiveCursorSetting(): void {
         window.postMessage({ type: 'effectiveCursorState', value: finalSetting }, window.location.origin);
     } catch (e) { /* postMessage unavailable */ }
 }
-/**
- * Whether pointer lock asks for raw (unaccelerated) movement: seeded from
- * localStorage over the platform default at init, resolved through the shared
- * ladder on every settings payload (`resolvedRawPointerMotion`), then updated
- * by a dashboard pick (persisted) or a server-pushed value (not persisted, so
- * a later server-side change stays re-pushable).
- */
-let rawPointerMotion = true;
-/** Applies the raw pointer motion setting to the input handler. */
-function applyRawPointerMotion(): void {
-    if (window.webrtcInput && typeof window.webrtcInput.setRawPointerMotion === 'function') {
-        window.webrtcInput.setRawPointerMotion(rawPointerMotion);
-    }
-}
 /** How far the trackpad moves the pointer: the dashboards' pick, persisted here. */
 let trackpadSpeed = 1;
 /** Applies the trackpad speed to the input handler. */
@@ -960,42 +947,6 @@ let gamepadRumble = true;
 function applyGamepadRumble(): void {
     if (window.webrtcInput && typeof window.webrtcInput.setGamepadRumble === 'function') {
         window.webrtcInput.setGamepadRumble(gamepadRumble);
-    }
-}
-/**
- * Whether a macOS Command chord is sent as its Control chord, resolved off the
- * shared ladder on every settings payload, then updated by a dashboard pick
- * (persisted) or a server-pushed value (not persisted).
- */
-let macCmdAsCtrl = true;
-/** Applies the Command-as-Control setting to the input handler. */
-function applyMacCmdAsCtrl(): void {
-    if (window.webrtcInput && typeof window.webrtcInput.setMacCmdAsCtrl === 'function') {
-        window.webrtcInput.setMacCmdAsCtrl(macCmdAsCtrl);
-    }
-}
-/**
- * Whether a macOS Control-click is sent as a right click, resolved off the
- * shared ladder on every settings payload, then updated by a dashboard pick
- * (persisted) or a server-pushed value (not persisted).
- */
-let macCtrlClickAsRightClick = false;
-/** Applies the Control-click-as-right-click setting to the input handler. */
-function applyMacCtrlClickAsRightClick(): void {
-    if (window.webrtcInput && typeof window.webrtcInput.setMacCtrlClickAsRightClick === 'function') {
-        window.webrtcInput.setMacCtrlClickAsRightClick(macCtrlClickAsRightClick);
-    }
-}
-/**
- * Whether the keyboard is taken as keys only, resolved off the shared ladder
- * on every settings payload, then updated by a dashboard pick (persisted) or
- * a server-pushed value (not persisted).
- */
-let keyboardKeysOnly = false;
-/** Applies the keys-only setting to the input handler. */
-function applyKeyboardKeysOnly(): void {
-    if (window.webrtcInput && typeof window.webrtcInput.setKeysOnly === 'function') {
-        window.webrtcInput.setKeysOnly(keyboardKeysOnly);
     }
 }
 /**
@@ -1829,54 +1780,12 @@ function resolvedCssScaling(serverSettings: Record<string, ServerSettingEntry>):
   return HIDPI_SPEC.toServer(hidpi) === true;
 }
 
-/**
- * The `raw_pointer_motion` the deployment implies, off the shared ladder: a
- * locked or operator value, else the client's stored pick, else the platform
- * default (off on macOS). Resolved here for the reason CSS scaling is: pointer
- * lock is taken from the stream, whether or not a settings panel ever mounts.
- * @param serverSettings The `server_settings` payload.
- * @returns
- */
-function resolvedRawPointerMotion(serverSettings: Record<string, ServerSettingEntry>): boolean {
-  return resolveBoolean(RAW_POINTER_MOTION_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-    (key: string): string | null => getStringParam(key, null));
-}
-
-/**
- * The `mac_cmd_as_ctrl` the deployment implies, off the shared ladder. Resolved
- * here for the reason raw pointer motion is: the keyboard is taken from the
- * stream, whether or not a settings panel ever mounts.
- * @param serverSettings The `server_settings` payload.
- * @returns
- */
-function resolvedMacCmdAsCtrl(serverSettings: Record<string, ServerSettingEntry>): boolean {
-  return resolveBoolean(MAC_CMD_AS_CTRL_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-    (key: string): string | null => getStringParam(key, null));
-}
-
-/**
- * The `mac_ctrl_click_as_right_click` the deployment implies, off the shared
- * ladder, resolved here for the reason `mac_cmd_as_ctrl` is: the pointer is
- * taken from the stream, whether or not a settings panel ever mounts.
- * @param serverSettings The `server_settings` payload.
- * @returns
- */
-function resolvedMacCtrlClickAsRightClick(serverSettings: Record<string, ServerSettingEntry>): boolean {
-  return resolveBoolean(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-    (key: string): string | null => getStringParam(key, null));
-}
-
-/**
- * The `keyboard_keys_only` the deployment implies, off the shared ladder,
- * resolved here for the reason `mac_cmd_as_ctrl` is: the keyboard is taken
- * from the stream, whether or not a settings panel ever mounts.
- * @param serverSettings The `server_settings` payload.
- * @returns
- */
-function resolvedKeyboardKeysOnly(serverSettings: Record<string, ServerSettingEntry>): boolean {
-  return resolveBoolean(KEYBOARD_KEYS_ONLY_SPEC, serverSettings, {},
-    (key: string): string | null => getStringParam(key, null));
-}
+/** The input handler's on/off settings: raw pointer motion is seeded from its stored pick at init. */
+const inputToggles = createInputToggles({
+  handler: () => window.webrtcInput,
+  readStored: (key: string): string | null => getStringParam(key, null),
+  store: setBoolParam,
+});
 
 function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEntry>): Record<string, unknown> {
   console.log("Sanitizing and storing settings based on server payload.");
@@ -1972,7 +1881,7 @@ rateControlMode = getStringParam('rate_control_mode', rateControlMode);
 videoBitrate = getIntParam('video_bitrate', videoBitrate);
 antiAliasingEnabled = getBoolParam('antiAliasingEnabled', true);
 use_browser_cursors = getBoolParam('use_browser_cursors', true);
-rawPointerMotion = getBoolParam('raw_pointer_motion', Input.rawPointerMotion);
+inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input.rawPointerMotion));
 trackpadSpeed = getFloatParam('trackpad_speed', 1);
 gamepadRumble = getBoolParam('gamepad_rumble', true);
 enable_binary_clipboard = getBoolParam('enable_binary_clipboard', enable_binary_clipboard);
@@ -5164,10 +5073,7 @@ const initializeInput = (): void => {
   window.webrtcInput = inputInstance;
   inputInstance.setDisplayLayouts(latestDisplayLayouts, displayId);
   applyEffectiveCursorSetting();
-  applyRawPointerMotion();
-  applyMacCmdAsCtrl();
-  applyMacCtrlClickAsRightClick();
-  applyKeyboardKeysOnly();
+  inputToggles.applyAll();
   applyTrackpadSpeed();
   applyGamepadRumble();
 
@@ -5519,6 +5425,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     console.warn('Received message without a type property:', message);
     return;
   }
+  if (inputToggles.pick(message.type, message.value)) return;
   switch (message.type) {
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
@@ -5634,16 +5541,6 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         console.warn("Invalid value received for setUseBrowserCursors:", message.value);
       }
       break;
-    case 'setRawPointerMotion':
-      if (typeof message.value === 'boolean') {
-        rawPointerMotion = message.value;
-        setBoolParam('raw_pointer_motion', rawPointerMotion);
-        console.log(`Set raw_pointer_motion to ${rawPointerMotion} and persisted.`);
-        applyRawPointerMotion();
-      } else {
-        console.warn("Invalid value received for setRawPointerMotion:", message.value);
-      }
-      break;
     case 'setTrackpadSpeed':
       if (typeof message.value === 'number' && Number.isFinite(message.value)) {
         trackpadSpeed = message.value;
@@ -5660,36 +5557,6 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         applyGamepadRumble();
       } else {
         console.warn("Invalid value received for setGamepadRumble:", message.value);
-      }
-      break;
-    case 'setMacCmdAsCtrl':
-      if (typeof message.value === 'boolean') {
-        macCmdAsCtrl = message.value;
-        setBoolParam('mac_cmd_as_ctrl', macCmdAsCtrl);
-        console.log(`Set mac_cmd_as_ctrl to ${macCmdAsCtrl} and persisted.`);
-        applyMacCmdAsCtrl();
-      } else {
-        console.warn("Invalid value received for setMacCmdAsCtrl:", message.value);
-      }
-      break;
-    case 'setMacCtrlClickAsRightClick':
-      if (typeof message.value === 'boolean') {
-        macCtrlClickAsRightClick = message.value;
-        setBoolParam('mac_ctrl_click_as_right_click', macCtrlClickAsRightClick);
-        console.log(`Set mac_ctrl_click_as_right_click to ${macCtrlClickAsRightClick} and persisted.`);
-        applyMacCtrlClickAsRightClick();
-      } else {
-        console.warn("Invalid value received for setMacCtrlClickAsRightClick:", message.value);
-      }
-      break;
-    case 'setKeyboardKeysOnly':
-      if (typeof message.value === 'boolean') {
-        keyboardKeysOnly = message.value;
-        setBoolParam('keyboard_keys_only', keyboardKeysOnly);
-        console.log(`Set keyboard_keys_only to ${keyboardKeysOnly} and persisted.`);
-        applyKeyboardKeysOnly();
-      } else {
-        console.warn("Invalid value received for setKeyboardKeysOnly:", message.value);
       }
       break;
     case 'setManualResolution': {
@@ -6330,26 +6197,8 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     use_browser_cursors = !!settings.use_browser_cursors;
     applyEffectiveCursorSetting();
   }
-  if (settings.raw_pointer_motion !== undefined) {
-    // Only the setRawPointerMotion message persists this value.
-    rawPointerMotion = !!settings.raw_pointer_motion;
-    applyRawPointerMotion();
-  }
-  if (settings.mac_cmd_as_ctrl !== undefined) {
-    // Only the setMacCmdAsCtrl message persists this value.
-    macCmdAsCtrl = !!settings.mac_cmd_as_ctrl;
-    applyMacCmdAsCtrl();
-  }
-  if (settings.mac_ctrl_click_as_right_click !== undefined) {
-    // Only the setMacCtrlClickAsRightClick message persists this value.
-    macCtrlClickAsRightClick = !!settings.mac_ctrl_click_as_right_click;
-    applyMacCtrlClickAsRightClick();
-  }
-  if (settings.keyboard_keys_only !== undefined) {
-    // Only the setKeyboardKeysOnly message persists this value.
-    keyboardKeysOnly = !!settings.keyboard_keys_only;
-    applyKeyboardKeysOnly();
-  }
+  // Only a dashboard pick persists a toggle.
+  inputToggles.push(settings);
   if (settings.debug !== undefined) {
     debug = settings.debug === true;
     // Persisted even when server-authored: the reload settles on the stored flag.
@@ -9026,26 +8875,7 @@ class WorkerWebSocket {
                   window.postMessage({ type: 'setUseCssScaling', value: cssScaling },
                                      window.location.origin);
               }
-              const rawMotion = resolvedRawPointerMotion(obj.settings);
-              if (rawMotion !== rawPointerMotion) {
-                  rawPointerMotion = rawMotion;
-                  applyRawPointerMotion();
-              }
-              const cmdAsCtrl = resolvedMacCmdAsCtrl(obj.settings);
-              if (cmdAsCtrl !== macCmdAsCtrl) {
-                  macCmdAsCtrl = cmdAsCtrl;
-                  applyMacCmdAsCtrl();
-              }
-              const ctrlClickAsRightClick = resolvedMacCtrlClickAsRightClick(obj.settings);
-              if (ctrlClickAsRightClick !== macCtrlClickAsRightClick) {
-                  macCtrlClickAsRightClick = ctrlClickAsRightClick;
-                  applyMacCtrlClickAsRightClick();
-              }
-              const keysOnly = resolvedKeyboardKeysOnly(obj.settings);
-              if (keysOnly !== keyboardKeysOnly) {
-                  keyboardKeysOnly = keysOnly;
-                  applyKeyboardKeysOnly();
-              }
+              inputToggles.resolve(obj.settings);
               // After the gates above, so the one-time initial push honors them.
               maybeSendInitialClipboard();
               titleFromSettings(obj.settings);

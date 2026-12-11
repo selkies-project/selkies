@@ -1,0 +1,152 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * The input handler's on/off settings, which both cores carry through one
+ * table (`lib/input-toggles.ts`). Each toggle starts at its setting's default;
+ * a dashboard pick is persisted and applied, a settings message is applied
+ * and not persisted, a `server_settings` payload re-resolves every toggle off
+ * the shared ladder and applies only the ones that changed, and a handler
+ * made later is given every value at once. Each toggle answers the message
+ * its setting posts to the core.
+ *
+ * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+ * @module
+ */
+
+import type { ServerSettingEntry } from '../../web/selkies-web-core/lib/conditional-settings.ts';
+import { createInputToggles, INPUT_TOGGLES } from '../../web/selkies-web-core/lib/input-toggles.ts';
+
+let failed = 0;
+
+/** Prints one check's line and counts a failure. */
+function check(label: string, ok: boolean, detail: unknown = ''): void {
+    if (!ok) failed++;
+    console.log(`${ok ? 'PASS' : 'FAIL'}  [input-toggles] ${label}  ${JSON.stringify(detail)}`);
+}
+
+/** Toggles over a handler that logs each call and a store that keeps each pick. */
+function rig(attached = true): {
+    toggles: ReturnType<typeof createInputToggles>;
+    calls: string[];
+    stored: Map<string, string>;
+    attach: () => void;
+} {
+    const calls: string[] = [];
+    const stored = new Map<string, string>();
+    const log = (name: string) => (on: boolean): void => { calls.push(`${name}(${on})`); };
+    const handler = {
+        setRawPointerMotion: log('setRawPointerMotion'),
+        setMacCmdAsCtrl: log('setMacCmdAsCtrl'),
+        setMacCtrlClickAsRightClick: log('setMacCtrlClickAsRightClick'),
+        setKeysOnly: log('setKeysOnly'),
+    };
+    const toggles = createInputToggles({
+        handler: () => (attached ? handler : null),
+        readStored: (key: string) => stored.get(key) ?? null,
+        store: (key: string, on: boolean) => { stored.set(key, String(on)); },
+    });
+    return { toggles, calls, stored, attach: () => { attached = true; } };
+}
+
+/** A payload that gives every toggle `entry(toggle's default)`. */
+function payload(entry: (fallback: boolean) => ServerSettingEntry): Record<string, ServerSettingEntry> {
+    return Object.fromEntries(INPUT_TOGGLES.map((t) => [t.spec.serverKey, entry(t.spec.fallback === true)]));
+}
+
+const defaults = INPUT_TOGGLES.map((t) => `${t.setter}(${t.spec.fallback === true})`);
+
+{
+    const posted: unknown[] = [];
+    for (const toggle of INPUT_TOGGLES) {
+        toggle.spec.propagate?.(true, {}, { postSetting: () => {}, postToCore: (message) => { posted.push(message.type); } });
+    }
+    check('each toggle answers the message its setting posts to the core',
+          JSON.stringify(posted) === JSON.stringify(INPUT_TOGGLES.map((t) => t.message)), posted);
+}
+
+{
+    const { toggles, calls } = rig();
+    toggles.applyAll();
+    check('a handler is given every toggle at its default', JSON.stringify(calls) === JSON.stringify(defaults), calls);
+}
+
+{
+    const { toggles, calls } = rig();
+    toggles.seed('raw_pointer_motion', false);
+    check('a seed applies nothing by itself', calls.length === 0, calls);
+    toggles.applyAll();
+    check('a handler is given the seeded value', calls[0] === 'setRawPointerMotion(false)', calls);
+}
+
+for (const toggle of INPUT_TOGGLES) {
+    const { toggles, calls, stored } = rig();
+    const on = toggle.spec.fallback !== true;
+    const handled = toggles.pick(toggle.message, on);
+    check(`${toggle.message}: a pick is persisted and applied`,
+          handled && stored.get(toggle.spec.storageKey) === String(on)
+          && JSON.stringify(calls) === JSON.stringify([`${toggle.setter}(${on})`]), { handled, stored: [...stored], calls });
+}
+
+{
+    const { toggles, calls, stored } = rig();
+    const warned: unknown[] = [];
+    const warn = console.warn;
+    console.warn = (...args: unknown[]): void => { warned.push(args); };
+    const handled = toggles.pick('setMacCmdAsCtrl', 'yes');
+    console.warn = warn;
+    check('a pick that is not a boolean is taken, warned of, and neither stored nor applied',
+          handled && warned.length === 1 && stored.size === 0 && calls.length === 0, { handled, warned, calls });
+    check('a message that is no toggle\'s is left to the core',
+          !toggles.pick('setVolume', 1) && !toggles.pick(undefined, true) && calls.length === 0);
+}
+
+{
+    const { toggles, calls, stored } = rig();
+    toggles.push({ keyboard_keys_only: 1, mac_cmd_as_ctrl: 0, debug: true });
+    check('a settings message applies the toggles it carries, as booleans, in table order',
+          JSON.stringify(calls) === JSON.stringify(['setMacCmdAsCtrl(false)', 'setKeysOnly(true)']), calls);
+    check('a settings message persists nothing', stored.size === 0, [...stored]);
+}
+
+{
+    const { toggles, calls, stored } = rig();
+    toggles.resolve(payload((fallback) => ({ value: fallback })));
+    check('a payload at every default applies nothing', calls.length === 0, calls);
+    stored.set('keyboard_keys_only', 'true');
+    toggles.resolve(payload((fallback) => ({ value: fallback })));
+    check('a stored pick wins over a server value that is not locked', JSON.stringify(calls) === '["setKeysOnly(true)"]', calls);
+    calls.length = 0;
+    toggles.resolve(payload((fallback) => ({ value: fallback })));
+    check('the same payload again applies nothing', calls.length === 0, calls);
+    toggles.resolve({ ...payload((fallback) => ({ value: fallback })), keyboard_keys_only: { value: false, locked: true } });
+    check('a locked value wins over a stored pick', JSON.stringify(calls) === '["setKeysOnly(false)"]', calls);
+}
+
+{
+    const platform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+    const { toggles, calls } = rig();
+    toggles.resolve(payload((fallback) => ({ value: fallback })));
+    if (platform) Object.defineProperty(navigator, 'platform', platform);
+    else Reflect.deleteProperty(navigator, 'platform');
+    check('raw pointer motion turns off by default on a macOS desktop, and nothing else moves',
+          JSON.stringify(calls) === '["setRawPointerMotion(false)"]', calls);
+}
+
+{
+    const { toggles, calls, attach } = rig(false);
+    toggles.resolve(payload((fallback) => ({ value: fallback })));
+    toggles.pick('setKeyboardKeysOnly', true);
+    toggles.push({ mac_ctrl_click_as_right_click: true });
+    attach();
+    toggles.applyAll();
+    check('without a handler the values are kept, and a handler made later is given them',
+          JSON.stringify(calls) === JSON.stringify(['setRawPointerMotion(true)', 'setMacCmdAsCtrl(true)',
+                                                    'setMacCtrlClickAsRightClick(true)', 'setKeysOnly(true)']), calls);
+}
+
+process.exit(failed ? 1 : 0);
