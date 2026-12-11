@@ -353,7 +353,7 @@ jobs:
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-  # After the unit tier, whose coverage of the web client it reads
+  # After the tests, whose coverage of the web client and the Rust workspace it reads
   sonarqube:
     name: SonarQube Cloud
     needs: [tests]
@@ -369,12 +369,17 @@ jobs:
           # The scanner blames and diffs against the history
           fetch-depth: 0
           persist-credentials: false
-      # Absent when the unit tier did not get that far; the analysis runs without it
+      # Either is absent when its tests did not get that far; the analysis runs without it
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
         with:
           name: unit-coverage
           path: coverage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: rust-coverage
+          path: coverage/rust
       # The ephemeral token lives 30 minutes: authenticate right before the scan
       - uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
         id: auth
