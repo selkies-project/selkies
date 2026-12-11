@@ -87,6 +87,26 @@ fn start_framerate(settings: &Settings) -> Option<u32> {
     (rate >= 1.0).then(|| rate.round() as u32)
 }
 
+/// Keep glibc's initial 128 KiB mmap threshold for the streaming server.
+///
+/// Freeing large video buffers can raise the adaptive threshold enough that the next
+/// capture allocates them on the heap, where they can stay resident after disconnect.
+/// Setting the threshold here leaves applications launched by the server untouched.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_video_allocations() {
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some()
+        || std::env::var("GLIBC_TUNABLES").is_ok_and(|value| {
+            value
+                .split(':')
+                .any(|t| t.starts_with("glibc.malloc.mmap_threshold="))
+        })
+    {
+        return;
+    }
+    // SAFETY: called during single-threaded startup, before the runtime starts any workers.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
@@ -118,6 +138,8 @@ fn main() -> ExitCode {
     if let Some(status) = selkies::commands::run(&std::env::args().collect::<Vec<_>>()) {
         return ExitCode::from(status.clamp(0, 255) as u8);
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_video_allocations();
     selkies::log::configure(false);
     let resolved = Settings::parse(&args, &|name| std::env::var(name).ok());
     selkies::log::configure(resolved.debug().on);
