@@ -1697,13 +1697,27 @@ export function createClipboardGestures({
         }
         replayHeldPasteEvents();
     }
-    const PASTE_MOD_CODES = ['ControlLeft', 'ControlRight', 'MetaLeft', 'MetaRight'];
+    const PASTE_MOD_KEYS = ['Control', 'Meta'];
+    /**
+     * Whether a key event is a paste chord's V, as the input stack picks the
+     * key it sends for a chord: the key the layout gives `v`, wherever it sits
+     * (Dvorak's is at `Period`) and with or without a scan code (a key
+     * injected without one arrives with an empty `code`), or a non-Latin
+     * layout's key in V's place, which the stack sends by position.
+     * @param ev
+     * @returns
+     */
+    function isPasteV(ev: KeyboardEvent): boolean {
+        const key = ev.key || '';
+        if (key === 'v' || key === 'V') return true;
+        return ev.code === 'KeyV' && [...key].length === 1 && key.codePointAt(0)! > 0x7f;
+    }
     /**
      * Capture-phase key listener implementing the paste-ordering hold.
      *
      * A paste chord is held while a send is in flight or a server-to-client
      * local-clipboard write is still landing, since the paste would otherwise
-     * read the old value; any KeyV event is held while a replay is queued, so
+     * read the old value; any V event is held while a replay is queued, so
      * its keyup cannot overtake the held keydown, and so are the chord's
      * modifier keyups, since a Ctrl keyup overtaking the replayed V would
      * break the chord server-side and type a literal `v`. The hold waits for
@@ -1726,8 +1740,9 @@ export function createClipboardGestures({
      */
     function holdPasteWhileClipboardInFlight(ev: KeyboardEvent): void {
         if (ev.__selkiesClipReplay) return;
-        const modHold = heldPasteReplayPending && ev.type === 'keyup' && PASTE_MOD_CODES.includes(ev.code);
-        if (ev.code !== 'KeyV' && !modHold) return;
+        const modHold = heldPasteReplayPending && ev.type === 'keyup' && PASTE_MOD_KEYS.includes(ev.key);
+        const pasteV = isPasteV(ev);
+        if (!pasteV && !modHold) return;
         const chord = (ev.ctrlKey || ev.metaKey) && !ev.altKey;
         const writeInFlight = getDeferredWriteLanding ? getDeferredWriteLanding() : null;
         const readsClipboard = chord && ev.type === 'keydown' && !ev.isComposing
@@ -1738,7 +1753,7 @@ export function createClipboardGestures({
             chordReadInFlight = read;
             read.then((): void => { if (chordReadInFlight === read) chordReadInFlight = null; });
         }
-        const hold = modHold || (ev.code === 'KeyV' &&
+        const hold = modHold || (pasteV &&
             ((chord && (getSendInFlight() || writeInFlight || awaitsPasteEvent || chordReadInFlight))
                 || heldPasteReplayPending));
         if (!hold) return;
