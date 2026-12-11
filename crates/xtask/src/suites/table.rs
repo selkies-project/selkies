@@ -214,7 +214,13 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     suite("e2e/cc_start_rate.spec.ts", "e2e", 600),
-    suite("e2e/decode_pace.spec.ts", "e2e", 300),
+    Suite {
+        path: "e2e/decode_pace.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &["chromium", "firefox", "webkit"],
+        name: None,
+    },
     Suite {
         path: "e2e/matrix.spec.ts",
         tier: "e2e",

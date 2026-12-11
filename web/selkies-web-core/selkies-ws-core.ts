@@ -1362,9 +1362,15 @@ let decodePaceObservedPath: DecodePacePath | null = null;
 /** Last coded video dimensions reported by the active worker or page decoder. */
 let decodedStreamWidth = 0;
 let decodedStreamHeight = 0;
-/** Stream dimensions asked for in the latest initial SETTINGS payload. */
+/** Stream dimensions asked for in the latest SETTINGS, resize, or server realization. */
 let requestedStreamWidth = 0;
 let requestedStreamHeight = 0;
+/**
+ * Whether wire dimensions differing from `requestedStreamWidth x requestedStreamHeight`
+ * belong to a previous capture being taken over or resized away from, and must
+ * not switch decode-pace tracking until the requested size arrives.
+ */
+let awaitingRequestedStreamSize = false;
 const pagePace = new DecodePace();
 /** What the page's own full-frame decoder does with each frame, as the video worker's does (lib/decode-gate.ts). */
 const pageGate = new DecodeGate();
@@ -1437,6 +1443,43 @@ function clearObservedDecodeFacts(): void {
   pageDecode.format = undefined;
   pageDecode.hardware = null;
   pageDecode.probed = '';
+}
+/**
+ * Records the stream size the page asked for or the server realized, holding
+ * off wire-dimension pace switches from a capture being taken over or resized
+ * away from until a frame arrives at that size.
+ * @param w Expected width in physical pixels.
+ * @param h Expected height in physical pixels.
+ * @param [sync] Whether to update decode-pace tracking immediately.
+ */
+function expectStreamSize(w: number, h: number, sync: boolean = true): void {
+  if (!(w > 0 && h > 0)) return;
+  requestedStreamWidth = w;
+  requestedStreamHeight = h;
+  awaitingRequestedStreamSize = decodedStreamWidth !== w || decodedStreamHeight !== h;
+  if (awaitingRequestedStreamSize) {
+    decodedStreamWidth = 0;
+    decodedStreamHeight = 0;
+  }
+  if (sync) syncDecodePaceForStream(currentDecodePaceStream({ width: w, height: h }));
+}
+/**
+ * Records the coded size arriving on the wire and switches decode-pace
+ * tracking when it changes, ignoring stale frames from a capture being taken
+ * over or resized away from until the requested size arrives.
+ * @param w Coded width in physical pixels.
+ * @param h Coded height in physical pixels.
+ */
+function observeDecodedStreamSize(w: number, h: number): void {
+  if (!(w > 0 && h > 0)) return;
+  if (awaitingRequestedStreamSize && requestedStreamWidth > 0 && requestedStreamHeight > 0) {
+    if (w !== requestedStreamWidth || h !== requestedStreamHeight) return;
+    awaitingRequestedStreamSize = false;
+  }
+  if (decodedStreamWidth === w && decodedStreamHeight === h) return;
+  decodedStreamWidth = w;
+  decodedStreamHeight = h;
+  syncDecodePaceForStream(currentDecodePaceStream({ width: w, height: h }));
 }
 /** Applies a stream-switch pace transition to both decoders and, if requested, the server. */
 function applyDecodePaceTransition(target: number | null, message: string | null, sendNow: boolean): void {
@@ -3163,11 +3206,7 @@ function ensureVideoWorker(): boolean {
         return;
       }
       if (m.type === 'wireDims') {
-        if (m.w > 0 && m.h > 0) {
-          decodedStreamWidth = m.w;
-          decodedStreamHeight = m.h;
-          syncDecodePaceForStream(currentDecodePaceStream({ width: m.w, height: m.h }));
-        }
+        observeDecodedStreamSize(m.w, m.h);
         // A shared viewer's geometry comes from the wire; diverted, the wire
         // is only visible here.
         if (isSharedMode && m.w > 0 && m.h > 0 &&
@@ -4157,6 +4196,9 @@ function sendResolutionToServer(width: number, height: number): void {
 
   if (websocket && websocket.readyState === WebSocket.OPEN) {
     websocket.send(`r,${resString},${displayId}`);
+    if (requestedStreamWidth !== realWidth || requestedStreamHeight !== realHeight) {
+      expectStreamSize(realWidth, realHeight);
+    }
   } else {
     console.warn("Cannot send resolution via WebSocket: Connection not open.");
   }
@@ -8305,6 +8347,7 @@ class WorkerWebSocket {
         : Number(settingsToSend['initialClientHeight'] || 0);
       requestedStreamWidth = initialWidth;
       requestedStreamHeight = initialHeight;
+      awaitingRequestedStreamSize = initialWidth > 0 && initialHeight > 0;
       if (decodedStreamWidth !== initialWidth || decodedStreamHeight !== initialHeight) {
         decodedStreamWidth = 0;
         decodedStreamHeight = 0;
@@ -8566,12 +8609,7 @@ class WorkerWebSocket {
             }
             const workerCodec = workerKeyframeCodec || wireCodecString(video_frame_type_byte, null, stripeWidth, stripeHeight);
             if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival)) {
-                if (workerDecoderW > 0 && workerDecoderH > 0
-                    && (decodedStreamWidth !== workerDecoderW || decodedStreamHeight !== workerDecoderH)) {
-                    decodedStreamWidth = workerDecoderW;
-                    decodedStreamHeight = workerDecoderH;
-                    syncDecodePaceForStream(currentDecodePaceStream({ width: workerDecoderW, height: workerDecoderH }));
-                }
+                observeDecodedStreamSize(workerDecoderW, workerDecoderH);
                 return;
             }
         }
@@ -8607,11 +8645,8 @@ class WorkerWebSocket {
                     error: (e: DOMException): void => handleStripeDecodeError(e, vncStripeYStart)
                 });
                 if (vncStripeYStart === 0) pageGate.configured();
-                if (vncStripeYStart === 0 && !decodeInWorker && stripeWidth > 0 && stripeHeight > 0
-                    && (decodedStreamWidth !== stripeWidth || decodedStreamHeight !== stripeHeight)) {
-                    decodedStreamWidth = stripeWidth;
-                    decodedStreamHeight = stripeHeight;
-                    syncDecodePaceForStream(currentDecodePaceStream({ width: stripeWidth, height: stripeHeight }));
+                if (vncStripeYStart === 0 && !decodeInWorker) {
+                    observeDecodedStreamSize(stripeWidth, stripeHeight);
                 }
                 const dynamicCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
                 const framed = h264Framing() === 'avcc' && dynamicCodec.startsWith('avc1');
@@ -9125,6 +9160,7 @@ class WorkerWebSocket {
                           window.manual_resolution = true;
                           manual_width = serverWidth;
                           manual_height = serverHeight;
+                          expectStreamSize(alignResolution(serverWidth), alignResolution(serverHeight), false);
                           applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
                           // The framebuffer a deployment names arrives after the
                           // connect, so the DPI default follows it here; the
@@ -9233,6 +9269,7 @@ class WorkerWebSocket {
                const dprUsed = window.manual_resolution ? 1 : streamDensity();
                const bufferWidth = alignResolution(appliedWidth);
                const bufferHeight = alignResolution(appliedHeight);
+               expectStreamSize(bufferWidth, bufferHeight);
                const requested = !window.manual_resolution && lastRequestedStreamRes &&
                    bufferWidth === lastRequestedStreamRes[0] && bufferHeight === lastRequestedStreamRes[1];
                if (canvas && bufferWidth > 0 && bufferHeight > 0 &&
