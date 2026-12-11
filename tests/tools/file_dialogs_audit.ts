@@ -212,6 +212,22 @@ const ask = (id: string, fields: Record<string, unknown>): void =>
 
 {
     reset();
+    ask('s1', { mode: 'open', multiple: true });
+    dashboard({ id: 's1', action: 'open', session: ['docs/a.txt', 'b.txt'] });
+    ask('s2', { mode: 'save', name: 'out.txt' });
+    dashboard({ id: 's2', action: 'save', session: 'docs', name: 'kept.txt' });
+    await settle();
+    dialogs.receive({ event: 'saved', id: 's2', name: 'kept.txt', size_bytes: 1 });
+    await settle();
+    check('session files are named to the server as picked, nothing uploaded',
+        JSON.stringify([...answers('s1'), ...answers('s2')])
+            === '[{"action":"open","session":["docs/a.txt","b.txt"]},{"action":"save","session":"docs","name":"kept.txt"}]'
+        && uploads.length === 0, [...answers('s1'), ...answers('s2')]);
+    check('and a save into the session comes down nowhere', clicked.length === 0 && !fetched.some((f) => f.url.endsWith('/s2/file')), clicked);
+}
+
+{
+    reset();
     ask('f', { mode: 'save', name: 'theirs.txt' });
     dialogs.receive({ event: 'closed', id: 'f' });
     check('a dialog closed elsewhere leaves the dashboards', posted.some((m) => m.type === 'fileDialogClosed' && m.id === 'f'));

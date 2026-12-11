@@ -29,6 +29,10 @@
 //!   print spool tells ([`SpoolWatcher`]), the page is told (`saved`) and takes it
 //!   (`GET .../file`), into the file picked in the browser's save picker or as a download. It
 //!   takes the download direction.
+//! - Either takes a session file instead, under `file_manager_path` as the file manager lists it:
+//!   `{"action": "open", "session": [...]}` hands the application those files themselves, and
+//!   `{"action": "save", "session": folder, "name": name}` the path it names there, which nothing
+//!   brings to the browser.
 //!
 //! An application whose dialog the portal took shows none of its own, so a dialog nobody can
 //! answer is cancelled rather than left waiting: transfers off in its direction, no controller
@@ -572,11 +576,13 @@ fn settle(id: &str, answer: Answer) -> Option<(Mode, PathBuf, String)> {
     Some((waiting.mode, waiting.folder, waiting.name))
 }
 
-/// The dialog `id` waits in `mode`: its folder, name, and whether it takes several files.
-fn waiting(id: &str, mode: Mode) -> Option<(PathBuf, String, bool)> {
+/// The dialog `id` waits in `mode`: its folder, name, whether it takes several files, and whether
+/// it takes folders.
+fn waiting(id: &str, mode: Mode) -> Option<(PathBuf, String, bool, bool)> {
     let broker = BROKER.lock();
     let w = broker.waiting.get(id).filter(|w| w.mode == mode)?;
-    Some((w.folder.clone(), w.name.clone(), w.multiple))
+    let directory = w.payload["directory"].as_bool().unwrap_or(false);
+    Some((w.folder.clone(), w.name.clone(), w.multiple, directory))
 }
 
 /// The refusals before a dialog route reads its request: file dialogs off, then another site's
@@ -602,7 +608,7 @@ pub async fn handle_upload(
     if let Some(refusal) = refused(&state, &request) {
         return refusal;
     }
-    let Some((folder, _, _)) = waiting(&id, Mode::Open) else {
+    let Some((folder, ..)) = waiting(&id, Mode::Open) else {
         return json_error(StatusCode::NOT_FOUND, "No such file dialog");
     };
     let root = FileRoot::new(folder);
@@ -644,37 +650,64 @@ pub async fn handle_answer(
             true
         }
         Some("open") => {
-            let Some((folder, _, multiple)) = waiting(&id, Mode::Open) else {
+            let Some((folder, _, multiple, directory)) = waiting(&id, Mode::Open) else {
                 return json_error(StatusCode::NOT_FOUND, "No such file dialog");
             };
+            let session = body.get("session");
+            let (root, picks) = match session {
+                Some(picks) => (state.root.clone(), picks),
+                None => (FileRoot::new(folder.clone()), &body["paths"]),
+            };
             let mut paths = Vec::new();
-            for rel in body
-                .get("paths")
-                .and_then(Json::as_array)
-                .into_iter()
-                .flatten()
-            {
+            for rel in picks.as_array().into_iter().flatten() {
                 let picked = rel
                     .as_str()
-                    .and_then(file_parts)
-                    .filter(|parts| !parts.is_empty())
-                    .map(|parts| parts.iter().fold(folder.clone(), |p, part| p.join(part)))
-                    .filter(|p| p.symlink_metadata().is_ok());
+                    .and_then(|rel| root.resolve_file_path(rel))
+                    .filter(|p| {
+                        p.as_path()
+                            .metadata()
+                            .is_ok_and(|m| m.is_dir() == directory)
+                    });
                 let Some(picked) = picked else {
-                    return json_error(StatusCode::BAD_REQUEST, "A picked file was not uploaded");
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "A picked file is not there to open",
+                    );
                 };
-                paths.push(picked);
+                paths.push(picked.as_path().to_path_buf());
             }
             if paths.is_empty() || (paths.len() > 1 && !multiple) {
                 return json_error(StatusCode::BAD_REQUEST, "The answer names no files to open");
             }
+            if session.is_some() {
+                remove_folder(&folder);
+            }
             settle(&id, Answer::Picked(paths)).is_some()
+        }
+        Some("save") if body.get("session").is_some() => {
+            let Some((folder, ..)) = waiting(&id, Mode::Save) else {
+                return json_error(StatusCode::NOT_FOUND, "No such file dialog");
+            };
+            let target = body["name"]
+                .as_str()
+                .filter(|name| file_parts(name).is_some_and(|parts| parts.len() == 1))
+                .zip(body["session"].as_str())
+                .and_then(|(name, dir)| state.root.resolve_file_path(&format!("{dir}/{name}")))
+                .filter(|t| t.as_path().parent().is_some_and(Path::is_dir));
+            let Some(target) = target else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "The answer names no folder to save in",
+                );
+            };
+            remove_folder(&folder);
+            settle(&id, Answer::Picked(vec![target.as_path().to_path_buf()])).is_some()
         }
         Some("save") => {
             if !state.config.downloads {
                 return json_error(StatusCode::FORBIDDEN, "Downloads are off");
             }
-            let Some((folder, name, _)) = waiting(&id, Mode::Save) else {
+            let Some((folder, name, ..)) = waiting(&id, Mode::Save) else {
                 return json_error(StatusCode::NOT_FOUND, "No such file dialog");
             };
             watch_save(&id, &folder, &name);
@@ -1317,6 +1350,86 @@ mod tests {
         assert!(
             !dialogs_root().join(&id).exists(),
             "a cancelled dialog's folder goes"
+        );
+
+        let in_session = root.canonicalize().unwrap().join("in session.txt");
+        std::fs::write(&in_session, b"session bytes").unwrap();
+        let request = app.ask("OpenFile", "session1", HashMap::new()).await;
+        let id = dialog_id(&pages);
+        let answer = format!("/file-dialog/{id}/answer");
+        let beside = in_session.parent().unwrap().with_extension("beside.txt");
+        std::fs::write(&beside, b"outside the folder").unwrap();
+        let escape = format!(
+            r#"{{"action":"open","session":["../{}"]}}"#,
+            beside.file_name().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            post(&files, Who::Controller, &answer, &json, &escape).await,
+            StatusCode::BAD_REQUEST,
+            "a session file is one under the file manager's folder"
+        );
+        std::fs::remove_file(&beside).unwrap();
+        assert_eq!(
+            post(
+                &files,
+                Who::Controller,
+                &answer,
+                &json,
+                r#"{"action":"open","session":["in session.txt"]}"#
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.response(&request).await,
+            (0, vec![file_uri(&in_session)]),
+            "an open hands the application the session's file itself"
+        );
+        assert!(
+            !dialogs_root().join(&id).exists(),
+            "and needs no folder of its own"
+        );
+
+        let request = app
+            .ask(
+                "SaveFile",
+                "session2",
+                HashMap::from([("current_name", Variant::from("proposed.txt"))]),
+            )
+            .await;
+        let id = dialog_id(&pages);
+        let answer = format!("/file-dialog/{id}/answer");
+        assert_eq!(
+            post(
+                &files,
+                Who::Controller,
+                &answer,
+                &json,
+                r#"{"action":"save","session":"","name":"a/b.txt"}"#
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "a save names one file"
+        );
+        assert_eq!(
+            post(
+                &files,
+                Who::Controller,
+                &answer,
+                &json,
+                r#"{"action":"save","session":"","name":"kept.txt"}"#
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.response(&request).await,
+            (0, vec![file_uri(&in_session.with_file_name("kept.txt"))]),
+            "a save into the session gets the path picked there"
+        );
+        assert!(
+            !BROKER.lock().saving.contains_key(&id),
+            "which nothing brings to the browser"
         );
 
         let request = app.ask("SaveFiles", "many1", HashMap::new()).await;

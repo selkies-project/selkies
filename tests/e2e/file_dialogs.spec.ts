@@ -12,6 +12,8 @@
 // answers the application cancelled. The session bus is the suite's
 // own, which starts no installed portal.
 //
+// Session files answers either from the session's file manager folder: an
+// open hands the application the file there, a save the path picked there.
 // A dialog waiting while the page reloads shows on the reloaded page. A
 // taken save's folder goes; an opened file's stays for its application until
 // the next run, which clears it. A page with no dashboard declines, so its
@@ -27,7 +29,7 @@
 // alone: no window manager, the server's own portal, over websockets, the
 // toolbar layout, no save picker.
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -112,7 +114,12 @@ interface Round { mode: string; wayland: boolean; wm: boolean; ui: Record<string
 async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, ui, picker }: Round): Promise<void> {
     const bus = await privateBus();
     const apps: ChildProcess[] = [];
-    const session = { SELKIES_FILE_DIALOGS: 'true', DBUS_SESSION_BUS_ADDRESS: bus.address, ...(wm ? { SELKIES_WM: 'true' } : {}) };
+    const files = realpathSync(mkdtempSync(join(tmpdir(), 'selkies-dialogs-files-')));
+    writeFileSync(join(files, 'in session.txt'), 'session bytes');
+    mkdirSync(join(files, 'sub'));
+    const session = {
+        SELKIES_FILE_DIALOGS: 'true', DBUS_SESSION_BUS_ADDRESS: bus.address, FILE_MANAGER_PATH: files, ...(wm ? { SELKIES_WM: 'true' } : {}),
+    };
     const server = { label: tag, mode, wayland, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, ...ui, ...session } };
     const waitVideo = (page: Page) => (mode === 'webrtc' ? waitWrVideo(page, 90) : waitWsVideo(page, 60));
     let openedFolder = '';
@@ -184,6 +191,26 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, 
             const cancelled = await within(cancel.answer, 'the portal', 30);
             res.check(`[${tag}] a cancel answers the application cancelled`, cancelled.code === 1 && cancelled.uris.length === 0, cancelled);
 
+            const fromSession = application(bus.address, ['OpenFile', 'session1']);
+            apps.push(fromSession.process);
+            await within(fromSession.asked, 'the application', 15);
+            await (await button(page, 'Session files')).click();
+            await page.getByRole('option', { name: 'in session.txt' }).click();
+            await (await button(page, 'Open')).click();
+            const sessionOpen = await within(fromSession.answer, 'the portal', 30);
+            res.check(`[${tag}] an open from the session's files hands the application that file`,
+                sessionOpen.code === 0 && sessionOpen.uris.length === 1 && pathOf(sessionOpen.uris[0]) === join(files, 'in session.txt'), sessionOpen);
+
+            const intoSession = application(bus.address, ['SaveFile', 'session2', 'kept.txt']);
+            apps.push(intoSession.process);
+            await within(intoSession.asked, 'the application', 15);
+            await (await button(page, 'Session files')).click();
+            await page.getByRole('option', { name: 'sub/' }).click();
+            await (await button(page, 'Save here')).click();
+            const sessionSave = await within(intoSession.answer, 'the portal', 30);
+            res.check(`[${tag}] a save into the session's files gets the path picked there`,
+                sessionSave.code === 0 && sessionSave.uris.length === 1 && pathOf(sessionSave.uris[0]) === join(files, 'sub', 'kept.txt'), sessionSave);
+
             const reload = application(bus.address, ['OpenFile', 'reload1']);
             apps.push(reload.process);
             await within(reload.asked, 'the application', 15);
@@ -216,6 +243,7 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, 
         for (const app of apps) app.kill();
         await host.stop();
         bus.stop();
+        rmSync(files, { recursive: true, force: true });
     }
 }
 

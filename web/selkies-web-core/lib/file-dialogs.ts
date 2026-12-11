@@ -16,9 +16,11 @@
  *   (`fileDialogReady`), so a dialog that arrives while the page loads waits
  *   for it. A page with no prompt to show, such as one without the dashboard,
  *   declines, and a dialog every controlling page declines is cancelled.
- *   A dashboard answers with `fileDialogAnswer`
- *   (`{id, action: 'open', files}`, `{id, action: 'save'}`, or `{id, action:
- *   'cancel'}`). An open's files are uploaded into the dialog's private folder
+ *   A dashboard answers with `fileDialogAnswer` (`{id, action: 'open',
+ *   files}`, `{id, action: 'save'}`, or `{id, action: 'cancel'}`), or names
+ *   session files instead, as the file manager lists them (`session`: the
+ *   paths an open takes, or the folder a save goes in, with its `name`).
+ *   An open's files are uploaded into the dialog's private folder
  *   through the upload path, whose progress the dashboards show as any
  *   upload's, then named to the server, which hands them to the application.
  * - `saved`: the file a save wrote landed whole. Only the page that accepted
@@ -73,6 +75,10 @@ interface Answer {
     action: 'open' | 'save' | 'cancel';
     files?: File[];
     handle?: SaveTarget;
+    /** Session files picked instead: the paths an open takes, or the folder a save goes in. */
+    session?: string[] | string;
+    /** The file name a save into the session takes. */
+    name?: string;
 }
 
 /**
@@ -124,12 +130,16 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
      * application is never left waiting on this page.
      * @param answer The dashboard's answer.
      */
-    async function answer({ id, action, files, handle }: Answer): Promise<void> {
+    async function answer({ id, action, files, handle, session, name }: Answer): Promise<void> {
         const request = asked.get(id);
         if (!request) return;
         asked.delete(id);
         try {
-            if (action === 'open' && request.mode === 'open' && files && files.length > 0) {
+            if (action === 'open' && request.mode === 'open' && Array.isArray(session) && session.length > 0) {
+                await post(id, { action: 'open', session });
+            } else if (action === 'save' && request.mode === 'save' && typeof session === 'string' && name) {
+                await post(id, { action: 'save', session, name });
+            } else if (action === 'open' && request.mode === 'open' && files && files.length > 0) {
                 const picked = request.multiple || request.directory ? files : files.slice(0, 1);
                 for (const file of picked) {
                     await uploader.uploadFileObject(file, pickedPath(file), route(id, 'upload'));
@@ -193,10 +203,15 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
             return;
         }
         if (event.data.type !== 'fileDialogAnswer') return;
-        const { id, action, files, handle } = event.data;
+        const { id, action, files, handle, session, name } = event.data;
         if (typeof id !== 'string' || (action !== 'open' && action !== 'save' && action !== 'cancel')) return;
         const picked = Array.isArray(files) ? files.filter((f): f is File => f instanceof File) : undefined;
-        void answer({ id, action, files: picked, handle: isSaveTarget(handle) ? handle : undefined });
+        const inSession = Array.isArray(session) ? session.filter((p): p is string => typeof p === 'string') : session;
+        void answer({
+            id, action, files: picked, handle: isSaveTarget(handle) ? handle : undefined,
+            session: typeof inSession === 'string' || Array.isArray(inSession) ? inSession : undefined,
+            name: typeof name === 'string' ? name : undefined,
+        });
     });
 
     return {
