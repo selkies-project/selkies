@@ -31,6 +31,7 @@ interface FakeKey {
     key: string;
     ctrlKey: boolean;
     shiftKey?: boolean;
+    keyCode?: number;
     metaKey: boolean;
     altKey: boolean;
     repeat: boolean;
@@ -178,6 +179,7 @@ for (const isChromium of [true, false]) {
         ['Ctrl+V on a Cyrillic layout, by position', 'KeyV', '\u043c', {}, true],
         ['Ctrl+Shift+V', 'KeyV', 'V', { shiftKey: true }, true],
         ['Cmd+V', 'KeyV', 'v', { ctrlKey: false, metaKey: true }, true],
+        ['Ctrl+V an IME holds as Process', 'KeyV', 'Process', { keyCode: 229 }, true],
         ['Ctrl+K on Dvorak, at KeyV', 'KeyV', 'k', {}, false],
         ['Ctrl+B at KeyV', 'KeyV', 'b', {}, false],
     ] as const) {

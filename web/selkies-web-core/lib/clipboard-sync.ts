@@ -1700,17 +1700,18 @@ export function createClipboardGestures({
     const PASTE_MOD_KEYS = ['Control', 'Meta'];
     /**
      * Whether a key event is a paste chord's V, as the input stack picks the
-     * key it sends for a chord: the key the layout gives `v`, wherever it sits
-     * (Dvorak's is at `Period`) and with or without a scan code (a key
-     * injected without one arrives with an empty `code`), or a non-Latin
-     * layout's key in V's place, which the stack sends by position.
+     * key it sends for a chord: by `key` where that is a Latin character, so
+     * V wherever the layout puts it (Dvorak's is at `Period`) and with or
+     * without a scan code (a key injected without one arrives with an empty
+     * `code`); by position otherwise, as for a non-Latin layout's key or one
+     * an IME holds as `Process`.
      * @param ev
      * @returns
      */
     function isPasteV(ev: KeyboardEvent): boolean {
         const key = ev.key || '';
-        if (key === 'v' || key === 'V') return true;
-        return ev.code === 'KeyV' && [...key].length === 1 && key.codePointAt(0)! > 0x7f;
+        if (key.length === 1 && key.charCodeAt(0) <= 0x7f) return key === 'v' || key === 'V';
+        return ev.code === 'KeyV';
     }
     /**
      * Capture-phase key listener implementing the paste-ordering hold.
