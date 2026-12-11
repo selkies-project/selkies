@@ -1008,13 +1008,14 @@ async function gatesBlock(host: Host, dashboard: string): Promise<Checks> {
 async function hidpiDefaultBlock(host: Host, dashboard: string, mode = 'websockets'): Promise<Checks> {
     const res = new Checks(`hidpi-${dashboard}-${mode}`);
     const url = await dashboardServer(host, `hidpi-${dashboard}-${mode}`, dashboard, mode, { SELKIES_MANUAL_WIDTH: '1280', SELKIES_MANUAL_HEIGHT: '800' });
-    // The core persists every useCssScaling it applies, so the stored value
-    // is what the session is running; the built-in default is the opposite,
-    // so a stored "true" can only come from the configuration being honored.
+    // The core persists every useCssScaling it applies, under the screen's
+    // key (useCssScaling@<screen>), so the stored value is what the session is
+    // running; the built-in default is the opposite, so a stored "true" can
+    // only come from the configuration being honored.
     const applied = `(() => {
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k.endsWith('useCssScaling')) return localStorage.getItem(k);
+        if (/_useCssScaling(@[0-9]+x[0-9]+)?$/.test(k)) return localStorage.getItem(k);
       }
       return null;
     })()`;
