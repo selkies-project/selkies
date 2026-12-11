@@ -205,11 +205,16 @@ async function round(host: Host, res: Checks, tag: string, { mode, wayland, wm, 
             apps.push(intoSession.process);
             await within(intoSession.asked, 'the application', 15);
             await (await button(page, 'Session files')).click();
+            await page.getByRole('option', { name: 'in session.txt' }).click();
+            const replace = await button(page, 'Replace');
+            res.check(`[${tag}] a name already there asks to replace it`,
+                await replace.isVisible() && await page.getByText('in session.txt is already here').isVisible(), '');
             await page.getByRole('option', { name: 'sub/' }).click();
             await (await button(page, 'Save here')).click();
             const sessionSave = await within(intoSession.answer, 'the portal', 30);
             res.check(`[${tag}] a save into the session's files gets the path picked there`,
-                sessionSave.code === 0 && sessionSave.uris.length === 1 && pathOf(sessionSave.uris[0]) === join(files, 'sub', 'kept.txt'), sessionSave);
+                sessionSave.code === 0 && sessionSave.uris.length === 1 && pathOf(sessionSave.uris[0]) === join(files, 'sub', 'in session.txt'),
+                sessionSave);
 
             const reload = application(bus.address, ['OpenFile', 'reload1']);
             apps.push(reload.process);

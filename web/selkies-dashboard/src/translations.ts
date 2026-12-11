@@ -336,6 +336,8 @@ const en: Dictionary = {
         saveHere: "Save here",
         fileName: "File name",
         empty: "This folder is empty.",
+        replace: "Replace",
+        replaceWarning: "{name} is already here. Saving replaces it.",
     },
     files: {
         subtitle: "Download and manage files",
@@ -786,6 +788,8 @@ const es: Dictionary = {
         saveHere: "Guardar aquí",
         fileName: "Nombre del archivo",
         empty: "Esta carpeta está vacía.",
+        replace: "Reemplazar",
+        replaceWarning: "{name} ya existe aquí. Guardar lo reemplaza.",
     },
     files: {
         subtitle: "Descarga y administra archivos",
@@ -1236,6 +1240,8 @@ const zh_cn: Dictionary = {
         saveHere: "保存到此处",
         fileName: "文件名",
         empty: "此文件夹为空。",
+        replace: "替换",
+        replaceWarning: "此处已有 {name}。保存将替换它。",
     },
     files: {
         subtitle: "下载和管理文件",
@@ -1686,6 +1692,8 @@ const zh_tw: Dictionary = {
         saveHere: "儲存到這裡",
         fileName: "檔案名稱",
         empty: "此資料夾是空的。",
+        replace: "取代",
+        replaceWarning: "這裡已有 {name}。儲存會取代它。",
     },
     files: {
         subtitle: "下載和管理檔案",
@@ -2136,6 +2144,8 @@ const hi: Dictionary = {
         saveHere: "यहाँ सहेजें",
         fileName: "फ़ाइल का नाम",
         empty: "यह फ़ोल्डर खाली है।",
+        replace: "बदलें",
+        replaceWarning: "{name} यहाँ पहले से है। सहेजने पर यह बदल जाएगी।",
     },
     files: {
         subtitle: "फ़ाइलें डाउनलोड और प्रबंधित करें",
@@ -2586,6 +2596,8 @@ const pt: Dictionary = {
         saveHere: "Salvar aqui",
         fileName: "Nome do arquivo",
         empty: "Esta pasta está vazia.",
+        replace: "Substituir",
+        replaceWarning: "{name} já existe aqui. Salvar o substitui.",
     },
     files: {
         subtitle: "Baixe e gerencie arquivos",
@@ -3036,6 +3048,8 @@ const fr: Dictionary = {
         saveHere: "Enregistrer ici",
         fileName: "Nom du fichier",
         empty: "Ce dossier est vide.",
+        replace: "Remplacer",
+        replaceWarning: "{name} existe déjà ici. L'enregistrer le remplace.",
     },
     files: {
         subtitle: "Téléchargez et gérez des fichiers",
@@ -3486,6 +3500,8 @@ const ru: Dictionary = {
         saveHere: "Сохранить здесь",
         fileName: "Имя файла",
         empty: "Эта папка пуста.",
+        replace: "Заменить",
+        replaceWarning: "{name} уже есть здесь. Сохранение заменит его.",
     },
     files: {
         subtitle: "Скачивание файлов и управление ими",
@@ -3936,6 +3952,8 @@ const de: Dictionary = {
         saveHere: "Hier speichern",
         fileName: "Dateiname",
         empty: "Dieser Ordner ist leer.",
+        replace: "Ersetzen",
+        replaceWarning: "{name} ist hier bereits vorhanden. Speichern ersetzt die Datei.",
     },
     files: {
         subtitle: "Dateien herunterladen und verwalten",
@@ -4386,6 +4404,8 @@ const tr: Dictionary = {
         saveHere: "Buraya kaydet",
         fileName: "Dosya adı",
         empty: "Bu klasör boş.",
+        replace: "Değiştir",
+        replaceWarning: "{name} burada zaten var. Kaydetmek onun yerine geçer.",
     },
     files: {
         subtitle: "Dosyaları indirin ve yönetin",
@@ -4836,6 +4856,8 @@ const it: Dictionary = {
         saveHere: "Salva qui",
         fileName: "Nome del file",
         empty: "Questa cartella è vuota.",
+        replace: "Sostituisci",
+        replaceWarning: "{name} è già qui. Salvare lo sostituisce.",
     },
     files: {
         subtitle: "Scarica e gestisci file",
@@ -5286,6 +5308,8 @@ const nl: Dictionary = {
         saveHere: "Hier opslaan",
         fileName: "Bestandsnaam",
         empty: "Deze map is leeg.",
+        replace: "Vervangen",
+        replaceWarning: "{name} staat hier al. Opslaan vervangt het.",
     },
     files: {
         subtitle: "Bestanden downloaden en beheren",
@@ -5736,6 +5760,8 @@ const ar: Dictionary = {
         saveHere: "الحفظ هنا",
         fileName: "اسم الملف",
         empty: "هذا المجلد فارغ.",
+        replace: "استبدال",
+        replaceWarning: "{name} موجود هنا بالفعل. الحفظ يستبدله.",
     },
     files: {
         subtitle: "تنزيل الملفات وإدارتها",
@@ -6186,6 +6212,8 @@ const ko: Dictionary = {
         saveHere: "여기에 저장",
         fileName: "파일 이름",
         empty: "이 폴더는 비어 있습니다.",
+        replace: "바꾸기",
+        replaceWarning: "{name}이(가) 이미 여기에 있습니다. 저장하면 바뀝니다.",
     },
     files: {
         subtitle: "파일 다운로드 및 관리",
@@ -6636,6 +6664,8 @@ const ja: Dictionary = {
         saveHere: "ここに保存",
         fileName: "ファイル名",
         empty: "このフォルダーは空です。",
+        replace: "置き換える",
+        replaceWarning: "{name} は既にここにあります。保存すると置き換わります。",
     },
     files: {
         subtitle: "ファイルのダウンロードと管理",
@@ -7086,6 +7116,8 @@ const vi: Dictionary = {
         saveHere: "Lưu tại đây",
         fileName: "Tên tệp",
         empty: "Thư mục này trống.",
+        replace: "Thay thế",
+        replaceWarning: "{name} đã có ở đây. Lưu sẽ thay thế tệp này.",
     },
     files: {
         subtitle: "Tải xuống và quản lý tệp",
@@ -7536,6 +7568,8 @@ const th: Dictionary = {
         saveHere: "บันทึกที่นี่",
         fileName: "ชื่อไฟล์",
         empty: "โฟลเดอร์นี้ว่างเปล่า",
+        replace: "แทนที่",
+        replaceWarning: "มี {name} อยู่ที่นี่แล้ว การบันทึกจะแทนที่ไฟล์นั้น",
     },
     files: {
         subtitle: "ดาวน์โหลดและจัดการไฟล์",
@@ -7986,6 +8020,8 @@ const fil: Dictionary = {
         saveHere: "I-save dito",
         fileName: "Pangalan ng file",
         empty: "Walang laman ang folder na ito.",
+        replace: "Palitan",
+        replaceWarning: "Mayroon nang {name} dito. Papalitan ito kapag nag-save.",
     },
     files: {
         subtitle: "Mag-download at mag-manage ng mga file",
@@ -8436,6 +8472,8 @@ const da: Dictionary = {
         saveHere: "Gem her",
         fileName: "Filnavn",
         empty: "Denne mappe er tom.",
+        replace: "Erstat",
+        replaceWarning: "{name} findes allerede her. Gem erstatter den.",
     },
     files: {
         subtitle: "Download og administrer filer",

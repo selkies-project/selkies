@@ -53,7 +53,8 @@ interface Reply {
 /**
  * The session's own files, as the file manager lists them, to answer from
  * instead of this computer: an open picks files, or a folder, there; a save
- * picks the folder and the name.
+ * picks the folder and the name, and a name already there takes a Replace
+ * rather than a Save, as the application asks no more once the portal answered.
  */
 function SessionFiles({ request, onAnswer, footer }: {
   request: FileDialogRequest;
@@ -92,12 +93,13 @@ function SessionFiles({ request, onAnswer, footer }: {
   };
   const named = name.trim();
   const ready = pickingFiles ? picked.length > 0 : !saving || (named !== "" && !named.includes("/"));
+  const replacing = saving && !!entries?.some((entry) => !entry.is_dir && entry.name === named);
   const finish = () => {
     if (saving) onAnswer({ action: "save", session: dir, name: named });
     else onAnswer({ action: "open", session: pickingFiles ? picked : [dir || "."] });
   };
   let action = t("fileDialog.open");
-  if (saving) action = t("fileDialog.saveHere");
+  if (saving) action = replacing ? t("fileDialog.replace") : t("fileDialog.saveHere");
   else if (request.directory) action = t("fileDialog.useFolder");
 
   let listing: ReactNode = null;
@@ -129,6 +131,7 @@ function SessionFiles({ request, onAnswer, footer }: {
         {listing}
       </div>
       {saving && <Input aria-label={t("fileDialog.fileName")} value={name} onChange={(e) => setName(e.target.value)} />}
+      {replacing && <p className="text-sm text-destructive">{t("fileDialog.replaceWarning", { name: named })}</p>}
       <DialogFooter>
         {footer}
         <Button disabled={!ready} onClick={finish}>{action}</Button>
