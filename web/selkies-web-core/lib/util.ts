@@ -642,8 +642,7 @@ interface StoredDecodePaceEntry {
  * @returns Stable sub-key for the stream, or null where decode pacing does not apply.
  */
 export function decodePaceStreamKey(stream: DecodePaceStream): string | null {
-  const codec = codecOfEncoder(stream.encoder);
-  if (!codec || codec === 'jpeg') return null;
+  const codec = stream.encoder.replace(/enc$/, '');
   if (!Number.isFinite(stream.width) || !Number.isFinite(stream.height) || stream.width <= 0 || stream.height <= 0) {
     return null;
   }

@@ -15,6 +15,7 @@
  * @module
  */
 
+import vm from 'node:vm';
 import {
   CAP_CEILING, CAP_FLOOR, CAP_SHARE, DecodePace, ENGAGE_S, LIFT_S, LIFT_STEP, REGRET_S,
 } from '../../web/selkies-web-core/lib/decode-pace.ts';
@@ -23,6 +24,7 @@ import {
   DECODE_PACE_TTL_MS, decodePaceStreamKey, forgetDecodePace, recalledDecodePace,
   rememberDecodePace, updateDecodePacePath, type DecodePaceStream,
 } from '../../web/selkies-web-core/lib/util.ts';
+import { CORE, readSource, workerSource } from './core_source.ts';
 import type { StandIn } from './stand_in.ts';
 
 let failed = 0;
@@ -229,10 +231,18 @@ function run(pace: DecodePace, seconds: number, { fps = 60, backlog = 0, drops =
     const uhd10b: DecodePaceStream = { encoder: 'h264enc', width: 3840, height: 2160, fullcolor: false, tenBit: true };
     const jpegStream: DecodePaceStream = { encoder: 'jpeg', width: 3840, height: 2160, fullcolor: false, tenBit: false };
 
-    check('non-video JPEG and zero-size streams have no pace key',
+    check('non-video JPEG, unknown encoders, and zero-size streams have no pace key',
       decodePaceStreamKey(jpegStream) === null
+      && decodePaceStreamKey({ ...uhdH264, encoder: '' }) === null
+      && decodePaceStreamKey({ ...uhdH264, encoder: 'unknown' }) === null
       && decodePaceStreamKey({ ...uhdH264, width: 0 }) === null,
       decodePaceStreamKey(jpegStream));
+    check('every video encoder and normalized codec name maps to its own pace key',
+      decodePaceStreamKey({ ...uhdAv1, encoder: 'av1' }) === 'av1_3840x2160_420_8b'
+      && decodePaceStreamKey({ ...uhdH264, encoder: 'vp9' }) === 'vp9_3840x2160_420_8b'
+      && decodePaceStreamKey({ ...uhdH264, encoder: 'vp8' }) === 'vp8_3840x2160_420_8b'
+      && decodePaceStreamKey({ ...uhdH264, encoder: 'h265' }) === 'h265_3840x2160_420_8b',
+      decodePaceStreamKey({ ...uhdH264, encoder: 'vp9' }));
 
     rememberDecodePace(uhdH264, 38, 'software');
     const hit = recalledDecodePace(uhdH264Norm, 'unknown');
@@ -332,6 +342,153 @@ function run(pace: DecodePace, seconds: number, { fps = 60, backlog = 0, drops =
     if (realNavigator) Object.defineProperty(globalThis, 'navigator', realNavigator);
     else Reflect.deleteProperty(globalThis, 'navigator');
   }
+}
+
+{
+  interface PostedMessage {
+    type?: string;
+    fps?: number | null;
+    w?: number;
+    h?: number;
+  }
+  interface DecodedFrame {
+    format: string;
+    timestamp: number;
+    displayWidth: number;
+    displayHeight: number;
+    close: () => void;
+  }
+  interface WirePort {
+    onmessage: ((event: { data: ArrayBuffer }) => void) | null;
+    postMessage: (msg: unknown) => void;
+  }
+  const paces: Array<number | null> = [];
+  const dims: string[] = [];
+  const ticks: Array<() => void> = [];
+  const scope: Record<string, unknown> = {
+    ArrayBuffer,
+    Uint8Array,
+    VideoDecoder: class {
+      static isConfigSupported(): Promise<{ supported: boolean }> {
+        return Promise.resolve({ supported: false });
+      }
+      state = 'unconfigured';
+      decodeQueueSize = 0;
+      private _output: (frame: DecodedFrame) => void;
+      private _w = 0;
+      private _h = 0;
+      constructor(init: { output: (frame: DecodedFrame) => void }) {
+        this._output = init.output;
+      }
+      configure(cfg: { codedWidth: number; codedHeight: number }): void {
+        this.state = 'configured';
+        this._w = cfg.codedWidth;
+        this._h = cfg.codedHeight;
+      }
+      decode(chunk: { timestamp: number }): void {
+        this._output({
+          format: 'I420',
+          timestamp: chunk.timestamp,
+          displayWidth: this._w,
+          displayHeight: this._h,
+          close: (): void => {},
+        });
+      }
+      reset(): void { this.state = 'unconfigured'; }
+      close(): void { this.state = 'closed'; }
+    },
+    EncodedVideoChunk: class {
+      type: string;
+      timestamp: number;
+      data: BufferSource;
+      constructor(init: { type: string; timestamp: number; data: BufferSource }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = init.data;
+      }
+    },
+    OffscreenCanvas: class {
+      width = 0;
+      height = 0;
+      getContext(): { drawImage: () => void } { return { drawImage: (): void => {} }; }
+    },
+    performance,
+    setInterval: (fn: () => void): number => { ticks.push(fn); return ticks.length; },
+    clearInterval: (): void => {},
+    setTimeout,
+    clearTimeout,
+    console,
+    navigator: { userAgent: '', platform: '' },
+  };
+  const selfObj: {
+    postMessage: (msg: PostedMessage) => void;
+    onmessage: ((event: { data: Record<string, unknown> }) => void) | null;
+  } = {
+    postMessage: (msg: PostedMessage): void => {
+      if (msg && msg.type === 'decodePace' && (typeof msg.fps === 'number' || msg.fps === null)) {
+        paces.push(msg.fps);
+      } else if (msg && msg.type === 'wireDims' && typeof msg.w === 'number' && typeof msg.h === 'number') {
+        dims.push(`${msg.w}x${msg.h}`);
+      }
+    },
+    onmessage: null,
+  };
+  Object.assign(selfObj, scope);
+  scope.self = selfObj;
+  vm.createContext(scope);
+  new vm.Script(workerSource(readSource(CORE), 'VIDEO_WORKER_SRC'), { filename: 'video-worker.js' }).runInContext(scope);
+
+  const wireFrame = (key: boolean, frameId: number, w: number, h: number): ArrayBuffer => {
+    const payload = key
+      ? [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x65]
+      : [0, 0, 0, 1, 0x41];
+    const buf = new ArrayBuffer(12 + payload.length);
+    const view = new Uint8Array(buf);
+    view[0] = 0x04;
+    view[1] = key ? 0x11 : 0x10;
+    view[2] = (frameId >> 8) & 0xff;
+    view[3] = frameId & 0xff;
+    view[6] = (w >> 8) & 0xff;
+    view[7] = w & 0xff;
+    view[8] = (h >> 8) & 0xff;
+    view[9] = h & 0xff;
+    const ref = key ? frameId : frameId - 1;
+    view[10] = (ref >> 8) & 0xff;
+    view[11] = ref & 0xff;
+    view.set(payload, 12);
+    return buf;
+  };
+
+  const port: WirePort = { onmessage: null, postMessage: (): void => {} };
+  selfObj.onmessage?.({
+    data: { type: 'wireIn', port, codecHint: 'avc1.42e01f', software: false, chromium: false, avcc: false, fullRange: false, gen: 1 },
+  });
+  selfObj.onmessage?.({ data: { type: 'decodePaceSeed', fps: 21 } });
+  // Warm takeover frame at the previous session's size, followed by the requested size.
+  let frameId = 1;
+  port.onmessage?.({ data: wireFrame(true, frameId++, 960, 540) });
+  port.onmessage?.({ data: wireFrame(true, frameId++, 1280, 720) });
+  for (let s = 0; s < LIFT_S; s++) {
+    for (let f = 0; f < 21; f++) {
+      port.onmessage?.({ data: wireFrame(false, frameId++, 1280, 720) });
+    }
+    for (const tick of ticks) tick();
+  }
+  const expectedLift = Math.ceil(21 * LIFT_STEP);
+  check('video worker keeps a seeded pace across a takeover size change and lifts after LIFT_S',
+    dims.join(',') === '960x540,1280x720' && paces.length === 1 && paces[0] === expectedLift,
+    `dims=${JSON.stringify(dims)} paces=${JSON.stringify(paces)} want=[${expectedLift}]`);
+
+  paces.length = 0;
+  selfObj.onmessage?.({ data: { type: 'decodePaceReset' } });
+  for (let s = 0; s < LIFT_S; s++) {
+    for (let f = 0; f < 21; f++) {
+      port.onmessage?.({ data: wireFrame(false, frameId++, 1280, 720) });
+    }
+    for (const tick of ticks) tick();
+  }
+  check('video worker drops its pace when the page explicitly resets it',
+    paces.length === 0, `paces=${JSON.stringify(paces)}`);
 }
 
 process.exitCode = failed ? 1 : 0;
