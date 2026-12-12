@@ -198,7 +198,8 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
     }
 
     window.addEventListener('message', (event: MessageEvent) => {
-        if (event.origin !== window.location.origin || !isRecord(event.data)) return;
+        if (event.origin !== window.location.origin) return;
+        if (!isRecord(event.data)) return;
         if (event.data.type === 'fileDialogReady') {
             ready = true;
             for (const request of asked.values()) toDashboards({ type: 'fileDialog', request });

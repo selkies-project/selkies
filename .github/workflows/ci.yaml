@@ -83,7 +83,7 @@ jobs:
         # .pre-commit-config.yaml. The web hook runs in its own job, which is
         # what keeps the slow npm install off this one.
         run: |
-          scripts/ci/retry.sh 5 60 python3 -m pip install "pre-commit==${PRE_COMMIT_VERSION}"
+          scripts/ci/retry.sh 5 60 python3 -m pip install --only-binary :all: "pre-commit==${PRE_COMMIT_VERSION}"
           # ruff's and codespell's hooks are cloned from GitHub, with retries
           scripts/ci/retry.sh 5 60 pre-commit install-hooks
           pre-commit run --all-files --show-diff-on-failure ruff-check
@@ -117,7 +117,7 @@ jobs:
       - name: ESLint and TypeScript
         # Through pre-commit so the hook definition is the single source of truth
         run: |
-          scripts/ci/retry.sh 5 60 python3 -m pip install "pre-commit==${PRE_COMMIT_VERSION}"
+          scripts/ci/retry.sh 5 60 python3 -m pip install --only-binary :all: "pre-commit==${PRE_COMMIT_VERSION}"
           pre-commit run --all-files --show-diff-on-failure web-lint
 
   rust-lint:
@@ -134,7 +134,7 @@ jobs:
       - name: rustfmt, the generated files, and clippy
         # Through pre-commit so the hook definitions are the single source of truth
         run: |
-          scripts/ci/retry.sh 5 60 python3 -m pip install "pre-commit==${PRE_COMMIT_VERSION}"
+          scripts/ci/retry.sh 5 60 python3 -m pip install --only-binary :all: "pre-commit==${PRE_COMMIT_VERSION}"
           pre-commit run --all-files --show-diff-on-failure rustfmt
           pre-commit run --all-files --show-diff-on-failure settings-doc
           pre-commit run --all-files --show-diff-on-failure file-index
