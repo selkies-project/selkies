@@ -115,8 +115,7 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
     let ready = false;
 
     const toDashboards = (message: Record<string, unknown>): void => window.postMessage(message, window.location.origin);
-    const route = (id: string, leaf: string): string =>
-        new URL(`api/file-dialog/${encodeURIComponent(id)}/${leaf}`, window.location.href).href;
+    const route = (id: string, leaf: string): string => `api/file-dialog/${encodeURIComponent(id)}/${leaf}`;
 
     async function post(id: string, body: Record<string, unknown>): Promise<void> {
         const response = await fetch(route(id, 'answer'), {

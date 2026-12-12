@@ -41,7 +41,8 @@ Object.assign(globalThis, {
             return link;
         },
     } satisfies StandIn<Document>,
-    fetch: (url: string, init?: RequestInit): Promise<Response> => {
+    fetch: (path: string, init?: RequestInit): Promise<Response> => {
+        const url = new URL(path, `${ORIGIN}/`).href;
         fetched.push({ url, init });
         return Promise.resolve(new Response(url.endsWith('/file') ? 'saved bytes' : '{"status":"ok"}'));
     },
@@ -144,7 +145,7 @@ const ask = (id: string, fields: Record<string, unknown>): void =>
     dashboard({ id: dialog('a'), action: 'open', files: [picked('one.txt'), picked('two.txt')] });
     await settle();
     check('an open uploads each picked file to the dialog', JSON.stringify(uploads.map((u) => [u.path, u.endpoint]))
-        === JSON.stringify([['one.txt', `${ORIGIN}/api/file-dialog/${dialog('a')}/upload`], ['two.txt', `${ORIGIN}/api/file-dialog/${dialog('a')}/upload`]]), uploads);
+        === JSON.stringify([['one.txt', `api/file-dialog/${dialog('a')}/upload`], ['two.txt', `api/file-dialog/${dialog('a')}/upload`]]), uploads);
     check('then names them', JSON.stringify(answers(dialog('a'))) === '[{"action":"open","paths":["one.txt","two.txt"]}]', answers(dialog('a')));
     dashboard({ id: dialog('a'), action: 'cancel' });
     await settle();
