@@ -53,7 +53,7 @@ const PLATFORMS: Record<string, Platform> = {
     touch: true,
     safari: false,
   },
-  // Samsung Keyboard, which leaves a field on the VirtualKeyboard API's manual policy down
+  // Samsung Keyboard, which on a Galaxy Z Fold leaves a field on the VirtualKeyboard API's manual policy down
   'chrome-samsung': {
     caps: { browserName: 'chrome', 'bstack:options': { deviceName: 'Samsung Galaxy S24', osVersion: '14.0', realMobile: true } },
     touch: true,

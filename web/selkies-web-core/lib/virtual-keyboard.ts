@@ -20,8 +20,8 @@
  * the manual policy and the keyboard asked for outright, which the user's tap
  * allows; with the manual policy the engine no longer hides it on blur, so
  * the field does. Android is left to the focus, which raises its keyboard
- * there, while a manual-policy field stays without one under keyboards such
- * as Samsung Keyboard, whatever `show()` asks.
+ * there, while on some devices (a Galaxy Z Fold with Samsung Keyboard) a
+ * manual-policy field stays without one whatever `show()` asks.
  * @module
  */
 import { elementByTag } from './narrow.ts';
