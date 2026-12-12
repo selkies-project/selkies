@@ -114,7 +114,7 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
     /** Whether the dashboard's prompt listens. */
     let ready = false;
 
-    const toDashboards = (message: Record<string, unknown>): void => window.postMessage(message, window.location.origin);
+    const toDashboards = (body: Record<string, unknown>): void => window.postMessage(body, window.location.origin);
     const route = (id: string, leaf: string): string => `api/file-dialog/${encodeURIComponent(id)}/${leaf}`;
 
     async function post(id: string, body: Record<string, unknown>): Promise<void> {
@@ -197,7 +197,8 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
         }
     }
 
-    window.addEventListener('message', (event: MessageEvent) => {
+    /** Takes the dashboards' readiness and answers, from this page's own origin alone. */
+    const onMessage = (event: MessageEvent): void => {
         if (event.origin !== window.location.origin) return;
         if (!isRecord(event.data)) return;
         if (event.data.type === 'fileDialogReady') {
@@ -215,7 +216,8 @@ export function createFileDialogs({ uploader, canPrompt = () => document.getElem
             session: typeof inSession === 'string' || Array.isArray(inSession) ? inSession : undefined,
             name: typeof name === 'string' ? name : undefined,
         });
-    });
+    };
+    window.addEventListener('message', onMessage);
 
     return {
         receive(message: unknown): void {
