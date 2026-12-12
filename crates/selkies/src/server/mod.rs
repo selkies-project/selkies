@@ -106,9 +106,12 @@ async fn shutdown_signal() -> &'static str {
 /// they look for. Its own screen starts at the size an X11 session's does
 /// ([`crate::commands::session::start_size`]), so an application started before a client
 /// connects meets the same screen on either backend, and `selkies resize` reaches it through
-/// the display control socket ([`crate::display::control`]).
+/// the display control socket ([`crate::display::control`]). Under the built-in window manager or
+/// desktop, whose applications are this compositor's own clients, it starts at the configured
+/// DPI's scale too; a session compositor an image runs is scaled once the service starts
+/// ([`crate::session_screens::SessionScreens::realize_startup_dpi`]).
 fn bring_up_wayland() {
-    let ((width, height), render, auto_gpu, cursor, host, socket) = {
+    let ((width, height), render, auto_gpu, cursor, host, socket, scale) = {
         let s = settings();
         if !s.wayland().on {
             return;
@@ -133,6 +136,11 @@ fn bring_up_wayland() {
             s.cursor_size() as i32,
             host,
             s.wayland_socket(),
+            (s.wm().on || s.desktop().on)
+                .then(|| s.scaling_dpi().trim().parse::<f64>().ok())
+                .flatten()
+                .filter(|dpi| dpi.is_finite() && *dpi != 96.0)
+                .map(|dpi| (dpi / 96.0).max(0.1)),
         )
     };
     let own_screen = host.is_empty();
@@ -143,6 +151,20 @@ fn bring_up_wayland() {
             unsafe { std::env::set_var("WAYLAND_DISPLAY", &shown) };
             info!(target: "server", "Wayland compositor socket: {name}");
             if own_screen {
+                if let Some(scale) = scale
+                    && let Some(compositor) = pixelflux::running_compositor()
+                    && !matches!(
+                        compositor.resize_output(
+                            crate::display::WAYLAND_SCREEN_OUTPUT_ID,
+                            width,
+                            height,
+                            scale
+                        ),
+                        Ok(true)
+                    )
+                {
+                    warn!(target: "server", "Wayland screen not scaled to {scale} before the session starts.");
+                }
                 crate::display::control::serve(&name);
             }
         }

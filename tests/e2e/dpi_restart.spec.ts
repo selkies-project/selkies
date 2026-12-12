@@ -32,6 +32,8 @@ import { sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
+const WL_SOCKET = 'wayland-1';
+
 const FILES = ['.Xresources', '.xsettingsd'] as const;
 
 const xEnv = (display: string): NodeJS.ProcessEnv => ({ DISPLAY: display, PATH: process.env.PATH ?? '' });
@@ -165,7 +167,31 @@ async function runMode(host: Host, res: Checks, browser: Browser, mode: string, 
     await ctx.close();
 }
 
+/**
+ * Under the built-in window manager the applications are on the capture
+ * compositor itself, so an operator-set density is its screen's scale from
+ * the start: an application that maps before any page connects is scaled,
+ * and the first page at that density leaves the scale where it is.
+ */
+async function runWaylandOperator(host: Host, res: Checks, browser: Browser, mode: string, home: string): Promise<void> {
+    await host.stop();
+    const { url, log } = await host.start({ label: `${mode}-wl-operator`, mode, wayland: true, env: { HOME: home, SELKIES_WM: 'true', SELKIES_SCALING_DPI: '192' } });
+    const obs = await host.observe(WL_SOCKET, { WLOBS_DURATION: '120' });
+    try {
+        const scales = async (): Promise<unknown[]> => (await obs.lines()).filter((e) => e.kind === 'output_scale').map((e) => e.factor);
+        res.check(`${mode} on Wayland: an application maps before any page`, await obs.ready(20));
+        res.check(`${mode} on Wayland: an operator-set 192 is its screen's scale before any page`, (await obs.wait('output_scale', 10, { factor: 2 })) !== null, await scales());
+        const ctx = await pageAt(browser, url, mode, 2, log);
+        await sleep(3000);
+        res.check(`${mode} on Wayland: and a 2x page leaves it there`, (await scales()).every((f) => f === 2), await scales());
+        await ctx.close();
+    } finally {
+        await obs.release();
+    }
+}
+
 async function runWayland(host: Host, res: Checks, browser: Browser, mode: string, home: string): Promise<void> {
+    await runWaylandOperator(host, res, browser, mode, home);
     persist(home, 192);
     await host.stop();
     let { url, log } = await host.start({ label: `${mode}-wl-2x`, mode, wayland: true, env: { HOME: home } });

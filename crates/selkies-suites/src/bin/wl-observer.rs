@@ -13,7 +13,8 @@
 //! of a copy of the keymap (removed when it ends), and a tablet tool's `tool_added` (its type),
 //! `tool_proximity_in`, `tool_proximity_out`, `tool_down`, `tool_up`, `tool_motion`,
 //! `tool_pressure` (0 to 65535), `tool_tilt`, `tool_rotation`, `tool_button` and
-//! `tool_removed`, each with the tool's type. `mapped` (its size, and whether the compositor chose it) is printed once the
+//! `tool_removed`, each with the tool's type, and `output_scale` with the integer scale its output
+//! announces. `mapped` (its size, and whether the compositor chose it) is printed once the
 //! surface shows, `done` when it ends.
 //!
 //! - `WLOBS_DURATION` seconds it runs (25), ending early on SIGTERM.
@@ -296,7 +297,20 @@ delegate_noop!(Observer: ignore wl_surface::WlSurface);
 delegate_noop!(Observer: ignore wl_shm::WlShm);
 delegate_noop!(Observer: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Observer: ignore wl_buffer::WlBuffer);
-delegate_noop!(Observer: ignore wl_output::WlOutput);
+impl Dispatch<wl_output::WlOutput, ()> for Observer {
+    fn event(
+        _: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Scale { factor } = event {
+            emit("output_scale", &[("factor", Value::from(factor))]);
+        }
+    }
+}
 delegate_noop!(Observer: ignore zwp_tablet_manager_v2::ZwpTabletManagerV2);
 delegate_noop!(Observer: ignore zwp_tablet_v2::ZwpTabletV2);
 delegate_noop!(Observer: ignore zwp_tablet_pad_v2::ZwpTabletPadV2);
