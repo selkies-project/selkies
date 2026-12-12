@@ -376,11 +376,14 @@ async function keyboard(browser: WebdriverIO.Browser, platform: Platform): Promi
   const shrink = async (target: WebdriverIO.Element): Promise<number> => {
     const height = async (): Promise<number> => Number(await browser.execute(VIEWPORT_HEIGHT));
     const before = await height();
+    const probe = async (): Promise<string> => String(await browser.execute('const a = document.activeElement; return [Math.round(window.visualViewport ? window.visualViewport.height : -1), window.innerHeight, a ? (a.id || a.tagName) : "-"].join("/");'));
+    const trail = [`b ${await probe()}`];
     await tap(browser, platform, target);
-    await pause(KEYBOARD_MS);
+    for (const ms of [250, 500, 1000, 1500, 3000]) { await pause(ms - (ms > 250 ? [250, 500, 1000, 1500][[500, 1000, 1500, 3000].indexOf(ms)] : 0)); trail.push(`${ms} ${await probe()}`); }
     const after = await height();
     await browser.execute('if (document.activeElement) document.activeElement.blur();');
-    await pause(KEYBOARD_MS);
+    for (const ms of [500, 1500]) { await pause(ms === 500 ? 500 : 1000); trail.push(`blur+${ms} ${await probe()}`); }
+    console.log(`DIAG ${trail.join(' | ')}`);
     return Math.round(before - after);
   };
   const button = await browser.$('[data-virtual-keyboard-button]');
