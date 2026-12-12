@@ -129,7 +129,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, streamFillsBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import {
   createFileUploader
 } from './lib/file-upload.ts';
@@ -4347,8 +4347,10 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
 /**
  * Sizes the canvas for the stream's own resolution: the backing buffer at the
  * DPR-scaled size and the CSS box at the stream size, centered in the
- * container, with the overlay input following. The per-row JPEG stripe ids
- * are reset as in applyManualCanvasStyle.
+ * container, with the overlay input following. Where the buffer's alignment
+ * leaves it short of the box, input maps through the box
+ * (`streamResolutionDiverged`). The per-row JPEG stripe ids are reset as in
+ * applyManualCanvasStyle.
  * @param streamWidth
  * @param streamHeight
  */
@@ -4371,6 +4373,8 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
     console.log(`Canvas internal buffer reset to: ${internalBufferWidth}x${internalBufferHeight}`);
     syncWireGeom();
   }
+  window.streamResolutionDiverged =
+    !streamFillsBox(internalBufferWidth, internalBufferHeight, streamWidth, streamHeight, dpr);
 
   const cssWidth = `${streamWidth}px`;
   const cssHeight = `${streamHeight}px`;
@@ -5352,7 +5356,6 @@ const initializeInput = (): void => {
     }
 
     clearAllVncStripeDecoders();
-    window.streamResolutionDiverged = false;
     sendResolutionToServer(evenWidth, evenHeight);
     resetCanvasStyle(evenWidth, evenHeight);
   };
@@ -9288,7 +9291,6 @@ class WorkerWebSocket {
                  clearAllVncStripeDecoders();
                  if (requested) {
                    // This page's own request, which the buffer has not caught up with.
-                   window.streamResolutionDiverged = false;
                    resetCanvasStyle(lastRequestedStreamRes![2], lastRequestedStreamRes![3]);
                  } else {
                    console.log(`Server realized stream resolution ${appliedWidth}x${appliedHeight} (canvas buffer ${canvas.width}x${canvas.height}); reconciling.`);

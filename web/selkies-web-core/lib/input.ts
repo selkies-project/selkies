@@ -4357,10 +4357,11 @@ export class Input {
      * sink is the ws-core canvas (manual resolution or shared mode) or the
      * wr-core `<video>` (manual resolution; each core has its own flag).
      *
-     * `window.streamResolutionDiverged` means the server realized a different
-     * resolution than the window-derived request (mode snapping, a rejected
-     * mode set), so the window-math contract (CSS times dpr equals server
-     * pixels) is broken and coordinates map through the stream box like
+     * `window.streamResolutionDiverged` means the stream is not the size the
+     * window math takes it for: the server realized a different resolution than
+     * the window-derived request (mode snapping, a rejected mode set), or the
+     * request's alignment floored it at a fractional density. CSS times dpr is
+     * then not server pixels, and coordinates map through the stream box like
      * manual mode: the canvas buffer on the WebSocket core, the `<video>`
      * intrinsic size on the WebRTC core.
      *

@@ -1,0 +1,132 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * The pointer lands on the stream pixel shown under it when the stream is
+ * stretched over its box: a request is floored to the encoder's alignment
+ * after the density multiplies it, so at a fractional density (a browser zoom,
+ * a display scaling) the stream is smaller than the box's device pixels. Each
+ * core's own sizing function decides how the shared Input maps, over stand-in
+ * elements.
+ *
+ * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+ * @module
+ */
+import { join } from 'node:path';
+import vm from 'node:vm';
+import { Input } from '../../web/selkies-web-core/lib/input.ts';
+import { streamFillsBox } from '../../web/selkies-web-core/lib/stream-density.ts';
+import { CORE, WEB, declaration, readSource } from './core_source.ts';
+import { type StandIn, bare } from './stand_in.ts';
+
+let failed = 0;
+
+/** Prints one check's line and counts a failure. */
+function check(label: string, ok: boolean, detail: unknown = ''): void {
+    if (!ok) failed++;
+    console.log(`${ok ? 'PASS' : 'FAIL'}  [pointer-mapping] ${label}  ${String(detail)}`);
+}
+
+/** The core function `name`, run over `scope` in place of the module's own variables. */
+function coreFunction(file: string, name: string, scope: Record<string, unknown>): (...args: number[]) => void {
+    const build: unknown = vm.runInThisContext(
+        `(function (${Object.keys(scope).join(', ')}) { return ${declaration(readSource(file), name)}; })`, { filename: file });
+    if (typeof build !== 'function') throw new Error(`${name} is not a function`);
+    const run: unknown = Reflect.apply(build, undefined, Object.values(scope));
+    if (typeof run !== 'function') throw new Error(`${name} is not a function`);
+    return (...args: number[]): void => { Reflect.apply(run, undefined, args); };
+}
+
+/** A page whose stream is drawn over a box at a density. */
+interface Page {
+    transport: 'WebSocket' | 'WebRTC';
+    density: number;
+    alignment: number;
+    css: [width: number, height: number];
+    /** The size the server realized, the request's where absent. */
+    realized?: [width: number, height: number];
+}
+
+/**
+ * Lays the page out through its core and maps positions over it.
+ * @returns The stream's size, whether it maps through the box, and the mapping.
+ */
+function layOut({ transport, density, alignment, css, realized }: Page):
+        { stream: number[]; diverged: unknown; map: (x: number, y: number) => number[] } {
+    const align = (size: number): number => Math.floor(size / alignment) * alignment;
+    const [width, height] = css;
+    const stream = realized ?? [align(width * density), align(height * density)];
+    const rect = { left: 5, top: 6, width, height };
+    const webSocket = transport === 'WebSocket';
+    const sink = {
+        tagName: webSocket ? 'CANVAS' : 'VIDEO',
+        // The canvas starts at another size, so that its core sizes it.
+        width: webSocket ? 0 : stream[0], height: webSocket ? 0 : stream[1],
+        ...(webSocket ? {} : { videoWidth: stream[0], videoHeight: stream[1] }),
+        offsetWidth: width, offsetHeight: height,
+        style: { objectFit: 'fill' }, parentElement: null,
+        getBoundingClientRect: () => rect,
+    };
+    const page = { devicePixelRatio: density, streamResolutionDiverged: undefined } satisfies StandIn<Window>;
+    Object.assign(globalThis, {
+        window: page,
+        document: { getElementById: (id: string) => id === (webSocket ? 'videoCanvas' : 'stream') ? sink : null,
+            pointerLockElement: null } satisfies StandIn<Document>,
+    });
+    const log = console.log;
+    console.log = (): void => {};
+    if (webSocket) {
+        const nothing = (): void => {};
+        coreFunction(CORE, 'resetCanvasStyle', {
+            canvas: sink, lastDrawnJpegStripeFrameId: {}, canvasGeomDirty: false, streamDensity: () => density,
+            alignResolution: align, syncWireGeom: nothing, streamFillsBox,
+            updateCanvasImageRendering: nothing, syncSinkToCanvasStyle: nothing,
+        })(width, height);
+    } else {
+        coreFunction(join(WEB, 'selkies-wr-core.ts'), 'updateStreamDivergence', {
+            videoElement: sink, streamDensity: () => density, streamFillsBox,
+        })();
+    }
+    console.log = log;
+    const input = bare<Input>(Input);
+    Object.assign(input, {
+        element: { getBoundingClientRect: () => rect, offsetWidth: width, offsetHeight: height },
+        isSharedMode: false, useCssScaling: false, _streamDensity: density, cursorDiv: { style: { display: 'none' } },
+    });
+    return {
+        stream: [sink.width, sink.height], diverged: page.streamResolutionDiverged,
+        map: (x, y) => {
+            input._calculateTouchCoordinates({ clientX: rect.left + x, clientY: rect.top + y });
+            return [input.x, input.y];
+        },
+    };
+}
+
+for (const transport of ['WebSocket', 'WebRTC'] as const) {
+    for (const density of [1, 1.100000023841858, 1.25, 1.5, 2]) {
+        for (const alignment of [2, 16]) {
+            const css: [number, number] = [2976, 1952];
+            const { stream, map } = layOut({ transport, density, alignment, css });
+            const off = [[0, 0], [0.25, 0.75], [0.5, 0.5], [1, 1]].map(([u, v]) => {
+                const [x, y] = map(css[0] * u, css[1] * v);
+                return Math.max(Math.abs(x - stream[0] * u), Math.abs(y - stream[1] * v));
+            });
+            check(`${transport} density ${density.toFixed(2)}, ${alignment}-pixel alignment: the pixel under the pointer`,
+                Math.max(...off) <= 0.5, `${stream.join('x')}, off by ${Math.max(...off)}`);
+        }
+    }
+    const exact = layOut({ transport, density: 2, alignment: 16, css: [1920, 1080] });
+    check(`${transport}: a stream that fills its box is not measured on pointer motion`, exact.diverged === false, exact.diverged);
+}
+
+{
+    const { map } = layOut({ transport: 'WebRTC', density: 1, alignment: 2, css: [1920, 1080], realized: [1280, 720] });
+    const at = map(960, 540);
+    check('WebRTC: a resolution the server chose instead maps through the box', at.join() === '640,360', at);
+}
+
+console.log(`\n[pointer-mapping] ${failed ? 'FAILED' : 'OK'}`);
+process.exit(failed ? 1 : 0);

@@ -89,7 +89,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -425,12 +425,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let sessionEverConnected = false;
 	let transportAdvised = false;
 	const ADVICE_FAILED_SESSIONS = 2;
-	/**
-	 * Last stream resolution asked of the server, in physical pixels; compared
-	 * with the track's intrinsic size to detect a realized size that differs
-	 * from the request (snapping, a rejected resize).
-	 */
-	var lastRequestedStreamRes: number[] | null = null;
 	/** Screen Wake Lock sentinel, null while not held. */
 	let wakeLockSentinel: WakeLockSentinel | null = null;
 	let preferredOutputDeviceId: string | null = null;
@@ -1588,6 +1582,21 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	}
 
 	/**
+	 * Publishes `streamResolutionDiverged`: whether the decoded track, whose
+	 * intrinsic size is the resolution the server realized, is off the element's
+	 * CSS box times the density, be it by the request's own alignment or by a
+	 * mode the server chose instead. Input then maps through the video's fitted
+	 * box rather than window math. Nothing changes until a frame is decoded.
+	 */
+	function updateStreamDivergence(): void {
+		if (!videoElement) return;
+		const { videoWidth, videoHeight, offsetWidth, offsetHeight } = videoElement;
+		if (!(videoWidth > 0 && videoHeight > 0 && offsetWidth > 0 && offsetHeight > 0)) return;
+		window.streamResolutionDiverged =
+			!streamFillsBox(videoWidth, videoHeight, offsetWidth, offsetHeight, streamDensity());
+	}
+
+	/**
 	 * Sizes the video element to the window: the buffer hint in physical
 	 * pixels, the on-screen box in CSS pixels (styling it with physical pixels
 	 * overflows the viewport by dpr squared on HiDPI displays), and its
@@ -1617,6 +1626,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		videoElement.style.top = '0px';
 		videoElement.style.left = '0px';
 		videoElement.style.objectFit = 'fill';
+		updateStreamDivergence();
 		updateVideoImageRendering();
 		console.log(`Resized to window resolution: ${logicalWidth}x${logicalHeight} (css ${targetWidth}x${targetHeight})`);
 	}
@@ -1766,7 +1776,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			}
 		}
 		const resString = `${realWidth}x${realHeight}`;
-		lastRequestedStreamRes = [realWidth, realHeight];
 		console.log(`Sending resolution to server: ${resString}, Pixel Ratio Used: ${dpr}, useCssScaling: ${useCssScaling}`);
 		webrtc!.sendDataChannelMessage(`r,${resString}`);
 	}
@@ -3104,13 +3113,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				updateStatusDisplay();
 			});
 			videoElement.addEventListener('resize', (): void => {
-				// The track's intrinsic size is the realized resolution; a divergence from the
-				// request routes input through the video's fitted box instead of window math.
-				const vw = videoElement!.videoWidth, vh = videoElement!.videoHeight;
-				if (vw > 0 && vh > 0 && lastRequestedStreamRes) {
-					window.streamResolutionDiverged =
-						(vw !== lastRequestedStreamRes[0] || vh !== lastRequestedStreamRes[1]);
-				}
+				updateStreamDivergence();
 				if (!isSharedMode) updateVideoImageRendering();
 				// The realized buffer just settled. A resize that did not change the
 				// requested density (a window dragged to a screen of another density)

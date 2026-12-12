@@ -113,6 +113,26 @@ export function capStreamSize(width: number, height: number, cap: number = STREA
   return [Math.floor(width * scale), Math.floor(height * scale)];
 }
 
+/**
+ * Whether a stream drawn over a CSS box shows one stream pixel per CSS pixel
+ * times the density, so that multiplying a position in the box by the density
+ * gives the stream pixel under it.
+ *
+ * A request is floored to the encoder's alignment after that multiplication,
+ * so a fractional density leaves the stream short of its box, by up to 15
+ * pixels at the 16-pixel alignment, and the browser stretches it: a position
+ * then has to map through the box. Half a pixel is allowed, less than the
+ * mapping rounds to; `devicePixelRatio` itself carries an error.
+ * @param width Stream pixels.
+ * @param height
+ * @param cssWidth The box drawing them, in CSS pixels.
+ * @param cssHeight
+ * @param density Stream pixels per CSS pixel the request was built with.
+ */
+export function streamFillsBox(width: number, height: number, cssWidth: number, cssHeight: number, density: number): boolean {
+  return Math.abs(width - cssWidth * density) <= 0.5 && Math.abs(height - cssHeight * density) <= 0.5;
+}
+
 /** The stream box `publishedScale` measures. */
 export interface PublishedBox {
   stream: number[] | null;
