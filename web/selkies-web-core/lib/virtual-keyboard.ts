@@ -19,7 +19,9 @@
  * cover on). Where the engine has the VirtualKeyboard API the field is set to
  * the manual policy and the keyboard asked for outright, which the user's tap
  * allows; with the manual policy the engine no longer hides it on blur, so
- * the field does.
+ * the field does. Android is left to the focus, which raises its keyboard
+ * there, while a manual-policy field stays without one under keyboards such
+ * as Samsung Keyboard, whatever `show()` asks.
  * @module
  */
 import { elementByTag } from './narrow.ts';
@@ -61,7 +63,7 @@ export function showVirtualKeyboard(overlay: Element | null): boolean {
   if (!field) return false;
   const vk: { show?: () => void; hide?: () => void } | undefined =
     typeof navigator !== 'undefined' ? (navigator as Navigator & { virtualKeyboard?: { show?: () => void; hide?: () => void } }).virtualKeyboard : undefined;
-  const manual: boolean = !!vk && typeof vk.show === 'function';
+  const manual: boolean = !!vk && typeof vk.show === 'function' && !/Android/i.test(navigator.userAgent);
   field.removeAttribute('aria-hidden');
   field.value = '';
   if (manual && vk) field.setAttribute('virtualkeyboardpolicy', 'manual');
