@@ -90,9 +90,9 @@ pub use monitors::{
     clear_selkies_monitors, follow_display_moves, replace_selkies_monitors, window_snapshot,
 };
 pub use resize::{
-    ResolutionInfo, apply_extended_layout, apply_output_layout, ensure_mode, get_new_res,
-    grow_framebuffer, has_pluggable_outputs, read_realized_root, refresh_output_mode,
-    resize_display, retire_displays,
+    ResolutionInfo, apply_extended_layout, apply_output_layout, get_new_res, grow_framebuffer,
+    has_pluggable_outputs, read_realized_root, refresh_output_mode, resize_display,
+    retire_displays,
 };
 pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
 

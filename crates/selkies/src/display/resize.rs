@@ -84,23 +84,6 @@ pub async fn get_new_res(res_str: &str) -> ResolutionInfo {
     }
 }
 
-/// Ensure a `res_str` mode is attached to the connected output, at the refresh
-/// `target_refresh` makes of `refresh` (the stream's frame rate). False leaves the caller
-/// to its subprocess fallback.
-pub async fn ensure_mode(res_str: &str, refresh: Option<f64>) -> bool {
-    let Some((w, h)) = parse_wh(res_str) else {
-        info!(target: "display", "Native RandR ensure-mode for '{res_str}' failed (invalid resolution).");
-        return false;
-    };
-    match on_x11(move |x| x.ensure_mode(w, h, refresh)).await {
-        Ok(()) => true,
-        Err(e) => {
-            info!(target: "display", "Native RandR ensure-mode for '{res_str}' failed ({e}).");
-            false
-        }
-    }
-}
-
 /// Keep every connected output at the refresh `target_refresh` makes of `refresh`, the
 /// stream's new frame rate, where the rate changes without a resize. Each output keeps its
 /// geometry and position and takes a mode of the same size at the new refresh, so the
