@@ -87,25 +87,30 @@ fn start_framerate(settings: &Settings) -> Option<u32> {
     (rate >= 1.0).then(|| rate.round() as u32)
 }
 
-/// Keep glibc's mmap threshold at 128 KiB for the streaming server.
+/// Fix glibc's mmap threshold at 1 MiB and its trim threshold at 2 MiB for the streaming server.
 ///
-/// Freeing large video buffers can raise the threshold, leaving later buffers on
-/// the heap after disconnect. glibc can still reuse free blocks at a fixed threshold.
+/// Left dynamic, freeing a large video buffer raises both, and later buffers stay on the heap
+/// after disconnect. Per-frame buffers under 1 MiB stay on the heap, and the 2 MiB trim threshold
+/// keeps its top from being returned and faulted back in every frame.
 /// Leave explicit threshold assignments, even empty or malformed ones, to glibc.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn configure_video_allocations() {
     let tunables = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
-    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some()
-        || tunables
-            .as_encoded_bytes()
-            .split(|&byte| byte == b':')
-            .any(|entry| entry.starts_with(b"glibc.malloc.mmap_threshold="))
-    {
-        return;
-    }
-    // SAFETY: called during single-threaded startup, before the runtime starts any workers.
-    if unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) } == 0 {
-        warn!(target: "main", "glibc rejected the 128 KiB mmap threshold");
+    for (name, param, bytes) in [
+        ("mmap", libc::M_MMAP_THRESHOLD, 1 << 20),
+        ("trim", libc::M_TRIM_THRESHOLD, 2 << 20),
+    ] {
+        let tunable = format!("glibc.malloc.{name}_threshold=");
+        let explicit = std::env::var_os(format!("MALLOC_{}_THRESHOLD_", name.to_uppercase()))
+            .is_some()
+            || tunables
+                .as_encoded_bytes()
+                .split(|&byte| byte == b':')
+                .any(|entry| entry.starts_with(tunable.as_bytes()));
+        // SAFETY: called during single-threaded startup, before the runtime starts any workers.
+        if !explicit && unsafe { libc::mallopt(param, bytes) } == 0 {
+            warn!(target: "main", "glibc rejected the {bytes}-byte {name} threshold");
+        }
     }
 }
 
