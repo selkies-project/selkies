@@ -575,6 +575,8 @@ for (const [engineName, steps] of Object.entries(DEAD_KEY)) {
 // modifier is up, and a key held across a modifier tap (crouch on Control,
 // walk on W) has to stay held: the autorepeat a held key keeps giving tells
 // them apart, timed here as an OS with a 120 ms delay and a 30 ms interval.
+// Before the session has shown any, an Alt chord's key goes at once, where
+// held letters autorepeat.
 
 /** One timed step: a press, an autorepeat or a release of a key typing `char`, then a wait in ms. */
 type Timed = [action: 'down' | 'repeat' | 'up', code: string, char: string, ms: number];
@@ -593,13 +595,13 @@ const repeats = (code: string, char: string, n: number): Timed[] =>
     Array.from({ length: n }, (): Timed => ['repeat', code, char, REPEAT_INTERVAL_MS]);
 
 /**
- * Drives timed steps through the real handlers on a Linux Chrome and returns
- * the wire 400 ms after the last, well past any key's autorepeat. The keys
- * `opts.constructed` names are pressed by events the page constructed, as
- * the dashboards' soft keys are.
+ * Drives timed steps through the real handlers on a Linux Chrome, or
+ * `opts.engine`, and returns the wire 400 ms after the last, well past any
+ * key's autorepeat. The keys `opts.constructed` names are pressed by events
+ * the page constructed, as the dashboards' soft keys are.
  */
-async function timedWire(steps: Timed[], opts: { gaming?: boolean; constructed?: string[] } = {}): Promise<string[]> {
-    setPlatform(ENGINES['blink-pc']);
+async function timedWire(steps: Timed[], opts: { gaming?: boolean; constructed?: string[]; engine?: string } = {}): Promise<string[]> {
+    setPlatform(ENGINES[opts.engine ?? 'blink-pc']);
     const input = makeInput();
     input.gamingMode = !!opts.gaming;
     const down = new Set<string>();
@@ -632,6 +634,18 @@ check('Alt+S with its S keyup lost lets S go once its autorepeat is overdue',
 sent = await timedWire([...WARM, ['down', 'AltLeft', 'Alt', 0], ['down', 'KeyS', 's', 20], ['up', 'AltLeft', 'Alt', 0]],
                        { gaming: true });
 check('in gaming mode S stays held', !sent.includes(`ku,${KS.s}`), sent.join(' '));
+const COLD_ALT_S: Timed[] = [['down', 'AltLeft', 'Alt', 0], ['down', 'KeyS', 's', 20], ['up', 'AltLeft', 'Alt', 0]];
+sent = await timedWire(COLD_ALT_S);
+check('with no autorepeat seen, Alt+S with its S keyup lost lets S go at once',
+      count(sent, `kd,${KS.s}`) === 1 && count(sent, `ku,${KS.s}`) === 1, sent.join(' '));
+// Safari names Option `Meta`, which goes out as Meta_L, a chord modifier held on the Alt code.
+sent = await timedWire([['down', 'AltLeft', 'Meta', 0], ['down', 'KeyS', 's', 20], ['up', 'AltLeft', 'Meta', 0]],
+                       { engine: 'webkit-mac' });
+check('with no autorepeat seen on macOS, whose held letters do not autorepeat, S stays held',
+      !sent.includes(`ku,${KS.s}`), sent.join(' '));
+sent = await timedWire([['down', 'AltLeft', 'Alt', 0], ['down', 'KeyS', 's', REPEAT_DELAY_MS], ...repeats('KeyS', 's', 3),
+                        ['up', 'AltLeft', 'Alt', 0]]);
+check('with no autorepeat seen, S repeating under Alt as Alt goes up stays held', !sent.includes(`ku,${KS.s}`), sent.join(' '));
 sent = await timedWire([['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20], ['up', 'ControlLeft', 'Control', 0]]);
 check('with no autorepeat seen, W held across Control stays held', !sent.includes(`ku,${KS.w}`), sent.join(' '));
 sent = await timedWire([...WARM, ['down', 'ControlLeft', 'Control', 0], ['down', 'KeyW', 'w', 20], ['up', 'ControlLeft', 'Control', 0]],

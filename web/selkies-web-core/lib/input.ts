@@ -32,7 +32,8 @@
  * `kh` heartbeat repeats the held keysyms so the server can release keys whose
  * keyup was lost, and modifiers a trusted event reports up are healed. A
  * shortcut's key whose keyup the OS swallowed is let go once its modifiers
- * are up and the autorepeat a held key would give is overdue. IME
+ * are up and the autorepeat a held key would give is overdue; an Alt chord's
+ * key goes at once while the session has shown no autorepeat of its kind. IME
  * composition streams the preedit as momentary presses diffed per codepoint;
  * a shortcut chord pressed mid-composition is held until the commit lands so
  * it applies after the text. A soft keyboard types into the off-screen assist
@@ -2794,16 +2795,27 @@ export class Input {
      * a key of its kind autorepeating (`WRITING_KEY_CODE`), for a key the
      * page pressed with a constructed event, and for a key another press
      * followed, whose autorepeat that press took over (`_noteKeyPress` ends
-     * the doubt then too). A timer the page ran more than an interval late
-     * waits one interval more for an autorepeat queued behind it.
+     * the doubt then too). Before the session has shown its kind
+     * autorepeating, an Alt chord's key that has not autorepeated goes at once
+     * instead, as in a fresh session typed through an IME: Alt+key is the
+     * chord whose keyup Windows and Linux swallow, while a game holds its keys
+     * across Control and Shift. On macOS and iOS, whose held letters do not
+     * autorepeat, it stays held. A timer the page ran more than an interval
+     * late waits one interval more for an autorepeat queued behind it.
      */
     _doubtChordKey(): void {
         const newest = this._newestKey;
         if (this.gamingMode || !newest || !newest.owners || newest.doubt !== null ||
             !(newest.code in this._keyDownList)) return;
-        if (!(WRITING_KEY_CODE.test(newest.code) ? this._keyRepeat.writing : this._keyRepeat.other)) return;
         for (const owner of newest.owners) {
             if (owner in this._keyDownList) return;
+        }
+        if (!(WRITING_KEY_CODE.test(newest.code) ? this._keyRepeat.writing : this._keyRepeat.other)) {
+            if (newest.repeat === null && (newest.owners.has('AltLeft') || newest.owners.has('AltRight')) && !browser.isMac()) {
+                console.log(`Input: Releasing chord key ${newest.code}: its Alt is up and it never autorepeated.`);
+                this._sendKeyEvent(this._keyDownList[newest.code], newest.code, false);
+            }
+            return;
         }
         const delay = this._keyRepeat.delay ?? KEY_REPEAT_DELAY_FALLBACK_MS;
         const interval = this._keyRepeat.interval ?? delay;
