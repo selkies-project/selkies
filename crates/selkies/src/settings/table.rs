@@ -832,6 +832,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "ui_unfocused_image",
+        kind: Kind::Str,
+        default: "logo",
+        help: "What covers the page while its window is unfocused, for users who turn on \"Hide when unfocused\" in the Screen settings: 'logo' for the Selkies logo on black, 'none' for plain black, or the absolute path to an image shown on black. An image that cannot be read leaves the logo.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "ui_show_logo",
         kind: Kind::Bool,
         default: "True",
@@ -3051,6 +3065,10 @@ impl Settings {
 
     pub fn ui_icon(&self) -> &str {
         self.str_value("ui_icon")
+    }
+
+    pub fn ui_unfocused_image(&self) -> &str {
+        self.str_value("ui_unfocused_image")
     }
 
     pub fn ui_show_logo(&self) -> BoolSetting {

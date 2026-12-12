@@ -32,6 +32,7 @@ import { SettingsProvider } from "@/state/settings-context";
 import { DashboardProvider, useDashboard } from "@/state/dashboard";
 import { useBarPrefs } from "@/layouts/actions";
 import { DesktopColorScheme } from "@/panels/appearance";
+import { HideOnBlur } from "@/panels/hide-on-blur";
 
 /** The layout and what sits beside it, read from the shared state. */
 function Chrome() {
@@ -67,6 +68,7 @@ export default function App({ dashboardRoot }: AppProps) {
   return (
     <ThemeProvider defaultTheme="system" storageKey="theme">
       <DesktopColorScheme />
+      <HideOnBlur />
       <DashboardProvider>
         <SettingsProvider>
           <TooltipProvider>
