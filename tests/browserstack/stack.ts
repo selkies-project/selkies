@@ -6,10 +6,12 @@
 
 // The runner's half of the BrowserStack smoke: the certificate the page is served with, an X
 // display and a server per transport, a window on each display that records the input the
-// server injects, and the BrowserStack Local tunnel the remote browsers reach the servers by.
+// server injects, the BrowserStack Local tunnel the remote browsers reach the servers by, and a
+// public one for a device that trusts no certificate of the run's own.
 
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -56,6 +58,8 @@ export interface Server {
   display: string;
   log: string;
   proc: ChildProcess;
+  // The run's controller token, which the page takes from its URL's fragment
+  token: string;
 }
 
 // Over the run's own certificate, which names the loopback address
@@ -70,13 +74,17 @@ function answers(port: number, ca: string): Promise<boolean> {
 }
 
 // A server from a clean environment, as the e2e tier starts one, so nothing the shell running
-// the smoke sets reconfigures it
+// the smoke sets reconfigures it, in secure mode with a controller token of the run's own, which
+// is all a public tunnel to it lets in
 export async function server(binary: string, mode: string, port: number, displayName: string,
   tls: { cert: string; key: string }, dir: string, logDir: string): Promise<Server> {
   const home = join(dir, `home-${mode}`);
   const runtime = join(dir, `run-${mode}`);
   mkdirSync(home, { recursive: true });
   mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  const token = randomBytes(24).toString('base64url');
+  const tokens = join(dir, `tokens-${mode}.json`);
+  writeFileSync(tokens, JSON.stringify({ [token]: { role: 'controller', slot: 1 } }), { mode: 0o600 });
   const pulse = await pulseServer();
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -87,6 +95,8 @@ export async function server(binary: string, mode: string, port: number, display
     SELKIES_PORT: String(port),
     SELKIES_MODE: mode,
     SELKIES_ENABLE_BASIC_AUTH: 'false',
+    SELKIES_MASTER_TOKEN: randomBytes(24).toString('base64url'),
+    SELKIES_TOKENS_FILE: tokens,
     // The page needs a secure context for WebCodecs
     SELKIES_ENABLE_HTTPS: 'true',
     SELKIES_HTTPS_CERT: tls.cert,
@@ -104,7 +114,7 @@ export async function server(binary: string, mode: string, port: number, display
   const deadline = Date.now() + 75_000;
   while (Date.now() < deadline) {
     if (proc.exitCode !== null) throw new Error(`the ${mode} server exited during startup; see ${log}`);
-    if (await answers(port, ca)) return { mode, port, display: displayName, log, proc };
+    if (await answers(port, ca)) return { mode, port, display: displayName, log, proc, token };
     await new Promise((r) => setTimeout(r, 500));
   }
   proc.kill('SIGTERM');
@@ -211,4 +221,34 @@ export function tunnelStopSync(binary: string, id: string): void {
   } catch {
     // stopped already, or never started
   }
+}
+
+// A public hostname with a certificate from a public CA for a server, through a Cloudflare quick
+// tunnel (no account), and the tunnel's process. Its log goes to `logDir`.
+export async function publicTunnel(binary: string, port: number, logDir: string): Promise<{ url: string; proc: ChildProcess }> {
+  const log = join(logDir, `cloudflared-${port}.log`);
+  const proc = spawn(binary, ['tunnel', '--no-autoupdate', '--url', `https://localhost:${port}`, '--no-tls-verify'],
+    { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  let url: string | undefined;
+  const registered = new Promise<boolean>((resolve) => {
+    createInterface({ input: proc.stderr }).on('line', (line) => {
+      appendFileSync(log, `${line}\n`);
+      url ??= /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(line)?.[0];
+      if (url && /Registered tunnel connection/.test(line)) resolve(true);
+    });
+    proc.once('exit', () => resolve(false));
+    setTimeout(() => resolve(false), 60_000);
+  });
+  if (!(await registered) || !url) {
+    stop(proc);
+    throw new Error(`cloudflared gave no tunnel in 60 s; see ${log}`);
+  }
+  // The new name can take a while to resolve
+  for (const deadline = Date.now() + 90_000; Date.now() < deadline;) {
+    const ok = await fetch(`${url}/api/status`, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok, () => false);
+    if (ok) return { url, proc };
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  stop(proc);
+  throw new Error(`${url} did not answer in 90 s; see ${log}`);
 }

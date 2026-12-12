@@ -3,17 +3,24 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # The web client on real browsers through BrowserStack (tests/browserstack/):
-# Edge on Windows, Safari on macOS and Chrome on an Android phone over
-# WebSockets, Edge and Safari over WebRTC, each streaming from a server on the
-# runner through the BrowserStack Local tunnel and taking a click and a key, or
-# a tap. Daily and on request; the account's credentials are organization
-# secrets, which a fork does not get.
+# Edge on Windows, Safari on macOS, Chrome on Android phones and Safari on an
+# iPhone over WebSockets, Edge and Safari over WebRTC, each streaming from a
+# server on the runner and taking a click and a key, or a tap. The iPhone
+# reaches its server through a public Cloudflare tunnel, which takes only the
+# run's token, and the rest through the BrowserStack Local tunnel. Daily and on
+# request; the account's credentials are organization secrets, which a fork
+# does not get.
 name: BrowserStack
 
 on:
   schedule:
     - cron: "53 5 * * *"
   workflow_dispatch:
+    inputs:
+      cases:
+        description: "Cases to run, as transport:browser (websockets:safari-ios,...); empty runs all"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -99,11 +106,24 @@ jobs:
           sha256sum "${RUNNER_TEMP}/BrowserStackLocal.zip"
           unzip -q -o "${RUNNER_TEMP}/BrowserStackLocal.zip" -d "${RUNNER_TEMP}/browserstack-local"
           "${RUNNER_TEMP}/browserstack-local/BrowserStackLocal" --version
+      # A quick tunnel gives the iOS case's server a public name with a certificate iOS trusts
+      - name: Fetch cloudflared
+        env:
+          CLOUDFLARED_VERSION: "2026.12.0"
+          CLOUDFLARED_SHA256: 55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
+        run: |
+          scripts/ci/retry.sh 5 60 curl --proto '=https' -fsSL -o "${RUNNER_TEMP}/cloudflared" \
+            "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
+          echo "${CLOUDFLARED_SHA256}  ${RUNNER_TEMP}/cloudflared" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/cloudflared"
+          "${RUNNER_TEMP}/cloudflared" --version
       - name: Run the smoke
         env:
           BROWSERSTACK_USERNAME: ${{ secrets.BROWSERSTACK_USERNAME }}
           BROWSERSTACK_ACCESS_KEY: ${{ secrets.BROWSERSTACK_ACCESS_KEY }}
           BROWSERSTACK_LOCAL: ${{ runner.temp }}/browserstack-local/BrowserStackLocal
+          BROWSERSTACK_CASES: ${{ inputs.cases }}
+          CLOUDFLARED: ${{ runner.temp }}/cloudflared
           BROWSERSTACK_OUT: browserstack-out
         run: node tests/browserstack/smoke.ts
       # The report, the screenshots and the server logs; the tunnel's key file
