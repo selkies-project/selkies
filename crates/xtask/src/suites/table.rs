@@ -138,6 +138,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/per_display_settings_audit.ts", "unit", 120),
     suite("tools/stream_density_audit.ts", "unit", 120),
     suite("tools/pointer_mapping_audit.ts", "unit", 120),
+    suite("tools/resumed_frame_audit.ts", "unit", 120),
     suite("tools/screen_scaling_audit.ts", "unit", 120),
     suite("tools/slider_stops_audit.ts", "unit", 120),
     suite("tools/display_refresh_audit.ts", "unit", 120),
