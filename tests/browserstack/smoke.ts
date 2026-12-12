@@ -388,7 +388,10 @@ async function keyboard(browser: WebdriverIO.Browser, platform: Platform): Promi
   };
   const button = await browser.$('[data-virtual-keyboard-button]');
   if (!(await button.isExisting())) return 'no keyboard button';
+  console.log(`DIAG rect ${JSON.stringify(await browser.execute('const r = document.querySelector("[data-virtual-keyboard-button]").getBoundingClientRect(); return [r.left, r.top, r.width, r.height, window.innerWidth, window.innerHeight];'))}`);
+  await browser.execute('window.__smokeInput = window.__smokeInput || {}; window.__smokeInput.touchstart = 0; window.__smokeInput.target = "";');
   const shown = await shrink(button);
+  console.log(`DIAG after ${String(await browser.execute(INPUT_COUNTS))}`);
   await browser.execute(MANUAL_KEYBOARD);
   const manual = await shrink(await browser.$('#smoke-manual-keyboard'));
   return `${shown >= KEYBOARD_PX ? 'raised' : 'not raised'} by the button (viewport ${-shown} px); `
