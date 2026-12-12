@@ -399,7 +399,25 @@ function makeInput(platform: string, on: boolean, userAgent?: string): { input: 
         JSON.stringify(sent));
 }
 
-// 15. Conditional settings spec ladder and propagation.
+// 15. A key at keyCode 229 under a Command that already stands for Control goes out with
+// Control alone, as any other Command chord does.
+{
+    const { input, sent } = makeInput('MacIntel', false);
+    const steps: [boolean, KeyDesc][] = [
+        [true, { key: 'Meta', code: 'MetaLeft', location: 1, meta: true }],
+        [true, { key: 'x', code: 'KeyX', meta: true }], [false, { key: 'x', code: 'KeyX', meta: true }],
+        [true, { key: 'c', code: 'KeyC', keyCode: 229, meta: true }], [false, { key: 'c', code: 'KeyC', meta: true }],
+        [false, { key: 'Meta', code: 'MetaLeft', location: 1 }]];
+    for (const [down, d] of steps) {
+        now += 10;
+        if (down) input._handleKeyDown(keyEvent('keydown', d)); else input._handleKeyUp(keyEvent('keyup', d));
+    }
+    const keys = sent.filter((m) => /^k[du],/.test(m));
+    check('a keyCode 229 key under Command as Control carries no Super',
+        !keys.includes(`kd,${SUPER_L}`) && keys.includes(`kd,${CONTROL_L}`) && keys.includes('kd,99'), keys.join(' '));
+}
+
+// 16. Conditional settings spec ladder and propagation.
 {
     const resolve = (stored: string | null, server: ServerSettingEntry): unknown => resolveSpec(
         MAC_OPTION_AS_ALT_SPEC, { mac_option_as_alt: server }, { macDesktop: true }, () => stored);
