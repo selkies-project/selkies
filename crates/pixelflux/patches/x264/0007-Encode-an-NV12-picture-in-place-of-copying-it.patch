@@ -60,7 +60,7 @@ index 429c33b..586a28c 100644
          int i_max_dpb;  /* Number of frames allocated in the decoded picture buffer */
          int i_max_ref0;
 diff --git a/common/frame.c b/common/frame.c
-index a58d0b7..18c85d5 100644
+index 9b70a7b..ad8e52a 100644
 --- a/common/frame.c
 +++ b/common/frame.c
 @@ -42,6 +42,27 @@ static int align_plane_size( int x, int disalign )
@@ -255,7 +255,7 @@ index a58d0b7..18c85d5 100644
      int planar420 = i_csp == X264_CSP_I420;
      int planar444 = i_csp == X264_CSP_I444;
      if( held < 0 || h->frames.i_input_all_changed > held || !(planar420 || planar444) )
-@@ -492,7 +580,9 @@ int x264_frame_copy_picture( x264_t *h, x264_frame_t *dst, x264_picture_t *src )
+@@ -495,7 +583,9 @@ int x264_frame_copy_picture( x264_t *h, x264_frame_t *dst, x264_picture_t *src )
  
      uint8_t *pix[3];
      int stride[3];

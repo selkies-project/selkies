@@ -1,0 +1,56 @@
+# Codecov: https://docs.codecov.com/docs/codecov-yaml
+# Uploads come from .github/workflows/tests.yaml: Rust coverage (flag rust),
+# the unit and suite results (flags unit, suites), and the web client's bundle
+# statistics from the Vite builds (vite.config.ts in each package).
+
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
+
+# What is neither the product nor measured by its own tests
+ignore:
+  - crates/selkies-suites
+  - crates/xtask
+  - crates/selkies-rtc/vendor
+  - "**/tests/**"
+  - tests
+  - docs
+  - website
+
+flag_management:
+  default_rules:
+    # A run that uploads none of a flag keeps its last coverage
+    carryforward: true
+
+component_management:
+  individual_components:
+    - component_id: server
+      name: Server
+      paths:
+        - crates/selkies/**
+    - component_id: rtc
+      name: WebRTC stack
+      paths:
+        - crates/selkies-rtc/**
+    - component_id: pixelflux
+      name: pixelflux
+      paths:
+        - crates/pixelflux/**
+    - component_id: pcmflux
+      name: pcmflux
+      paths:
+        - crates/pcmflux/**
+    - component_id: tools
+      name: Other crates
+      paths:
+        - crates/selkies-desktop/**
+        - crates/selkies-draw/**
+        - crates/selkies-image-site/**
+        - crates/selkies-turn-rest/**
+        - crates/selkies-wm/**
+        - crates/pelorus/**

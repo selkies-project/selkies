@@ -2105,20 +2105,27 @@ impl WsService {
         });
     }
 
-    /// Tell every controller page a printed document waits in the spool.
-    pub async fn announce_print_document(&self, name: &str, size: u64) {
-        let targets: Vec<Arc<Client>> = {
-            let reg = self.reg.lock();
-            let secondary = reg.secondary_owners();
-            reg.clients
-                .values()
-                .filter(|c| !secondary.contains(&c.id) && !c.is_viewer())
-                .cloned()
-                .collect()
-        };
-        let message =
-            json!({"type": "print_document", "name": name, "size_bytes": size}).to_string();
-        self.tell(&targets, &message).await;
+    /// The primary display's controller pages.
+    pub fn controller_targets(&self) -> Vec<Arc<Client>> {
+        let reg = self.reg.lock();
+        let secondary = reg.secondary_owners();
+        reg.clients
+            .values()
+            .filter(|c| !secondary.contains(&c.id) && !c.is_viewer())
+            .cloned()
+            .collect()
+    }
+
+    /// Tell every controller page `kind` with its `payload` ([`announcement`]); how many were
+    /// told. Returns at once.
+    pub fn announce(&self, kind: &str, payload: Json) -> usize {
+        let targets = self.controller_targets();
+        let told = targets.len();
+        let message = announcement(kind, payload);
+        let service = self.arc();
+        self.runtime
+            .spawn(async move { service.tell(&targets, &message).await });
+        told
     }
 
     /// The pages on this transport for `/api/sessions`, each with the round trip measured now:
@@ -3960,6 +3967,55 @@ impl WsService {
         }
     }
 
+    /// Snapshot of active WebSockets displays (`stream_info`, `stream_stats`, link RTT/hold),
+    /// host resource stats, and session counts for `GET /api/diagnostics`.
+    pub async fn diagnostics(&self) -> Json {
+        let host = self.deps.stats.host_stats();
+        let watches: Vec<(String, Arc<StreamWatch>)> = {
+            let reg = self.reg.lock();
+            reg.watches
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let mut displays = Vec::with_capacity(watches.len());
+        for (display_id, watch) in watches {
+            let info = watch.info();
+            let mut stats = watch.rates();
+            if let Some(link) = self.link(&display_id) {
+                let link = link.lock();
+                stats.insert(
+                    "rtt_ms".into(),
+                    json!((link.smoothed_rtt * 10.0).round() / 10.0),
+                );
+                stats.insert("throttled".into(), json!(!link.backpressure_enabled));
+            }
+            displays.push(json!({
+                "display": display_id,
+                "stream_info": info,
+                "stream_stats": stats,
+            }));
+        }
+        displays.sort_by(|a, b| {
+            a["display"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["display"].as_str().unwrap_or(""))
+        });
+        let clients = self.clients();
+        let roles: Vec<String> = clients
+            .iter()
+            .map(|c| format!("{:?}", c.perms().role))
+            .collect();
+        json!({
+            "transport": "websockets",
+            "host": host,
+            "displays": displays,
+            "sessions_count": roles.len(),
+            "session_roles": roles,
+        })
+    }
+
     /// Start the resource monitor and the audio fan-out with the first connection.
     pub(crate) fn start_singletons(&self) {
         let start_monitor = {
@@ -5494,4 +5550,14 @@ impl crate::http::tokens::ReconcileHook for WsService {
 /// Unix time, re-exported for the handler's session records.
 pub(crate) fn session_time() -> f64 {
     unix_now()
+}
+
+/// The WebSockets text of an announcement: its payload's fields beside a `type` of `kind`.
+pub(crate) fn announcement(kind: &str, payload: Json) -> String {
+    let mut fields = match payload {
+        Json::Object(fields) => fields,
+        _ => Map::new(),
+    };
+    fields.insert("type".to_string(), Json::String(kind.to_string()));
+    Json::Object(fields).to_string()
 }

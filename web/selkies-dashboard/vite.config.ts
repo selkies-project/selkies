@@ -4,11 +4,22 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+import { codecovRollupPlugin } from "@codecov/rollup-plugin"
 import path from "path"
 import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
 import { minify } from "html-minifier-next"
 import { defineConfig, loadEnv, type ConfigEnv, type Plugin } from "vite"
+
+// The build's statistics go to Codecov's bundle analysis where CI hands it the
+// upload token. The plugin is typed for Rollup, whose hooks Vite's bundler runs as they are:
+// its objects are Vite's by shape, which `isPlugin` checks
+const isPlugin = <T extends object>(plugin: T): plugin is T & Plugin => "name" in plugin;
+function bundleAnalysis(bundleName: string): Plugin[] {
+  const uploadToken = process.env.CODECOV_TOKEN;
+  if (!uploadToken) return [];
+  return codecovRollupPlugin({ enableBundleAnalysis: true, bundleName, uploadToken, telemetry: false }).filter(isPlugin);
+}
 
 // The built pages' HTML, minified after every other transform
 function minifyHtml(): Plugin {
@@ -41,7 +52,7 @@ export default ({ mode }: ConfigEnv) => {
   return defineConfig({
     // Relative asset URLs so the dist works when served under a subfolder prefix.
     base: '',
-    plugins: [react(), tailwindcss(), minifyHtml()],
+    plugins: [react(), tailwindcss(), minifyHtml(), ...bundleAnalysis("selkies-dashboard")],
     resolve: {
       alias: {
         "@": path.resolve(import.meta.dirname, "./src"),

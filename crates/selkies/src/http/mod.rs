@@ -291,6 +291,11 @@ pub trait Supervisor: Send + Sync {
     async fn sessions(&self) -> Vec<Json>;
     /// Close one page's connection; false when no such id is connected.
     async fn disconnect_session(&self, id: &str) -> bool;
+    /// Snapshot of the active transport's displays (`stream_info`, `stream_stats`), host
+    /// resource stats, and session summaries for `GET /api/diagnostics`.
+    async fn diagnostics(&self) -> Json {
+        Json::Object(serde_json::Map::new())
+    }
 }
 
 /// The Prometheus registry `/api/metrics` renders: the body and its content type.

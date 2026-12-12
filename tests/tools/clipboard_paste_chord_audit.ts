@@ -30,6 +30,8 @@ interface FakeKey {
     code: string;
     key: string;
     ctrlKey: boolean;
+    shiftKey?: boolean;
+    keyCode?: number;
     metaKey: boolean;
     altKey: boolean;
     repeat: boolean;
@@ -161,6 +163,56 @@ const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 20));
     page.activeElement = null;
     check('a Ctrl+V in a page form field reads nothing and is not held',
           reads.length === 0 && !down.stopped, `reads=${reads.length} stopped=${down.stopped}`);
+    unwire();
+}
+
+// The V is the key the input stack sends as `v`, not the one at V's place on
+// a QWERTY keyboard: a layout that moves it, and a key injected without a
+// scan code, which arrives with no `code`. Outside Chromium it is held for
+// its paste event instead of a read.
+for (const isChromium of [true, false]) {
+    const engine = isChromium ? 'Chromium' : 'elsewhere';
+    for (const [label, code, key, init, chord] of [
+        ['Ctrl+V on QWERTY', 'KeyV', 'v', {}, true],
+        ['Ctrl+V injected without a scan code', '', 'v', {}, true],
+        ['Ctrl+V on Dvorak, V at Period', 'Period', 'v', {}, true],
+        ['Ctrl+V on a Cyrillic layout, by position', 'KeyV', '\u043c', {}, true],
+        ['Ctrl+Shift+V', 'KeyV', 'V', { shiftKey: true }, true],
+        ['Cmd+V', 'KeyV', 'v', { ctrlKey: false, metaKey: true }, true],
+        ['Ctrl+V an IME holds as Process', 'KeyV', 'Process', { keyCode: 229 }, true],
+        ['Ctrl+K on Dvorak, at KeyV', 'KeyV', 'k', {}, false],
+        ['Ctrl+B at KeyV', 'KeyV', 'b', {}, false],
+    ] as const) {
+        const { reads, unwire } = wire({ isChromium });
+        const down = keyEvent('keydown', code, { key, ...init });
+        press(down);
+        const read = isChromium ? reads.length === 1 : reads.length === 0;
+        check(`${engine}: ${label} is ${chord ? '' : 'not '}a paste chord`,
+              chord ? down.stopped && read : !down.stopped && reads.length === 0,
+              `stopped=${down.stopped} reads=${reads.length}`);
+        await new Promise((r) => setTimeout(r, 150));
+        unwire();
+    }
+}
+
+// The chord's modifier keyup waits behind the held V whatever its `code`, as
+// one overtaking the replayed V would leave the session a bare `v`.
+for (const ctrlCode of ['ControlLeft', '']) {
+    const hold = gate();
+    const { unwire } = wire({ hold });
+    const down = keyEvent('keydown', '', { key: 'v' });
+    const upV = keyEvent('keyup', '', { key: 'v' });
+    const upCtrl = keyEvent('keyup', ctrlCode, { key: 'Control', ctrlKey: false });
+    press(down);
+    press(upV);
+    press(upCtrl);
+    check(`a Ctrl keyup with code ${JSON.stringify(ctrlCode)} is held behind the V`, upV.stopped && upCtrl.stopped,
+          `V up stopped=${upV.stopped} Ctrl up stopped=${upCtrl.stopped}`);
+    hold.release();
+    await settle();
+    check(`... and replayed after it (code ${JSON.stringify(ctrlCode)})`,
+          replayed.map((e) => `${e.type}:${e.key}`).join(' ') === 'keydown:v keyup:v keyup:Control',
+          replayed.map((e) => `${e.type}:${e.key}`).join(' '));
     unwire();
 }
 

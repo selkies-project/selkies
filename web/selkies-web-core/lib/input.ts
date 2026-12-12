@@ -2315,6 +2315,20 @@ export class Input {
     static macCtrlClickAsRightClick = false;
 
     /**
+     * Whether the keyboard is taken as keys only: the `keyboard_keys_only`
+     * setting, which the core pushes through `setKeysOnly`. The overlay is the
+     * focused text field the client's input method composes in, and a text
+     * helper of the client desktop that acts on a held key (an input method,
+     * a hold-for-accents popup) takes the key there before the page hears its
+     * repeats, so a letter held to walk does nothing. On, the overlay is
+     * read-only: no helper is offered a key, `keydown` and `keyup` still
+     * reach the page, and a held key repeats into the session. Off by
+     * default, since read-only also ends composition through a client input
+     * method; a soft keyboard types into the assist field either way.
+     */
+    static keysOnly = false;
+
+    /**
      * Set the first time an engine refuses raw movement, so the option costs one
      * refused request per page whatever the setting says.
      */
@@ -5147,6 +5161,43 @@ export class Input {
         console.log(`Input: macOS Control-click sent as ${want ? 'a right click' : 'Control and a left click'}.`);
     }
 
+    /**
+     * Applies the keys-only setting to the overlay at once, so it holds for
+     * the next key without a reattach. Turned on, it abandons a composition
+     * under way in the overlay first (`_abandonOverlayComposition`).
+     * @param enabled
+     */
+    setKeysOnly(enabled: boolean): void {
+        const want = !!enabled;
+        if (Input.keysOnly === want) return;
+        Input.keysOnly = want;
+        console.log(`Input: keyboard taken as ${want ? 'keys only' : 'keys and composed text'}.`);
+        if (want) this._abandonOverlayComposition();
+        this._applyKeysOnly();
+    }
+
+    /**
+     * Ends a composition under way in the overlay as a cancel: the preedit
+     * streamed so far is erased and the state lowered. A field made read-only
+     * mid-composition may never be sent its `compositionend`, and the keys
+     * after it would then be taken for the input method's and dropped. An end
+     * that does arrive finds nothing composing and does nothing. A composition
+     * in the assist field is left alone, that field staying editable.
+     */
+    _abandonOverlayComposition(): void {
+        if (!this.isComposing || this._assistComposing) return;
+        this._updateCompositionText("");
+        this.isComposing = false;
+        this.compositionString = "";
+        this._pendingChord = null;
+        this._clearCompositionHostSoon();
+    }
+
+    /** Makes the overlay read-only while the keyboard is keys only (`keysOnly`), and editable otherwise. */
+    _applyKeysOnly(): void {
+        this.element.toggleAttribute('readonly', Input.keysOnly);
+    }
+
     /** Switches between the CSS cursor and the page-drawn cursor canvas. */
     async setUseBrowserCursors(enabled: boolean): Promise<void> {
         const newMode = !!enabled;
@@ -6069,6 +6120,11 @@ export class Input {
      * Pointer lock change: reports it to the server (`p`,
      * `SET_NATIVE_CURSOR_RENDERING`), resets the relative carry, and swaps the
      * page-drawn cursor for the server-composited one: hidden while locked.
+     * Held keys stay held either way: the page keeps the keyboard across a
+     * lock change and hears every keyup, so a key held through a locked drag
+     * (W while the camera turns) is still down once the lock ends. A key
+     * whose keyup is lost is the heartbeat's to release, and a fullscreen
+     * transition releases its own (`_onFullscreenChange`).
      */
     _pointerLock(): void {
         this._relCarryX = 0;
@@ -6080,7 +6136,6 @@ export class Input {
         } else {
             this.send("p,0");
             this.send("SET_NATIVE_CURSOR_RENDERING,0");
-            this.resetKeyboard();
             this.cursorDiv.style.visibility = 'visible';
         }
     }
@@ -6431,6 +6486,7 @@ export class Input {
         }
         Input._attachedInstance = this;
         this._watchCursorScale();
+        this._applyKeysOnly();
         this._focusCompositionHost();
         this.listeners.push(addListener(this.element, 'resize', this._windowMath, this));
         this.listeners.push(addListener(document, 'pointerlockchange', this._pointerLock, this));

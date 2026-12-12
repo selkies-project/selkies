@@ -8,9 +8,9 @@
 //! active streaming service (websockets or webrtc), so only one owns capture at a time.
 //!
 //! `run` publishes the socket directories the interposers read, waits for the app's ready
-//! file, settles the desktop's density on X11 before any page can compare against it, probes
-//! the encoders this host serves once (off the runtime, since the probe opens the GPU), logs
-//! the one startup line, switches to the configured mode, opens the Computer Use listener
+//! file, settles the desktop's density on X11 before any page can compare against it, starts
+//! the probe of the encoders this host serves beside the compositor, the window manager, and
+//! the listener (`settings::encoder_probe`), logs the one startup line, switches to the configured mode, opens the Computer Use listener
 //! where a bind names one, and serves until SIGTERM, SIGHUP, or Ctrl-C, when the first signal
 //! wins and the teardown runs once.
 
@@ -234,9 +234,7 @@ pub async fn run() -> Result<(), String> {
         }
     }
 
-    tokio::task::spawn_blocking(|| crate::settings::settings_mut().resolve_encoder_backends())
-        .await
-        .map_err(|e| e.to_string())?;
+    crate::settings::encoder_probe::start();
     tokio::task::spawn_blocking(bring_up_wayland)
         .await
         .map_err(|e| e.to_string())?;
@@ -244,6 +242,11 @@ pub async fn run() -> Result<(), String> {
     tokio::task::spawn_blocking(move || crate::wm::start(is_wayland))
         .await
         .map_err(|e| e.to_string())?;
+    if !settings().wm().on && !settings().desktop().on {
+        tokio::task::spawn_blocking(files::dialogs::serve_alone)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     let cfg = HttpConfig::from_settings(&settings());
     http::audit::install(http::audit::AuditConfig {
@@ -428,6 +431,8 @@ pub async fn run() -> Result<(), String> {
         wayland_output_id: Some(|name: &str| crate::display::wayland_output_id(Some(name))),
     };
     files_state.set_hooks(hooks);
+    files::dialogs::clear_earlier_runs();
+    files::dialogs::attach(&files_state);
     if let Some(audit) = http::audit::current() {
         crate::webcam::demand::install_audit_sink(Arc::new(stack::DemandAudit(audit)));
     }
@@ -463,15 +468,20 @@ pub async fn run() -> Result<(), String> {
         let announce = files_state.clone();
         match files::printing::SpoolWatcher::start(
             spool.clone(),
+            |name| files::printing::document_name(name).is_some(),
             Arc::new(move |name: &str, size: u64| {
                 if let Some(sessions) = announce.hooks().sessions {
-                    sessions.announce_print_document(name, size);
+                    sessions.announce(
+                        "print_document",
+                        serde_json::json!({"name": name, "size_bytes": size}),
+                    );
                 }
             }),
         ) {
             Ok(watcher) => {
                 files_state.set_print_watching(true);
-                let mut queue = files::printing::PrintQueue::new(spool);
+                let mut queue = files::printing::PrintQueue::new(spool)
+                    .with_name(settings().print_queue_name());
                 queue.start().await;
                 print_queue = Some(queue);
                 print_watcher = Some(watcher);

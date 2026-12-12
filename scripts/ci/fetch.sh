@@ -27,7 +27,7 @@ BACKOFF="${FETCH_BACKOFF:-30}"
 attempt=1
 while :; do
     headers="$(mktemp)"
-    if curl -fsSL --retry 3 --retry-max-time 120 --connect-timeout 30 -D "${headers}" -o "${OUT}" "${URL}"; then
+    if curl --proto '=https' -fsSL --retry 3 --retry-max-time 120 --connect-timeout 30 -D "${headers}" -o "${OUT}" "${URL}"; then
         rm -f "${headers}"
         [ -z "${SHA256}" ] && exit 0
         actual="$(sha256sum "${OUT}" | cut -d' ' -f1)"

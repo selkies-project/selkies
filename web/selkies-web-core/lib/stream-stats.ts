@@ -150,14 +150,18 @@ export class DecodeCapability {
   /**
    * @param configuration What `decodingInfo` is asked.
    * @param key The configuration the answer is kept for.
+   * @param [onResolve] Called once when the engine answers for this key.
    */
-  ask(configuration: MediaDecodingConfiguration, key: string): void {
+  ask(configuration: MediaDecodingConfiguration, key: string, onResolve?: () => void): void {
     if (key === this.key) return;
     this.key = key;
     this.efficient = null;
     if (!navigator.mediaCapabilities || !navigator.mediaCapabilities.decodingInfo) return;
     navigator.mediaCapabilities.decodingInfo(configuration).then((info: MediaCapabilitiesDecodingInfo) => {
-      if (this.key === key) this.efficient = info.supported ? !!info.powerEfficient : null;
+      if (this.key === key) {
+        this.efficient = info.supported ? !!info.powerEfficient : null;
+        if (onResolve) onResolve();
+      }
     }).catch(() => {});
   }
 }

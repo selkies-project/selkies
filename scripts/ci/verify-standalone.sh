@@ -27,7 +27,7 @@ PASSWORD_FILE="${SESSION_HOME}/password"
 # The status of a GET of the entry page; a login where one is given. curl
 # writes 000 itself when nothing answers.
 status() {
-    curl -sk -L --location-trusted --max-time 10 -o /dev/null -w '%{http_code}' "$@" "${URL}" \
+    curl --proto '=https' -sk -L --location-trusted --max-time 10 -o /dev/null -w '%{http_code}' "$@" "${URL}" \
         || true
 }
 

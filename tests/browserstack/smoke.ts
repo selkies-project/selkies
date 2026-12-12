@@ -53,6 +53,12 @@ const PLATFORMS: Record<string, Platform> = {
     touch: true,
     safari: false,
   },
+  // Samsung Keyboard, which on a Galaxy Z Fold leaves a field on the VirtualKeyboard API's manual policy down
+  'chrome-samsung': {
+    caps: { browserName: 'chrome', 'bstack:options': { deviceName: 'Samsung Galaxy S24', osVersion: '14.0', realMobile: true } },
+    touch: true,
+    safari: false,
+  },
 };
 
 // WebRTC runs with the server's default ICE servers and no relay, so a case needs a direct path
@@ -61,6 +67,7 @@ const CASES: { mode: Mode; platform: string }[] = [
   { mode: 'websockets', platform: 'edge-windows' },
   { mode: 'websockets', platform: 'safari-macos' },
   { mode: 'websockets', platform: 'chrome-android' },
+  { mode: 'websockets', platform: 'chrome-samsung' },
   { mode: 'webrtc', platform: 'edge-windows' },
   { mode: 'webrtc', platform: 'safari-macos' },
 ];
@@ -69,6 +76,9 @@ const PORTS: Record<Mode, number> = { websockets: 8443, webrtc: 8444 };
 // From the page load: the WebRTC server waits 5 s for a relay candidate before it answers
 const STREAM_MS = 60_000;
 const INPUT_MS = 8_000;
+// How long an on-screen keyboard takes to come up or go down, and how much of the viewport it takes at least
+const KEYBOARD_MS = 1_500;
+const KEYBOARD_PX = 100;
 // How far from the middle of the screen a press made over the middle of the page may land
 const CENTER_SLACK = 0.05;
 // The client's long press (LONG_PRESS_MS in web/selkies-web-core/lib/input.ts): a lift its page
@@ -93,6 +103,22 @@ return { status: (document.querySelector('#status') || {}).textContent || null,
   playButton: b ? b.className || 'shown' : 'none', muted: v ? v.muted : null,
   tracks: v && v.srcObject ? v.srcObject.getTracks().map((t) => t.kind + ':' + t.readyState).join(' ') : null,
   play: window.__smokePlay || null };`;
+
+const VIEWPORT_HEIGHT = 'return window.visualViewport ? window.visualViewport.height : window.innerHeight;';
+
+// A button over the stream whose tap gives a hidden field the VirtualKeyboard API's manual policy,
+// focuses it and asks for the keyboard
+const MANUAL_KEYBOARD = `const field = document.createElement('input');
+field.type = 'search';
+field.style.cssText = 'position:absolute;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0';
+field.setAttribute('virtualkeyboardpolicy', 'manual');
+const button = document.createElement('button');
+button.id = 'smoke-manual-keyboard';
+button.textContent = 'Keyboard';
+button.style.cssText = 'position:fixed;left:16px;top:16px;width:120px;height:56px;z-index:9999';
+button.addEventListener('click', () => { field.focus({ preventScroll: true }); navigator.virtualKeyboard?.show(); });
+field.addEventListener('blur', () => navigator.virtualKeyboard?.hide());
+document.body.append(field, button);`;
 
 // Counts of the events the page gets while the case presses, so a press that reaches the page
 // but not the display reads apart from one the driver never made
@@ -152,6 +178,7 @@ interface Result {
   ok: boolean;
   stream: string;
   input: string;
+  keyboard: string;
   note: string;
 }
 
@@ -183,7 +210,7 @@ function centered(e: stack.XEvent, size: [number, number]): boolean {
 async function runCase(mode: Mode, name: string, server: stack.Server, watcher: stack.XWatcher,
   ctx: { user: string; key: string; id: string; out: string; build: string }): Promise<Result> {
   const platform = PLATFORMS[name];
-  const result: Result = { mode, platform: name, ok: false, stream: '-', input: '-', note: '' };
+  const result: Result = { mode, platform: name, ok: false, stream: '-', input: '-', keyboard: '-', note: '' };
   const logFrom = stack.logSize(server.log);
   const caps: WebdriverIO.Capabilities = {
     ...platform.caps,
@@ -281,6 +308,9 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
         return result;
       }
       result.input += '; key q';
+    } else {
+      result.keyboard = await keyboard(browser);
+      if (!result.keyboard.startsWith('raised')) return result;
     }
     result.ok = true;
     return result;
@@ -297,9 +327,38 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
   }
 }
 
+/**
+ * Taps the dashboard's keyboard button and reads whether the on-screen keyboard came up, as the
+ * visible viewport shrinking under it. The sequence of the VirtualKeyboard API's manual policy,
+ * focus and `show()` is then tapped on a field of its own, for the engines where the button
+ * leaves it out.
+ * @param browser The case's session.
+ * @returns What came up.
+ */
+async function keyboard(browser: WebdriverIO.Browser): Promise<string> {
+  const shrink = async (target: WebdriverIO.Element): Promise<number> => {
+    const height = async (): Promise<number> => Number(await browser.execute(VIEWPORT_HEIGHT));
+    const before = await height();
+    await browser.action('pointer', { parameters: { pointerType: 'touch' } })
+      .move({ origin: target }).down().pause(60).up().perform();
+    await pause(KEYBOARD_MS);
+    const after = await height();
+    await browser.execute('if (document.activeElement) document.activeElement.blur();');
+    await pause(KEYBOARD_MS);
+    return Math.round(before - after);
+  };
+  const button = await browser.$('[data-virtual-keyboard-button]');
+  if (!(await button.isExisting())) return 'no keyboard button';
+  const shown = await shrink(button);
+  await browser.execute(MANUAL_KEYBOARD);
+  const manual = await shrink(await browser.$('#smoke-manual-keyboard'));
+  return `${shown >= KEYBOARD_PX ? 'raised' : 'not raised'} by the button (viewport ${-shown} px); `
+    + `the manual policy and show() ${manual >= KEYBOARD_PX ? 'raise it' : 'do not'} (${-manual} px)`;
+}
+
 function report(results: Result[], out: string): void {
-  const rows = results.map((r) => `| ${r.mode} | ${r.platform} | ${r.ok ? 'pass' : 'FAIL'} | ${r.stream} | ${r.input} | ${r.note} |`);
-  const table = ['| Transport | Browser | Result | Stream | Input | Note |', '| --- | --- | --- | --- | --- | --- |', ...rows].join('\n');
+  const rows = results.map((r) => `| ${r.mode} | ${r.platform} | ${r.ok ? 'pass' : 'FAIL'} | ${r.stream} | ${r.input} | ${r.keyboard} | ${r.note} |`);
+  const table = ['| Transport | Browser | Result | Stream | Input | Keyboard | Note |', '| --- | --- | --- | --- | --- | --- | --- |', ...rows].join('\n');
   console.log(table);
   writeFileSync(join(out, 'report.json'), JSON.stringify(results, null, 1));
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## BrowserStack\n\n${table}\n`);

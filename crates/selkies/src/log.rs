@@ -28,11 +28,146 @@
 //! smithay's warnings and errors are logged as DEBUG instead: they report what the session's
 //! applications send the compositor, which an operator cannot act on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+/// Maximum number of recent log lines retained in memory for session diagnostics.
+const RECENT_LOG_LINES_MAX: usize = 200;
+/// Maximum total UTF-8 byte budget for retained diagnostic log lines.
+const RECENT_LOG_BYTES_MAX: usize = 64 * 1024;
+
+#[derive(Default)]
+struct RecentLog {
+    lines: VecDeque<String>,
+    bytes: usize,
+}
+
+impl RecentLog {
+    fn push(&mut self, line: String) {
+        let len = line.len();
+        self.lines.push_back(line);
+        self.bytes = self.bytes.saturating_add(len);
+        while self.lines.len() > RECENT_LOG_LINES_MAX
+            || (self.bytes > RECENT_LOG_BYTES_MAX && self.lines.len() > 1)
+        {
+            if let Some(removed) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn tail(&self, limit: usize) -> Vec<String> {
+        let take = limit.min(self.lines.len());
+        let skip = self.lines.len().saturating_sub(take);
+        self.lines
+            .iter()
+            .skip(skip)
+            .map(|l| scrub_log_line(l))
+            .collect()
+    }
+}
+
+/// Case-insensitive ASCII prefix match without allocating.
+fn starts_with_ascii_ci(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..needle.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Redacts credential-bearing URLs, authorization headers, TURN/STUN URIs, and token/password
+/// query parameters from a log line as defense-in-depth before including it in a diagnostics bundle.
+pub(crate) fn scrub_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    // Strip URL userinfo (`scheme://user:pass@host` -> `scheme://[redacted]@host`).
+    while let Some(scheme_end) = rest.find("://") {
+        let after_scheme = scheme_end + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let auth_end = rest
+            .find(['/', '?', '#', ' ', '\t', '"', '\'', ',', ';'])
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("[redacted]@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+
+    // Redact `Bearer <token>` / `Basic <b64>`, TURN/STUN URIs, and secret query/KV params.
+    let mut result = String::with_capacity(out.len());
+    let bytes = out.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let slice = &out[i..];
+        let at_word_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let auth_prefix = if at_word_start && starts_with_ascii_ci(slice, "bearer ") {
+            Some(7)
+        } else if at_word_start && starts_with_ascii_ci(slice, "basic ") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(prefix_len) = auth_prefix {
+            result.push_str(&slice[..prefix_len]);
+            result.push_str("[redacted]");
+            let val_end = slice[prefix_len..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                .map_or(slice.len(), |p| prefix_len + p);
+            i += val_end;
+            continue;
+        }
+        let ice_uri_prefix = if at_word_start {
+            ["turns:", "turn:", "stuns:", "stun:"]
+                .iter()
+                .find(|p| starts_with_ascii_ci(slice, p))
+                .map(|p| p.len())
+        } else {
+            None
+        };
+        if let Some(prefix_len) = ice_uri_prefix {
+            result.push_str(&slice[..prefix_len]);
+            result.push_str("[redacted]");
+            let val_end = slice[prefix_len..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                .map_or(slice.len(), |p| prefix_len + p);
+            i += val_end;
+            continue;
+        }
+        let param_prefix = [
+            "token=",
+            "password=",
+            "passwd=",
+            "secret=",
+            "api_key=",
+            "apikey=",
+        ]
+        .iter()
+        .find(|p| starts_with_ascii_ci(slice, p))
+        .map(|p| p.len());
+        if let Some(prefix_len) = param_prefix {
+            result.push_str(&slice[..prefix_len]);
+            result.push_str("[redacted]");
+            let val_end = slice[prefix_len..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';'))
+                .map_or(slice.len(), |p| prefix_len + p);
+            i += val_end;
+            continue;
+        }
+        let ch = slice.chars().next().unwrap();
+        result.push(ch);
+        i += ch.len_utf8();
+    }
+    result
+}
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
@@ -121,6 +256,7 @@ impl PacedFilter {
 struct Logger {
     debug: AtomicBool,
     pace: PacedFilter,
+    recent: Mutex<RecentLog>,
 }
 
 /// The process's logger, installed before the settings are parsed so the warnings they raise
@@ -130,6 +266,7 @@ static LOGGER: LazyLock<Logger> = LazyLock::new(|| Logger {
     pace: PacedFilter {
         seen: Mutex::new(HashMap::new()),
     },
+    recent: Mutex::new(RecentLog::default()),
 });
 
 impl Log for Logger {
@@ -182,6 +319,10 @@ impl Log for Logger {
         // fragment and a line of another process on the same stderr could land inside it.
         let line = format!("{level}:{}:{message}{suffix}\n", record.target());
         let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(line.trim_end_matches('\n').to_string());
     }
 
     fn flush(&self) {
@@ -201,6 +342,15 @@ pub fn configure(debug: bool) {
     });
 }
 
+/// Recent server log lines retained in memory (at most `limit`, redacted for credentials).
+pub fn recent_lines(limit: usize) -> Vec<String> {
+    LOGGER
+        .recent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .tail(limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +361,33 @@ mod tests {
             pace: PacedFilter {
                 seen: Mutex::new(HashMap::new()),
             },
+            recent: Mutex::new(RecentLog::default()),
         }
+    }
+
+    #[test]
+    fn recent_log_is_bounded_and_scrubs_credentials() {
+        let mut ring = RecentLog::default();
+        for i in 0..(RECENT_LOG_LINES_MAX + 25) {
+            ring.push(format!("INFO:server:line {i}"));
+        }
+        let tail = ring.tail(500);
+        assert_eq!(tail.len(), RECENT_LOG_LINES_MAX);
+        assert_eq!(tail[0], "INFO:server:line 25");
+
+        let scrubbed = scrub_log_line(
+            "INFO:http:GET https://alice:s3cr3t@turn.example.com/path?token=tok123&ok=1 Authorization: Bearer my-bearer-tok ICE turn:relay.private:3478 café",
+        );
+        assert!(!scrubbed.contains("s3cr3t"), "{scrubbed}");
+        assert!(!scrubbed.contains("tok123"), "{scrubbed}");
+        assert!(!scrubbed.contains("my-bearer-tok"), "{scrubbed}");
+        assert!(!scrubbed.contains("relay.private"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("https://[redacted]@turn.example.com/path?token=[redacted]&ok=1")
+        );
+        assert!(scrubbed.contains("Bearer [redacted]"));
+        assert!(scrubbed.contains("turn:[redacted]"));
+        assert!(scrubbed.ends_with("café"));
     }
 
     fn enabled(l: &Logger, target: &str, level: Level) -> bool {

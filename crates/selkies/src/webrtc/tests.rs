@@ -1570,7 +1570,7 @@ mod probe {
             self.0.lock().clone()
         }
         fn set_clients_present(&self, _present: bool) {}
-        fn pending_print_documents(&self) -> Vec<(String, u64)> {
+        fn pending_announcements(&self) -> Vec<(String, serde_json::Value)> {
             Vec::new()
         }
     }
@@ -2473,6 +2473,47 @@ async fn gates_secure_mode_reads_the_live_table() {
 // The owner model, over real peers.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_only_a_page_streaming_beside_the_owner_is_beside_it() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.peer("a", ClientType::Controller, "primary").await;
+    rig.peer("b", ClientType::Controller, "primary").await;
+    rig.peer("v", ClientType::Viewer, "primary").await;
+    {
+        let mut st = rig.service.st.lock();
+        for (peer, tab) in [("a", "tab-a"), ("b", "tab-b"), ("v", "tab-v")] {
+            st.peer_tabs.insert(peer.into(), Some(tab.into()));
+        }
+    }
+    let beside = |peer: &str| EngineHost::peer_beside_owner(rig.service.as_ref(), peer);
+    assert!(
+        !beside("a") && !beside("b") && !beside("v"),
+        "with no owner known, every page owns the display"
+    );
+    rig.service
+        .st
+        .lock()
+        .owner_tabs
+        .insert("primary".into(), "tab-a".into());
+    assert!(!beside("a"), "the owner");
+    assert!(
+        beside("b") && beside("v"),
+        "a controller and a viewer beside it"
+    );
+    rig.service
+        .engine
+        .stop_rtc_connection("a", "controller")
+        .await;
+    rig.service.engine.stop_rtc_connection("v", "viewer").await;
+    assert!(
+        !beside("b"),
+        "a page left alone, the owner's tab still known, is the one its stream is for"
+    );
+    rig.service.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_a_page_beside_it_is_held_back_until_it_owns_the_display() {
     let rig = Rig::new(
         (1920, 1080),
@@ -2963,4 +3004,44 @@ async fn the_color_scheme_is_the_primary_pages_alone() {
         "the primary's page asks, and a scheme outside the list is the server's own"
     );
     rig.service.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn announcements_reach_the_primary_displays_controllers_alone() {
+    let rig = clip_rig();
+    let (_, mut controller) = clip_peer(&rig, "c", ClientType::Controller).await;
+    let (_, mut viewer) = clip_peer(&rig, "v", ClientType::Viewer).await;
+    start(&rig.engine, "d2", ClientType::Controller, "display2").await;
+    let (second, mut second_rx) = ChannelTx::recording();
+    rig.engine.peers.lock().get_mut("d2").unwrap().channel = Some(second);
+    for (_, peer) in rig.engine.peers.lock().iter_mut() {
+        peer.state = crate::webrtc::peer::PeerState::Connected;
+    }
+    let payload = json!({"event": "closed", "id": "x"});
+    assert_eq!(
+        rig.engine.send_announcement("file_dialog", &payload, None),
+        1
+    );
+    assert_eq!(
+        typed(&mut controller),
+        vec![json!({"type": "file_dialog", "data": payload})]
+    );
+    assert!(typed(&mut viewer).is_empty(), "a viewer is told nothing");
+    assert!(
+        typed(&mut second_rx).is_empty(),
+        "nor a second display's page"
+    );
+
+    let (only, mut only_rx) = ChannelTx::recording();
+    assert_eq!(
+        rig.engine
+            .send_announcement("file_dialog", &payload, Some(&only)),
+        1
+    );
+    assert_eq!(
+        typed(&mut only_rx).len(),
+        1,
+        "a page that connects is told alone"
+    );
+    assert!(typed(&mut controller).is_empty());
 }

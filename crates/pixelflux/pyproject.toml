@@ -83,7 +83,7 @@ before-all = """
     # nasm 3.02, checked against the hash pinned here, for an image whose own is
     # older than x264, dav1d, and SVT-AV1 take.
     build_nasm() {
-        curl -fsSL --retry 5 -o /tmp/nasm.tar.xz \
+        curl --proto '=https' -fsSL --retry 5 -o /tmp/nasm.tar.xz \
             https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz && \
         echo "87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d  /tmp/nasm.tar.xz" | sha256sum -c - && \
         mkdir -p /tmp/nasm && tar -xJf /tmp/nasm.tar.xz -C /tmp/nasm --strip-components=1 && \

@@ -25,7 +25,7 @@ release_asset() {  # <project> <tag, or latest> <asset name pattern>: the asset'
     else
         api="${api}/tags/$2"
     fi
-    curl -fsSL --retry 5 --connect-timeout 30 "${AUTH[@]}" "${api}" \
+    curl --proto '=https' -fsSL --retry 5 --connect-timeout 30 "${AUTH[@]}" "${api}" \
         | jq -r --arg p "$3" "${query}" \
         | python3 "$(dirname "$0")/select-compatible-wheels.py" "$1" | head -n 1 | grep .
 }
@@ -35,7 +35,7 @@ fetch_wheel() {  # <project> <tag, or latest> <asset name pattern>
     ls "${DEST}/$1-"*.whl > /dev/null 2>&1 && return 0
     asset="$(release_asset "$@")" || return 1
     url="${asset% *}" digest="${asset##* }"
-    curl -fsSL --retry 5 --connect-timeout 30 -o "${DEST}/${url##*/}" "${url}"
+    curl --proto '=https' -fsSL --retry 5 --connect-timeout 30 -o "${DEST}/${url##*/}" "${url}"
     if [ "sha256:$(sha256sum "${DEST}/${url##*/}" | cut -d' ' -f1)" != "${digest}" ]; then
         rm -f "${DEST}/${url##*/}"
         echo "error: ${url##*/} does not match the SHA-256 its release records (${digest:-none})" >&2

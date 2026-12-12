@@ -56,7 +56,7 @@ elif command -v yum > /dev/null; then
         libgcc.i686 || true
     yum clean all
     ldconfig
-    curl -fsSL --retry 5 -o /tmp/pkgconf.tar.gz \
+    curl --proto '=https' -fsSL --retry 5 -o /tmp/pkgconf.tar.gz \
         https://github.com/pkgconf/pkgconf/archive/refs/tags/pkgconf-3.0.10.tar.gz
     echo "11818a25f2730132f3b258ac8be4e82f83b9db03a1a99a6c29cd01b94fc9d310  /tmp/pkgconf.tar.gz" \
         | sha256sum -c -
@@ -72,7 +72,7 @@ elif command -v yum > /dev/null; then
     kernel_headers=kernel-headers-4.18.0-553.186.1.el8_10.x86_64.rpm
     for source in https://repo.almalinux.org/almalinux/8.10/BaseOS/x86_64/os/Packages \
             https://vault.almalinux.org/8.10/BaseOS/x86_64/os/Packages; do
-        curl -fsSL --retry 5 -o "/tmp/${kernel_headers}" "${source}/${kernel_headers}" && break
+        curl --proto '=https' -fsSL --retry 5 -o "/tmp/${kernel_headers}" "${source}/${kernel_headers}" && break
     done
     echo "b5b8d25385a522daf91454650a326cb25d591d2b3522c038489e66412572b78d  /tmp/${kernel_headers}" \
         | sha256sum -c -
@@ -86,7 +86,7 @@ elif command -v yum > /dev/null; then
     gbm_devel=mesa-libgbm-devel-23.1.4-4.el8_10.alma.1.x86_64.rpm
     for source in https://repo.almalinux.org/almalinux/8.10/PowerTools/x86_64/os/Packages \
             https://vault.almalinux.org/8.10/PowerTools/x86_64/os/Packages; do
-        curl -fsSL --retry 5 -o "/tmp/${gbm_devel}" "${source}/${gbm_devel}" && break
+        curl --proto '=https' -fsSL --retry 5 -o "/tmp/${gbm_devel}" "${source}/${gbm_devel}" && break
     done
     echo "ad2cada9d87de59390c107c9e0f8c1ce0def956dc77f0604ae3f12d17087fcd5  /tmp/${gbm_devel}" \
         | sha256sum -c -

@@ -61,7 +61,8 @@
 //! names it once so the encoder takes it out of its references. A NACK for a packet no
 //! longer held, or past repair, is answered with a key frame only where no resync is
 //! possible (`resync_held`, `past_repair`). PLI and FIR are gated by `still_request` (no key
-//! frame for a receiver's wait on a still screen) and `resync_held`.
+//! frame for a receiver's wait on a still screen), `dark_request` (nor for the wait on a dark
+//! link of a page beside the owner), and `resync_held`.
 //!
 //! Where the encoder names each frame's reference and the peer reads the dependency
 //! descriptor, a peer that does not own its display is served as a selective forwarding
@@ -73,7 +74,13 @@
 //! run. A pacer GOP reset is handed to the sender the same way (`pacer_resync`), a loss past
 //! repair is resynced from the newest frame the peer holds (`resync_held`), and which frames
 //! a peer holds is read from transport-cc (`confirm`). An H.264 peer without the descriptor
-//! is sent a skipped picture in place of each frame left out (`stand_in`).
+//! is sent a skipped picture in place of each frame left out (`stand_in`). A peer served so
+//! beside its display's owner (`SenderHooks::beside_owner`) is paced at what its path delivers
+//! (`Pacer::set_follows_path`, said with each transport-cc feedback and what it read of the
+//! path), so what waits for it waits in the pacer, which `forward` reads as it stands, and not
+//! on the path, which feedback reads a round trip late. Its H.264 frames are left out up to
+//! the wraps of the `frame_num` range its stream codes rather than the shortest one
+//! (`frame_num_wrap`), so the frames it is sent can fit its path.
 //!
 //! A still screen's path probe pads the video stream (`send_padding`) by resending its last
 //! packets on the RTX stream, as libwebrtc's payload padding does: of those carrying
@@ -104,7 +111,7 @@ use super::rtcp::{
     RTCP_PSFB_APP, RTCP_PSFB_FIR, RTCP_PSFB_PLI, RTCP_RTPFB_NACK, RTCP_RTPFB_TWCC, RtcpPacket,
     SenderInfo, SourceInfo, XrPacket, unpack_remb_fci,
 };
-use super::twcc::TwccSender;
+use super::twcc::{MIN_GOODPUT_SAMPLE_BYTES, TwccSender};
 
 pub const RTT_ALPHA: f64 = 0.85;
 /// The sender reports a receiver report's LSR is matched against. One goes out every 0.5 to
@@ -135,12 +142,17 @@ pub const RESYNC_S: f64 = 1.0;
 /// the report, so a run waits this long for room.
 pub const RESYNC_ANCHORED_S: f64 = 4.0;
 pub const RESYNC_DARK_S: f64 = 0.25;
+/// How long a page's link goes without transport-cc feedback while this sender sends before a
+/// key-frame request out of it is the page's wait on the link (`dark_request`): libwebrtc
+/// reports what arrived every 50 to 100 ms on a path carrying video.
+pub const REQUEST_DARK_S: f64 = 0.15;
 /// An anchor goes to a peer without room only while the queue standing in front of it is
 /// under this: on a link too narrow for the anchors alone they would never let it drain.
 pub const RESYNC_ANCHOR_S: f64 = 0.25;
 pub const HELD_S: f64 = 8.0;
 pub const FRAME_NUMBERS_MEMORY: usize = 4096;
-/// The shortest H.264 frame_num range, which every longer one is a multiple of.
+/// The shortest H.264 frame_num range, which every longer one is a multiple of: the wrap a
+/// peer keeps where its stream's own range is not read (`RtpSender::frame_num_wrap`).
 pub const FRAME_NUM_WRAP: usize = 16;
 /// Media packets per FlexFEC group at most; a group also closes with its frame.
 pub const FEC_GROUP_PACKETS: usize = 10;
@@ -306,13 +318,13 @@ pub trait SenderTransport {
     fn peer_heard_at(&self) -> f64;
 
     /// The frames whose last packet waits in the pacer; how long a packet handed over now waits
-    /// to reach the peer: what the pacer holds takes to leave, and the queue the newest
-    /// transport-cc feedback found standing on the path; and the seconds since a feedback last
-    /// reported a packet the wire lost.
+    /// to reach the peer: what the pacer holds takes to leave (`Pacer::backlog_s`), and the
+    /// queue the newest transport-cc feedback found standing on the path; and the seconds since
+    /// a feedback last reported a packet the wire lost.
     fn video_backlog(&mut self, now: f64) -> (usize, f64, f64) {
         let (frames, mut wait) = self
             .pacer()
-            .map_or((0, 0.0), |p| (p.frames_pending(), p.drain_s()));
+            .map_or((0, 0.0), |p| (p.frames_pending(), p.backlog_s()));
         let twcc = self.twcc();
         wait += twcc.path_queue_s();
         (frames, wait, now - twcc.lost_at())
@@ -349,6 +361,11 @@ pub trait SenderHooks {
     /// the engine never says, which serves it every frame.
     fn selective(&self) -> Option<bool> {
         None
+    }
+    /// Whether this peer streams its display beside the display's owner, whose stream the
+    /// encoder runs at, rather than its own.
+    fn beside_owner(&self) -> bool {
+        false
     }
     /// Told a run's first frame is lost and whether the run is within the encoder's reach;
     /// whether the encoder took it. `None` where unwired, which raises `lost_frame`.
@@ -543,8 +560,13 @@ pub struct RtpSender {
     /// This run already took one guarded repair window without resuming.
     repair_deferred: bool,
     since_key: usize,
+    /// The `frame_num` range the newest H.264 key frame's sequence parameter sets code
+    /// (`frame_num_range`).
+    frame_num_range: usize,
     resyncs: u64,
     anchored: bool,
+    /// Whether the last frame named what it predicts from, so `forward` may leave frames out.
+    names_references: bool,
     unheld: VecDeque<Unheld>,
     stall_since: Option<f64>,
     stall_last: f64,
@@ -563,6 +585,13 @@ pub struct RtpSender {
     frame_left: Option<(u16, f64)>,
     key_asked_at: f64,
     lost_at: Option<f64>,
+    /// When a NACK last found a frame lost to the peer past repair, until a frame predicting
+    /// past it is sent; `lost_at` counts the runs `forward` leaves out too.
+    wire_lost_at: Option<f64>,
+    /// When transport-cc feedback last ended a silence of `REQUEST_DARK_S` this sender sent
+    /// through, and the transport-wide number of the last packet of the newest frame handed
+    /// over for the wire by then (`dark_request`).
+    link_back: Option<(f64, Option<u16>)>,
     rtx_payload_type: Option<u8>,
     rtx_sequence_number: u16,
     fec_payload_type: Option<u8>,
@@ -635,8 +664,10 @@ impl RtpSender {
             resync_told: false,
             repair_deferred: false,
             since_key: 0,
+            frame_num_range: FRAME_NUM_WRAP,
             resyncs: 0,
             anchored: false,
+            names_references: false,
             unheld: VecDeque::with_capacity(UNHELD_MAX),
             stall_since: None,
             stall_last: 0.0,
@@ -655,6 +686,8 @@ impl RtpSender {
             frame_left: None,
             key_asked_at: 0.0,
             lost_at: None,
+            wire_lost_at: None,
+            link_back: None,
             rtx_payload_type: None,
             rtx_sequence_number: random_sequence_number(),
             fec_payload_type: None,
@@ -943,6 +976,51 @@ impl RtpSender {
         self.map.has_dependency_descriptor() || self.numbered()
     }
 
+    /// Whether this peer's pacer keeps to what its path delivers: a video peer beside its
+    /// display's owner whose frames `forward` may leave out, which it reads from what waits
+    /// there. A peer it cannot leave frames out for would only overflow the pacer.
+    fn follows_path(&self) -> bool {
+        self.kind == Kind::Video
+            && self.names_references
+            && self.numbers_frames()
+            && self.hooks.beside_owner()
+    }
+
+    /// The H.264 `frame_num` range whose wraps `forward` keeps and `repair` tells a run ahead
+    /// of: a decoder missing the frame whose `frame_num` wraps to 0 cannot tell how many it
+    /// missed, and drops pictures until a key frame. A peer whose pacer follows its path
+    /// (`follows_path`), which `forward` leaves frames out for to fit it, keeps the wraps of the
+    /// range its stream codes (`learn_frame_num_range`): kept at `FRAME_NUM_WRAP`, every
+    /// sixteenth frame and the runs told early ahead of it set a floor of about a quarter of the
+    /// frames, which a stream whose frames cost more the further back they predict fills a
+    /// narrow path with, so its queue grows past what any resync can answer. Any other peer keeps
+    /// the shortest range's wraps, which fall on every longer range's.
+    fn frame_num_wrap(&self) -> usize {
+        if self.follows_path() {
+            self.frame_num_range
+        } else {
+            FRAME_NUM_WRAP
+        }
+    }
+
+    /// Read the `frame_num` range an H.264 key frame's sequence parameter sets code: the
+    /// narrowest of them, and `FRAME_NUM_WRAP` where the frame carries none or one this cannot
+    /// read.
+    fn learn_frame_num_range(&mut self, data: &Bytes) {
+        let ranges: Option<Vec<usize>> = h264::split_bitstream(data)
+            .iter()
+            .filter(|nal| nal.first().is_some_and(|h| h & 0x1F == h264_skip::NAL_SPS))
+            .map(|nal| {
+                h264_skip::parse_sps(nal)
+                    .ok()
+                    .map(|(_, sps)| 1usize << sps.log2_max_frame_num)
+            })
+            .collect();
+        self.frame_num_range = ranges
+            .and_then(|r| r.into_iter().min())
+            .unwrap_or(FRAME_NUM_WRAP);
+    }
+
     fn far(&self, transport: &mut dyn SenderTransport, now: f64) -> bool {
         let (frames, wait, lost) = transport.video_backlog(now);
         frames >= RESYNC_FAR_FRAMES
@@ -1025,10 +1103,9 @@ impl RtpSender {
             return;
         }
         let (frames, wait, _) = transport.video_backlog(now);
+        let wrap = self.frame_num_wrap();
         let due = self.resync_run >= RESYNC_REACH_FRAMES
-            || (self.numbered()
-                && (FRAME_NUM_WRAP - self.since_key % FRAME_NUM_WRAP) % FRAME_NUM_WRAP
-                    <= RESYNC_WRAP_LEAD);
+            || (self.numbered() && (wrap - self.since_key % wrap) % wrap <= RESYNC_WRAP_LEAD);
         if (frames < RESYNC_ROOM_FRAMES && wait < RESYNC_LAG_S)
             || (due && !self.far(transport, now))
         {
@@ -1067,8 +1144,8 @@ impl RtpSender {
         self.since_key += 1;
         self.anchored = self.anchored || anchor;
         let sent = reference.is_none_or(|r| self.frame_numbers.contains(&r));
-        // In H.264 a frame where frame_num may wrap is never left out.
-        let kept = self.numbered() && self.since_key.is_multiple_of(FRAME_NUM_WRAP);
+        // In H.264 a frame where frame_num wraps is never left out.
+        let kept = self.numbered() && self.since_key.is_multiple_of(self.frame_num_wrap());
         if self.resync_since.is_some() {
             if sent && (!anchor || kept || self.anchor_room(transport, now)) {
                 self.close_run();
@@ -1366,6 +1443,39 @@ impl RtpSender {
             && transport.twcc().acked(seq)
     }
 
+    /// Whether a key-frame request from a peer beside its display's owner whose pacer follows its
+    /// path (`follows_path`) comes out of a dark link, with no frame lost to the peer past
+    /// repair: no transport-cc feedback for
+    /// `REQUEST_DARK_S` while this sender sent, or, once feedback ended such a silence, the
+    /// newest frame handed over for the wire by then not yet acknowledged, for up to
+    /// `RESYNC_S`. libwebrtc asks after 375 ms with nothing to decode (`STILL_REQUEST_S`), and a
+    /// pause in the picture before a silence on the link adds up to that as a stall of the link
+    /// alone does, the request arriving with the feedback the page sent before the link went
+    /// dark or while the frames sent through the silence are still crossing it. Those frames
+    /// predict from frames sent the peer before it and decode once they arrive, while a key
+    /// frame would only follow them and freeze the display's owner as well. A decoder that does
+    /// need one asks again, and a request once they have arrived is answered. Any other peer's
+    /// request is answered as before: a page alone on its stream freezes no owner with its key
+    /// frame, and a page paced at a multiple of its target keeps a queue standing on its path
+    /// that covers most such silences.
+    fn dark_request(&mut self, transport: &mut dyn SenderTransport, now: f64) -> bool {
+        if !self.follows_path()
+            || self.hooks.selective() != Some(true)
+            || self.wire_lost_at.is_some()
+        {
+            return false;
+        }
+        let twcc = transport.twcc();
+        let (received_at, sent_at) = (twcc.received_at(), twcc.sent_at());
+        let dark = 0.0 < received_at
+            && received_at < now - REQUEST_DARK_S
+            && now - REQUEST_DARK_S < sent_at;
+        let on_its_way = self.link_back.is_some_and(|(at, seq)| {
+            now - at <= RESYNC_S && seq.is_some_and(|seq| !twcc.acked(seq))
+        });
+        dark || on_its_way
+    }
+
     /// A frame's last packet left for the wire at `at`: the pacer's `FrameLeft` for a tag
     /// `frame_end` registered. One whose encode began after the peer last lost a frame
     /// predicts past it, as a key frame predicts from nothing.
@@ -1481,6 +1591,11 @@ impl RtpSender {
             && (end.keyframe || encoded > lost_at)
         {
             self.lost_at = None;
+        }
+        if let Some(lost_at) = self.wire_lost_at
+            && (end.keyframe || encoded > lost_at)
+        {
+            self.wire_lost_at = None;
         }
         self.hooks.on_frame_sent(end.captured_ns, end.size);
     }
@@ -1739,6 +1854,10 @@ impl RtpSender {
         let mut described: Option<(u16, Option<u16>)> = None;
         let mut standing_in = false;
         let descriptor = self.map.has_dependency_descriptor();
+        self.names_references = frame.dependency.is_some();
+        if keyframe && self.numbered() {
+            self.learn_frame_num_range(&frame.data);
+        }
         if let (Some((frame_id, reference)), true) = (frame.dependency, self.numbers_frames()) {
             if self.forward(frame_id, reference, keyframe, frame.anchor, transport, now) {
                 described = self.describe(frame_id, reference, keyframe);
@@ -2097,6 +2216,7 @@ impl RtpSender {
                     {
                         self.hooks.lost_frame(frame);
                         self.lost_at = Some(now);
+                        self.wire_lost_at = Some(now);
                     }
                 }
                 if gone && !self.resync_held(transport, now) && !self.key_on_its_way(transport, now)
@@ -2122,12 +2242,28 @@ impl RtpSender {
                     .pacer()
                     .map(|p| p.burst_probe_bytes())
                     .unwrap_or(0.0);
+                let (quiet_from, sent_then) =
+                    (transport.twcc().received_at(), transport.twcc().sent_at());
                 let steer = transport.twcc().process_feedback(&fb.fci, now, probe);
+                if 0.0 < quiet_from
+                    && quiet_from < transport.twcc().received_at()
+                    && quiet_from < now - REQUEST_DARK_S
+                    && quiet_from + REQUEST_DARK_S < sent_then
+                {
+                    self.link_back = Some((now, self.frame_handed));
+                }
                 let queue_s = transport.twcc().feedback_queue_s();
+                let delivered = transport
+                    .twcc()
+                    .estimate()
+                    .filter(|e| e.bytes_acked >= MIN_GOODPUT_SAMPLE_BYTES && e.goodput_bps > 0)
+                    .map(|e| e.goodput_bps as f64);
+                let follows = self.follows_path();
                 if let (Some(steer), Some(pacer)) = (steer, transport.pacer()) {
                     pacer.set_goodput_bps(steer.goodput_bps, now);
                     pacer.set_link_bps(steer.link_bps, now);
-                    pacer.set_path_queue(queue_s, now);
+                    pacer.set_follows_path(follows, now);
+                    pacer.set_path_queue(queue_s, delivered, now);
                 }
                 if !self.unheld.is_empty() {
                     self.confirm(transport, now);
@@ -2136,6 +2272,7 @@ impl RtpSender {
             RtcpPacket::Psfb(fb) if fb.fmt == RTCP_PSFB_PLI || fb.fmt == RTCP_PSFB_FIR => {
                 // A Full Intra Request (RFC 5104) asks what a PLI does: a key frame.
                 if !self.still_request(transport, now)
+                    && !self.dark_request(transport, now)
                     && !self.resync_held(transport, now)
                     && !self.key_on_its_way(transport, now)
                 {

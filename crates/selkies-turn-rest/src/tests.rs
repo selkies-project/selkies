@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use axum::http::HeaderValue;
 use axum::http::header::{ALLOW, CONTENT_LENGTH};
 use selkies_rtc::ice::rtc_config::{
     HttpFetch, HttpRequest, HttpResponse, RestParams, fetch_turn_rest,
@@ -40,7 +41,8 @@ async fn call(
 ) -> (StatusCode, HeaderMap, String) {
     let mut request = Request::builder().method(method).uri(target);
     for (name, value) in headers {
-        request = request.header(*name, *value);
+        // As the bytes go on the wire: a header's string conversion takes ASCII only.
+        request = request.header(*name, HeaderValue::from_bytes(value.as_bytes()).unwrap());
     }
     let response = router(config, || NOW)
         .oneshot(request.body(Body::from(body.to_string())).unwrap())

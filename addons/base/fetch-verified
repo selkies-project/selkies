@@ -91,7 +91,7 @@ get() {
     get_attempt=1
     while :; do
         get_rc=0
-        get_code="$(curl -sS -L --max-time 120 -K "${get_conf}" -D "${WORK}/headers" \
+        get_code="$(curl --proto '=https' -sS -L --max-time 120 -K "${get_conf}" -D "${WORK}/headers" \
             -o "${get_out}" -w '%{http_code}' "${get_url}" 2> "${WORK}/error")" || get_rc=$?
         if [ "${get_rc}" -eq 0 ]; then
             case "${get_code}" in

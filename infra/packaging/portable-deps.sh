@@ -58,7 +58,7 @@ elif command -v yum > /dev/null; then
         mesa-libEGL-devel wayland-devel systemd-devel
     nasm_version=3.02
     nasm_sha256=87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d
-    curl -fsSL --retry 5 -o /tmp/nasm.tar.xz \
+    curl --proto '=https' -fsSL --retry 5 -o /tmp/nasm.tar.xz \
         "https://www.nasm.us/pub/nasm/releasebuilds/${nasm_version}/nasm-${nasm_version}.tar.xz"
     echo "${nasm_sha256}  /tmp/nasm.tar.xz" | sha256sum -c -
     mkdir -p /tmp/nasm

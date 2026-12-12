@@ -200,8 +200,8 @@ What the built client contains (packages under `dependencies` are what
 
 | Addon | Shipped in the build | Build-only |
 | --- | --- | --- |
-| `web/selkies-web-core` | the bundle is Selkies' own MPL-2.0 code; `gendb.ts` converts the SDL_GameControllerDB `gamecontrollerdb.txt` (Zlib) into the `jsdb/` mapping files at build time; libopus-wasm with the libopus it compiles to WebAssembly (BSD-3-Clause) is copied into `codecs/libopus-wasm/`, its generated module renamed to `.js`, beside its `LICENSE` and `THIRD_PARTY_NOTICES.md`, for the browsers without WebCodecs audio | vite and vite-plugin-minify, declared under `dependencies` but used by the build only, with what they pull in, lightningcss (MPL-2.0) among them; typescript (Apache-2.0), under `devDependencies`, which checks the sources and ships nothing |
-| `web/selkies-dashboard` | react, react-dom, `@base-ui/react`, lucide-react, sonner, cn, class-variance-authority, js-yaml with argparse, `@fontsource-variable/inter` (its Inter font files are bundled into the build), tw-animate-css, shadcn's `tailwind.css` (MIT, kept with its notice as `src/shadcn-tailwind.css`); `universalTouchGamepad.js` (MPL-2.0); the core above | vite, typescript, eslint, and tailwindcss with lightningcss (MPL-2.0), and what they pull in |
+| `web/selkies-web-core` | the bundle is Selkies' own MPL-2.0 code; `gendb.ts` converts the SDL_GameControllerDB `gamecontrollerdb.txt` (Zlib) into the `jsdb/` mapping files at build time; libopus-wasm with the libopus it compiles to WebAssembly (BSD-3-Clause) is copied into `codecs/libopus-wasm/`, its generated module renamed to `.js`, beside its `LICENSE` and `THIRD_PARTY_NOTICES.md`, for the browsers without WebCodecs audio | vite and vite-plugin-minify, declared under `dependencies` but used by the build only, with what they pull in, lightningcss (MPL-2.0) among them; typescript (Apache-2.0) and `@codecov/rollup-plugin` (MIT) with what it pulls in, under `devDependencies`: the first checks the sources, the second uploads the build's bundle statistics to Codecov where CI hands it a token, and neither ships |
+| `web/selkies-dashboard` | react, react-dom, `@base-ui/react`, lucide-react, sonner, cn, class-variance-authority, js-yaml with argparse, `@fontsource-variable/inter` (its Inter font files are bundled into the build), tw-animate-css, shadcn's `tailwind.css` (MIT, kept with its notice as `src/shadcn-tailwind.css`); `universalTouchGamepad.js` (MPL-2.0); the core above | vite, typescript, eslint, `@codecov/rollup-plugin` (bundle statistics uploaded to Codecov where CI hands the build a token), and tailwindcss with lightningcss (MPL-2.0), and what they pull in |
 
 The direct runtime dependencies, with the license each package's lockfile entry
 records:
@@ -233,7 +233,7 @@ Every license among the packages each lockfile installs:
 | Addon | Packages | Licenses |
 | --- | --- | --- |
 | `web/selkies-web-core` | `dependencies` and what they pull in | Apache-2.0, BSD-2-Clause, BSD-3-Clause, BlueOak-1.0.0, CC0-1.0, ISC, MIT, MPL-2.0 (weak copyleft) |
-| `web/selkies-web-core` | `devDependencies` and what they pull in | Apache-2.0 |
+| `web/selkies-web-core` | `devDependencies` and what they pull in | Apache-2.0, ISC, MIT |
 | `web/selkies-dashboard` | `dependencies` and what they pull in | 0BSD, Apache-2.0, BSD-3-Clause, ISC, MIT, MPL-2.0 (weak copyleft), OFL-1.1, PSF-2.0 |
 | `web/selkies-dashboard` | `devDependencies` and what they pull in | Apache-2.0, BSD-2-Clause, BSD-3-Clause, BlueOak-1.0.0, CC-BY-4.0, CC0-1.0, ISC, MIT |
 

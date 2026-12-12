@@ -14,7 +14,9 @@
  * The two `-proxy` selectors run the same checklist on X11 with the server
  * encoding on the CPU (`SELKIES_USE_CPU` forces the encoder choice; it says
  * nothing about whether a GPU is visible) behind the authenticated TLS proxy,
- * every URL being the proxy's (`lib/matrix-proxy.ts`).
+ * every URL being the proxy's (`lib/matrix-proxy.ts`). On WebKit, which sends
+ * no Basic credentials with a WebSocket handshake, the server holds the
+ * proxy's login and checks the handshakes the proxy leaves to it.
  * @module
  */
 import { test } from '@playwright/test';
@@ -25,7 +27,7 @@ import { Checks } from '../lib/checks.ts';
 import { pulseSine, pulseUnload, wlCopy, wlPaste } from '../lib/desktop.ts';
 import { sleep, suiteOf } from '../lib/env.ts';
 import { Host, type Held, type Observer } from '../lib/host.ts';
-import { directFront, frontBehindProxy, refusalChecks, streamChecks, type Front } from '../lib/matrix-proxy.ts';
+import { directFront, frontBehindProxy, handoffEnv, handoffFor, refusalChecks, streamChecks, type Front } from '../lib/matrix-proxy.ts';
 import { launchClient, newPage, sendClipboardFromClient, serverClipboardPushed, settingsChange } from '../lib/page.ts';
 import { realConsole, waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
@@ -51,13 +53,16 @@ for (const [selector, mode, wayland, proxied] of BLOCKS) {
         const host = new Host(suiteOf(import.meta.filename));
         let front: Front | null = null;
         try {
+            // WebKit sends no Basic credentials with a handshake: its proxied
+            // cells give the server the proxy's login and leave the handshakes to it.
+            const handoff = proxied ? handoffFor(engine) : undefined;
             const server = await host.start({
                 label: tag,
                 mode,
                 wayland,
-                env: { SELKIES_VIDEO_STREAMING_MODE: 'true', ...(proxied ? { SELKIES_USE_CPU: 'true' } : {}) },
+                env: { SELKIES_VIDEO_STREAMING_MODE: 'true', ...(proxied ? { SELKIES_USE_CPU: 'true' } : {}), ...handoffEnv(handoff) },
             });
-            const behind = proxied ? await frontBehindProxy(server) : null;
+            const behind = proxied ? await frontBehindProxy(server, handoff) : null;
             front = behind ?? directFront(server);
             const status = await front.get('/api/status');
             res.check('server up', true, status.status);

@@ -39,6 +39,22 @@
 //!   sent past the target is dropped as stale here instead of queued on the path, which the
 //!   steer is draining. A hold lasts at most `PATH_HOLD_MAX_S` until the queue next clears,
 //!   and gives back the pace it found unless a brake took it meanwhile.
+//! - A page beside its display's owner (`set_follows_path`) is sent what the encoder makes of the
+//!   owner's rate, whatever its own path carries, and its sender leaves frames out on what waits
+//!   here. Paced at a multiple of the target, that wait stands on the path instead, where feedback
+//!   reads it a round trip late and the path's buffer drops what a stall adds to it. So once
+//!   feedback finds a queue standing on the path while the path delivers under `FOLLOW_NARROW` of
+//!   what left here numbered for that feedback (data-channel packets are not), the pace is what
+//!   it delivers, less what bypasses the bucket. What the path delivers is the most any feedback
+//!   of the last `FOLLOW_RATE_WINDOW_S` read: a stall inside one, or one of a few packets, reads
+//!   slower. While a queue stands the pace drains it within `FOLLOW_DRAIN_S`, from what the path
+//!   delivers then, to `FOLLOW_DRAIN_FLOOR` of its rate at the least and for `PATH_HOLD_MAX_S` at
+//!   most until it clears; the sender counts what waits here at the path's rate meanwhile
+//!   (`backlog_s`), as what the drain keeps here it takes off the path. A reading that does not
+//!   show the path narrower only raises its rate, to what left here at most: a burst after a
+//!   stall reads faster than the path. With no queue standing, the pace rises as a brake
+//!   recovers, but only while it held video back, and one back at its ceiling forgets the path's
+//!   rate: a path with room is paced as any other.
 //! - Overflow drops the whole GOP and requests a throttled keyframe rather than thinning
 //!   arbitrary packet tails; a timeout resurrects video if no keyframe arrives, so a stuck
 //!   encoder cannot kill the class permanently. Where the video sender can resync its peer
@@ -117,6 +133,18 @@ pub const PATH_HOLD_LOSS_S: f64 = 1.0;
 /// The longest one hold lasts, in s: past the steer's drain and settling, a queue still read is a
 /// path whose delay rose for good under a base not yet dated, and the hold waits for it to clear.
 pub const PATH_HOLD_MAX_S: f64 = 4.0;
+/// A path delivering under this share of what left here is narrower than the stream
+/// (`set_follows_path`).
+pub const FOLLOW_NARROW: f64 = 0.9;
+/// A queue standing on a followed path is drained within this many seconds, the pace going no
+/// lower than `FOLLOW_DRAIN_FLOOR` of what the path delivers.
+pub const FOLLOW_DRAIN_S: f64 = 1.0;
+pub const FOLLOW_DRAIN_FLOOR: f64 = 0.5;
+/// What leaves here, and what bypasses the bucket, is measured at this many seconds at a time.
+pub const METER_S: f64 = 0.5;
+/// The path's delivery is the most any feedback of the last this many seconds read: a stall, or
+/// a feedback of a few packets, reads slower than the path.
+pub const FOLLOW_RATE_WINDOW_S: f64 = 1.0;
 /// IDR-size floor for the video queue budget, over a rolling window of recent IDR sizes.
 pub const IDR_FLOOR_FACTOR: f64 = 2.2;
 pub const IDR_WINDOW: usize = 4;
@@ -214,6 +242,35 @@ struct Queued {
     at: f64,
 }
 
+/// A byte count's rate, read over `METER_S` at a time.
+#[derive(Default)]
+struct Meter {
+    bytes: usize,
+    since: f64,
+    bps: f64,
+}
+
+impl Meter {
+    fn add(&mut self, n: usize, now: f64) {
+        self.roll(now);
+        self.bytes += n;
+    }
+
+    /// The rate over the last whole stretch by `now`.
+    fn bps(&mut self, now: f64) -> f64 {
+        self.roll(now);
+        self.bps
+    }
+
+    fn roll(&mut self, now: f64) {
+        if now - self.since >= METER_S {
+            self.bps = self.bytes as f64 * 8.0 / (now - self.since);
+            self.bytes = 0;
+            self.since = now;
+        }
+    }
+}
+
 pub struct Pacer {
     encoder_bps: u64,
     /// Congestion-controlled encoder target; the configured rate remains the capacity ceiling.
@@ -226,6 +283,24 @@ pub struct Pacer {
     hold_since: f64,
     /// Whether a hold ran its `PATH_HOLD_MAX_S` since the queue last cleared.
     hold_spent: bool,
+    /// Whether the pace follows what the path delivers (`set_follows_path`).
+    follows_path: bool,
+    /// What the path delivers of what this pacer paces, once a queue showed it narrower than the
+    /// stream: the rate a followed path is paced at.
+    path_bps: Option<f64>,
+    /// Whether the newest feedback found a queue standing on the path, since when one stands, and
+    /// what the feedback of the last `FOLLOW_RATE_WINDOW_S` read the path delivering, oldest first.
+    path_queued: bool,
+    queue_since: f64,
+    deliveries: VecDeque<(f64, f64)>,
+    /// Whether a followed path's drain ran its `PATH_HOLD_MAX_S` since the queue last cleared.
+    drain_spent: bool,
+    /// Whether video waited for the pace since a followed pace last rose.
+    held_back: bool,
+    /// What left here numbered for transport-wide feedback, which reports it delivered, and what
+    /// of it bypassed the bucket.
+    wire: Meter,
+    bypass: Meter,
     goodput_bps: Option<u64>,
     goodput_at: f64,
     brake_hold_until: f64,
@@ -278,6 +353,15 @@ impl Pacer {
             pace_before_hold: None,
             hold_since: 0.0,
             hold_spent: false,
+            follows_path: false,
+            path_bps: None,
+            path_queued: false,
+            queue_since: now,
+            deliveries: VecDeque::new(),
+            drain_spent: false,
+            held_back: false,
+            wire: Meter::default(),
+            bypass: Meter::default(),
             goodput_bps: None,
             goodput_at: 0.0,
             brake_hold_until: 0.0,
@@ -361,8 +445,102 @@ impl Pacer {
     /// cut feedback within `PATH_HOLD_LOSS_S`, the wire takes the target and no more, and the video
     /// queue holds what the pace sends in `CAP_MIN_MS`: past that a frame is stale, and dropping
     /// it here costs less than queueing it on the path. `queue_s` is the newest feedback's queue
-    /// under its least-delayed packet.
-    pub fn set_path_queue(&mut self, queue_s: f64, now: f64) {
+    /// under its least-delayed packet, and `delivered_bps` the rate that feedback read the path
+    /// delivering at, which a followed path is paced by (`set_follows_path`).
+    pub fn set_path_queue(&mut self, queue_s: f64, delivered_bps: Option<f64>, now: f64) {
+        let present = queue_s * 1000.0 > TWCC_QUEUE_MS;
+        if !present {
+            self.drain_spent = false;
+        } else if !self.path_queued {
+            self.queue_since = now;
+        }
+        self.path_queued = present;
+        while self
+            .deliveries
+            .front()
+            .is_some_and(|(at, _)| now - at > FOLLOW_RATE_WINDOW_S)
+        {
+            self.deliveries.pop_front();
+        }
+        if let Some(bps) = delivered_bps {
+            self.deliveries.push_back((now, bps));
+        }
+        self.hold_path(queue_s, now);
+        if self.follows_path {
+            self.follow_path(queue_s, now);
+        }
+    }
+
+    /// Pace at what the path delivers, not at `PACE_FACTOR` of the target, where `follows`: a
+    /// page beside its display's owner whose sender leaves frames out for it on what waits here
+    /// (module docs). Turned off, the path's rate is forgotten and the pace is the target's again.
+    pub fn set_follows_path(&mut self, follows: bool, now: f64) {
+        if follows == self.follows_path {
+            return;
+        }
+        self.follows_path = follows;
+        self.path_bps = None;
+        if !follows {
+            // As the owner, or alone, the page is paced as one never beside it was.
+            self.ever_overflowed = false;
+            self.last_pace_update_at = now;
+        }
+        self.refresh_windows(now);
+    }
+
+    /// Whether the pace follows what the path delivers.
+    pub fn follows_path(&self) -> bool {
+        self.follows_path
+    }
+
+    /// Learn the path's rate from the queue standing on it, and pace at it (module docs).
+    fn follow_path(&mut self, queue_s: f64, now: f64) {
+        let bypass = self.bypass.bps(now);
+        let sent = self.wire.bps(now);
+        let delivered = self
+            .deliveries
+            .iter()
+            .map(|(_, bps)| *bps)
+            .fold(0.0, f64::max);
+        if delivered > 0.0 {
+            if self.path_queued && delivered < FOLLOW_NARROW * sent {
+                if self.path_bps.is_none() {
+                    log::debug!(
+                        target: "webrtc",
+                        "pacer: the path delivers {:.0} kbit/s of {:.0} sent; pacing at it",
+                        delivered / 1000.0,
+                        sent / 1000.0
+                    );
+                }
+                self.path_bps = Some((delivered - bypass).max(MIN_PACE_BPS as f64));
+            } else if let Some(path) = self.path_bps {
+                self.path_bps = Some(path.max(delivered.min(sent) - bypass));
+            }
+        }
+        let Some(path) = self.path_bps else {
+            return;
+        };
+        if self.path_queued && now - self.queue_since > PATH_HOLD_MAX_S {
+            self.drain_spent = true;
+        }
+        let pace = if self.path_queued && !self.drain_spent {
+            self.held_back = false;
+            let delivering = if delivered > 0.0 {
+                (delivered - bypass).min(path)
+            } else {
+                path
+            };
+            (delivering * (1.0 - queue_s / FOLLOW_DRAIN_S)).max(FOLLOW_DRAIN_FLOOR * path)
+        } else {
+            path.max(self.pace_bps as f64)
+        };
+        let ceiling = self.pace_factor() * self.target_bps() as f64;
+        self.pace_bps = (pace.min(ceiling) as u64).max(MIN_PACE_BPS);
+        self.apply_pace(now);
+    }
+
+    /// The hold `set_path_queue` describes.
+    fn hold_path(&mut self, queue_s: f64, now: f64) {
         let present = queue_s * 1000.0 > TWCC_QUEUE_MS;
         if !present {
             self.hold_spent = false;
@@ -550,9 +728,18 @@ impl Pacer {
         if self.pace_bps as f64 >= ceiling {
             return;
         }
+        // A followed pace rises only on what shows the path may carry more: it held video back,
+        // with no queue standing on the path to drain.
+        let held_back = std::mem::take(&mut self.held_back);
+        if self.path_bps.is_some() && (!held_back || (self.path_queued && !self.drain_spent)) {
+            return;
+        }
         let grown =
             (self.pace_bps as f64 * (1.0 + OVERFLOW_RECOVERY_PER_S).powf(dt.min(4.0))) as u64;
         self.pace_bps = (ceiling as u64).min(grown.max(MIN_PACE_BPS));
+        if self.pace_bps as f64 >= ceiling {
+            self.path_bps = None;
+        }
         self.apply_pace(now);
     }
 
@@ -598,9 +785,9 @@ impl Pacer {
 
     fn refresh_windows(&mut self, now: f64) {
         let ceiling = (self.pace_factor() * self.target_bps() as f64) as u64;
-        // Until the first brake the active target owns the pace; afterwards it can only
-        // clamp the AIMD-controlled pace.
-        self.pace_bps = if self.ever_overflowed {
+        // Until the first brake, or a followed path's rate, the active target owns the pace;
+        // afterwards it can only clamp it.
+        self.pace_bps = if self.ever_overflowed || self.path_bps.is_some() {
             self.pace_bps.min(ceiling)
         } else {
             ceiling
@@ -712,6 +899,15 @@ impl Pacer {
         self.bytes_queued as f64 * 8.0 / self.pace_bps.max(1) as f64
     }
 
+    /// The part of a packet's wait to reach the peer that it spends here, counted with the queue
+    /// standing on the path: `drain_s`, but at a followed path's rate where a drain holds the pace
+    /// under it, since what the drain keeps here it takes off the path's queue, and the two
+    /// together leave at that rate.
+    pub fn backlog_s(&self) -> f64 {
+        let pace = (self.pace_bps as f64).max(self.path_bps.unwrap_or(0.0));
+        self.bytes_queued as f64 * 8.0 / pace.max(1.0)
+    }
+
     /// The frames whose last packet waits in the queue.
     pub fn frames_pending(&self) -> usize {
         self.frame_ends.len()
@@ -767,6 +963,10 @@ impl Pacer {
         let n = data.len();
         if class == Class::Rtcp {
             self.stats.fastpath_bytes += n as u64;
+            if tag.is_some() {
+                self.bypass.add(n, now);
+                self.wire.add(n, now);
+            }
             return Verdict::SendNow;
         }
         self.maybe_recover_pace(now);
@@ -814,6 +1014,7 @@ impl Pacer {
                 self.credit -= n as f64;
                 self.stats.fastpath_bytes += n as u64;
                 if let Some(tag) = tag {
+                    self.wire.add(n, now);
                     self.left(tag, now);
                 }
                 return Verdict::SendNow;
@@ -832,6 +1033,7 @@ impl Pacer {
         queue.push_back(Queued { data, tag, at: now });
         if class == Class::Video {
             self.video_bytes += n;
+            self.held_back = true;
         }
         self.bytes_queued += n;
         if self.bytes_queued as u64 > self.stats.queue_max_bytes {
@@ -1007,6 +1209,9 @@ impl Pacer {
                 }
                 self.credit -= size as f64;
                 self.stats.paced_bytes += size as u64;
+                if head_tag.is_some() {
+                    self.wire.add(size, now);
+                }
                 out.push(Outgoing {
                     data: item.data,
                     class,
@@ -1214,7 +1419,7 @@ mod tests {
             "a steered target paces at PACE_FACTOR of it"
         );
         let open = p.video_cap_bytes();
-        p.set_path_queue(0.3, now);
+        p.set_path_queue(0.3, None, now);
         assert_eq!(
             p.pace_bps(),
             1_000_000,
@@ -1228,7 +1433,7 @@ mod tests {
                         .max(p.frame_floor_bytes),
             "and the video queue to what the pace sends in CAP_MIN_MS"
         );
-        p.set_path_queue(0.01, now + 0.5);
+        p.set_path_queue(0.01, None, now + 0.5);
         assert_eq!(
             p.pace_bps(),
             2_500_000,
@@ -1243,20 +1448,20 @@ mod tests {
         let mut p = Pacer::new(ENCODER_BPS, start);
         let now = start + GOODPUT_WARMUP_S + 1.0;
         p.set_steered_bps(Some(1_000_000), now);
-        p.set_path_queue(0.1, now);
+        p.set_path_queue(0.1, None, now);
         assert_eq!(
             p.pace_bps(),
             2_500_000,
             "a queue the steer leaves standing keeps the bursts"
         );
         p.set_goodput_bps(Some(900_000), now + 0.1);
-        p.set_path_queue(0.1, now + 0.1);
+        p.set_path_queue(0.1, None, now + 0.1);
         assert_eq!(
             p.pace_bps(),
             1_000_000,
             "one whose wire cut in several places is too short for them"
         );
-        p.set_path_queue(0.1, now + 0.2 + PATH_HOLD_LOSS_S);
+        p.set_path_queue(0.1, None, now + 0.2 + PATH_HOLD_LOSS_S);
         assert_eq!(p.pace_bps(), 2_500_000, "until that cut is past");
     }
 
@@ -1265,23 +1470,23 @@ mod tests {
         let mut now = 10.0;
         let mut p = Pacer::new(ENCODER_BPS, now);
         p.set_steered_bps(Some(1_000_000), now);
-        p.set_path_queue(0.3, now);
+        p.set_path_queue(0.3, None, now);
         while now < 10.0 + PATH_HOLD_MAX_S - 0.1 {
             now += 0.1;
-            p.set_path_queue(0.3, now);
+            p.set_path_queue(0.3, None, now);
             assert_eq!(p.pace_bps(), 1_000_000);
         }
         now += 0.2;
-        p.set_path_queue(0.3, now);
+        p.set_path_queue(0.3, None, now);
         assert_eq!(
             p.pace_bps(),
             2_500_000,
             "a queue past the longest hold is let go"
         );
-        p.set_path_queue(0.3, now + 1.0);
+        p.set_path_queue(0.3, None, now + 1.0);
         assert_eq!(p.pace_bps(), 2_500_000, "and held no more while it stands");
-        p.set_path_queue(0.0, now + 2.0);
-        p.set_path_queue(0.3, now + 3.0);
+        p.set_path_queue(0.0, None, now + 2.0);
+        p.set_path_queue(0.3, None, now + 3.0);
         assert_eq!(
             p.pace_bps(),
             1_000_000,
@@ -1295,7 +1500,7 @@ mod tests {
         let mut p = Pacer::new(ENCODER_BPS, start);
         let now = start + GOODPUT_WARMUP_S + 1.0;
         p.set_steered_bps(Some(1_000_000), now);
-        p.set_path_queue(0.3, now);
+        p.set_path_queue(0.3, None, now);
         p.set_goodput_bps(Some(600_000), now);
         p.on_overflow(now);
         let braked = p.pace_bps();
@@ -1303,7 +1508,7 @@ mod tests {
             braked < 1_000_000,
             "the brake goes under the held pace: {braked}"
         );
-        p.set_path_queue(0.0, now + 0.5);
+        p.set_path_queue(0.0, None, now + 0.5);
         assert_eq!(
             p.pace_bps(),
             braked,
@@ -1316,17 +1521,278 @@ mod tests {
         let now = 10.0;
         let mut p = Pacer::new(ENCODER_BPS, now);
         let open = p.pace_bps();
-        p.set_path_queue(0.3, now);
+        p.set_path_queue(0.3, None, now);
         assert_eq!(
             p.pace_bps(),
             open,
             "with congestion control off nothing drains the queue"
         );
         p.set_steered_bps(Some(1_000_000), now);
-        p.set_path_queue(0.3, now + 0.1);
+        p.set_path_queue(0.3, None, now + 0.1);
         assert_eq!(p.pace_bps(), 1_000_000);
         p.set_steered_bps(None, now + 0.2);
         assert_eq!(p.pace_bps(), open, "and turning it off ends a hold");
+    }
+
+    /// Offer `video_bps` of video in 1200-byte packets and `audio_bps` of audio in 160-byte ones,
+    /// each numbered for transport-wide feedback, from `from` to `to`, draining every
+    /// millisecond, as a peer's media task does.
+    fn stream(p: &mut Pacer, from: f64, to: f64, video_bps: f64, audio_bps: f64) {
+        stream_with_data(p, from, to, video_bps, audio_bps, 0.0);
+    }
+
+    /// `stream`, with `data_bps` of data-channel packets beside it, which nothing numbers.
+    fn stream_with_data(
+        p: &mut Pacer,
+        from: f64,
+        to: f64,
+        video_bps: f64,
+        audio_bps: f64,
+        data_bps: f64,
+    ) {
+        let (mut video, mut audio, mut data) = (0.0, 0.0, 0.0);
+        let mut seq = (from * 1000.0) as u16;
+        let mut out = Vec::new();
+        let mut now = from;
+        while now < to {
+            video += video_bps / 8.0 * 0.001;
+            audio += audio_bps / 8.0 * 0.001;
+            data += data_bps / 8.0 * 0.001;
+            while video >= 1200.0 {
+                video -= 1200.0;
+                seq = seq.wrapping_add(1);
+                p.send(packet(), Class::Video, Some(seq), now);
+            }
+            while audio >= 160.0 {
+                audio -= 160.0;
+                seq = seq.wrapping_add(1);
+                p.send(Bytes::from(vec![0u8; 160]), Class::AUDIO, Some(seq), now);
+            }
+            while data >= 1200.0 {
+                data -= 1200.0;
+                p.send(packet(), Class::Data, None, now);
+            }
+            p.drain(now, &mut out);
+            out.clear();
+            now += 0.001;
+        }
+    }
+
+    /// A pacer following its path, which a queue showed delivering `delivered` while 8 Mbit/s of
+    /// video and 128 kbit/s of audio left it; the time after.
+    fn following(delivered: f64) -> (Pacer, f64) {
+        let mut now = 10.0;
+        let mut p = Pacer::new(ENCODER_BPS, now);
+        p.set_follows_path(true, now);
+        stream(&mut p, now, now + 1.0, 8e6, 128e3);
+        now += 1.0;
+        p.set_path_queue(0.3, Some(delivered), now);
+        (p, now)
+    }
+
+    #[test]
+    fn a_page_beside_the_owner_is_paced_at_what_its_path_delivers() {
+        let now = 10.0;
+        let mut p = Pacer::new(ENCODER_BPS, now);
+        p.set_follows_path(true, now);
+        assert_eq!(
+            p.pace_bps(),
+            20_000_000,
+            "until a queue shows its path narrower, at the target's multiple"
+        );
+        let (mut p, now) = following(2_600_000.0);
+        let path = 2_600_000.0 - 128_000.0;
+        let near = |pace: u64, want: f64| (pace as f64 - want).abs() < 0.02 * want;
+        assert!(
+            near(p.pace_bps(), 0.7 * path),
+            "what the path delivered less the audio beside it, and less again by what drains \
+             0.3 s of queue in FOLLOW_DRAIN_S: {}",
+            p.pace_bps()
+        );
+        p.set_path_queue(0.1, Some(2_600_000.0), now + 0.1);
+        assert!(near(p.pace_bps(), 0.9 * path), "{}", p.pace_bps());
+        p.set_path_queue(0.9, Some(2_600_000.0), now + 0.2);
+        assert!(
+            near(p.pace_bps(), FOLLOW_DRAIN_FLOOR * path),
+            "no lower than the floor: {}",
+            p.pace_bps()
+        );
+        p.set_path_queue(0.0, None, now + 0.3);
+        assert!(
+            near(p.pace_bps(), path),
+            "the queue drained, at the path's rate: {}",
+            p.pace_bps()
+        );
+        p.set_encoder_bps(6_000_000, now + 0.4);
+        assert!(
+            near(p.pace_bps(), path),
+            "which a new target only clamps: {}",
+            p.pace_bps()
+        );
+    }
+
+    #[test]
+    fn a_data_channel_transfer_does_not_read_as_a_narrow_path() {
+        let mut now = 10.0;
+        let mut p = Pacer::new(ENCODER_BPS, now);
+        p.set_follows_path(true, now);
+        stream_with_data(&mut p, now, now + 1.0, 2e6, 128e3, 6e6);
+        now += 1.0;
+        p.set_path_queue(0.05, Some(2_150_000.0), now);
+        assert_eq!(
+            p.pace_bps(),
+            20_000_000,
+            "feedback acknowledges none of the channel's packets, so they are not what the path \
+             fell short of"
+        );
+    }
+
+    #[test]
+    fn a_path_not_shown_narrower_than_the_stream_keeps_the_targets_multiple() {
+        let (p, _) = following(7_900_000.0);
+        assert_eq!(
+            p.pace_bps(),
+            20_000_000,
+            "a queue the path stood while delivering what left here: a longer way, not a narrower one"
+        );
+        let mut now = 10.0;
+        let mut p = Pacer::new(ENCODER_BPS, now);
+        stream(&mut p, now, now + 1.0, 8e6, 128e3);
+        now += 1.0;
+        p.set_path_queue(0.3, Some(2_600_000.0), now);
+        assert_eq!(
+            p.pace_bps(),
+            20_000_000,
+            "the owner, or a page alone, is not paced at its path"
+        );
+    }
+
+    /// Queue one video packet behind no credit at `now`, as a pace short of the stream holds it.
+    fn hold_back(p: &mut Pacer, now: f64) {
+        p.set_credit(0.0, now);
+        p.send(packet(), Class::Video, None, now);
+    }
+
+    #[test]
+    fn a_followed_pace_rises_only_while_it_holds_video_back_with_no_queue_standing() {
+        let (mut p, mut now) = following(2_600_000.0);
+        p.set_path_queue(0.0, None, now);
+        let path = p.pace_bps();
+        p.maybe_recover_pace(now + 0.5);
+        assert_eq!(p.pace_bps(), path, "holding nothing back shows no room");
+        now += 0.5;
+        hold_back(&mut p, now);
+        p.maybe_recover_pace(now + 0.3);
+        now += 0.3;
+        assert!(
+            p.pace_bps() > path,
+            "holding video back with no queue standing: {} > {path}",
+            p.pace_bps()
+        );
+        p.set_path_queue(0.2, Some(2_600_000.0), now);
+        let drained = p.pace_bps();
+        assert!(drained < path, "a queue drains: {drained}");
+        hold_back(&mut p, now);
+        p.maybe_recover_pace(now + 0.3);
+        now += 0.3;
+        assert_eq!(p.pace_bps(), drained, "and holds the pace while it stands");
+        p.set_path_queue(0.0, None, now);
+        assert!(p.pace_bps() >= path);
+        for _ in 0..60 {
+            hold_back(&mut p, now);
+            now += 0.3;
+        }
+        p.maybe_recover_pace(now);
+        assert_eq!(p.pace_bps(), 20_000_000, "risen to its ceiling");
+        p.set_path_queue(0.3, Some(19_000_000.0), now);
+        assert_eq!(
+            p.pace_bps(),
+            20_000_000,
+            "where it forgot the path's rate: a queue that does not show it narrower leaves it"
+        );
+    }
+
+    #[test]
+    fn a_burst_or_a_stall_read_under_a_queue_does_not_misread_the_path() {
+        let (mut p, mut now) = following(2_600_000.0);
+        p.set_path_queue(0.0, None, now);
+        let path = p.pace_bps() as f64;
+        let near = |pace: u64, want: f64| (pace as f64 - want).abs() < 0.02 * path;
+        stream(&mut p, now, now + 1.0, 2.4e6, 128e3);
+        now += 1.0;
+        p.set_path_queue(0.25, Some(40_000_000.0), now);
+        assert!(
+            near(p.pace_bps(), 0.75 * path),
+            "a burst released after a stall reads faster than the path, and raises its rate no \
+             higher than what left here: {} of {path}",
+            p.pace_bps()
+        );
+        p.set_path_queue(0.0, None, now + 0.1);
+        stream(&mut p, now, now + 1.5, 2.4e6, 128e3);
+        now += 1.5;
+        p.set_path_queue(0.2, Some(2_600_000.0), now);
+        p.set_path_queue(0.25, Some(1_000_000.0), now + 0.1);
+        assert!(
+            near(p.pace_bps(), 0.75 * path),
+            "a stall inside one feedback reads slower, and the most the last second read stands: {}",
+            p.pace_bps()
+        );
+        let until = now + 0.1 + FOLLOW_RATE_WINDOW_S + 0.2;
+        now += 0.1;
+        while now < until {
+            stream(&mut p, now, now + 0.1, 2.4e6, 128e3);
+            now += 0.1;
+            p.set_path_queue(0.25, Some(1_000_000.0), now);
+        }
+        assert!(
+            near(p.pace_bps(), 0.75 * (1_000_000.0 - 128_000.0)),
+            "a path read narrower through a whole window is: {}",
+            p.pace_bps()
+        );
+    }
+
+    #[test]
+    fn a_drain_past_the_longest_hold_paces_at_the_path_until_the_queue_clears() {
+        let (mut p, mut now) = following(2_600_000.0);
+        let start = now;
+        while now < start + PATH_HOLD_MAX_S - 0.1 {
+            now += 0.1;
+            p.set_path_queue(0.3, Some(2_600_000.0), now);
+        }
+        let drained = p.pace_bps();
+        now += 0.2;
+        p.set_path_queue(0.3, Some(2_600_000.0), now);
+        assert!(
+            p.pace_bps() > drained,
+            "a queue standing past the longest hold is not this stream's to drain"
+        );
+        p.set_path_queue(0.0, None, now + 1.0);
+        p.set_path_queue(0.3, Some(2_600_000.0), now + 2.0);
+        assert_eq!(p.pace_bps(), drained, "one standing anew is");
+    }
+
+    #[test]
+    fn leaving_the_owners_side_gives_the_targets_multiple_back() {
+        let (mut p, now) = following(2_600_000.0);
+        assert!(p.pace_bps() < 20_000_000);
+        p.set_follows_path(false, now);
+        assert_eq!(p.pace_bps(), 20_000_000);
+        let (mut p, now) = following(2_600_000.0);
+        p.force_braked(1_000_000, now);
+        p.set_follows_path(false, now);
+        assert_eq!(
+            p.pace_bps(),
+            20_000_000,
+            "a brake taken beside the owner included"
+        );
+        p.set_path_queue(0.3, Some(2_600_000.0), now + 0.1);
+        assert_eq!(p.pace_bps(), 20_000_000);
+        p.set_follows_path(true, now + 0.2);
+        assert_eq!(
+            p.pace_bps(),
+            20_000_000,
+            "and back beside it, the path's rate is read anew"
+        );
     }
 
     fn drain_events(p: &mut Pacer) -> Vec<PacerEvent> {

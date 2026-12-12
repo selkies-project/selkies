@@ -72,14 +72,14 @@ if [ -n "$need_selkies$need_xvfb" ]; then
     version='${SELKIES_VERSION}'
     if [ -z "$version" ]; then
       # The latest release's tag, from the redirect GitHub answers without its rate-limited API
-      version=$(curl -fsSLI -o /dev/null -w '%%{url_effective}' https://github.com/selkies-project/selkies/releases/latest)
+      version=$(curl --proto '=https' -fsSLI -o /dev/null -w '%%{url_effective}' https://github.com/selkies-project/selkies/releases/latest)
       version=$${version##*/}
     fi
     work=$(mktemp -d)
     url=https://github.com/selkies-project/selkies/releases/download/$version
     pkg=
     for name in "$${pkgs[@]}"; do
-      if curl -fsSL -o "$work/selkies-$version-$name" "$url/selkies-$version-$name"; then
+      if curl --proto '=https' -fsSL -o "$work/selkies-$version-$name" "$url/selkies-$version-$name"; then
         pkg=$name
         break
       fi
@@ -91,10 +91,10 @@ if [ -n "$need_selkies$need_xvfb" ]; then
     fi
     # Checked against the release's SHA256SUMS, or the digest GitHub records for
     # the asset where the release predates that file
-    if curl -fsL -o "$work/SHA256SUMS" "$url/SHA256SUMS"; then
+    if curl --proto '=https' -fsL -o "$work/SHA256SUMS" "$url/SHA256SUMS"; then
       sum=$(awk -v f="selkies-$version-$pkg" '$2 == f { print $1 }' "$work/SHA256SUMS")
     else
-      sum=$(curl -fsSL "https://api.github.com/repos/selkies-project/selkies/releases/tags/$version" | tr -d ' \n' | sed 's/[,{}]/\n/g' \
+      sum=$(curl --proto '=https' -fsSL "https://api.github.com/repos/selkies-project/selkies/releases/tags/$version" | tr -d ' \n' | sed 's/[,{}]/\n/g' \
         | awk -v f="\"name\":\"selkies-$version-$pkg\"" '$0 == f { hit = 1 } hit && !found && sub(/^"digest":"sha256:/, "") { sub(/"$/, ""); print; found = 1 }') || sum=
     fi
     if [ -z "$sum" ] || [ "$(sha256sum "$work/selkies-$version-$pkg" | cut -d' ' -f1)" != "$sum" ]; then

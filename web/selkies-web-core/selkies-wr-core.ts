@@ -69,10 +69,11 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setTrackpadSpeed`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setTrackpadSpeed`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
  * `pipelineStatusUpdate`, `effectiveCursorState`, `scalingDpiFollowed`,
+ * `screenScalingChanged` (lib/screen-scaling.ts),
  * `serverSettings`, `clipboardContentUpdate`, `fileUpload` warnings, `trackpadModeUpdate`,
  * `clientRoleUpdate`, `displayRefresh` (the same refresh), `toggleDashboard`,
  * `toggleTouchGamepad`, `transportAdvice`. The frame rate asked for follows the display's refresh
@@ -98,16 +99,20 @@ import { installAuthGuard } from './lib/auth-guard.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, resolveBoolean, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC } from './lib/conditional-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isMacDesktop, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
+import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC } from './lib/conditional-settings.ts';
+import { createInputToggles } from './lib/input-toggles.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
+import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
 import { StreamStats, DecodeCapability, webrtcDecoder, FIRST_SAMPLE_MS } from './lib/stream-stats.ts';
 import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
 import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
+import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
+import type { ScreenWatch } from './lib/screen-scaling.ts';
 import { DISPLAY_SETTINGS, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
 import type { ClipboardChannelMessage, CursorData, DisplayConfig, DisplaySettingsPayload, PrintDocument, SettingsPayload } from './lib/webrtc.ts';
 import type { ClipboardDigest, ClipboardSkip } from './lib/clipboard-sync.ts';
@@ -122,9 +127,11 @@ import { isRoleVerdict } from './lib/input.ts';
 import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { errorName, messageOf, stringOr } from './lib/narrow.ts';
+import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
 installAuthGuard();
 installSessionCookie();
+installConsoleDiagnostics();
 
 /**
  * Local keyboard layout hint, resolved once at script init so it is ready by
@@ -300,6 +307,61 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let logEntries: string[] = [];
 	let debugEntries: string[] = [];
 	window.selkiesLogs = { log: logEntries, debug: debugEntries };
+	window.selkiesCollectTransportDiagnostics = async (): Promise<Record<string, unknown>> => {
+		const latest = window.stream_stats?.latest ?? null;
+		const base: Record<string, unknown> = {
+			transport: 'webrtc',
+			status,
+			encoder: encoder || null,
+			rate_control_mode: rateControlMode,
+			fps: window.fps ?? null,
+			rtt_ms: latest?.rtt_ms ?? null,
+		};
+		if (activeWebrtcClient && activeWebrtcClient.peerConnection) {
+			try {
+				const stats = await activeWebrtcClient.getConnectionStats();
+				const video = stats.reports.videoRTP;
+				const audio = stats.reports.audioRTP;
+				const pair = stats.reports.selectedCandidatePairId
+					? stats.reports.candidatePairs[stats.reports.selectedCandidatePairId]
+					: undefined;
+				const localCandidate = pair?.localCandidateId
+					? stats.reports.localCandidates[pair.localCandidateId]
+					: undefined;
+				const remoteCandidate = pair?.remoteCandidateId
+					? stats.reports.remoteCandidates[pair.remoteCandidateId]
+					: undefined;
+				const videoCodec = video?.codecId
+					? stats.reports.codecs[video.codecId]?.mimeType ?? null
+					: (stats.video.codecName || null);
+				const audioCodec = audio?.codecId
+					? stats.reports.codecs[audio.codecId]?.mimeType ?? null
+					: null;
+				base.webrtc = {
+					connection_state: activeWebrtcClient.peerConnection.connectionState,
+					ice_connection_state: activeWebrtcClient.peerConnection.iceConnectionState,
+					rtt_ms: typeof pair?.currentRoundTripTime === 'number'
+						? Math.round(pair.currentRoundTripTime * 1000 * 10) / 10 : null,
+					packets_lost: (video?.packetsLost ?? 0) + (audio?.packetsLost ?? 0),
+					nack_count: video?.nackCount ?? 0,
+					pli_count: video?.pliCount ?? 0,
+					frames_dropped: video?.framesDropped ?? 0,
+					freezes: video?.freezeCount ?? 0,
+					jitter_buffer_ms: video?.jitterBufferEmittedCount
+						? Math.round((1000 * (video.jitterBufferDelay ?? 0) / video.jitterBufferEmittedCount) * 100) / 100
+						: null,
+					video_codec: videoCodec,
+					audio_codec: audioCodec,
+					local_candidate_type: localCandidate?.candidateType ?? null,
+					remote_candidate_type: remoteCandidate?.candidateType ?? null,
+					protocol: remoteCandidate?.protocol ?? localCandidate?.protocol ?? null,
+				};
+			} catch {
+				// Peer connection closed or unavailable during stats read.
+			}
+		}
+		return base;
+	};
 	let status = 'connecting';
 	let clipboardStatus = 'disabled';
 	/** Server-synced direction gates: in is client to server, out is server to client. */
@@ -513,14 +575,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	let useBrowserCursors = true;
 	/**
-	 * Whether pointer lock asks for raw (unaccelerated) movement: seeded from
-	 * localStorage over the platform default on connect, resolved through the
-	 * shared ladder on every settings payload (`resolvedRawPointerMotion`),
-	 * then updated by a dashboard pick (persisted) or a server-pushed value
-	 * (not persisted, so a later server-side change stays re-pushable).
-	 */
-	let rawPointerMotion = true;
-	/**
 	 * Whether a secondary display page is connected (server display-config
 	 * broadcast). Multi-monitor forces browser-cursor rendering: the
 	 * server-drawn cursor overlay tracks only one capture region.
@@ -682,12 +736,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
 		'video_bitrate', 'force_aligned_resolution', 'scaling_dpi'
 	];
+	/**
+	 * The localStorage key a setting is stored under: the app prefix, a
+	 * `_display2` suffix for keys in `PER_DISPLAY_SETTINGS` on the second
+	 * display, and the screen for keys kept per screen (lib/screen-scaling.ts).
+	 */
 	const storageKeyFor = (key: string): string => {
 		const prefixedKey = `${storageAppName}_${key}`;
-		if (storageDisplayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-			return `${prefixedKey}_${storageDisplayId}`;
-		}
-		return prefixedKey;
+		return screenScopedKey(key, (storageDisplayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+			? `${prefixedKey}_${storageDisplayId}` : prefixedKey);
 	};
 	// A tab that holds nothing gets its picks back (lib/held-settings.ts).
 	restoreHeldPicks(storageKeyFor, storageAppName);
@@ -776,13 +833,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		} catch (e) { /* postMessage unavailable */ }
 	}
 
-	/** Applies the raw pointer motion setting to the input handler. */
-	function applyRawPointerMotion(): void {
-		if (input && typeof input.setRawPointerMotion === 'function') {
-			input.setRawPointerMotion(rawPointerMotion);
-		}
-	}
-
 	/** How far the trackpad moves the pointer: the dashboards' pick, persisted here. */
 	let trackpadSpeed = 1;
 	/** Applies the trackpad speed to the input handler. */
@@ -801,31 +851,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
-	/**
-	 * Whether a macOS Command chord is sent as its Control chord, resolved off
-	 * the shared ladder on every settings payload, then updated by a dashboard
-	 * pick (persisted) or a server-pushed value (not persisted).
-	 */
-	let macCmdAsCtrl = true;
-	/** Applies the Command-as-Control setting to the input handler. */
-	function applyMacCmdAsCtrl(): void {
-		if (input && typeof input.setMacCmdAsCtrl === 'function') {
-			input.setMacCmdAsCtrl(macCmdAsCtrl);
-		}
-	}
-
-	/**
-	 * Whether a macOS Control-click is sent as a right click, resolved off the
-	 * shared ladder on every settings payload, then updated by a dashboard
-	 * pick (persisted) or a server-pushed value (not persisted).
-	 */
-	let macCtrlClickAsRightClick = false;
-	/** Applies the Control-click-as-right-click setting to the input handler. */
-	function applyMacCtrlClickAsRightClick(): void {
-		if (input && typeof input.setMacCtrlClickAsRightClick === 'function') {
-			input.setMacCtrlClickAsRightClick(macCtrlClickAsRightClick);
-		}
-	}
 	/** Whether the client keeps its own chords rather than passing them on. */
 	let keyboardShortcuts = true;
 	let printJobs: PrintJobs | null = null;
@@ -836,43 +861,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
-	/**
-	 * The `raw_pointer_motion` the deployment implies, off the shared ladder: a
-	 * locked or operator value, else the client's stored pick, else the platform
-	 * default (off on macOS). Resolved here because pointer lock is taken from
-	 * the stream, whether or not a settings panel ever mounts.
-	 * @param serverSettings The `server_settings` payload.
-	 * @returns
-	 */
-	function resolvedRawPointerMotion(serverSettings: Record<string, ServerSettingEntry>): boolean {
-		return resolveBoolean(RAW_POINTER_MOTION_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-			(key: string): string | null => getStringParam(key, null));
-	}
-
-	/**
-	 * The `mac_cmd_as_ctrl` the deployment implies, off the shared ladder.
-	 * Resolved here for the reason raw pointer motion is: the keyboard is taken
-	 * from the stream, whether or not a settings panel ever mounts.
-	 * @param serverSettings The `server_settings` payload.
-	 * @returns
-	 */
-	function resolvedMacCmdAsCtrl(serverSettings: Record<string, ServerSettingEntry>): boolean {
-		return resolveBoolean(MAC_CMD_AS_CTRL_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-			(key: string): string | null => getStringParam(key, null));
-	}
-
-	/**
-	 * The `mac_ctrl_click_as_right_click` the deployment implies, off the
-	 * shared ladder, resolved here for the reason `mac_cmd_as_ctrl` is: the
-	 * pointer is taken from the stream, whether or not a settings panel ever
-	 * mounts.
-	 * @param serverSettings The `server_settings` payload.
-	 * @returns
-	 */
-	function resolvedMacCtrlClickAsRightClick(serverSettings: Record<string, ServerSettingEntry>): boolean {
-		return resolveBoolean(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-			(key: string): string | null => getStringParam(key, null));
-	}
+	/** The input handler's on/off settings: raw pointer motion is seeded from its stored pick on connect. */
+	const inputToggles = createInputToggles({
+		handler: () => input,
+		readStored: (key: string): string | null => getStringParam(key, null),
+		store: setBoolParam,
+	});
 
 	/**
 	 * The `use_css_scaling` the deployment implies, off the shared ladder: a
@@ -1697,6 +1691,42 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	}
 
 	/**
+	 * Applies the scaling picks of the screen the window moved to: the
+	 * operator's `scaling_dpi`, else its stored UI-scaling pick, else the
+	 * derived default, and its HiDPI choice off the shared ladder
+	 * (lib/screen-scaling.ts keys both per screen). A HiDPI change goes
+	 * through `setUseCssScaling`, which re-requests the stream and pushes the
+	 * new DPI; a DPI change alone is pushed here. Neither is stored, since the
+	 * keys now name the new screen and hold its own picks. The values in force
+	 * are posted as `screenScalingChanged` for the dashboards. Viewers change
+	 * nothing.
+	 * @param screenId The screen the window is on now.
+	 * @param previous The screen it was on.
+	 */
+	function followScreenScaling(screenId: string, previous: string): void {
+		if (isSharedMode || clientRole === CLIENT_VIEWER) return;
+		const dpi = operatorScalingDpi(lastServerSettings)
+			?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
+		const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
+		lastFollowedDpr = window.devicePixelRatio || 1;
+		console.log(`Screen changed from ${previous} to ${screenId}: scaling_dpi ${dpi}, HiDPI ${css ? 'off' : 'on'}.`);
+		const dpiChanged = dpi !== scalingDPI;
+		scalingDPI = dpi;
+		window.postMessage({ type: 'screenScalingChanged', scaling_dpi: dpi, use_css_scaling: css }, window.location.origin);
+		if (css !== useCssScaling) {
+			window.postMessage({ type: 'setUseCssScaling', value: css, persist: false }, window.location.origin);
+		} else if (dpiChanged) {
+			followStreamDensity();
+			pushScalingDpi();
+			if (useCssScaling && !window.manualResolution && input) handleResizeUI();
+		}
+	}
+	// Every path that may mean another screen asks the watch first, so the new
+	// screen's scaling is in force before the stream is sized for it. Started
+	// by initialize and stopped by cleanup.
+	let screenWatch: ScreenWatch | null = null;
+
+	/**
 	 * The stream resolution `sendResolutionToServer` asks for `width` x `height`,
 	 * with the density it multiplied them by.
 	 * @param width
@@ -1766,6 +1796,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/** Debounces window resizes into handleResizeUI. */
 	function resizeStart(): void {
+		screenWatch?.check();
 		maybeFollowDpr();
 		rtime = new Date();
 		if (rtimeout === false) {
@@ -1824,7 +1855,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	const watchDevicePixelRatio = (): void => {
 		let mql: MediaQueryList | null = null;
+		// What the poll compares against: the screen watch moves lastFollowedDpr on its own.
+		let seenDpr = window.devicePixelRatio || 1;
 		const onDprChange = (): void => {
+			seenDpr = window.devicePixelRatio || 1;
+			screenWatch?.check();
 			maybeFollowDpr();
 			if (!window.manualResolution && !isSharedMode) { resizeStart(); }
 			arm();
@@ -1838,7 +1873,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		arm();
 		// An emulated density change fires neither the query nor a resize;
 		// a slow poll of the live value catches those too.
-		setInterval((): void => { if ((window.devicePixelRatio || 1) !== lastFollowedDpr) onDprChange(); }, 1000);
+		setInterval((): void => { if ((window.devicePixelRatio || 1) !== seenDpr) onDprChange(); }, 1000);
 	};
 	watchDevicePixelRatio();
 
@@ -2005,6 +2040,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			return;
 		}
 		let message = event.data;
+		if (inputToggles.pick(message.type, message.value)) return;
 		switch(message.type) {
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
@@ -2298,15 +2334,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					console.warn("Invalid value received for setUseBrowserCursors:", message.value);
 				}
 				break;
-			case 'setRawPointerMotion':
-				if (typeof message.value === 'boolean') {
-					rawPointerMotion = message.value;
-					setBoolParam('raw_pointer_motion', message.value);
-					applyRawPointerMotion();
-				} else {
-					console.warn("Invalid value received for setRawPointerMotion:", message.value);
-				}
-				break;
 			case 'setTrackpadSpeed':
 				if (typeof message.value === 'number' && Number.isFinite(message.value)) {
 					trackpadSpeed = message.value;
@@ -2323,24 +2350,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					applyGamepadRumble();
 				} else {
 					console.warn("Invalid value received for setGamepadRumble:", message.value);
-				}
-				break;
-			case 'setMacCmdAsCtrl':
-				if (typeof message.value === 'boolean') {
-					macCmdAsCtrl = message.value;
-					setBoolParam('mac_cmd_as_ctrl', message.value);
-					applyMacCmdAsCtrl();
-				} else {
-					console.warn("Invalid value received for setMacCmdAsCtrl:", message.value);
-				}
-				break;
-			case 'setMacCtrlClickAsRightClick':
-				if (typeof message.value === 'boolean') {
-					macCtrlClickAsRightClick = message.value;
-					setBoolParam('mac_ctrl_click_as_right_click', message.value);
-					applyMacCtrlClickAsRightClick();
-				} else {
-					console.warn("Invalid value received for setMacCtrlClickAsRightClick:", message.value);
 				}
 				break;
 			case 'touchinput:trackpad':
@@ -2485,21 +2494,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			useBrowserCursors = !!settings.use_browser_cursors;
 			applyEffectiveCursorSetting();
 		}
-		if (settings.raw_pointer_motion !== undefined) {
-			// Never persisted: only the setRawPointerMotion message persists.
-			rawPointerMotion = !!settings.raw_pointer_motion;
-			applyRawPointerMotion();
-		}
-		if (settings.mac_cmd_as_ctrl !== undefined) {
-			// Never persisted: only the setMacCmdAsCtrl message persists.
-			macCmdAsCtrl = !!settings.mac_cmd_as_ctrl;
-			applyMacCmdAsCtrl();
-		}
-		if (settings.mac_ctrl_click_as_right_click !== undefined) {
-			// Never persisted: only the setMacCtrlClickAsRightClick message persists.
-			macCtrlClickAsRightClick = !!settings.mac_ctrl_click_as_right_click;
-			applyMacCtrlClickAsRightClick();
-		}
+		// Never persisted: only a dashboard pick persists a toggle.
+		inputToggles.push(settings);
 		if (settings.rate_control_mode !== undefined) {
 			rateControlMode = String(settings.rate_control_mode);
 			webrtc!.sendDataChannelMessage(`_rc,${rateControlMode}`);
@@ -2582,6 +2578,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const handleFileInputChange = fileUploader.handleFileInputChange;
 	const handleDragOver = fileUploader.handleDragOver;
 	const handleDrop = fileUploader.handleDrop;
+	/** The session's file dialogs answered from this page (`lib/file-dialogs.ts`). */
+	const fileDialogs = createFileDialogs({ uploader: fileUploader });
 
 	/**
 	 * Reads the pixel format the received video decodes to (`webrtcDecoder`):
@@ -3147,6 +3145,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			videoBitRate = getIntParam('video_bitrate', videoBitRate);
 			videoFramerate = getFloatParam('framerate', videoFramerate);
 			audioBitRate = getIntParam('audio_bitrate', audioBitRate);
+			screenWatch?.stop();
+			screenWatch = watchScreen(followScreenScaling);
 			if (!isSharedMode && !displayRefresh) {
 				window.displayRefreshRate = null;
 				displayRefresh = watchDisplayRefresh((rate: number): void => {
@@ -3173,7 +3173,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			antiAliasingEnabled = getBoolParam('antiAliasingEnabled', true);
 			trackpadMode = getBoolParam('trackpadMode', false);
 			useBrowserCursors = getBoolParam('use_browser_cursors', true);
-			rawPointerMotion = getBoolParam('raw_pointer_motion', Input.rawPointerMotion);
+			inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input.rawPointerMotion));
 			trackpadSpeed = getFloatParam('trackpad_speed', 1);
 			gamepadRumble = getBoolParam('gamepad_rumble', true);
 			force_aligned_resolution = getBoolParam('force_aligned_resolution', false);
@@ -3317,9 +3317,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 			if (trackpadMode) input.setTrackpadMode(true);
 			applyEffectiveCursorSetting();
-			applyRawPointerMotion();
-			applyMacCmdAsCtrl();
-			applyMacCtrlClickAsRightClick();
+			inputToggles.applyAll();
 			applyTrackpadSpeed();
 			applyGamepadRumble();
 			window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
@@ -3612,6 +3610,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				// A second display page is the same browser as the primary one.
 				if (printJobs && !urlFragmentKeyword().startsWith('#display2')) printJobs.announce(doc.name, doc.size_bytes);
 			};
+			webrtc.onfiledialog = (message: Record<string, unknown>): void => {
+				if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(message);
+			};
 			webrtc.onsystemaction = (action: string): void => {
 				if (action.startsWith('rumble,')) {
 					const [slot, strong, weak, ms] = action.split(',').slice(1).map(Number);
@@ -3854,21 +3855,7 @@ perms = parsed;
 				if (ebc && typeof ebc.value === 'boolean') {
 					enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
 				}
-				const rawMotion = resolvedRawPointerMotion(obj.settings);
-				if (rawMotion !== rawPointerMotion) {
-					rawPointerMotion = rawMotion;
-					applyRawPointerMotion();
-				}
-				const cmdAsCtrl = resolvedMacCmdAsCtrl(obj.settings);
-				if (cmdAsCtrl !== macCmdAsCtrl) {
-					macCmdAsCtrl = cmdAsCtrl;
-					applyMacCmdAsCtrl();
-				}
-				const ctrlClickAsRightClick = resolvedMacCtrlClickAsRightClick(obj.settings);
-				if (ctrlClickAsRightClick !== macCtrlClickAsRightClick) {
-					macCtrlClickAsRightClick = ctrlClickAsRightClick;
-					applyMacCtrlClickAsRightClick();
-				}
+				inputToggles.resolve(obj.settings);
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {
 					window.postMessage({ type: 'setUseCssScaling', value: cssScaling }, window.location.origin);
@@ -3994,6 +3981,8 @@ perms = parsed;
 			appName = null;
 			videoBitRate = 8000;
 			videoFramerate = 60;
+			screenWatch?.stop();
+			screenWatch = null;
 			if (displayRefresh) displayRefresh.stop();
 			displayRefresh = framerateSpan = framerateAsked = null;
 			audioBitRate = 128000;

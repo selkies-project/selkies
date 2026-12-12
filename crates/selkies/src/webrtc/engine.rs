@@ -140,6 +140,10 @@ pub trait EngineHost: Send + Sync + 'static {
     fn peer_owns_display(&self, _peer: &str) -> bool {
         true
     }
+    /// Whether a peer streams its display beside the display's owner, streaming it too.
+    fn peer_beside_owner(&self, _peer: &str) -> bool {
+        false
+    }
     /// One peer's tab pause.
     async fn video_consumer_active(&self, _peer: &str, _display: &str, _active: bool) {}
     /// One peer's audio pause.
@@ -1707,15 +1711,25 @@ impl RtcEngine {
         }
     }
 
-    /// Tell the primary's controller pages, or one channel, that a printed document waits.
-    pub fn send_print_document(&self, name: &str, size: u64, channel: Option<&ChannelTx>) {
-        let payload = json!({"name": name, "size_bytes": size});
+    /// Tell the primary's controller pages, or one channel, `kind` with its `payload`
+    /// (`print_document`, `file_dialog`, ...); how many were told.
+    pub fn send_announcement(
+        &self,
+        kind: &str,
+        payload: &Json,
+        channel: Option<&ChannelTx>,
+    ) -> usize {
         match channel {
-            Some(channel) => channel.send_typed("print_document", &payload),
+            Some(channel) => {
+                channel.send_typed(kind, payload);
+                1
+            }
             None => {
-                for (_, channel) in self.controller_channels(Some("primary"), false) {
-                    channel.send_typed("print_document", &payload);
+                let channels = self.controller_channels(Some("primary"), false);
+                for (_, channel) in &channels {
+                    channel.send_typed(kind, payload);
                 }
+                channels.len()
             }
         }
     }
@@ -2070,6 +2084,12 @@ impl SenderHooks for VideoSenderHooks {
         self.engine
             .upgrade()
             .map(|e| !e.host().peer_owns_display(&self.peer))
+    }
+
+    fn beside_owner(&self) -> bool {
+        self.engine
+            .upgrade()
+            .is_some_and(|e| e.host().peer_beside_owner(&self.peer))
     }
 
     fn on_resync(&mut self, frame_id: u16, reach: bool) -> Option<bool> {

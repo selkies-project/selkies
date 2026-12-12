@@ -72,7 +72,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setTrackpadSpeed`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setTrackpadSpeed`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -81,7 +81,8 @@
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), and posts
  * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`,
  * `systemApps`, `stats` (to the parent window), `clientRoleUpdate`,
- * `effectiveCursorState`, `scalingDpiFollowed`, `trackpadModeUpdate`,
+ * `effectiveCursorState`, `scalingDpiFollowed`,
+ * `screenScalingChanged` (lib/screen-scaling.ts), `trackpadModeUpdate`,
  * `clipboardContentUpdate`, the clipboard preview of lib/clipboard-sync.ts,
  * `fileUpload`, `displayRefresh` (the display's measured refresh,
  * lib/display-refresh.ts), `toggleDashboard`, and `toggleTouchGamepad`. The
@@ -139,9 +140,10 @@ import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, resolveBoolean, isEncoderBackends, tenBitStream, HIDPI_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC } from './lib/conditional-settings.ts';
+import { createInputToggles } from './lib/input-toggles.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isMacDesktop, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -150,6 +152,7 @@ import {
 // The same module by source, for the video worker's own copy of it.
 import wireCodecsSource from './lib/wire-codecs.ts?raw';
 import { StreamStats, DecodeCapability, webcodecsDecoder, FIRST_SAMPLE_MS } from './lib/stream-stats.ts';
+import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 // The decode gate, likewise by source, for the worker's own copy of it.
 import decodeGateSource from './lib/decode-gate.ts?raw';
 import decodePaceSource from './lib/decode-pace.ts?raw';
@@ -158,10 +161,13 @@ import { createChunkStamp } from './lib/chunk-stamp.ts';
 import { createFrameFit } from './lib/fit-frame.ts';
 import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
 import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
+import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
+import type { ScreenWatch } from './lib/screen-scaling.ts';
 import { DecodePace } from './lib/decode-pace.ts';
 import { DecodeGate } from './lib/decode-gate.ts';
 import { WebcamCapture, WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
+import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
 import type { ClipboardDigest, ClipboardSkip, LocalClipboardSender } from './lib/clipboard-sync.ts';
 import type { DisplayRefreshWatch } from './lib/display-refresh.ts';
@@ -282,6 +288,18 @@ function extractOpusFrames(arrayBuffer: ArrayBuffer): ArrayBuffer[] {
  * described in the module docblock.
  */
 export default function websockets(): void {
+installConsoleDiagnostics();
+window.selkiesCollectTransportDiagnostics = (): Promise<Record<string, unknown>> => {
+  const latest = window.stream_stats?.latest ?? null;
+  return Promise.resolve({
+    transport: 'websockets',
+    fps: window.fps ?? null,
+    rtt_ms: latest?.rtt_ms ?? null,
+    throttled: latest?.throttled ?? null,
+    audio_buffer_s: window.currentAudioBufferDuration ?? null,
+    audio_dropped: window.currentAudioDropped ?? null,
+  });
+};
 let isSecondaryDisplayConnected = false;
 /** Display rectangles (+ per-page scale) from the last DISPLAY_CONFIG_UPDATE. */
 let latestDisplayLayouts: DisplayLayouts | null = null;
@@ -307,7 +325,7 @@ interface SocketClose {
 /** A JSON message from the server on the session socket, by its `type`. */
 /** The JSON messages the server sends over the socket, by `type`. */
 const SERVER_MESSAGE_TYPES: readonly string[] = ['stream_info', 'stream_stats', 'display_settings', 'server_settings',
-  'server_apps', 'print_document', 'pipeline_status', 'stream_resolution'];
+  'server_apps', 'print_document', 'file_dialog', 'pipeline_status', 'stream_resolution'];
 
 /**
  * Whether a parsed socket message is one the server sends: a known `type`
@@ -326,6 +344,7 @@ function isServerMessage(value: unknown): value is ServerMessage {
     case 'server_apps':
     case 'pipeline_status': return true;
     case 'print_document': return typeof value.name === 'string' && typeof value.size_bytes === 'number';
+    case 'file_dialog': return typeof value.id === 'string';
     case 'stream_resolution': return dimension(value.width) && dimension(value.height);
     default: return false;
   }
@@ -351,6 +370,7 @@ type ServerMessage =
   | { type: 'display_settings' | 'server_settings'; settings: Record<string, ServerSettingEntry> }
   | { type: 'server_apps'; apps?: unknown }
   | ({ type: 'print_document' } & PrintDocument)
+  | { type: 'file_dialog'; id: string }
   | { type: 'pipeline_status'; video?: boolean; audio?: boolean }
   | { type: 'stream_resolution'; displayId?: string; width: number | string; height: number | string };
 
@@ -852,6 +872,41 @@ function maybeFollowDpr(): void {
     sendFullSettingsUpdateToServer('devicePixelRatio changed');
   }
 }
+
+/** The watch over which screen the window is on, while input is initialized. */
+let screenWatch: ScreenWatch | null = null;
+/**
+ * Applies the scaling picks of the screen the window moved to: the
+ * operator's `scaling_dpi`, else its stored UI-scaling pick, else the derived
+ * default, and its HiDPI choice off the shared ladder (lib/screen-scaling.ts
+ * keys both per screen). A HiDPI change goes through `setUseCssScaling`,
+ * which re-requests the stream and pushes the settings with the new DPI; a
+ * DPI change alone is pushed here. Neither is stored, since the keys now name
+ * the new screen and hold its own picks. The values in force are posted as
+ * `screenScalingChanged` for the dashboards. Viewers change nothing.
+ * @param screenId The screen the window is on now.
+ * @param previous The screen it was on.
+ */
+function followScreenScaling(screenId: string, previous: string): void {
+  if (isSharedMode || clientRole === 'viewer') return;
+  const dpi = operatorScalingDpi(lastServerSettings)
+    ?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
+  const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
+  lastFollowedDpr = window.devicePixelRatio || 1;
+  console.log(`Screen changed from ${previous} to ${screenId}: scaling_dpi ${dpi}, HiDPI ${css ? 'off' : 'on'}.`);
+  const dpiChanged = dpi !== scalingDPI;
+  scalingDPI = dpi;
+  window.postMessage({ type: 'screenScalingChanged', scaling_dpi: dpi, use_css_scaling: css }, window.location.origin);
+  if (css !== useCssScaling) {
+    receiveMessage({ origin: window.location.origin, data: { type: 'setUseCssScaling', value: css, persist: false } });
+  } else if (dpiChanged) {
+    followStreamDensity();
+    if (useCssScaling && !window.manual_resolution && typeof handleResizeUI_globalRef === 'function') {
+      handleResizeUI_globalRef();
+    }
+    sendFullSettingsUpdateToServer('screen changed');
+  }
+}
 let antiAliasingEnabled = true;
 let clipboard_in_enabled = true;
 let clipboard_out_enabled = true;
@@ -881,20 +936,6 @@ function applyEffectiveCursorSetting(): void {
         window.postMessage({ type: 'effectiveCursorState', value: finalSetting }, window.location.origin);
     } catch (e) { /* postMessage unavailable */ }
 }
-/**
- * Whether pointer lock asks for raw (unaccelerated) movement: seeded from
- * localStorage over the platform default at init, resolved through the shared
- * ladder on every settings payload (`resolvedRawPointerMotion`), then updated
- * by a dashboard pick (persisted) or a server-pushed value (not persisted, so
- * a later server-side change stays re-pushable).
- */
-let rawPointerMotion = true;
-/** Applies the raw pointer motion setting to the input handler. */
-function applyRawPointerMotion(): void {
-    if (window.webrtcInput && typeof window.webrtcInput.setRawPointerMotion === 'function') {
-        window.webrtcInput.setRawPointerMotion(rawPointerMotion);
-    }
-}
 /** How far the trackpad moves the pointer: the dashboards' pick, persisted here. */
 let trackpadSpeed = 1;
 /** Applies the trackpad speed to the input handler. */
@@ -909,30 +950,6 @@ let gamepadRumble = true;
 function applyGamepadRumble(): void {
     if (window.webrtcInput && typeof window.webrtcInput.setGamepadRumble === 'function') {
         window.webrtcInput.setGamepadRumble(gamepadRumble);
-    }
-}
-/**
- * Whether a macOS Command chord is sent as its Control chord, resolved off the
- * shared ladder on every settings payload, then updated by a dashboard pick
- * (persisted) or a server-pushed value (not persisted).
- */
-let macCmdAsCtrl = true;
-/** Applies the Command-as-Control setting to the input handler. */
-function applyMacCmdAsCtrl(): void {
-    if (window.webrtcInput && typeof window.webrtcInput.setMacCmdAsCtrl === 'function') {
-        window.webrtcInput.setMacCmdAsCtrl(macCmdAsCtrl);
-    }
-}
-/**
- * Whether a macOS Control-click is sent as a right click, resolved off the
- * shared ladder on every settings payload, then updated by a dashboard pick
- * (persisted) or a server-pushed value (not persisted).
- */
-let macCtrlClickAsRightClick = false;
-/** Applies the Control-click-as-right-click setting to the input handler. */
-function applyMacCtrlClickAsRightClick(): void {
-    if (window.webrtcInput && typeof window.webrtcInput.setMacCtrlClickAsRightClick === 'function') {
-        window.webrtcInput.setMacCtrlClickAsRightClick(macCtrlClickAsRightClick);
     }
 }
 /**
@@ -1198,6 +1215,7 @@ const rememberSoftwareDecode = (enabled: boolean, why: string = ''): void => {
     try { videoWorker.postMessage({ type: 'wireHints', software: enabled }); } catch (e) { /* respawns fresh */ }
   }
   preferSoftwareDecode = enabled;
+  if (enabled) reconcileDecodePacePath('software');
   try {
     if (enabled) window.sessionStorage.setItem(SOFTWARE_DECODE_KEY, fallbackStamp(why));
     else window.sessionStorage.removeItem(SOFTWARE_DECODE_KEY);
@@ -1326,9 +1344,33 @@ let framerateAsked: number | null = null;
  * it keeps up with any: the video worker's where it decodes, else `pagePace`,
  * the page's own full-frame decoder's. The server runs the display's capture
  * no faster (`DECODE_PACE`) while this page's socket lasts, and the rate the
- * page chose stays what it asks for.
+ * page chose stays what it asks for. A settled pace is kept in `localStorage`
+ * per origin, codec, resolution, 4:4:4, and 10-bit so the next session starts
+ * there instead of repeating the initial backlog and drop cycle.
  */
 let decodePace: number | null = null;
+/** Active stream whose decode pace `decodePace`, `pagePace`, and the worker track. */
+let decodePaceStream: DecodePaceStream | null = null;
+/** Sub-key of `decodePaceStream` in storage, null where decode pacing does not apply. */
+let decodePaceKey: string | null = null;
+/**
+ * Decode path recorded with the active pace (or observed while pacing); if the
+ * live decoder later reports the opposite path (hardware vs software), the
+ * remembered pace is forgotten and lifted at once.
+ */
+let decodePaceObservedPath: DecodePacePath | null = null;
+/** Last coded video dimensions reported by the active worker or page decoder. */
+let decodedStreamWidth = 0;
+let decodedStreamHeight = 0;
+/** Stream dimensions asked for in the latest SETTINGS, resize, or server realization. */
+let requestedStreamWidth = 0;
+let requestedStreamHeight = 0;
+/**
+ * Whether wire dimensions differing from `requestedStreamWidth x requestedStreamHeight`
+ * belong to a previous capture being taken over or resized away from, and must
+ * not switch decode-pace tracking until the requested size arrives.
+ */
+let awaitingRequestedStreamSize = false;
 const pagePace = new DecodePace();
 /** What the page's own full-frame decoder does with each frame, as the video worker's does (lib/decode-gate.ts). */
 const pageGate = new DecodeGate();
@@ -1336,12 +1378,194 @@ const pageGate = new DecodeGate();
 function sendDecodePace(): void {
   if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(`DECODE_PACE ${decodePace || 0}`);
 }
+/** Whether this page owns a display and may persist or assert a decode pace. */
+function canPersistDecodePace(): boolean {
+  return !isSharedMode && clientRole !== 'viewer';
+}
+/** The stream frame rate this page asked the server for, or 0 where unset. */
+function effectiveDecodePaceLimit(): number {
+  const rate = framerateAsked !== null ? framerateAsked : framerate;
+  return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : 0;
+}
+/** Whether the active WebCodecs decoder is known to run in hardware or software. */
+function currentDecodePath(): DecodePacePath {
+  if (!isVideoEncoder(currentEncoderMode)) return 'unknown';
+  const decode = videoDivertOn ? workerDecode : pageDecode;
+  // Wait for either a forced/refused hardware path or a decoded frame before
+  // trusting MediaCapabilities, which can report powerEfficient on streams the
+  // engine actually decodes in software (I420).
+  if (!preferSoftwareDecode && decode.hardware !== false && decode.format === undefined) return 'unknown';
+  return webcodecsDecoder({
+    forcedSoftware: preferSoftwareDecode,
+    hardwareSupported: decode.hardware,
+    format: decode.format,
+    capable: decodeCapable.efficient,
+  }).decoder;
+}
+/** Builds the current stream key tuple for decode-pace persistence. */
+function currentDecodePaceStream(override?: Partial<DecodePaceStream>): DecodePaceStream {
+  let width = override?.width !== undefined ? override.width : decodedStreamWidth;
+  let height = override?.height !== undefined ? override.height : decodedStreamHeight;
+  if (!(width > 0 && height > 0)) {
+    if (window.manual_resolution && manual_width != null && manual_height != null) {
+      width = alignResolution(manual_width);
+      height = alignResolution(manual_height);
+    } else if (requestedStreamWidth > 0 && requestedStreamHeight > 0) {
+      width = requestedStreamWidth;
+      height = requestedStreamHeight;
+    } else {
+      width = 0;
+      height = 0;
+    }
+  }
+  return {
+    encoder: override?.encoder !== undefined ? override.encoder : currentEncoderMode,
+    width,
+    height,
+    fullcolor: override?.fullcolor !== undefined ? override.fullcolor : video_fullcolor,
+    tenBit: override?.tenBit !== undefined ? override.tenBit : video_10bit,
+  };
+}
+/** Resets or seeds both the page's and the video worker's `DecodePace` state. */
+function resetDecodersPace(seedFps: number | null): void {
+  if (seedFps !== null) {
+    pagePace.seed(seedFps);
+    if (videoWorker) videoWorker.postMessage({ type: 'decodePaceSeed', fps: seedFps });
+  } else {
+    pagePace.reset();
+    if (videoWorker) videoWorker.postMessage({ type: 'decodePaceReset' });
+  }
+}
+/** Clears cached per-stream decoder facts ahead of a codec, chroma, or bit-depth switch. */
+function clearObservedDecodeFacts(): void {
+  workerDecode.format = undefined;
+  workerDecode.hardware = null;
+  pageDecode.format = undefined;
+  pageDecode.hardware = null;
+  pageDecode.probed = '';
+}
+/**
+ * Records the stream size the page asked for or the server realized, holding
+ * off wire-dimension pace switches from a capture being taken over or resized
+ * away from until a frame arrives at that size.
+ * @param w Expected width in physical pixels.
+ * @param h Expected height in physical pixels.
+ * @param [sync] Whether to update decode-pace tracking immediately.
+ */
+function expectStreamSize(w: number, h: number, sync: boolean = true): void {
+  if (!(w > 0 && h > 0)) return;
+  requestedStreamWidth = w;
+  requestedStreamHeight = h;
+  awaitingRequestedStreamSize = decodedStreamWidth !== w || decodedStreamHeight !== h;
+  if (awaitingRequestedStreamSize) {
+    decodedStreamWidth = 0;
+    decodedStreamHeight = 0;
+  }
+  if (sync) syncDecodePaceForStream(currentDecodePaceStream({ width: w, height: h }));
+}
+/**
+ * Records the coded size arriving on the wire and switches decode-pace
+ * tracking when it changes, ignoring stale frames from a capture being taken
+ * over or resized away from until the requested size arrives.
+ * @param w Coded width in physical pixels.
+ * @param h Coded height in physical pixels.
+ */
+function observeDecodedStreamSize(w: number, h: number): void {
+  if (!(w > 0 && h > 0)) return;
+  if (awaitingRequestedStreamSize && requestedStreamWidth > 0 && requestedStreamHeight > 0) {
+    if (w !== requestedStreamWidth || h !== requestedStreamHeight) return;
+    awaitingRequestedStreamSize = false;
+  }
+  if (decodedStreamWidth === w && decodedStreamHeight === h) return;
+  decodedStreamWidth = w;
+  decodedStreamHeight = h;
+  syncDecodePaceForStream(currentDecodePaceStream({ width: w, height: h }));
+}
+/** Applies a stream-switch pace transition to both decoders and, if requested, the server. */
+function applyDecodePaceTransition(target: number | null, message: string | null, sendNow: boolean): void {
+  resetDecodersPace(target);
+  const changed = decodePace !== target;
+  decodePace = target;
+  if (changed && message) console.info(message);
+  if (sendNow && changed) sendDecodePace();
+}
+/**
+ * Switches the active decode-pace tracking to `stream` without erasing the
+ * previous stream's stored pace. If the new stream has an unexpired remembered
+ * pace below the requested frame rate, seeds both decoders from it and sends
+ * `DECODE_PACE`; otherwise lifts any carry-over pace from the old stream.
+ * @param stream Stream parameters now active.
+ * @param [sendNow] Whether to transmit `DECODE_PACE` immediately when the pace changes.
+ */
+function syncDecodePaceForStream(stream: DecodePaceStream, sendNow: boolean = true): void {
+  if (!canPersistDecodePace()) return;
+  const nextKey = decodePaceStreamKey(stream);
+  decodePaceStream = nextKey ? stream : null;
+  if (nextKey === decodePaceKey) {
+    const limit = effectiveDecodePaceLimit();
+    if (decodePace !== null && limit > 0 && decodePace >= limit) {
+      applyDecodePaceTransition(null, null, sendNow);
+    }
+    return;
+  }
+  decodePaceKey = nextKey;
+  decodePaceObservedPath = null;
+  if (!nextKey) {
+    applyDecodePaceTransition(null, null, sendNow);
+    return;
+  }
+  const initialPath: DecodePacePath = preferSoftwareDecode ? 'software' : 'unknown';
+  const recalled = recalledDecodePace(stream, initialPath);
+  const limit = effectiveDecodePaceLimit();
+  if (recalled !== null && (limit <= 0 || recalled.fps < limit)) {
+    decodePaceObservedPath = initialPath !== 'unknown' ? initialPath : recalled.path;
+    if (initialPath !== 'unknown' && recalled.path === 'unknown') updateDecodePacePath(stream, initialPath);
+    applyDecodePaceTransition(recalled.fps, `[decode] starting from remembered pace ${recalled.fps} fps for ${nextKey}.`, sendNow);
+  } else {
+    applyDecodePaceTransition(null, '[decode] the stream changed; the frame rate is the chosen one again.', sendNow);
+  }
+}
+/**
+ * Checks a newly resolved hardware/software decode verdict against the path
+ * recorded for the active pace. When the path changes (for example software to
+ * hardware after a driver or browser change), the remembered pace is forgotten
+ * and lifted at once so the stream is not held back.
+ * @param livePath Resolved decode path for the active stream.
+ */
+function reconcileDecodePacePath(livePath: DecodePacePath): void {
+  if (!canPersistDecodePace() || livePath === 'unknown' || !decodePaceStream) return;
+  if (decodePaceObservedPath !== null && decodePaceObservedPath !== 'unknown' && decodePaceObservedPath !== livePath) {
+    const was = decodePaceObservedPath;
+    forgetDecodePace(decodePaceStream);
+    decodePaceObservedPath = livePath;
+    resetDecodersPace(null);
+    if (decodePace !== null) {
+      decodePace = null;
+      console.info(`[decode] decoder path changed (${was} to ${livePath}); forgetting remembered pace.`);
+      sendDecodePace();
+    }
+    return;
+  }
+  if (decodePaceObservedPath === null || decodePaceObservedPath === 'unknown') {
+    decodePaceObservedPath = livePath;
+    updateDecodePacePath(decodePaceStream, livePath);
+  }
+}
 /** Takes a pace a decoder asked for; null lifts it. */
 function followDecodePace(fps: number | null): void {
   decodePace = fps;
   console.info(fps === null ? '[decode] the decoder keeps up; the frame rate is the chosen one again.'
     : `[decode] the decoder keeps up with ${fps} fps; asking for that.`);
   sendDecodePace();
+  if (!canPersistDecodePace() || !decodePaceStream) return;
+  const limit = effectiveDecodePaceLimit();
+  if (fps === null || (limit > 0 && fps >= limit)) {
+    forgetDecodePace(decodePaceStream);
+  } else {
+    const livePath = currentDecodePath();
+    if (livePath !== 'unknown') decodePaceObservedPath = livePath;
+    rememberDecodePace(decodePaceStream, fps, livePath);
+  }
 }
 setInterval((): void => {
   if (decodeInWorker || !isVideoEncoder(currentEncoderMode)) return;
@@ -1495,19 +1719,22 @@ function describeClient(): void {
   if (probe && canvas && canvas.width > 0) {
     decodeCapable.ask({ type: 'file', video: { contentType: `video/${codec === 'vp8' ? 'webm' : 'mp4'}; codecs="${probe}"`,
       width: canvas.width, height: canvas.height, bitrate: videoBitrate * 1000, framerate: framerate || 60 } },
-    `${probe}:${canvas.width}x${canvas.height}`);
+    `${probe}:${canvas.width}x${canvas.height}`, describeClient);
   }
+  const verdict = webcodecsDecoder({
+    forcedSoftware: preferSoftwareDecode && !jpeg,
+    hardwareSupported: jpeg ? null : decode.hardware,
+    format: jpeg ? undefined : decode.format,
+    capable: jpeg ? null : decodeCapable.efficient,
+  });
+  const decodePathConfirmed = !jpeg && (preferSoftwareDecode || decode.hardware === false || decode.format !== undefined);
+  if (decodePathConfirmed) reconcileDecodePacePath(verdict.decoder);
   streamStats.setClient(Object.assign({
     codec: codecOfEncoder(currentEncoderMode) || currentEncoderMode,
     resolution: canvas && canvas.width > 0 ? `${canvas.width}x${canvas.height}` : '',
     sink: currentSink.split(/ \u2014 |; /)[0].replace(/\.$/, ''),
     decode_path: jpeg ? jpegDecodePath() : '',
-  }, webcodecsDecoder({
-    forcedSoftware: preferSoftwareDecode && !jpeg,
-    hardwareSupported: jpeg ? null : decode.hardware,
-    format: jpeg ? undefined : decode.format,
-    capable: jpeg ? null : decodeCapable.efficient,
-  })));
+  }, verdict));
 }
 
 /**
@@ -1588,101 +1815,62 @@ let overlayInput: HTMLInputElement;
 let rateControlMode = 'cbr';
 
 /**
- * Reads an integer setting from localStorage under the app prefix; keys in
- * `PER_DISPLAY_SETTINGS` carry a `_display2` suffix on the secondary display.
- * The get/set helpers below share that key scheme.
+ * The localStorage key a setting is stored under: the app prefix, a
+ * `_display2` suffix for keys in `PER_DISPLAY_SETTINGS` on the secondary
+ * display, and the screen for keys kept per screen (lib/screen-scaling.ts).
+ * The get/set helpers below all read and write through it.
+ * @param key The setting's storage name.
+ * @returns The key.
+ */
+const prefixedStorageKey = (key: string): string => {
+  const prefixedKey = `${storageAppName}_${key}`;
+  return screenScopedKey(key, (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+    ? `${prefixedKey}_${displayId}` : prefixedKey);
+};
+/**
+ * Reads an integer setting from localStorage (`prefixedStorageKey`).
  * @param key
  * @param default_value Returned when the key is unset.
  * @returns
  */
 const getIntParam = <D extends number | null>(key: string, default_value: D): number | D => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  const value = window.localStorage.getItem(finalKey);
+  const value = window.localStorage.getItem(prefixedStorageKey(key));
   return (value === null || value === undefined) ? default_value : parseInt(value);
 };
 /** Float variant of getIntParam, for range settings with fractional bounds. */
 const getFloatParam = <D>(key: string, default_value: D): number | D => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  const value = window.localStorage.getItem(finalKey);
+  const value = window.localStorage.getItem(prefixedStorageKey(key));
   const parsed = parseFloat(value ?? '');
   return (value === null || value === undefined || isNaN(parsed)) ? default_value : parsed;
 };
-/** Stores an integer setting; `null` removes the key. */
-const setIntParam = (key: string, value: number | string | null | undefined): void => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
+/** Stores a setting's value as a string; `null` removes the key. */
+const setParam = (key: string, value: number | boolean | string | null | undefined): void => {
+  const finalKey = prefixedStorageKey(key);
   if (value === null || value === undefined) {
     window.localStorage.removeItem(finalKey);
   } else {
     safeSetItem(finalKey, value.toString());
   }
 };
-/** The localStorage key a setting is stored under, display suffix included. */
-const prefixedStorageKey = (key: string): string => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  return (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
-    ? `${prefixedKey}_${displayId}` : prefixedKey;
-};
+/** Stores an integer setting; `null` removes the key. */
+const setIntParam = (key: string, value: number | string | null | undefined): void => setParam(key, value);
 /** Reads a boolean setting stored as `'true'`/`'false'`. */
 const getBoolParam = <D>(key: string, default_value: D): boolean | D => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  const v = window.localStorage.getItem(finalKey);
+  const v = window.localStorage.getItem(prefixedStorageKey(key));
   if (v === null) {
     return default_value;
   }
   return v.toString().toLowerCase() === 'true';
 };
 /** Stores a boolean setting; `null` removes the key. */
-const setBoolParam = (key: string, value: boolean | string | null | undefined): void => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  if (value === null || value === undefined) {
-    window.localStorage.removeItem(finalKey);
-  } else {
-    safeSetItem(finalKey, value.toString());
-  }
-};
+const setBoolParam = (key: string, value: boolean | string | null | undefined): void => setParam(key, value);
 /** Reads a string setting. */
 const getStringParam = <D>(key: string, default_value: D): string | D => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  const value = window.localStorage.getItem(finalKey);
+  const value = window.localStorage.getItem(prefixedStorageKey(key));
   return (value === null || value === undefined) ? default_value : value;
 };
 /** Stores a string setting; `null` removes the key. */
-const setStringParam = (key: string, value: string | number | null | undefined): void => {
-  const prefixedKey = `${storageAppName}_${key}`;
-  let finalKey = prefixedKey;
-  if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-    finalKey = `${prefixedKey}_${displayId}`;
-  }
-  if (value === null || value === undefined) {
-    window.localStorage.removeItem(finalKey);
-  } else {
-    safeSetItem(finalKey, value.toString());
-  }
-};
+const setStringParam = (key: string, value: string | number | null | undefined): void => setParam(key, value);
 /**
  * An encoder a fallback chose (the pre-flight's JPEG, a refusal-ladder rung, a
  * crash-ladder step) is stored where a pick is, since the payloads and both
@@ -1805,58 +1993,22 @@ function resolvedCssScaling(serverSettings: Record<string, ServerSettingEntry>):
   return HIDPI_SPEC.toServer(hidpi) === true;
 }
 
-/**
- * The `raw_pointer_motion` the deployment implies, off the shared ladder: a
- * locked or operator value, else the client's stored pick, else the platform
- * default (off on macOS). Resolved here for the reason CSS scaling is: pointer
- * lock is taken from the stream, whether or not a settings panel ever mounts.
- * @param serverSettings The `server_settings` payload.
- * @returns
- */
-function resolvedRawPointerMotion(serverSettings: Record<string, ServerSettingEntry>): boolean {
-  return resolveBoolean(RAW_POINTER_MOTION_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-    (key: string): string | null => getStringParam(key, null));
-}
-
-/**
- * The `mac_cmd_as_ctrl` the deployment implies, off the shared ladder. Resolved
- * here for the reason raw pointer motion is: the keyboard is taken from the
- * stream, whether or not a settings panel ever mounts.
- * @param serverSettings The `server_settings` payload.
- * @returns
- */
-function resolvedMacCmdAsCtrl(serverSettings: Record<string, ServerSettingEntry>): boolean {
-  return resolveBoolean(MAC_CMD_AS_CTRL_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-    (key: string): string | null => getStringParam(key, null));
-}
-
-/**
- * The `mac_ctrl_click_as_right_click` the deployment implies, off the shared
- * ladder, resolved here for the reason `mac_cmd_as_ctrl` is: the pointer is
- * taken from the stream, whether or not a settings panel ever mounts.
- * @param serverSettings The `server_settings` payload.
- * @returns
- */
-function resolvedMacCtrlClickAsRightClick(serverSettings: Record<string, ServerSettingEntry>): boolean {
-  return resolveBoolean(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, serverSettings, { macDesktop: isMacDesktop() },
-    (key: string): string | null => getStringParam(key, null));
-}
+/** The input handler's on/off settings: raw pointer motion is seeded from its stored pick at init. */
+const inputToggles = createInputToggles({
+  handler: () => window.webrtcInput,
+  readStored: (key: string): string | null => getStringParam(key, null),
+  store: setBoolParam,
+});
 
 function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEntry>): Record<string, unknown> {
   console.log("Sanitizing and storing settings based on server payload.");
   const changes: Record<string, unknown> = {};
 
-  const storageKeyFor = (key: string): string => {
-    const prefixedKey = `${storageAppName}_${key}`;
-    return (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
-      ? `${prefixedKey}_${displayId}` : prefixedKey;
-  };
-
   for (const key in serverSettings) {
     if (!Object.prototype.hasOwnProperty.call(serverSettings, key)) continue;
     const setting = serverSettings[key];
     const storeKey = storageKeyForServerKey(key);
-    const finalKey = storageKeyFor(storeKey);
+    const finalKey = prefixedStorageKey(storeKey);
     const wasUnset = window.localStorage.getItem(finalKey) === null;
 
     if (setting.min !== undefined && setting.max !== undefined) {
@@ -1942,7 +2094,7 @@ rateControlMode = getStringParam('rate_control_mode', rateControlMode);
 videoBitrate = getIntParam('video_bitrate', videoBitrate);
 antiAliasingEnabled = getBoolParam('antiAliasingEnabled', true);
 use_browser_cursors = getBoolParam('use_browser_cursors', true);
-rawPointerMotion = getBoolParam('raw_pointer_motion', Input.rawPointerMotion);
+inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input.rawPointerMotion));
 trackpadSpeed = getFloatParam('trackpad_speed', 1);
 gamepadRumble = getBoolParam('gamepad_rumble', true);
 enable_binary_clipboard = getBoolParam('enable_binary_clipboard', enable_binary_clipboard);
@@ -2140,12 +2292,8 @@ let mode = null, oc = null, ctx = null, writer = null, closed = false, presented
 let dec = null, decConfig = null;
 const gate = new DecodeGate();
 // The frame rate the page asks the server for while the decoder cannot keep up (lib/decode-pace.ts).
+// The page owns stream transitions and seeds or resets this instance when the stream changes.
 const pace = new DecodePace();
-function resetPace() {
-  const was = pace.cap;
-  pace.reset();
-  if (was !== null) self.postMessage({ type: 'decodePace', fps: null });
-}
 // Decode figures, gathered only while the page has its stats open and posted as it samples.
 let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
 // What reaches the screen from here (lib/present-meter.ts): a canvas draw lands
@@ -2289,12 +2437,11 @@ function closeDecoder() {
   if (dec) { try { if (dec.state !== 'closed') dec.close(); } catch (_) {} dec = null; }
   gate.configured();
   wireCodec = null; wireW = 0; wireH = 0; wireDesc = null;
+  statsFormat = undefined; statsHardware = null; statsProbed = null;
+  toldFormat = undefined; toldHardware = null;
 }
 
 function configureDecoder(codec, w, h, software, description) {
-  // Another picture size costs the decoder another rate; a new codec string
-  // alone, such as the level a lower rate declares, does not.
-  if (decConfig && (decConfig.codedWidth !== w || decConfig.codedHeight !== h)) resetPace();
   closeDecoder();
   try {
     dec = new VideoDecoder({ output: (f) => {
@@ -2587,6 +2734,7 @@ self.onmessage = (e) => {
   if (m.type === 'decoderConfig') { configureDecoder(m.codec, m.codedWidth, m.codedHeight, m.software, m.description || null); return; }
   if (m.type === 'closeDecoder') { closeDecoder(); return; }
   if (m.type === 'decodePaceReset') { pace.reset(); return; }
+  if (m.type === 'decodePaceSeed') { pace.seed(m.fps); return; }
   if (m.type === 'statsOpen') { setStatsOpen(!!m.open); return; }
   if (m.type === 'decodeStats') { postDecodeStats(); return; }
   if (m.type === 'chunk') {
@@ -2988,6 +3136,7 @@ function ensureVideoWorker(): boolean {
     videoWorker = new Worker(workerURL);
     URL.revokeObjectURL(workerURL);
     if (streamStats.open) videoWorker.postMessage({ type: 'statsOpen', open: true });
+    if (decodePace !== null) videoWorker.postMessage({ type: 'decodePaceSeed', fps: decodePace });
     videoWorkerInFlight = 0;
     wireSocketToVideoWorker();
     videoWorker.onerror = (e: ErrorEvent): void => { console.warn('video worker error:', e && e.message); deactivateVideoWorker(); };
@@ -3058,6 +3207,7 @@ function ensureVideoWorker(): boolean {
         return;
       }
       if (m.type === 'wireDims') {
+        observeDecodedStreamSize(m.w, m.h);
         // A shared viewer's geometry comes from the wire; diverted, the wire
         // is only visible here.
         if (isSharedMode && m.w > 0 && m.h > 0 &&
@@ -3522,6 +3672,8 @@ async function declineUndecodableFullColor(reason: string): Promise<boolean> {
     console.warn(`[Selkies] full color (4:4:4) is off: this browser decodes ${codec} 4:2:0 only.`);
     video_fullcolor = false;
     setBoolParam('video_fullcolor', false);
+    clearObservedDecodeFacts();
+    syncDecodePaceForStream(currentDecodePaceStream());
     sendFullSettingsUpdateToServer(reason);
     return true;
 }
@@ -3577,6 +3729,8 @@ async function declineUndecodableTenBit(reason: string): Promise<boolean> {
     video_10bit = false;
     setBoolParam('video_10bit', false);
     tenBitDeclinedAt = performance.now();
+    clearObservedDecodeFacts();
+    syncDecodePaceForStream(currentDecodePaceStream());
     sendFullSettingsUpdateToServer(reason);
     return true;
 }
@@ -3786,6 +3940,8 @@ function stepRefusalLadder(label: string, codec: string): void {
         codecRefusalPending = next;
         console.warn(`This browser has no decoder for ${label}; switching to the ${next} encoder.`);
         currentEncoderMode = next;
+        clearObservedDecodeFacts();
+        syncDecodePaceForStream(currentDecodePaceStream());
         storeFallbackEncoder(next, `no decoder for ${label}`);
         // The worker takes the next stream from its first frame, whatever the
         // refused one did to it; the refused stream's stragglers it drops.
@@ -3939,16 +4095,9 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
     const settingsToSend: Record<string, unknown> = {};
     const dpr = streamDensity();
     reportedStreamDensity = dpr;
-    const storedKey = (key: string): string => {
-        let finalKey = `${storageAppName}_${key}`;
-        if (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key)) {
-            finalKey = `${finalKey}_${displayId}`;
-        }
-        return finalKey;
-    };
-    const hasStoredParam = (key: string): boolean => window.localStorage.getItem(storedKey(key)) !== null
+    const hasStoredParam = (key: string): boolean => window.localStorage.getItem(prefixedStorageKey(key)) !== null
         && (!EXPLICIT_ONLY_SETTINGS.includes(key) || postedExplicitOnly.has(key)
-            || window.localStorage.getItem(`${storedKey(key)}_explicit_choice`) === 'true');
+            || window.localStorage.getItem(`${prefixedStorageKey(key)}_explicit_choice`) === 'true');
     const storedEntries: [string, () => unknown][] = [
         ['video_crf', (): number | null => getIntParam('video_crf', 25)],
         ['encoder', (): string => getStringParam('encoder', 'h264enc')],
@@ -4054,6 +4203,9 @@ function sendResolutionToServer(width: number, height: number): void {
 
   if (websocket && websocket.readyState === WebSocket.OPEN) {
     websocket.send(`r,${resString},${displayId}`);
+    if (requestedStreamWidth !== realWidth || requestedStreamHeight !== realHeight) {
+      expectStreamSize(realWidth, realHeight);
+    }
   } else {
     console.warn("Cannot send resolution via WebSocket: Connection not open.");
   }
@@ -4879,6 +5031,8 @@ const handleRequestFileUpload = fileUploader.handleRequestFileUpload;
 const handleFileInputChange = fileUploader.handleFileInputChange;
 const handleDragOver = fileUploader.handleDragOver;
 const handleDrop = fileUploader.handleDrop;
+/** The session's file dialogs answered from this page (lib/file-dialogs.ts). */
+const fileDialogs = createFileDialogs({ uploader: fileUploader });
 
 /** Requests a screen wake lock so the device does not sleep mid-session. */
 const requestWakeLock = async (): Promise<void> => {
@@ -5141,9 +5295,7 @@ const initializeInput = (): void => {
   window.webrtcInput = inputInstance;
   inputInstance.setDisplayLayouts(latestDisplayLayouts, displayId);
   applyEffectiveCursorSetting();
-  applyRawPointerMotion();
-  applyMacCmdAsCtrl();
-  applyMacCtrlClickAsRightClick();
+  inputToggles.applyAll();
   applyTrackpadSpeed();
   applyGamepadRumble();
 
@@ -5206,7 +5358,11 @@ const initializeInput = (): void => {
   };
 
   handleResizeUI_globalRef = handleResizeUI;
-  originalWindowResizeHandler = debounce((): void => { maybeFollowDpr(); handleResizeUI(); }, 500);
+  // Every path that may mean another screen asks the watch first, so the new
+  // screen's scaling is in force before the stream is sized for it.
+  screenWatch?.stop();
+  screenWatch = watchScreen(followScreenScaling);
+  originalWindowResizeHandler = debounce((): void => { screenWatch?.check(); maybeFollowDpr(); handleResizeUI(); }, 500);
 
   /**
    * Re-runs the automatic resize when devicePixelRatio changes. The stream
@@ -5219,7 +5375,11 @@ const initializeInput = (): void => {
    */
   const watchDevicePixelRatio = (): void => {
     let mql: MediaQueryList | null = null;
+    // What the poll compares against: the screen watch moves lastFollowedDpr on its own.
+    let seenDpr = window.devicePixelRatio || 1;
     const onDprChange = (): void => {
+      seenDpr = window.devicePixelRatio || 1;
+      screenWatch?.check();
       maybeFollowDpr();
       if (typeof handleResizeUI_globalRef === 'function') handleResizeUI_globalRef();
       arm();
@@ -5233,7 +5393,7 @@ const initializeInput = (): void => {
     arm();
     // An emulated density change fires neither the query nor a resize;
     // a slow poll of the live value catches those too.
-    setInterval((): void => { if ((window.devicePixelRatio || 1) !== lastFollowedDpr) onDprChange(); }, 1000);
+    setInterval((): void => { if ((window.devicePixelRatio || 1) !== seenDpr) onDprChange(); }, 1000);
   };
   watchDevicePixelRatio();
 
@@ -5490,6 +5650,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     console.warn('Received message without a type property:', message);
     return;
   }
+  if (inputToggles.pick(message.type, message.value)) return;
   switch (message.type) {
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
@@ -5605,16 +5766,6 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         console.warn("Invalid value received for setUseBrowserCursors:", message.value);
       }
       break;
-    case 'setRawPointerMotion':
-      if (typeof message.value === 'boolean') {
-        rawPointerMotion = message.value;
-        setBoolParam('raw_pointer_motion', rawPointerMotion);
-        console.log(`Set raw_pointer_motion to ${rawPointerMotion} and persisted.`);
-        applyRawPointerMotion();
-      } else {
-        console.warn("Invalid value received for setRawPointerMotion:", message.value);
-      }
-      break;
     case 'setTrackpadSpeed':
       if (typeof message.value === 'number' && Number.isFinite(message.value)) {
         trackpadSpeed = message.value;
@@ -5631,26 +5782,6 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         applyGamepadRumble();
       } else {
         console.warn("Invalid value received for setGamepadRumble:", message.value);
-      }
-      break;
-    case 'setMacCmdAsCtrl':
-      if (typeof message.value === 'boolean') {
-        macCmdAsCtrl = message.value;
-        setBoolParam('mac_cmd_as_ctrl', macCmdAsCtrl);
-        console.log(`Set mac_cmd_as_ctrl to ${macCmdAsCtrl} and persisted.`);
-        applyMacCmdAsCtrl();
-      } else {
-        console.warn("Invalid value received for setMacCmdAsCtrl:", message.value);
-      }
-      break;
-    case 'setMacCtrlClickAsRightClick':
-      if (typeof message.value === 'boolean') {
-        macCtrlClickAsRightClick = message.value;
-        setBoolParam('mac_ctrl_click_as_right_click', macCtrlClickAsRightClick);
-        console.log(`Set mac_ctrl_click_as_right_click to ${macCtrlClickAsRightClick} and persisted.`);
-        applyMacCtrlClickAsRightClick();
-      } else {
-        console.warn("Invalid value received for setMacCtrlClickAsRightClick:", message.value);
       }
       break;
     case 'setManualResolution': {
@@ -6138,11 +6269,15 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
       // A rate the user chose is tried as chosen; the decoder asks again if it cannot keep up.
       pagePace.reset();
       if (videoWorker) videoWorker.postMessage({ type: 'decodePaceReset' });
+      if (decodePaceStream) forgetDecodePace(decodePaceStream);
       if (decodePace !== null) followDecodePace(null);
     }
     storeString('framerate', followsDisplay ? FRAMERATE_DISPLAY : String(parseFloat(String(settings.framerate))));
     const rate = followsDisplay ? requestedStreamFramerate() : parseFloat(String(settings.framerate));
-    if (typeof rate === 'number' && Number.isFinite(rate)) framerate = rate;
+    if (typeof rate === 'number' && Number.isFinite(rate)) {
+      framerate = rate;
+      framerateAsked = rate;
+    }
     settingsChanged = true;
   }
   if (settings.webcam_encoder !== undefined) {
@@ -6170,6 +6305,8 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     }
     if (currentEncoderMode !== newEncoderSetting) {
         currentEncoderMode = newEncoderSetting;
+        clearObservedDecodeFacts();
+        syncDecodePaceForStream(currentDecodePaceStream(), send);
         updateVideoDivert();
         storeString('encoder', currentEncoderMode);
         settingsChanged = true;
@@ -6191,15 +6328,27 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     settingsChanged = true;
   }
   if (settings.video_fullcolor !== undefined) {
-    video_fullcolor = !!settings.video_fullcolor;
+    const nextFullcolor = !!settings.video_fullcolor;
+    const fullcolorChanged = nextFullcolor !== video_fullcolor;
+    video_fullcolor = nextFullcolor;
     storeBool('video_fullcolor', video_fullcolor);
     settingsChanged = true;
     clearAllVncStripeDecoders();
+    if (fullcolorChanged) {
+      clearObservedDecodeFacts();
+      syncDecodePaceForStream(currentDecodePaceStream(), send);
+    }
   }
   if (settings.video_10bit !== undefined) {
-    video_10bit = !!settings.video_10bit;
+    const nextTenBit = !!settings.video_10bit;
+    const tenBitChanged = nextTenBit !== video_10bit;
+    video_10bit = nextTenBit;
     storeBool('video_10bit', video_10bit);
     settingsChanged = true;
+    if (tenBitChanged) {
+      clearObservedDecodeFacts();
+      syncDecodePaceForStream(currentDecodePaceStream(), send);
+    }
   }
   if (settings.video_streaming_mode !== undefined) {
     video_streaming_mode = !!settings.video_streaming_mode;
@@ -6291,21 +6440,8 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     use_browser_cursors = !!settings.use_browser_cursors;
     applyEffectiveCursorSetting();
   }
-  if (settings.raw_pointer_motion !== undefined) {
-    // Only the setRawPointerMotion message persists this value.
-    rawPointerMotion = !!settings.raw_pointer_motion;
-    applyRawPointerMotion();
-  }
-  if (settings.mac_cmd_as_ctrl !== undefined) {
-    // Only the setMacCmdAsCtrl message persists this value.
-    macCmdAsCtrl = !!settings.mac_cmd_as_ctrl;
-    applyMacCmdAsCtrl();
-  }
-  if (settings.mac_ctrl_click_as_right_click !== undefined) {
-    // Only the setMacCtrlClickAsRightClick message persists this value.
-    macCtrlClickAsRightClick = !!settings.mac_ctrl_click_as_right_click;
-    applyMacCtrlClickAsRightClick();
-  }
+  // Only a dashboard pick persists a toggle.
+  inputToggles.push(settings);
   if (settings.debug !== undefined) {
     debug = settings.debug === true;
     // Persisted even when server-authored: the reload settles on the stored flag.
@@ -8213,6 +8349,30 @@ class WorkerWebSocket {
       }
       settingsToSend['audioRedundancy'] = true;
 
+      const initialWidth = window.manual_resolution && manual_width != null && manual_height != null
+        ? alignResolution(manual_width)
+        : Number(settingsToSend['initialClientWidth'] || 0);
+      const initialHeight = window.manual_resolution && manual_width != null && manual_height != null
+        ? alignResolution(manual_height)
+        : Number(settingsToSend['initialClientHeight'] || 0);
+      requestedStreamWidth = initialWidth;
+      requestedStreamHeight = initialHeight;
+      awaitingRequestedStreamSize = initialWidth > 0 && initialHeight > 0;
+      if (decodedStreamWidth !== initialWidth || decodedStreamHeight !== initialHeight) {
+        decodedStreamWidth = 0;
+        decodedStreamHeight = 0;
+      }
+      const initialEncoder = typeof settingsToSend.encoder === 'string' ? settingsToSend.encoder : currentEncoderMode;
+      const initialFullcolor = typeof settingsToSend.video_fullcolor === 'boolean' ? settingsToSend.video_fullcolor : video_fullcolor;
+      const initialTenBit = typeof settingsToSend.video_10bit === 'boolean' ? settingsToSend.video_10bit : video_10bit;
+      syncDecodePaceForStream({
+        encoder: initialEncoder,
+        width: initialWidth,
+        height: initialHeight,
+        fullcolor: initialFullcolor,
+        tenBit: initialTenBit,
+      }, false);
+
       try {
         const settingsJson = JSON.stringify(settingsToSend);
         const message = `SETTINGS,${settingsJson}`;
@@ -8459,6 +8619,7 @@ class WorkerWebSocket {
             }
             const workerCodec = workerKeyframeCodec || wireCodecString(video_frame_type_byte, null, stripeWidth, stripeHeight);
             if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival)) {
+                observeDecodedStreamSize(workerDecoderW, workerDecoderH);
                 return;
             }
         }
@@ -8494,10 +8655,8 @@ class WorkerWebSocket {
                     error: (e: DOMException): void => handleStripeDecodeError(e, vncStripeYStart)
                 });
                 if (vncStripeYStart === 0) pageGate.configured();
-                if (pagePace.cap !== null && !decodeInWorker && decoderInfo
-                    && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight)) {
-                    pagePace.reset();
-                    followDecodePace(null);
+                if (vncStripeYStart === 0 && !decodeInWorker) {
+                    observeDecodedStreamSize(stripeWidth, stripeHeight);
                 }
                 const dynamicCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
                 const framed = h264Framing() === 'avcc' && dynamicCodec.startsWith('avc1');
@@ -8908,6 +9067,7 @@ class WorkerWebSocket {
                   const newEnc = window['encoder'];
                   console.log(`Server settings switch encoder ${currentEncoderMode} -> ${newEnc}.`);
                   currentEncoderMode = newEnc;
+                  clearObservedDecodeFacts();
                   updateVideoDivert();
                   clearAllVncStripeDecoders();
                   cleanupJpegStripeQueue();
@@ -8982,21 +9142,7 @@ class WorkerWebSocket {
                   window.postMessage({ type: 'setUseCssScaling', value: cssScaling },
                                      window.location.origin);
               }
-              const rawMotion = resolvedRawPointerMotion(obj.settings);
-              if (rawMotion !== rawPointerMotion) {
-                  rawPointerMotion = rawMotion;
-                  applyRawPointerMotion();
-              }
-              const cmdAsCtrl = resolvedMacCmdAsCtrl(obj.settings);
-              if (cmdAsCtrl !== macCmdAsCtrl) {
-                  macCmdAsCtrl = cmdAsCtrl;
-                  applyMacCmdAsCtrl();
-              }
-              const ctrlClickAsRightClick = resolvedMacCtrlClickAsRightClick(obj.settings);
-              if (ctrlClickAsRightClick !== macCtrlClickAsRightClick) {
-                  macCtrlClickAsRightClick = ctrlClickAsRightClick;
-                  applyMacCtrlClickAsRightClick();
-              }
+              inputToggles.resolve(obj.settings);
               // After the gates above, so the one-time initial push honors them.
               maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
@@ -9025,6 +9171,7 @@ class WorkerWebSocket {
                           window.manual_resolution = true;
                           manual_width = serverWidth;
                           manual_height = serverHeight;
+                          expectStreamSize(alignResolution(serverWidth), alignResolution(serverHeight), false);
                           applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
                           // The framebuffer a deployment names arrives after the
                           // connect, so the DPI default follows it here; the
@@ -9045,6 +9192,7 @@ class WorkerWebSocket {
                   console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
                   enableAutoResize();
               }
+              syncDecodePaceForStream(currentDecodePaceStream());
           }
           else if (obj.type === 'server_apps') {
             if (obj.apps && Array.isArray(obj.apps)) {
@@ -9056,6 +9204,8 @@ class WorkerWebSocket {
           } else if (obj.type === 'print_document') {
             // A second display page is the same browser as the primary one.
             if (!urlFragmentKeyword().startsWith('#display2')) printJobs.announce(obj.name, obj.size_bytes);
+          } else if (obj.type === 'file_dialog') {
+            if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(obj);
           } else if (obj.type === 'pipeline_status') {
             let statusChanged = false;
             if (obj.video !== undefined && obj.video !== isVideoPipelineActive) {
@@ -9130,6 +9280,7 @@ class WorkerWebSocket {
                const dprUsed = window.manual_resolution ? 1 : streamDensity();
                const bufferWidth = alignResolution(appliedWidth);
                const bufferHeight = alignResolution(appliedHeight);
+               expectStreamSize(bufferWidth, bufferHeight);
                const requested = !window.manual_resolution && lastRequestedStreamRes &&
                    bufferWidth === lastRequestedStreamRes[0] && bufferHeight === lastRequestedStreamRes[1];
                if (canvas && bufferWidth > 0 && bufferHeight > 0 &&
@@ -10634,6 +10785,8 @@ function cleanup(): void {
   if (window.isCleaningUp) return;
   window.isCleaningUp = true;
   console.log("Cleanup: Starting cleanup process...");
+  screenWatch?.stop();
+  screenWatch = null;
   if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
 
   if (websocket) {

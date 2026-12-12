@@ -247,6 +247,8 @@ In both types of containers, the `--cert=` and `--pkey=` options are required fo
 
 Provide the certificate and private files to the coTURN container with `-v /my_local_path/coturncert.crt:/etc/coturn_tls.crt -v /my_local_path/coturnkey.key:/etc/coturn_tls.key` (specified paths are an example), then add the options `-e TURN_EXTRA_ARGS="--cert=/etc/coturn_tls.crt --pkey=/etc/coturn_tls.key"` for the Selkies [coTURN Container](https://github.com/selkies-project/selkies/tree/main/addons/coturn) and use the options `--cert=/etc/coturn_tls.crt --pkey=/etc/coturn_tls.key` for the official coTURN container.
 
+Both of these containers run a current coTURN on OpenSSL 3.5 or later, which serves TURN over TLS with TLS 1.3 and so with the hybrid post-quantum key exchange (X25519MLKEM768) that current browsers and Selkies' own TURN client offer first. The coTURN embedded in the base image is the distribution's (4.6.1 on Ubuntu 26.04 and Debian 13), which serves TURN over TLS with TLS 1.2 at most and so with a classical key exchange alone; run one of the containers above where TURN over TLS should hold against later decryption by a quantum computer too. Do not set `--ec-curve-name` for this: it cannot name the hybrid group, and coTURN pins P-256 for a name it does not know. The media a relay carries is encrypted by WebRTC's own DTLS either way.
+
 ### Deploy coTURN with Kubernetes
 
 Before you continue, [STUNner](https://github.com/l7mp/stunner) is a pretty good method to deploy a TURN or STUN server on Kubernetes if you are able to use Helm.

@@ -154,6 +154,22 @@ impl WebRtcService {
         owner.is_none() || st.peer_tabs.get(peer).and_then(Option::as_ref) == owner
     }
 
+    /// Whether a peer streams its display beside the display's owner: it does not own the
+    /// display, and the owner's peer streams it. Alone, a page that does not own its display is
+    /// the only one its stream is for.
+    pub(crate) fn beside_owner(&self, peer: &str) -> bool {
+        if self.peer_owns(peer) {
+            return false;
+        }
+        let display = self
+            .engine
+            .peers
+            .lock()
+            .get(peer)
+            .map(|p| p.display_id.clone());
+        display.is_some_and(|display| self.owner_peer(&display).is_some())
+    }
+
     /// Tell peers what a display streams with: a page beside the owner holds it for its tab, as
     /// does the owner once another page's pick changed it.
     pub(crate) fn tell_display_settings(&self, display: &str, peers: &[String]) {

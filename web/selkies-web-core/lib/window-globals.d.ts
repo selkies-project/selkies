@@ -80,6 +80,8 @@ declare global {
     stream_client?: StreamClient | null;
     /** The stream's samples while the stats are open. */
     stream_stats?: StreamStatsWindow;
+    /** Active transport's live diagnostics collector, registered by the running core (`lib/diagnostics.ts`). */
+    selkiesCollectTransportDiagnostics?: () => Promise<Record<string, unknown>>;
     /** The audio the playback path holds, as the WebSockets core counts it. */
     currentAudioBufferSize?: number;
     /** Set by the dashboard around a transport switch, so the active core leaves the old peer's teardown to the reload the switch makes. */

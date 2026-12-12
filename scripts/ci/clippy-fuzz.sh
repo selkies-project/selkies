@@ -19,6 +19,6 @@ test -f Cargo.toml
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/fuzz-clippy}"
 
 for manifest in crates/*/fuzz/Cargo.toml; do
-    cargo clippy --manifest-path "${manifest}" --bins \
+    cargo clippy --locked --manifest-path "${manifest}" --bins \
         --config 'build.rustflags = ["--cfg", "fuzzing"]' -- -D warnings
 done

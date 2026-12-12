@@ -11,6 +11,9 @@
  * it drags, and the next press goes to a button already down and does nothing.
  * Hidden, blurred or leaving, the page lets go of every key, button and touch it
  * holds, and a touch whose end went elsewhere is forgotten when the next lands.
+ * A pointer lock that ends is none of those: the page keeps the keyboard and
+ * hears every keyup, so a key held across it (W through a camera drag) stays
+ * held.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -101,6 +104,15 @@ function makeInput({ locked = false } = {}): AuditedInput {
     input._onVisibilityChange();
     check('a page shown again releases nothing', input.buttonMask === 1 && input.sent.length === 0,
           JSON.stringify(input.sent));
+}
+
+{
+    const input = makeInput();
+    input.cursorDiv = standIn<HTMLCanvasElement>({ style: standIn<CSSStyleDeclaration>({}) });
+    input._keyDownList = { KeyW: 0x77 };
+    input._pointerLock();
+    check('a pointer lock that ends releases no key', input.keysReleased === 0 && input._keyDownList.KeyW === 0x77,
+          `released=${input.keysReleased} sent=${JSON.stringify(input.sent)}`);
 }
 
 {

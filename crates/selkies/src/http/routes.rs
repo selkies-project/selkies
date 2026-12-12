@@ -55,7 +55,14 @@ pub fn api_routes(config: &HttpConfig) -> Routes<AppState> {
             )),
             handle_session_delete,
         )
-        .get("/api/turn", Access::Viewer, handle_turn);
+        .get("/api/turn", Access::Viewer, handle_turn)
+        .get(
+            "/api/diagnostics",
+            Access::Controller(Refusal::Json(
+                "View-only credentials cannot read server diagnostics",
+            )),
+            handle_diagnostics,
+        );
     if config.enable_metrics_http {
         routes = routes.get("/api/metrics", Access::Viewer, handle_metrics);
     }
@@ -250,6 +257,53 @@ async fn handle_metrics(State(state): State<AppState>) -> Response {
             (header::EXPIRES, "0".to_string()),
         ],
         body,
+    )
+        .into_response()
+}
+
+/// `GET /api/diagnostics`: redacted server and active-transport diagnostics bundle for bug
+/// reports. Controller-only (`Grant`), never cached; the short server-log tail is included only
+/// for the operator/owner when secure mode is active.
+async fn handle_diagnostics(State(state): State<AppState>, grant: Grant) -> Response {
+    crate::settings::encoder_probe::resolved().await;
+    let (gpu, settings_json, startup) = match crate::settings::try_settings() {
+        Some(settings_snap) => (
+            settings_snap.diagnostics_gpu(),
+            Json::Object(settings_snap.diagnostics_settings()),
+            Some(crate::server::startup_summary()),
+        ),
+        None => (Json::Null, Json::Object(serde_json::Map::new()), None),
+    };
+    let include_log = !state.config.secure_mode() || grant.is_operator();
+    let (server_log, server_log_omitted) = if include_log {
+        (Some(crate::log::recent_lines(150)), None)
+    } else {
+        (None, Some("owner_only_in_secure_mode"))
+    };
+    let transport = state.supervisor.diagnostics().await;
+    let body = json!({
+        "server": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": option_env!("SELKIES_GIT_COMMIT"),
+            "native_libraries": crate::native_libraries(),
+            "startup_summary": startup,
+            "mode": state.supervisor.current_mode(),
+            "available_modes": state.supervisor.available_modes(),
+            "gpu": gpu,
+            "settings": settings_json,
+        },
+        "transport": transport,
+        "server_log": server_log,
+        "server_log_omitted": server_log_omitted,
+    });
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        body.to_string(),
     )
         .into_response()
 }

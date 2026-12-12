@@ -31,6 +31,7 @@
 //! - An override set to `""` means the built-in default; list types keep their explicit
 //!   `""`/`"none"` = disable semantics.
 
+pub mod encoder_probe;
 pub mod table;
 
 use std::collections::{HashMap, HashSet};
@@ -485,7 +486,7 @@ pub struct Settings {
     allowed: HashMap<&'static str, Vec<String>>,
     /// Each range's initial value after the override.
     default_value: HashMap<&'static str, Num>,
-    /// The hardware probe of the encode node, once `resolve_encoder_backends` ran.
+    /// The hardware probe of the encode node, once `narrow_encoders` took it.
     hardware: Option<HardwareProbe>,
     operator_encoder_allowed: Option<Vec<String>>,
     operator_encoder_value: Option<String>,
@@ -1042,7 +1043,7 @@ impl Settings {
     }
 
     /// The backends that serve each video codec on this host, by codec name, or `None`
-    /// before `resolve_encoder_backends` ran, so no consumer hides a choice on a guess.
+    /// before `narrow_encoders` took the probe, so no consumer hides a choice on a guess.
     pub fn encoder_backends(&self) -> Option<HashMap<&'static str, CodecBackends>> {
         let hardware = self.hardware.as_ref()?;
         let software = software_encoders();
@@ -1219,15 +1220,22 @@ impl Settings {
         )
     }
 
-    /// Learn once, at startup, which encoders this host serves, and narrow the encoder menu
-    /// to them: an operator's pick that is not served falls back to the lowest served rung
-    /// with a warning, and a menu narrowed to nothing reverts to every served encoder.
+    /// Probe the encode node in place and narrow the encoder menu to what it serves
+    /// ([`Settings::narrow_encoders`]); the server runs the probe beside its startup instead
+    /// ([`encoder_probe::start`]).
     pub fn resolve_encoder_backends(&mut self) {
-        let auto_gpu = self.str_value("auto_gpu").to_string();
-        self.hardware = Some(match self.encode_node_index() {
+        let probe = match self.encode_node_index() {
             None => HardwareProbe::default(),
-            Some(node) => hardware_probe(node, &auto_gpu),
-        });
+            Some(node) => hardware_probe(node, self.str_value("auto_gpu")),
+        };
+        self.narrow_encoders(probe);
+    }
+
+    /// Take the hardware probe of the encode node and narrow the encoder menu to the encoders
+    /// this host serves: an operator's pick that is not served falls back to the lowest served
+    /// rung with a warning, and a menu narrowed to nothing reverts to every served encoder.
+    pub fn narrow_encoders(&mut self, probe: HardwareProbe) {
+        self.hardware = Some(probe);
         let operator_allowed = self
             .operator_encoder_allowed
             .clone()
@@ -1495,6 +1503,64 @@ impl Settings {
         out
     }
 
+    /// Snapshot of effective settings for a diagnostics bundle, redacting every secret,
+    /// password, token, TURN credential, and TURN/STUN address by default.
+    pub fn diagnostics_settings(&self) -> serde_json::Map<String, Json> {
+        let mut out = serde_json::Map::new();
+        for def in table::DEFINITIONS {
+            if is_redacted_diagnostic_setting(def) {
+                let is_set = self.values.get(def.name).is_some_and(|v| match v {
+                    Value::Str(s) => !s.is_empty(),
+                    Value::Bool(b) => b.on,
+                    Value::Int(n) => *n != 0,
+                    Value::Float(f) => *f != 0.0,
+                    Value::List(l) => !l.is_empty(),
+                    Value::Range(_, _) => true,
+                });
+                out.insert(
+                    def.name.into(),
+                    if is_set {
+                        json!("[redacted]")
+                    } else {
+                        Json::Null
+                    },
+                );
+                continue;
+            }
+            if let Some(val) = self.values.get(def.name) {
+                let json_val = match val {
+                    Value::Str(s) => json!(crate::log::scrub_log_line(s)),
+                    Value::List(l) => json!(
+                        l.iter()
+                            .map(|item| crate::log::scrub_log_line(item))
+                            .collect::<Vec<_>>()
+                    ),
+                    other => other.to_json(),
+                };
+                out.insert(def.name.into(), json_val);
+            }
+        }
+        out
+    }
+
+    /// Cached GPU / hardware-encoder probe summary for diagnostics (does not re-probe GPUs on
+    /// request).
+    pub fn diagnostics_gpu(&self) -> Json {
+        let probe = self.hardware.as_ref().map(|h| {
+            json!({
+                "encoders": h.encoders,
+                "fullcolor": h.fullcolor,
+                "formats": h.formats,
+                "constant_rate_streams": h.constant_rate_streams,
+            })
+        });
+        json!({
+            "gpu_present": crate::stats::gpu_present(),
+            "encoder_backends": self.encoder_backends(),
+            "hardware_probe": probe,
+        })
+    }
+
     /// Where the apps catalog is read, by precedence: a local repository, since the runner then
     /// installs only what it holds; else `apps_catalog`, a file where it names no http or https
     /// URL (a `file://` URL's path, on no host or `localhost`, percent-decoded; `~` expanded;
@@ -1751,9 +1817,51 @@ pub fn settings() -> RwLockReadGuard<'static, Settings> {
     GLOBAL.get().expect("settings installed").read().unwrap()
 }
 
+/// The process's settings for reading when installed, or `None` in standalone HTTP tests where
+/// no global settings table was initialized.
+pub fn try_settings() -> Option<RwLockReadGuard<'static, Settings>> {
+    GLOBAL.get().map(|lock| lock.read().unwrap())
+}
+
 /// The process's settings for a change (a transport switch, a client's pick).
 pub fn settings_mut() -> RwLockWriteGuard<'static, Settings> {
     GLOBAL.get().expect("settings installed").write().unwrap()
+}
+
+/// Whether a setting carries secrets, credentials, TURN/STUN addresses, or operator-private
+/// hooks that must be redacted in diagnostics exports.
+fn is_redacted_diagnostic_setting(def: &SettingDef) -> bool {
+    def.sensitive
+        || matches!(
+            def.name,
+            "turn_host"
+                | "turn_port"
+                | "turn_username"
+                | "turn_password"
+                | "turn_shared_secret"
+                | "turn_rest_uri"
+                | "turn_rest_username"
+                | "turn_rest_api_key"
+                | "cloudflare_turn_token_id"
+                | "cloudflare_turn_api_token"
+                | "rtc_config_json"
+                | "stun_host"
+                | "stun_port"
+                | "basic_auth_user"
+                | "basic_auth_password"
+                | "basic_auth_viewonly_password"
+                | "basic_auth_password_file"
+                | "master_token"
+                | "tokens_file"
+                | "https_key"
+                | "computer_use_token"
+                | "audit_webhook_url"
+                | "audit_webhook_token"
+                | "pelorus_api_key"
+                | "pelorus_endpoint"
+                | "run_after_connect"
+                | "run_after_disconnect"
+        )
 }
 
 #[cfg(test)]
@@ -2054,6 +2162,57 @@ mod tests {
             50,
             "a ceiling below the floor is raised to it"
         );
+    }
+
+    /// Diagnostics settings redact all tokens, passwords, TURN credentials, and TURN/STUN
+    /// addresses while preserving non-sensitive diagnostics settings.
+    #[test]
+    fn diagnostics_settings_redacts_secrets_and_turn_addresses() {
+        let secrets = [
+            "super-secret-master-tok",
+            "basic-pass-999",
+            "view-pass-888",
+            "cu-secret-777",
+            "turn-pass-666",
+            "turn-shared-555",
+            "turn-user-444",
+            "turn.private.internal",
+            "rest-api-key-333",
+            "cf-token-222",
+            "pelorus-key-111",
+            "audit-tok-000",
+        ];
+        let s = parse(
+            &[
+                "--master-token=super-secret-master-tok",
+                "--basic-auth-password=basic-pass-999",
+                "--basic-auth-viewonly-password=view-pass-888",
+                "--computer-use-token=cu-secret-777",
+                "--turn-password=turn-pass-666",
+                "--turn-shared-secret=turn-shared-555",
+                "--turn-username=turn-user-444",
+                "--turn-host=turn.private.internal",
+                "--turn-rest-uri=https://turn-user-444:rest-api-key-333@turn.private.internal/turn",
+                "--turn-rest-api-key=rest-api-key-333",
+                "--cloudflare-turn-api-token=cf-token-222",
+                "--pelorus-api-key=pelorus-key-111",
+                "--audit-webhook-token=audit-tok-000",
+                "--encoder=x264enc",
+            ],
+            &[],
+        );
+        let diag = Json::Object(s.diagnostics_settings());
+        for (name, value) in diag.as_object().unwrap() {
+            let value = value.to_string();
+            assert!(
+                !secrets.iter().any(|secret| value.contains(secret)),
+                "{name} is not redacted"
+            );
+        }
+        assert_eq!(diag["master_token"], json!("[redacted]"));
+        assert_eq!(diag["turn_host"], json!("[redacted]"));
+        assert_eq!(diag["turn_password"], json!("[redacted]"));
+        assert_eq!(diag["encoder"], json!("h264enc"));
     }
 
     /// The catalog is read from the URL the setting names, from a file where it names a path,

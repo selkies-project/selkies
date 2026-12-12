@@ -1351,7 +1351,8 @@ async fn downloads_answer_as_the_file_response_on_the_resolved_path() {
     let capped = with_catalog(&root, 1000.0, recorder.clone());
     let doc: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(root.join("macro.docm"), &doc).unwrap();
-    std::fs::write(root.join("catalog/img/macro.docm"), &doc).unwrap();
+    // One file under both names, so the two routes carry the same modification time in an ETag.
+    std::fs::hard_link(root.join("macro.docm"), root.join("catalog/img/macro.docm")).unwrap();
 
     let (_, first) = serve_file_on(&root.join("macro.docm"), Method::GET, &[]).await;
     let etag = first.get("etag").unwrap().to_str().unwrap().to_string();

@@ -61,7 +61,7 @@ jobs:
           # A release's tag is exported from the history
           fetch-depth: ${{ inputs.tag == '' && 1 || 0 }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
@@ -91,7 +91,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -e
-          (cd website && npm ci --no-audit --no-fund --fetch-retries=5 --fetch-retry-maxtimeout=120000)
+          (cd website && npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=5 --fetch-retry-maxtimeout=120000)
           if [ -n "${TAG}" ]; then
             git rev-parse --verify --quiet "refs/tags/${TAG}" > /dev/null \
               || { echo "::error::${TAG} is not a tag"; exit 1; }

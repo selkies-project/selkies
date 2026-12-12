@@ -83,7 +83,7 @@ jobs:
         # .pre-commit-config.yaml. The web hook runs in its own job, which is
         # what keeps the slow npm install off this one.
         run: |
-          scripts/ci/retry.sh 5 60 python3 -m pip install "pre-commit==${PRE_COMMIT_VERSION}"
+          scripts/ci/retry.sh 5 60 python3 -m pip install --only-binary :all: "pre-commit==${PRE_COMMIT_VERSION}"
           # ruff's and codespell's hooks are cloned from GitHub, with retries
           scripts/ci/retry.sh 5 60 pre-commit install-hooks
           pre-commit run --all-files --show-diff-on-failure ruff-check
@@ -108,7 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -117,7 +117,7 @@ jobs:
       - name: ESLint and TypeScript
         # Through pre-commit so the hook definition is the single source of truth
         run: |
-          scripts/ci/retry.sh 5 60 python3 -m pip install "pre-commit==${PRE_COMMIT_VERSION}"
+          scripts/ci/retry.sh 5 60 python3 -m pip install --only-binary :all: "pre-commit==${PRE_COMMIT_VERSION}"
           pre-commit run --all-files --show-diff-on-failure web-lint
 
   rust-lint:
@@ -134,7 +134,7 @@ jobs:
       - name: rustfmt, the generated files, and clippy
         # Through pre-commit so the hook definitions are the single source of truth
         run: |
-          scripts/ci/retry.sh 5 60 python3 -m pip install "pre-commit==${PRE_COMMIT_VERSION}"
+          scripts/ci/retry.sh 5 60 python3 -m pip install --only-binary :all: "pre-commit==${PRE_COMMIT_VERSION}"
           pre-commit run --all-files --show-diff-on-failure rustfmt
           pre-commit run --all-files --show-diff-on-failure settings-doc
           pre-commit run --all-files --show-diff-on-failure file-index
@@ -235,6 +235,8 @@ jobs:
         run: cargo test --locked -p pixelflux --test wire_header -- --include-ignored
       - name: A withdrawn cursor sink hands the cursor back, on X11 and the compositor
         run: cargo test --locked -p pixelflux --test cursor_handoff -- --include-ignored
+      - name: The agent's wait sees what an X11 window draws
+        run: cargo test --locked -p pixelflux --test screen_change_x11 -- --include-ignored
       - name: Each frame's capture and encode instants, on X11 and the compositor
         # Optimized: the bound on a 720p frame's host leg is a real build's, and an
         # unoptimized X11 conversion alone exceeds it
@@ -261,7 +263,7 @@ jobs:
       # externally managed)
       - name: Set up uv
         if: matrix.python-version == '3.9'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Set up Python 3.9
@@ -326,6 +328,8 @@ jobs:
       tiers: unit or integration
       # The jobs above put them in this run's artifacts
       wheels_ready: true
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   # One browser cell per transport and backend, and the cells that first
   # caught regressions the integration tier cannot see, in one job beside the
@@ -346,6 +350,44 @@ jobs:
         or test_regressions-pacer or (test_slow_page-websockets and not wayland)
       shards: '[1]'
       wheels_ready: true
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # After the tests, whose coverage of the web client and the Rust workspace it reads
+  sonarqube:
+    name: SonarQube Cloud
+    needs: [tests]
+    # A pull request from a fork gets no OIDC token
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The scanner blames and diffs against the history
+          fetch-depth: 0
+          persist-credentials: false
+      # Either is absent when its tests did not get that far; the analysis runs without it
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: unit-coverage
+          path: coverage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: rust-coverage
+          path: coverage/rust
+      # The ephemeral token lives 30 minutes: authenticate right before the scan
+      - uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
+        id: auth
+      - uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        with:
+          args: >
+            -Dsonar.organization=${{ steps.auth.outputs.organization }}
+            -Dsonar.projectKey=${{ steps.auth.outputs.project-key }}
 
   toolchain:
     name: Bundle toolchain (${{ matrix.libc }}, ${{ matrix.arch }})
@@ -391,7 +433,7 @@ jobs:
           fi
       - name: Free disk space
         if: steps.image.outputs.published == 'false' && github.repository == 'selkies-project/selkies' && github.event_name == 'push'
-        uses: endersonmenezes/free-disk-space@24d3e2af1fe79ccdde8844605337a8835e20d012 # v4
+        uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4
         with:
           remove_android: true
           remove_dotnet: true

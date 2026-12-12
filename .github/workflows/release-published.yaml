@@ -15,13 +15,15 @@ on:
     types: [published]
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 jobs:
   latest:
     name: Apply the release's latest designation
     if: github.repository == 'selkies-project/selkies'
+    permissions:
+      contents: write
+      actions: write
     runs-on: ubuntu-latest
     steps:
       - name: Put the badge where the run decided

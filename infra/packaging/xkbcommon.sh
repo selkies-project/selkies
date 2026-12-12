@@ -23,7 +23,7 @@ if [ ! -f "${XKB}/.complete" ]; then
 bison="$(bison --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+' | head -n 1)"
 if [ "$(printf '%s\n3.6\n' "${bison}" | sort -V | head -n 1)" != 3.6 ]; then
     for source in https://ftpmirror.gnu.org/bison https://ftp.gnu.org/gnu/bison; do
-        curl -fsSL --retry 5 -o /tmp/bison.tar.xz "${source}/bison-3.8.2.tar.xz" && break
+        curl --proto '=https' -fsSL --retry 5 -o /tmp/bison.tar.xz "${source}/bison-3.8.2.tar.xz" && break
     done
     echo "9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2  /tmp/bison.tar.xz" | sha256sum -c -
     mkdir -p /tmp/bison

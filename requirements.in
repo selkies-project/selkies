@@ -1,0 +1,4 @@
+# The Jupyter suite's server, which CI and the dev container install from
+# requirements.txt, its lock
+jupyter-server
+jupyter-server-proxy

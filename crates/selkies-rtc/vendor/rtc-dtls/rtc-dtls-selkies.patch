@@ -251,9 +251,43 @@ index fd6474a..4d0dad2 100644
          let out = &r[RECORD_LAYER_HEADER_SIZE + 8..];
          if out.len() < CRYPTO_GCM_TAG_LENGTH {
 diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
-index e36323b..42e3821 100644
+index e36323b..bb53515 100644
 --- a/src/crypto/mod.rs
 +++ b/src/crypto/mod.rs
+@@ -33,7 +33,7 @@ use crypto::{
+     PublicKey, PublicKeyEncoding, RTCCrypto, SignatureScheme as CryptoSignatureScheme, SigningKey,
+ };
+ #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+-use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
++use rcgen::KeyPair;
+ 
+ use crate::curve::named_curve::*;
+ use crate::record_layer::record_layer_header::*;
+@@ -67,17 +67,17 @@ pub struct Certificate {
+ 
+ impl Certificate {
+     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+-    /// Generates a self-signed certificate, importing its key into `provider`.
++    /// Generates a self-signed ECDSA P-256 certificate, the curve every WebRTC endpoint
++    /// supports (RFC 8827 section 6.5), importing its key into `provider`.
+     pub fn generate_self_signed(
+         subject_alt_names: impl Into<Vec<String>>,
+         crypto: &dyn RTCCrypto,
+     ) -> Result<Self> {
+-        let CertifiedKey { cert, signing_key } = generate_simple_self_signed(subject_alt_names)
+-            .map_err(|error| Error::Other(error.to_string()))?;
+-        Ok(Certificate {
+-            certificate: vec![cert.der().to_owned()],
+-            private_key: CryptoPrivateKey::from_key_pair(&signing_key, crypto)?,
+-        })
++        Self::generate_self_signed_with_alg(
++            subject_alt_names,
++            &rcgen::PKCS_ECDSA_P256_SHA256,
++            crypto,
++        )
+     }
+ 
+     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
 @@ -456,6 +456,12 @@ pub(crate) fn verify_server_cert(
      Ok(chains)
  }

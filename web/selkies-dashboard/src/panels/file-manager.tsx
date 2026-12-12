@@ -36,25 +36,9 @@ import { cn } from "@/lib/utils"
 import { toast } from "sonner"
 import { onCoreMessage } from "@/utils"
 
-import {
-  sessionAuthHeaders,
-  withSessionToken,
-} from "../../../selkies-web-core/lib/session-token.ts"
-import { fields, hasFields, messageOf, stringOr } from "../../../selkies-web-core/lib/narrow.ts"
-
-/** One entry of a directory listing, as the server's file-manager listing returns it. */
-type FileManagerItem = {
-  /** Entry name, the segment on its own. */
-  name: string
-  /** Path relative to the file-manager root, which the client sends back verbatim. */
-  path: string
-  /** Whether the entry is a directory, following a symlink the server resolved. */
-  is_dir: boolean
-  /** Size in bytes, or null for a directory. */
-  size: number | null
-  /** Modification time as an ISO 8601 string. */
-  mtime: string
-}
+import { withSessionToken } from "../../../selkies-web-core/lib/session-token.ts"
+import { fields, messageOf } from "../../../selkies-web-core/lib/narrow.ts"
+import { type FileManagerItem, listSessionFiles, request } from "@/lib/session-files"
 
 /** How the pane lays a directory out, chosen by the view switcher. */
 type FileManagerView = "details" | "list" | "cards"
@@ -109,39 +93,6 @@ interface FileManagerProps {
   t?: (key: string, vars?: Record<string, unknown>) => string
 }
 
-/** A reply of the file manager's API: its verdict, and what the route answers with. */
-interface ApiReply {
-  status?: string
-  message?: string
-  entries?: FileManagerItem[]
-}
-
-/**
- * One call to the file manager's API with the session's credentials: a GET, or
- * a POST of `body` as JSON. Resolves to the reply, or throws its message when
- * the route refuses or fails.
- */
-async function request(url: string, body?: unknown): Promise<ApiReply> {
-  const resp = await fetch(url, body === undefined
-    ? { credentials: "same-origin", headers: sessionAuthHeaders() }
-    : {
-        method: "POST",
-        credentials: "same-origin",
-        headers: sessionAuthHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(body),
-      })
-  const reply: unknown = await resp.json().catch(() => null)
-  const data = fields(reply)
-  if (!resp.ok || data.status !== "ok") {
-    throw new Error(stringOr(data.message) || `HTTP ${resp.status}`)
-  }
-  return { status: "ok", entries: Array.isArray(data.entries) ? data.entries.filter(isFileItem) : undefined }
-}
-
-/** Whether a listed entry is one the pane can show. */
-function isFileItem(entry: unknown): entry is FileManagerItem {
-  return hasFields(entry, { name: "string", path: "string", is_dir: "boolean", size: ["number", "null"], mtime: "string" })
-}
 
 /**
  * The file manager over the JSON file API: one directory at a time, in whichever
@@ -182,27 +133,17 @@ export function FileManager({
 
   const apiBase = React.useMemo(() => new URL("api/file-manager", window.location.href).href, [])
 
-  const browse = React.useCallback(
-    async (dir: string): Promise<FileManagerItem[]> => {
-      const url = new URL(`${apiBase}/browse`)
-      if (dir) url.searchParams.set("path", dir)
-      const data = await request(url.href)
-      return data.entries || []
-    },
-    [apiBase]
-  )
-
   const load = React.useCallback(
     async (dir: string) => {
-      const entries = await browse(dir)
+      const entries = await listSessionFiles(dir)
       setListings((prev) => ({ ...prev, [dir]: entries }))
     },
-    [browse]
+    []
   )
 
   React.useEffect(() => {
     let live = true
-    browse("").then(
+    listSessionFiles("").then(
       (entries) => {
         if (!live) return
         setListings((prev) => ({ ...prev, "": entries }))
@@ -217,7 +158,7 @@ export function FileManager({
     return () => {
       live = false
     }
-  }, [browse])
+  }, [])
 
   /** Opens a directory's listing the first time it is asked for. */
   const ensureLoaded = React.useCallback(

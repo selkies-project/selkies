@@ -487,6 +487,17 @@ impl Device {
         self.vendor.contains("radeonsi")
     }
 
+    /// Whether a frame's reconstructed-picture surface holds its reconstruction, so that a
+    /// session can read it back (`VaapiEncoder::measure`). Mesa's drivers give no such
+    /// reading. An encoder that keeps its reconstructions in a buffer of its own, as
+    /// radeonsi's does before VCN 5, leaves the surface without storage, and `vaDeriveImage`
+    /// has Mesa allocate some: no picture of the frame, and storage Mesa 25.0 can lose when
+    /// it drops the surface from its reference list. A buffer lost that way, the size of a
+    /// picture, stays mapped past the session and its display until the process ends.
+    fn reads_reconstructions(&self) -> bool {
+        !self.vendor.contains("Mesa Gallium")
+    }
+
     /// Whether the driver's rate control stops coding in a buffer of a frame or two, as Intel's
     /// iHD does (`ConstantRate`).
     fn starves_in_a_small_buffer(&self) -> bool {
@@ -1521,7 +1532,7 @@ impl VaapiEncoder {
             last_quality: None,
             measure: false,
             last_psnr: None,
-            measures: true,
+            measures: device.reads_reconstructions(),
             quality_level: None,
             sequence_start: true,
             declared_level: 0,
@@ -1981,15 +1992,17 @@ impl VaapiEncoder {
         self.last_quality
     }
 
-    /// Whether `measure` yields a measurement: until a surface turns out unreadable, as the
-    /// reconstruction of iHD's packed 4:4:4 does, kept at another geometry than its source.
+    /// Whether `measure` yields a measurement: where the driver's surfaces hold the
+    /// reconstruction (`Device::reads_reconstructions`), until one turns out unreadable, as
+    /// the reconstruction of iHD's packed 4:4:4 does, kept at another geometry than its source.
     pub fn measures(&self) -> bool {
         self.measures
     }
 
-    /// Measure the next frame's reconstruction against its source (`last_psnr`).
+    /// Measure the next frame's reconstruction against its source (`last_psnr`), where the
+    /// session measures (`measures`): a surface that gave no reading is not read again.
     pub fn measure(&mut self) {
-        self.measure = true;
+        self.measure = self.measures;
     }
 
     /// The luma PSNR, in dB, of the last frame measured: its reconstruction against the
@@ -3727,7 +3740,8 @@ mod tests {
     /// encoder kept as its reference, over two seconds of `moving_picture` at a constant rate
     /// with the one reference a WebSockets page streams with, since every frame after one the
     /// decoder rebuilds otherwise predicts from the difference until a key frame. Every codec
-    /// the device opens has its reconstruction read and compared.
+    /// the device opens has its reconstruction read and compared, where the driver gives a
+    /// reading of one (`Device::reads_reconstructions`).
     #[test]
     #[ignore]
     fn vaapi_reconstruction_matches_the_decoder() {
@@ -3754,6 +3768,10 @@ mod tests {
                 }
             };
             opened += 1;
+            if !enc.measures() {
+                println!("{codec:?} on {}: no reconstruction to read", enc.vendor());
+                continue;
+            }
             let mut dec = VideoDecoder::new(codec).expect("decoder");
             let (mut compared, mut apart, mut worst) = (0usize, 0usize, 0u8);
             for t in 0..120usize {

@@ -26,7 +26,7 @@ use gbm::{BufferObject, Device as RawGbmDevice};
 use std::sync::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use smithay::backend::renderer::utils::RendererSurfaceState;
+use smithay::backend::renderer::utils::{RendererSurfaceState, RendererSurfaceStateUserData};
 use smithay::backend::input::InputTime;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{ Buffer, Fourcc};
@@ -104,8 +104,8 @@ use smithay::{
             AxisFrame, ButtonEvent, CursorIcon, CursorImageAttributes, CursorImageStatus, Focus,
             GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
             GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
-            GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData, MotionEvent,
-            PointerTarget, RelativeMotionEvent,
+            GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData, MotionEvent, PointerGrab,
+            PointerInnerHandle, PointerTarget, RelativeMotionEvent,
         },
         touch::{DownEvent, FrameMarker, OrientationEvent, ShapeEvent, TouchTarget, UpEvent},
     },
@@ -123,7 +123,7 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, with_states,
+            SurfaceAttributes, TraversalAction, get_role, with_states, with_surface_tree_downward,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState},
@@ -137,8 +137,8 @@ use smithay::{
             },
         },
         shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
+            PopupSurface, PositionerState, ToplevelSurface, XDG_POPUP_ROLE, XdgPopupSurfaceData,
+            XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
         },
         shm::{BufferAccessError, ShmHandler, ShmState, with_buffer_contents},
     },
@@ -1457,6 +1457,12 @@ impl WlrLayerShellHandler for AppState {
         }
     }
 
+    /// Register a popup whose parent was just attached to a `wlr-layer-shell` surface,
+    /// constraining its positioner to that output before sending the initial configure.
+    fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        self.register_new_popup(popup);
+    }
+
     fn layer_destroyed(&mut self, _surface: WlrLayerSurface) {
         for node in &self.output_nodes {
             let mut map = layer_map_for_output(&node.output);
@@ -1512,27 +1518,102 @@ impl CompositorHandler for AppState {
     ///      the client's geometry still drifts more than a pixel from the expected fullscreen size,
     ///      send one corrective configure. Finally give the new window keyboard focus so input lands
     ///      on it at once.
+    ///
+    /// An ungrabbed pointer on a subsurface whose branch just lost its buffer (an overlay plane a
+    /// nested compositor retires stays a live `wl_surface`) refocuses at once, onto what is under it.
     fn commit(&mut self, surface: &WlSurface) {
         // New content (a buffer or damage) on any surface but the cursor's, read before the
-        // renderer state takes it: the captures render it as it lands (`serve_changes`).
-        let new_content = with_states(surface, |states| {
-            states.role != Some("cursor_image") && {
+        // renderer state takes it: the captures render it as it lands (`serve_changes`) and the
+        // change tracker records significant damage even when no stream is capturing.
+        let commit_damage: Option<Vec<crate::screen_change::ChangeRect>> =
+            with_states(surface, |states| {
+                if states.role == Some("cursor_image") {
+                    return None;
+                }
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
-                current.buffer.is_some() || !current.damage.is_empty()
-            }
-        });
+                if current.buffer.is_none() && current.damage.is_empty() {
+                    return None;
+                }
+                let scale = current.buffer_scale.max(1);
+                let mut rects = Vec::new();
+                for dmg in &current.damage {
+                    let (x, y, w, h, scale) = match *dmg {
+                        smithay::wayland::compositor::Damage::Surface(r) => {
+                            (r.loc.x, r.loc.y, r.size.w, r.size.h, 1)
+                        }
+                        smithay::wayland::compositor::Damage::Buffer(r) => {
+                            (r.loc.x, r.loc.y, r.size.w, r.size.h, scale)
+                        }
+                    };
+                    rects.extend(crate::screen_change::ChangeRect::from_damage(
+                        x, y, w, h, scale,
+                    ));
+                }
+                Some(rects)
+            });
         // Under host capture the host's frames are what is captured, and they mark their own.
-        if new_content && self.host.is_none() {
+        if let Some(mut rects) = commit_damage
+            && self.host.is_none()
+        {
             let root = callback_root(&self.popups, surface);
+            let root_origin = self
+                .space
+                .elements()
+                .find(|w| w.wl_surface().as_deref() == Some(&root))
+                .and_then(|w| {
+                    self.space
+                        .element_location(w)
+                        .map(|loc| (loc, w.geometry().size))
+                });
+            let placed = root_origin.is_some();
+            if let Some((loc, size)) = root_origin {
+                if rects.is_empty() && size.w > 0 && size.h > 0 {
+                    rects.push(crate::screen_change::ChangeRect {
+                        x: loc.x,
+                        y: loc.y,
+                        width: size.w as u32,
+                        height: size.h as u32,
+                    });
+                } else {
+                    for rect in &mut rects {
+                        rect.x = rect.x.saturating_add(loc.x);
+                        rect.y = rect.y.saturating_add(loc.y);
+                    }
+                }
+            }
             let shown: Vec<bool> = self
                 .output_nodes
                 .iter()
                 .map(|node| shows_surface(&self.space, &node.output, &root))
                 .collect();
+            let bounds: Vec<Option<crate::screen_change::ChangeRect>> = self
+                .output_nodes
+                .iter()
+                .map(|node| {
+                    let g = self.space.output_geometry(&node.output)?;
+                    Some(crate::screen_change::ChangeRect {
+                        x: g.loc.x,
+                        y: g.loc.y,
+                        width: u32::try_from(g.size.w).ok()?,
+                        height: u32::try_from(g.size.h).ok()?,
+                    })
+                })
+                .collect();
             let on_root = root == *surface;
             let root = root.id();
-            for (node, shown) in self.output_nodes.iter_mut().zip(shown) {
+            for ((node, shown), bounds) in self.output_nodes.iter_mut().zip(shown).zip(bounds) {
+                if shown {
+                    if rects.is_empty() {
+                        crate::screen_change::global().note_change(node.id, None);
+                    } else {
+                        let on_display: Vec<_> = match bounds.filter(|_| placed) {
+                            Some(b) => rects.iter().filter_map(|r| r.clipped(b)).collect(),
+                            None => rects.clone(),
+                        };
+                        crate::screen_change::global().note_damage(node.id, &on_display);
+                    }
+                }
                 if let Some(cap) = node.capture.as_mut() {
                     if shown {
                         cap.note_commit(&root, on_root);
@@ -1543,6 +1624,16 @@ impl CompositorHandler for AppState {
             }
         }
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        let subsurface_unmapped = self.seat.get_pointer().is_some_and(|pointer| {
+            !pointer.is_grabbed()
+                && matches!(
+                    pointer.current_focus(),
+                    Some(FocusTarget::Subsurface(ref focused, _)) if unmapped_under(focused, surface)
+                )
+        });
+        if subsurface_unmapped {
+            self.refocus_pointer();
+        }
         if let Some((icon, offset)) = self.dnd_icon.as_mut()
             && icon == surface
         {
@@ -1556,8 +1647,7 @@ impl CompositorHandler for AppState {
             });
             *offset += delta.unwrap_or_default();
         }
-        // A popup created without a parent, as a layer surface's always is, joins its parent's
-        // popups when it maps.
+        // Advance PopupManager's per-surface commit state for tracked popups and their roots.
         self.popups.commit(surface);
 
         for node in &self.output_nodes {
@@ -1630,6 +1720,18 @@ impl CompositorHandler for AppState {
                 })
                 .unwrap_or(false);
             if !has_buffer {
+                let loc = self.space.element_location(&window);
+                let size = window.geometry().size;
+                let region = loc.and_then(|l| {
+                    (size.w > 0 && size.h > 0).then_some(crate::screen_change::ChangeRect {
+                        x: l.x,
+                        y: l.y,
+                        width: size.w as u32,
+                        height: size.h as u32,
+                    })
+                });
+                let output_id = window_output_id(&window);
+                crate::screen_change::global().note_change(output_id, region);
                 self.space.unmap_elem(&window);
                 if let Some(id) = window_meta(&window).map(|m| m.id) {
                     crate::wayland::foreign_toplevel::remove(self, id);
@@ -2155,6 +2257,67 @@ impl AppState {
         })?;
         let loc = self.space.element_location(menu)? - menu.geometry().loc;
         Some((FocusTarget::Window(menu.clone()), loc.to_f64()))
+    }
+
+    /// Live global logical origin of a focus target, or `None` when it is no longer mapped.
+    ///
+    /// Used during a pointer click grab so a grabbed subsurface or window that moves while the
+    /// pointer lies outside its bounds still receives surface-local coordinates relative to its
+    /// current position rather than the stale position captured at press time.
+    pub(crate) fn focus_target_location(
+        &self,
+        target: &FocusTarget,
+    ) -> Option<Point<f64, Logical>> {
+        match target {
+            FocusTarget::Window(window) => {
+                let loc = self.space.element_location(window)? - window.geometry().loc;
+                Some(loc.to_f64())
+            }
+            FocusTarget::LayerSurface(layer) => self.output_nodes.iter().find_map(|node| {
+                let bbox = layer_map_for_output(&node.output).layer_geometry(layer)?;
+                Some((bbox.loc + Point::<i32, Logical>::from(node.pos)).to_f64())
+            }),
+            FocusTarget::Popup(popup) => self.popup_location(popup),
+            FocusTarget::Subsurface(subsurface, owner) => {
+                let owner_origin = self.focus_target_location(owner)?.to_i32_round();
+                let root = owner.wl_surface()?;
+                surface_origin_in_tree(&root, owner_origin, subsurface).map(Point::to_f64)
+            }
+        }
+    }
+
+    /// Live global logical origin of a mapped popup, walking the mapped windows and layer
+    /// surfaces that can own it.
+    fn popup_location(&self, target: &PopupKind) -> Option<Point<f64, Logical>> {
+        for window in self.space.elements() {
+            let Some(root) = window.wl_surface() else {
+                continue;
+            };
+            let Some(origin) = self.space.element_location(window) else {
+                continue;
+            };
+            if let Some((popup, location)) =
+                PopupManager::popups_for_surface(&root).find(|(p, _)| p == target)
+            {
+                return Some((origin + location - popup.geometry().loc).to_f64());
+            }
+        }
+        for node in &self.output_nodes {
+            let output_origin = Point::<i32, Logical>::from(node.pos);
+            let layer_map = layer_map_for_output(&node.output);
+            for layer in layer_map.layers() {
+                let Some(bbox) = layer_map.layer_geometry(layer) else {
+                    continue;
+                };
+                let origin = bbox.loc + output_origin;
+                if let Some((popup, location)) =
+                    PopupManager::popups_for_surface(layer.wl_surface()).find(|(p, _)| p == target)
+                {
+                    return Some((origin + location - popup.geometry().loc).to_f64());
+                }
+            }
+        }
+        None
     }
 
     /// Hands pointer focus to what now lies under a still pointer once a window maps, unmaps,
@@ -3306,6 +3469,235 @@ impl FocusTarget {
     }
 }
 
+/// Whether `focused` is `committed` or lies under it, and `committed` holds no buffer now, which
+/// unmaps its whole branch.
+pub(crate) fn unmapped_under(focused: &WlSurface, committed: &WlSurface) -> bool {
+    std::iter::successors(
+        Some(focused.clone()),
+        smithay::wayland::compositor::get_parent,
+    )
+    .any(|s| s == *committed)
+        && !smithay::backend::renderer::utils::with_renderer_surface_state(committed, |s| {
+            s.buffer().is_some()
+        })
+        .unwrap_or(false)
+}
+
+/// Global logical origin of `target` inside `root`'s mapped surface tree, where `root` sits at
+/// `root_origin`.
+///
+/// Traverses down through mapped `surface_view` offsets and skips unmapped branches (surfaces
+/// with no attached buffer), returning `None` if `target` has detached its buffer or left the
+/// tree.
+pub(crate) fn surface_origin_in_tree(
+    root: &WlSurface,
+    root_origin: Point<i32, Logical>,
+    target: &WlSurface,
+) -> Option<Point<i32, Logical>> {
+    let found = std::cell::RefCell::new(None);
+    with_surface_tree_downward(
+        root,
+        root_origin,
+        |surface, states, loc: &Point<i32, Logical>| {
+            if found.borrow().is_some() {
+                return TraversalAction::SkipChildren;
+            }
+            let Some(view) = states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .and_then(|data| data.lock().unwrap().view())
+            else {
+                return TraversalAction::SkipChildren;
+            };
+            let at = *loc + view.offset;
+            if surface == target {
+                *found.borrow_mut() = Some(at);
+                TraversalAction::SkipChildren
+            } else {
+                TraversalAction::DoChildren(at)
+            }
+        },
+        |_, _, _| {},
+        |_, _, _| found.borrow().is_none(),
+    );
+    found.into_inner()
+}
+
+/// Implicit pointer click grab that tracks the grabbed surface's live origin on every motion.
+///
+/// Smithay's default `ClickGrab` updates its stored surface origin only when the hit test
+/// under the pointer still returns the exact same target. During a drag started on a moving
+/// subsurface (such as a nested compositor's overlay plane), the pointer routinely outruns or
+/// leaves the subsurface, freezing the stored origin while the client repositions the
+/// subsurface and causing surface-local coordinates to jump by the stale-vs-live offset. When
+/// a grabbed subsurface unmaps mid-drag (null buffer), the grab re-anchors to its owning
+/// surface so motion stays aligned instead of targeting a detached subsurface.
+struct LiveClickGrab {
+    start_data: GrabStartData<AppState>,
+    focus: Option<(FocusTarget, Point<f64, Logical>)>,
+}
+
+impl LiveClickGrab {
+    fn new(start_data: GrabStartData<AppState>) -> Self {
+        Self {
+            focus: start_data.focus.clone(),
+            start_data,
+        }
+    }
+}
+
+/// Refresh a click grab's stored `(target, origin)` before delivering motion.
+///
+/// Always queries `live_origin` for the held target so a moving subsurface or window never
+/// delivers coordinates relative to its stale press-time origin when the pointer moves outside
+/// it. If a held subsurface has unmapped (returning `None`), re-anchors the grab to its owning
+/// surface when that owner is still mapped.
+fn resolve_click_grab_focus<F>(
+    grab_focus: &mut Option<(FocusTarget, Point<f64, Logical>)>,
+    mut live_origin: F,
+) where
+    F: FnMut(&FocusTarget) -> Option<Point<f64, Logical>>,
+{
+    let Some((grab_target, grab_location)) = grab_focus.as_mut() else {
+        return;
+    };
+    if let Some(live) = live_origin(grab_target) {
+        *grab_location = live;
+    } else if let FocusTarget::Subsurface(_, owner) = grab_target {
+        let owner_target = owner.owner().clone();
+        if let Some(owner_loc) = live_origin(&owner_target) {
+            *grab_target = owner_target;
+            *grab_location = owner_loc;
+        }
+    }
+}
+
+impl PointerGrab<AppState> for LiveClickGrab {
+    fn motion(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        _focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        resolve_click_grab_focus(&mut self.focus, |target| data.focus_target_location(target));
+        handle.motion(data, self.focus.clone(), event);
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, data, event.serial, event.time, false);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        details: AxisFrame,
+    ) {
+        handle.axis(data, details);
+    }
+
+    fn frame(&mut self, data: &mut AppState, handle: &mut PointerInnerHandle<'_, AppState>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut AppState,
+        handle: &mut PointerInnerHandle<'_, AppState>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &GrabStartData<AppState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut AppState) {}
+}
+
 /// The popup of `root`, whose popups are placed from `origin`, that lies under the logical
 /// point `p`, as a focus target with the popup's own origin.
 fn popup_under(
@@ -3799,6 +4191,10 @@ impl SeatHandler for AppState {
         &mut self.seat_state
     }
 
+    fn click_grab(&mut self, start_data: GrabStartData<Self>) -> impl PointerGrab<Self> {
+        LiveClickGrab::new(start_data)
+    }
+
     /// A client requested a cursor change (named, hidden, or surface-backed): retain it as
     /// the current icon and forward it to the Python cursor callback. A surface-backed one
     /// is delivered by the surface's commit or by `flush_pending_cursor`, whichever is first.
@@ -3880,6 +4276,190 @@ impl PointerWarpHandler for AppState {
     }
 }
 
+/// Translate an output bounding rectangle from Space logical coordinates into the coordinate
+/// system of a popup's immediate parent geometry (`bounds.loc - root_loc - parent_offset`), as
+/// [`PositionerState::get_unconstrained_geometry`] expects.
+fn popup_constraint_target(
+    mut bounds: Rectangle<i32, Logical>,
+    root_loc: Point<i32, Logical>,
+    parent_offset: Point<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    bounds.loc.x = bounds
+        .loc
+        .x
+        .saturating_sub(parent_offset.x)
+        .saturating_sub(root_loc.x);
+    bounds.loc.y = bounds
+        .loc
+        .y
+        .saturating_sub(parent_offset.y)
+        .saturating_sub(root_loc.y);
+    bounds
+}
+
+/// Pick the single output rectangle that should constrain a toplevel popup.
+///
+/// Constraining against one output rather than the merged bounding box of every output a window
+/// touches keeps popups out of off-screen voids between staggered or differently sized displays,
+/// and prevents a window's CSD shadow from letting a submenu spill into an adjacent display.
+/// Prefers an output that overlaps `window_geo` and contains `anchor_point`, then the output with
+/// the largest intersection area with `window_geo`, then any output containing `anchor_point`, and
+/// finally `preferred` or the first output.
+fn select_popup_output_bounds(
+    outputs: &[Rectangle<i32, Logical>],
+    anchor_point: Point<i32, Logical>,
+    window_geo: Rectangle<i32, Logical>,
+    preferred: Option<Rectangle<i32, Logical>>,
+) -> Option<Rectangle<i32, Logical>> {
+    let overlap_area = |geo: Rectangle<i32, Logical>| -> i64 {
+        geo.intersection(window_geo)
+            .map_or(0, |r| i64::from(r.size.w) * i64::from(r.size.h))
+    };
+    if let Some(&geo) = outputs
+        .iter()
+        .find(|&&geo| geo.contains(anchor_point) && overlap_area(geo) > 0)
+    {
+        return Some(geo);
+    }
+    if let Some(geo) = outputs
+        .iter()
+        .filter_map(|&geo| {
+            let area = overlap_area(geo);
+            (area > 0).then_some((area, geo))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, geo)| geo)
+    {
+        return Some(geo);
+    }
+    if let Some(&geo) = outputs.iter().find(|geo| geo.contains(anchor_point)) {
+        return Some(geo);
+    }
+    preferred.or_else(|| outputs.first().copied())
+}
+
+/// Walk `popup`'s ancestor chain to its root toplevel or layer surface, accumulating the
+/// configured location of each intermediate popup relative to its parent.
+///
+/// Uses each ancestor's pending or latest sent server state rather than `last_acked` alone so a
+/// child popup created or repositioned while its parent's configure is still in flight still gets
+/// the parent's updated offset.
+fn popup_root_and_offset(popup: &PopupSurface) -> Option<(WlSurface, Point<i32, Logical>)> {
+    let mut parent = popup.get_parent_surface()?;
+    let mut offset: Point<i32, Logical> = (0, 0).into();
+    while get_role(&parent) == Some(XDG_POPUP_ROLE) {
+        let (loc, next_parent) = with_states(&parent, |states| {
+            let Some(data) = states.data_map.get::<XdgPopupSurfaceData>() else {
+                return (Point::default(), None);
+            };
+            let attrs = data.lock().unwrap();
+            let loc = attrs
+                .server_pending
+                .as_ref()
+                .map(|s| s.geometry.loc)
+                .unwrap_or_else(|| attrs.current_server_state().geometry.loc);
+            (loc, attrs.parent.clone())
+        });
+        offset.x = offset.x.saturating_add(loc.x);
+        offset.y = offset.y.saturating_add(loc.y);
+        parent = next_parent?;
+    }
+    Some((parent, offset))
+}
+
+impl AppState {
+    /// Output bounds and root-surface geometry origin (both in Space logical coordinates) for a
+    /// popup whose root surface is `root`: a mapped toplevel window (selecting a single output via
+    /// [`select_popup_output_bounds`]) or a mapped layer surface on its owning output.
+    fn popup_root_bounds(
+        &self,
+        root: &WlSurface,
+        parent_offset: Point<i32, Logical>,
+        anchor_rect: Rectangle<i32, Logical>,
+    ) -> Option<(Rectangle<i32, Logical>, Point<i32, Logical>)> {
+        if let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.wl_surface().as_deref() == Some(root))
+        {
+            let window_loc = self.space.element_location(window)?;
+            let window_geo = Rectangle::new(window_loc, window.geometry().size);
+            let outputs: Vec<Rectangle<i32, Logical>> = self
+                .output_nodes
+                .iter()
+                .filter(|n| n.owner.is_none())
+                .filter_map(OutputNode::logical_geometry)
+                .collect();
+            let preferred = self
+                .node_idx_for_id(self.screen_id_of(window_output_id(window)))
+                .and_then(|i| self.output_nodes[i].logical_geometry())
+                .or_else(|| {
+                    self.output_nodes
+                        .first()
+                        .and_then(OutputNode::logical_geometry)
+                });
+            let anchor_point = Point::from((
+                window_loc
+                    .x
+                    .saturating_add(parent_offset.x)
+                    .saturating_add(anchor_rect.loc.x)
+                    .saturating_add(anchor_rect.size.w / 2),
+                window_loc
+                    .y
+                    .saturating_add(parent_offset.y)
+                    .saturating_add(anchor_rect.loc.y)
+                    .saturating_add(anchor_rect.size.h / 2),
+            ));
+            let bounds = select_popup_output_bounds(&outputs, anchor_point, window_geo, preferred)?;
+            return Some((bounds, window_loc));
+        }
+        self.output_nodes
+            .iter()
+            .filter(|n| n.owner.is_none())
+            .find_map(|node| {
+                let map = layer_map_for_output(&node.output);
+                let layer = map.layer_for_surface(root, WindowSurfaceType::TOPLEVEL)?;
+                let output_geo = node.logical_geometry()?;
+                let layer_geo = map.layer_geometry(layer)?;
+                let root_loc = Point::from((
+                    output_geo.loc.x.saturating_add(layer_geo.loc.x),
+                    output_geo.loc.y.saturating_add(layer_geo.loc.y),
+                ));
+                Some((output_geo, root_loc))
+            })
+    }
+
+    /// Constrain `popup`'s pending geometry against the output bounds of its root window or layer
+    /// surface using its positioner's `flip`, `slide`, and `resize` adjustments.
+    fn unconstrain_popup(&self, popup: &PopupSurface) {
+        let Some((root, parent_offset)) = popup_root_and_offset(popup) else {
+            return;
+        };
+        let anchor_rect = popup.with_pending_state(|state| state.positioner.anchor_rect);
+        let Some((bounds, root_loc)) = self.popup_root_bounds(&root, parent_offset, anchor_rect)
+        else {
+            return;
+        };
+        let target = popup_constraint_target(bounds, root_loc, parent_offset);
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+    }
+
+    /// Constrain a newly parented popup, track it in `PopupManager` once, and send its initial
+    /// configure. Ignores duplicate calls for an already-tracked popup.
+    fn register_new_popup(&mut self, popup: PopupSurface) {
+        if self.popups.find_popup(popup.wl_surface()).is_some() {
+            return;
+        }
+        self.unconstrain_popup(&popup);
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup.clone())) {
+            eprintln!("[Wayland] Failed to track popup: {err:?}");
+        }
+        let _ = popup.send_configure();
+    }
+}
+
 /// xdg-shell protocol: toplevel and popup lifecycle.
 impl XdgShellHandler for AppState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -3948,14 +4528,18 @@ impl XdgShellHandler for AppState {
             states.data_map.insert_if_missing(|| handle)
         });
     }
-    /// Register a new popup (menu, tooltip, combo-box list) with the `PopupManager` so it
-    /// takes part in grab and dismissal handling, then send the initial configure xdg-shell requires
-    /// before the client is allowed to draw it.
+    /// Register a new popup (menu, tooltip, combo-box list) with the `PopupManager`, constrain
+    /// its positioner against the display bounds of its root window or layer surface, and send
+    /// the initial configure xdg-shell requires before the client is allowed to draw it.
+    ///
+    /// A popup created without a parent (as `wlr-layer-shell` clients do before calling
+    /// `zwlr_layer_surface_v1.get_popup`) is deferred until [`WlrLayerShellHandler::new_popup`]
+    /// attaches its layer-surface parent, so its initial configure carries constrained bounds.
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
-            eprintln!("Failed to track popup: {:?}", err);
+        if surface.get_parent_surface().is_none() {
+            return;
         }
-        let _ = surface.send_configure();
+        self.register_new_popup(surface);
     }
     /// Popup grab: find the popup's root surface and its window or layer surface, then install a
     /// popup grab so dismissal and pointer routing behave correctly.
@@ -3987,19 +4571,21 @@ impl XdgShellHandler for AppState {
             let _ = self.popups.grab_popup(root, kind, &self.seat, serial);
         }
     }
-    /// Re-track a popup whose position changed (e.g. a submenu flipping sides to stay
-    /// on-screen) so the `PopupManager` follows its new geometry, then echo the client's reposition
-    /// token back to confirm the move took effect.
+    /// Apply a client's new positioner (e.g. a submenu moving or flipping sides to stay
+    /// on-screen), constrain it against the display bounds, and echo the reposition token with a
+    /// configure event.
     fn reposition_request(
         &mut self,
         surface: PopupSurface,
-        _positioner: PositionerState,
+        positioner: PositionerState,
         token: u32,
     ) {
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
-            eprintln!("Failed to track popup: {:?}", err);
-        }
-        let _ = surface.send_repositioned(token);
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
+        });
+        self.unconstrain_popup(&surface);
+        surface.send_repositioned(token);
     }
     /// Client fullscreen request: always granted at the compositor's forced-fullscreen
     /// geometry (the CURRENT logical size), so the toggle gets a definite answer. A request
@@ -4585,5 +5171,541 @@ mod pointer_share_tests {
             }
         }
         writer.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod popup_constraint_tests {
+    use super::{popup_constraint_target, select_popup_output_bounds};
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::{
+        Anchor, ConstraintAdjustment, Gravity,
+    };
+    use smithay::utils::{Logical, Point, Rectangle};
+    use smithay::wayland::shell::xdg::PositionerState;
+
+    fn submenu_positioner(
+        anchor_rect: Rectangle<i32, Logical>,
+        rect_size: (i32, i32),
+        adjustments: ConstraintAdjustment,
+    ) -> PositionerState {
+        PositionerState {
+            rect_size: rect_size.into(),
+            anchor_rect,
+            anchor_edges: Anchor::TopRight,
+            gravity: Gravity::BottomRight,
+            constraint_adjustment: adjustments,
+            offset: (0, 0).into(),
+            reactive: false,
+            parent_size: None,
+            parent_configure: None,
+        }
+    }
+
+    /// A submenu opened from a menu near the right edge of a maximized window flips to the left
+    /// side of its parent menu so it stays inside the display bounds.
+    #[test]
+    fn nested_submenu_near_right_edge_flips_left_inside_display() {
+        let display = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let window_loc: Point<i32, Logical> = (0, 0).into();
+        // Parent 3-dot menu sits at (1612, 48) with width 300 (right edge 1912).
+        let parent_menu_offset: Point<i32, Logical> = (1612, 48).into();
+        let target = popup_constraint_target(display, window_loc, parent_menu_offset);
+
+        let pos = submenu_positioner(
+            Rectangle::new((0, 160).into(), (300, 32).into()),
+            (260, 400),
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY,
+        );
+        // Without unconstraining, the submenu extends past 1920 (1612 + 300 + 260 = 2172).
+        let raw = pos.get_geometry();
+        assert_eq!(raw.loc, (300, 160).into());
+
+        let constrained = pos.get_unconstrained_geometry(target);
+        assert_eq!(
+            constrained,
+            Rectangle::new((-260, 160).into(), (260, 400).into()),
+            "submenu flips to the left of the parent menu instead of extending off-screen"
+        );
+        let screen_x = window_loc.x + parent_menu_offset.x + constrained.loc.x;
+        assert!(screen_x >= 0 && screen_x + constrained.size.w <= 1920);
+    }
+
+    /// A submenu opened from a non-maximized window placed near the right and bottom edges flips
+    /// horizontally and slides vertically within that output's bounds.
+    #[test]
+    fn popup_on_offset_window_respects_window_location_and_bottom_edge() {
+        let display = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let window_loc: Point<i32, Logical> = (2640, 180).into();
+        let parent_menu_offset: Point<i32, Logical> = (900, 500).into();
+        let target = popup_constraint_target(display, window_loc, parent_menu_offset);
+
+        let pos = submenu_positioner(
+            Rectangle::new((0, 150).into(), (280, 32).into()),
+            (260, 350),
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY,
+        );
+        let constrained = pos.get_unconstrained_geometry(target);
+        let screen_x = window_loc.x + parent_menu_offset.x + constrained.loc.x;
+        let screen_y = window_loc.y + parent_menu_offset.y + constrained.loc.y;
+        assert_eq!(constrained.loc.x, -260);
+        assert!(screen_x >= 1920 && screen_x + constrained.size.w <= 3840);
+        assert!(screen_y >= 0 && screen_y + constrained.size.h <= 1080);
+    }
+
+    /// A submenu with plenty of room on the right keeps its requested right-hand placement.
+    #[test]
+    fn submenu_with_room_keeps_requested_side() {
+        let display = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let target = popup_constraint_target(display, (100, 100).into(), (200, 48).into());
+        let pos = submenu_positioner(
+            Rectangle::new((0, 100).into(), (240, 32).into()),
+            (220, 300),
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY,
+        );
+        assert_eq!(
+            pos.get_unconstrained_geometry(target),
+            Rectangle::new((240, 100).into(), (220, 300).into())
+        );
+    }
+
+    /// Differently sized side-by-side outputs constrain a popup to the output holding its anchor
+    /// rather than a merged bounding box that includes an off-screen void below the shorter display.
+    #[test]
+    fn staggered_outputs_constrain_to_anchor_output_without_dead_zone() {
+        let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::new((1920, 0).into(), (1280, 720).into());
+        let window_geo = Rectangle::new((1600, 0).into(), (1500, 720).into());
+        let anchor_point: Point<i32, Logical> = (2900, 600).into();
+
+        let bounds =
+            select_popup_output_bounds(&[left, right], anchor_point, window_geo, Some(left))
+                .expect("should pick the right output");
+        assert_eq!(bounds, right);
+
+        let target = popup_constraint_target(bounds, window_geo.loc, (1200, 480).into());
+        let pos = submenu_positioner(
+            Rectangle::new((0, 100).into(), (280, 32).into()),
+            (240, 300),
+            ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideY,
+        );
+        let constrained = pos.get_unconstrained_geometry(target);
+        let screen_y = window_geo.loc.y + 480 + constrained.loc.y;
+        assert!(
+            screen_y >= 0 && screen_y + constrained.size.h <= 720,
+            "popup stays inside the 720px-tall right output instead of extending into the void"
+        );
+    }
+
+    /// A window contained strictly on the left output keeps its popups on that output even when an
+    /// anchor sits flush on the seam between two side-by-side displays.
+    #[test]
+    fn adjacent_output_does_not_leak_popup_from_single_output_window() {
+        let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let window_geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        // Zero-width anchor flush at x = 1920 falls inside right.contains(), but window_geo only
+        // overlaps left.
+        let bounds =
+            select_popup_output_bounds(&[left, right], (1920, 200).into(), window_geo, Some(left))
+                .expect("should pick the window's output");
+        assert_eq!(bounds, left);
+    }
+
+    /// A window spanning two outputs constrains each popup to whichever output holds its anchor.
+    #[test]
+    fn spanning_window_picks_output_containing_popup_anchor() {
+        let left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let right = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let window_geo = Rectangle::new((960, 100).into(), (1920, 800).into());
+
+        assert_eq!(
+            select_popup_output_bounds(&[left, right], (1200, 300).into(), window_geo, Some(left)),
+            Some(left)
+        );
+        assert_eq!(
+            select_popup_output_bounds(&[left, right], (2400, 300).into(), window_geo, Some(left)),
+            Some(right)
+        );
+    }
+
+    /// A popup anchored to a layer surface on a non-primary output cancels the output origin and
+    /// flips inside that output's bounds.
+    #[test]
+    fn layer_surface_popup_on_non_primary_output_stays_within_its_output() {
+        let output_geo = Rectangle::new((1920, 0).into(), (1280, 800).into());
+        let layer_geo = Rectangle::new((0, 0).into(), (1280, 32).into());
+        let root_loc = output_geo.loc + layer_geo.loc;
+        let target = popup_constraint_target(output_geo, root_loc, (0, 0).into());
+
+        let pos = PositionerState {
+            rect_size: (260, 200).into(),
+            anchor_rect: Rectangle::new((1200, 0).into(), (80, 32).into()),
+            anchor_edges: Anchor::BottomLeft,
+            gravity: Gravity::BottomRight,
+            constraint_adjustment: ConstraintAdjustment::FlipX | ConstraintAdjustment::SlideX,
+            offset: (0, 0).into(),
+            reactive: false,
+            parent_size: None,
+            parent_configure: None,
+        };
+        let constrained = pos.get_unconstrained_geometry(target);
+        let screen_x = root_loc.x + constrained.loc.x;
+        assert!(screen_x >= 1920 && screen_x + constrained.size.w <= 3200);
+    }
+
+    /// A deeply nested submenu opening leftward near the left display edge flips back right, and
+    /// a tall menu near the bottom flips or resizes to stay inside the display height.
+    #[test]
+    fn deep_submenu_flips_back_right_at_left_edge_and_resizes_vertically() {
+        let display = Rectangle::new((0, 0).into(), (800, 600).into());
+        let target = popup_constraint_target(display, (0, 0).into(), (120, 420).into());
+        let pos = PositionerState {
+            rect_size: (220, 500).into(),
+            anchor_rect: Rectangle::new((0, 0).into(), (180, 32).into()),
+            anchor_edges: Anchor::TopLeft,
+            gravity: Gravity::BottomLeft,
+            constraint_adjustment: ConstraintAdjustment::FlipX
+                | ConstraintAdjustment::SlideY
+                | ConstraintAdjustment::ResizeY,
+            offset: (0, 0).into(),
+            reactive: false,
+            parent_size: None,
+            parent_configure: None,
+        };
+        let constrained = pos.get_unconstrained_geometry(target);
+        let screen_x = 120 + constrained.loc.x;
+        let screen_y = 420 + constrained.loc.y;
+        assert!(screen_x >= 0 && screen_x + constrained.size.w <= 800);
+        assert!(screen_y >= 0 && screen_y + constrained.size.h <= 600);
+    }
+}
+
+#[cfg(test)]
+mod subsurface_click_grab_tests {
+    use super::{FocusTarget, resolve_click_grab_focus, surface_origin_in_tree, unmapped_under};
+    use smithay::backend::renderer::utils::on_commit_buffer_handler;
+    use smithay::desktop::Window;
+    use smithay::reexports::wayland_server::{
+        Client, Display, Resource,
+        backend::{ClientData, ClientId, DisconnectReason},
+        protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+    };
+    use smithay::utils::{Logical, Point};
+    use smithay::wayland::seat::WaylandFocus;
+    use smithay::wayland::{
+        buffer::BufferHandler,
+        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+        },
+        shm::{ShmHandler, ShmState},
+    };
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::{
+            wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+            wl_subsurface, wl_surface,
+        },
+    };
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    #[derive(Default)]
+    struct TestClientData(CompositorClientState);
+    impl ClientData for TestClientData {
+        fn initialized(&self, _client_id: ClientId) {}
+        fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    }
+
+    struct ServerState {
+        compositor: CompositorState,
+        shm: ShmState,
+        xdg: XdgShellState,
+        window: Option<Window>,
+        surfaces: Vec<WlSurface>,
+    }
+
+    impl CompositorHandler for ServerState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClientData>().unwrap().0
+        }
+        fn commit(&mut self, surface: &WlSurface) {
+            on_commit_buffer_handler::<Self>(surface);
+            if !self.surfaces.iter().any(|s| s == surface) {
+                self.surfaces.push(surface.clone());
+            }
+        }
+    }
+    impl BufferHandler for ServerState {
+        fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    }
+    impl ShmHandler for ServerState {
+        fn shm_state(&self) -> &ShmState {
+            &self.shm
+        }
+    }
+    impl XdgShellHandler for ServerState {
+        fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+            &mut self.xdg
+        }
+        fn new_toplevel(&mut self, surface: ToplevelSurface) {
+            surface.send_configure();
+            self.window = Some(Window::new_wayland_window(surface));
+        }
+        fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+        fn grab(
+            &mut self,
+            _surface: PopupSurface,
+            _seat: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
+            _serial: smithay::utils::Serial,
+        ) {
+        }
+        fn reposition_request(
+            &mut self,
+            _surface: PopupSurface,
+            _positioner: PositionerState,
+            _token: u32,
+        ) {
+        }
+    }
+    smithay::delegate_dispatch2!(ServerState);
+
+    struct ClientState;
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    macro_rules! noop_dispatch {
+        ($($ty:ty),* $(,)?) => {
+            $(
+                impl Dispatch<$ty, ()> for ClientState {
+                    fn event(
+                        _: &mut Self,
+                        _: &$ty,
+                        _: <$ty as wayland_client::Proxy>::Event,
+                        _: &(),
+                        _: &Connection,
+                        _: &QueueHandle<Self>,
+                    ) {
+                    }
+                }
+            )*
+        };
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
+        fn event(
+            _: &mut Self,
+            proxy: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                proxy.ack_configure(serial);
+            }
+        }
+    }
+    noop_dispatch!(
+        wl_compositor::WlCompositor,
+        wl_subcompositor::WlSubcompositor,
+        wl_shm::WlShm,
+        wl_shm_pool::WlShmPool,
+        wl_buffer::WlBuffer,
+        wl_surface::WlSurface,
+        wl_subsurface::WlSubsurface,
+        xdg_wm_base::XdgWmBase,
+        xdg_toplevel::XdgToplevel,
+    );
+
+    fn pump(
+        display: &mut Display<ServerState>,
+        server: &mut ServerState,
+        conn: &Connection,
+        queue: &mut wayland_client::EventQueue<ClientState>,
+        client: &mut ClientState,
+    ) {
+        conn.flush().unwrap();
+        for _ in 0..4 {
+            display.dispatch_clients(server).unwrap();
+            display.flush_clients().unwrap();
+            let _ = conn.prepare_read().and_then(|g| g.read().ok());
+            queue.dispatch_pending(client).unwrap();
+            conn.flush().unwrap();
+        }
+    }
+
+    fn make_shm_buffer(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<ClientState>,
+        width: i32,
+        height: i32,
+    ) -> (
+        tempfile::NamedTempFile,
+        wl_shm_pool::WlShmPool,
+        wl_buffer::WlBuffer,
+    ) {
+        let stride = width * 4;
+        let size = (stride * height) as usize;
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&vec![0xffu8; size]).unwrap();
+        let pool = shm.create_pool(tmp.as_file().as_fd(), size as i32, qh, ());
+        let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+        (tmp, pool, buffer)
+    }
+
+    /// A grabbed subsurface that moves while the pointer lies outside it receives its live
+    /// origin rather than the press-time origin, and unmapping it mid-drag re-anchors the
+    /// grab to its owning window.
+    #[test]
+    fn moving_or_unmapping_a_grabbed_subsurface_keeps_pointer_coordinates_aligned() {
+        let mut display: Display<ServerState> = Display::new().unwrap();
+        let mut dh = display.handle();
+        let compositor = CompositorState::new::<ServerState>(&dh);
+        let shm = ShmState::new::<ServerState>(&dh, vec![]);
+        let xdg = XdgShellState::new::<ServerState>(&dh);
+        let mut server = ServerState {
+            compositor,
+            shm,
+            xdg,
+            window: None,
+            surfaces: Vec::new(),
+        };
+
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        server_sock.set_nonblocking(true).unwrap();
+        client_sock.set_nonblocking(true).unwrap();
+        dh.insert_client(server_sock, Arc::new(TestClientData::default()))
+            .unwrap();
+
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let (globals, mut queue) = std::thread::scope(|s| {
+            let server_handle = s.spawn(|| {
+                for _ in 0..20 {
+                    let _ = display.dispatch_clients(&mut server);
+                    let _ = display.flush_clients();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            let res = registry_queue_init::<ClientState>(&conn).unwrap();
+            server_handle.join().unwrap();
+            res
+        });
+        let qh = queue.handle();
+        let mut client = ClientState;
+
+        let wl_comp: wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+        let wl_subcomp: wl_subcompositor::WlSubcompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+        let wl_shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=5, ()).unwrap();
+
+        let root_c = wl_comp.create_surface(&qh, ());
+        let xdg_surf = wm_base.get_xdg_surface(&root_c, &qh, ());
+        let _toplevel = xdg_surf.get_toplevel(&qh, ());
+        root_c.commit();
+        pump(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+        let sub_c = wl_comp.create_surface(&qh, ());
+        let subsurface = wl_subcomp.get_subsurface(&sub_c, &root_c, &qh, ());
+        subsurface.set_position(100, 100);
+
+        let grandchild_c = wl_comp.create_surface(&qh, ());
+        let grandchild_sub = wl_subcomp.get_subsurface(&grandchild_c, &sub_c, &qh, ());
+        grandchild_sub.set_position(25, 40);
+
+        let (_f1, _p1, root_buf) = make_shm_buffer(&wl_shm, &qh, 1920, 1080);
+        let (_f2, _p2, sub_buf) = make_shm_buffer(&wl_shm, &qh, 400, 200);
+        let (_f3, _p3, grand_buf) = make_shm_buffer(&wl_shm, &qh, 50, 50);
+        grandchild_c.attach(Some(&grand_buf), 0, 0);
+        grandchild_c.commit();
+        sub_c.attach(Some(&sub_buf), 0, 0);
+        sub_c.commit();
+        root_c.attach(Some(&root_buf), 0, 0);
+        root_c.commit();
+
+        pump(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+        let window = server.window.clone().expect("toplevel should be created");
+        let root_s = window.wl_surface().unwrap().into_owned();
+        let root_origin: Point<i32, Logical> = (0, 0).into();
+        let others: Vec<WlSurface> = server
+            .surfaces
+            .iter()
+            .filter(|s| s.id() != root_s.id())
+            .cloned()
+            .collect();
+        assert_eq!(others.len(), 2);
+        let (sub_s, grand_s) = if surface_origin_in_tree(&root_s, root_origin, &others[0])
+            == Some((100, 100).into())
+        {
+            (others[0].clone(), others[1].clone())
+        } else {
+            (others[1].clone(), others[0].clone())
+        };
+        assert_eq!(
+            surface_origin_in_tree(&root_s, root_origin, &sub_s),
+            Some((100, 100).into())
+        );
+        assert_eq!(
+            surface_origin_in_tree(&root_s, root_origin, &grand_s),
+            Some((125, 140).into())
+        );
+
+        let owner_target = FocusTarget::Window(window);
+        let sub_target = FocusTarget::Subsurface(sub_s.clone(), Box::new(owner_target.clone()));
+        let mut grab_focus = Some((sub_target.clone(), (100.0, 100.0).into()));
+
+        subsurface.set_position(0, 2110);
+        root_c.commit();
+        pump(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+        resolve_click_grab_focus(&mut grab_focus, |target| match target {
+            FocusTarget::Window(_) => Some(root_origin.to_f64()),
+            FocusTarget::Subsurface(sub, _) => {
+                surface_origin_in_tree(&root_s, root_origin, sub).map(Point::to_f64)
+            }
+            _ => None,
+        });
+
+        let (held_target, held_origin) = grab_focus.clone().unwrap();
+        assert_eq!(held_target, sub_target);
+        assert_eq!(held_origin, (0.0, 2110.0).into());
+        let pointer_global: Point<f64, Logical> = (500.0, 400.0).into();
+        let sent_local = pointer_global - held_origin;
+        assert_eq!(sent_local + Point::from((0.0, 2110.0)), pointer_global);
+
+        sub_c.attach(None, 0, 0);
+        sub_c.commit();
+        root_c.commit();
+        pump(&mut display, &mut server, &conn, &mut queue, &mut client);
+
+        assert_eq!(surface_origin_in_tree(&root_s, root_origin, &sub_s), None);
+        assert!(unmapped_under(&sub_s, &sub_s));
+        assert!(unmapped_under(&grand_s, &sub_s));
+        assert!(!unmapped_under(&grand_s, &root_s));
+        assert!(!unmapped_under(&root_s, &sub_s));
+
+        resolve_click_grab_focus(&mut grab_focus, |target| match target {
+            FocusTarget::Window(_) => Some(root_origin.to_f64()),
+            FocusTarget::Subsurface(sub, _) => {
+                surface_origin_in_tree(&root_s, root_origin, sub).map(Point::to_f64)
+            }
+            _ => None,
+        });
+        assert_eq!(grab_focus, Some((owner_target, (0.0, 0.0).into())));
     }
 }

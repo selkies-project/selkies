@@ -32,7 +32,7 @@ selkies-draw = { path = "../selkies-draw" }
 log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde-saphyr = { version = "2.1.1", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 futures = "0.3"
@@ -79,7 +79,7 @@ xkbcommon = { version = "0.9", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 # `selkies session` asks its own session bus which names it activates (`quarantine`), and the
 # window manager tells it the displays the services it starts are to use (`wm`)
-zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy", "service"] }
 
 [build-dependencies]
 # build.rs packs the web client into the executable (build/web_bundle.rs)

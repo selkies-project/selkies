@@ -12,10 +12,11 @@
  * `serverSettings` (the server's settings payload, per key a `value`,
  * `allowed`, `min`/`max`, `default`, `locked`, and `overridden`),
  * `effectiveCursorState`, `scalingDpiFollowed` (the UI-scaling default the
- * core re-derived), `displayRefresh` (the display's measured refresh, also
- * `window.displayRefreshRate`, which the frame-rate slider offers as a stop of
- * its own), and `audioDeviceSelected`. Changes go back as
- * `window.postMessage` messages: `settings` (debounced key/value batches the
+ * core re-derived), `screenScalingChanged` (the UI scaling and HiDPI the core
+ * applied for the screen the window moved to), `displayRefresh` (the
+ * display's measured refresh, also `window.displayRefreshRate`, which the
+ * frame-rate slider offers as a stop of its own), and `audioDeviceSelected`.
+ * Changes go back as `window.postMessage` messages: `settings` (debounced key/value batches the
  * core forwards to the server), `mode`, `setScaleLocally`,
  * `setManualResolution`, `resetResolutionToWindow`, `setAntiAliasing`, and
  * whatever the shared conditional-setting specs post. The transport is seeded
@@ -45,6 +46,7 @@ import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettin
     USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
     tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
     RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
+    KEYBOARD_KEYS_ONLY_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
 import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
     getLastEffectiveCursorState, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, type ServerSetting, type ServerSettings } from "@/utils";
@@ -428,6 +430,7 @@ export function useStreamSettings() {
     const [rawPointerMotion, setRawPointerMotion] = useConditionalSetting(RAW_POINTER_MOTION_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [macCmdAsCtrl, setMacCmdAsCtrl] = useConditionalSetting(MAC_CMD_AS_CTRL_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [macCtrlClickAsRightClick, setMacCtrlClickAsRightClick] = useConditionalSetting(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, serverSettings, conditionalCtx, resolveBoolean);
+    const [keyboardKeysOnly, setKeyboardKeysOnly] = useConditionalSetting(KEYBOARD_KEYS_ONLY_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     /**
      * The cursor mode the core reports as actually in effect (multi-monitor
      * forces browser cursors on), null until reported; the toggle shows it
@@ -455,12 +458,17 @@ export function useStreamSettings() {
         if (message.type === "scalingDpiFollowed" && typeof message.value === "number" && readStored("scaling_dpi") === null) {
             setSelectedDpi(message.value);
         }
+        // The window moved to another screen: the core applied that screen's picks.
+        if (message.type === "screenScalingChanged") {
+            if (typeof message.scaling_dpi === "number") setSelectedDpi(message.scaling_dpi);
+            if (typeof message.use_css_scaling === "boolean") setHidpiEnabled(!message.use_css_scaling);
+        }
         // Echo of this dashboard's own pick: the picker shows what the core was told.
         if (message.type === "audioDeviceSelected" && message.deviceId) {
             if (message.context === "input") setSelectedInputDeviceId(String(message.deviceId));
             else if (message.context === "output") setSelectedOutputDeviceId(String(message.deviceId));
         }
-    }), []);
+    }), [setHidpiEnabled]);
 
     // Seeding and re-clamping write state rather than deriving in render:
     // every value stays editable afterwards, so recomputing would discard edits.
@@ -789,6 +797,7 @@ export function useStreamSettings() {
         rawPointerMotion: renderable.rawPointerMotion,
         macCmdAsCtrl: renderable.macCmdAsCtrl,
         macCtrlClickAsRightClick: renderable.macCtrlClickAsRightClick,
+        keyboardKeysOnly: renderable.keyboardKeysOnly,
         resolutionControls: !serverSettings?.manual_resolution?.locked && (isSecondaryDisplay || serverSettings?.enable_resize?.value !== false),
         videoPanel: renderable.videoSettings,
         audioPanel: renderable.audioSettings,
@@ -851,6 +860,7 @@ export function useStreamSettings() {
         rawPointerMotion, toggleRawPointerMotion: () => writeConditional(RAW_POINTER_MOTION_SPEC, !rawPointerMotion, setRawPointerMotion, { persist: false }),
         macCmdAsCtrl, toggleMacCmdAsCtrl: () => writeConditional(MAC_CMD_AS_CTRL_SPEC, !macCmdAsCtrl, setMacCmdAsCtrl, { persist: false }),
         macCtrlClickAsRightClick, toggleMacCtrlClickAsRightClick: () => writeConditional(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, !macCtrlClickAsRightClick, setMacCtrlClickAsRightClick, { persist: false }),
+        keyboardKeysOnly, toggleKeyboardKeysOnly: () => writeConditional(KEYBOARD_KEYS_ONLY_SPEC, !keyboardKeysOnly, setKeyboardKeysOnly, { persist: false }),
         hidpiEnabled, toggleHidpi,
         hidpiDisabledReason: serverSettings?.enable_resize?.value === false ? 'sections.screen.hidpiDisabledNoResizeTitle'
             : conditionalCtx.manualActive ? 'sections.screen.hidpiDisabledManualTitle' : null,

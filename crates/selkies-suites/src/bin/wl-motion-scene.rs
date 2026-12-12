@@ -12,7 +12,8 @@
 //! and the band of noise along the bottom (its bytes the stream of Python's
 //! `random.Random(1).randbytes`, as the scene's checkers know it). The buffers live in a memfd
 //! sealed against shrinking, as toolkits allocate theirs, and the pool is replaced by a fresh one
-//! every `REPLACE_FRAMES` frames, as a toolkit replaces its buffers. Prints
+//! every `REPLACE_FRAMES` frames, as a toolkit replaces its buffers, without a pause in the
+//! motion: the rows frames are cut from are built once a size and kept across its pools. Prints
 //! `{"kind": "mapped", "w", "h"}` whenever a new pool's first frame is shown, and exits after
 //! `WLOBS_DURATION` seconds (60) or on SIGTERM.
 //!
@@ -142,17 +143,82 @@ delegate_noop!(Scene: ignore wl_surface::WlSurface);
 delegate_noop!(Scene: ignore wl_shm::WlShm);
 delegate_noop!(Scene: ignore wl_shm_pool::WlShmPool);
 
-/// Three buffers of one size in a sealed memfd, and the band and noise rows frames are cut from.
-struct Canvas {
+/// The rows frames of one size are cut from: the background, the band and the noise.
+///
+/// Built once a size and handed from each pool to the next, since building the noise takes a
+/// debug build about a quarter of a second, which a pool replaced in the middle of the motion
+/// would show as a pause.
+struct Pattern {
     w: usize,
     h: usize,
     noise_h: usize,
+    background: Vec<u8>,
+    band_rows: Vec<Vec<u8>>,
+    noises: Vec<Vec<Vec<u8>>>,
+}
+
+impl Pattern {
+    fn new(w: i32, h: i32) -> Result<Pattern, String> {
+        let (wu, hu) = (
+            usize::try_from(w).map_err(|e| e.to_string())?,
+            usize::try_from(h).map_err(|e| e.to_string())?,
+        );
+        let stride = wu * 4;
+        let period = 2 * usize::try_from(CHECK).unwrap_or(16);
+        let check = usize::try_from(CHECK).unwrap_or(16);
+        let band_rows = (0..usize::from(BAND_H))
+            .map(|y| {
+                (0..wu + period)
+                    .flat_map(|x| {
+                        if ((x / check) + (y / check)).is_multiple_of(2) {
+                            WHITE
+                        } else {
+                            BLACK
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let noise_h = usize::from(NOISE_H).min(hu);
+        // randbytes(n) is getrandbits(8n) as little-endian bytes: the generator's words in order,
+        // each little-endian.
+        let mut rng = Twister::python(1);
+        let noises = (0..if noise_h > 0 { NOISE_IMAGES } else { 0 })
+            .map(|_| {
+                (0..noise_h)
+                    .map(|_| {
+                        (0..2 * stride / 4)
+                            .flat_map(|_| rng.next_u32().to_le_bytes())
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Pattern {
+            w: wu,
+            h: hu,
+            noise_h,
+            background: (0..wu).flat_map(|_| BACKGROUND).collect(),
+            band_rows,
+            noises,
+        })
+    }
+
+    fn fits(&self, (w, h): (i32, i32)) -> bool {
+        usize::try_from(w).is_ok_and(|w| w == self.w)
+            && usize::try_from(h).is_ok_and(|h| h == self.h)
+    }
+}
+
+/// Three buffers of one size in a sealed memfd, and the pattern frames are cut from.
+struct Canvas {
+    w: usize,
+    h: usize,
     size: usize,
     map: *mut u8,
     pool: wl_shm_pool::WlShmPool,
     buffers: Vec<wl_buffer::WlBuffer>,
-    band_rows: Vec<Vec<u8>>,
-    noises: Vec<Vec<Vec<u8>>>,
+    pattern: Pattern,
     drawn: u32,
 }
 
@@ -161,12 +227,12 @@ impl Canvas {
         scene: &mut Scene,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<Scene>,
-        w: i32,
-        h: i32,
+        pattern: Pattern,
     ) -> Result<Canvas, String> {
-        let (wu, hu) = (
-            usize::try_from(w).map_err(|e| e.to_string())?,
-            usize::try_from(h).map_err(|e| e.to_string())?,
+        let (wu, hu) = (pattern.w, pattern.h);
+        let (w, h) = (
+            i32::try_from(wu).map_err(|e| e.to_string())?,
+            i32::try_from(hu).map_err(|e| e.to_string())?,
         );
         let stride = wu * 4;
         let size = stride * hu;
@@ -207,8 +273,8 @@ impl Canvas {
         let map = map.cast::<u8>();
         // SAFETY: the mapping is `total` bytes long and this process's alone to write.
         let all = unsafe { std::slice::from_raw_parts_mut(map, total) };
-        for px in all.as_chunks_mut::<4>().0 {
-            *px = BACKGROUND;
+        for row in all.chunks_exact_mut(stride) {
+            row.copy_from_slice(&pattern.background);
         }
         let pool = shm.create_pool(
             fd.as_fd(),
@@ -232,46 +298,14 @@ impl Canvas {
                 )
             })
             .collect();
-        let period = 2 * usize::try_from(CHECK).unwrap_or(16);
-        let check = usize::try_from(CHECK).unwrap_or(16);
-        let band_rows = (0..usize::from(BAND_H))
-            .map(|y| {
-                (0..wu + period)
-                    .flat_map(|x| {
-                        if ((x / check) + (y / check)).is_multiple_of(2) {
-                            WHITE
-                        } else {
-                            BLACK
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        let noise_h = usize::from(NOISE_H).min(hu);
-        // randbytes(n) is getrandbits(8n) as little-endian bytes: the generator's words in order,
-        // each little-endian.
-        let mut rng = Twister::python(1);
-        let noises = (0..if noise_h > 0 { NOISE_IMAGES } else { 0 })
-            .map(|_| {
-                (0..noise_h)
-                    .map(|_| {
-                        (0..2 * stride / 4)
-                            .flat_map(|_| rng.next_u32().to_le_bytes())
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect();
         Ok(Canvas {
             w: wu,
             h: hu,
-            noise_h,
             size,
             map,
             pool,
             buffers,
-            band_rows,
-            noises,
+            pattern,
             drawn: 0,
         })
     }
@@ -310,11 +344,11 @@ impl Canvas {
         let period = 2 * CHECK;
         let off = usize::try_from((index * BAND_STEP) % period).unwrap_or(0);
         let band_y = usize::try_from(BAND_Y).unwrap_or(0);
-        for (y, row) in self.band_rows.iter().enumerate() {
+        for (y, row) in self.pattern.band_rows.iter().enumerate() {
             let at = (band_y + y) * stride;
             buf[at..at + stride].copy_from_slice(&row[off * 4..(off + w) * 4]);
         }
-        let bar_bottom = self.h - self.noise_h;
+        let bar_bottom = self.h - self.pattern.noise_h;
         let bar_w = usize::try_from(BAR_W).unwrap_or(0);
         let x = usize::try_from(
             (index * BAR_STEP) % u32::try_from(w.saturating_sub(bar_w).max(1)).unwrap_or(1),
@@ -332,8 +366,8 @@ impl Canvas {
         for y in band_y + usize::from(BAND_H)..bar_bottom {
             buf[y * stride..(y + 1) * stride].copy_from_slice(&bar);
         }
-        if !self.noises.is_empty() {
-            let rows = &self.noises[usize::try_from(index).unwrap_or(0) % NOISE_IMAGES];
+        if !self.pattern.noises.is_empty() {
+            let rows = &self.pattern.noises[usize::try_from(index).unwrap_or(0) % NOISE_IMAGES];
             let off = usize::try_from(index * 97).unwrap_or(0) % w;
             for (y, row) in rows.iter().enumerate() {
                 let at = (bar_bottom + y) * stride;
@@ -353,7 +387,8 @@ impl Canvas {
         true
     }
 
-    fn close(self) {
+    /// Destroys the pool and its buffers and unmaps them, handing back the pattern for the next.
+    fn close(self) -> Pattern {
         for buffer in &self.buffers {
             buffer.destroy();
         }
@@ -362,6 +397,7 @@ impl Canvas {
         unsafe {
             libc::munmap(self.map.cast(), self.size * BUFFERS);
         }
+        self.pattern
     }
 }
 
@@ -411,11 +447,12 @@ fn run(socket: &str) -> Result<(), String> {
                 || c.drawn >= REPLACE_FRAMES
         });
         if stale {
-            if let Some(old) = canvas.take() {
-                old.close();
-            }
-            let (w, h) = scene.asked;
-            let mut fresh = Canvas::new(&mut scene, &shm, &qh, w, h)?;
+            let kept = canvas.take().map(Canvas::close);
+            let pattern = match kept {
+                Some(pattern) if pattern.fits(scene.asked) => pattern,
+                _ => Pattern::new(scene.asked.0, scene.asked.1)?,
+            };
+            let mut fresh = Canvas::new(&mut scene, &shm, &qh, pattern)?;
             fresh.draw(&mut scene, &surface, index);
             queue.roundtrip(&mut scene).map_err(|e| e.to_string())?;
             emit(
@@ -437,7 +474,7 @@ fn run(socket: &str) -> Result<(), String> {
         queue.flush().map_err(|e| e.to_string())?;
     }
     if let Some(c) = canvas {
-        c.close();
+        drop(c.close());
     }
     Ok(())
 }

@@ -729,13 +729,61 @@ struct CuActionRequest {
     scroll_amount: Option<i32>,
     duration: Option<f64>,
     region: Option<[f64; 4]>,
-    /// Display id for `screenshot` / `zoom` (default 0, the primary; [`record_start`] uses
-    /// its own `display` field with the same meaning). Unknown ids get an error reply.
+    /// Display id for `screenshot` / `zoom` / `wait_for_change` (default 0, the primary;
+    /// [`record_start`] uses its own `display` field with the same meaning). Unknown ids get an
+    /// error reply.
     display: Option<u32>,
+    /// Screen change counter from an earlier reply: skips encoding in `screenshot` when the
+    /// screen has not changed since, and turns `wait` into a change-driven wait that returns at
+    /// once if the screen already moved past `since`.
+    since: Option<u64>,
+    /// Opt-in flag on `wait` to wait until the screen changes and settles rather than sleeping
+    /// unconditionally for `duration`.
+    until_change: Option<bool>,
+    /// Quiet period (milliseconds, 50..=5000, default 200) after the last significant change
+    /// before a change-driven wait considers the screen settled.
+    quiet_ms: Option<u64>,
 }
 
-fn ok_json() -> String {
-    "{\"result\":\"ok\"}".to_string()
+fn ok_json(display: u32) -> String {
+    let counter = crate::screen_change::global().counter(display);
+    format!("{{\"result\":\"ok\",\"change_counter\":{counter}}}")
+}
+
+/// Formats a [`crate::screen_change::WaitResult`] as the JSON reply for a change-driven wait.
+fn wait_result_json(res: crate::screen_change::WaitResult) -> String {
+    let mut obj = serde_json::json!({
+        "result": "ok",
+        "status": res.outcome.as_str(),
+        "change_counter": res.counter,
+        "changes": res.changes,
+        "elapsed_ms": u64::try_from(res.elapsed.as_millis()).unwrap_or(u64::MAX),
+    });
+    if let Some(rect) = res.region {
+        let x1 = i64::from(rect.x) + i64::from(rect.width);
+        let y1 = i64::from(rect.y) + i64::from(rect.height);
+        obj["region"] = serde_json::json!([rect.x, rect.y, x1, y1]);
+    }
+    obj.to_string()
+}
+
+/// Clamps a Computer Use wait duration (seconds) to `[0.0, 100.0]`, replacing non-finite values
+/// with `default`.
+fn clamp_wait_seconds(duration: Option<f64>, default: f64) -> f64 {
+    duration
+        .filter(|d| d.is_finite())
+        .unwrap_or(default)
+        .clamp(0.0, 100.0)
+}
+
+/// Clamps the quiet settle window (milliseconds) to `[50, 5000]`, defaulting to
+/// [`crate::screen_change::DEFAULT_QUIET_MS`].
+fn clamp_quiet_duration(quiet_ms: Option<u64>) -> Duration {
+    Duration::from_millis(
+        quiet_ms
+            .unwrap_or(crate::screen_change::DEFAULT_QUIET_MS)
+            .clamp(50, 5000),
+    )
 }
 
 /// The reply a request that could not run is answered with.
@@ -780,16 +828,29 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
 
     match req.action.as_str() {
         "screenshot" => {
-            let png = b.screenshot_png(req.display.unwrap_or(0))?;
+            let display = req.display.unwrap_or(0);
+            if let Some(since) = req.since {
+                let current = crate::screen_change::global().counter(display);
+                if current == since {
+                    return Ok(format!(
+                        "{{\"unchanged\":true,\"change_counter\":{current}}}"
+                    ));
+                }
+            }
+            let counter = crate::screen_change::global().counter(display);
+            let png = b.screenshot_png(display)?;
             let b64 = BASE64.encode(&png);
-            Ok(format!("{{\"data\":\"{}\"}}", b64))
+            Ok(format!(
+                "{{\"data\":\"{}\",\"change_counter\":{counter}}}",
+                b64
+            ))
         }
 
         "mouse_move" => {
             let coord = req.coordinate.ok_or("Missing coordinate")?;
             let (fx, fy) = handle_coord(coord);
             b.mouse_move(fx, fy);
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "left_click" | "right_click" | "middle_click" => {
@@ -818,7 +879,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 sleep_ms(10);
                 b.key(sc, false);
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "double_click" | "triple_click" => {
@@ -846,7 +907,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 sleep_ms(10);
                 b.key(sc, false);
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "left_click_drag" => {
@@ -861,17 +922,17 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
             b.mouse_move(ex, ey);
             sleep_ms(30);
             b.button(CuButton::Left, false);
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "left_mouse_down" => {
             b.button(CuButton::Left, true);
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "left_mouse_up" => {
             b.button(CuButton::Left, false);
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "type" => {
@@ -890,7 +951,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 match crate::wayland::vkclient::type_text_to(&sock, text) {
                     Ok(()) => {
                         *FAILED_SOCK.lock().unwrap() = None;
-                        return Ok(ok_json());
+                        return Ok(ok_json(req.display.unwrap_or(0)));
                     }
                     Err(e) => {
                         let mut last = FAILED_SOCK.lock().unwrap();
@@ -943,7 +1004,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                     }
                 });
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "key" => {
@@ -1018,7 +1079,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                     b.key(sc, false);
                 }
             });
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "hold_key" => {
@@ -1045,7 +1106,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                     b.key(m, false);
                 }
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "scroll" => {
@@ -1080,22 +1141,48 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                 sleep_ms(10);
                 b.key(sc, false);
             }
-            Ok(ok_json())
+            Ok(ok_json(req.display.unwrap_or(0)))
         }
 
         "cursor_position" => {
             let (x, y) = b.cursor_pos()?;
+            let counter = crate::screen_change::global().counter(0);
             Ok(format!(
-                "{{\"text\":\"X={},Y={}\"}}",
+                "{{\"text\":\"X={},Y={}\",\"change_counter\":{counter}}}",
                 x.round() as i32,
                 y.round() as i32
             ))
         }
 
         "wait" => {
-            let duration = req.duration.unwrap_or(1.0).min(100.0);
-            sleep_ms((duration * 1000.0) as u64);
-            Ok(ok_json())
+            let duration = clamp_wait_seconds(req.duration, 1.0);
+            if req.until_change.unwrap_or(false) || req.since.is_some() {
+                let display = req.display.unwrap_or(0);
+                let quiet = clamp_quiet_duration(req.quiet_ms);
+                let res = crate::screen_change::global().wait(
+                    display,
+                    req.since,
+                    Duration::from_secs_f64(duration),
+                    quiet,
+                );
+                Ok(wait_result_json(res))
+            } else {
+                sleep_ms((duration * 1000.0) as u64);
+                Ok(ok_json(req.display.unwrap_or(0)))
+            }
+        }
+
+        "wait_for_change" => {
+            let duration = clamp_wait_seconds(req.duration, 10.0);
+            let display = req.display.unwrap_or(0);
+            let quiet = clamp_quiet_duration(req.quiet_ms);
+            let res = crate::screen_change::global().wait(
+                display,
+                req.since,
+                Duration::from_secs_f64(duration),
+                quiet,
+            );
+            Ok(wait_result_json(res))
         }
 
         "zoom" => {
@@ -1111,6 +1198,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
             let bottom = clamp(y1.round() as u32, top + 1, dh as u32);
             let crop_w = right - left;
             let crop_h = bottom - top;
+            let counter = crate::screen_change::global().counter(display);
             let png = b.screenshot_png(display)?;
             if crop_w > 0
                 && crop_h > 0
@@ -1122,10 +1210,16 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
                     .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
                     .map_err(|e| format!("Crop/encode error: {}", e))?;
                 let b64 = BASE64.encode(&out);
-                return Ok(format!("{{\"data\":\"{}\"}}", b64));
+                return Ok(format!(
+                    "{{\"data\":\"{}\",\"change_counter\":{counter}}}",
+                    b64
+                ));
             }
             let b64 = BASE64.encode(&png);
-            Ok(format!("{{\"data\":\"{}\"}}", b64))
+            Ok(format!(
+                "{{\"data\":\"{}\",\"change_counter\":{counter}}}",
+                b64
+            ))
         }
 
         _ => Err(format!("Unknown action: {}", req.action)),
@@ -1306,7 +1400,35 @@ pub fn register_wayland_backend(
     tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
     wake_tx: smithay::reexports::calloop::channel::Sender<()>,
 ) {
+    let wake_for_waiter = wake_tx.clone();
+    crate::screen_change::global().set_waiter_wake(Some(Box::new(move || {
+        let _ = wake_for_waiter.send(());
+    })));
     *WAYLAND_BACKEND.lock().unwrap() = Some(CuWaylandBackend { tx, wake_tx });
+}
+
+/// Ensures the active backend's screen-change feed is armed (Wayland feeds the tracker
+/// directly from its compositor; X11 subscribes via `DAMAGE` on a background connection) and
+/// returns the current screen change counter for `display`.
+pub fn screen_change_counter(display: u32) -> u64 {
+    if WAYLAND_BACKEND.lock().unwrap().is_none() {
+        crate::x11::computer_use::ensure_x11_change_watcher();
+    }
+    crate::screen_change::global().counter(display)
+}
+
+/// Ensures the active backend's screen-change feed is armed and waits until `display` changes
+/// and holds still for `quiet`, bounded by `timeout`.
+pub fn wait_for_screen_change(
+    display: u32,
+    since: Option<u64>,
+    timeout: Duration,
+    quiet: Duration,
+) -> crate::screen_change::WaitResult {
+    if WAYLAND_BACKEND.lock().unwrap().is_none() {
+        crate::x11::computer_use::ensure_x11_change_watcher();
+    }
+    crate::screen_change::global().wait(display, since, timeout, quiet)
 }
 
 /// The registered compositor's command channel, if a Wayland compositor is running in this
@@ -1703,5 +1825,95 @@ mod tests {
         drop((second, third, fourth, replacement));
         assert!(admission.counts.lock().unwrap().is_empty());
         assert!(admission.acquire(0).is_ok());
+    }
+
+    struct StubBackend {
+        screenshots: std::sync::atomic::AtomicUsize,
+    }
+
+    impl super::CuBackend for StubBackend {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+        fn fb_size(&self) -> Result<(i32, i32), String> {
+            Ok((1280, 720))
+        }
+        fn key(&self, _scancode: u32, _pressed: bool) {}
+        fn mouse_move(&self, _x: f64, _y: f64) {}
+        fn button(&self, _btn: super::CuButton, _pressed: bool) {}
+        fn scroll(&self, _dx: f64, _dy: f64) {}
+        fn screenshot_png(&self, _display: u32) -> Result<Vec<u8>, String> {
+            self.screenshots.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![0x89, b'P', b'N', b'G'])
+        }
+        fn cursor_pos(&self) -> Result<(f64, f64), String> {
+            Ok((10.0, 20.0))
+        }
+        fn resolve_keysyms(&self, keysyms: &[u32]) -> Vec<(u32, u32)> {
+            vec![(0, 0); keysyms.len()]
+        }
+    }
+
+    /// Plain `wait` keeps sleeping for compatibility; `wait_for_change` and `wait` with `since`
+    /// return at once on prior changes, and `screenshot` with matching `since` skips encoding.
+    #[test]
+    fn change_wait_and_conditional_screenshot_use_the_change_counter() {
+        use super::{CuActionRequest, clamp_wait_seconds, handle_action};
+        let backend = StubBackend {
+            screenshots: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let display = 77;
+        let start = crate::screen_change::global().counter(display);
+
+        // Matching `since` skips screenshot_png completely.
+        let req: CuActionRequest = serde_json::from_str(&format!(
+            r#"{{"action":"screenshot","display":{display},"since":{start}}}"#
+        ))
+        .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&handle_action(req, &backend)).unwrap();
+        assert_eq!(reply["unchanged"], true);
+        assert_eq!(reply["change_counter"], start);
+        assert_eq!(backend.screenshots.load(Ordering::Relaxed), 0);
+
+        // Plain `wait` stays a plain sleep and includes `change_counter`.
+        let req: CuActionRequest =
+            serde_json::from_str(r#"{"action":"wait","duration":0.01}"#).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&handle_action(req, &backend)).unwrap();
+        assert_eq!(reply["result"], "ok");
+        assert!(reply["change_counter"].as_u64().is_some());
+
+        // A change landing before `wait_for_change` returns immediately.
+        crate::screen_change::global().note_damage(
+            display,
+            &[crate::screen_change::ChangeRect {
+                x: 10,
+                y: 20,
+                width: 200,
+                height: 150,
+            }],
+        );
+        let req: CuActionRequest = serde_json::from_str(&format!(
+            r#"{{"action":"wait_for_change","display":{display},"since":{start},"duration":5.0}}"#
+        ))
+        .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&handle_action(req, &backend)).unwrap();
+        assert_eq!(reply["status"], "changed");
+        assert_eq!(reply["elapsed_ms"], 0);
+        assert_eq!(reply["change_counter"], start + 1);
+        assert_eq!(reply["region"], serde_json::json!([10, 20, 210, 170]));
+
+        // Plain `wait` answers with the counter of the display it names.
+        let req: CuActionRequest = serde_json::from_str(&format!(
+            r#"{{"action":"wait","display":{display},"duration":0.01}}"#
+        ))
+        .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&handle_action(req, &backend)).unwrap();
+        assert_eq!(reply["change_counter"], start + 1);
+
+        // Non-finite durations clamp cleanly rather than panicking.
+        assert_eq!(clamp_wait_seconds(Some(f64::NAN), 1.0), 1.0);
+        assert_eq!(clamp_wait_seconds(Some(f64::INFINITY), 1.0), 1.0);
+        assert_eq!(clamp_wait_seconds(Some(-5.0), 1.0), 0.0);
+        assert_eq!(clamp_wait_seconds(Some(999.0), 1.0), 100.0);
     }
 }

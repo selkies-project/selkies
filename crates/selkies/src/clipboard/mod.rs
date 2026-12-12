@@ -478,6 +478,9 @@ pub struct Clipboard {
     /// Singleton guard; one monitor loop runs at a time.
     monitor_active: AtomicBool,
     monitor_task: Mutex<Option<JoinHandle<()>>>,
+    /// Wakes the monitor loop when a separate app compositor is adopted so it arms its
+    /// data-control watch without waiting out the current tick.
+    app_compositor_notify: tokio::sync::Notify,
     /// Serializes `set_binary_clipboard` so its stop and respawn is atomic under rapid toggles.
     binary_lock: tokio::sync::Mutex<()>,
     /// One save, write, paste, restore cycle at a time, with a reentrancy latch so the paste
@@ -516,11 +519,17 @@ impl Clipboard {
             running: AtomicBool::new(false),
             monitor_active: AtomicBool::new(false),
             monitor_task: Mutex::new(None),
+            app_compositor_notify: tokio::sync::Notify::new(),
             binary_lock: tokio::sync::Mutex::new(()),
             inject_lock: tokio::sync::Mutex::new(()),
             inject_active: AtomicBool::new(false),
             png_converter: png::png_beside,
         })
+    }
+
+    /// Wake the outbound clipboard monitor when a separate app compositor is adopted.
+    pub fn notify_app_compositor(&self) {
+        self.app_compositor_notify.notify_one();
     }
 
     /// The policy in force.

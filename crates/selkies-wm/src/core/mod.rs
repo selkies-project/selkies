@@ -271,6 +271,8 @@ struct Win {
     /// The edge the last resize drag held still, until the client answers the drag's last
     /// configure.
     resize_anchor: Option<ResizeEdge>,
+    /// Native geometry and resize hints for a scaled X11 client.
+    pixel_resize: Option<grab::PixelResize>,
     /// The geometry before a maximize, a quick tile, or fullscreen.
     saved: Option<Rect>,
     /// The quick-tile zone the window fills, exclusive with `maximized`.
@@ -346,8 +348,26 @@ impl Win {
     /// size; one with none yet has nothing to return to.
     fn save_geometry(&mut self) {
         if self.rect.w > 0 && self.rect.h > 0 {
-            self.saved = Some(self.rect);
+            self.save_rect();
         }
+    }
+
+    fn save_rect(&mut self) {
+        self.saved = Some(self.rect);
+        if let Some(grid) = &mut self.pixel_resize {
+            grid.saved = Some(grid.place(self.rect));
+        }
+    }
+
+    fn take_saved_rect(&mut self) -> Option<Rect> {
+        let rect = self.saved.take()?;
+        if let Some(grid) = &mut self.pixel_resize
+            && let Some(pixels) = grid.saved.take()
+        {
+            grid.logical = rect;
+            grid.pixels = pixels;
+        }
+        Some(rect)
     }
 
     /// Whether the window takes part in the taskbar and Alt-Tab.
@@ -635,6 +655,31 @@ impl Engine {
         }
     }
 
+    /// Update a scaled X11 client's native hints, preserving an in-progress drag.
+    pub(crate) fn x11_size_hints(
+        &mut self,
+        id: WindowId,
+        hints: pixelflux::wm::SizeHints,
+        scale: i32,
+        pixels: Rect,
+    ) {
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        if scale == 1 {
+            win.pixel_resize = None;
+        } else if let Some(grid) = win.pixel_resize.as_mut().filter(|g| g.scale == scale) {
+            grid.hints = hints;
+        } else {
+            win.pixel_resize = Some(grab::PixelResize::new(scale, hints, pixels));
+        }
+    }
+
+    /// Place an X11 client's exact pixel rectangle when it carries a resize remainder.
+    pub(crate) fn x11_place_pixels(&mut self, id: WindowId, rect: Rect) -> Option<Rect> {
+        Some(self.windows.get_mut(&id)?.pixel_resize.as_mut()?.place(rect))
+    }
+
     /// The pointer bindings in force, for a backend that grabs the ones acting inside clients.
     pub fn mousebinds(&self) -> &[crate::config::MouseBind] {
         &self.config.mousebinds
@@ -915,6 +960,7 @@ impl Engine {
             placed: false,
             committed: None,
             resize_anchor: None,
+            pixel_resize: None,
             saved: None,
             tile: None,
             desktop: if self.keeps_maximized(&info) {
@@ -1680,7 +1726,7 @@ impl Engine {
         let Some(win) = self.windows.get_mut(&id) else {
             return;
         };
-        let (saved, output) = (win.saved.take(), win.output);
+        let (saved, output) = (win.take_saved_rect(), win.output);
         if saved.is_none() && !win.mapped {
             win.rect = win.info.requested.unwrap_or(Rect::new(0, 0, 0, 0));
             win.placed = false;
@@ -1738,7 +1784,7 @@ impl Engine {
         match zone {
             Some(zone) => {
                 if win.tile.is_none() && !win.maximized {
-                    win.saved = Some(win.rect);
+                    win.save_rect();
                 }
                 win.maximized = false;
                 win.shaded = false;
@@ -1749,7 +1795,7 @@ impl Engine {
                 if win.tile.take().is_none() {
                     return;
                 }
-                let restored = win.saved.take().unwrap_or(win.rect);
+                let restored = win.take_saved_rect().unwrap_or(win.rect);
                 let extents = self.extents_of(id);
                 let area = self.workarea(self.windows[&id].output);
                 let frame = place::clamp(restored.grown(extents), area);
@@ -2881,6 +2927,9 @@ impl Engine {
                 self.out.push(Command::Effect { id, transform: None });
             }
         }
+        if let Some(grid) = self.windows.get_mut(&id).and_then(|w| w.pixel_resize.as_mut()) {
+            grid.start = grid.pixels;
+        }
         let rect = self.windows[&id].rect;
         let client_held = self
             .press
@@ -2957,7 +3006,24 @@ impl Engine {
                 self.dwell_on_zone(zone, (x, y));
                 grab::client_of(frame, extents)
             }
-            GrabKind::Resize(edge) => grab::constrain(wanted, &hints, edge),
+            GrabKind::Resize(edge) => {
+                let win = self.windows.get_mut(&id).unwrap();
+                if let Some(grid) = win
+                    .pixel_resize
+                    .as_mut()
+                    .filter(|g| g.hints != Default::default())
+                {
+                    let before = grid.pixels;
+                    let logical = grid.resize(&grab, x, y, edge);
+                    if logical == win.rect && grid.pixels != before {
+                        // Two distinct X11 pixel sizes can share one logical rectangle.
+                        win.sent = None;
+                    }
+                    logical
+                } else {
+                    grab::constrain(wanted, &hints, edge)
+                }
+            }
         };
         let follows = matches!(grab.kind, GrabKind::Resize(_)) && self.follows_commits(id);
         if let Some(win) = self.windows.get_mut(&id) {
@@ -3445,6 +3511,14 @@ impl Engine {
             self.tile_dwell = None;
             self.clear_tile_ghost();
             if let Some(grab) = grab {
+                if let Some(grid) = self
+                    .windows
+                    .get_mut(&grab.window)
+                    .and_then(|w| w.pixel_resize.as_mut())
+                {
+                    grid.logical = grab.start;
+                    grid.pixels = grid.start;
+                }
                 self.set_rect(grab.window, grab.start);
                 self.render_frame(grab.window);
             }
@@ -6844,6 +6918,53 @@ mod tests {
                 transform: None
             }
         )));
+    }
+
+    /// ICCCM sizes and the edge opposite a drag are exact in X11 pixels at 2x. Releasing and
+    /// starting another resize, or cancelling it, must preserve the last native rectangle.
+    #[test]
+    fn a_scaled_x11_resize_preserves_the_native_grid_and_the_opposite_edge() {
+        let (mut engine, _) = engine();
+        engine.backend = Backend::X11;
+        open(&mut engine, 1, 116, 90);
+        let start = Rect::new(100, 60, 232, 180);
+        engine.set_rect(1, Rect::new(50, 30, 116, 90));
+        let hints = pixelflux::wm::SizeHints {
+            base: Some(Size { w: 7, h: 5 }),
+            increment: Some(Size { w: 9, h: 7 }),
+            max: Some(Size { w: 304, h: 208 }),
+            ..Default::default()
+        };
+        engine.x11_size_hints(1, hints, 2, start);
+        let pixels = |engine: &mut Engine| {
+            let rect = engine.windows[&1].rect;
+            engine.x11_place_pixels(1, rect).unwrap()
+        };
+        engine.pointer = (100.0, 100.0);
+        engine.begin_grab(1, GrabKind::Resize(ResizeEdge::BottomRight), Some(1));
+        engine.grab_motion(136.0, 114.0);
+        assert_eq!(pixels(&mut engine), Rect::new(100, 60, 304, 208));
+        engine.now += Duration::from_millis(100);
+        engine.grab_motion(131.5, 110.5);
+        engine.end_grab();
+        let odd = Rect::new(100, 60, 295, 201);
+        assert_eq!(pixels(&mut engine), odd);
+        engine.begin_grab(1, GrabKind::Resize(ResizeEdge::TopLeft), Some(1));
+        engine.now += Duration::from_millis(100);
+        engine.grab_motion(90.0, 90.0);
+        assert_eq!(pixels(&mut engine), Rect::new(91, 53, 304, 208));
+        engine.key(KeyEvent {
+            keysym: keys::ESCAPE,
+            base_keysym: keys::ESCAPE,
+            keycode: 9,
+            pressed: true,
+            modifiers: Modifiers::default(),
+        });
+        assert_eq!(pixels(&mut engine), odd);
+        engine.set_maximized(1, true);
+        pixels(&mut engine);
+        engine.set_maximized(1, false);
+        assert_eq!(pixels(&mut engine), odd);
     }
 
     /// A resize the engine drives itself configures once a stream frame: a motion inside the

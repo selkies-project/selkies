@@ -2963,6 +2963,131 @@ async fn an_https_port_serves_tls_beside_a_plain_http_port() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The HTTPS listener settles on the hybrid X25519MLKEM768 with a client that offers it, alone
+/// or first as browsers do, so a session recorded today stays sealed against a quantum computer,
+/// and still serves a client that offers a classical group alone, over TLS 1.3 or 1.2. TLS 1.2,
+/// which has no hybrid, takes the provider's first classical group.
+#[tokio::test]
+async fn the_https_listener_settles_on_the_hybrid_group_and_serves_classical_clients() {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::{NamedGroup, ProtocolVersion};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let classical = default_provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .find(|name| *name != NamedGroup::X25519MLKEM768)
+        .expect("a classical group");
+    let dir = super::testing::tempfile_dir("selkies-http-groups-");
+    let https_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = HttpConfig {
+        listen: ListenConfig {
+            addr: "127.0.0.1".into(),
+            port: 0,
+            ..ListenConfig::default()
+        },
+        port_given: true,
+        https_port,
+        tls: super::tls::TlsConfig {
+            enable_https: false,
+            cert: dir.join("cert.pem").to_string_lossy().into_owned(),
+            key: dir.join("cert.key").to_string_lossy().into_owned(),
+            reload_interval: 0,
+        },
+        ..HttpConfig::default()
+    };
+    let state = AppState::new(config, FixedSupervisor::new(None, &[]));
+    let server = super::Server::start(&state, build(state.clone(), Vec::new()))
+        .await
+        .expect("server");
+    let [_, secure] = server.local_addrs() else {
+        panic!("two listeners: {}", server.endpoint());
+    };
+    let secure = *secure;
+    let minted = rustls::pki_types::CertificateDer::from_pem_file(dir.join("cert.pem"))
+        .expect("the certificate is minted at the configured path");
+    let tls13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    let tls12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    let clients = [
+        (
+            "hybrid alone",
+            vec![kx_group::X25519MLKEM768],
+            tls13,
+            (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768),
+        ),
+        (
+            "every group, the hybrid first",
+            default_provider().kx_groups,
+            rustls::DEFAULT_VERSIONS,
+            (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768),
+        ),
+        (
+            "X25519 alone",
+            vec![kx_group::X25519],
+            tls13,
+            (ProtocolVersion::TLSv1_3, NamedGroup::X25519),
+        ),
+        (
+            "P-256 alone",
+            vec![kx_group::SECP256R1],
+            tls13,
+            (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1),
+        ),
+        (
+            "TLS 1.2",
+            default_provider().kx_groups,
+            tls12,
+            (ProtocolVersion::TLSv1_2, classical),
+        ),
+    ];
+    for (label, kx_groups, versions, expected) in clients {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(minted.clone()).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups,
+            ..default_provider()
+        };
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stream = tokio::net::TcpStream::connect(secure).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(
+                rustls::pki_types::ServerName::IpAddress(secure.ip().into()),
+                stream,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (_, connection) = tls.get_ref();
+        let settled = (
+            connection.protocol_version(),
+            connection
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+        );
+        assert_eq!(settled, (Some(expected.0), Some(expected.1)), "{label}");
+        tls.write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = tls.read_to_end(&mut reply).await;
+        assert!(
+            reply.starts_with(b"HTTP/1.1 200"),
+            "{label}: {}",
+            String::from_utf8_lossy(&reply)
+        );
+    }
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An upload over the server's own TLS lands whole under its name, a small one and one large
 /// enough to be gauged on the requester's session socket alike, nothing of its staging left.
 #[tokio::test]
@@ -4169,4 +4294,155 @@ async fn a_controllers_route_outside_the_api_takes_a_controllers_credential() {
         401,
         "past the gate, the route's own check refuses a request no principal reached"
     );
+}
+
+/// `GET /api/diagnostics` refuses anonymous and viewer callers, redacts secrets, and gates the
+/// server-log tail to the operator/master token when secure mode is active.
+#[tokio::test]
+async fn diagnostics_route_enforces_controller_access_and_gates_server_log_in_secure_mode() {
+    let state = AppState::new(
+        secure_config(),
+        FixedSupervisor::new(Some("websockets"), &["websockets", "webrtc"]),
+    );
+    state.tokens.provision(
+        json!({CTRL: {"role": "controller"}, VIEW: {"role": "viewer"}})
+            .as_object()
+            .unwrap(),
+    );
+    let app = TestServer::start(build(state.clone(), vec![])).await;
+
+    let anon = app.call("GET", "/api/diagnostics", &[]).await;
+    assert_eq!(anon.status, 401);
+
+    let viewer = app
+        .call(
+            "GET",
+            "/api/diagnostics",
+            &[("authorization", &bearer(VIEW))],
+        )
+        .await;
+    assert_eq!(viewer.status, 403);
+
+    let ctrl = app
+        .call(
+            "GET",
+            "/api/diagnostics",
+            &[("authorization", &bearer(CTRL))],
+        )
+        .await;
+    assert_eq!(ctrl.status, 200, "{}", ctrl.body);
+    assert!(
+        ctrl.header("cache-control")
+            .is_some_and(|v| v.contains("no-store"))
+    );
+    let ctrl_json: serde_json::Value = serde_json::from_str(&ctrl.body).unwrap();
+    assert_eq!(ctrl_json["server"]["mode"], json!("websockets"));
+    assert!(ctrl_json["server_log"].is_null());
+    assert_eq!(
+        ctrl_json["server_log_omitted"],
+        json!("owner_only_in_secure_mode")
+    );
+
+    let master = app
+        .call(
+            "GET",
+            "/api/diagnostics",
+            &[("authorization", &bearer(MASTER))],
+        )
+        .await;
+    assert_eq!(master.status, 200, "{}", master.body);
+    let master_json: serde_json::Value = serde_json::from_str(&master.body).unwrap();
+    assert!(master_json["server_log"].is_array());
+    assert!(master_json["server_log_omitted"].is_null());
+
+    state.tokens.provision(
+        json!({CTRL: {"role": "controller"}, VIEW: {"role": "viewer"}, "unit-roleless-token": {}})
+            .as_object()
+            .unwrap(),
+    );
+    let path = "/api/diagnostics";
+    let (ctrl_query, view_query) = (
+        format!("{path}?token={CTRL}"),
+        format!("{path}?token={VIEW}"),
+    );
+    let (ctrl_cookie, view_cookie, roleless) =
+        (cookie(CTRL), cookie(VIEW), bearer("unit-roleless-token"));
+    for (label, path, headers, status) in [
+        (
+            "controller cookie",
+            path,
+            vec![("cookie", ctrl_cookie.as_str())],
+            200,
+        ),
+        (
+            "controller cookie from another site",
+            path,
+            vec![
+                ("cookie", ctrl_cookie.as_str()),
+                ("origin", "https://evil.example"),
+            ],
+            200,
+        ),
+        ("controller ?token=", ctrl_query.as_str(), vec![], 200),
+        (
+            "viewer cookie",
+            path,
+            vec![("cookie", view_cookie.as_str())],
+            403,
+        ),
+        ("viewer ?token=", view_query.as_str(), vec![], 403),
+        (
+            "roleless Bearer",
+            path,
+            vec![("authorization", roleless.as_str())],
+            403,
+        ),
+    ] {
+        let r = app.call("GET", path, &headers).await;
+        assert_eq!(r.status, status, "{label}");
+        if status == 200 {
+            let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            assert!(
+                body["server_log"].is_null(),
+                "{label}: only the operator reads the log"
+            );
+            assert!(
+                r.header("access-control-allow-origin").is_none(),
+                "{label}: no page of another site reads it"
+            );
+        }
+    }
+    app.stop().await;
+
+    let state = AppState::new(
+        HttpConfig {
+            master_token: String::new(),
+            enable_basic_auth: true,
+            basic_auth_viewonly_password: VIEW_PASSWORD.clone(),
+            ..secure_config()
+        },
+        FixedSupervisor::new(Some("websockets"), &["websockets"]),
+    );
+    let app = TestServer::start(build(state, vec![])).await;
+    let r = app
+        .call(
+            "GET",
+            path,
+            &[("authorization", &basic("user", &VIEW_PASSWORD))],
+        )
+        .await;
+    assert_eq!(
+        r.status, 403,
+        "the view-only password cannot read diagnostics"
+    );
+    let r = app
+        .call("GET", path, &[("authorization", &basic("user", &PASSWORD))])
+        .await;
+    assert_eq!(r.status, 200, "Basic reads diagnostics");
+    let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert!(
+        body["server_log"].is_array(),
+        "outside secure mode the log comes along"
+    );
+    app.stop().await;
 }

@@ -4528,6 +4528,115 @@ mod tests {
         }
         assert!(a == b, "the stream the copy codes");
     }
+
+    /// x264 copies only the macroblock runs a planar picture changed, whatever macroblock a
+    /// run starts on and however wide it is: the 4:2:0 stream codes as the same pictures laid
+    /// out in place, which x264 reads without copying, and 4:4:4 codes every frame. The
+    /// AVX-512 copy stores whole 64-byte vectors, which a run narrower than that faulted on or
+    /// zeroed the macroblocks after.
+    #[cfg(feature = "gpl")]
+    #[test]
+    #[cfg(x264_in_place)]
+    fn x264_copies_the_changed_runs_a_picture_starts_anywhere() {
+        use super::{H264EncoderWrapper, Nv12Planes, convert_to_nv12_mt, convert_to_yuv_mt};
+        // 40 macroblock columns, the last one 8 pixels wide.
+        let (w, h) = (632usize, 64usize);
+        let (cols, rows) = (w.div_ceil(16), h.div_ceil(16));
+        // (row, first column, columns): every start modulo four, widths of one to twenty, one
+        // run to the right edge; under half the picture, which x264 copies whole.
+        let runs = [
+            (0, 1, 1),
+            (0, 6, 2),
+            (0, 11, 3),
+            (0, 16, 6),
+            (0, 25, 1),
+            (1, 2, 20),
+            (2, 3, 1),
+            (2, 8, 5),
+            (2, 36, 4),
+            (3, 0, 6),
+        ];
+        let changed = |col: usize, row: usize| {
+            runs.iter()
+                .any(|&(r, c, n)| r == row && (c..c + n).contains(&col))
+        };
+        let mut bgra: Vec<u8> = (0..w * h * 4)
+            .map(|i| ((i / 4 % w) * 5 + (i / 4 / w) * 11 + (i % 4) * 60) as u8)
+            .collect();
+        let open = |i444| {
+            H264EncoderWrapper::new(w as i32, h as i32, 25, i444, 30.0, 4, false, 0, 0, 0, 0)
+                .expect("x264 init")
+        };
+        let (mut copied, mut in_place, mut full) = (open(false), open(false), open(true));
+        let mut pictures = [Nv12Planes::new(w, h), Nv12Planes::new(w, h)];
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for n in 0..12usize {
+            if n > 0 {
+                for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (x, y) = (i % w, i / w);
+                    if changed(x / 16, y / 16) {
+                        px[..3].copy_from_slice(&[
+                            (x * 3 + n * 40) as u8,
+                            (y * 7 + n * 25) as u8,
+                            (n * 50) as u8,
+                        ]);
+                    }
+                }
+            }
+            let unchanged = || {
+                (0..rows).flat_map(move |row| (0..cols).map(move |col| n > 0 && !changed(col, row)))
+            };
+            let mut out = Vec::new();
+            for (enc, i444) in [(&mut copied, false), (&mut full, true)] {
+                let cw = if i444 { w } else { w / 2 };
+                let ch = if i444 { h } else { h / 2 };
+                let (mut yp, mut up, mut vp) =
+                    (vec![0u8; w * h], vec![0u8; cw * ch], vec![0u8; cw * ch]);
+                convert_to_yuv_mt(
+                    &bgra,
+                    (w * 4) as u32,
+                    w,
+                    h,
+                    false,
+                    i444,
+                    false,
+                    false,
+                    &mut yp,
+                    &mut up,
+                    &mut vp,
+                    (w, cw),
+                    1,
+                )
+                .unwrap();
+                enc.constant_blocks(unchanged());
+                assert!(
+                    enc.encode_with_headers(
+                        &yp, &up, &vp, w as i32, cw as i32, cw as i32, n as u16, false, true,
+                        &mut out
+                    ),
+                    "frame {n} codes, 4:4:4 {i444}"
+                );
+                if !i444 {
+                    a.extend_from_slice(&out);
+                }
+            }
+
+            let picture = &mut pictures[n % 2];
+            let strides = (picture.stride[0], picture.stride[1]);
+            let (y, uv) = picture.planes_mut();
+            convert_to_nv12_mt(&bgra, (w * 4) as u32, w, h, false, y, uv, strides, 1).unwrap();
+            in_place.constant_blocks(unchanged());
+            assert!(in_place.encode_nv12_with_headers(
+                &pictures[n % 2],
+                n as u16,
+                false,
+                true,
+                &mut out
+            ));
+            b.extend_from_slice(&out);
+        }
+        assert!(a == b, "the stream the pictures laid out in place code");
+    }
 }
 
 #[cfg(test)]

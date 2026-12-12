@@ -27,7 +27,7 @@ against 0.80), and of a still frame 0.10 against 0.17; on one thread a small cha
  3 files changed, 180 insertions(+), 7 deletions(-)
 
 diff --git a/common/frame.c b/common/frame.c
-index ea893c8..a58d0b7 100644
+index 4216610..9b70a7b 100644
 --- a/common/frame.c
 +++ b/common/frame.c
 @@ -79,7 +79,7 @@ static x264_frame_t *frame_new( x264_t *h, int b_fdec )

@@ -26,10 +26,20 @@ updates:
       pre-commit-hooks:
         patterns: ["*"]
 
-  # No pip entry: every Python dependency here is a lower bound with no upper
-  # cap, so pip already installs the newest compatible release and a bump would
-  # only raise the floor. Worse, the updater ignores `requires-python`, so those
-  # bumps land on releases that no longer support the 3.9 this package supports.
+  # The package's own Python dependencies stay lower bounds with no upper cap,
+  # so pip installs the newest compatible release and a bump would only raise
+  # a floor past the 3.9 this package supports. requirements.txt locks the
+  # Jupyter suite's tools: the updater recompiles it from requirements.in with
+  # the `uv pip compile` options its header records.
+  - package-ecosystem: uv
+    directory: /
+    versioning-strategy: lockfile-only
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+
 
   # Web client: core and dashboard
   - package-ecosystem: npm

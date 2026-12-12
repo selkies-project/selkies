@@ -131,7 +131,8 @@ pub fn routes() -> Routes<Arc<WsService>> {
 }
 
 /// `GET /api/websockets`: refuse when this transport is not the active mode, answer the
-/// reconnect probe, and upgrade. Secure mode lets the token govern; elsewhere only a
+/// reconnect probe, and upgrade once the encoder menu holds the host's answer
+/// ([`crate::settings::encoder_probe`]). Secure mode lets the token govern; elsewhere only a
 /// controller's credential picks its role by the query, and any other is a viewer.
 pub async fn websocket_handler(
     State(service): State<Arc<WsService>>,
@@ -173,6 +174,7 @@ pub async fn websocket_handler(
         )
     };
     let peer = PeerInfo::of(&parts);
+    crate::settings::encoder_probe::resolved().await;
     upgrade
         .protocols([SESSION_TOKEN_PROTOCOL])
         .max_message_size(WS_MAX_MESSAGE_BYTES)
@@ -492,10 +494,10 @@ impl Connection {
             return self.handshake_failed();
         }
         if !perms.is_viewer() {
-            for (name, size) in service.deps.supervisor.pending_print_documents() {
-                let message = json!({"type": "print_document", "name": name, "size_bytes": size});
+            for (kind, payload) in service.deps.supervisor.pending_announcements() {
+                let message = super::server::announcement(&kind, payload);
                 self.client
-                    .send_live(Frame::text(message.to_string()), "Control message")
+                    .send_live(Frame::text(message), "Control message")
                     .await
                     .ok();
             }
@@ -1009,6 +1011,9 @@ impl Connection {
         let id = self.client.id;
         let exists = service.st.lock().displays.contains_key(display_id);
         if exists {
+            if self.initial_settings_processed && service.reg.lock().owns(id, display_id) {
+                return;
+            }
             debug!(target: "ws", "Client is taking over existing display '{display_id}'. Updating state for new connection.");
             service.seat_display_page(display_id, id, self.tab_id.clone());
             // Only a page's first SETTINGS reactivates video; a later one must not resurrect a

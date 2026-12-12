@@ -48,7 +48,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   REGISTRY_NAMESPACE: ghcr.io/selkies-project/selkies
@@ -72,6 +71,9 @@ jobs:
     name: ${{ matrix.flavor.name }} (${{ matrix.arch.name }})
     needs: bundles
     if: ${{ !cancelled() && needs.bundles.result != 'failure' && github.repository == 'selkies-project/selkies' && (github.ref == 'refs/heads/main' || (inputs.release && startsWith(github.ref, 'refs/tags/') && inputs.tag_prefix == github.ref_name)) }}
+    permissions:
+      contents: read
+      packages: write
     runs-on: ${{ matrix.arch.runner }}
     strategy:
       fail-fast: false
@@ -101,7 +103,7 @@ jobs:
           path: bundle
       - name: Free disk space
         # The tool cache is kept: setup-python and setup-node resolve from it
-        uses: endersonmenezes/free-disk-space@24d3e2af1fe79ccdde8844605337a8835e20d012 # v4
+        uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4
         with:
           remove_android: true
           remove_dotnet: true
@@ -129,7 +131,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          archive_date() { scripts/ci/retry.sh 5 30 curl -fsSL "$1" | sed -n 's/^Date: //p' | head -n 1; }
+          archive_date() { scripts/ci/retry.sh 5 30 curl --proto '=https' -fsSL "$1" | sed -n 's/^Date: //p' | head -n 1; }
           {
             echo "archive=$(scripts/ci/retry.sh 5 30 docker run --rm "${DISTRIB}" sh -c \
               'apt-get update -qq > /dev/null && sed -n "s/^Date: //p" /var/lib/apt/lists/*Release | sort | sha256sum | cut -c1-16')"
@@ -237,6 +239,9 @@ jobs:
     name: Merge base and desktop manifests (${{ matrix.flavor }})
     needs: build
     if: ${{ !cancelled() && needs.build.result == 'success' && github.repository == 'selkies-project/selkies' }}
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -293,6 +298,9 @@ jobs:
     name: ${{ matrix.addon }} (${{ matrix.arch.name }})
     # The TURN server and the TURN REST credential service documented in
     # docs/components/index.md; independent of the wheel
+    permissions:
+      contents: read
+      packages: write
     runs-on: ${{ matrix.arch.runner }}
     strategy:
       fail-fast: false
@@ -345,6 +353,9 @@ jobs:
     name: Merge multi-arch manifests (${{ matrix.addon }})
     needs: addons
     if: github.repository == 'selkies-project/selkies'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -393,6 +404,9 @@ jobs:
     # pointed at before stay in the registry untagged, platform and attestation
     # children included. Nothing else ever removes them.
     if: ${{ github.repository == 'selkies-project/selkies' && github.ref == 'refs/heads/main' && !cancelled() }}
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     # The action is not safe to run against a package twice at once, and a
     # release build can overlap a push build

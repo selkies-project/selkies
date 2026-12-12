@@ -14,6 +14,7 @@
  */
 
 import { H264_ANNEXB_SAMPLE, PROBE_CODEC_STRINGS, PROBE_FULLCOLOR_STRINGS, TEN_BIT_SAMPLES, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor } from './wire-codecs.ts';
+import { CAP_CEILING, CAP_FLOOR } from './decode-pace.ts';
 import { isRecord } from "./narrow.ts";
 export { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit };
 
@@ -405,6 +406,29 @@ export function canDecodeTenBit(codec: string, fullcolor = false): Promise<boole
 export const tenBitDecoded = (codec: string, fullcolor = false): boolean | undefined => tenBitAnswers[tenBitFormat(codec, fullcolor)];
 
 /**
+ * Snapshot of the codec/decoder probes this page has already settled, without
+ * triggering any new probe. Used by the session diagnostics bundle.
+ * @returns Probed WebCodecs support, H.264 framing, 4:4:4, and 10-bit answers.
+ */
+export function decoderDiagnostics(): {
+    webCodecs: boolean;
+    audioDecoder: boolean;
+    video: Record<string, boolean | null> | null;
+    h264Framing: string;
+    fullColor: Record<string, boolean>;
+    tenBit: Record<string, boolean>;
+} {
+    return {
+        webCodecs: typeof VideoDecoder !== "undefined",
+        audioDecoder: typeof AudioDecoder !== "undefined",
+        video: decoderSupport ? { ...decoderSupport } : null,
+        h264Framing: h264FramingAnswer,
+        fullColor: { ...fullColorAnswers },
+        tenBit: { ...tenBitAnswers },
+    };
+}
+
+/**
  * Directory this document is served from, without a trailing slash (`''` at
  * the server root). Every request the client builds hangs off it, so a
  * deployment reverse-proxied under a subfolder reaches its own routes, and an
@@ -490,6 +514,15 @@ export function isMacDesktop(): boolean {
 }
 
 /**
+ * 128 random bits as hex, from the platform's CSPRNG, which pages served over
+ * plain HTTP have too (unlike `crypto.randomUUID`).
+ * @returns 32 lowercase hex digits.
+ */
+export function randomId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
  * This browser tab's id, kept in its sessionStorage: a reload of the page keeps
  * it and another tab has its own, which is how the server tells a page taking
  * its own display back from another page joining it.
@@ -500,8 +533,7 @@ export function pageTabId(): string | null {
   try {
     let id = window.sessionStorage.getItem(key);
     if (!id) {
-      id = (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID()
-        : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+      id = randomId();
       window.sessionStorage.setItem(key, id);
     }
     return id;
@@ -555,6 +587,180 @@ export function forgetCcStart(displayId: string | null | undefined): void {
   try {
     window.localStorage.removeItem(ccStartKey(displayId));
   } catch (e) { /* nothing kept */ }
+}
+
+/**
+ * How long a remembered decode pace stands before expiring, so a temporary
+ * slowdown or hardware change outside the browser never holds a device back
+ * indefinitely.
+ */
+export const DECODE_PACE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Maximum stream configurations kept in storage per origin namespace. */
+const DECODE_PACE_MAX_ENTRIES = 16;
+
+/** Valid normalized stream sub-key stored under `<origin>_decode_pace`. */
+const DECODE_PACE_KEY_RE = /^(?:h264|h265|vp8|vp9|av1)_[1-9]\d*x[1-9]\d*_(?:420|444)_(?:8b|10b)$/;
+
+/** Whether the browser decoded the stream in hardware, in software, or has not said. */
+export type DecodePacePath = 'hardware' | 'software' | 'unknown';
+
+/** Stream parameters that decide how fast a browser's video decoder runs. */
+export interface DecodePaceStream {
+  /** Encoder name or normalized codec (`h264`, `h265`, `vp8`, `vp9`, `av1`). */
+  encoder: string;
+  /** Coded width in physical pixels. */
+  width: number;
+  /** Coded height in physical pixels. */
+  height: number;
+  /** Whether 4:4:4 chroma subsampling is active. */
+  fullcolor: boolean;
+  /** Whether 10-bit video is active. */
+  tenBit: boolean;
+}
+
+/** A remembered decode pace and the decode path that observed it. */
+export interface RecalledDecodePace {
+  /** Remembered decode pace, in frames per second. */
+  fps: number;
+  /** Decoder path recorded alongside the pace. */
+  path: DecodePacePath;
+}
+
+interface StoredDecodePaceEntry {
+  fps: number;
+  at: number;
+  path: DecodePacePath;
+  ua: string;
+}
+
+/**
+ * The per-stream key within the origin's remembered decode-pace map, covering
+ * the codec, physical resolution, 4:4:4 chroma, and 10-bit depth. Returns null
+ * for non-video modes (such as JPEG) or missing dimensions.
+ * @param stream Stream characteristics that determine decode cost.
+ * @returns Stable sub-key for the stream, or null where decode pacing does not apply.
+ */
+export function decodePaceStreamKey(stream: DecodePaceStream): string | null {
+  const codec = stream.encoder.replace(/enc$/, '');
+  if (!Number.isFinite(stream.width) || !Number.isFinite(stream.height) || stream.width <= 0 || stream.height <= 0) {
+    return null;
+  }
+  const key = `${codec}_${Math.round(stream.width)}x${Math.round(stream.height)}_${stream.fullcolor ? '444' : '420'}_${stream.tenBit ? '10b' : '8b'}`;
+  return DECODE_PACE_KEY_RE.test(key) ? key : null;
+}
+
+function decodePaceUa(): string {
+  return typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
+}
+
+function decodePaceEntryFresh(entry: StoredDecodePaceEntry, now: number, ua: string): boolean {
+  return entry.ua === ua && now >= entry.at && now - entry.at < DECODE_PACE_TTL_MS
+    && entry.fps >= CAP_FLOOR && entry.fps < CAP_CEILING;
+}
+
+function readDecodePaceMap(): Map<string, StoredDecodePaceEntry> {
+  const entries = new Map<string, StoredDecodePaceEntry>();
+  try {
+    const raw: unknown = JSON.parse(window.localStorage.getItem(`${getStorageAppName()}_decode_pace`) || 'null');
+    if (!isRecord(raw)) return entries;
+    for (const [k, v] of Object.entries(raw)) {
+      if (!DECODE_PACE_KEY_RE.test(k) || !isRecord(v)) continue;
+      if (typeof v.fps !== 'number' || !Number.isFinite(v.fps)) continue;
+      if (typeof v.at !== 'number' || !Number.isFinite(v.at)) continue;
+      if (v.path !== 'hardware' && v.path !== 'software' && v.path !== 'unknown') continue;
+      if (typeof v.ua !== 'string') continue;
+      entries.set(k, { fps: v.fps, at: v.at, path: v.path, ua: v.ua });
+    }
+  } catch { /* unreadable storage reads as empty */ }
+  return entries;
+}
+
+function writeDecodePaceMap(entries: Map<string, StoredDecodePaceEntry>, now: number, ua: string): void {
+  const kept = [...entries]
+    .filter(([, entry]) => decodePaceEntryFresh(entry, now, ua))
+    .sort((a, b) => b[1].at - a[1].at)
+    .slice(0, DECODE_PACE_MAX_ENTRIES);
+  try {
+    const key = `${getStorageAppName()}_decode_pace`;
+    if (kept.length === 0) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(Object.fromEntries(kept)));
+  } catch { /* no storage: every session starts unpaced */ }
+}
+
+/**
+ * Persists the decode pace a session settled on for a given stream so the next
+ * session can open there without repeating the initial backlog and drop cycle.
+ * @param stream Stream characteristics (codec, resolution, 4:4:4, 10-bit).
+ * @param fps Settled pace in frames per second.
+ * @param [path] Whether the decoder ran in hardware, software, or unknown.
+ */
+export function rememberDecodePace(stream: DecodePaceStream, fps: number, path: DecodePacePath = 'unknown'): void {
+  const streamKey = decodePaceStreamKey(stream);
+  if (!streamKey || !Number.isFinite(fps) || fps <= 0) return;
+  const rounded = Math.round(fps);
+  if (rounded >= CAP_CEILING) {
+    forgetDecodePace(stream);
+    return;
+  }
+  const now = Date.now(), ua = decodePaceUa();
+  const entries = readDecodePaceMap();
+  entries.set(streamKey, { fps: Math.max(CAP_FLOOR, rounded), at: now, path, ua });
+  writeDecodePaceMap(entries, now, ua);
+}
+
+/**
+ * Fills in a stored pace's decode path once the browser reports whether it
+ * decoded in hardware or software, without extending the entry's expiry.
+ * @param stream Stream characteristics.
+ * @param path Resolved decode path.
+ */
+export function updateDecodePacePath(stream: DecodePaceStream, path: DecodePacePath): void {
+  const streamKey = path === 'unknown' ? null : decodePaceStreamKey(stream);
+  if (!streamKey) return;
+  const now = Date.now(), ua = decodePaceUa();
+  const entries = readDecodePaceMap();
+  const existing = entries.get(streamKey);
+  if (!existing || existing.path !== 'unknown' || !decodePaceEntryFresh(existing, now, ua)) return;
+  entries.set(streamKey, { ...existing, path });
+  writeDecodePaceMap(entries, now, ua);
+}
+
+/**
+ * Recalls the remembered decode pace for a stream, or null if none is stored,
+ * it has expired, the browser version changed, or the decode path switched
+ * between hardware and software. Invalidated entries are removed from storage.
+ * @param stream Stream characteristics.
+ * @param [path] Known current decode path, or `'unknown'` before the first frame.
+ * @returns The remembered pace and its recorded decode path, or null.
+ */
+export function recalledDecodePace(stream: DecodePaceStream, path: DecodePacePath = 'unknown'): RecalledDecodePace | null {
+  const streamKey = decodePaceStreamKey(stream);
+  if (!streamKey) return null;
+  const now = Date.now(), ua = decodePaceUa();
+  const entries = readDecodePaceMap();
+  const entry = entries.get(streamKey);
+  if (!entry) return null;
+  const pathChanged = path !== 'unknown' && entry.path !== 'unknown' && entry.path !== path;
+  if (pathChanged || !decodePaceEntryFresh(entry, now, ua)) {
+    entries.delete(streamKey);
+    writeDecodePaceMap(entries, now, ua);
+    return null;
+  }
+  return { fps: entry.fps, path: entry.path };
+}
+
+/**
+ * Drops the remembered decode pace for a single stream, leaving other codecs
+ * and resolutions intact.
+ * @param stream Stream characteristics.
+ */
+export function forgetDecodePace(stream: DecodePaceStream): void {
+  const streamKey = decodePaceStreamKey(stream);
+  if (!streamKey) return;
+  const entries = readDecodePaceMap();
+  if (!entries.delete(streamKey)) return;
+  writeDecodePaceMap(entries, Date.now(), decodePaceUa());
 }
 
 /**

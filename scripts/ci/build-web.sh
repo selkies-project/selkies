@@ -18,7 +18,7 @@ npm_install() {
     # The retry flags belong on the command because the callers that run on a
     # bare runner have no image to configure, and npm's own two retries do not
     # carry a dependency tree this size fetched three times over.
-    npm ci --no-audit --no-fund --fetch-retries=5 --fetch-retry-maxtimeout=120000
+    npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=5 --fetch-retry-maxtimeout=120000
 }
 
 # The core is built first: the dashboard takes it, and the gamepad DB and WASM

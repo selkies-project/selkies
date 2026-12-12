@@ -11,7 +11,7 @@
 //! so a session that is not on localhost needs TLS before those work at all. Turning HTTPS on
 //! is otherwise a two-step job (make a certificate, then point at it), so [`build`] uses the
 //! configured `https_cert`/`https_key` pair when both files exist and otherwise
-//! [`make_self_signed_cert`]: a P-256 pair for `localhost`, the host's name, and the loopback
+//! [`make_self_signed_cert`]: a P-384 pair for `localhost`, the host's name, and the loopback
 //! addresses under both spellings (a published container port is what most deployments type,
 //! and a certificate naming only `localhost` fails hostname verification at 127.0.0.1),
 //! written to the configured path when its directory is writable and to the user's state
@@ -239,7 +239,7 @@ pub fn make_self_signed_cert(cfg: &TlsConfig) -> Result<(PathBuf, PathBuf), TlsE
         }
     }
     let (dns, addresses) = self_signed_names();
-    let key_pair = rcgen::KeyPair::generate()?;
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
     let mut sans = Vec::new();
     for name in &dns {
@@ -543,6 +543,19 @@ mod tests {
         let c = params.self_signed(&key_pair).unwrap();
         fs::write(cert, c.pem()).unwrap();
         fs::write(key, key_pair.serialize_pem()).unwrap();
+    }
+
+    /// The provider the listener and the server's own clients (the audit webhook, the model API)
+    /// are built on offers the hybrid X25519MLKEM768 first: rustls' `prefer-post-quantum`
+    /// feature, which its default features carry, else a client sends its classical share first.
+    #[test]
+    fn the_crypto_provider_offers_the_hybrid_group_first() {
+        let groups: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
     }
 
     #[test]

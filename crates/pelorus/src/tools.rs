@@ -218,19 +218,28 @@ pub fn definitions(capabilities: Capabilities) -> Vec<Definition> {
             description: "A picture of the screen, or of one window with `window`. Use it for what `look` \
                           cannot describe: a canvas, a game, an image, an application that lists no \
                           controls. A place in a picture is clicked with `at`, which is less exact than a \
-                          reference from `look`.",
+                          reference from `look`. Pass `since` from an earlier reply to skip encoding if \
+                          nothing changed.",
             parameters: json!({
                 "type": "object",
-                "properties": {"window": {"type": "integer"}},
+                "properties": {
+                    "window": {"type": "integer"},
+                    "since": {"type": "integer", "description": "Screen counter from a previous reply; skips the picture if the screen has not changed."},
+                },
             }),
         });
     }
     tools.push(Definition {
         name: "wait",
-        description: "Wait for something slow (a page loading, an application starting) before looking again.",
+        description: "Wait until the screen changes and settles, or up to `seconds` if nothing changes \
+                      (or an animation such as a spinner keeps redrawing). Pass `since` from the \
+                      previous reply so a change that landed between calls returns at once.",
         parameters: json!({
             "type": "object",
-            "properties": {"seconds": {"type": "number", "description": "At most 30."}},
+            "properties": {
+                "seconds": {"type": "number", "description": "Maximum seconds to wait. At most 30."},
+                "since": {"type": "integer", "description": "Screen counter from the previous tool reply."},
+            },
             "required": ["seconds"],
         }),
     });
@@ -269,8 +278,9 @@ pub fn system_prompt(capabilities: Capabilities, date: &str) -> String {
              holds something. Check the field's text with `look` when it matters.\n\
              - Menus, dropdowns, and dialogs often open as their own window: after opening one, check the \
              window list and look at the new window.\n\
-             - A page or an application may need a moment to fill in. If `look` shows less than you \
-             expect, `wait` a second or two and look again before concluding something is missing.\n",
+             - A page or an application may need a moment to fill in. Replies carry `[screen N]`; pass \
+             `since: N` to `wait` so it returns as soon as the screen changes and holds still (or at once \
+             if it already changed), instead of guessing a sleep.\n",
         );
     } else {
         prompt.push_str(

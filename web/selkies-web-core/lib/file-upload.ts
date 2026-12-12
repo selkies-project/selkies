@@ -34,14 +34,15 @@
  * @module
  */
 import { sessionAuthHeaders } from './session-token.ts';
+import { randomId } from './util.ts';
 import { elementByTag, isTag, messageOf } from './narrow.ts';
 
 const UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
 
 /** The upload handlers a core wires to its page. */
 export interface FileUploader {
-  /** Uploads one file to the given destination path, reporting progress. */
-  uploadFileObject: (file: File, pathToSend: string) => Promise<void>;
+  /** Uploads one file to the given destination path, reporting progress; `endpoint` is `api/upload` unless another route takes the upload route's shapes. */
+  uploadFileObject: (file: File, pathToSend: string, endpoint?: string) => Promise<void>;
   /** Opens the hidden file picker; a `requestFileUpload` event whose `detail.directory` names a directory under the file-manager root sends the picked files there rather than to the root. */
   handleRequestFileUpload: (event?: CustomEvent) => void;
   /** Uploads the picker's files sequentially. */
@@ -132,16 +133,17 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
      * `start`, cumulative `progress`, and `end` or `error`.
      * @param file The file.
      * @param pathToSend Destination path.
+     * @param endpoint The route taking the upload.
      * @throws The upload failure, after reporting it.
      */
-    async function uploadFileObject(file: File, pathToSend: string): Promise<void> {
+    async function uploadFileObject(file: File, pathToSend: string, endpoint = 'api/upload'): Promise<void> {
         post({ status: 'start', fileName: pathToSend, fileSize: file.size });
         const report = (status: string, extra?: Record<string, unknown>): void =>
             post({ status, fileName: pathToSend, fileSize: file.size, ...extra });
         const percentOf = (sentBytes: number): number => (file.size > 0)
             ? Math.min(100, Math.round((sentBytes / file.size) * 100)) : 0;
         try {
-            const url = new URL('api/upload', window.location.href).href;
+            const url = new URL(endpoint, window.location.href).href;
             if (file.size <= UPLOAD_CHUNK_BYTES) {
                 await postUploadBody(url, pathToSend, file, null, (e) => {
                     const progress = (e.lengthComputable && file.size > 0)
@@ -149,9 +151,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
                     report('progress', { progress });
                 });
             } else {
-                const transferId = (window.crypto && crypto.randomUUID)
-                    ? crypto.randomUUID()
-                    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+                const transferId = randomId();
                 for (let offset = 0; offset < file.size;) {
                     const end = Math.min(offset + UPLOAD_CHUNK_BYTES, file.size);
                     const headers: Record<string, string> = {

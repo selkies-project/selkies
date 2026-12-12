@@ -41,7 +41,7 @@ trap 'rm -rf "${work}"' EXIT
 # A download a server fails is tried again after a widening wait.
 fetch() {
     attempt=1
-    until curl -fsSL -o "$3" "$1"; do
+    until curl --proto '=https' -fsSL -o "$3" "$1"; do
         [ "${attempt}" -ge 5 ] && { echo "build-libpulse: no download of $1" >&2; return 1; }
         sleep "$((attempt * 30))"
         attempt="$((attempt + 1))"

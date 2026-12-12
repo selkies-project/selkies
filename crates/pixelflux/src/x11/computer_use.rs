@@ -24,6 +24,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -67,10 +69,114 @@ pub struct CuX11Backend {
     reverse_keymap: RefCell<Option<ServerKeymap>>,
 }
 
+static X11_WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+static X11_WATCHER_LOCK: Mutex<()> = Mutex::new(());
+
+/// Ensures a background X11 `DAMAGE` watcher is subscribed to the root window so
+/// [`crate::screen_change::global`] advances on every significant visual change even when no
+/// capture stream is running (or when DRI3/NvFBC/shared-framebuffer capture is active).
+///
+/// Waits briefly for the watcher's initial `damage_create` handshake to complete on first
+/// start so a change landing immediately after the calling action is never missed. If the X
+/// connection closes (for example on X server restart), the thread clears the running flag so
+/// the next call re-subscribes.
+pub(crate) fn ensure_x11_change_watcher() {
+    if X11_WATCHER_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = X11_WATCHER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if X11_WATCHER_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+    let spawned = thread::Builder::new()
+        .name("pf-x11-damage".into())
+        .spawn(move || {
+            let Ok((conn, screen_num)) = x11rb::connect(None) else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            let screen = &conn.setup().roots[screen_num];
+            let root = screen.root;
+            let root_rect = crate::screen_change::ChangeRect {
+                x: 0,
+                y: 0,
+                width: u32::from(screen.width_in_pixels),
+                height: u32::from(screen.height_in_pixels),
+            };
+            let Some(damage) = super::RootDamage::create(&conn, root) else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            // The server reports the whole root damaged as the watch is created, which is no change.
+            let _ = damage.take_reported(&conn);
+            let _ = conn.flush();
+            X11_WATCHER_RUNNING.store(true, Ordering::Release);
+            let _ = ready_tx.send(true);
+
+            loop {
+                // A report read while the connection waited for a reply sits in x11rb's queue,
+                // where the socket's readiness cannot show it, and the server sends no other
+                // until it is taken.
+                if !damage.reported_anew(&conn) && !super::readable(&conn, Duration::from_secs(5)) {
+                    // Check liveness on idle ticks so a dead display clears the flag.
+                    if conn
+                        .get_input_focus()
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .is_none()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                match damage.take_reported(&conn) {
+                    Some(rects) if !rects.is_empty() => {
+                        let converted: Vec<crate::screen_change::ChangeRect> = rects
+                            .into_iter()
+                            .map(|r| crate::screen_change::ChangeRect {
+                                x: i32::from(r.x),
+                                y: i32::from(r.y),
+                                width: u32::from(r.width),
+                                height: u32::from(r.height),
+                            })
+                            .collect();
+                        crate::screen_change::global().note_damage(0, &converted);
+                        if conn.flush().is_err() {
+                            break;
+                        }
+                    }
+                    Some(_) => {
+                        // Readable without a DamageNotify: verify the connection is still alive.
+                        if conn
+                            .get_input_focus()
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .is_none()
+                        {
+                            break;
+                        }
+                    }
+                    None => {
+                        crate::screen_change::global().note_change(0, Some(root_rect));
+                        if conn.flush().is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            X11_WATCHER_RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_ok() {
+        let _ = ready_rx.recv_timeout(Duration::from_millis(500));
+    }
+}
+
 impl CuX11Backend {
     /// Connect to the X server named by `DISPLAY` and negotiate XTEST (required for any
     /// injection). XFixes is optional and only gates cursor compositing in screenshots.
     pub fn connect() -> Result<Self, String> {
+        ensure_x11_change_watcher();
         let (conn, screen_num) =
             x11rb::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
         let root = conn.setup().roots[screen_num].root;

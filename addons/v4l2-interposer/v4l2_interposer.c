@@ -113,12 +113,12 @@ typedef int ioctl_request_t;
 #define SOCKET_CONNECT_TIMEOUT_MS 250
 #define SOCKET_CONFIG_READ_TIMEOUT_MS 5000
 
-/* Default virtual device and its backing socket. The device index is
- * overridable with SELKIES_WEBCAM_DEVICE; the socket directory with
- * SELKIES_WEBCAM_SOCKET_PATH (basename kept), else XDG_RUNTIME_DIR, else /tmp,
- * matching the backend. */
+/* Default virtual device and its backing socket's directory. The device index
+ * is overridable with SELKIES_WEBCAM_DEVICE; the socket directory with
+ * SELKIES_WEBCAM_SOCKET_PATH, else XDG_RUNTIME_DIR, else this one, matching the
+ * backend. */
 #define WC_DEFAULT_DEVICE_PATH "/dev/video0"
-#define WC_DEFAULT_SOCKET_PATH "/tmp/selkies_webcam0.sock"
+#define WC_DEFAULT_SOCKET_DIR "/tmp"
 #define WC_VIDEO_MAJOR 81
 #define WC_CARD_NAME "Selkies Virtual Camera"
 
@@ -327,7 +327,7 @@ typedef struct {
 static wc_handle_t handles[WC_MAX_HANDLES];
 static int handle_count = 0;
 static char g_device_path[256] = WC_DEFAULT_DEVICE_PATH;
-static char g_socket_path[256] = WC_DEFAULT_SOCKET_PATH;
+static char g_socket_path[256];
 static int g_device_minor = 0;
 
 /* Duplicated fds referring to a handle's file description. Guarded by
@@ -524,28 +524,22 @@ static const char *device_basename(void) {
 __attribute__((constructor)) static void swc_init_interposer(void) {
     swc_logging_init();
 
+    char name[32] = "selkies_webcam0.sock";
     const char *dev_index = getenv("SELKIES_WEBCAM_DEVICE");
     if (dev_index && dev_index[0]) {
         long idx = strtol(dev_index, NULL, 10);
         if (idx >= 0 && idx < 256) {
             snprintf(g_device_path, sizeof(g_device_path), "/dev/video%ld", idx);
-            snprintf(g_socket_path, sizeof(g_socket_path), "/tmp/selkies_webcam%ld.sock", idx);
+            snprintf(name, sizeof(name), "selkies_webcam%ld.sock", idx);
             g_device_minor = (int)idx;
         }
     }
     const char *sock_dir = getenv("SELKIES_WEBCAM_SOCKET_PATH");
     if (!sock_dir || !sock_dir[0])
         sock_dir = getenv("XDG_RUNTIME_DIR");
-    if (sock_dir && sock_dir[0]) {
-        const char *slash = strrchr(g_socket_path, '/');
-        const char *base = slash ? slash + 1 : g_socket_path;
-        char newpath[sizeof(g_socket_path)];
-        int n = snprintf(newpath, sizeof(newpath), "%s/%s", sock_dir, base);
-        if (n > 0 && (size_t)n < sizeof(newpath)) {
-            strncpy(g_socket_path, newpath, sizeof(g_socket_path) - 1);
-            g_socket_path[sizeof(g_socket_path) - 1] = '\0';
-        }
-    }
+    if (!sock_dir || !sock_dir[0] || strlen(sock_dir) + 1 + strlen(name) >= sizeof(g_socket_path))
+        sock_dir = WC_DEFAULT_SOCKET_DIR;
+    snprintf(g_socket_path, sizeof(g_socket_path), "%s/%s", sock_dir, name);
 
     sysfs_view_init(device_basename());
     if (load_real_func((void *)&real_open, "open") < 0) swc_log_error("CRITICAL: no real 'open'.");

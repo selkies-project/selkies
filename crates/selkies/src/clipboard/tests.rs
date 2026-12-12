@@ -218,7 +218,7 @@ impl ClipboardHost for FakeHost {
 /// The session's topology.
 struct FakeSession {
     wayland: bool,
-    separate: bool,
+    separate: AtomicBool,
     app_display: String,
     x11_display: Option<String>,
     x11_session_display: Mutex<Option<String>>,
@@ -231,7 +231,7 @@ impl FakeSession {
     fn x11(display: Option<&str>) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             wayland: false,
-            separate: false,
+            separate: AtomicBool::new(false),
             app_display: String::new(),
             x11_display: display.map(str::to_string),
             x11_session_display: Mutex::new(None),
@@ -243,7 +243,7 @@ impl FakeSession {
     fn wayland(separate: bool, app_display: &str) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             wayland: true,
-            separate,
+            separate: AtomicBool::new(separate),
             app_display: app_display.into(),
             x11_display: None,
             x11_session_display: Mutex::new(None),
@@ -263,7 +263,7 @@ impl Session for FakeSession {
     }
 
     fn has_separate_app_compositor(&self) -> bool {
-        self.separate
+        self.separate.load(Ordering::Relaxed)
     }
 
     fn invalidate_app_display_if_dead(&self, display: &str) -> bool {
@@ -1820,6 +1820,111 @@ async fn a_nested_compositor_without_data_control_is_polled_and_said_once() {
         Some(Payload::binary("image/png", PNG)),
         "a copied picture reads as the picture"
     );
+}
+
+async fn wait_for_watches(comp: &FakeCompositor, want: usize, within: Duration) -> usize {
+    let deadline = Instant::now() + within;
+    while comp.watches.lock().len() < want && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    comp.watches.lock().len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_app_compositor_answering_late_arms_watch_within_backoff() {
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
+    *comp.dc_error.lock() = Some("connect failed".into());
+    let h = nested_handler(controller(), comp.clone(), false);
+    let task = tokio::spawn(h.clone().run_monitor());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        comp.watches.lock().is_empty(),
+        "no watch while compositor is not answering"
+    );
+    *comp.dc_error.lock() = None;
+    assert_eq!(
+        wait_for_watches(&comp, 1, Duration::from_millis(900)).await,
+        1,
+        "configured compositor watch arms on the short backoff instead of waiting 2 s"
+    );
+    stop_monitor(&h, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_detected_app_compositor_arms_watch_on_startup_discovery_backoff() {
+    let session = FakeSession::wayland(false, "wayland-0");
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
+    let h = Clipboard::new(
+        controller(),
+        session.clone(),
+        Some(comp.clone()),
+        policy("true", false),
+    );
+    let task = tokio::spawn(h.clone().run_monitor());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        comp.watches.lock().is_empty(),
+        "starts on capture sink before nested compositor exists"
+    );
+    session.separate.store(true, Ordering::Relaxed);
+    assert_eq!(
+        wait_for_watches(&comp, 1, Duration::from_millis(900)).await,
+        1,
+        "auto-detected nested compositor watch arms on the startup discovery backoff"
+    );
+    stop_monitor(&h, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notify_app_compositor_wakes_a_settled_capture_sink_monitor() {
+    let session = FakeSession::wayland(false, "wayland-0");
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
+    let h = Clipboard::new(
+        controller(),
+        session.clone(),
+        Some(comp.clone()),
+        policy("true", false),
+    );
+    let task = tokio::spawn(h.clone().run_monitor());
+    // Wait past the ~3.1 s startup backoff so the loop is on its steady-state 2 s tick.
+    tokio::time::sleep(Duration::from_millis(3400)).await;
+    assert!(comp.watches.lock().is_empty());
+    session.separate.store(true, Ordering::Relaxed);
+    h.notify_app_compositor();
+    assert_eq!(
+        wait_for_watches(&comp, 1, Duration::from_millis(300)).await,
+        1,
+        "notify_app_compositor wakes a settled monitor immediately"
+    );
+    stop_monitor(&h, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_app_compositor_rearms_watch_on_reset_backoff() {
+    let session = FakeSession::wayland(true, "wayland-0");
+    let comp = FakeCompositor::new().with_app(&[("text/plain", b"hello")]);
+    let h = Clipboard::new(
+        controller(),
+        session.clone(),
+        Some(comp.clone()),
+        policy("true", false),
+    );
+    let task = tokio::spawn(h.clone().run_monitor());
+    assert_eq!(
+        wait_for_watches(&comp, 1, Duration::from_millis(500)).await,
+        1
+    );
+    session.dead.store(true, Ordering::Relaxed);
+    session.separate.store(false, Ordering::Relaxed);
+    // Wait for the 2 s app_watch tick to observe the dead socket and drop back to capture sink.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    session.separate.store(true, Ordering::Relaxed);
+    assert_eq!(
+        wait_for_watches(&comp, 2, Duration::from_millis(900)).await,
+        2,
+        "restarted nested compositor re-arms on the reset short backoff"
+    );
+    stop_monitor(&h, task).await;
 }
 
 // --- typing ---------------------------------------------------------------------------------

@@ -40,6 +40,10 @@ on:
         description: JSON list of the shards to deal the selected suites into, e.g. "[1]" for one job
         type: string
         default: '[1, 2, 3]'
+    secrets:
+      CODECOV_TOKEN:
+        description: Uploads coverage, test results and bundle statistics to Codecov; a run without it uploads tokenless where Codecov allows that (a fork's) and skips the rest
+        required: false
   schedule:
     # Nightly full browser matrix
     - cron: "0 4 * * *"
@@ -77,7 +81,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The unit tier is Node's: the audits of the web client and the scripts
       # (tests/tools/*_audit.ts), which import the source tree directly
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
       - name: Build the test tools
@@ -106,7 +110,31 @@ jobs:
           rustup default "${pin}"
       # The driver fails the run on a suite that skips as a whole
       - name: Run the unit tier
+        env:
+          # Each Node process of the tier writes its V8 coverage here
+          NODE_V8_COVERAGE: ${{ runner.temp }}/v8-coverage
         run: cargo xtask suites --tier unit --junit unit-report.xml
+      # The web client's lines the audits ran, for the SonarQube Cloud analysis
+      - name: Report the web client's coverage
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci --prefix tests --ignore-scripts --no-audit --no-fund
+          tests/node_modules/.bin/c8 report --temp-directory "${RUNNER_TEMP}/v8-coverage" \
+            --reporter lcovonly --reports-dir coverage --include 'web/**'
+      - name: Upload the web client's coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-coverage
+          path: coverage/lcov.info
+      - name: Upload the unit results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          files: unit-report.xml
+          flags: unit
 
   # The Python the tree ships outside the wheel, the devcontainer's wheel
   # selector, holds to the oldest interpreter ruff.toml targets and runs on the
@@ -128,7 +156,7 @@ jobs:
       # externally managed)
       - name: Set up uv
         if: matrix.python-version == '3.9'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Set up Python 3.9
@@ -170,7 +198,8 @@ jobs:
           allow-prereleases: true
       # The selector reads wheel tags with packaging
       - name: Install packaging for the wheel selector
-        run: scripts/ci/retry.sh 5 60 python3 -m pip install packaging
+        run: |
+          scripts/ci/retry.sh 5 60 python3 -m pip install --only-binary :all: packaging==26.3
       # What the suites' crate links
       - name: Install the Wayland client library
         run: sudo apt-get install --no-install-recommends -y libwayland-dev
@@ -191,7 +220,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -203,6 +232,8 @@ jobs:
         env:
           # For the controller database's lookups (gendb.ts)
           GH_TOKEN: ${{ github.token }}
+          # The builds' vite configs upload their bundle statistics when it is set
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         run: ./scripts/ci/build-web.sh
       - name: Install the server's toolchain and libraries
         run: scripts/ci/server-build-deps.sh
@@ -226,6 +257,29 @@ jobs:
         run: cargo test --locked --workspace
       - name: cargo test (vendored rtc crates)
         run: scripts/ci/test-vendored.sh
+      # The same tests again under instrumentation, which the plain run above
+      # gates; coverage never fails the run
+      - name: Coverage
+        id: coverage
+        if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+        continue-on-error: true
+        run: |
+          rustup component add llvm-tools
+          scripts/ci/retry.sh 5 60 cargo install --locked cargo-llvm-cov --version 0.9.4
+          cargo llvm-cov --locked --workspace --lcov --output-path lcov.info
+      - name: Upload the coverage to Codecov
+        if: ${{ steps.coverage.outcome == 'success' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
+          flags: rust
+      - name: Upload the coverage for the SonarQube Cloud analysis
+        if: ${{ steps.coverage.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-coverage
+          path: lcov.info
       # The virtual webcam below the transports (crates/selkies/tests/webcam_device.rs): read
       # through the interposer by its probe, ffmpeg and v4l2-ctl, and from the camera's PipeWire
       # node, which a session daemon with its session manager links; every check has to run
@@ -322,7 +376,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk space
-        uses: endersonmenezes/free-disk-space@24d3e2af1fe79ccdde8844605337a8835e20d012 # v4
+        uses: endersonmenezes/free-disk-space@4516616667e257a13e9a7738695253958f4bb4c6 # v4
         with:
           remove_android: true
           remove_dotnet: true
@@ -331,7 +385,7 @@ jobs:
           remove_packages: azure-cli google-cloud-cli microsoft-edge-stable postgresql* temurin-* mysql* mongodb*
           remove_packages_one_command: true
           remove_folders: /usr/share/swift /usr/share/miniconda /usr/share/az* /usr/local/share/powershell /usr/local/julia /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/gradle /usr/local/share/vcpkg
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
@@ -505,7 +559,8 @@ jobs:
           echo "SELKIES_TEST_SERVER=${server}" >> "$GITHUB_ENV"
       - name: Install Jupyter for the Jupyter suite
         if: contains(inputs.tiers || 'integration or e2e', 'e2e')
-        run: scripts/ci/retry.sh 5 60 python -m pip install jupyter-server jupyter-server-proxy
+        run: |
+          scripts/ci/retry.sh 5 60 python -m pip install --only-binary :all: --require-hashes -r requirements.txt
       - name: Install the pixelflux and pcmflux wheels the soak tier drives
         if: contains(inputs.tiers || '', 'soak')
         run: |
@@ -548,7 +603,7 @@ jobs:
       # libraries the Chromium install below brings.
       - name: Install the browser suites' packages
         working-directory: tests
-        run: ../scripts/ci/retry.sh 5 60 npm ci --no-audit --no-fund
+        run: ../scripts/ci/retry.sh 5 60 npm ci --ignore-scripts --no-audit --no-fund
       # The Rust suites (crates/selkies-suites), and suites-host, the program of
       # that crate the Playwright suites start their servers through, depend on
       # no crate of the workspace, so they build here without the server's
@@ -615,7 +670,7 @@ jobs:
       # WebRTC-transport suites; only the browser matrix needs the other engines
       - name: Install Chromium
         working-directory: tests
-        run: npx playwright install --with-deps chromium
+        run: ./node_modules/.bin/playwright install --with-deps chromium
       # Release Chrome alongside it: its media stack differs from Chromium's,
       # and E2E_CHROME is what points the suites at a system browser. From
       # Google's apt repository, its key checked against the fingerprint Google
@@ -636,7 +691,7 @@ jobs:
       - name: Install WebKit
         if: contains(inputs.tiers || 'integration or e2e', 'e2e')
         working-directory: tests
-        run: npx playwright install --with-deps webkit
+        run: ./node_modules/.bin/playwright install --with-deps webkit
       # Release Firefox, which the suites drive over WebDriver BiDi as they do
       # locally: Playwright's own Firefox build holds a large WebSocket send in
       # its automation layer when the cores are busy, and a camera on the JPEG
@@ -688,6 +743,14 @@ jobs:
           args=(--tier "${TIERS}" --shard "${SHARD}" --junit suites-report.xml)
           if [ -n "${SUITES}" ]; then args+=(--match "${SUITES}"); fi
           cargo xtask suites "${args[@]}"
+      - name: Upload the suite results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          files: suites-report.xml
+          flags: suites
       - name: Collect the server logs
         if: always()
         run: |

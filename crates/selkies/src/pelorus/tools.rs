@@ -262,6 +262,71 @@ async fn computer(action: Json) -> Result<Json, String> {
     }
 }
 
+/// Current primary-screen visual change counter from pixelflux.
+async fn screen_counter() -> u64 {
+    tokio::task::spawn_blocking(|| pixelflux::computer_use::screen_change_counter(0))
+        .await
+        .unwrap_or(0)
+}
+
+/// Format the reply for a change-driven [`wait`] call, combining the pixel-damage outcome with
+/// any window-list changes observed across the wait.
+fn format_wait_reply(
+    result: pixelflux::screen_change::WaitResult,
+    before: Option<&[WindowLine]>,
+    after: Option<&[WindowLine]>,
+) -> String {
+    let elapsed_s = result.elapsed.as_secs_f64();
+    let window_diff = match (before, after) {
+        (Some(b), Some(a)) => summary::changes(b, a),
+        _ => String::new(),
+    };
+    let region_desc = result
+        .region
+        .map(|r| format!("region {},{} {}x{}", r.x, r.y, r.width, r.height));
+    let mut lines = Vec::new();
+    match result.outcome {
+        pixelflux::screen_change::WaitOutcome::Changed => {
+            if result.elapsed.is_zero() {
+                lines.push(format!(
+                    "Screen had already changed ({} update(s)). [screen {}]",
+                    result.changes, result.counter
+                ));
+            } else {
+                lines.push(format!(
+                    "Screen changed after {elapsed_s:.2}s ({} update(s)). [screen {}]",
+                    result.changes, result.counter
+                ));
+            }
+            if !window_diff.is_empty() {
+                lines.push(window_diff);
+            } else if let Some(region) = region_desc {
+                lines.push(format!("Changed {region}."));
+            }
+        }
+        pixelflux::screen_change::WaitOutcome::ContinuousChange => {
+            let area = region_desc.map(|r| format!(" in {r}")).unwrap_or_default();
+            lines.push(format!(
+                "Screen kept changing without settling (e.g. a spinner or video{area}, {} updates over {elapsed_s:.2}s). [screen {}]",
+                result.changes, result.counter
+            ));
+            if !window_diff.is_empty() {
+                lines.push(window_diff);
+            }
+        }
+        pixelflux::screen_change::WaitOutcome::Unchanged => {
+            lines.push(format!(
+                "Screen did not change for {elapsed_s:.2}s. [screen {}]",
+                result.counter
+            ));
+            if !window_diff.is_empty() {
+                lines.push(window_diff);
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 /// Carry out input actions in order and answer with what they changed among the windows.
 async fn act(actions: Vec<Json>) -> Output {
     let before = desktop().await;
@@ -271,16 +336,21 @@ async fn act(actions: Vec<Json>) -> Output {
         }
     }
     let Some((before, _)) = before else {
-        return Output::ok("Done.");
+        let screen = screen_counter().await;
+        return Output::ok(format!("Done. [screen {screen}]"));
     };
     let Some(after) = settled(&before).await else {
-        return Output::ok("Done.");
+        let screen = screen_counter().await;
+        return Output::ok(format!("Done. [screen {screen}]"));
     };
+    let screen = screen_counter().await;
     let changed = summary::changes(&before, &after);
     if changed.is_empty() {
-        Output::ok("Done. No window opened, closed, or changed title or focus.")
+        Output::ok(format!(
+            "Done. No window opened, closed, or changed title or focus. [screen {screen}]"
+        ))
     } else {
-        Output::ok(format!("Done.\n{changed}"))
+        Output::ok(format!("Done. [screen {screen}]\n{changed}"))
     }
 }
 
@@ -334,8 +404,12 @@ fn window_id(args: &Json) -> Result<u32, String> {
 
 async fn look(args: &Json) -> Output {
     let Some(id) = args.get("window").filter(|v| !v.is_null()) else {
+        let screen = screen_counter().await;
         return match desktop().await {
-            Some((windows, screen)) => Output::ok(summary::write(screen, &windows)),
+            Some((windows, bounds)) => Output::ok(format!(
+                "{}\n[screen {screen}]",
+                summary::write(bounds, &windows)
+            )),
             None => {
                 Output::fail("No window manager runs in this session, so windows cannot be listed.")
             }
@@ -360,25 +434,32 @@ async fn look(args: &Json) -> Output {
     }
     match tokio::task::spawn_blocking(move || read_window(id)).await {
         Ok(Ok(read)) => {
-            let covered = |x: i32, y: i32| read.above.iter().any(|frame| frame.contains(x, y));
-            let mut references = REFERENCES.lock().unwrap_or_else(|p| p.into_inner());
-            let first = references.begin(id);
-            let outline = outline::write(
-                &read.tree,
-                &outline::Options {
-                    marks: outline::Marks::Refs { first },
-                    clip: read.clip,
-                    covered: &covered,
-                    lines: OUTLINE_LINES,
-                },
-            );
-            references.keep(id, first, outline.points);
+            let outline_text = {
+                let covered = |x: i32, y: i32| read.above.iter().any(|frame| frame.contains(x, y));
+                let mut references = REFERENCES.lock().unwrap_or_else(|p| p.into_inner());
+                let first = references.begin(id);
+                let outline = outline::write(
+                    &read.tree,
+                    &outline::Options {
+                        marks: outline::Marks::Refs { first },
+                        clip: read.clip,
+                        covered: &covered,
+                        lines: OUTLINE_LINES,
+                    },
+                );
+                references.keep(id, first, outline.points);
+                outline.text
+            };
+            let screen = screen_counter().await;
             Output::ok(format!(
-                "Window #{id} \"{}\":\n{}",
-                read.title, outline.text
+                "Window #{id} \"{}\" [screen {screen}]:\n{outline_text}",
+                read.title
             ))
         }
-        Ok(Err(why)) => Output::ok(why.answer().1),
+        Ok(Err(why)) => {
+            let screen = screen_counter().await;
+            Output::ok(format!("{} [screen {screen}]", why.answer().1))
+        }
         Err(_) => Output::fail("The window could not be read."),
     }
 }
@@ -500,19 +581,22 @@ async fn window(args: &Json) -> Output {
         return Output::fail(format!("There is no window #{id}."));
     }
     let Some((before, _)) = before else {
-        return Output::ok("Done.");
+        let screen = screen_counter().await;
+        return Output::ok(format!("Done. [screen {screen}]"));
     };
     let Some(after) = settled(&before).await else {
-        return Output::ok("Done.");
+        let screen = screen_counter().await;
+        return Output::ok(format!("Done. [screen {screen}]"));
     };
+    let screen = screen_counter().await;
     let changed = summary::changes(&before, &after);
     if changed.is_empty() {
-        Output::ok(
+        Output::ok(format!(
             "The window manager took the request and no window changed yet. A window asked to close may be \
-             asking a question first: look at the window list.",
-        )
+             asking a question first: look at the window list. [screen {screen}]"
+        ))
     } else {
-        Output::ok(format!("Done.\n{changed}"))
+        Output::ok(format!("Done. [screen {screen}]\n{changed}"))
     }
 }
 
@@ -637,14 +721,16 @@ async fn launch(args: &Json) -> Output {
             .unwrap_or_default();
         if after.iter().any(|w| !before.iter().any(|b| b.id == w.id)) {
             let after = settled(&after).await.unwrap_or(after);
+            let screen = screen_counter().await;
             return Output::ok(format!(
-                "Started {name}.\n{}",
+                "Started {name}. [screen {screen}]\n{}",
                 summary::changes(&before, &after)
             ));
         }
     }
+    let screen = screen_counter().await;
     Output::ok(format!(
-        "Started {name}; it has opened no window yet. Wait a moment and look at the window list."
+        "Started {name}; it has opened no window yet. Wait a moment and look at the window list. [screen {screen}]"
     ))
 }
 
@@ -744,10 +830,24 @@ async fn shell(args: &Json) -> Output {
 }
 
 async fn screenshot(args: &Json) -> Output {
+    if let Some(since) = args.get("since").and_then(Json::as_u64) {
+        let current = screen_counter().await;
+        if current == since {
+            return Output::ok(format!(
+                "Screen unchanged since {since}. [screen {current}]"
+            ));
+        }
+    }
     let Some(id) = args.get("window").filter(|v| !v.is_null()) else {
-        return match tokio::task::spawn_blocking(|| pixelflux::screenshot_png(0)).await {
-            Ok(Ok(png)) => Output {
-                text: "The screen.".to_string(),
+        return match tokio::task::spawn_blocking(|| {
+            let counter = pixelflux::computer_use::screen_change_counter(0);
+            let png = pixelflux::screenshot_png(0).map_err(|e| e.to_string())?;
+            Ok::<_, String>((png, counter))
+        })
+        .await
+        {
+            Ok(Ok((png, counter))) => Output {
+                text: format!("The screen. [screen {counter}]"),
                 image: Some(png),
                 failed: false,
             },
@@ -775,6 +875,10 @@ async fn screenshot(args: &Json) -> Output {
     ]);
     match computer(json!({"action": "zoom", "region": region})).await {
         Ok(reply) => {
+            let counter = reply
+                .get("change_counter")
+                .and_then(Json::as_u64)
+                .unwrap_or(0);
             let png = reply
                 .get("data")
                 .and_then(Json::as_str)
@@ -784,7 +888,7 @@ async fn screenshot(args: &Json) -> Output {
                     text: format!(
                         "Window #{id} as it shows on the screen. Its top-left corner is at screen point \
                          {},{} and it is {}x{}; a point in the picture may be scaled, so place it by its \
-                         fraction of the window.",
+                         fraction of the window. [screen {counter}]",
                         rect.x, rect.y, rect.w, rect.h
                     ),
                     image: Some(png),
@@ -795,6 +899,36 @@ async fn screenshot(args: &Json) -> Output {
         }
         Err(e) => Output::fail(format!("No screenshot: {e}")),
     }
+}
+
+async fn wait_for_change(args: &Json) -> Output {
+    let seconds = args
+        .get("seconds")
+        .and_then(Json::as_f64)
+        .filter(|s| s.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 30.0);
+    let since = args.get("since").and_then(Json::as_u64);
+    let before = desktop().await.map(|(w, _)| w);
+    let timeout = Duration::from_secs_f64(seconds);
+    let quiet = Duration::from_millis(pixelflux::screen_change::DEFAULT_QUIET_MS);
+    let result = tokio::task::spawn_blocking(move || {
+        pixelflux::computer_use::wait_for_screen_change(0, since, timeout, quiet)
+    })
+    .await
+    .unwrap_or(pixelflux::screen_change::WaitResult {
+        outcome: pixelflux::screen_change::WaitOutcome::Unchanged,
+        counter: since.unwrap_or(0),
+        changes: 0,
+        elapsed: timeout,
+        region: None,
+    });
+    let after = desktop().await.map(|(w, _)| w);
+    Output::ok(format_wait_reply(
+        result,
+        before.as_deref(),
+        after.as_deref(),
+    ))
 }
 
 /// The widest a picture of the screen made for a person watching is sent.
@@ -858,15 +992,7 @@ pub async fn call(name: &str, args: &Json, capabilities: Capabilities) -> Output
         "apps" => super::apps::call(args, capabilities.windows).await,
         "shell" => shell(args).await,
         "screenshot" => screenshot(args).await,
-        "wait" => {
-            let seconds = args
-                .get("seconds")
-                .and_then(Json::as_f64)
-                .unwrap_or(1.0)
-                .clamp(0.0, 30.0);
-            tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
-            Output::ok(format!("Waited {seconds} seconds."))
-        }
+        "wait" => wait_for_change(args).await,
         _ => Output::fail(format!("There is no tool named `{name}` in this session.")),
     }
 }
@@ -990,5 +1116,123 @@ mod tests {
         assert_eq!(point(&json!({"at": [3, 4]}), "at"), Ok((3, 4)));
         assert!(point(&json!({"at": [3]}), "at").is_err());
         assert!(point(&json!({}), "at").is_err());
+    }
+
+    #[test]
+    fn wait_reply_names_opened_window_already_changed_still_screen_and_spinner() {
+        use pelorus::element::Rect;
+        use pixelflux::screen_change::{ChangeRect, WaitOutcome, WaitResult};
+
+        let existing = WindowLine {
+            id: 1,
+            title: "Editor".into(),
+            app: "editor".into(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            },
+            focused: true,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            elsewhere: false,
+        };
+        let dialog = WindowLine {
+            id: 2,
+            title: "Save As".into(),
+            app: "editor".into(),
+            rect: Rect {
+                x: 200,
+                y: 150,
+                w: 400,
+                h: 300,
+            },
+            focused: true,
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            elsewhere: false,
+        };
+
+        let changed = format_wait_reply(
+            WaitResult {
+                outcome: WaitOutcome::Changed,
+                counter: 5,
+                changes: 2,
+                elapsed: Duration::from_millis(600),
+                region: Some(ChangeRect {
+                    x: 200,
+                    y: 150,
+                    width: 400,
+                    height: 300,
+                }),
+            },
+            Some(std::slice::from_ref(&existing)),
+            Some(&[
+                WindowLine {
+                    focused: false,
+                    ..existing.clone()
+                },
+                dialog,
+            ]),
+        );
+        assert!(changed.contains("Screen changed after 0.60s"), "{changed}");
+        assert!(changed.contains("[screen 5]"), "{changed}");
+        assert!(changed.contains("Save As"), "{changed}");
+
+        let immediate = format_wait_reply(
+            WaitResult {
+                outcome: WaitOutcome::Changed,
+                counter: 6,
+                changes: 1,
+                elapsed: Duration::ZERO,
+                region: Some(ChangeRect {
+                    x: 10,
+                    y: 10,
+                    width: 100,
+                    height: 50,
+                }),
+            },
+            Some(std::slice::from_ref(&existing)),
+            Some(std::slice::from_ref(&existing)),
+        );
+        assert!(immediate.contains("already changed"), "{immediate}");
+        assert!(immediate.contains("region 10,10 100x50"), "{immediate}");
+
+        let spinner = format_wait_reply(
+            WaitResult {
+                outcome: WaitOutcome::ContinuousChange,
+                counter: 20,
+                changes: 14,
+                elapsed: Duration::from_millis(1250),
+                region: Some(ChangeRect {
+                    x: 600,
+                    y: 300,
+                    width: 32,
+                    height: 32,
+                }),
+            },
+            None,
+            None,
+        );
+        assert!(spinner.contains("spinner or video"), "{spinner}");
+        assert!(spinner.contains("region 600,300 32x32"), "{spinner}");
+        assert!(spinner.contains("[screen 20]"), "{spinner}");
+
+        let still = format_wait_reply(
+            WaitResult {
+                outcome: WaitOutcome::Unchanged,
+                counter: 20,
+                changes: 0,
+                elapsed: Duration::from_secs(2),
+                region: None,
+            },
+            None,
+            None,
+        );
+        assert!(still.contains("did not change"), "{still}");
+        assert!(still.contains("[screen 20]"), "{still}");
     }
 }

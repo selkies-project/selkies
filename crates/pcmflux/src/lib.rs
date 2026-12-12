@@ -8,8 +8,9 @@
 //! playback, as a Rust library with an optional Python bridge (the audio sibling of
 //! pixelflux).
 //!
-//! The capture thread pulls S16LE PCM fragments from a PulseAudio record stream,
-//! reassembles them into fixed-size Opus frames, encodes them (mono/stereo via the
+//! The capture thread pulls F32LE PCM fragments from a PulseAudio record stream,
+//! reassembles them into fixed-size Opus frames, encodes them through libopus's float
+//! API (mono/stereo via the
 //! single-stream encoder, 5.1/7.1 surround via the multistream API), optionally wraps them
 //! in RFC 2198 RED framing — redundant copies of recent frames, so a client on a lossy
 //! transport rebuilds a dropped packet from the next one it receives instead of stalling
@@ -133,6 +134,20 @@ const RED_BLOCK_PT: u8 = 0;
 /// the sound the encoder held back, so a player appends that frame to the sound rather than
 /// taking it for a new one. Never part of `n_red`, which fits below it (`RED_MAX_DISTANCE`).
 const WS_QUIET: u8 = 0x80;
+
+/// The magnitude below which a captured sample counts as silence: half a 16-bit step,
+/// which a 16-bit capture rounds to zero. Float capture carries detail far below that
+/// step, so an exact-zero test would hold the gate open on sources that a 16-bit capture
+/// gates: an application's dither or denormal-level residue. The gate closes on the same
+/// frames it closes on for a 16-bit capture.
+const SILENCE_FLOOR: f32 = 1.0 / 65536.0;
+
+/// Whether a sample is sound rather than silence (`SILENCE_FLOOR`). A NaN counts as sound,
+/// so a corrupt fragment holds the gate open rather than passing for silence.
+#[inline]
+fn sounds(v: f32) -> bool {
+    v.is_nan() || v.abs() >= SILENCE_FLOOR
+}
 
 /// Test-only reference implementation of the WS audio frame body — builds the
 /// full RFC 2198 RED framing + primary Opus packet for byte-for-byte assertion
@@ -1320,23 +1335,21 @@ fn surround_channel_map(channels: i32) -> Option<&'static str> {
 /// Fold one surround frame (`surround_channel_map` order) to interleaved stereo, `dst`
 /// holding the frame's samples per channel twice: each side takes its front channel at
 /// unity and the center and its surround channels at -3 dB (ITU-R BS.775, the LFE left
-/// out), saturating rather than wrapping, as a browser's own speaker downmix of the
-/// surround stream sounds.
-fn downmix_stereo(src: &[i16], channels: usize, dst: &mut [i16]) {
+/// out), as a browser's own speaker downmix of the surround stream sounds. A sum past
+/// full scale is kept rather than clipped: the float encoder carries it, and a float
+/// decoder hands it to the player's gain intact.
+fn downmix_stereo(src: &[f32], channels: usize, dst: &mut [f32]) {
     const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
     for (f, out) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let s = &src[f * channels..(f + 1) * channels];
-        let center = K * f32::from(s[2]);
-        let mut left = f32::from(s[0]) + center + K * f32::from(s[4]);
-        let mut right = f32::from(s[1]) + center + K * f32::from(s[5]);
+        let center = K * s[2];
+        let mut left = s[0] + center + K * s[4];
+        let mut right = s[1] + center + K * s[5];
         if channels >= 8 {
-            left += K * f32::from(s[6]);
-            right += K * f32::from(s[7]);
+            left += K * s[6];
+            right += K * s[7];
         }
-        out[0] = left.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-        out[1] = right
-            .round()
-            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        *out = [left, right];
     }
 }
 
@@ -1479,19 +1492,20 @@ impl PcmEncoder {
         }
     }
 
-    /// Encode one interleaved-PCM frame into `out`, returning the packet byte length.
+    /// Encode one interleaved float-PCM frame into `out`, returning the packet byte length.
     ///
-    /// Dispatches to the `opus` crate (mono/stereo) or the raw multistream encode (surround,
-    /// which needs the explicit `frame_size_per_channel`). Either error surfaces as a `String`.
+    /// Dispatches to the single-stream or the multistream float encode; libopus works in
+    /// float internally, so the capture's samples reach it without a fixed-point step. Either
+    /// error surfaces as a `String`.
     fn encode(
         &mut self,
-        pcm: &[i16],
+        pcm: &[f32],
         frame_size_per_channel: usize,
         out: &mut [u8],
     ) -> Result<usize, String> {
         match self {
             PcmEncoder::Stereo(enc) => unsafe {
-                let n = opusic_sys::opus_encode(
+                let n = opusic_sys::opus_encode_float(
                     enc.st,
                     pcm.as_ptr(),
                     frame_size_per_channel as i32,
@@ -1499,13 +1513,13 @@ impl PcmEncoder {
                     out.len() as i32,
                 );
                 if n < 0 {
-                    Err(format!("opus_encode() failed: {n}"))
+                    Err(format!("opus_encode_float() failed: {n}"))
                 } else {
                     Ok(n as usize)
                 }
             },
             PcmEncoder::Multi(ms) => unsafe {
-                let n = opusic_sys::opus_multistream_encode(
+                let n = opusic_sys::opus_multistream_encode_float(
                     ms.st,
                     pcm.as_ptr(),
                     frame_size_per_channel as i32,
@@ -1513,7 +1527,7 @@ impl PcmEncoder {
                     out.len() as i32,
                 );
                 if n < 0 {
-                    Err(format!("opus_multistream_encode() failed: {n}"))
+                    Err(format!("opus_multistream_encode_float() failed: {n}"))
                 } else {
                     Ok(n as usize)
                 }
@@ -1784,13 +1798,9 @@ struct RunState<'a> {
     encoder: PcmEncoder,
     frame_size_per_channel: usize,
     channels: usize,
-    /// Reassembly buffer for exactly one Opus frame (`i16` samples, filled byte-wise from
+    /// Reassembly buffer for exactly one Opus frame (`f32` samples, filled byte-wise from
     /// the incoming PulseAudio fragments).
-    accum: Vec<i16>,
-    /// A zeroed reference of the same length as `accum`; comparing `accum == silence_ref`
-    /// lowers to a single vectorized memcmp for the silence gate, versus a scalar per-sample
-    /// scan.
-    silence_ref: Vec<i16>,
+    accum: Vec<f32>,
     pcm_fill_bytes: usize,
     /// Outgoing-buffer recycler, shared with delivered `AudioFrame`s whose drop refills it.
     pool: PoolTaker,
@@ -1814,7 +1824,7 @@ struct RunState<'a> {
     lookahead: usize,
     /// A surround capture's stereo encoder and its downmix scratch, for
     /// `Inner::stereo_companion`; `None` for mono and stereo captures.
-    companion: Option<(PcmEncoder, Vec<i16>)>,
+    companion: Option<(PcmEncoder, Vec<f32>)>,
     /// The bitrate the companion encoder was last given; follows the capture's.
     companion_bitrate: i32,
     total_samples_processed: u64,
@@ -1836,10 +1846,10 @@ impl<'a> RunState<'a> {
     ///
     /// Fragments arrive at arbitrary byte boundaries, so this copies from `src` into `accum`
     /// at `pcm_fill_bytes`, calling `emit_frame` (and resetting the fill cursor) whenever a
-    /// full `frame_size_per_channel * channels * 2`-byte chunk accumulates, and loops until
-    /// `src` is drained. Any partial remainder is carried into the next fragment.
+    /// full frame of `f32` samples accumulates, and loops until `src` is drained. Any partial
+    /// remainder is carried into the next fragment.
     fn feed(&mut self, mut src: &[u8]) {
-        let chunk_bytes = self.frame_size_per_channel * self.channels * 2;
+        let chunk_bytes = self.frame_size_per_channel * self.channels * size_of::<f32>();
         while !src.is_empty() {
             let want = chunk_bytes - self.pcm_fill_bytes;
             let take = want.min(src.len());
@@ -1865,8 +1875,8 @@ impl<'a> RunState<'a> {
     ///    (`total_samples_processed`) *before* this frame, then advanced by
     ///    `frame_size_per_channel` — a monotonic per-frame timestamp used for RED offsets and
     ///    client-side ordering.
-    /// 3. **Silence gate**: when enabled, a frame equal to the zeroed `silence_ref` is counted
-    ///    and dropped (no Opus is sent), so pure silence costs no bandwidth. The first one after
+    /// 3. **Silence gate**: when enabled, a frame with no sample at or above `SILENCE_FLOOR`
+    ///    is counted and dropped (no Opus is sent), so pure silence costs no bandwidth. The first one after
     ///    sound can carry the end of that sound, the part the encoder held back (its
     ///    lookahead). A header capture always sends it: the bare `WS_QUIET` mark goes first,
     ///    then that frame with `WS_QUIET` set. A raw Opus capture sends it only when the sound
@@ -1910,8 +1920,8 @@ impl<'a> RunState<'a> {
         self.total_samples_processed += self.frame_size_per_channel as u64;
 
         let emit_header = self.inner.emit_audio_header.load(Ordering::Relaxed);
-        let silent =
-            self.inner.use_silence_gate.load(Ordering::Relaxed) && self.accum == self.silence_ref;
+        let silent = self.inner.use_silence_gate.load(Ordering::Relaxed)
+            && !self.accum.iter().copied().any(sounds);
         if silent && !(self.sounding && (emit_header || self.tail_sounding)) {
             self.sounding = false;
             self.chunks_silent += 1;
@@ -1955,7 +1965,7 @@ impl<'a> RunState<'a> {
         }
         self.sounding = !silent;
         let held = self.lookahead.min(self.frame_size_per_channel) * self.channels;
-        self.tail_sounding = !silent && self.accum[n - held..n].iter().any(|&v| v != 0);
+        self.tail_sounding = !silent && self.accum[n - held..n].iter().copied().any(sounds);
         self.chunks_encoded += 1;
         self.bytes_encoded += encoded as u64;
         if let Some(sink) = self.ogg.as_mut() {
@@ -2259,7 +2269,7 @@ fn capture_run(
 
     // Sample rate, channel count, and frame duration were validated by `validate`.
     let spec = Spec {
-        format: Format::S16le,
+        format: Format::F32le,
         rate: settings.sample_rate,
         channels: settings.channels as u8,
     };
@@ -2379,8 +2389,7 @@ fn capture_run(
         encoder,
         frame_size_per_channel,
         channels,
-        accum: vec![0i16; frame_size_per_channel * channels],
-        silence_ref: vec![0i16; frame_size_per_channel * channels],
+        accum: vec![0.0; frame_size_per_channel * channels],
         pcm_fill_bytes: 0,
         pool: PoolTaker::new(Arc::clone(&pool)),
         red_history: VecDeque::new(),
@@ -2397,7 +2406,7 @@ fn capture_run(
                 settings.opus_bitrate,
                 settings.opus_complexity,
             ) {
-                Ok(e) => Some((e, vec![0i16; frame_size_per_channel * 2])),
+                Ok(e) => Some((e, vec![0.0; frame_size_per_channel * 2])),
                 Err(e) => {
                     elog!("[pcmflux] stereo companion unavailable: {e}");
                     None
@@ -3244,6 +3253,11 @@ pub fn stop_all() {
 mod tests {
     use super::*;
 
+    /// Sample `i` of a 48 kHz sine at `hz` with peak `amplitude`.
+    fn tone_at(hz: f64, i: usize, amplitude: f64) -> f32 {
+        ((2.0 * std::f64::consts::PI * hz * i as f64 / 48000.0).sin() * amplitude) as f32
+    }
+
     /// A lifecycle lock poisoned by an unrelated panic must not be what leaves a worker
     /// thread running into process exit: `stop_and_join` takes the lock anyway,
     /// so the handle is still taken and joined. The join itself would hang if the stop were
@@ -3328,10 +3342,10 @@ mod tests {
         let mut seed = 0x2545_f491u32;
         let mut bytes = Vec::new();
         for _ in 0..8 {
-            let pcm: Vec<i16> = (0..frame * ch)
+            let pcm: Vec<f32> = (0..frame * ch)
                 .map(|_| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    ((seed >> 16) as i16) / 4
+                    f32::from((seed >> 16) as i16) / 131_072.0
                 })
                 .collect();
             let mut out = vec![0u8; 4 * MAX_OPUS_PACKET];
@@ -3523,11 +3537,9 @@ mod tests {
         let channels = 6usize;
         let frame = 480usize;
         let mut enc = PcmEncoder::new(48000, channels as i32, true, 256000, None).expect("encoder");
-        let mut pcm = vec![0i16; frame * channels];
+        let mut pcm = vec![0f32; frame * channels];
         for i in 0..frame {
-            let v =
-                (8000.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48000.0).sin()) as i16;
-            pcm[i * channels + 2] = v;
+            pcm[i * channels + 2] = tone_at(440.0, i, 0.25);
         }
         let mut out = vec![0u8; 4 * MAX_OPUS_PACKET];
         let mut n = 0;
@@ -3577,28 +3589,29 @@ mod tests {
     }
 
     /// The stereo fold: the fronts pass at unity to their own side, the center and each
-    /// surround channel at -3 dB to theirs, the LFE nowhere, and a sum past full scale
-    /// saturates instead of wrapping.
+    /// surround channel at -3 dB to theirs, the LFE nowhere, and a sum past full scale is
+    /// kept rather than clipped.
     #[test]
     fn downmix_stereo_follows_bs775() {
-        let one = |ch: usize, pos: usize, v: i16| {
-            let mut src = vec![0i16; ch];
-            src[pos] = v;
-            let mut dst = [0i16; 2];
+        const K: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let one = |ch: usize, pos: usize| {
+            let mut src = vec![0f32; ch];
+            src[pos] = 0.5;
+            let mut dst = [0f32; 2];
             downmix_stereo(&src, ch, &mut dst);
             dst
         };
-        assert_eq!(one(6, 0, 10000), [10000, 0]);
-        assert_eq!(one(6, 1, 10000), [0, 10000]);
-        assert_eq!(one(6, 2, 10000), [7071, 7071]);
-        assert_eq!(one(6, 3, 10000), [0, 0]);
-        assert_eq!(one(6, 4, 10000), [7071, 0]);
-        assert_eq!(one(6, 5, 10000), [0, 7071]);
-        assert_eq!(one(8, 6, 10000), [7071, 0]);
-        assert_eq!(one(8, 7, 10000), [0, 7071]);
-        let mut dst = [0i16; 2];
-        downmix_stereo(&[30000, -30000, 0, 0, 30000, -30000], 6, &mut dst);
-        assert_eq!(dst, [i16::MAX, i16::MIN]);
+        assert_eq!(one(6, 0), [0.5, 0.0]);
+        assert_eq!(one(6, 1), [0.0, 0.5]);
+        assert_eq!(one(6, 2), [0.5 * K, 0.5 * K]);
+        assert_eq!(one(6, 3), [0.0, 0.0]);
+        assert_eq!(one(6, 4), [0.5 * K, 0.0]);
+        assert_eq!(one(6, 5), [0.0, 0.5 * K]);
+        assert_eq!(one(8, 6), [0.5 * K, 0.0]);
+        assert_eq!(one(8, 7), [0.0, 0.5 * K]);
+        let mut dst = [0f32; 2];
+        downmix_stereo(&[0.9, -0.9, 0.0, 0.0, 0.9, -0.9], 6, &mut dst);
+        assert_eq!(dst, [0.9 + 0.9 * K, -0.9 - 0.9 * K]);
     }
 
     /// With the companion on, a surround capture hands every frame over twice: the
@@ -3618,8 +3631,7 @@ mod tests {
             encoder: PcmEncoder::new(48000, 6, true, 256000, None).expect("encoder"),
             frame_size_per_channel: frame,
             channels: 6,
-            accum: vec![0i16; frame * 6],
-            silence_ref: vec![0i16; frame * 6],
+            accum: vec![0.0; frame * 6],
             pcm_fill_bytes: 0,
             pool: PoolTaker::new(Arc::clone(&pool)),
             red_history: VecDeque::new(),
@@ -3630,7 +3642,7 @@ mod tests {
             lookahead: 120,
             companion: Some((
                 PcmEncoder::new(48000, 2, true, 256000, None).expect("stereo"),
-                vec![0i16; frame * 2],
+                vec![0.0; frame * 2],
             )),
             companion_bitrate: 256000,
             total_samples_processed: 0,
@@ -3643,10 +3655,9 @@ mod tests {
             chunks_encoded: 0,
             bytes_encoded: 0,
         };
-        let mut pcm = vec![0i16; frame * 6];
+        let mut pcm = vec![0f32; frame * 6];
         for i in 0..frame {
-            pcm[i * 6 + 2] =
-                ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48000.0).sin() * 8000.0) as i16;
+            pcm[i * 6 + 2] = tone_at(440.0, i, 0.25);
         }
         run.feed(bytemuck::cast_slice(&pcm));
         inner.stereo_companion.store(true, Ordering::Relaxed);
@@ -3654,7 +3665,7 @@ mod tests {
             run.feed(bytemuck::cast_slice(&pcm));
         }
         let tone_frames = ring.q.lock().unwrap().as_ref().expect("ring open").len();
-        run.feed(bytemuck::cast_slice(&vec![0i16; frame * 6]));
+        run.feed(bytemuck::cast_slice(&vec![0f32; frame * 6]));
         let queued = ring.q.lock().unwrap();
         let frames: Vec<(Vec<u8>, u64, u8)> = queued
             .as_ref()
@@ -3861,8 +3872,8 @@ mod tests {
         let mut enc = PcmEncoder::new(24000, 1, true, 24000, None).unwrap();
         (0..n)
             .map(|s| {
-                let pcm: Vec<i16> = (0..480)
-                    .map(|k| ((k * (s as i32 + 1)) % 4000 - 2000) as i16)
+                let pcm: Vec<f32> = (0..480)
+                    .map(|k| ((k * (s as i32 + 1)) % 4000 - 2000) as f32 / 32768.0)
                     .collect();
                 let mut out = vec![0u8; 4000];
                 let len = enc.encode(&pcm, 480, &mut out).unwrap();
@@ -3992,8 +4003,7 @@ mod tests {
                 encoder: PcmEncoder::new(48000, 2, true, 64000, None).expect("encoder"),
                 frame_size_per_channel: frame,
                 channels: 2,
-                accum: vec![0i16; frame * 2],
-                silence_ref: vec![0i16; frame * 2],
+                accum: vec![0.0; frame * 2],
                 pcm_fill_bytes: 0,
                 pool: PoolTaker::new(Arc::clone(&pool)),
                 red_history: VecDeque::new(),
@@ -4014,10 +4024,10 @@ mod tests {
                 chunks_encoded: 0,
                 bytes_encoded: 0,
             };
-            let tone: Vec<i16> = (0..frame * 2)
-                .map(|i| ((i as f64 * 0.3).sin() * 8000.0) as i16)
+            let tone: Vec<f32> = (0..frame * 2)
+                .map(|i| ((i as f64 * 0.3).sin() * 0.25) as f32)
                 .collect();
-            let quiet = vec![0i16; frame * 2];
+            let quiet = vec![0f32; frame * 2];
             for pcm in [&quiet, &tone, &tone, &quiet, &quiet, &quiet, &tone, &tone] {
                 run.feed(bytemuck::cast_slice(pcm));
             }
@@ -4071,8 +4081,7 @@ mod tests {
             encoder: PcmEncoder::new(48000, 2, true, 128000, None).expect("encoder"),
             frame_size_per_channel: frame,
             channels: 2,
-            accum: vec![0i16; frame * 2],
-            silence_ref: vec![0i16; frame * 2],
+            accum: vec![0.0; frame * 2],
             pcm_fill_bytes: 0,
             pool: PoolTaker::new(Arc::clone(&pool)),
             red_history: VecDeque::new(),
@@ -4093,14 +4102,13 @@ mod tests {
             chunks_encoded: 0,
             bytes_encoded: 0,
         };
-        let mut click = vec![0i16; frame * 2];
+        let mut click = vec![0f32; frame * 2];
         for i in frame - 96..frame {
-            let v =
-                ((i as f64 * 2.0 * std::f64::consts::PI * 1500.0 / 48000.0).sin() * 16000.0) as i16;
+            let v = tone_at(1500.0, i, 0.5);
             click[i * 2] = v;
             click[i * 2 + 1] = v;
         }
-        let quiet = vec![0i16; frame * 2];
+        let quiet = vec![0f32; frame * 2];
         for pcm in [&quiet, &click, &quiet, &quiet, &quiet] {
             run.feed(bytemuck::cast_slice(pcm));
         }
@@ -4148,8 +4156,7 @@ mod tests {
                 encoder: PcmEncoder::new(48000, 2, true, 128000, None).expect("encoder"),
                 frame_size_per_channel: frame,
                 channels: 2,
-                accum: vec![0i16; frame * 2],
-                silence_ref: vec![0i16; frame * 2],
+                accum: vec![0.0; frame * 2],
                 pcm_fill_bytes: 0,
                 pool: PoolTaker::new(Arc::clone(&pool)),
                 red_history: VecDeque::new(),
@@ -4170,15 +4177,14 @@ mod tests {
                 chunks_encoded: 0,
                 bytes_encoded: 0,
             };
-            let mut click = vec![0i16; frame * 2];
+            let mut click = vec![0f32; frame * 2];
             let burst = if late { frame - 96..frame } else { 96..192 };
             for i in burst {
-                let v = ((i as f64 * 2.0 * std::f64::consts::PI * 1500.0 / 48000.0).sin() * 16000.0)
-                    as i16;
+                let v = tone_at(1500.0, i, 0.5);
                 click[i * 2] = v;
                 click[i * 2 + 1] = v;
             }
-            let quiet = vec![0i16; frame * 2];
+            let quiet = vec![0f32; frame * 2];
             for pcm in [&quiet, &click, &quiet, &quiet, &quiet] {
                 run.feed(bytemuck::cast_slice(pcm));
             }
@@ -4226,8 +4232,7 @@ mod tests {
                 encoder: PcmEncoder::new(48000, 2, true, 64000, None).expect("encoder"),
                 frame_size_per_channel: frame,
                 channels: 2,
-                accum: vec![0i16; frame * 2],
-                silence_ref: vec![0i16; frame * 2],
+                accum: vec![0.0; frame * 2],
                 pcm_fill_bytes: 0,
                 pool: PoolTaker::new(Arc::clone(&pool)),
                 red_history: VecDeque::new(),
@@ -4249,8 +4254,8 @@ mod tests {
                 bytes_encoded: 0,
             };
             run.emit_quiet(0);
-            let tone: Vec<i16> = (0..frame * 2)
-                .map(|i| ((i as f64 * 0.3).sin() * 8000.0) as i16)
+            let tone: Vec<f32> = (0..frame * 2)
+                .map(|i| ((i as f64 * 0.3).sin() * 0.25) as f32)
                 .collect();
             run.feed(bytemuck::cast_slice(&tone));
             run.emit_quiet(480);
@@ -4271,15 +4276,16 @@ mod tests {
         }
     }
 
-    /// The all-zero comparison behind the silence gate: an all-zero buffer reads as
-    /// silent, and a single non-zero sample makes it non-silent.
+    /// The silence gate's floor is where a 16-bit capture rounds to zero: residue below half
+    /// a 16-bit step is silence, one step of either sign is sound, and so is a NaN.
     #[test]
-    fn silence_detection() {
-        let silent = vec![0i16; 960 * 2];
-        assert!(silent.iter().all(|&s| s == 0));
-        let mut not = silent;
-        not[123] = 7;
-        assert!(!not.iter().all(|&s| s == 0));
+    fn silence_is_what_a_16_bit_capture_rounds_to_zero() {
+        let step = 1.0 / 32768.0;
+        assert!(!sounds(0.0) && !sounds(-0.0));
+        assert!(!sounds(0.49 * step) && !sounds(-0.49 * step));
+        assert!(sounds(step) && sounds(-step));
+        assert!(sounds(0.5) && sounds(-1.5));
+        assert!(sounds(f32::NAN));
     }
 
     /// Deterministic lost-stop probe against the real `stop_state` protocol.

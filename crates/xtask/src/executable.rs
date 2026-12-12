@@ -109,7 +109,8 @@ fn archive(tree: &Path, server: &[u8]) -> Result<Vec<u8>, String> {
     Ok(zip.into_inner())
 }
 
-/// Write the executable of `bundle` around `server` into `out` and return its path.
+/// Write the executable of `bundle` around `server` into `out`, with the mode the bundle's own
+/// server is stored with, and return its path.
 fn build(bundle: &Path, server: &Path, out: &Path) -> Result<PathBuf, String> {
     let name = bundle
         .file_name()
@@ -127,8 +128,13 @@ fn build(bundle: &Path, server: &Path, out: &Path) -> Result<PathBuf, String> {
     if !status.success() {
         return Err(format!("{name}: tar could not unpack it"));
     }
+    let tree = scratch.0.join(&parsed.name);
+    let mode = fs::metadata(tree.join(SERVER))
+        .map_err(|_| format!("no {SERVER} in the bundle"))?
+        .permissions()
+        .mode();
     let server = fs::read(server).map_err(|e| format!("{}: {e}", server.display()))?;
-    let archive = archive(&scratch.0.join(&parsed.name), &server)?;
+    let archive = archive(&tree, &server)?;
     let footer = Footer {
         digest: Sha256::digest(&archive).into(),
         len: archive.len() as u64,
@@ -141,7 +147,7 @@ fn build(bundle: &Path, server: &Path, out: &Path) -> Result<PathBuf, String> {
     for part in [&server, &archive, &footer.to_bytes()] {
         file.write_all(part).map_err(failed)?;
     }
-    file.set_permissions(fs::Permissions::from_mode(0o755))
+    file.set_permissions(fs::Permissions::from_mode(stored_mode(mode)))
         .map_err(failed)?;
     Ok(path)
 }

@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use log::{error, warn};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use tokio::sync::Notify;
 
 use crate::audio::{AudioControl, VIRTUAL_MIC_SOURCE_NAMES};
@@ -70,6 +70,13 @@ impl StreamingService for LateService {
             None => false,
         }
     }
+
+    async fn diagnostics(&self) -> Json {
+        match self.0.get() {
+            Some(service) => service.diagnostics().await,
+            None => Json::Object(serde_json::Map::new()),
+        }
+    }
 }
 
 /// The WebSockets transport as the supervisor drives it: the input stack comes up with the
@@ -116,6 +123,10 @@ impl StreamingService for WsStreaming {
 
     async fn disconnect_session(&self, id: &str) -> bool {
         self.service.disconnect_session(id).await
+    }
+
+    async fn diagnostics(&self) -> Json {
+        self.service.diagnostics().await
     }
 }
 
@@ -293,8 +304,20 @@ impl host::Supervisor for TransportSupervisor {
         });
     }
 
-    fn pending_print_documents(&self) -> Vec<(String, u64)> {
-        self.files.pending_print_documents()
+    fn pending_announcements(&self) -> Vec<(String, Json)> {
+        let mut pending: Vec<(String, Json)> = self
+            .files
+            .pending_print_documents()
+            .into_iter()
+            .map(|(name, size)| {
+                (
+                    "print_document".to_string(),
+                    json!({"name": name, "size_bytes": size}),
+                )
+            })
+            .collect();
+        pending.extend(crate::files::dialogs::pending_announcements());
+        pending
     }
 }
 
@@ -313,14 +336,18 @@ impl SessionDirectory for ActiveSessions {
         }
     }
 
-    fn announce_print_document(&self, name: &str, size_bytes: u64) {
+    fn announce(&self, kind: &str, payload: Json) -> usize {
         if crate::http::Supervisor::current_mode(&*self.modes).as_deref() == Some("webrtc") {
-            self.rtc.announce_print_document(name, size_bytes);
-            return;
+            return self.rtc.announce(kind, payload);
         }
-        let service = self.ws.clone();
-        let name = name.to_string();
-        tokio::spawn(async move { service.announce_print_document(&name, size_bytes).await });
+        self.ws.announce(kind, payload)
+    }
+
+    fn controller_pages(&self) -> usize {
+        if crate::http::Supervisor::current_mode(&*self.modes).as_deref() == Some("webrtc") {
+            return self.rtc.controller_pages();
+        }
+        self.ws.controller_targets().len()
     }
 }
 

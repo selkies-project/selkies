@@ -297,10 +297,24 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "file_dialogs",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Answer the session's file open and save dialogs from the browser: applications that open and save files through the desktop portal (Chromium and Firefox by default; GTK and KDE applications where told to, as the usage guide lists) ask the controlling page, which uploads the files picked on the client into a private folder for an open and hands a saved file to the browser, into the file picked in its save dialog where it has one, else as a download. Opening takes the upload direction of file_transfers and saving the download direction; a dialog nobody can answer is cancelled. Chromium routes downloads through these dialogs only where it asks where to save each file (its PromptForDownloadLocation policy).",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "printing_enabled",
         kind: Kind::Bool,
         default: "True",
-        help: "Hand the documents printed in the session to the browser: a job printed to the session's Selkies queue lands in the print spool as a PDF, and the page opens it in the browser's print dialog. Off refuses the documents and shows no printer section.",
+        help: "Hand the documents printed in the session to the browser: a job printed to the session's print queue lands in the print spool as a PDF, and the page opens it in the browser's print dialog. Off refuses the documents and shows no printer section.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -315,6 +329,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         kind: Kind::Str,
         default: "",
         help: "Directory the session's print queue writes finished jobs into as PDFs, watched for documents to hand to the browser and created at startup when missing; a document is removed once a page has taken it. Empty (default) uses selkies/print under $XDG_STATE_HOME, or under ~/.local/state when that is unset.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "print_queue_name",
+        kind: Kind::Str,
+        default: "Selkies",
+        help: "Name of the session's CUPS print queue and its description shown in application print dialogs. Runs of spaces or hyphens become single hyphens in the CUPS queue identifier (with leading and trailing hyphens trimmed) while the description keeps them; control characters and characters outside ASCII letters, digits, hyphens, and underscores are left out of the identifier, and a value that leaves no valid identifier falls back to Selkies.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -724,6 +752,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         kind: Kind::Bool,
         default: "False",
         help: "Send an Apple client's Control-click as the right click macOS makes of it, with Control released, so the session's context menus open the way the Mac's own do. Off, the press arrives as the hand made it, Control held and the left button, which is what an application that binds Ctrl+click needs; on, a Ctrl+click can no longer be sent from a Mac. A real right click, a pen, and Control+Shift+click keep their meaning either way. Only Apple clients read it. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "keyboard_keys_only",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Take the keyboard as keys only: the client's text field over the stream is read-only, so the client desktop's text helpers (an input method, a hold-for-accents popup) are never offered a key, and a held key keeps repeating into the session. Turn it on for a session that is played rather than typed in, where such a helper otherwise swallows held letters; composing text through a client input method then stops, while typed characters and the on-screen keyboard keep working. Clients may override per user unless the value is locked.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2863,12 +2905,20 @@ impl Settings {
         self.list_value("file_transfers")
     }
 
+    pub fn file_dialogs(&self) -> BoolSetting {
+        self.bool_setting("file_dialogs")
+    }
+
     pub fn printing_enabled(&self) -> BoolSetting {
         self.bool_setting("printing_enabled")
     }
 
     pub fn print_spool_path(&self) -> &str {
         self.str_value("print_spool_path")
+    }
+
+    pub fn print_queue_name(&self) -> &str {
+        self.str_value("print_queue_name")
     }
 
     pub fn file_transfer_limit_mbps(&self) -> f64 {
@@ -2981,6 +3031,10 @@ impl Settings {
 
     pub fn mac_ctrl_click_as_right_click(&self) -> BoolSetting {
         self.bool_setting("mac_ctrl_click_as_right_click")
+    }
+
+    pub fn keyboard_keys_only(&self) -> BoolSetting {
+        self.bool_setting("keyboard_keys_only")
     }
 
     pub fn atspi_caret(&self) -> BoolSetting {
