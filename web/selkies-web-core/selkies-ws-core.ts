@@ -5375,7 +5375,10 @@ const initializeInput = (): void => {
    */
   const watchDevicePixelRatio = (): void => {
     let mql: MediaQueryList | null = null;
+    // What the poll compares against: the screen watch moves lastFollowedDpr on its own.
+    let seenDpr = window.devicePixelRatio || 1;
     const onDprChange = (): void => {
+      seenDpr = window.devicePixelRatio || 1;
       screenWatch?.check();
       maybeFollowDpr();
       if (typeof handleResizeUI_globalRef === 'function') handleResizeUI_globalRef();
@@ -5390,7 +5393,7 @@ const initializeInput = (): void => {
     arm();
     // An emulated density change fires neither the query nor a resize;
     // a slow poll of the live value catches those too.
-    setInterval((): void => { if ((window.devicePixelRatio || 1) !== lastFollowedDpr) onDprChange(); }, 1000);
+    setInterval((): void => { if ((window.devicePixelRatio || 1) !== seenDpr) onDprChange(); }, 1000);
   };
   watchDevicePixelRatio();
 
