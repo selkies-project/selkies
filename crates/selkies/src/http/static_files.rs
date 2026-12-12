@@ -19,7 +19,8 @@
 //! client's code whose name does not change with its content (`WEB_CODE` outside `assets/`) are
 //! sent with `Cache-Control: no-cache`, so a browser revalidates them on every load and never runs
 //! an old core under a new page after an upgrade; what the build names by content hash under
-//! `assets/`, and the icons and manifest, keep heuristic caching. The entry page is also where a
+//! `assets/`, and the icons and manifest, keep heuristic caching. The image that covers an
+//! unfocused page ([`UNFOCUSED_IMAGE`]) is revalidated too, so a deployment's change of it shows. The entry page is also where a
 //! browser that arrived on the IPv6 loopback is moved to the IPv4 one
 //! ([`super::listen::ipv6_loopback_redirect`]).
 //!
@@ -28,7 +29,9 @@
 //! name taken from `ui_title` where the operator set it ([`manifest`]), and an image `ui_icon`
 //! names is served as every
 //! icon the client links ([`ICONS`]), the manifest's included, so a single-application image
-//! needs no web server or client of its own to carry its name and icon.
+//! needs no web server or client of its own to carry its name and icon. An image
+//! `ui_unfocused_image` names is served the same way, in place of [`UNFOCUSED_IMAGE`], and its
+//! `none` as an image with nothing in it, so the client asks for one name whatever is set.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -185,13 +188,21 @@ pub async fn fallback(
     if decoded == MANIFEST {
         return manifest(&state.config, client).await;
     }
-    if !state.config.ui_icon.is_empty() && ICONS.contains(&decoded.as_str()) {
-        let icon = Path::new(&state.config.ui_icon);
-        let response = serve(ServeFile::new(icon), &parts, &decoded).await;
+    if decoded == UNFOCUSED_IMAGE && state.config.ui_unfocused_image == "none" {
+        let kind = HeaderValue::from_static("image/svg+xml");
+        let mut response = ([(header::CONTENT_TYPE, kind)], EMPTY_IMAGE).into_response();
+        no_cache(&mut response);
+        return response;
+    }
+    if let Some((setting, image)) = deployment_image(&state.config, &decoded) {
+        let mut response = serve(ServeFile::new(image), &parts, &decoded).await;
         if response.status() != StatusCode::NOT_FOUND {
+            if decoded == UNFOCUSED_IMAGE {
+                no_cache(&mut response);
+            }
             return response;
         }
-        log::debug!(target: "http", "ui_icon {} cannot be read; serving the client's own icon", icon.display());
+        log::debug!(target: "http", "{setting} {image} cannot be read; serving the client's own image");
     }
     if decoded == PELORUS {
         return (
@@ -226,7 +237,7 @@ pub async fn fallback(
             .await
         }
     };
-    if revalidates(&decoded) || decoded == PELORUS_PAGE {
+    if revalidates(&decoded) || decoded == PELORUS_PAGE || decoded == UNFOCUSED_IMAGE {
         no_cache(&mut response);
     }
     response
@@ -237,6 +248,27 @@ const MANIFEST: &str = "manifest.json";
 /// The client's icons by the names its page and manifest link them under, each served from
 /// `ui_icon` where that is set.
 pub const ICONS: [&str; 3] = ["icon.png", "icon-512.png", "favicon.ico"];
+/// The image the dashboard covers an unfocused page with, the Selkies logo, by the name it asks
+/// for it under, served from the file `ui_unfocused_image` names, whatever type that is.
+pub const UNFOCUSED_IMAGE: &str = "unfocused.svg";
+/// The image `ui_unfocused_image`'s `none` is served as.
+const EMPTY_IMAGE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+
+/// The setting that replaces the client's image `name`, and the file it gives; none where
+/// `name` is no such image or the setting leaves the client's own.
+fn deployment_image<'a>(
+    config: &'a super::HttpConfig,
+    name: &str,
+) -> Option<(&'static str, &'a str)> {
+    let (setting, file) = if ICONS.contains(&name) {
+        ("ui_icon", &config.ui_icon)
+    } else if name == UNFOCUSED_IMAGE && config.ui_unfocused_image != "logo" {
+        ("ui_unfocused_image", &config.ui_unfocused_image)
+    } else {
+        return None;
+    };
+    (!file.is_empty()).then_some((setting, file.as_str()))
+}
 
 /// The client's manifest with the installed app named after `ui_title` where the operator set
 /// it and, where `ui_icon` is set, that image as its one icon, sized as the file is: an
