@@ -179,6 +179,7 @@ import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { StreamInfo, StreamSample } from './lib/stream-stats.ts';
 import type { PrintDocument } from './lib/webrtc.ts';
 import { isCursorData, isDisplayConfig } from './lib/webrtc.ts';
+import { createResumedFrame } from './lib/resumed-frame.ts';
 import { asError, elementByTag, errorName, fields, isRecord, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 
 installAuthGuard();
@@ -377,7 +378,7 @@ type ServerMessage =
 /** What the video worker posts to the page; `ack` alone answers a chunk the page handed it. */
 type VideoWorkerMessage = { ack?: boolean } & (
   | { type?: undefined }
-  | { type: 'error' | 'presented' | 'decoderError' }
+  | { type: 'error' | 'presented' | 'resumedFrame' | 'decoderError' }
   | { type: 'needKeyframe'; reason: string }
   | { type: 'lostFrame'; id: number }
   | { type: 'decodePace'; fps: number | null }
@@ -483,6 +484,8 @@ const SINK_STALL_DROP_LIMIT = 30;
 let mstgRendered = false;
 let videoWorkerRendered = false;
 let sinkRevealGen = 0;
+/** The first frame after a hidden tab's pause (lib/resumed-frame.ts). */
+const resumedFrame = createResumedFrame();
 /** Whether the browser refused to start the `<video>` sink, until a gesture starts it. */
 let sinkPlayRefused = false;
 /**
@@ -2288,7 +2291,7 @@ ${decodePaceSource.replace(/^export /gm, '')}
 // VideoTrackGenerator (its track transferred to the page for <video>.srcObject) or a
 // transferred OffscreenCanvas. Encoded chunks are decoded here so no decoded frame
 // crosses the thread boundary; a frame transferred in (m.frame) is the warm-up path.
-let mode = null, oc = null, ctx = null, writer = null, closed = false, presented = false;
+let mode = null, oc = null, ctx = null, writer = null, closed = false, presented = false, tellNextFrame = false;
 let dec = null, decConfig = null;
 const gate = new DecodeGate();
 // The frame rate the page asks the server for while the decoder cannot keep up (lib/decode-pace.ts).
@@ -2368,6 +2371,13 @@ const ack = () => self.postMessage({ ack: true });
 // canvas last finished a draw and how long that draw took.
 let waiting = null, waitingAt = NaN, drawQueued = false, drawnAt = -Infinity, drawCost = 0;
 
+// Answers the page's tellNextFrame once a frame has gone to the sink.
+function tellFrame() {
+  if (!tellNextFrame) return;
+  tellNextFrame = false;
+  self.postMessage({ type: 'resumedFrame' });
+}
+
 // Present one decoded VideoFrame on the active sink, which consumes it; at is
 // when it arrived, NaN where unknown. While this thread keeps up with the
 // canvas, that is, has been free of drawing for as long as its last draw took,
@@ -2393,6 +2403,7 @@ function present(f, at) {
     sinkDrops = 0;
     // write() consumes/closes f on success; on reject (writable errored) it does NOT, so close it here to avoid leaking the frame.
     writer.write(f).catch(() => { try { f.close(); } catch (_) {} closed = true; self.postMessage({ type: 'error' }); });
+    tellFrame();
     return;
   }
   if (!ctx) { f.close(); return; }
@@ -2426,6 +2437,7 @@ function drawWaiting() {
     drawnAt = performance.now();
     drawCost = drawnAt - start;
     if (statsOpen) shown.drawn(at);
+    tellFrame();
     // Tell the page the OffscreenCanvas has real content so it can hide the
     // main canvas (hiding it before this point flashes black).
     if (!presented) { presented = true; self.postMessage({ type: 'presented' }); }
@@ -2581,6 +2593,7 @@ function stripePresent() {
       oc.width = stripeBack.width; oc.height = stripeBack.height;
     }
     try { ctx.drawImage(stripeBack, 0, 0); } catch (err) {}
+    tellFrame();
     if (statsOpen) shown.drawn(at);
     if (!presented) { presented = true; self.postMessage({ type: 'presented' }); }
   }
@@ -2774,6 +2787,7 @@ self.onmessage = (e) => {
     }
     return;
   }
+  if (m.type === 'tellNextFrame') { tellNextFrame = true; return; }
   if (m.type === 'wireMode') {
     const striped = !!m.striped;
     wireExpect = m.codec || null;
@@ -2979,6 +2993,7 @@ function presentFrameToVideo(frame: VideoFrame): boolean {
     try { frame.close(); } catch (e) {}
     if (videoFrameWriter === activeWriter) deactivateMstg();
   });
+  resumedFrame.handed(videoElement);
   return true;
 }
 
@@ -3137,6 +3152,7 @@ function ensureVideoWorker(): boolean {
     URL.revokeObjectURL(workerURL);
     if (streamStats.open) videoWorker.postMessage({ type: 'statsOpen', open: true });
     if (decodePace !== null) videoWorker.postMessage({ type: 'decodePaceSeed', fps: decodePace });
+    if (resumedFrame.awaited()) videoWorker.postMessage({ type: 'tellNextFrame' });
     videoWorkerInFlight = 0;
     wireSocketToVideoWorker();
     videoWorker.onerror = (e: ErrorEvent): void => { console.warn('video worker error:', e && e.message); deactivateVideoWorker(); };
@@ -3149,6 +3165,10 @@ function ensureVideoWorker(): boolean {
         if (codecRefusalUnanswerable) endCodecRefusal();
         videoWorkerRendered = true;
         if (videoWorkerActive && canvas) canvas.style.display = 'none';
+        return;
+      }
+      if (m.type === 'resumedFrame') {
+        resumedFrame.handed(videoWorkerMode === 'vtg' ? videoElement : null);
         return;
       }
       if (m.type === 'needKeyframe') {
@@ -4823,6 +4843,7 @@ function ensureStripeWorker(): boolean {
     if (!m || m.type !== 'frame') return;
     if (canvasContext && canvas && canvas.width > 0 && canvas.height > 0) {
       try { canvasContext.drawImage(m.bitmap, 0, 0); } catch (err) { /* ignore */ }
+      resumedFrame.handed();
       if (streamStats.open) pageShown.drawn(m.at);
     }
     try { m.bitmap.close(); } catch (err) { /* ignore */ }
@@ -4883,6 +4904,7 @@ function stripeCompositePresent(): void {
     try { stripeWorker.postMessage({ type: 'commit', at }); } catch (e) { /* ignore */ }
   } else if (canvasContext && canvas!.width > 0 && canvas!.height > 0) {
     canvasContext.drawImage(stripeBackCanvas!, 0, 0);
+    resumedFrame.handed();
     if (streamStats.open) pageShown.drawn(at);
   }
 }
@@ -4898,6 +4920,12 @@ function clearStartVideoWatchdog(): void {
     startVideoWatchdogTimer = null;
   }
   startVideoWatchdogAttempts = 0;
+}
+
+/** Marks the resume of a hidden tab's video, ahead of its START_VIDEO, on the page and in the video worker. */
+function awaitResumedFrame(): void {
+  resumedFrame.resumed();
+  if (videoWorker) { try { videoWorker.postMessage({ type: 'tellNextFrame' }); } catch (_) {} }
 }
 
 /**
@@ -5017,10 +5045,11 @@ function handleDecodedVncStripeFrame(yPos: number, frame: VideoFrame): void {
   if (supportsWindowMSTG && presentFrameToVideo(frame)) {
     // Handed to the main-thread track generator.
   } else if (USE_OFFSCREEN_WORKER && presentFrameToWorker(frame)) {
-    // Handed to the worker sink.
+    // Handed to the worker sink, which answers for the resumed frame.
   } else {
     if (canvas && canvasContext && canvas.width > 0 && canvas.height > 0) {
       canvasContext.drawImage(frame, 0, 0);
+      resumedFrame.handed();
       if (streamStats.open) pageShown.drawn(takeArrival(frame.timestamp));
     }
     try { frame.close(); } catch (e) {}
@@ -6633,6 +6662,7 @@ function initWebsockets(): void {
     websocket.send('STOP_VIDEO');
     isVideoPipelineActive = false;
     videoPausedForHiddenTab = true;
+    resumedFrame.paused();
     window.postMessage({ type: 'pipelineStatusUpdate', video: false }, window.location.origin);
     console.log("Tab hidden: Sent STOP_VIDEO. Clearing canvas visually. Server will send PIPELINE_RESETTING for full state reset.");
     if (canvasContext && canvas) {
@@ -6661,6 +6691,7 @@ function initWebsockets(): void {
       if (document.hidden) {
         if (!sharedVideoPaused) {
           sharedVideoPaused = true;
+          resumedFrame.paused();
           try { websocket.send('STOP_VIDEO'); } catch (_) {}
           clearVideoCanvasVisually();
           window.postMessage({ type: 'pipelineStatusUpdate', video: false }, window.location.origin);
@@ -6669,6 +6700,7 @@ function initWebsockets(): void {
       } else {
         if (sharedVideoPaused) {
           sharedVideoPaused = false;
+          awaitResumedFrame();
           try { websocket.send('START_VIDEO'); } catch (_) {}
           armStartVideoWatchdog();
           window.postMessage({ type: 'pipelineStatusUpdate', video: true }, window.location.origin);
@@ -6696,6 +6728,7 @@ function initWebsockets(): void {
       if (!videoPausedForHiddenTab && isVideoPipelineActive) armVisibleFrameProbe();
       if (videoPausedForHiddenTab) {
         videoPausedForHiddenTab = false;
+        awaitResumedFrame();
         console.log('Tab is visible, resuming the video pipeline paused on hide.');
         if (websocket && websocket.readyState === WebSocket.OPEN) {
           websocket.send('START_VIDEO');

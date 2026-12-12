@@ -74,6 +74,11 @@ const LOCKUPS: [Lockup; 2] = [
 /// The mark verbatim, wherever a dashboard serves it.
 const COPIES: [&str; 1] = ["web/selkies-dashboard/public/selkies.svg"];
 
+/// The mark without the margins of its canvas, which the dashboard covers an unfocused page with.
+const CROPPED: &str = "web/selkies-dashboard/public/unfocused.svg";
+/// The artwork's own bounds in the mark's canvas: left, top, width, and height.
+const MARK_BOUNDS: [&str; 4] = ["4.9", "50.1", "451.1", "342.9"];
+
 /// Bare renders: the source, the width, the height, and the destination.
 const RENDERS: [(&str, u32, u32, &str); 5] = [
     (HORIZONTAL, 1024, 296, "docs/assets/logo/horizontal.png"),
@@ -124,6 +129,19 @@ fn find<'a>(pattern: &str, text: &'a str, what: &str) -> Result<&'a str, String>
         .find(text)
         .map(|found| found.as_str())
         .ok_or_else(|| format!("the artwork has no {what}"))
+}
+
+/// The mark with its canvas reduced to `MARK_BOUNDS`.
+fn cropped(mark: &str) -> Result<String, String> {
+    let [left, top, width, height] = MARK_BOUNDS;
+    let canvas = find(
+        r#"width="\d+" height="\d+" viewBox="[^"]+""#,
+        mark,
+        "canvas",
+    )?;
+    let bounds =
+        format!(r#"width="{width}" height="{height}" viewBox="{left} {top} {width} {height}""#);
+    Ok(mark.replacen(canvas, &bounds, 1))
 }
 
 /// Rasterize an SVG to a PNG at the given size with `rsvg-convert`.
@@ -307,6 +325,8 @@ fn generate(into: &Path, scratch: &Path) -> Result<Vec<&'static str>, String> {
         write(&into.join(dest), &mark)?;
         produced.push(dest);
     }
+    write(&into.join(CROPPED), cropped(&mark)?)?;
+    produced.push(CROPPED);
     for (svg, width, height, dest) in RENDERS {
         // The lockups are the ones just written under `into`, or a check would grade fresh
         // images against stale artwork and always call them clean.

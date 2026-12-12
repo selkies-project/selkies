@@ -244,6 +244,7 @@ const SECTIONS: &[Section] = &[
         names: &[
             "ui_title",
             "ui_icon",
+            "ui_unfocused_image",
             "ui_show_logo",
             "ui_layout",
             "ui_show_sidebar",

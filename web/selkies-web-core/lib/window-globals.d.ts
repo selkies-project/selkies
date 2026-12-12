@@ -105,6 +105,8 @@ declare global {
     displayRefreshRate?: number | null;
     streamResolutionDiverged?: boolean;
     videoChunksReceived: number;
+    /** Whether the sink still shows a frame from before a hidden tab's pause (lib/resumed-frame.ts). */
+    videoStale?: boolean;
     videoStripeRows?: Record<string, number>;
     videoDivertOn?: boolean;
     currentAudioBufferDuration: number;

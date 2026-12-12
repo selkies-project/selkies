@@ -126,6 +126,7 @@ import type { DisplayLayouts, RoleVerdict } from './lib/input.ts';
 import { isRoleVerdict } from './lib/input.ts';
 import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
+import { createResumedFrame } from './lib/resumed-frame.ts';
 import { errorName, messageOf, stringOr } from './lib/narrow.ts';
 import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
@@ -928,6 +929,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	let hiddenVideoPauseTimer: number | null = null;
 	let videoPausedForHiddenTab = false;
+	/** The first frame after a hidden tab's pause (lib/resumed-frame.ts). */
+	const resumedFrame = createResumedFrame();
 	/** Whether the server asked this connection's page for its tab's visibility (`page_visibility`). */
 	let pageVisibilityWanted = false;
 	/**
@@ -1031,6 +1034,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					// A feed the user stopped from the dashboard must not be resurrected on show.
 					if (!isVideoPipelineActive) return;
 					videoPausedForHiddenTab = true;
+					resumedFrame.paused();
 					try { webrtc.sendDataChannelMessage('STOP_VIDEO'); } catch (_) {}
 					console.log("Tab hidden: sent STOP_VIDEO to pause this peer's feed.");
 				}, 250);
@@ -1043,6 +1047,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		if (videoPausedForHiddenTab) {
 			videoPausedForHiddenTab = false;
+			resumedFrame.resumed();
+			resumedFrame.watch(videoElement);
 			if (webrtc) {
 				try { webrtc.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
 			}
