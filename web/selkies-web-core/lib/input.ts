@@ -32,8 +32,8 @@
  * `kh` heartbeat repeats the held keysyms so the server can release keys whose
  * keyup was lost, and modifiers a trusted event reports up are healed. A
  * shortcut's key whose keyup the OS swallowed is let go once its modifiers
- * are up: at once where it never autorepeated, and once the autorepeat a
- * held key would give is overdue otherwise. IME
+ * are up and the autorepeat a held key would give is overdue; an Alt chord's
+ * key goes at once while the session has shown no autorepeat of its kind. IME
  * composition streams the preedit as momentary presses diffed per codepoint;
  * a shortcut chord pressed mid-composition is held until the commit lands so
  * it applies after the text. A soft keyboard types into the off-screen assist
@@ -2777,14 +2777,17 @@ export class Input {
      * server until then, once its server-side repeat delay has passed.
      *
      * Where that call cannot be made nothing is doubted, and the key stays
-     * held until its own keyup: in gaming mode, for a key the
+     * held until its own keyup: in gaming mode, before the session has shown
+     * a key of its kind autorepeating (`WRITING_KEY_CODE`), for a key the
      * page pressed with a constructed event, and for a key another press
      * followed, whose autorepeat that press took over (`_noteKeyPress` ends
-     * the doubt then too). A press that never autorepeated takes a fast path
-     * instead: a physically held key autorepeats, so a chord key that gave
-     * none was tapped, not held, and goes at once without waiting on the
-     * session's measured timing. A timer the page ran more than an interval late
-     * waits one interval more for an autorepeat queued behind it.
+     * the doubt then too). Before the session has shown its kind
+     * autorepeating, an Alt chord's key that has not autorepeated goes at once
+     * instead, as in a fresh session typed through an IME: Alt+key is the
+     * chord whose keyup Windows and Linux swallow, while a game holds its keys
+     * across Control and Shift. On macOS and iOS, whose held letters do not
+     * autorepeat, it stays held. A timer the page ran more than an interval
+     * late waits one interval more for an autorepeat queued behind it.
      */
     _doubtChordKey(): void {
         const newest = this._newestKey;
@@ -2793,12 +2796,13 @@ export class Input {
         for (const owner of newest.owners) {
             if (owner in this._keyDownList) return;
         }
-        if (newest.repeat === null) {
-            console.log(`Input: Releasing chord key ${newest.code}: its modifiers are up and it never autorepeated.`);
-            this._sendKeyEvent(this._keyDownList[newest.code], newest.code, false);
+        if (!(WRITING_KEY_CODE.test(newest.code) ? this._keyRepeat.writing : this._keyRepeat.other)) {
+            if (newest.repeat === null && (newest.owners.has('AltLeft') || newest.owners.has('AltRight')) && !browser.isMac()) {
+                console.log(`Input: Releasing chord key ${newest.code}: its Alt is up and it never autorepeated.`);
+                this._sendKeyEvent(this._keyDownList[newest.code], newest.code, false);
+            }
             return;
         }
-        if (!(WRITING_KEY_CODE.test(newest.code) ? this._keyRepeat.writing : this._keyRepeat.other)) return;
         const delay = this._keyRepeat.delay ?? KEY_REPEAT_DELAY_FALLBACK_MS;
         const interval = this._keyRepeat.interval ?? delay;
         const now = performance.now();
