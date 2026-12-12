@@ -20,9 +20,9 @@
 //! sent with `Cache-Control: no-cache`, so a browser revalidates them on every load and never runs
 //! an old core under a new page after an upgrade; what the build names by content hash under
 //! `assets/`, and the icons and manifest, keep heuristic caching. The image that covers an
-//! unfocused page ([`UNFOCUSED_IMAGE`]) is revalidated too, so a deployment's change of it shows. The entry page is also where a
-//! browser that arrived on the IPv6 loopback is moved to the IPv4 one
-//! ([`super::listen::ipv6_loopback_redirect`]).
+//! unfocused page ([`UNFOCUSED_IMAGE`]) is revalidated too, so a deployment's change of it shows.
+//! The entry page is also where a browser that arrived on the IPv6 loopback is moved to the IPv4
+//! one ([`super::listen::ipv6_loopback_redirect`]).
 //!
 //! What a deployment brands is served from its settings rather than from a copy of the client
 //! it would otherwise have to keep: the manifest is the client's own with the installed app's
