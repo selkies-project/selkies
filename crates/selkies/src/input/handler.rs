@@ -81,6 +81,8 @@ const LAUNCH_FAILURE_WINDOW: Duration = Duration::from_secs(15);
 pub struct InputConfig {
     /// Whether the session is the pixelflux Wayland compositor rather than an X server.
     pub is_wayland: bool,
+    /// Whether that compositor captures a host session (`Settings::wayland_host_display`).
+    pub host_capture: bool,
     /// The X display to inject on; None for `$DISPLAY`.
     pub x_display: Option<String>,
     pub enable_cursors: bool,
@@ -112,6 +114,7 @@ impl Default for InputConfig {
     fn default() -> Self {
         Self {
             is_wayland: false,
+            host_capture: false,
             x_display: None,
             enable_cursors: true,
             cursor_size: -1,
@@ -135,6 +138,7 @@ impl InputConfig {
         let s = crate::settings::settings();
         Self {
             is_wayland: s.wayland().on,
+            host_capture: !s.wayland_host_display().trim().is_empty(),
             x_display: None,
             enable_cursors: s.enable_cursors().on,
             cursor_size: s.cursor_size(),
@@ -192,6 +196,9 @@ pub(crate) struct State {
     pub pointer: PointerTracker,
     /// The highest pointer message number each connection has sent.
     pub pointer_seq: HashMap<ConnId, u64>,
+    /// Each connection that sent a pen sample, and whether its pen is in range: the pen's tools
+    /// on the seat's tablet go when the connection does.
+    pub pens: HashMap<ConnId, bool>,
     pub pointer_echoes: HashMap<ConnId, PointerEcho>,
     /// The last caret message the pages were told, `caret,none` among them, for a page that
     /// joins after (`current_caret`).
@@ -256,6 +263,7 @@ impl State {
             keyboard_busy: false,
             pointer: PointerTracker::new(),
             pointer_seq: HashMap::new(),
+            pens: HashMap::new(),
             pointer_echoes: HashMap::new(),
             caret: None,
             pointer_echo_at: None,
@@ -950,6 +958,13 @@ impl Dispatcher {
     /// notches.
     pub fn finger_scroll_available(&self) -> bool {
         self.cfg.is_wayland && self.seat.is_some()
+    }
+
+    /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
+    /// has a tablet, other than a host session's, which none of its injection paths gives one.
+    /// The display config tells the page (`pen`); elsewhere a pen is the mouse.
+    pub fn pen_available(&self) -> bool {
+        self.finger_scroll_available() && !self.cfg.host_capture
     }
 
     /// A touchpad's scroll on the Wayland seat, or its end with None, behind any key still
@@ -2030,12 +2045,13 @@ impl Dispatcher {
         }
     }
 
-    /// Release every pointer button still held server-side: a client that dies mid-drag never
-    /// sends the mask with the button cleared, so the desktop would keep the drag alive until
-    /// some future client happens to diff the bit away. The releases ride the normal mask-diff
-    /// loop, so X11 and Wayland both heal; the zero-delta relative move leaves the pointer where
-    /// it is and injects no motion.
+    /// Release every pointer button still held server-side, and take a pen out of the tablet's
+    /// range: a client that dies mid-drag never sends the mask with the button cleared, so the
+    /// desktop would keep the drag alive until some future client happens to diff the bit away.
+    /// The releases ride the normal mask-diff loop, so X11 and Wayland both heal; the zero-delta
+    /// relative move leaves the pointer where it is and injects no motion.
     pub async fn release_mouse_buttons(self: &Arc<Self>) {
+        self.release_pen(None);
         if self.state.lock().pointer.button_mask == 0 {
             return;
         }

@@ -1381,6 +1381,9 @@ impl WaylandSeat for Compositor {
     fn type_keysyms_wayland(&self, _display: String, _keysyms: Vec<u32>) -> Result<(), Error> {
         Ok(())
     }
+    fn inject_pen(&self, _sample: pixelflux::PenSample) -> Result<(), Error> {
+        Ok(())
+    }
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error> {
         self.number(false, x, y)
     }
@@ -1670,6 +1673,148 @@ async fn pointer_echo_x11() {
         "a point outside every display is placed on the nearest, clamped into it"
     );
     h.release_conn(1);
+}
+
+/// A pen's sample: on the Wayland seat's tablet, its values held to their ranges, out of range
+/// when its connection leaves; on X11 the mouse a pen was before.
+#[tokio::test]
+async fn pen() {
+    let seat = Arc::new(FakeSeat::new(""));
+    let (h, _) = wayland(seat.clone(), false);
+    let pens = |s: &FakeSeat| std::mem::take(&mut *s.pens.lock().unwrap());
+    assert!(
+        h.pen_available(),
+        "a Wayland session takes a pen's pressure and tilt"
+    );
+    send(&h, &["pn,100,50,0.5,30,-20,370,3,1"], A).await;
+    assert_eq!(
+        pens(&seat),
+        [pixelflux::PenSample {
+            x: 100.0,
+            y: 50.0,
+            pressure: 0.5,
+            tilt: (30.0, -20.0),
+            twist: 10.0,
+            contact: true,
+            eraser: true,
+            barrel: 1,
+            out: false,
+            pen: 1,
+            gone: false,
+        }],
+        "the eraser's sample, its twist turned into 0 to 359"
+    );
+    send(
+        &h,
+        &[
+            "pn,1,1,7,-100,100,-90,1,6",
+            "pn,1,1,nan,inf,x,0,0,0",
+            "pn,1",
+            "pn,x,1",
+        ],
+        A,
+    )
+    .await;
+    let held = pens(&seat);
+    assert_eq!(
+        held.len(),
+        2,
+        "a sample without a position is dropped: {held:?}"
+    );
+    assert_eq!(
+        (
+            held[0].pressure,
+            held[0].tilt,
+            held[0].twist,
+            held[0].barrel
+        ),
+        (1.0, (-90.0, 90.0), 270.0, 2),
+        "values past their range are held to it"
+    );
+    assert_eq!(
+        (held[1].pressure, held[1].tilt),
+        (0.0, (0.0, 0.0)),
+        "values that are not finite numbers read as rest"
+    );
+    send(
+        &h,
+        &[
+            "pn,5,5,0.5,0,0,0,1,0,10",
+            "pn,6,6,0.5,0,0,0,1,0,9",
+            "pn,7,7,0.5,0,0,0,1,0,11",
+        ],
+        A,
+    )
+    .await;
+    assert!(
+        pens(&seat).iter().map(|s| s.x).eq([5.0, 7.0]),
+        "a sample a later one overtook is dropped"
+    );
+    send(&h, &["m,100,100,0,0"], A).await;
+    seat.moves.lock().unwrap().clear();
+    send(&h, &["pn,300,300,0.5,0,0,0,0,0", "m,100,100,0,0"], A).await;
+    assert!(
+        seat.moves
+            .lock()
+            .unwrap()
+            .contains(&("absolute", 100.0, 100.0)),
+        "the mouse returns to its position after a pen sample, which may have moved the pointer"
+    );
+    pens(&seat);
+    h.release_conn(2);
+    assert!(
+        pens(&seat).is_empty(),
+        "another connection's leaving leaves the pen"
+    );
+    send(
+        &h,
+        &["pn,5,5,0.5,0,0,0,1,0", "pn,5,5,0.5,0,0,0,1,0"],
+        Some(2),
+    )
+    .await;
+    assert!(
+        pens(&seat).iter().map(|s| s.pen).eq([2, 2]),
+        "another connection's pen is a pen of its own"
+    );
+    h.release_mouse_buttons().await;
+    let mut released: Vec<_> = pens(&seat).iter().map(|s| (s.pen, s.out, s.gone)).collect();
+    released.sort_unstable();
+    assert_eq!(
+        released,
+        [(1, true, false), (2, true, false)],
+        "releasing held input takes every pen out of range"
+    );
+    h.release_mouse_buttons().await;
+    assert!(pens(&seat).is_empty(), "and a pen out of range stays so");
+    h.release_conn(A.unwrap());
+    assert!(
+        pens(&seat)
+            .iter()
+            .map(|s| (s.pen, s.out, s.gone))
+            .eq([(1, true, true)]),
+        "a pen's connection leaving takes it out of range for good"
+    );
+
+    let cfg = InputConfig {
+        is_wayland: true,
+        host_capture: true,
+        ..Default::default()
+    };
+    let (host, _) = dispatcher(cfg, Some(seat.clone()));
+    assert!(
+        !host.pen_available(),
+        "a host session has no tablet to give a pen"
+    );
+
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, _) = x11(link.clone());
+    assert!(!h.pen_available(), "X11 has no tablet to give a pen");
+    send(&h, &["pn,10,20,0.5,0,0,0,1,0", "pn,12,20,0.5,0,0,0,0,0"], A).await;
+    assert_eq!(
+        link.recorded.lock().unwrap().buttons,
+        [(1, true), (1, false)],
+        "the pen's contact is the left button there"
+    );
 }
 
 /// A touchpad's scroll as a finger's.

@@ -1119,6 +1119,11 @@ pub struct AppState {
     pub dmabuf_global: Option<DmabufGlobal>,
     pub ext_data_control_state: ExtDataControlState,
     pub cursor_shape_state: CursorShapeManagerState,
+    pub tablet_manager_state: smithay::wayland::tablet_manager::TabletManagerState,
+    /// The tablet browsers' pens reach the seat by, made on the first pen's sample.
+    pub tablet: Option<smithay::input::tablet::Tablet>,
+    /// Each pen's tools and state, by its id.
+    pub pens: std::collections::HashMap<u64, PenState>,
     pub image_capture_source_state: ImageCaptureSourceState,
     pub output_capture_source_state: OutputCaptureSourceState,
     pub image_copy_capture_state: ImageCopyCaptureState,
@@ -3180,10 +3185,50 @@ impl DataControlHandler for AppState {
         &mut self.data_control_state
     }
 }
-/// No graphics tablets exist here (input is injected); the default no-op tool-image
-/// callback is all cursor-shape's tablet half needs, and a tool would focus plain surfaces.
+/// The tablet a browser's pen reaches the seat by; the default no-op tool-image callback leaves
+/// the pen's cursor to the client's surface and the stream's own cursor.
 impl smithay::input::tablet::TabletSeatHandler for AppState {
     type ToolFocus = WlSurface;
+}
+
+/// One browser's pen: its pen and eraser tools, and where its last sample left them.
+pub struct PenState {
+    pub tablet: smithay::input::tablet::Tablet,
+    tools: [smithay::input::tablet::tool::TabletToolHandle<AppState>; 2],
+    /// The end in proximity, true for the eraser.
+    pub near: Option<bool>,
+    pub contact: bool,
+    pub barrel: u8,
+    /// The surface under the pen belongs to a client that bound no tablet: the pen drives the
+    /// pointer until its stroke ends.
+    pub as_pointer: bool,
+}
+
+impl PenState {
+    pub fn new(
+        tablet: smithay::input::tablet::Tablet,
+        tip: smithay::input::tablet::tool::TabletToolHandle<AppState>,
+        eraser: smithay::input::tablet::tool::TabletToolHandle<AppState>,
+    ) -> Self {
+        Self {
+            tablet,
+            tools: [tip, eraser],
+            near: None,
+            contact: false,
+            barrel: 0,
+            as_pointer: false,
+        }
+    }
+
+    /// The tool of the end in range.
+    pub fn tool(&self, eraser: bool) -> smithay::input::tablet::tool::TabletToolHandle<AppState> {
+        self.tools[usize::from(eraser)].clone()
+    }
+
+    /// Out of range: nothing touches or is pressed.
+    pub fn rest(&mut self) {
+        (self.near, self.contact, self.barrel, self.as_pointer) = (None, false, 0, false);
+    }
 }
 
 /// ext-data-control: the standardized successor of wlr-data-control. Both globals

@@ -1912,6 +1912,7 @@ export class Input {
     _echoDeltas!: EchoDelta[];
     _echoComposited!: boolean;
     fingerScroll!: boolean;
+    pen!: boolean;
     _fingerScrollTimer!: ReturnType<typeof setTimeout> | null;
     _fingerScrollAt!: number;
     _echoTimer!: ReturnType<typeof setTimeout> | null;
@@ -1938,7 +1939,7 @@ export class Input {
     _relCarryX!: number;
     _relCarryY!: number;
     _pointerScaleFrame!: { x: number; y: number; } | null;
-    _pendingMove!: { mtype: string; x: number; y: number; buttonMask: number; } | null;
+    _pendingMove!: { mtype: string; x: number; y: number; buttonMask: number; pen?: string } | null;
     _moveFlushScheduled!: boolean;
     _lastMotionSend!: number;
     _rawMotionSeen!: boolean;
@@ -2077,6 +2078,7 @@ export class Input {
         this._echoComposited = false;
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
         this.fingerScroll = false;
+        this.pen = false;
         this._fingerScrollTimer = null;
         /** When the stroke under way sent its last travel (`_fingerEndMs`). */
         this._fingerScrollAt = 0;
@@ -3966,11 +3968,14 @@ export class Input {
         }
         const outX = (mtype === "m2") ? relX : this.x;
         const outY = (mtype === "m2") ? relY : this.y;
+        const pen = this._penFields(event);
         if (event.type === 'mousemove' || event.type === 'pointermove' || raw) {
-            this._queueCoalescedMouseMove(mtype, outX, outY, this.buttonMask);
+            this._queueCoalescedMouseMove(pen === null ? mtype : "pn", outX, outY, this.buttonMask, pen ?? undefined);
         } else {
             this._flushCoalescedMouseMove();
-            if (mtype === "m2") {
+            if (pen !== null) {
+                this._sendPointer([ "pn", outX, outY, pen ], false);
+            } else if (mtype === "m2") {
                 const moved = this._relativeToServer(outX, outY);
                 this._sendPointer([ "m2", moved[0], moved[1], this.buttonMask, 0 ], false);
             } else {
@@ -3991,8 +3996,9 @@ export class Input {
      * @param x CSS-pixel delta under lock, else the mapped position.
      * @param y
      * @param buttonMask
+     * @param pen A pen's fields (`_penFields`), whose `pn` motion replaces the one held as `m` does.
      */
-    _queueCoalescedMouseMove(mtype: 'm' | 'm2', x: number, y: number, buttonMask: number): void {
+    _queueCoalescedMouseMove(mtype: 'm' | 'm2' | 'pn', x: number, y: number, buttonMask: number, pen?: string): void {
         if (mtype === "m2") {
             if (this._pendingMove && this._pendingMove.mtype === "m2") {
                 this._pendingMove.x += x;
@@ -4003,10 +4009,10 @@ export class Input {
                 this._pendingMove = { mtype: "m2", x: x, y: y, buttonMask: buttonMask };
             }
         } else {
-            if (this._pendingMove && this._pendingMove.mtype !== "m") {
+            if (this._pendingMove && this._pendingMove.mtype !== mtype) {
                 this._flushCoalescedMouseMove();
             }
-            this._pendingMove = { mtype: "m", x: x, y: y, buttonMask: buttonMask };
+            this._pendingMove = { mtype, x, y, buttonMask, pen };
         }
         if (this._moveFlushScheduled) return;
         const wait = MOTION_SEND_INTERVAL_MS - (performance.now() - (this._lastMotionSend || 0));
@@ -4038,7 +4044,7 @@ export class Input {
             if (moved[0] === 0 && moved[1] === 0) return;
             this._sendPointer([ m.mtype, moved[0], moved[1], m.buttonMask, 0 ], true);
         } else {
-            this._sendPointer([ m.mtype, m.x, m.y, m.buttonMask, 0 ], true);
+            this._sendPointer([ m.mtype, m.x, m.y, m.pen ?? `${m.buttonMask},0` ], true);
         }
         this._lastMotionSend = performance.now();
     }
@@ -6096,6 +6102,45 @@ export class Input {
     }
 
     /**
+     * Sets whether the session takes a pen as a pen: the display config's
+     * `pen`, a Wayland session's, whose seat has a tablet. There a pen's
+     * events go out as `pn` with its pressure, tilt, twist and eraser
+     * (`_penFields`); elsewhere, and under pointer lock, a pen stays the mouse.
+     * @param enabled
+     */
+    setPen(enabled: boolean): void {
+        this.pen = !!enabled;
+    }
+
+    /**
+     * The fields a pen's event adds to its position on the wire: pressure
+     * (0 to 1), tilt and twist in degrees, flags (1 contact, 2 eraser, 4 out
+     * of range) and the barrel button; null where the session or the event
+     * is not a pen's (`setPen`). The eraser is the end whose contact reports
+     * as the eraser button (bit 5).
+     * @param event
+     * @param out The pen left the stream's range.
+     * @returns
+     */
+    _penFields(event: ButtonMotionEvent, out: boolean = false): string | null {
+        if (!this.pen || !('pointerType' in event) || event.pointerType !== 'pen' || this._isStreamLocked()) {
+            return null;
+        }
+        const eraser = (event.buttons & 32) !== 0 || event.button === 5;
+        const flags = (event.buttons & 33 ? 1 : 0) | (eraser ? 2 : 0) | (out ? 4 : 0);
+        return [Math.round(event.pressure * 1e4) / 1e4, event.tiltX || 0, event.tiltY || 0,
+                event.twist || 0, flags, event.buttons & 2 ? 1 : 0].join(',');
+    }
+
+    /** A pen leaving the stream is out of the tablet's range. */
+    _handlePointerLeave(event: PointerEvent): void {
+        const pen = this._penFields(event, true);
+        if (pen === null) return;
+        this._flushCoalescedMouseMove();
+        this._sendPointer([ "pn", this.x, this.y, pen ], false);
+    }
+
+    /**
      * Sends a touchpad's scroll as the finger's travel in stream pixels,
      * `sf,<dx>,<dy>`, at Blink's pixels per axis unit (`_fingerAxisScale`),
      * and `sfe` once no wheel event has come for `FINGER_SCROLL_END_MS`, the
@@ -6669,7 +6714,8 @@ export class Input {
         this.listeners_context.push(addListener(this.element, 'pointerdown', this._handlePointerDown, this));
         this.listeners_context.push(addListener(this.element, 'pointermove', this._handlePointerMove, this));
         this.listeners_context.push(addListener(this.element, 'pointerup', this._handlePointerUp, this));
-        this.listeners_context.push(addListener(this.element, 'pointercancel', this._handlePointerUp, this)); 
+        this.listeners_context.push(addListener(this.element, 'pointercancel', this._handlePointerUp, this));
+        this.listeners_context.push(addListener(this.element, 'pointerleave', this._handlePointerLeave, this));
 
         if ('ontouchstart' in window) {
             this.listeners_context.push(addListener(this.element, 'touchstart', this._handleTouchEvent, this, false));

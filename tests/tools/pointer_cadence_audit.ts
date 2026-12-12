@@ -109,7 +109,7 @@ function makeInput(): { input: Input; sent: Sent } {
     return { input, sent };
 }
 
-const motion = (sent: Sent): Sent => sent.filter(([, m]) => m.startsWith('m,') || m.startsWith('m2,'));
+const motion = (sent: Sent): Sent => sent.filter(([, m]) => /^(m|m2|pn),/.test(m));
 /** The x of every motion message, in order. */
 const positions = (sent: Sent): string => motion(sent).map(([, m]) => m.split(',')[1]).join(',');
 const move = (type: string, x: number, extra: StandIn<PointerEvent> = {}): PointerEvent => standIn<PointerEvent>({
@@ -249,7 +249,8 @@ function penStroke(input: Input, sent: Sent): { perSecond: number; err: number; 
         const x = 640 + i * 0.4 + 15 * Math.cos(a);
         const y = 360 + 15 * Math.sin(a);
         return move('pointermove', x, { clientY: y, screenY: y, pointerType: 'pen', buttons: 1,
-                                        timeStamp: t0 + i * 4.1667 });
+                                        timeStamp: t0 + i * 4.1667, pressure: 0.25 + i / 256, tiltX: 20,
+                                        tiltY: -10, twist: 90 });
     };
     input.buttonMask = 1;
     const truth = [];
@@ -261,8 +262,8 @@ function penStroke(input: Input, sent: Sent): { perSecond: number; err: number; 
         const ev = samples[3];
         ev.getCoalescedEvents = () => samples;
         input._handlePointerMove(ev);
-        const last = motion(sent).at(-1);
-        if (last && last[1].startsWith(`m,${Math.round(ev.clientX)},${Math.round(ev.clientY)},`)) newestAtOnce++;
+        const last = motion(sent).at(-1)?.[1].split(',');
+        if (last && last[1] === String(Math.round(ev.clientX)) && last[2] === String(Math.round(ev.clientY))) newestAtOnce++;
     }
     advance(50);
     const pts = motion(sent).map(([, m]) => m.split(',').slice(1, 3).map(Number));
@@ -290,6 +291,47 @@ function penStroke(input: Input, sent: Sent): { perSecond: number; err: number; 
     check('and draws the line the pen drew, within a pixel', got.err < 1, `strays ${got.err.toFixed(2)} px`);
     check('and each event\'s own position leaves as the event is handled', got.newestAtOnce === 30,
           `${got.newestAtOnce} of 30 events`);
+    check('a session without pens gets the stroke as the mouse', motion(sent).every(([, m]) => m.startsWith('m,')),
+          motion(sent).slice(0, 2));
+}
+
+// --- a pen on a session that takes pens -------------------------------------
+{
+    const { input, sent } = makeInput();
+    input.setPen(true);
+    advance(100);
+    const got = penStroke(input, sent);
+    const pens = motion(sent).map(([, m]) => m.split(','));
+    check('the same stroke goes out as pen samples, as many and as close',
+          pens.every((f) => f[0] === 'pn') && got.perSecond >= 230 && got.err < 1 && got.newestAtOnce === 30,
+          `${got.perSecond}/s, strays ${got.err.toFixed(2)} px, ${got.newestAtOnce} of 30 at once`);
+    const pressures = pens.map((f) => Number(f[3]));
+    check('each sample carries its own pressure, and the tilt and twist, in contact',
+          pressures.every((p, i) => i === 0 || p > pressures[i - 1]) &&
+          pens.every((f) => f.slice(4, 9).join() === '20,-10,90,1,0'),
+          pens.slice(0, 2).map((f) => f.join()));
+
+    sent.length = 0;
+    const at = (type: string, extra: StandIn<PointerEvent>): void => {
+        advance(20);
+        const event = move(type, 500, { pointerType: 'pen', pressure: 0, preventDefault() {}, ...extra });
+        if (type === 'pointerleave') input._handlePointerLeave(event);
+        else if (type === 'pointerdown') input._handlePointerDown(event);
+        else if (type === 'pointerup') input._handlePointerUp(event);
+        else input._handlePointerMove(event);
+    };
+    at('pointerup', { button: 0, buttons: 0 });
+    at('pointermove', { buttons: 0 });
+    at('pointerdown', { button: 5, buttons: 32, pressure: 0.5 });
+    at('pointermove', { buttons: 32, pressure: 0.5 });
+    at('pointerup', { button: 5, buttons: 0 });
+    at('pointerdown', { button: 0, buttons: 3, pressure: 0.5 });
+    at('pointerup', { button: 0, buttons: 0 });
+    at('pointerleave', { buttons: 0 });
+    advance(50);
+    const flags = motion(sent).map(([, m]) => m.split(',').slice(7, 9).join('/'));
+    check('the tip lifts, hovers, the eraser touches and lifts, the barrel rides a touch, the pen leaves',
+          flags.join(' ') === '0/0 0/0 3/0 3/0 2/0 1/1 0/0 4/0', flags.join(' '));
 }
 
 // --- a drag in a frame follows the frame's own coordinates ------------------

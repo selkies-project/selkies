@@ -555,6 +555,9 @@ impl Input for FakeInput {
     fn finger_scroll_available(&self) -> bool {
         false
     }
+    fn pen_available(&self) -> bool {
+        false
+    }
     async fn current_cursor(&self) -> Option<Json> {
         None
     }

@@ -724,6 +724,32 @@ pub type OutputDesc = (u32, i32, i32, i32, i32, f64, bool);
 /// has no output yet — a nested session's spare screens.
 pub type WindowDesc = (u32, String, String, u32, bool);
 
+/// One sample of a pen on the seat's tablet, in the terms of Pointer Events.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PenSample {
+    /// Physical union-layout coordinates, as `inject_mouse_move` takes them.
+    pub x: f64,
+    pub y: f64,
+    /// 0 to 1.
+    pub pressure: f64,
+    /// Degrees from the vertical toward +x and +y, -90 to 90.
+    pub tilt: (f64, f64),
+    /// Degrees clockwise about the pen's axis, 0 to 359.
+    pub twist: f64,
+    /// The tip, or the eraser's end, touches.
+    pub contact: bool,
+    /// The eraser end is the one in range.
+    pub eraser: bool,
+    /// Barrel buttons down: bit 0 the first, bit 1 the second.
+    pub barrel: u8,
+    /// The pen left the tablet's range; the rest of the sample means nothing.
+    pub out: bool,
+    /// Which pen: each has tools of its own.
+    pub pen: u64,
+    /// The pen sends no more samples, as its `out` one: its tools are removed.
+    pub gone: bool,
+}
+
 /// Control messages sent from the `Compositor` handle's methods to the compositor thread.
 ///
 /// Every interaction with a running capture crosses the thread boundary as one of these variants
@@ -932,6 +958,8 @@ pub enum ThreadCommand {
     /// The finger lifted: an axis stop, which a toolkit takes as the start of its kinetic
     /// scroll.
     PointerScrollEnd,
+    /// A pen's sample, for the seat's tablet.
+    Pen(PenSample),
     UpdateCursorConfig {
         render_on_framebuffer: bool,
     },
@@ -7268,6 +7296,8 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
     let data_control_state = DataControlState::new::<AppState, _>(&dh, None, |_| true);
     let ext_data_control_state = ExtDataControlState::new::<AppState, _>(&dh, None, |_| true);
     let cursor_shape_state = CursorShapeManagerState::new::<AppState>(&dh);
+    let tablet_manager_state =
+        smithay::wayland::tablet_manager::TabletManagerState::new::<AppState>(&dh);
     let _vk_global = dh.create_global::<AppState, ZwpVirtualKeyboardManagerV1, _>(1, ());
     let pointer_warp_state = PointerWarpManager::new::<AppState>(&dh);
     let relative_pointer_state = RelativePointerManagerState::new::<AppState>(&dh);
@@ -7302,6 +7332,9 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         dmabuf_global,
         ext_data_control_state,
         cursor_shape_state,
+        tablet_manager_state,
+        tablet: None,
+        pens: Default::default(),
         image_capture_source_state,
         output_capture_source_state,
         image_copy_capture_state,
@@ -7486,6 +7519,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     | ThreadCommand::PointerAxis { .. }
                     | ThreadCommand::PointerScroll { .. }
                     | ThreadCommand::PointerScrollEnd
+                    | ThreadCommand::Pen(_)
             );
             if matches!(
                 cmd,
@@ -7539,6 +7573,244 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         }
         if let Some(renderer) = state.gles_renderer.as_mut() {
             let _ = renderer.cleanup_texture_cache();
+        }
+    }
+
+    /// A pen's sample: the seat's tablet takes it on that pen's own pen or eraser tool, made on
+    /// its first sample, which come into and leave proximity as a physical tool would, so a
+    /// toolkit sees a tablet device with its pressure, tilt and twist (Xwayland turns it into
+    /// XInput tablet devices). A client that bound no tablet gets the pen as the pointer instead,
+    /// with the contact as the left button, and so does a nested host's seat, which has no
+    /// tablet; the choice holds for a whole stroke. A gone pen's tools are removed.
+    fn handle_pen(state: &mut AppState, s: PenSample) {
+        use smithay::backend::input::{
+            TabletToolCapabilities, TabletToolDescriptor, TabletToolType,
+        };
+        use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
+        let tablet_seat = state.seat.tablet_seat();
+        let dh = state.dh.clone();
+        let descriptor = |tool_type, end: u64| TabletToolDescriptor {
+            tool_type,
+            hardware_serial: (s.pen << 1) | end,
+            hardware_id_wacom: 0,
+            capabilities: TabletToolCapabilities::PRESSURE
+                | TabletToolCapabilities::TILT
+                | TabletToolCapabilities::ROTATION,
+        };
+        let mut pen = match state.pens.remove(&s.pen) {
+            Some(pen) => pen,
+            None if s.out => return,
+            None => {
+                let tablet = state
+                    .tablet
+                    .get_or_insert_with(|| {
+                        tablet_seat.add_wp_tablet(
+                            &dh,
+                            &TabletDescriptor {
+                                name: "Selkies pen".into(),
+                                usb_id: None,
+                                syspath: None,
+                            },
+                        )
+                    })
+                    .clone();
+                let tip = tablet_seat.add_wp_tool(state, &dh, &descriptor(TabletToolType::Pen, 0));
+                let eraser =
+                    tablet_seat.add_wp_tool(state, &dh, &descriptor(TabletToolType::Eraser, 1));
+                wayland::frontend::PenState::new(tablet, tip, eraser)
+            }
+        };
+        pen_sample(state, &mut pen, s);
+        if s.gone {
+            tablet_seat.remove_tool(&descriptor(TabletToolType::Pen, 0));
+            tablet_seat.remove_tool(&descriptor(TabletToolType::Eraser, 1));
+        } else {
+            state.pens.insert(s.pen, pen);
+        }
+    }
+
+    fn pen_sample(state: &mut AppState, pen: &mut wayland::frontend::PenState, s: PenSample) {
+        use smithay::backend::input::ButtonState;
+        use smithay::input::tablet::tool::{
+            AxisFrame as PenAxes, ButtonEvent as PenButton, DownEvent, MotionEvent as PenMotion,
+            ProximityInEvent, ProximityOutEvent, UpEvent,
+        };
+        use smithay::wayland::seat::WaylandFocus;
+        const BTN_LEFT: u32 = 0x110;
+        const BARREL: [(u8, u32); 2] = [(1, 0x14b), (2, 0x14c)];
+        let time = wayland_time();
+
+        // The pen leaves: out of range, or turned over to its other end.
+        if let Some(was_eraser) = pen.near.filter(|&e| s.out || e != s.eraser) {
+            let serial = next_serial();
+            if pen.as_pointer {
+                if pen.contact {
+                    handle_thread_command(
+                        state,
+                        ThreadCommand::PointerButton {
+                            btn: BTN_LEFT,
+                            state: 0,
+                        },
+                    );
+                }
+            } else {
+                let tool = pen.tool(was_eraser);
+                if pen.contact {
+                    tool.up(state, &UpEvent { serial, time });
+                }
+                for (bit, button) in BARREL {
+                    if pen.barrel & bit != 0 {
+                        tool.button(
+                            state,
+                            &PenButton {
+                                serial,
+                                button,
+                                state: ButtonState::Released,
+                                time,
+                            },
+                        );
+                    }
+                }
+                tool.proximity_out(state, &ProximityOutEvent { serial, time });
+                tool.frame(state, time);
+            }
+            pen.rest();
+        }
+        if s.out {
+            return;
+        }
+
+        let tool = pen.tool(s.eraser);
+        let p = state.layout_physical_to_logical(s.x, s.y);
+        let under = state.pointer_target_under(p);
+        let focus = under.as_ref().and_then(|(target, loc)| {
+            target
+                .wl_surface()
+                .map(|surface| (surface.into_owned(), *loc))
+        });
+        if !pen.contact {
+            pen.as_pointer = state.host.is_some()
+                || focus.as_ref().is_some_and(|(surface, _)| {
+                    smithay::reexports::wayland_server::Resource::client(surface)
+                        .is_none_or(|client| tool.client_tools(&client).next().is_none())
+                });
+        }
+        if pen.as_pointer {
+            pen.near = Some(s.eraser);
+            handle_thread_command(
+                state,
+                ThreadCommand::PointerMotion {
+                    x: s.x,
+                    y: s.y,
+                    motion: 0,
+                },
+            );
+            if s.contact != pen.contact {
+                handle_thread_command(
+                    state,
+                    ThreadCommand::PointerButton {
+                        btn: BTN_LEFT,
+                        state: u32::from(s.contact),
+                    },
+                );
+                pen.contact = s.contact;
+            }
+            return;
+        }
+
+        // The window policy takes the tip as it takes the left button.
+        let pressed = s.contact && !pen.contact;
+        if pressed || (pen.contact && !s.contact) {
+            let kind = crate::wm::PointerKind::Button {
+                button: BTN_LEFT,
+                pressed,
+            };
+            if wayland::wm::pointer(state, kind, p, wayland::wm::under_of(state, &under))
+                == crate::wm::Verdict::Consumed
+            {
+                pen.contact = s.contact;
+                return;
+            }
+        }
+        let serial = next_serial();
+        if pen.near.is_none() {
+            tool.proximity_in(
+                state,
+                focus,
+                pen.tablet.clone(),
+                &ProximityInEvent {
+                    location: p,
+                    axis: None,
+                    serial,
+                    time,
+                },
+            );
+            pen.near = Some(s.eraser);
+        } else {
+            tool.motion(
+                state,
+                focus,
+                &PenMotion {
+                    location: p,
+                    serial,
+                    time,
+                },
+            );
+        }
+        tool.axis(
+            state,
+            PenAxes::new()
+                .pressure(s.pressure)
+                .tilt(s.tilt.0, s.tilt.1)
+                .rotation(s.twist),
+        );
+        if pressed {
+            raise_and_focus(state, p, serial);
+        }
+        if s.contact != pen.contact {
+            if s.contact {
+                tool.down(state, &DownEvent { serial, time });
+            } else {
+                tool.up(state, &UpEvent { serial, time });
+            }
+            pen.contact = s.contact;
+        }
+        for (bit, button) in BARREL {
+            if (s.barrel ^ pen.barrel) & bit != 0 {
+                let pressed = if s.barrel & bit != 0 {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                };
+                tool.button(
+                    state,
+                    &PenButton {
+                        serial,
+                        button,
+                        state: pressed,
+                        time,
+                    },
+                );
+            }
+        }
+        pen.barrel = s.barrel;
+        tool.frame(state, time);
+    }
+
+    /// A press raises the window under `p` and gives it the keyboard, unless the window policy
+    /// runs the session's windows.
+    fn raise_and_focus(
+        state: &mut AppState,
+        p: Point<f64, Logical>,
+        serial: smithay::utils::Serial,
+    ) {
+        if !wayland::wm::active(state)
+            && let Some(window) = state.space.element_under(p).map(|(w, _)| w.clone())
+        {
+            state.space.raise_element(&window, true);
+            if let Some(keyboard) = state.seat.get_keyboard() {
+                keyboard.set_focus(state, Some(FocusTarget::Window(window)), serial);
+            }
         }
     }
 
@@ -8119,21 +8391,8 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     {
                         return;
                     }
-                    if button_state == smithay::backend::input::ButtonState::Pressed
-                        && !wayland::wm::active(state)
-                    {
-                        let target_window = state.space.element_under(pos).map(|(w, _)| w.clone());
-
-                        if let Some(window) = target_window {
-                            state.space.raise_element(&window, true);
-                            if let Some(keyboard) = state.seat.get_keyboard() {
-                                keyboard.set_focus(
-                                    state,
-                                    Some(FocusTarget::Window(window)),
-                                    serial,
-                                );
-                            }
-                        }
+                    if button_state == smithay::backend::input::ButtonState::Pressed {
+                        raise_and_focus(state, pos, serial);
                     }
                     let button = btn;
                     pointer.button(
@@ -8236,6 +8495,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     pointer.frame(state);
                 }
             }
+            ThreadCommand::Pen(sample) => handle_pen(state, sample),
             ThreadCommand::UpdateCursorConfig {
                 render_on_framebuffer,
             } => {
@@ -9204,6 +9464,12 @@ impl Compositor {
         self.send(ThreadCommand::PointerButton { btn, state })
             .map_err(|e| Error::Compositor(format!("Failed to inject button: {e}")))?;
         Ok(())
+    }
+
+    /// A pen's sample for the seat's tablet (`PenSample`).
+    pub fn inject_pen(&self, sample: PenSample) -> Result<(), Error> {
+        self.send(ThreadCommand::Pen(sample))
+            .map_err(|e| Error::Compositor(format!("Failed to inject the pen: {e}")))
     }
 
     pub fn inject_mouse_scroll(&self, x: f64, y: f64) -> Result<(), Error> {
@@ -10635,6 +10901,10 @@ impl ScreenCapture {
 
     pub fn inject_mouse_button(&self, btn: u32, state: u32) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.inject_mouse_button(btn, state))
+    }
+
+    pub fn inject_pen(&self, sample: PenSample) -> Result<(), Error> {
+        running_compositor().map_or(Ok(()), |be| be.inject_pen(sample))
     }
 
     pub fn inject_mouse_scroll(&self, x: f64, y: f64) -> Result<(), Error> {

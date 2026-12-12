@@ -56,6 +56,8 @@ pub trait WaylandSeat: Send + Sync {
     fn inject_finger_scroll(&self, dx: f64, dy: f64) -> Result<(), Error>;
     /// The finger's lift.
     fn inject_finger_scroll_end(&self) -> Result<(), Error>;
+    /// A pen's sample for the seat's tablet.
+    fn inject_pen(&self, sample: pixelflux::PenSample) -> Result<(), Error>;
     /// Where the pointer is, as `(x, y, scale, motion)`; None where the session cannot say.
     fn pointer_location(&self) -> Option<(f64, f64, f64, u64)>;
     /// The compositor the apps run under, for pixelflux's own injection paths.
@@ -108,6 +110,10 @@ impl WaylandSeat for ScreenCapture {
 
     fn inject_relative_mouse_move(&self, dx: f64, dy: f64) -> Result<Option<u64>, Error> {
         ScreenCapture::inject_relative_mouse_move(self, dx, dy)
+    }
+
+    fn inject_pen(&self, sample: pixelflux::PenSample) -> Result<(), Error> {
+        ScreenCapture::inject_pen(self, sample)
     }
 
     fn inject_mouse_button(&self, button: u32, state: u32) -> Result<(), Error> {

@@ -510,6 +510,10 @@ impl Input for DispatcherInput {
         self.0.finger_scroll_available()
     }
 
+    fn pen_available(&self) -> bool {
+        self.0.pen_available()
+    }
+
     async fn current_cursor(&self) -> Option<Json> {
         self.0
             .current_cursor()

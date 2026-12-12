@@ -695,6 +695,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let serverWayland = false;
 	/** Whether the session takes a touchpad's scroll as a finger's (the display config's `finger_scroll`). */
 	let serverFingerScroll = false;
+	/** Whether the session takes a pen's pressure, tilt and eraser (the display config's `pen`). */
+	let serverPen = false;
 	/** Stream pixels per CSS pixel this page requests and draws at (lib/stream-density.ts). */
 	function streamDensity(): number {
 		return streamDensityOf({ useCssScaling, localScale: scalingDPI / 96, manual: window.manualResolution,
@@ -3269,6 +3271,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			input = new Input(overlayInput, send, isSharedMode, playerInputTargetIndex, useCssScaling);
 			input.displayId = displayId;
 			input.setFingerScroll(serverFingerScroll);
+			input.setPen(serverPen);
 			input.sendMotion = (data: string): void => {
 				if (isSharedMode && isStrictViewer && !collabInputGranted) return;
 				webrtc!.sendMotionMessage(data);
@@ -3589,6 +3592,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				serverWayland = !!(config && config.wayland);
 				serverFingerScroll = !!(config && config.finger_scroll);
 				if (input && input.setFingerScroll) input.setFingerScroll(serverFingerScroll);
+				serverPen = !!(config && config.pen);
+				if (input) input.setPen(serverPen);
 				if (input && input.setDisplayLayouts) {
 					input.setDisplayLayouts(latestDisplayLayouts, displayId);
 				}

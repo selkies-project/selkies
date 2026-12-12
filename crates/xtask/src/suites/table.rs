@@ -469,6 +469,7 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     suite("e2e/cursor_scaling.spec.ts", "e2e", 300),
+    suite("e2e/pen.spec.ts", "e2e", 300),
     suite("e2e/locked_cursor_reconnect.spec.ts", "e2e", 120),
     suite("e2e/dpi_accuracy.spec.ts", "e2e", 900),
     Suite {

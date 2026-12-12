@@ -639,6 +639,7 @@ pub(crate) mod testing {
         pub typed: Mutex<Vec<Vec<u32>>>,
         pub scrolls: Mutex<Vec<(f64, f64)>>,
         pub finger: Mutex<Vec<Option<(f64, f64)>>>,
+        pub pens: Mutex<Vec<pixelflux::PenSample>>,
         pub moves: Mutex<Vec<(&'static str, f64, f64)>>,
         pub buttons: Mutex<Vec<(u32, u32)>>,
         pub typer_unavailable: Mutex<bool>,
@@ -800,6 +801,10 @@ pub(crate) mod testing {
 
         fn inject_finger_scroll_end(&self) -> Result<(), Error> {
             self.finger.lock().unwrap().push(None);
+            Ok(())
+        }
+        fn inject_pen(&self, sample: pixelflux::PenSample) -> Result<(), Error> {
+            self.pens.lock().unwrap().push(sample);
             Ok(())
         }
 

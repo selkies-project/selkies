@@ -779,6 +779,8 @@ let useCssScaling = false;
 let serverWayland = false;
 /** Whether the session takes a touchpad's scroll as a finger's (the display config's `finger_scroll`). */
 let serverFingerScroll = false;
+/** Whether the session takes a pen's pressure, tilt and eraser (the display config's `pen`). */
+let serverPen = false;
 /** Stream pixels per CSS pixel this page requests and draws at (lib/stream-density.ts). */
 function streamDensity(): number {
   return streamDensityOf({ useCssScaling, localScale: scalingDPI / 96, manual: window.manual_resolution,
@@ -5228,6 +5230,7 @@ const initializeInput = (): void => {
   inputInstance = new Input(overlayInput, sendInputFunction, isSharedMode, playerInputTargetIndex, useCssScaling, initialSlot);
   inputInstance.displayId = displayId;
   inputInstance.setFingerScroll(serverFingerScroll);
+  inputInstance.setPen(serverPen);
   inputInstance.motionBacklog = (): number => (websocket ? websocket.bufferedAmount : 0);
   inputInstance.setShortcutsEnabled(keyboardShortcuts);
 
@@ -9423,6 +9426,8 @@ class WorkerWebSocket {
                 if (window.webrtcInput && window.webrtcInput.setFingerScroll) {
                     window.webrtcInput.setFingerScroll(serverFingerScroll);
                 }
+                serverPen = !!payload.pen;
+                if (window.webrtcInput) window.webrtcInput.setPen(serverPen);
                 if (window.webrtcInput && window.webrtcInput.setDisplayLayouts) {
                     window.webrtcInput.setDisplayLayouts(latestDisplayLayouts, displayId);
                 }

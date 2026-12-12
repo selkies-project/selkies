@@ -116,11 +116,12 @@ export function isCursorData(value: unknown): value is CursorData {
  */
 export function isDisplayConfig(value: unknown): value is DisplayConfig {
 	if (!isRecord(value)) return false;
-	const { displays, layouts, wayland, finger_scroll } = value;
+	const { displays, layouts, wayland, finger_scroll, pen } = value;
 	return (displays === undefined || (Array.isArray(displays) && displays.every((d: unknown): boolean => typeof d === 'string')))
 		&& (layouts === undefined || layouts === null || isRecord(layouts))
 		&& (wayland === undefined || typeof wayland === 'boolean')
-		&& (finger_scroll === undefined || typeof finger_scroll === 'boolean');
+		&& (finger_scroll === undefined || typeof finger_scroll === 'boolean')
+		&& (pen === undefined || typeof pen === 'boolean');
 }
 
 /**
@@ -152,6 +153,8 @@ export interface DisplayConfig {
 	wayland?: boolean;
 	/** Whether the session takes a touchpad's scroll as a finger's. */
 	finger_scroll?: boolean;
+	/** Whether the session takes a pen's pressure, tilt and eraser. */
+	pen?: boolean;
 }
 
 /** A document the session printed. */

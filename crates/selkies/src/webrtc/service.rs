@@ -851,11 +851,12 @@ impl WebRtcService {
     }
 
     /// The `display_config_update` body: the roster, the backend and whether it takes a touchpad's
-    /// scroll as a finger's, and each laid-out display's rectangle, its client's reported scale, and
+    /// scroll as a finger's or a pen's pressure, tilt and eraser, and each laid-out display's rectangle, its client's reported scale, and
     /// the desktop box that client draws it in, so a page can map a cross-display drag into its
     /// neighbor's region.
     pub fn display_config_payload(&self) -> Json {
         let finger_scroll = self.input().is_some_and(|i| i.finger_scroll_available());
+        let pen = self.input().is_some_and(|i| i.pen_available());
         let st = self.st.lock();
         let mut displays = vec!["primary".to_string()];
         displays.extend(st.displays.keys().filter(|d| *d != "primary").cloned());
@@ -863,6 +864,7 @@ impl WebRtcService {
             "displays": displays,
             "wayland": self.wayland(),
             "finger_scroll": finger_scroll,
+            "pen": pen,
         });
         let mut layouts = Map::new();
         for (did, rect) in &st.layouts {

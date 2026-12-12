@@ -92,6 +92,10 @@ pub trait Input: Send + Sync {
     /// `DISPLAY_CONFIG_UPDATE`.
     fn finger_scroll_available(&self) -> bool;
 
+    /// Whether the backend takes a pen's pressure, tilt and eraser (`pn`), for
+    /// `DISPLAY_CONFIG_UPDATE`.
+    fn pen_available(&self) -> bool;
+
     /// The current cursor payload where the X11 cursor seed knows one.
     async fn current_cursor(&self) -> Option<Json>;
 

@@ -45,6 +45,10 @@ The page draws the pointer in trackpad mode itself, where the session reports it
 
 Beside the soft `Ctrl`, `Alt`, `Win`, `Tab`, and `Esc` keys, **More keys** opens a palette with what a phone's keyboard lacks: the function keys, the arrows, Home, End, Page Up and Page Down, Insert and Delete, and the chords `Alt+Tab`, `Alt+F4`, `Ctrl+Alt+Del`, and `Ctrl+Shift+Esc`. A chord written into its field as modifiers and a key joined by `+`, like `Ctrl+Shift+T`, is added to the palette and kept by the browser. A key or chord pressed while a soft modifier is held goes out with that modifier too.
 
+## Pen
+
+On a Wayland session a pen, such as a Surface Pen or an Apple Pencil, reaches the session as a graphics tablet: drawing applications get its pressure, tilt and twist, and its eraser end as an eraser, both natively and as X11 applications through Xwayland. Each browser's pen is a tool of its own, and an application that takes no tablet gets the pen as the mouse. On X11 sessions and captures of another compositor, a pen is the mouse, its tip the left button.
+
 ## Clipboard
 
 Clipboard synchronization works in both directions and is supported across Chromium, Firefox, and Safari (a valid HTTPS context, or `localhost`, is still required by browsers).

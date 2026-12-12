@@ -258,6 +258,12 @@ async function wirePos(page: Page): Promise<Pt> {
     return [(layout?.ownX ?? 0) + parseInt(parts[1], 10), (layout?.ownY ?? 0) + parseInt(parts[2], 10)];
 }
 
+/** The flags of the page's last pen sample: 1 contact, 2 eraser, 4 out of range. */
+async function wirePenFlags(page: Page): Promise<number> {
+    const got = await within(page.evaluate("(window.__wireSent || []).filter(d => d.startsWith && d.startsWith('pn,')).at(-1) || ''"));
+    return parseInt(String(got).split(',')[7] ?? 'NaN', 10);
+}
+
 /** The button mask the page's last pointer message carried. */
 async function wireMask(page: Page): Promise<number> {
     return parseInt(((await motions(page)).at(-1) ?? 'm,0,0,0,0').split(',')[3], 10);
@@ -343,43 +349,35 @@ async function pen(page: Page, kind: string, button: number, buttons: number, cx
 }
 
 /**
- * A stylus drives the same one pointer, and its contact can end unsaid.
- * Contact reaches the mouse path, but the browser can end it with a cancel
+ * A stylus's contact can end unsaid: the browser can end it with a cancel
  * carrying button -1 and nothing held, or simply stop reporting the tip on
- * the next move. Either way what the event says is held is what is left, and
- * the eraser presses as the tip does, since neither X nor wl_pointer has a
- * button for it.
+ * the next move. Either way what the event says is held is what is left. On
+ * X11 the stylus drives the one pointer and the eraser presses as the tip
+ * does, since X has no button for it; on Wayland it is the seat's tablet,
+ * read by the flags of the page's last pen sample (1 contact, 2 eraser).
  */
 async function penContact(res: Checks, mode: string, page: Page, d: Drag): Promise<void> {
+    const state = async (): Promise<number[]> => (d.wayland ? [await wirePenFlags(page)] : d.held(page));
+    const touching = (held: number[]): boolean => (d.wayland ? (held[0] & 1) !== 0 : same(held, [1]));
+    const released = (held: number[]): boolean => (d.wayland ? (held[0] & 1) === 0 : held.length === 0);
     await pen(page, 'pointerdown', 0, 1, 700, 400);
-    let held = await d.held(page);
-    res.check(`[${mode}] pen contact presses`, same(held, [1]), held);
+    let held = await state();
+    res.check(`[${mode}] pen contact presses`, touching(held), held);
     await pen(page, 'pointermove', -1, 0, 720, 400);
-    held = await d.held(page);
-    res.check(`[${mode}] contact the page never saw end is not still held`, held.length === 0, held);
+    held = await state();
+    res.check(`[${mode}] contact the page never saw end is not still held`, released(held), held);
     await pen(page, 'pointerdown', 0, 1, 700, 400);
     await pen(page, 'pointercancel', -1, 0, 700, 400);
-    held = await d.held(page);
-    res.check(`[${mode}] a cancel releases with no pointerup to follow`, held.length === 0, held);
+    held = await state();
+    res.check(`[${mode}] a cancel releases with no pointerup to follow`, released(held), held);
 
     await pen(page, 'pointerdown', 5, 32, 700, 400);
-    if (d.wayland) {
-        // Only the fold onto the primary button makes the eraser press, and
-        // it happens where the pointer is injected; the wire carries the bit.
-        const mask = await wireMask(page);
-        res.check(`[${mode}] the eraser reaches the server on its own bit`, mask === 32, mask);
-    } else {
-        held = await d.held(page);
-        res.check(`[${mode}] the eraser presses like the tip`, same(held, [1]), held);
-    }
+    held = await state();
+    res.check(`[${mode}] the eraser touches as the tip does, on the eraser where there is one`,
+        d.wayland ? held[0] === 3 : same(held, [1]), held);
     await pen(page, 'pointerup', 5, 0, 700, 400);
-    if (d.wayland) {
-        const mask = await wireMask(page);
-        res.check(`[${mode}] the eraser lifts`, mask === 0, mask);
-    } else {
-        held = await d.held(page);
-        res.check(`[${mode}] the eraser lifts`, held.length === 0, held);
-    }
+    held = await state();
+    res.check(`[${mode}] the eraser lifts`, released(held), held);
 }
 
 /**

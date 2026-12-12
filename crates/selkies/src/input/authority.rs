@@ -88,6 +88,7 @@ pub const VERBS: &[Verb] = &[
     noise("kr"),
     drives("m", Need::Collaborator),
     drives("m2", Need::Collaborator),
+    drives("pn", Need::Collaborator),
     drives("sf", Need::Collaborator),
     drives("sfe", Need::Collaborator),
     drives("co", Need::Collaborator),
@@ -423,6 +424,7 @@ mod tests {
                 "ku",
                 "m",
                 "m2",
+                "pn",
                 "sf",
                 "sfe"
             ]

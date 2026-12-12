@@ -34,6 +34,8 @@ use super::keysyms::{
     KEYSYM_ALT_L, KEYSYM_LEFT_ARROW, KEYSYM_RIGHT_ARROW, is_modifier, is_printable,
     printable_codepoint,
 };
+use pixelflux::PenSample;
+
 use super::pointer::{
     MOUSE_MASK_BIT_ERASER, MOUSE_MASK_BIT_PRIMARY, MOUSE_MASK_SCROLL_BITS, PointerEcho, display_at,
     echo_message, g_rounded, one_decimal,
@@ -371,6 +373,43 @@ impl Dispatcher {
                     self.pointer_moved(conn, seq, dx, dy);
                 }
             }
+            "pn" => {
+                // A pen's sample: its stream position, pressure (0 to 1), tilt and twist in
+                // degrees, flags (1 contact, 2 eraser, 4 out of range), barrel buttons and the
+                // pointer messages' number, which drops a sample overtaken on an unordered channel.
+                let (Ok(x), Ok(y)) = (int(1), int(2)) else {
+                    return Ok(());
+                };
+                if let Some(number) = toks.get(9).and_then(|t| t.trim().parse::<u64>().ok()) {
+                    let mut st = self.state.lock();
+                    let last = st.pointer_seq.entry(conn.unwrap_or_default()).or_default();
+                    if number <= *last {
+                        return Ok(());
+                    }
+                    *last = number;
+                }
+                let num = |i: usize| {
+                    toks.get(i)
+                        .and_then(|t| t.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                };
+                let flags = int(7).unwrap_or(0);
+                let sample = PenSample {
+                    pressure: num(3).clamp(0.0, 1.0),
+                    tilt: (num(4).clamp(-90.0, 90.0), num(5).clamp(-90.0, 90.0)),
+                    twist: num(6).rem_euclid(360.0),
+                    contact: flags & 1 != 0,
+                    eraser: flags & 2 != 0,
+                    out: flags & 4 != 0,
+                    barrel: u8::try_from(int(8).unwrap_or(0) & 3).unwrap_or(0),
+                    pen: conn.unwrap_or_default(),
+                    ..PenSample::default()
+                };
+                self.state.lock().pens.insert(sample.pen, !sample.out);
+                self.send_pen(saturate_i32(x), saturate_i32(y), sample, &display)
+                    .await;
+            }
             "sf" | "sfe" => {
                 // A touchpad's scroll in stream pixels and the finger's lift, sent only where
                 // `finger_scroll_available`.
@@ -561,11 +600,13 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Disassociate every gamepad slot this transport connection associated, and forget its
-    /// pointer message count and echo: the ungraceful path, since a tab that dies mid-press
-    /// never sends `js,d`, and only the transport knows the connection is gone.
+    /// Disassociate every gamepad slot this transport connection associated, forget its pointer
+    /// message count and echo, and take its pen out of the tablet's range: the ungraceful path,
+    /// since a tab that dies mid-press never sends `js,d`, and only the transport knows the
+    /// connection is gone.
     pub fn release_conn(&self, conn: ConnId) {
         self.state.lock().pointer_seq.remove(&conn);
+        self.release_pen(Some(conn));
         self.drop_pointer_echo(conn);
         self.gamepads.release_conn(conn);
     }
@@ -574,6 +615,69 @@ impl Dispatcher {
     /// takes a slot from a connection leaves its page no way to.
     pub fn release_gamepad_slots_for_conn(&self, conn: ConnId, slots: &[u8]) {
         self.gamepads.release_slots(conn, slots);
+    }
+
+    /// Take pens on the seat's tablet out of range: `conn`'s, whose tools go with it, or every
+    /// pen in range when None.
+    pub(crate) fn release_pen(&self, conn: Option<ConnId>) {
+        let pens: Vec<(ConnId, bool)> = {
+            let mut st = self.state.lock();
+            match conn {
+                Some(conn) => st
+                    .pens
+                    .remove(&conn)
+                    .map(|_| (conn, true))
+                    .into_iter()
+                    .collect(),
+                None => st
+                    .pens
+                    .iter_mut()
+                    .filter(|(_, near)| **near)
+                    .map(|(&pen, near)| {
+                        *near = false;
+                        (pen, false)
+                    })
+                    .collect(),
+            }
+        };
+        let Some(seat) = self.seat.as_ref() else {
+            return;
+        };
+        for (pen, gone) in pens {
+            let _ = seat.inject_pen(PenSample {
+                out: true,
+                pen,
+                gone,
+                ..PenSample::default()
+            });
+        }
+    }
+
+    /// A pen's sample on the Wayland seat's tablet (`pen_available`); elsewhere the mouse it
+    /// reached the session as before, its contact the left button.
+    pub(crate) async fn send_pen(
+        self: &Arc<Self>,
+        x: i32,
+        y: i32,
+        mut sample: PenSample,
+        display_id: &str,
+    ) {
+        let Some(seat) = self.seat.clone().filter(|_| self.pen_available()) else {
+            if !sample.out {
+                let mask = u32::from(sample.contact) * MOUSE_MASK_BIT_PRIMARY;
+                self.send_mouse(x, y, mask, 0, false, display_id).await;
+            }
+            return;
+        };
+        let Some((x, y)) =
+            super::pointer::layout_point(x, y, display_id, &self.host.display_layouts())
+        else {
+            return;
+        };
+        (sample.x, sample.y) = (f64::from(x), f64::from(y));
+        if let Err(e) = seat.inject_pen(sample) {
+            debug!(target: "input", "pen injection failed: {e}");
+        }
     }
 
     /// Apply one client pointer message on whichever backend this session uses: move the pointer

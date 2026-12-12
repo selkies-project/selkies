@@ -311,20 +311,9 @@ impl PointerTracker {
                 static_relative: x == 0 && y == 0,
             });
         } else {
-            let lookup = if display_id.is_empty() {
-                crate::core::PRIMARY_DISPLAY
-            } else {
-                display_id
-            };
-            let (ox, oy) = match layouts.get(lookup) {
-                Some(r) => (r.x, r.y),
-                None if !layouts.is_empty() && lookup != crate::core::PRIMARY_DISPLAY => {
-                    return None;
-                }
-                None => (0, 0),
-            };
+            let point = layout_point(x, y, display_id, layouts)?;
             self.stale = false;
-            (x.saturating_add(ox), y.saturating_add(oy))
+            point
         };
         let changed = was_stale || final_x != self.last_x || final_y != self.last_y;
         self.last_x = final_x;
@@ -337,6 +326,22 @@ impl PointerTracker {
             static_relative: false,
         })
     }
+}
+
+/// A display's point in the combined layout: offset by the display's origin, the primary's when
+/// `display_id` is empty; None for a display the layout does not hold.
+pub fn layout_point(x: i32, y: i32, display_id: &str, layouts: &Layouts) -> Option<(i32, i32)> {
+    let lookup = if display_id.is_empty() {
+        crate::core::PRIMARY_DISPLAY
+    } else {
+        display_id
+    };
+    let (ox, oy) = match layouts.get(lookup) {
+        Some(r) => (r.x, r.y),
+        None if !layouts.is_empty() && lookup != crate::core::PRIMARY_DISPLAY => return None,
+        None => (0, 0),
+    };
+    Some((x.saturating_add(ox), y.saturating_add(oy)))
 }
 
 #[cfg(test)]

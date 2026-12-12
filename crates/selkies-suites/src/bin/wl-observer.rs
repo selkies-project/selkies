@@ -9,9 +9,12 @@
 //! `wl-observer SOCKET` maps an xdg_toplevel, fullscreen on one of the compositor's outputs, and
 //! prints a JSON line per seat event it receives: `ptr_enter`/`ptr_motion` with the
 //! surface-local position, `ptr_leave`, `ptr_button`, `ptr_axis`, `ptr_axis_source`,
-//! `ptr_axis_stop`, `kbd_enter`, `kbd_leave`, `kbd_key`, `kbd_mods`, and `keymap` with the path
-//! of a copy of the keymap (removed when it ends). `mapped` (its size, and whether the
-//! compositor chose it) is printed once the surface shows, `done` when it ends.
+//! `ptr_axis_stop`, `kbd_enter`, `kbd_leave`, `kbd_key`, `kbd_mods`, `keymap` with the path
+//! of a copy of the keymap (removed when it ends), and a tablet tool's `tool_added` (its type),
+//! `tool_proximity_in`, `tool_proximity_out`, `tool_down`, `tool_up`, `tool_motion`,
+//! `tool_pressure` (0 to 65535), `tool_tilt`, `tool_rotation`, `tool_button` and
+//! `tool_removed`, each with the tool's type. `mapped` (its size, and whether the compositor chose it) is printed once the
+//! surface shows, `done` when it ends.
 //!
 //! - `WLOBS_DURATION` seconds it runs (25), ending early on SIGTERM.
 //! - `WLOBS_OUTPUT` the output, in announcement order, it goes fullscreen on (0).
@@ -21,6 +24,7 @@
 //!   second known color.
 //! - `WLOBS_FILL2` and `WLOBS_BLINK_MS` a second fill the surface alternates with on that period,
 //!   so a damage-driven capture keeps receiving frames from an otherwise still screen.
+//! - `WLOBS_TABLET=0` binds no tablet, as a client a pen reaches only as the pointer.
 //! - `WLOBS_CURSOR` a cursor it sets on pointer enter, `SIZE` or `SIZExSCALE`: a black SIZE-pixel
 //!   square drawn from a buffer SCALE times as large, so the compositor shows this client's cursor
 //!   rather than its own (Mutter shows none over a surface that sets none).
@@ -37,6 +41,9 @@ use wayland_client::protocol::{
     wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::tablet::zv2::client::{
+    zwp_tablet_manager_v2, zwp_tablet_pad_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use selkies_suites::wayland::{self, emit};
@@ -50,6 +57,8 @@ struct Observer {
     keymaps: Vec<std::path::PathBuf>,
     /// The cursor surface set on every pointer enter, with its buffer kept alive beside it.
     cursor: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)>,
+    /// Each tablet tool's type, by the tool's protocol id.
+    tools: std::collections::HashMap<u32, u32>,
 }
 
 fn raw<T: Into<u32>>(value: WEnum<T>) -> u32 {
@@ -288,6 +297,88 @@ delegate_noop!(Observer: ignore wl_shm::WlShm);
 delegate_noop!(Observer: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Observer: ignore wl_buffer::WlBuffer);
 delegate_noop!(Observer: ignore wl_output::WlOutput);
+delegate_noop!(Observer: ignore zwp_tablet_manager_v2::ZwpTabletManagerV2);
+delegate_noop!(Observer: ignore zwp_tablet_v2::ZwpTabletV2);
+delegate_noop!(Observer: ignore zwp_tablet_pad_v2::ZwpTabletPadV2);
+
+impl Dispatch<zwp_tablet_seat_v2::ZwpTabletSeatV2, ()> for Observer {
+    fn event(
+        _: &mut Self,
+        _: &zwp_tablet_seat_v2::ZwpTabletSeatV2,
+        _: zwp_tablet_seat_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    wayland_client::event_created_child!(Observer, zwp_tablet_seat_v2::ZwpTabletSeatV2, [
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (zwp_tablet_v2::ZwpTabletV2, ()),
+        zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (zwp_tablet_tool_v2::ZwpTabletToolV2, ()),
+        zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (zwp_tablet_pad_v2::ZwpTabletPadV2, ()),
+    ]);
+}
+
+impl Dispatch<zwp_tablet_tool_v2::ZwpTabletToolV2, ()> for Observer {
+    fn event(
+        state: &mut Self,
+        tool: &zwp_tablet_tool_v2::ZwpTabletToolV2,
+        event: zwp_tablet_tool_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_tablet_tool_v2::Event;
+        let id = wayland_client::Proxy::id(tool).protocol_id();
+        if let Event::Type { tool_type } = event {
+            let kind = raw(tool_type);
+            state.tools.insert(id, kind);
+            emit("tool_added", &[("tool", Value::from(kind))]);
+            return;
+        }
+        let tool = (
+            "tool",
+            Value::from(state.tools.get(&id).copied().unwrap_or(0)),
+        );
+        match event {
+            Event::ProximityIn { .. } => emit("tool_proximity_in", &[tool]),
+            Event::ProximityOut => emit("tool_proximity_out", &[tool]),
+            Event::Removed => emit("tool_removed", &[tool]),
+            Event::Down { .. } => emit("tool_down", &[tool]),
+            Event::Up => emit("tool_up", &[tool]),
+            Event::Motion { x, y } => emit(
+                "tool_motion",
+                &[tool, ("x", Value::from(x)), ("y", Value::from(y))],
+            ),
+            Event::Pressure { pressure } => emit(
+                "tool_pressure",
+                &[tool, ("pressure", Value::from(pressure))],
+            ),
+            Event::Tilt { tilt_x, tilt_y } => {
+                emit(
+                    "tool_tilt",
+                    &[tool, ("x", Value::from(tilt_x)), ("y", Value::from(tilt_y))],
+                );
+            }
+            Event::Rotation { degrees } => {
+                emit("tool_rotation", &[tool, ("degrees", Value::from(degrees))])
+            }
+            Event::Button {
+                button,
+                state: pressed,
+                ..
+            } => emit(
+                "tool_button",
+                &[
+                    tool,
+                    ("button", Value::from(button)),
+                    ("state", Value::from(raw(pressed))),
+                ],
+            ),
+            _ => {}
+        }
+    }
+}
 
 fn env_number(name: &str, default: f64) -> f64 {
     std::env::var(name)
@@ -310,10 +401,16 @@ fn run(socket: &str) -> Result<(), String> {
     let (globals, mut queue) = registry_queue_init::<Observer>(&conn).map_err(|e| e.to_string())?;
     let qh = queue.handle();
     let mut state = Observer::default();
-    let Ok(_seat) = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 1..=7, ()) else {
+    let Ok(seat) = globals.bind::<wl_seat::WlSeat, _, _>(&qh, 1..=7, ()) else {
         emit("fatal", &[("error", Value::from("no wl_seat"))]);
         return Err("no wl_seat".into());
     };
+    if std::env::var("WLOBS_TABLET").as_deref() != Ok("0")
+        && let Ok(tablets) =
+            globals.bind::<zwp_tablet_manager_v2::ZwpTabletManagerV2, _, _>(&qh, 1..=1, ())
+    {
+        tablets.get_tablet_seat(&seat, &qh, ());
+    }
     let compositor: wl_compositor::WlCompositor = globals
         .bind(&qh, 1..=4, ())
         .map_err(|e| format!("wl_compositor: {e}"))?;
