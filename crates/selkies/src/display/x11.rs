@@ -189,6 +189,8 @@ pub struct X11 {
     /// The default screen's root window.
     pub root: Window,
     atoms: HashMap<String, Atom>,
+    /// How many [`X11::grabbed`] calls are open, so a nested one leaves the server grabbed.
+    grab_depth: u32,
 }
 
 /// What `connected_output_state` reads of the first connected output.
@@ -211,8 +213,8 @@ pub struct RandrQuery {
     pub shown: Option<(i32, i32)>,
 }
 
-/// A mode set made ready ahead of the grab that applies it (`X11::prepare_mode_set`): the
-/// mode is made and on the output, and the CRTC it goes on is read.
+/// A mode set made ready under the grab that applies it (`X11::prepare_mode_set`): the mode
+/// is made and on the output, and the CRTC it goes on is read.
 pub struct ModeSet {
     /// The connected output the mode was made for.
     output: u32,
@@ -273,6 +275,7 @@ impl X11 {
                         conn,
                         root,
                         atoms: HashMap::new(),
+                        grab_depth: 0,
                     };
                     x.conn
                         .set_close_down_mode(CloseDown::RETAIN_TEMPORARY)?
@@ -361,14 +364,23 @@ impl X11 {
     /// Run `f` under a server grab, so the window manager acts on the finished arrangement
     /// only. The ungrab is flushed, not just queued: an X error aborting the sequence would
     /// leave an unsent ungrab and every other X client wedged until this process exits.
+    /// Calls nest: the server is grabbed by the outermost and released when it returns, or
+    /// unwinds, since one `UngrabServer` ends the grab however many `GrabServer` preceded it.
     pub(crate) fn grabbed<T>(&mut self, f: impl FnOnce(&mut X11) -> Result<T>) -> Result<T> {
-        self.conn.grab_server()?.check()?;
-        let result = f(self);
-        if let Ok(cookie) = self.conn.ungrab_server() {
-            let _ = cookie.check();
+        let outer = self.grab_depth == 0;
+        if outer {
+            self.conn.grab_server()?.check()?;
         }
-        let _ = self.conn.flush();
-        result
+        self.grab_depth += 1;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        self.grab_depth -= 1;
+        if outer {
+            if let Ok(cookie) = self.conn.ungrab_server() {
+                let _ = cookie.check();
+            }
+            let _ = self.conn.flush();
+        }
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// The names of `res`'s modes by id.
@@ -575,35 +587,6 @@ impl X11 {
         })
     }
 
-    /// Ensure a `w_req` by `h_req` mode is attached to the connected output at the refresh
-    /// `target_refresh` makes of `refresh`, without a CRTC or screen change.
-    pub fn ensure_mode(&mut self, w_req: i32, h_req: i32, refresh: Option<f64>) -> Result<()> {
-        if w_req <= 0 || h_req <= 0 {
-            return Err(DisplayError::Invalid(format!(
-                "invalid resolution '{w_req}x{h_req}'"
-            )));
-        }
-        let mut state = self.connected_output_state()?;
-        let w_cell = (w_req as u32).div_ceil(8) * 8;
-        let (mode_id, _) = mode_at(
-            self,
-            &mut state.pool,
-            state.out_id,
-            w_cell,
-            h_req as u32,
-            target_refresh(refresh),
-            &format!("{w_cell}x{h_req}"),
-        )?;
-        self.sync()?;
-        let after = self.connected_output_state()?;
-        if !after.oi.modes.contains(&mode_id) {
-            return Err(DisplayError::Refused(format!(
-                "mode '{w_req}x{h_req}' did not attach (server refused it)"
-            )));
-        }
-        Ok(())
-    }
-
     /// Keep every connected output at the refresh `target_refresh` makes of `refresh`,
     /// each keeping its geometry and position and taking a mode of the same size at the
     /// new refresh, so the screen, the monitors, and every capture stay as they are.
@@ -692,13 +675,21 @@ impl X11 {
         refresh: Option<f64>,
         output_size: Option<(i32, i32)>,
     ) -> Result<(i32, i32, f64)> {
-        let set = self.prepare_mode_set(w_req, h_req, refresh, output_size)?;
-        self.grabbed(|x| x.apply_mode_set(&set))?;
+        let set = self.grabbed(|x| {
+            let set = x.prepare_mode_set(w_req, h_req, refresh, output_size)?;
+            x.apply_mode_set(&set)?;
+            Ok(set)
+        })?;
         self.mode_set_realized(&set)
     }
 
-    /// What `resize_on_display` does ahead of its grab: the mode made and attached, and the
-    /// CRTC it goes on read.
+    /// The mode made and attached, and the CRTC it goes on read, for [`X11::apply_mode_set`]
+    /// to set under the same grab.
+    ///
+    /// Attaching a mode moves the server's configuration timestamp past the time of the last
+    /// set, and a client that reads the screen resources before the set takes that for an
+    /// output plugged in: Mutter's X11 backend then applies its stored configuration over this
+    /// one. Under one grab, no read falls between the two.
     pub fn prepare_mode_set(
         &mut self,
         w_req: i32,
