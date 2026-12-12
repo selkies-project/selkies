@@ -26,7 +26,11 @@ export interface ResumedFrame {
   awaited(): boolean;
   /** A frame of the resumed stream went to its sink: the `<video>` given, or a canvas. */
   handed(video?: HTMLVideoElement | null): void;
-  /** Watches a `<video>` fed by a peer connection for its first frame received after this call. */
+  /**
+   * Watches a `<video>` fed by a peer connection for its first frame received after this call. A
+   * browser without `requestVideoFrameCallback` cannot tell that frame from the one the element
+   * kept, so nothing is reported there and the overlay's own limit uncovers the page.
+   */
   watch(video: HTMLVideoElement | null): void;
 }
 
