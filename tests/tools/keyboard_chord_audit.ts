@@ -643,6 +643,12 @@ sent = await timedWire([['down', 'AltLeft', 'Meta', 0], ['down', 'KeyS', 's', 20
                        { engine: 'webkit-mac' });
 check('with no autorepeat seen on macOS, whose held letters do not autorepeat, S stays held',
       !sent.includes(`ku,${KS.s}`), sent.join(' '));
+// mac_option_as_alt sends Option as Alt_L from every engine.
+Input.macOptionAsAlt = true;
+sent = await timedWire(COLD_ALT_S, { engine: 'blink-mac' });
+Input.macOptionAsAlt = false;
+check('with Option as Alt and no autorepeat seen on macOS, S stays held',
+      sent.includes(`kd,${KS.s}`) && !sent.includes(`ku,${KS.s}`), sent.join(' '));
 sent = await timedWire([['down', 'AltLeft', 'Alt', 0], ['down', 'KeyS', 's', REPEAT_DELAY_MS], ...repeats('KeyS', 's', 3),
                         ['up', 'AltLeft', 'Alt', 0]]);
 check('with no autorepeat seen, S repeating under Alt as Alt goes up stays held', !sent.includes(`ku,${KS.s}`), sent.join(' '));
