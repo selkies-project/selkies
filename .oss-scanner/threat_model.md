@@ -35,8 +35,8 @@
   controller-only (`Access::Controller`), redacts all tokens, passwords, TURN credentials, and TURN/STUN addresses,
   and gates the bounded server-log tail to the operator/master token when secure mode is active — the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
-  with the manifest built from the settings and the one file `ui_icon` names served under the client's three fixed
-  icon names alone),
+  with the manifest built from the settings, the one file `ui_icon` names served under the client's three fixed
+  icon names alone, and the one file `ui_unfocused_image` names under `unfocused.svg` alone),
   `files` (upload, download, recording, screenshot, print, apps routes), `ws` (data plane, binary opcodes in
   `protocol.rs`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),

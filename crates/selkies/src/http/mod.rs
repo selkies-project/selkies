@@ -118,6 +118,9 @@ pub struct HttpConfig {
     pub ui_title: String,
     /// An image served in place of the client's icons, empty for the client's own.
     pub ui_icon: String,
+    /// What covers an unfocused page: `logo` or empty for the client's logo, `none` for no image,
+    /// or the path of an image served in the logo's place.
+    pub ui_unfocused_image: String,
     pub enable_metrics_http: bool,
     /// Whether Pelorus is served (`pelorus`): its page under `pelorus/`, and its API, which the
     /// server mounts beside these routes.
@@ -161,6 +164,7 @@ impl HttpConfig {
                 String::new()
             },
             ui_icon: s.ui_icon().trim().to_string(),
+            ui_unfocused_image: s.ui_unfocused_image().trim().to_string(),
             enable_metrics_http: s.enable_metrics_http().on,
             pelorus: s.pelorus().on,
             enable_collab: s.enable_collab().on,
@@ -216,6 +220,7 @@ impl Default for HttpConfig {
             ui_layout_allowed: vec!["default".into(), "wish".into(), "edge".into()],
             ui_title: String::new(),
             ui_icon: String::new(),
+            ui_unfocused_image: "logo".into(),
             enable_metrics_http: false,
             pelorus: false,
             enable_collab: true,

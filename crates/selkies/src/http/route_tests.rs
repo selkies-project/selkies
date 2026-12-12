@@ -1875,6 +1875,7 @@ fn embedded_client() -> Option<WebClient> {
             ("selkies-core.js", core.as_bytes()),
             ("manifest.json", b"{\"name\":\"Selkies\"}"),
             ("favicon.ico", b"\x00\x00\x01\x00"),
+            ("unfocused.svg", b"<svg/>"),
             ("assets/app-abc123.js", app.as_bytes()),
             ("assets/inter-abc123.woff2", &font),
         ],
@@ -3877,6 +3878,46 @@ async fn the_deployment_names_and_icons_the_installed_app() {
         serde_json::from_str(&app.call("GET", "/manifest.json", &[]).await.body).unwrap();
     assert_eq!(manifest["name"], "Selkies");
     app.stop().await;
+}
+
+/// `ui_unfocused_image` stands in for the image that covers an unfocused page, as the type its
+/// file is and revalidated on every load, and for no other; `none` is an empty image, and
+/// `logo`, nothing, or a file that cannot be read the client's own logo.
+#[tokio::test]
+async fn the_deployment_picks_the_image_that_covers_an_unfocused_page() {
+    let dir = crate::http::testing::tempfile_dir("selkies-ui-unfocused-");
+    let image = dir.join("cover.png");
+    image::RgbaImage::new(3, 2).save(&image).unwrap();
+    let png = String::from_utf8_lossy(&std::fs::read(&image).unwrap()).into_owned();
+    let image = image.to_string_lossy().into_owned();
+    let missing = dir.join("missing.png").to_string_lossy().into_owned();
+    for (setting, kind, body) in [
+        (image, "image/png", png.as_str()),
+        (missing, "image/svg+xml", "<svg/>"),
+        (String::new(), "image/svg+xml", "<svg/>"),
+        ("logo".into(), "image/svg+xml", "<svg/>"),
+        (
+            "none".into(),
+            "image/svg+xml",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+        ),
+    ] {
+        let config = HttpConfig {
+            ui_unfocused_image: setting.clone(),
+            ..HttpConfig::default()
+        };
+        let state = AppState::new(config, FixedSupervisor::new(None, &[]))
+            .with_web_client(embedded_client());
+        let app = TestServer::start(build(state, Vec::new())).await;
+        let r = app.call("GET", "/unfocused.svg", &[]).await;
+        assert_eq!(r.status, 200, "{setting:?}");
+        assert_eq!(r.header("content-type"), Some(kind), "{setting:?}");
+        assert_eq!(r.header("cache-control"), Some("no-cache"), "{setting:?}");
+        assert_eq!(r.body, body, "{setting:?}");
+        let r = app.call("GET", "/favicon.ico", &[]).await;
+        assert_eq!(r.body, "\0\0\u{1}\0", "the icons are left alone");
+        app.stop().await;
+    }
 }
 
 /// A web root that names the app in its own manifest keeps that name while `ui_title` is left
