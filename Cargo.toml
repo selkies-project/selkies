@@ -17,6 +17,7 @@ members = [
     "crates/pelorus",
     "crates/selkies-turn-rest",
     "crates/selkies-suites",
+    "crates/selkies-qemu",
     "crates/selkies-image-site",
     "crates/xtask",
 ]
@@ -41,6 +42,16 @@ repository = "https://github.com/selkies-project/selkies"
 # The server links pixelflux and pcmflux directly, without either crate's optional Python bridge.
 pixelflux = { path = "crates/pixelflux", default-features = false, features = ["gpl"] }
 pcmflux = { path = "crates/pcmflux", default-features = false }
+
+# The QEMU session client's native Wayland transport and peer-to-peer D-Bus transport.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "tokio", "p2p", "proxy", "service"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+rustix = { version = "1", features = ["fs", "mm"] }
+serde = { version = "1", features = ["derive"] }
 
 # Needless clones and collects, buffers behind two pointers, calling conventions that copy, and
 # widening `as` casts, refused in every crate of the workspace (`[lints] workspace = true`). pixelflux,

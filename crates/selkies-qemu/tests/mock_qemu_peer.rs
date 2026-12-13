@@ -1,0 +1,1010 @@
+// SPDX-License-Identifier: MPL-2.0
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! A VM-free `org.qemu.Display1` peer served over real `zbus` P2P Unix connections.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use selkies_qemu::config::{Action, AudioMode, Config};
+use selkies_qemu::dbus::audio::{AudioOut, MICROPHONE_CAPACITY, Microphone};
+use selkies_qemu::dbus::display::LISTENER_PATH;
+use selkies_qemu::dbus::{
+    AUDIO_PATH, KEYBOARD_INTERFACE, MOUSE_INTERFACE, QemuClient, console_path,
+};
+use selkies_qemu::event::{
+    DisplayEvent, DisplayReceiver, InputEvent, PIXMAN_X8R8G8B8, display_channel,
+};
+use tokio::net::UnixListener;
+use tokio::sync::{Mutex, OnceCell, mpsc, watch};
+use tokio::task::JoinHandle;
+use zbus::connection::Builder;
+use zbus::{Connection, Guid};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+const AUDIO_OUT_PATH: &str = "/org/qemu/Display1/AudioOutListener";
+const AUDIO_IN_PATH: &str = "/org/qemu/Display1/AudioInListener";
+const AUDIO_OUT_INTERFACE: &str = "org.qemu.Display1.AudioOutListener";
+const AUDIO_IN_INTERFACE: &str = "org.qemu.Display1.AudioInListener";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Observed {
+    Registered(String),
+    Key {
+        console: u32,
+        key: u32,
+        pressed: bool,
+    },
+    Absolute {
+        console: u32,
+        x: u32,
+        y: u32,
+    },
+    Relative {
+        console: u32,
+        dx: i32,
+        dy: i32,
+    },
+    Button {
+        console: u32,
+        button: u32,
+        pressed: bool,
+    },
+    Resize {
+        console: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+}
+
+struct MockState {
+    control: OnceCell<Connection>,
+    listeners: Mutex<HashMap<String, Connection>>,
+    observed_tx: mpsc::UnboundedSender<Observed>,
+    observed_rx: Mutex<mpsc::UnboundedReceiver<Observed>>,
+}
+
+impl MockState {
+    fn new() -> Arc<Self> {
+        let (observed_tx, observed_rx) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            control: OnceCell::new(),
+            listeners: Mutex::new(HashMap::new()),
+            observed_tx,
+            observed_rx: Mutex::new(observed_rx),
+        })
+    }
+
+    async fn accept_listener(&self, key: String, fd: zbus::OwnedFd) -> zbus::fdo::Result<()> {
+        let stream = UnixStream::from(OwnedFd::from(fd));
+        let connection = Builder::unix_stream(stream)
+            .p2p()
+            .build()
+            .await
+            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+        self.listeners.lock().await.insert(key.clone(), connection);
+        self.observed_tx
+            .send(Observed::Registered(key))
+            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+        Ok(())
+    }
+
+    async fn listener(&self, key: &str) -> Connection {
+        self.listeners
+            .lock()
+            .await
+            .get(key)
+            .unwrap_or_else(|| panic!("listener {key} was not registered"))
+            .clone()
+    }
+}
+
+struct Vm {
+    consoles: Vec<u32>,
+}
+
+#[zbus::interface(name = "org.qemu.Display1.VM")]
+impl Vm {
+    #[zbus(property, name = "Name")]
+    fn name(&self) -> &str {
+        "mock-vm"
+    }
+
+    #[zbus(property, name = "UUID")]
+    fn uuid(&self) -> &str {
+        "00000000-0000-0000-0000-000000000000"
+    }
+
+    #[zbus(property, name = "ConsoleIDs")]
+    fn console_ids(&self) -> Vec<u32> {
+        self.consoles.clone()
+    }
+
+    #[zbus(property, name = "Interfaces")]
+    fn interfaces(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct Console {
+    state: Arc<MockState>,
+    console: u32,
+}
+
+#[zbus::interface(name = "org.qemu.Display1.Console")]
+impl Console {
+    #[zbus(name = "RegisterListener")]
+    async fn register_listener(&self, listener: zbus::OwnedFd) -> zbus::fdo::Result<()> {
+        self.state
+            .accept_listener(format!("display:{}", self.console), listener)
+            .await
+    }
+
+    #[zbus(name = "SetUIInfo")]
+    fn set_ui_info(
+        &self,
+        _width_mm: u16,
+        _height_mm: u16,
+        xoff: i32,
+        yoff: i32,
+        width: u32,
+        height: u32,
+    ) {
+        let _ = self.state.observed_tx.send(Observed::Resize {
+            console: self.console,
+            x: xoff,
+            y: yoff,
+            width,
+            height,
+        });
+    }
+
+    #[zbus(property, name = "Label")]
+    fn label(&self) -> String {
+        format!("Mock Console {}", self.console)
+    }
+
+    #[zbus(property, name = "Head")]
+    fn head(&self) -> u32 {
+        self.console
+    }
+
+    #[zbus(property, name = "Type")]
+    fn console_type(&self) -> &str {
+        "Graphic"
+    }
+
+    #[zbus(property, name = "Width")]
+    fn width(&self) -> u32 {
+        16
+    }
+
+    #[zbus(property, name = "Height")]
+    fn height(&self) -> u32 {
+        16
+    }
+
+    #[zbus(property, name = "DeviceAddress")]
+    fn device_address(&self) -> &str {
+        "test"
+    }
+
+    #[zbus(property, name = "Interfaces")]
+    fn interfaces(&self) -> Vec<String> {
+        vec![KEYBOARD_INTERFACE.to_owned(), MOUSE_INTERFACE.to_owned()]
+    }
+}
+
+struct Keyboard {
+    state: Arc<MockState>,
+    console: u32,
+}
+
+#[zbus::interface(name = "org.qemu.Display1.Keyboard")]
+impl Keyboard {
+    fn press(&self, keycode: u32) {
+        let _ = self.state.observed_tx.send(Observed::Key {
+            console: self.console,
+            key: keycode,
+            pressed: true,
+        });
+    }
+
+    fn release(&self, keycode: u32) {
+        let _ = self.state.observed_tx.send(Observed::Key {
+            console: self.console,
+            key: keycode,
+            pressed: false,
+        });
+    }
+
+    #[zbus(property, name = "Modifiers")]
+    fn modifiers(&self) -> u32 {
+        0
+    }
+}
+
+struct Mouse {
+    state: Arc<MockState>,
+    console: u32,
+    absolute: bool,
+}
+
+#[zbus::interface(name = "org.qemu.Display1.Mouse")]
+impl Mouse {
+    fn press(&self, button: u32) {
+        let _ = self.state.observed_tx.send(Observed::Button {
+            console: self.console,
+            button,
+            pressed: true,
+        });
+    }
+
+    fn release(&self, button: u32) {
+        let _ = self.state.observed_tx.send(Observed::Button {
+            console: self.console,
+            button,
+            pressed: false,
+        });
+    }
+
+    #[zbus(name = "SetAbsPosition")]
+    fn set_abs_position(&self, x: u32, y: u32) {
+        let _ = self.state.observed_tx.send(Observed::Absolute {
+            console: self.console,
+            x,
+            y,
+        });
+    }
+
+    #[zbus(name = "RelMotion")]
+    fn rel_motion(&self, dx: i32, dy: i32) {
+        let _ = self.state.observed_tx.send(Observed::Relative {
+            console: self.console,
+            dx,
+            dy,
+        });
+    }
+
+    #[zbus(property, name = "IsAbsolute")]
+    fn is_absolute(&self) -> bool {
+        self.absolute
+    }
+}
+
+struct Audio {
+    state: Arc<MockState>,
+}
+
+#[zbus::interface(name = "org.qemu.Display1.Audio")]
+impl Audio {
+    #[zbus(name = "RegisterOutListener")]
+    async fn register_out_listener(&self, listener: zbus::OwnedFd) -> zbus::fdo::Result<()> {
+        self.state
+            .accept_listener("audio-out".to_owned(), listener)
+            .await
+    }
+
+    #[zbus(name = "RegisterInListener")]
+    async fn register_in_listener(&self, listener: zbus::OwnedFd) -> zbus::fdo::Result<()> {
+        self.state
+            .accept_listener("audio-in".to_owned(), listener)
+            .await
+    }
+
+    #[zbus(property, name = "NSamples")]
+    fn n_samples(&self) -> u32 {
+        480
+    }
+
+    #[zbus(property, name = "Interfaces")]
+    fn interfaces(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct MockPeer {
+    address: String,
+    state: Arc<MockState>,
+    backing: File,
+    server: JoinHandle<()>,
+    _directory: tempfile::TempDir,
+}
+
+impl MockPeer {
+    fn start(consoles: &[u32]) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("qemu-display.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let address = format!("unix:path={}", socket.display());
+        let state = MockState::new();
+        let server_state = Arc::clone(&state);
+        let consoles = consoles.to_vec();
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let stream = stream.into_std().unwrap();
+            let mut builder = Builder::unix_stream(stream)
+                .server(Guid::generate())
+                .p2p()
+                .serve_at(
+                    "/org/qemu/Display1/VM",
+                    Vm {
+                        consoles: consoles.clone(),
+                    },
+                )
+                .serve_at(
+                    AUDIO_PATH,
+                    Audio {
+                        state: Arc::clone(&server_state),
+                    },
+                );
+            for console in consoles {
+                let path = console_path(console);
+                builder = builder
+                    .serve_at(
+                        path.clone(),
+                        Console {
+                            state: Arc::clone(&server_state),
+                            console,
+                        },
+                    )
+                    .serve_at(
+                        path.clone(),
+                        Keyboard {
+                            state: Arc::clone(&server_state),
+                            console,
+                        },
+                    )
+                    .serve_at(
+                        path,
+                        Mouse {
+                            state: Arc::clone(&server_state),
+                            console,
+                            absolute: console == 0,
+                        },
+                    );
+            }
+            let connection = builder.build().await.unwrap();
+            server_state.control.set(connection.clone()).unwrap();
+            connection.closed().await;
+        });
+        let mut backing = tempfile::tempfile().unwrap();
+        backing.write_all(&vec![0x5a; 16_384]).unwrap();
+        Self {
+            address,
+            state,
+            backing,
+            server,
+            _directory: directory,
+        }
+    }
+
+    async fn listener(&self, console: u32) -> Connection {
+        self.state.listener(&format!("display:{console}")).await
+    }
+
+    async fn next_input(&self) -> Observed {
+        loop {
+            let observed = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.state.observed_rx.lock().await.recv(),
+            )
+            .await
+            .expect("input observation timed out")
+            .expect("observation channel closed");
+            if !matches!(observed, Observed::Registered(_)) {
+                return observed;
+            }
+        }
+    }
+}
+
+impl Drop for MockPeer {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn config(peer: &MockPeer, consoles: u32, audio: AudioMode, microphone: bool) -> Config {
+    let mut args = vec![
+        "--dbus-addr".to_owned(),
+        peer.address.clone(),
+        "--consoles".to_owned(),
+        consoles.to_string(),
+        "--audio-mode".to_owned(),
+        match audio {
+            AudioMode::Pulse => "pulse",
+            AudioMode::Stdout => "stdout",
+            AudioMode::Null => "null",
+            AudioMode::Off => "off",
+        }
+        .to_owned(),
+    ];
+    if microphone {
+        args.push("--microphone".to_owned());
+    }
+    let Action::Run(config) = Config::parse(args, |_: &str| None::<String>).unwrap() else {
+        panic!("expected configuration")
+    };
+    config
+}
+
+async fn display_event(receiver: &mut DisplayReceiver) -> DisplayEvent {
+    tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("display event timed out")
+        .expect("display channel closed")
+}
+
+async fn initialize_audio(connection: &Connection, path: &str, interface: &str) {
+    connection
+        .call_method(
+            None::<()>,
+            path,
+            Some(interface),
+            "Init",
+            &(
+                1_u64,
+                16_u8,
+                true,
+                false,
+                48_000_u32,
+                2_u8,
+                4_u32,
+                192_000_u32,
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start(&[0, 1]);
+        let (display_sender, mut display_receiver) = display_channel();
+        let microphone = Microphone::new(MICROPHONE_CAPACITY);
+        let client = Arc::new(
+            QemuClient::connect(
+                &config(&peer, 2, AudioMode::Off, false),
+                display_sender,
+                AudioOut::new(),
+                microphone,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(client.consoles(), &[0, 1]);
+        assert_eq!(client.callback_count(), 2);
+
+        let primary = peer.listener(0).await;
+        primary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener.Unix.Map"),
+                "ScanoutMap",
+                &(
+                    zbus::Fd::from(&peer.backing),
+                    0_u32,
+                    16_u32,
+                    16_u32,
+                    64_u32,
+                    PIXMAN_X8R8G8B8,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::ScanoutMap {
+                console: 0,
+                offset: 0,
+                width: 16,
+                height: 16,
+                ..
+            }
+        ));
+        assert_eq!(client.console_state().size(0), (16, 16));
+        primary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener.Unix.Map"),
+                "UpdateMap",
+                &(1_i32, 2_i32, 3_i32, 4_i32),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::UpdateMap {
+                console: 0,
+                damage: (1, 2, 3, 4),
+            }
+        ));
+
+        primary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "Scanout",
+                &(16_u32, 16_u32, 64_u32, PIXMAN_X8R8G8B8, vec![0x33_u8; 1024]),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::ScanoutInline { console: 0, .. }
+        ));
+        primary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "Update",
+                &(
+                    0_i32,
+                    0_i32,
+                    2_i32,
+                    2_i32,
+                    8_u32,
+                    PIXMAN_X8R8G8B8,
+                    vec![0x44_u8; 16],
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::UpdateInline {
+                console: 0,
+                damage: (0, 0, 2, 2),
+                ..
+            }
+        ));
+
+        let secondary = peer.listener(1).await;
+        let planes = vec![zbus::Fd::from(&peer.backing), zbus::Fd::from(&peer.backing)];
+        secondary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener.Unix.ScanoutDMABUF2"),
+                "ScanoutDMABUF2",
+                &(
+                    planes,
+                    4_u32,
+                    2_u32,
+                    32_u32,
+                    16_u32,
+                    vec![0_u32, 128_u32],
+                    vec![128_u32, 128_u32],
+                    2_u32,
+                    0x34325258_u32,
+                    64_u32,
+                    32_u32,
+                    0_u64,
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::ScanoutDmabuf {
+                console: 1,
+                x: 4,
+                y: 2,
+                width: 32,
+                height: 16,
+                backing_width: 64,
+                backing_height: 32,
+                ..
+            }
+        ));
+        primary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "ScanoutDMABUF",
+                &(
+                    zbus::Fd::from(&peer.backing),
+                    16_u32,
+                    16_u32,
+                    64_u32,
+                    0x34325258_u32,
+                    0_u64,
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::ScanoutDmabuf { console: 0, .. }
+        ));
+
+        primary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "CursorDefine",
+                &(2_i32, 2_i32, 1_i32, 1_i32, vec![0xff_u8; 16]),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::CursorDefine {
+                width: 2,
+                height: 2,
+                hot_x: 1,
+                hot_y: 1,
+                ..
+            }
+        ));
+        primary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "MouseSet",
+                &(7_i32, 9_i32, 1_i32),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::CursorPosition {
+                x: 7,
+                y: 9,
+                visible: true,
+            }
+        ));
+        primary
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "Disable",
+                &(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::Disable { console: 0 }
+        ));
+
+        let (input_sender, input_receiver) = mpsc::channel(32);
+        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+        let input_task = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.run_input(input_receiver, shutdown_receiver).await }
+        });
+        input_sender
+            .send(InputEvent::Key {
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 0,
+                key: 0x1e,
+                pressed: true,
+            }
+        );
+        input_sender
+            .send(InputEvent::Key {
+                evdev_code: 30,
+                pressed: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 0,
+                key: 0x1e,
+                pressed: false,
+            }
+        );
+        input_sender
+            .send(InputEvent::PointerAbsolute {
+                console: 0,
+                x: 80.0,
+                y: 40.0,
+                surface_width: 160,
+                surface_height: 160,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Absolute {
+                console: 0,
+                x: 8,
+                y: 4,
+            }
+        );
+        input_sender
+            .send(InputEvent::PointerRelative {
+                console: 0,
+                dx: 2.0,
+                dy: 3.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Absolute {
+                console: 0,
+                x: 10,
+                y: 7,
+            }
+        );
+        input_sender
+            .send(InputEvent::PointerRelative {
+                console: 1,
+                dx: -3.0,
+                dy: 4.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Relative {
+                console: 1,
+                dx: -3,
+                dy: 4,
+            }
+        );
+        for pressed in [true, false] {
+            input_sender
+                .send(InputEvent::PointerButton {
+                    console: 0,
+                    linux_button: 0x110,
+                    pressed,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                peer.next_input().await,
+                Observed::Button {
+                    console: 0,
+                    button: 0,
+                    pressed,
+                }
+            );
+        }
+        input_sender
+            .send(InputEvent::PointerAxis {
+                console: 0,
+                vertical: 1,
+                horizontal: -1,
+            })
+            .await
+            .unwrap();
+        let wheel = [peer.next_input().await, peer.next_input().await];
+        assert!(wheel.contains(&Observed::Button {
+            console: 0,
+            button: 3,
+            pressed: true,
+        }));
+        assert!(wheel.contains(&Observed::Button {
+            console: 0,
+            button: 7,
+            pressed: true,
+        }));
+        input_sender
+            .send(InputEvent::Resize {
+                console: 1,
+                width: 32,
+                height: 16,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Resize {
+                console: 1,
+                x: 16,
+                y: 0,
+                width: 32,
+                height: 16,
+            }
+        );
+
+        input_sender
+            .send(InputEvent::Key {
+                evdev_code: 42,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 0,
+                key: 0x2a,
+                pressed: true,
+            }
+        );
+        input_sender
+            .send(InputEvent::PointerButton {
+                console: 0,
+                linux_button: 0x110,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Button {
+                console: 0,
+                button: 0,
+                pressed: true,
+            }
+        );
+        shutdown_sender.send(true).unwrap();
+        input_task.await.unwrap().unwrap();
+        let releases = [peer.next_input().await, peer.next_input().await];
+        assert!(releases.contains(&Observed::Key {
+            console: 0,
+            key: 0x2a,
+            pressed: false,
+        }));
+        assert!(releases.contains(&Observed::Button {
+            console: 0,
+            button: 0,
+            pressed: false,
+        }));
+    })
+    .await
+    .expect("display peer test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audio_out_and_in_listeners_deliver_pcm_without_qemu() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start(&[0]);
+        let (display_sender, _display_receiver) = display_channel();
+        let output = AudioOut::new();
+        let microphone = Microphone::new(MICROPHONE_CAPACITY);
+        let client = QemuClient::connect(
+            &config(&peer, 1, AudioMode::Null, true),
+            display_sender,
+            output.clone(),
+            Arc::clone(&microphone),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.callback_count(), 3);
+
+        let audio_out = peer.state.listener("audio-out").await;
+        initialize_audio(&audio_out, AUDIO_OUT_PATH, AUDIO_OUT_INTERFACE).await;
+        let pcm = vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        audio_out
+            .call_method(
+                None::<()>,
+                AUDIO_OUT_PATH,
+                Some(AUDIO_OUT_INTERFACE),
+                "Write",
+                &(1_u64, pcm.clone()),
+            )
+            .await
+            .unwrap();
+        let chunk = output.try_pop().expect("playback PCM was not delivered");
+        assert_eq!(chunk.data, pcm);
+        assert_eq!(chunk.format.rate, 48_000);
+        assert_eq!(chunk.format.channels, 2);
+
+        let audio_in = peer.state.listener("audio-in").await;
+        initialize_audio(&audio_in, AUDIO_IN_PATH, AUDIO_IN_INTERFACE).await;
+        let empty = audio_in
+            .call_method(
+                None::<()>,
+                AUDIO_IN_PATH,
+                Some(AUDIO_IN_INTERFACE),
+                "Read",
+                &(1_u64, 64_u64),
+            )
+            .await
+            .unwrap();
+        let (empty,): (Vec<u8>,) = empty.body().deserialize().unwrap();
+        assert!(empty.is_empty());
+
+        let capture = [0x11, 0x22, 0x33, 0x44];
+        microphone.push(&capture);
+        let reply = audio_in
+            .call_method(
+                None::<()>,
+                AUDIO_IN_PATH,
+                Some(AUDIO_IN_INTERFACE),
+                "Read",
+                &(1_u64, 64_u64),
+            )
+            .await
+            .unwrap();
+        let (delivered,): (Vec<u8>,) = reply.body().deserialize().unwrap();
+        assert_eq!(delivered, capture);
+    })
+    .await
+    .expect("audio peer test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_shared_map_is_rejected_and_inline_fallback_works() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start(&[0]);
+        let (display_sender, mut display_receiver) = display_channel();
+        let client = QemuClient::connect(
+            &config(&peer, 1, AudioMode::Off, false),
+            display_sender,
+            AudioOut::new(),
+            Microphone::new(MICROPHONE_CAPACITY),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.callback_count(), 1);
+        let listener = peer.listener(0).await;
+        let mut short = tempfile::tempfile().unwrap();
+        short.write_all(&[0_u8; 16]).unwrap();
+        assert!(
+            listener
+                .call_method(
+                    None::<()>,
+                    LISTENER_PATH,
+                    Some("org.qemu.Display1.Listener.Unix.Map"),
+                    "ScanoutMap",
+                    &(
+                        zbus::Fd::from(&short),
+                        0_u32,
+                        16_u32,
+                        16_u32,
+                        64_u32,
+                        PIXMAN_X8R8G8B8,
+                    ),
+                )
+                .await
+                .is_err()
+        );
+        listener
+            .call_method(
+                None::<()>,
+                LISTENER_PATH,
+                Some("org.qemu.Display1.Listener"),
+                "Scanout",
+                &(16_u32, 16_u32, 64_u32, PIXMAN_X8R8G8B8, vec![0x66_u8; 1024]),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            display_event(&mut display_receiver).await,
+            DisplayEvent::ScanoutInline { console: 0, .. }
+        ));
+    })
+    .await
+    .expect("invalid-map peer test timed out");
+}
