@@ -2743,6 +2743,48 @@ fn a_dmabuf_takes_the_prime_2_descriptor_only_where_the_driver_lists_it() {
     }
 }
 
+/// On iHD, an external dmabuf carrying Meteor Lake / Arrow Lake's compressed Tile 4 clear-color
+/// modifier (`0x10000000000000f`) is rejected before `vaCreateSurfaces` is called (so the Wayland
+/// direct-scanout path falls back to compositing instead of feeding iHD's broken import), while an
+/// uncompressed Tile 4 buffer (`0x100000000000009`) still imports through PRIME 2.
+#[test]
+fn ihd_refuses_mtl_rc_ccs_cc_dmabuf_before_va_create_surfaces() {
+    const TILE4: u64 = 0x0100_0000_0000_0009;
+    mock::reset(Driver::generous());
+    mock::with(|d| {
+        d.vendor = Some(c"Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()");
+    });
+    let mut enc = VaapiEncoder::on_device(
+        device(),
+        &settings(Codec::H264, false),
+        Codec::H264,
+        Input::Dmabuf,
+    )
+    .unwrap();
+    let err = enc
+        .encode_dmabuf(
+            &tiled_dmabuf(I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC),
+            0,
+            25,
+            true,
+        )
+        .expect_err("MTL_RC_CCS_CC must be refused on iHD");
+    assert!(
+        err.contains("0x10000000000000f"),
+        "error should name the refused modifier: {err}"
+    );
+    assert!(
+        mock::with(|d| d.imported.is_empty()),
+        "refused modifier must not reach vaCreateSurfaces"
+    );
+    enc.encode_dmabuf(&tiled_dmabuf(TILE4), 0, 25, true)
+        .expect("uncompressed Tile 4 still imports on iHD");
+    assert_eq!(
+        mock::with(|d| d.imported.clone()),
+        vec![VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2]
+    );
+}
+
 /// A constant-rate H.264 session on i965's own rate control, the parts before Skylake, hands
 /// the driver a buffer of no size with every sequence, so it codes each frame once rather than
 /// again until the frame fits, and the driver's own buffer, which it gives a sequence that
