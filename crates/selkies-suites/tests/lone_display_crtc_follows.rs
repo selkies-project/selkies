@@ -30,8 +30,9 @@
 //! it answers by applying a configuration of its own (`meta_monitor_manager_xrandr_handle_xevent`
 //! in meta-monitor-manager-xrandr.c). Attaching a new mode to the output moves the configuration
 //! timestamp, so a mode attached ahead of the grab that sets it has GNOME put the screen back to
-//! its own size after the session found the mode set. A second client reads as Mutter does, and
-//! no read may find the configuration newer than the last set.
+//! its own size after the session found the mode set. A second client reads as Mutter does,
+//! through the resizes and a frame-rate change that takes a mode at a new refresh, and no read
+//! may find the configuration newer than the last set.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -278,6 +279,27 @@ impl Hotplugs {
     }
 }
 
+/// The refresh of the mode the first lit CRTC shows, in Hz.
+fn crtc_refresh(display: &str) -> Option<f64> {
+    let (conn, screen) = RustConnection::connect(Some(display)).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let res = conn
+        .randr_get_screen_resources_current(root)
+        .ok()?
+        .reply()
+        .ok()?;
+    res.crtcs.iter().find_map(|&crtc| {
+        let info = conn
+            .randr_get_crtc_info(crtc, res.config_timestamp)
+            .ok()?
+            .reply()
+            .ok()?;
+        let mode = res.modes.iter().find(|m| m.id == info.mode)?;
+        let dots = f64::from(mode.htotal) * f64::from(mode.vtotal);
+        (dots > 0.0).then(|| f64::from(mode.dot_clock) / dots)
+    })
+}
+
 /// Kills and reaps the probe when it goes out of scope.
 struct Probe(Child);
 
@@ -378,6 +400,21 @@ async fn a_desktop_reading_the_crtc_finds_the_final_mode() {
         );
         done = seen.len();
     }
+    // A frame-rate change keeps the size and takes a mode at the new refresh, made and set as
+    // a resize's is: its reads may not find the configuration newer than the set either.
+    page.send("_arg_fps,120");
+    let at_rate = |rate: Option<f64>| rate.is_some_and(|r| (r - 120.0).abs() < 2.0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rate = crtc_refresh(&display);
+    while !at_rate(rate) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rate = crtc_refresh(&display);
+    }
+    checks.check(
+        "a frame-rate change sets the mode at its refresh",
+        at_rate(rate),
+        format!("{rate:?} Hz"),
+    );
     let (changes, hotplugs, ended) = watcher.stop();
     checks.check(
         "no read took a new mode for an output plugged in",
