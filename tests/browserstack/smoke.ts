@@ -5,7 +5,8 @@
  */
 
 // Selkies' web client on real browsers BrowserStack runs: each case opens the page a server on
-// this machine serves over HTTPS through the BrowserStack Local tunnel, waits for the stream,
+// this machine serves over HTTPS through the BrowserStack Local tunnel (iOS Safari, which takes
+// no certificate of the run's own, through a public Cloudflare one), waits for the stream,
 // then presses a button over the middle of the page and, on a desktop, a key, and checks the X
 // display received them where they were made. One server and display per transport, and one
 // browser on each at a time, so the input a case reads back is its own.
@@ -13,12 +14,14 @@
 //   BROWSERSTACK_USERNAME=... BROWSERSTACK_ACCESS_KEY=... BROWSERSTACK_LOCAL=/path/to/BrowserStackLocal \
 //     node tests/browserstack/smoke.ts
 //
-// SELKIES_TEST_SERVER names the server (`selkies` on PATH otherwise), SELKIES_WEB_ROOT a web client
+// CLOUDFLARED names the public tunnel's binary, which only the iOS case needs. SELKIES_TEST_SERVER
+// names the server (`selkies` on PATH otherwise), SELKIES_WEB_ROOT a web client
 // it serves in place of its own (scripts/ci/build-web.sh writes dist/web), BROWSERSTACK_DISPLAYS the X
 // displays the WebSockets and WebRTC servers capture (":99,:98"), BROWSERSTACK_CASES a subset of
 // the cases ("websockets:edge-windows,..."), and BROWSERSTACK_OUT where the report, the
 // screenshots and the server logs go (browserstack-out).
 
+import type { ChildProcess } from 'node:child_process';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -35,6 +38,13 @@ interface Platform {
   // Safari takes the self-signed certificate only through BrowserStack's own command, after
   // the warning has loaded
   safari: boolean;
+  // Reached through the public tunnel: iOS Safari stops at the self-signed certificate's warning,
+  // which no capability or tap gets past
+  public?: boolean;
+  // Taps at screen points through the driver's own tap: iOS's driver runs W3C actions only in the
+  // native context, where a page's element is unknown, and its translation of a page's points into
+  // the screen's misses by the toolbar below the page
+  nativeTap?: boolean;
 }
 
 const PLATFORMS: Record<string, Platform> = {
@@ -53,6 +63,13 @@ const PLATFORMS: Record<string, Platform> = {
     touch: true,
     safari: false,
   },
+  'safari-ios': {
+    caps: { browserName: 'safari', 'bstack:options': { deviceName: 'iPhone 17', osVersion: '26', realMobile: true } },
+    touch: true,
+    safari: false,
+    public: true,
+    nativeTap: true,
+  },
   // Samsung Keyboard, which on a Galaxy Z Fold leaves a field on the VirtualKeyboard API's manual policy down
   'chrome-samsung': {
     caps: { browserName: 'chrome', 'bstack:options': { deviceName: 'Samsung Galaxy S24', osVersion: '14.0', realMobile: true } },
@@ -68,8 +85,10 @@ const CASES: { mode: Mode; platform: string }[] = [
   { mode: 'websockets', platform: 'safari-macos' },
   { mode: 'websockets', platform: 'chrome-android' },
   { mode: 'websockets', platform: 'chrome-samsung' },
+  { mode: 'websockets', platform: 'safari-ios' },
   { mode: 'webrtc', platform: 'edge-windows' },
   { mode: 'webrtc', platform: 'safari-macos' },
+  { mode: 'webrtc', platform: 'safari-ios' },
 ];
 
 const PORTS: Record<Mode, number> = { websockets: 8443, webrtc: 8444 };
@@ -208,7 +227,7 @@ function centered(e: stack.XEvent, size: [number, number]): boolean {
 }
 
 async function runCase(mode: Mode, name: string, server: stack.Server, watcher: stack.XWatcher,
-  ctx: { user: string; key: string; id: string; out: string; build: string }): Promise<Result> {
+  ctx: { user: string; key: string; id: string; out: string; build: string; cloudflared?: string }): Promise<Result> {
   const platform = PLATFORMS[name];
   const result: Result = { mode, platform: name, ok: false, stream: '-', input: '-', keyboard: '-', note: '' };
   const logFrom = stack.logSize(server.log);
@@ -217,8 +236,7 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
     acceptInsecureCerts: true,
     'bstack:options': {
       ...platform.caps['bstack:options'],
-      local: true,
-      localIdentifier: ctx.id,
+      ...(platform.public ? {} : { local: true, localIdentifier: ctx.id }),
       projectName: 'selkies',
       buildName: ctx.build,
       sessionName: `${mode} ${name}`,
@@ -226,10 +244,16 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
     },
   };
   let browser: WebdriverIO.Browser | undefined;
+  let tunnel: ChildProcess | undefined;
   try {
+    let origin = `https://${stack.HOST}:${server.port}`;
+    if (platform.public) {
+      if (!ctx.cloudflared) throw new Error('CLOUDFLARED is not set');
+      ({ url: origin, proc: tunnel } = await stack.publicTunnel(ctx.cloudflared, server.port, ctx.out));
+    }
     browser = await remote({ protocol: 'https', hostname: 'hub-cloud.browserstack.com', port: 443, path: '/wd/hub',
       user: ctx.user, key: ctx.key, capabilities: caps, logLevel: 'warn', connectionRetryTimeout: 300_000 });
-    await browser.url(`https://${stack.HOST}:${server.port}/`);
+    await browser.url(`${origin}/#token=${server.token}`);
     if (platform.safari) {
       await pause(2000);
       await browser.execute('browserstack_executor: {"action": "acceptSsl"}');
@@ -266,13 +290,13 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
     }
     result.stream = describe(now) + (gesture ? ', after the Play Stream gesture' : '');
 
+    const offset = platform.nativeTap ? await screenOffset(browser) : null;
     const overlay = await browser.$('#overlayInput');
     await browser.execute(COUNT_INPUT);
     const since = Date.now();
     // BrowserStack's driver holds a short tap anywhere from tens of milliseconds to a second
     if (platform.touch) {
-      await browser.action('pointer', { parameters: { pointerType: 'touch' } })
-        .move({ origin: overlay }).down().pause(60).up().perform();
+      await tap(browser, offset, overlay);
     } else {
       await overlay.click();
     }
@@ -280,16 +304,16 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
     const size = await stack.screenSize(server.display);
     const counts = fields(JSON.parse(String(await browser.execute(INPUT_COUNTS))));
     const seen = { heldMs: numberOr(counts.heldMs), handledMs: numberOr(counts.handledMs) };
-    const tap = platform.touch ? `, a tap held ${seen.heldMs} ms and handled ${seen.handledMs} ms apart` : '';
+    const held = platform.touch ? `, a tap held ${seen.heldMs} ms and handled ${seen.handledMs} ms apart` : '';
     if (!press) {
       result.input = `no button press reached the display (${size[0]}x${size[1]}); the page got ${JSON.stringify(counts)}`;
       return result;
     }
     if (!centered(press, size)) {
-      result.input = `button ${press.button} at ${press.x},${press.y}, not the middle of ${size[0]}x${size[1]}${tap}`;
+      result.input = `button ${press.button} at ${press.x},${press.y}, not the middle of ${size[0]}x${size[1]}${held}`;
       return result;
     }
-    result.input = `button ${press.button} at ${press.x},${press.y} of ${size[0]}x${size[1]}${tap}`;
+    result.input = `button ${press.button} at ${press.x},${press.y} of ${size[0]}x${size[1]}${held}`;
     if (press.button !== 1) {
       // A long press's right click, from a tap held or handled past the long press
       if (!(platform.touch && press.button === 3
@@ -309,7 +333,7 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
       }
       result.input += '; key q';
     } else {
-      result.keyboard = await keyboard(browser);
+      result.keyboard = await keyboard(browser, offset);
       if (!result.keyboard.startsWith('raised')) return result;
     }
     result.ok = true;
@@ -324,7 +348,54 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
       await browser.execute(`browserstack_executor: ${JSON.stringify({ action: 'setSessionStatus', arguments: status })}`).catch(() => undefined);
       await browser.deleteSession().catch(() => undefined);
     }
+    if (tunnel) stack.stop(tunnel);
   }
+}
+
+/**
+ * Where the page sits among the screen's points, which the driver's own tap takes: a tap at the
+ * middle of the screen and the position the page's pointerdown reports for it. The session gets a
+ * press there.
+ * @param browser The case's session.
+ * @returns The screen point of the page's origin.
+ */
+async function screenOffset(browser: WebdriverIO.Browser): Promise<[number, number]> {
+  await browser.execute('window.__smokeAt = null; document.addEventListener("pointerdown", (e) => { window.__smokeAt = { x: e.clientX, y: e.clientY }; }, { capture: true, once: true });');
+  const screen = point(await browser.execute('return { x: screen.width / 2, y: screen.height / 2 };'));
+  if (!screen) throw new Error('the page reported no screen size');
+  await browser.execute('mobile: tap', { x: screen[0], y: screen[1] });
+  await pause(1000);
+  const at = point(await browser.execute('return window.__smokeAt;'));
+  if (!at) throw new Error('a tap at the middle of the screen reached no page');
+  return [screen[0] - at[0], screen[1] - at[1]];
+}
+
+/**
+ * A page's `{ x, y }`.
+ * @param value What the page returned.
+ * @returns The point, or null where the page gave none.
+ */
+function point(value: unknown): [number, number] | null {
+  const f = fields(value);
+  const x = numberOr(f.x), y = numberOr(f.y);
+  return x === undefined || y === undefined ? null : [x, y];
+}
+
+/**
+ * A finger's tap on `target`.
+ * @param browser The case's session.
+ * @param offset The page's origin among the screen's points (`screenOffset`), where taps are at those points.
+ * @param target What is tapped.
+ */
+async function tap(browser: WebdriverIO.Browser, offset: [number, number] | null, target: WebdriverIO.Element): Promise<void> {
+  if (offset) {
+    const at = point(await browser.execute('const r = arguments[0].getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 };', target));
+    if (!at) throw new Error('the page gave no position for the tapped element');
+    await browser.execute('mobile: tap', { x: at[0] + offset[0], y: at[1] + offset[1] });
+    return;
+  }
+  await browser.action('pointer', { parameters: { pointerType: 'touch' } })
+    .move({ origin: target }).down().pause(60).up().perform();
 }
 
 /**
@@ -333,14 +404,14 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
  * focus and `show()` is then tapped on a field of its own, for the engines where the button
  * leaves it out.
  * @param browser The case's session.
+ * @param offset Where taps are at the screen's points, the page's origin among them (`tap`).
  * @returns What came up.
  */
-async function keyboard(browser: WebdriverIO.Browser): Promise<string> {
+async function keyboard(browser: WebdriverIO.Browser, offset: [number, number] | null): Promise<string> {
   const shrink = async (target: WebdriverIO.Element): Promise<number> => {
     const height = async (): Promise<number> => Number(await browser.execute(VIEWPORT_HEIGHT));
     const before = await height();
-    await browser.action('pointer', { parameters: { pointerType: 'touch' } })
-      .move({ origin: target }).down().pause(60).up().perform();
+    await tap(browser, offset, target);
     await pause(KEYBOARD_MS);
     const after = await height();
     await browser.execute('if (document.activeElement) document.activeElement.blur();');
@@ -370,7 +441,7 @@ async function main(): Promise<number> {
   const tunnelBinary = need('BROWSERSTACK_LOCAL');
   const binary = process.env.SELKIES_TEST_SERVER || 'selkies';
   const picked = process.env.BROWSERSTACK_CASES?.split(',').map((s) => s.trim()).filter(Boolean);
-  const cases = CASES.filter((c) => !picked || picked.includes(`${c.mode}:${c.platform}`));
+  const cases = CASES.filter((c) => !picked?.length || picked.includes(`${c.mode}:${c.platform}`));
   if (!cases.length) throw new Error(`BROWSERSTACK_CASES matches none of ${CASES.map((c) => `${c.mode}:${c.platform}`).join(', ')}`);
   const [wsDisplay, wrDisplay] = (process.env.BROWSERSTACK_DISPLAYS ?? ':99,:98').split(',');
   const displays: Record<Mode, string> = { websockets: wsDisplay, webrtc: wrDisplay };
@@ -409,7 +480,7 @@ async function main(): Promise<number> {
     }
     await stack.tunnel(tunnelBinary, key, id, modes.map((m) => PORTS[m]), work);
     tunnelUp = true;
-    const ctx = { user, key, id, out, build };
+    const ctx = { user, key, id, out, build, cloudflared: process.env.CLOUDFLARED };
     const results: Result[] = [];
     // The transports side by side, each one's browsers in turn
     await Promise.all(modes.map(async (mode) => {
