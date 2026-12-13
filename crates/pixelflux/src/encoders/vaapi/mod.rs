@@ -3185,18 +3185,21 @@ const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = 0x0100_0000_0000_000f;
 /// Whether the VA-API driver named by `vendor` reads a DRM PRIME 2 dmabuf of `modifier` as it is
 /// laid out, rather than accepting `vaCreateSurfaces` and misreading the pixels.
 ///
-/// Intel's iHD refuses Arc DG2's and Gen 12's clear-color compressed modifiers
-/// (`I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC`, `I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC`), so the
-/// Wayland direct path falls back to compositing there. For Meteor Lake / Arrow Lake's
-/// `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC` and the multi-plane software-aux-table CCS modifiers,
-/// iHD's `SetSurfaceParameterFromModifier` returns success, yet its external-surface GMM setup
-/// drops the third clear-color plane, leaves `Surf.MmcMode` disabled (`GMM_MMC_DISABLED`), and
-/// leaves `BaseHeight` unaligned, so VPP converts the buffer into striped corruption (or hangs on
-/// 10-bit surfaces). The same switch also collapses `I915_FORMAT_MOD_Yf_TILED` onto plain
-/// `TILING_Y` without setting `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle.
-/// Refusing these modifiers ahead of `vaCreateSurfaces` sends direct scanout to the GLES
-/// compositor, whose Mesa `iris` importer reads all planes natively into the compositor's
-/// uncompressed target.
+/// Intel's iHD refuses Gen 9's CCS modifiers (`I915_FORMAT_MOD_Y_TILED_CCS`,
+/// `I915_FORMAT_MOD_Yf_TILED_CCS`), Gen 12's clear-color modifier
+/// (`I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC`), and all three Arc DG2 CCS modifiers
+/// (`I915_FORMAT_MOD_4_TILED_DG2_RC_CCS`, `I915_FORMAT_MOD_4_TILED_DG2_MC_CCS`,
+/// `I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC`) via `SetSurfaceParameterFromModifier`'s default case
+/// (`VA_STATUS_ERROR_INVALID_PARAMETER`), so `legacy_descriptor_reads` already keeps them off
+/// direct scanout. For Meteor Lake / Arrow Lake's `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC` and the
+/// multi-plane software-aux-table CCS modifiers, iHD's `SetSurfaceParameterFromModifier` returns
+/// success, yet its external-surface GMM setup drops the third clear-color plane, leaves
+/// `Surf.MmcMode` disabled (`GMM_MMC_DISABLED`), and leaves `BaseHeight` unaligned, so VPP
+/// converts the buffer into striped corruption (or hangs on 10-bit surfaces). The same switch
+/// also collapses `I915_FORMAT_MOD_Yf_TILED` onto plain `TILING_Y` without setting
+/// `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle. Refusing these modifiers ahead
+/// of `vaCreateSurfaces` sends direct scanout to the GLES compositor, whose Mesa `iris` importer
+/// reads all planes natively into the compositor's uncompressed target.
 fn driver_reads_modifier(vendor: &str, modifier: u64) -> bool {
     if !vendor.contains("iHD") {
         return true;
