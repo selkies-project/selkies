@@ -8,11 +8,12 @@
 //! The asynchronous Wayland session frontend.
 //!
 //! Registry discovery and initial configure use blocking round trips before the loop starts. The
-//! steady-state loop fairly selects socket readability, display batches, staged input, and
-//! shutdown. No branch is biased, so pointer storms cannot starve frames and frame bursts cannot
-//! starve keyboard or pointer delivery.
+//! steady-state loop fairly selects socket readability, display batches, clipboard updates,
+//! staged input, and shutdown. No branch is biased, so pointer storms cannot starve frames and
+//! frame bursts cannot starve keyboard or pointer delivery.
 
 mod buffer;
+mod clipboard;
 mod seat;
 mod surface;
 
@@ -20,15 +21,15 @@ use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 
+use log::info;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, watch};
-use tracing::info;
 use wayland_client::Connection;
 use wayland_client::backend::WaylandError;
 
 use crate::config::Config;
-use crate::event::{DisplayReceiver, InputEvent};
+use crate::event::{ClipboardEvent, DisplayReceiver, InputEvent};
 use surface::WaylandState;
 
 /// Connects to the already-running session compositor and presents QEMU events until shutdown.
@@ -41,6 +42,8 @@ pub async fn run(
     config: &Config,
     display: &mut DisplayReceiver,
     input: mpsc::Sender<InputEvent>,
+    clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+    clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let path = config.wayland_socket_path()?;
@@ -48,7 +51,16 @@ pub async fn run(
         .map_err(|error| format!("connect {}: {error}", path.display()))?;
     let connection = Connection::from_socket(stream)
         .map_err(|error| format!("open Wayland connection {}: {error}", path.display()))?;
-    let result = run_session(connection, config.consoles, display, &input, shutdown).await;
+    let result = run_session(
+        connection,
+        config.consoles,
+        display,
+        &input,
+        clipboard_to_qemu,
+        clipboard_from_qemu,
+        shutdown,
+    )
+    .await;
     let _ = input.try_send(InputEvent::ReleaseAll);
     result
 }
@@ -58,11 +70,13 @@ async fn run_session(
     consoles: u32,
     display: &mut DisplayReceiver,
     input: &mpsc::Sender<InputEvent>,
+    clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+    mut clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut event_queue = connection.new_event_queue::<WaylandState>();
     let queue = event_queue.handle();
-    let mut state = WaylandState::new(consoles, input.clone());
+    let mut state = WaylandState::new(consoles, input.clone(), clipboard_to_qemu);
     connection.display().get_registry(&queue, ());
     event_queue
         .roundtrip(&mut state)
@@ -72,10 +86,18 @@ async fn run_session(
         .roundtrip(&mut state)
         .map_err(|error| format!("Wayland initial configure: {error}"))?;
     state.ensure_relative_pointer(&queue);
+    state.ensure_data_control(&queue);
     connection
         .flush()
         .map_err(|error| format!("flush Wayland initialization: {error}"))?;
-    info!(target: "wayland", consoles = state.active_console_count(), dmabuf = state.has_dmabuf(), relative_pointer = state.has_relative_pointer(), "Wayland session connected");
+    info!(
+        target: "wayland",
+        "Wayland session connected: consoles={}, dmabuf={}, relative_pointer={}, clipboard={}",
+        state.active_console_count(),
+        state.has_dmabuf(),
+        state.has_relative_pointer(),
+        state.has_clipboard()
+    );
 
     let fd = connection
         .as_fd()
@@ -117,8 +139,20 @@ async fn run_session(
                 for event in display.drain_now(32) {
                     state.handle_display(event, &queue);
                 }
-                state.flush_damage();
+                state.flush_damage(&queue);
                 connection.flush().map_err(|error| format!("flush scanout commit: {error}"))?;
+            }
+            clip = recv_optional(&mut clipboard_from_qemu), if clipboard_from_qemu.is_some() => {
+                drop(read_guard);
+                match clip {
+                    Some(event) => {
+                        state.clipboard.apply_from_qemu(event, &queue);
+                        connection.flush().map_err(|error| format!("flush clipboard request: {error}"))?;
+                    }
+                    None => {
+                        clipboard_from_qemu = None;
+                    }
+                }
             }
             permit = input.reserve(), if !state.input_outbox.is_empty() => {
                 drop(read_guard);
@@ -133,5 +167,12 @@ async fn run_session(
                 }
             }
         }
+    }
+}
+
+async fn recv_optional<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match receiver.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }

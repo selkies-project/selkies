@@ -5,24 +5,25 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! `wl_seat` keyboard, pointer, high-resolution wheel, and relative-pointer input.
+//! `wl_seat` keyboard, pointer, high-resolution wheel, relative-pointer, and multi-touch input.
 //!
 //! Absolute and relative motion coalesce only when adjacent and for the same console. Discrete
-//! keys, buttons, wheel events, and resize transitions retain chronological order through the
-//! bounded channel and its ordered overflow queue.
+//! keys, buttons, wheel events, touch endpoints, and resize transitions retain chronological order
+//! through the bounded channel and its ordered overflow queue.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
     self, ZwpRelativePointerV1,
 };
 
-use crate::event::InputEvent;
+use crate::event::{InputEvent, TouchKind};
 use crate::wayland::surface::WaylandState;
 
 const INPUT_BACKLOG: usize = 512;
@@ -108,7 +109,12 @@ impl InputOutbox {
 fn is_motion(event: &InputEvent) -> bool {
     matches!(
         event,
-        InputEvent::PointerAbsolute { .. } | InputEvent::PointerRelative { .. }
+        InputEvent::PointerAbsolute { .. }
+            | InputEvent::PointerRelative { .. }
+            | InputEvent::Touch {
+                kind: TouchKind::Update,
+                ..
+            }
     )
 }
 
@@ -121,6 +127,7 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 y: last_y,
                 surface_width: last_width,
                 surface_height: last_height,
+                enter: false,
             },
             InputEvent::PointerAbsolute {
                 console,
@@ -128,6 +135,7 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 y,
                 surface_width,
                 surface_height,
+                enter: false,
             },
         ) if *last_console == *console => {
             *last_x = *x;
@@ -148,11 +156,46 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
             *last_dy += *dy;
             true
         }
+        (
+            InputEvent::Touch {
+                console: last_console,
+                kind: TouchKind::Update,
+                slot: last_slot,
+                x: last_x,
+                y: last_y,
+                surface_width: last_width,
+                surface_height: last_height,
+            },
+            InputEvent::Touch {
+                console,
+                kind: TouchKind::Update,
+                slot,
+                x,
+                y,
+                surface_width,
+                surface_height,
+            },
+        ) if *last_console == *console && *last_slot == *slot => {
+            *last_x = *x;
+            *last_y = *y;
+            *last_width = *surface_width;
+            *last_height = *surface_height;
+            true
+        }
         _ => false,
     }
 }
 
-/// Wheel and fractional-detent state accumulated between `wl_pointer.frame` events.
+/// Active multi-touch contact tracked across `wl_touch` `down`/`motion`/`up`/`cancel`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActiveTouch {
+    console: u32,
+    is_toplevel: bool,
+    x: f64,
+    y: f64,
+}
+
+/// Wheel, fractional-detent, and active touch state for one seat.
 #[derive(Debug, Default)]
 pub(crate) struct SeatInputState {
     vertical_120: i32,
@@ -164,6 +207,7 @@ pub(crate) struct SeatInputState {
     frame_continuous_vertical: f64,
     frame_continuous_horizontal: f64,
     frame_discrete: bool,
+    touches: HashMap<i32, ActiveTouch>,
 }
 
 impl SeatInputState {
@@ -234,8 +278,16 @@ impl SeatInputState {
         })
     }
 
-    fn reset(&mut self) {
-        *self = Self::default();
+    fn reset_pointer(&mut self) {
+        self.vertical_120 = 0;
+        self.horizontal_120 = 0;
+        self.continuous_vertical = 0.0;
+        self.continuous_horizontal = 0.0;
+        self.frame_vertical = 0;
+        self.frame_horizontal = 0;
+        self.frame_continuous_vertical = 0.0;
+        self.frame_continuous_horizontal = 0.0;
+        self.frame_discrete = false;
     }
 }
 
@@ -285,6 +337,14 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 keyboard.release();
                 state.emit_input(InputEvent::ReleaseAll);
             }
+
+            let touch = capabilities.contains(wl_seat::Capability::Touch);
+            if touch && state.touch.is_none() {
+                state.touch = Some(seat.get_touch(queue, ()));
+            } else if !touch && let Some(touch) = state.touch.take() {
+                touch.release();
+                state.seat_state.touches.clear();
+            }
         }
     }
 }
@@ -292,7 +352,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
 impl WaylandState {
     fn pointer_leave(&mut self) {
         self.pointer_enter_serial = None;
-        self.seat_state.reset();
+        self.seat_state.reset_pointer();
     }
 
     fn keyboard_leave(&mut self) {
@@ -354,19 +414,22 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 surface_x,
                 surface_y,
             } => {
-                let Some(console) = state.surface_console(&surface) else {
+                let Some((console, is_toplevel)) = state.surface_target(&surface) else {
                     return;
                 };
                 state.focused_console = console;
+                state.pointer_surface_is_toplevel = is_toplevel;
                 state.pointer_enter_serial = Some(serial);
                 state.apply_cursor();
-                let (surface_width, surface_height) = state.dimensions_for(console);
+                let (x, y, surface_width, surface_height) =
+                    state.map_surface_coords(console, is_toplevel, surface_x, surface_y);
                 state.emit_input(InputEvent::PointerAbsolute {
                     console,
-                    x: surface_x,
-                    y: surface_y,
+                    x,
+                    y,
                     surface_width,
                     surface_height,
+                    enter: true,
                 });
             }
             wl_pointer::Event::Motion {
@@ -375,13 +438,19 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 ..
             } => {
                 let console = state.focused_console;
-                let (surface_width, surface_height) = state.dimensions_for(console);
+                let (x, y, surface_width, surface_height) = state.map_surface_coords(
+                    console,
+                    state.pointer_surface_is_toplevel,
+                    surface_x,
+                    surface_y,
+                );
                 state.emit_input(InputEvent::PointerAbsolute {
                     console,
-                    x: surface_x,
-                    y: surface_y,
+                    x,
+                    y,
                     surface_width,
                     surface_height,
+                    enter: false,
                 });
             }
             wl_pointer::Event::Button {
@@ -420,6 +489,125 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 }
             }
             wl_pointer::Event::Leave { .. } => state.pointer_leave(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlTouch, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _touch: &WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _connection: &Connection,
+        _queue: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                let Some((console, is_toplevel)) = state.surface_target(&surface) else {
+                    return;
+                };
+                let Ok(slot) = u64::try_from(id) else {
+                    return;
+                };
+                state.focused_console = console;
+                let (x, y, surface_width, surface_height) =
+                    state.map_surface_coords(console, is_toplevel, x, y);
+                state.seat_state.touches.insert(
+                    id,
+                    ActiveTouch {
+                        console,
+                        is_toplevel,
+                        x,
+                        y,
+                    },
+                );
+                state.emit_input(InputEvent::Touch {
+                    console,
+                    kind: TouchKind::Begin,
+                    slot,
+                    x,
+                    y,
+                    surface_width,
+                    surface_height,
+                });
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let Ok(slot) = u64::try_from(id) else {
+                    return;
+                };
+                let Some((console, is_toplevel)) = state
+                    .seat_state
+                    .touches
+                    .get(&id)
+                    .map(|active| (active.console, active.is_toplevel))
+                else {
+                    return;
+                };
+                let (x, y, surface_width, surface_height) =
+                    state.map_surface_coords(console, is_toplevel, x, y);
+                if let Some(active) = state.seat_state.touches.get_mut(&id) {
+                    active.x = x;
+                    active.y = y;
+                }
+                state.emit_input(InputEvent::Touch {
+                    console,
+                    kind: TouchKind::Update,
+                    slot,
+                    x,
+                    y,
+                    surface_width,
+                    surface_height,
+                });
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let Ok(slot) = u64::try_from(id) else {
+                    return;
+                };
+                let Some(active) = state.seat_state.touches.remove(&id) else {
+                    return;
+                };
+                let (_, _, surface_width, surface_height) = state.map_surface_coords(
+                    active.console,
+                    active.is_toplevel,
+                    active.x,
+                    active.y,
+                );
+                state.emit_input(InputEvent::Touch {
+                    console: active.console,
+                    kind: TouchKind::End,
+                    slot,
+                    x: active.x,
+                    y: active.y,
+                    surface_width,
+                    surface_height,
+                });
+            }
+            wl_touch::Event::Cancel => {
+                let active: Vec<(i32, ActiveTouch)> = state.seat_state.touches.drain().collect();
+                for (id, touch) in active {
+                    if let Ok(slot) = u64::try_from(id) {
+                        let (_, _, surface_width, surface_height) = state.map_surface_coords(
+                            touch.console,
+                            touch.is_toplevel,
+                            touch.x,
+                            touch.y,
+                        );
+                        state.emit_input(InputEvent::Touch {
+                            console: touch.console,
+                            kind: TouchKind::Cancel,
+                            slot,
+                            x: touch.x,
+                            y: touch.y,
+                            surface_width,
+                            surface_height,
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -508,7 +696,7 @@ mod tests {
     #[test]
     fn pointer_focus_changes_do_not_release_held_keys() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender);
+        let mut state = WaylandState::new(2, sender, None);
         state.emit_input(InputEvent::Key {
             console: 0,
             evdev_code: 30,
@@ -530,7 +718,7 @@ mod tests {
     #[test]
     fn keyboard_leave_releases_held_keys() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender);
+        let mut state = WaylandState::new(2, sender, None);
         state.emit_input(InputEvent::Key {
             console: 1,
             evdev_code: 30,
@@ -554,6 +742,7 @@ mod tests {
                     y: 10.0,
                     surface_width: 500,
                     surface_height: 100,
+                    enter: false,
                 },
             );
             if index == 100 {

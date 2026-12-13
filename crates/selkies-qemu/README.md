@@ -1,118 +1,199 @@
 # selkies-qemu
 
 `selkies-qemu` is a standalone session client that connects a running QEMU
-`org.qemu.Display1` peer to the running Selkies Wayland compositor. It is an
+`org.qemu.Display1` VM to the running Selkies Wayland compositor. It is an
 ordinary Wayland application: it does not start or supervise QEMU, the Selkies
-server, or a compositor.
+server, or a compositor, and it leaves the container desktop stack untouched.
 
 The crate is licensed under MPL-2.0. Every Rust source file carries the
 `SPDX-License-Identifier: MPL-2.0` marker as well as the workspace license
 header.
 
-## Display and input
+## Display, scaling, input, and clipboard
 
-- `org.qemu.Display1.VM` discovers the VM name, UUID, and console IDs.
-- `Console_0` is required; `Console_1` is attached when requested and present.
-  Each console gets a fullscreen xdg-toplevel on the corresponding Wayland
-  output.
-- `Listener.Unix.Map.ScanoutMap` passes a validated descriptor directly to
-  `wl_shm`. A two-slot, most-recently-used buffer cache reuses one pool and two
-  buffers across QEMU's alternating backing slots, without per-frame `mmap` or
-  pool creation.
-- `Listener.Unix.ScanoutDMABUF2` imports one to four planes through
-  `zwp_linux_dmabuf_v1`. `wp_viewporter` handles a cropped scanout without a
-  CPU copy. Legacy `ScanoutDMABUF` and `UpdateDMABUF` are also accepted.
-- Inline `Scanout` and `Update` are the fallback. Native XRGB/ARGB data is
-  copied row-wise; BGR and RGB variants are converted into native Wayland
-  layouts. Inline and cursor allocations are reused when their geometry stays
-  unchanged.
-- `CursorDefine` supplies a premultiplied hardware cursor surface, and
-  `MouseSet` controls its visibility. `Disable` detaches the affected output.
-- `wl_seat` supplies raw evdev keyboard codes, absolute pointer positions,
-  buttons, and wheel input. `zwp_relative_pointer_v1` supplies unaccelerated
-  relative motion. The bridge maps these to QEMU keyboard and mouse methods.
-- `xdg_toplevel` configure sizes become `Console.SetUIInfo`. The second console
-  is placed immediately to the right of the primary console.
+- **Graphic console discovery:** `org.qemu.Display1.VM` discovers the VM
+  identity and console list, filtering for `Type == "Graphic"` consoles
+  (skipping serial and monitor text consoles). Each attached graphic console
+  (up to 2) gets a fullscreen opaque xdg-toplevel on its corresponding Wayland
+  output, with an explicit `wl_region` opaque region so Selkies' compositor can
+  direct-scanout `ARGB8888`/`ABGR8888` DMA-BUFs and `wl_shm` buffers without
+  compositing.
+- **Zero-copy scanouts:**
+  - `Listener.Unix.Map.ScanoutMap` passes a validated descriptor directly to
+    `wl_shm`. A two-slot, most-recently-used buffer cache reuses one pool and
+    two buffers across QEMU's alternating backing slots, without per-frame
+    `mmap` or pool creation.
+  - `Listener.Unix.ScanoutDMABUF2` imports one to four planes through
+    `zwp_linux_dmabuf_v1`, using `wp_viewporter` for cropped scanouts without a
+    CPU copy. Legacy `ScanoutDMABUF` and `UpdateDMABUF` are also accepted.
+  - Inline `Scanout` and `Update` use a double-buffered `wl_shm` swapchain keyed
+    by `wl_buffer.release`, preventing tearing against asynchronous encoders.
+- **Aspect-preserving framing & mode switches:** Whenever the guest framebuffer
+  matches the Wayland output size, `selkies-qemu` attaches directly to the
+  toplevel surface for zero-copy direct scanout. Whenever the guest resolution
+  differs (BIOS/UEFI `640x480`, bootloaders, or guests that ignore EDID hotplug
+  resize), `selkies-qemu` automatically centers and aspect-fits the guest on a
+  black fullscreen backdrop via `wl_subcompositor` + `wp_viewporter`, keeping
+  pointer and touch coordinates aligned instead of pinning the guest to the top
+  left. On `Listener.Disable` (such as a Linux VGA-to-KMS handover), the
+  toplevel cleanly re-acknowledges a fresh configure before remapping.
+- **Cursor and input:**
+  - `CursorDefine` supplies a premultiplied hardware cursor surface, and
+    `MouseSet` controls its visibility.
+  - `wl_seat` supplies raw evdev keyboard codes (translated to QEMU `qnum`
+    scancodes with bit 7 set for extended keys), absolute pointer positions,
+    buttons, high-resolution wheel detents (press and release), and multi-touch
+    (`org.qemu.Display1.MultiTouch`). `zwp_relative_pointer_v1` supplies
+    unaccelerated relative motion. Live `Mouse.IsAbsolute` transitions are
+    tracked via `PropertiesChanged`, and absolute pointer motion synthesizes
+    relative deltas while the guest is in relative mode (such as BIOS or GRUB).
+  - `xdg_toplevel` configure sizes (scaled by `wl_output` scale) become
+    `Console.SetUIInfo`, with the second console placed immediately to the right
+    of the primary console.
+- **Clipboard:** `org.qemu.Display1.Clipboard` bridges UTF-8 plain text
+  bidirectionally with Wayland's `ext_data_control_v1`. Guest clipboard sync
+  requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`
+  device and `spice-vdagent` running inside the guest OS.
 
-The display queue is bounded and coalesces stale scanouts without reordering
-cursor or disable transitions. The steady-state Wayland loop uses an unbiased
-`tokio::select!`, so input and frames cannot monopolize one another.
+## Audio and microphone
 
-## Audio
+QEMU's standard D-Bus audio interface (`-audiodev dbus`) streams PCM directly
+over the same `org.qemu.Display1` connection without extra network sockets:
 
-With QEMU configured for `-audiodev dbus`, the client registers both
-`AudioOutListener` and, when `--microphone` is selected, `AudioInListener`.
+```sh
+-audiodev dbus,id=guest-audio \
+-display dbus,p2p=yes,gl=on,audiodev=guest-audio \
+-device intel-hda -device hda-duplex,audiodev=guest-audio
+```
 
-Playback accepts the PCM layouts QEMU advertises through `Init`, aligns writes
-to complete frames, and uses an eight-chunk drop-oldest queue so a slow sink
-cannot back up QEMU's audio timer. `AudioInListener.Read` is synchronous and
-non-blocking: an underrun returns an empty byte array immediately.
+`selkies-qemu` registers `AudioOutListener` (guest playback) and, when
+`--microphone` is passed in `pulse` mode, `AudioInListener` (guest capture).
+If QEMU was started without `-audiodev dbus`, `selkies-qemu` logs a warning and
+continues with display and input.
 
 `--audio-mode` selects:
 
-- `pulse` (default): playback through `pacat` and optional capture through
-  `parec`, both found on `PATH`. Format changes restart the utility with the
-  negotiated layout. The sound server itself is never started by this crate.
-- `stdout`: raw negotiated PCM bytes on standard output. This is not a WAV
-  stream; redirect it only where raw PCM is expected.
-- `null`: consume playback without producing sound. Capture remains available
-  to the D-Bus peer when a microphone ring is supplied.
+- `pulse` (default): lazy-starting, self-healing playback through `pacat` and
+  optional capture through `parec`, both found on `PATH`. Guest mute and volume
+  controls are applied in-stream, and format changes or PulseAudio restarts
+  respawn the helper cleanly. The sound server itself is never started by this
+  crate.
+- `stdout`: raw negotiated PCM bytes on standard output (not WAV).
+- `null`: consume playback without producing sound.
 - `off`: do not register audio listeners.
 
-`--audio-sink`, `--audio-source`, and `--pulse-server` customize PulseAudio
-without embedding any deployment address. `SIGINT` and `SIGTERM` stop all tasks
-and audio helpers.
+### Wiring audio into Selkies
+
+Selkies captures audio from a PulseAudio or PipeWire-Pulse null sink named
+`output` (default `--audio-device-name output.monitor`) and optionally creates
+`output.SelkiesVirtualMic` for browser microphone uplink.
+
+1. Run a session PulseAudio daemon (`pulseaudio --start --exit-idle-time=-1`)
+   or headless PipeWire stack (`pipewire`, `wireplumber`, and `pipewire-pulse`
+   sharing an isolated `XDG_RUNTIME_DIR`).
+2. Create the `output` null sink if Selkies has not created it yet:
+   ```sh
+   pactl load-module module-null-sink sink_name=output rate=48000 channels=2
+   ```
+3. Point both `selkies` and `selkies-qemu` at the same `PULSE_SERVER` and pass
+   `--audio-sink output` to `selkies-qemu` (plus `--microphone --audio-source output.SelkiesVirtualMic`
+   if microphone forwarding is enabled).
+
+## Pruning container-only Selkies UI (`--print-selkies-env`)
+
+Selkies' dashboard is designed for container desktops and includes features
+that cannot reach inside a VM (host `/dev/uinput` gamepads, host V4L2 webcam,
+host filesystem transfer, `proot-apps`, container CUPS printing, host DPI/CSS
+scaling, and window-manager color schemes).
+
+`selkies-qemu --print-selkies-env` generates a ready-to-use `SELKIES_*`
+environment profile that disables and hides every non-functional menu section
+without modifying the core Selkies server or web dashboard:
+
+- **Live capability probe** (when `--qmp`, `--dbus-addr`, or `--p2p` is given):
+  probes QEMU's `org.qemu.Display1` tree (and `query-chardev` over QMP) plus
+  `pactl info`:
+  - Enables `SELKIES_SECOND_SCREEN` only when at least 2 graphic consoles are
+    attached.
+  - Enables `SELKIES_AUDIO_ENABLED` and audio sidebar controls only when QEMU
+    exposes `/org/qemu/Display1/Audio`, `--audio-mode pulse` is selected, and a
+    PulseAudio/PipeWire-Pulse server answers `pactl info`.
+  - Enables `SELKIES_MICROPHONE_ENABLED` only when audio is active and
+    `--microphone` is requested.
+  - Hides clipboard automatically when `--no-clipboard` is passed, when QEMU
+    lacks `/org/qemu/Display1/Clipboard`, or when QMP `query-chardev` shows no
+    `qemu-vdagent` device. Always locks `SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked`
+    because `selkies-qemu` currently bridges UTF-8 text only.
+- **Static profile mode** (no transport flags): emits the same pruned profile
+  from CLI flags alone (`--consoles`, `--audio-mode`, `--microphone`,
+  `--no-clipboard`, `--fixed-resolution`).
+- **Fixed-resolution guests** (`--fixed-resolution WxH`): emits
+  `SELKIES_MANUAL_RESOLUTION=true|locked`, `SELKIES_MANUAL_WIDTH=W`, and
+  `SELKIES_MANUAL_HEIGHT=H`. This hides non-functional resolution pickers,
+  keeps zero-copy direct scanout active at the guest's native resolution, and
+  makes the dashboard's **Scale Locally** toggle center or fit cleanly in the
+  browser viewport.
+
+Use `--env-format shell` (default, `export KEY='VALUE'` for `eval`) or
+`--env-format dotenv` (`KEY=VALUE` for systemd `EnvironmentFile` / Docker
+`--env-file`).
 
 ## Running
 
-Start QEMU with a peer-to-peer D-Bus display and the D-Bus audio backend. For
-example, adjust the device model and socket for the local VM:
+### Mode 1: Standalone QEMU without a `dbus-daemon` (`--qmp`)
+
+Start QEMU with `-display dbus,p2p=yes`, QMP, audio, and optional `qemu-vdagent`
+clipboard:
 
 ```sh
-export QEMU_DBUS_ADDR="unix:path=/run/user/$UID/qemu-display.sock"
 qemu-system-x86_64 \
-  -display "dbus,addr=$QEMU_DBUS_ADDR,p2p=on" \
+  -enable-kvm -machine q35 -m 4G -smp 4 \
+  -device virtio-vga-gl \
   -audiodev dbus,id=guest-audio \
-  -device intel-hda \
-  -device hda-duplex,audiodev=guest-audio
+  -display dbus,p2p=yes,gl=on,audiodev=guest-audio \
+  -qmp unix:/run/user/$UID/qemu-qmp.sock,server=on,wait=off \
+  -device intel-hda -device hda-duplex,audiodev=guest-audio \
+  -device qemu-xhci -device usb-tablet -device usb-kbd \
+  -device virtio-serial-pci \
+  -chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on \
+  -device virtserialport,chardev=vdagent0,name=com.redhat.spice.0
 ```
 
-In the Selkies session, as the same user that owns the compositor socket:
+Probe QEMU for the tailored Selkies environment, launch `selkies --wayland`, and
+attach `selkies-qemu`:
 
 ```sh
-export XDG_RUNTIME_DIR="/run/user/$UID"
-export WAYLAND_DISPLAY=wayland-0
-cargo run -p selkies-qemu -- --consoles 2
+eval "$(selkies-qemu --print-selkies-env --qmp /run/user/$UID/qemu-qmp.sock --wait)"
+selkies --wayland &
+selkies-qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output
 ```
 
-Run `selkies-qemu --help` for every option. `QEMU_DBUS_ADDR` or `--dbus-addr`
-is required. `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `QEMU_CONSOLES`,
-`QEMU_AUDIO_MODE`, `QEMU_AUDIO_SINK`, `QEMU_AUDIO_SOURCE`, `QEMU_MICROPHONE`,
-`PULSE_SERVER`, and `LOG_LEVEL` provide environment equivalents.
+For a guest that does not auto-resize on EDID hotplug (for example, a live ISO
+or installer running at `1920x1080`), add `--fixed-resolution 1920x1080` to the
+`--print-selkies-env` call (and `--no-clipboard` if the guest does not run
+`spice-vdagent`).
 
-## D-Bus authentication and user IDs
+### Mode 2: libvirt or a `dbus-daemon` message bus (`--dbus-addr`)
 
-The control connection is `zbus` 6 with `default-features = false`, the
-workspace's `default-rt`, and the `tokio`, `p2p`, `proxy`, and `service`
-features. It explicitly uses `EXTERNAL` authentication and D-Bus Unix file
-descriptor passing. Listener sockets are connected, authenticated socket pairs;
-there is no `dbus-daemon` and no custom D-Bus wire codec.
+With libvirt `<graphics type='dbus'/>` (which runs a private per-VM
+`dbus-daemon`) or standalone QEMU `-display dbus,addr=unix:path=...`:
 
-Running the bridge as QEMU's user makes `EXTERNAL` work out of the box: the
-kernel reports the same UID at both ends. `zbus` also supports `ANONYMOUS`, but
-QEMU's Linux server does not enable anonymous authentication, so it is not a
-portable fallback.
+```sh
+eval "$(selkies-qemu --print-selkies-env --dbus-addr unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock)"
+selkies --wayland &
+selkies-qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --audio-sink output
+```
 
-A Docker Compose sidecar running the bridge under a different UID can fail
-`EXTERNAL` even when the socket and its mount namespace are shared. Such a
-deployment may optionally need `DBUS_COOKIE_SHA1` and a shared GLib keyring.
-That would be a deliberate second authentication implementation, not something
-silently enabled here. The initial PR documents this boundary for maintainer
-feedback rather than adding a second wire codec.
+Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`
+for a direct P2P listener address, or `--dbus-fd N` when a launcher (such as
+`virDomainOpenGraphicsFD`) passes an already-connected socket descriptor.
+
+Run `selkies-qemu --help` for every option and environment variable.
 
 ## Tests
 
-No QEMU binary, VM, compositor, PulseAudio server, or `dbus-daemon` is needed:
+VM-free unit and mock-peer tests require no QEMU binary, VM, compositor,
+PulseAudio server, or `dbus-daemon`:
 
 ```sh
 cargo fmt --check
@@ -120,9 +201,9 @@ cargo clippy -p selkies-qemu --all-targets -- -D warnings
 cargo test -p selkies-qemu
 ```
 
-Unit tests cover configuration, key maps, geometry, pixel conversion, PCM
-alignment and queueing, and stale-frame coalescing. The integration test serves
-a real `zbus` P2P `org.qemu.Display1` stand-in over a temporary Unix socket. It
-round-trips listener registration, shared descriptors, inline and DMA-BUF
-scanouts, damage, cursor events, keyboard, absolute and relative pointer input,
-buttons, resize, playback PCM, and non-blocking microphone reads.
+On a Linux host with `qemu-system-x86_64` and `dbus-daemon` installed, run the
+live QEMU integration tests as well:
+
+```sh
+cargo test -p selkies-qemu --test live_qemu -- --ignored
+```

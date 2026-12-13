@@ -10,17 +10,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use log::{error, info, warn};
 use selkies_qemu::config::{Action, Config, USAGE};
 use selkies_qemu::dbus::QemuClient;
 use selkies_qemu::dbus::audio::{
     AudioOut, AudioOutputThread, MICROPHONE_CAPACITY, Microphone, run_microphone,
 };
-use selkies_qemu::event::{InputEvent, display_channel};
+use selkies_qemu::event::{ClipboardEvent, InputEvent, display_channel};
+use selkies_qemu::profile::{render_selkies_env, resolve_capabilities};
 use selkies_qemu::wayland;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
@@ -33,12 +33,37 @@ async fn main() {
             println!("selkies-qemu {}", env!("CARGO_PKG_VERSION"));
             0
         }
+        Ok(Action::PrintSelkiesEnv(request)) => {
+            selkies_qemu::log::init(&request.log_level);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let result = tokio::select! {
+                res = resolve_capabilities(&request, shutdown_rx) => res,
+                signal = termination_signal() => {
+                    let _ = shutdown_tx.send(true);
+                    match signal {
+                        Ok(()) => Err("canceled".to_owned()),
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            match result {
+                Ok(caps) => {
+                    print!("{}", render_selkies_env(&caps, request.format));
+                    0
+                }
+                Err(error) => {
+                    error!(target: "main", "probe failed: {error}");
+                    eprintln!("selkies-qemu: {error}");
+                    1
+                }
+            }
+        }
         Ok(Action::Run(config)) => {
-            init_logging(&config.log_level);
-            match run(config).await {
+            selkies_qemu::log::init(&config.log_level);
+            match run(*config).await {
                 Ok(()) => 0,
                 Err(error) => {
-                    error!(target: "main", %error, "session ended with an error");
+                    error!(target: "main", "session ended with an error: {error}");
                     eprintln!("selkies-qemu: {error}");
                     1
                 }
@@ -52,18 +77,23 @@ async fn main() {
     std::process::exit(code);
 }
 
-fn init_logging(level: &str) {
-    let filter = EnvFilter::new(format!("selkies_qemu={level},warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
-}
-
 async fn run(mut config: Config) -> Result<(), String> {
     let (display_sender, mut display_receiver) = display_channel();
     let (input_sender, input_receiver) = mpsc::channel::<InputEvent>(256);
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+    let (clip_to_wayland_tx, clip_to_wayland_rx) = if config.clipboard {
+        let (tx, rx) = mpsc::channel::<ClipboardEvent>(16);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let (clip_to_qemu_tx, clip_to_qemu_rx) = if config.clipboard {
+        let (tx, rx) = mpsc::channel::<ClipboardEvent>(16);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
     let audio_output = AudioOut::new();
     let microphone = Microphone::new(MICROPHONE_CAPACITY);
     let playback = if config.audio_mode.plays_output() {
@@ -72,23 +102,35 @@ async fn run(mut config: Config) -> Result<(), String> {
         None
     };
 
-    let client = Arc::new(
-        QemuClient::connect(
+    let client = tokio::select! {
+        result = QemuClient::connect(
             &config,
             display_sender,
             audio_output,
             Arc::clone(&microphone),
-        )
-        .await?,
+            clip_to_wayland_tx,
+            shutdown_receiver.clone(),
+        ) => Arc::new(result?),
+        signal = termination_signal() => {
+            let _ = shutdown_sender.send(true);
+            drop(playback);
+            return signal;
+        }
+    };
+    config.consoles = u32::try_from(client.consoles().len()).unwrap_or(1).max(1);
+    let active_clip_to_qemu_tx = client.has_clipboard().then_some(clip_to_qemu_tx).flatten();
+    let active_clip_to_qemu_rx = client.has_clipboard().then_some(clip_to_qemu_rx).flatten();
+    let active_clip_from_qemu_rx = client
+        .has_clipboard()
+        .then_some(clip_to_wayland_rx)
+        .flatten();
+    info!(
+        target: "main",
+        "QEMU session bridge active: consoles={:?}, callbacks={}, clipboard={}",
+        client.consoles(),
+        client.callback_count(),
+        client.has_clipboard()
     );
-    config.consoles = client
-        .consoles()
-        .iter()
-        .max()
-        .copied()
-        .unwrap_or(0)
-        .saturating_add(1);
-    info!(target: "main", consoles = ?client.consoles(), callbacks = client.callback_count(), "QEMU session bridge active");
 
     let microphone_task = if config.microphone && config.audio_mode.captures_input() {
         let config = config.clone();
@@ -103,21 +145,41 @@ async fn run(mut config: Config) -> Result<(), String> {
         let config = config.clone();
         let input = input_sender.clone();
         let shutdown = shutdown_receiver.clone();
-        async move { wayland::run(&config, &mut display_receiver, input, shutdown).await }
+        async move {
+            wayland::run(
+                &config,
+                &mut display_receiver,
+                input,
+                active_clip_to_qemu_tx,
+                active_clip_from_qemu_rx,
+                shutdown,
+            )
+            .await
+        }
     });
     let input_task = tokio::spawn({
         let client = Arc::clone(&client);
-        async move { client.run_input(input_receiver, shutdown_receiver).await }
+        async move {
+            client
+                .run_input(input_receiver, active_clip_to_qemu_rx, shutdown_receiver)
+                .await
+        }
     });
 
     let mut tasks = Tasks {
-        wayland: wayland_task,
-        input: input_task,
+        wayland: Some(wayland_task),
+        input: Some(input_task),
         microphone: microphone_task,
     };
     let outcome = tokio::select! {
-        result = &mut tasks.wayland => flatten_join(result),
-        result = &mut tasks.input => flatten_join(result),
+        result = tasks.wayland.as_mut().expect("wayland task active") => {
+            tasks.wayland = None;
+            flatten_join(result)
+        }
+        result = tasks.input.as_mut().expect("input task active") => {
+            tasks.input = None;
+            flatten_join(result)
+        }
         _ = client.closed() => Err("QEMU D-Bus control connection closed".to_owned()),
         result = termination_signal() => result,
     };
@@ -128,15 +190,19 @@ async fn run(mut config: Config) -> Result<(), String> {
 }
 
 struct Tasks {
-    wayland: JoinHandle<Result<(), String>>,
-    input: JoinHandle<Result<(), String>>,
+    wayland: Option<JoinHandle<Result<(), String>>>,
+    input: Option<JoinHandle<Result<(), String>>>,
     microphone: Option<JoinHandle<()>>,
 }
 
 impl Tasks {
     async fn stop(&mut self) {
-        stop_with_timeout(&mut self.wayland).await;
-        stop_with_timeout(&mut self.input).await;
+        if let Some(mut wayland) = self.wayland.take() {
+            stop_with_timeout(&mut wayland).await;
+        }
+        if let Some(mut input) = self.input.take() {
+            stop_with_timeout(&mut input).await;
+        }
         if let Some(microphone) = self.microphone.as_mut()
             && tokio::time::timeout(Duration::from_secs(2), &mut *microphone)
                 .await
@@ -161,7 +227,7 @@ async fn stop_with_timeout(task: &mut JoinHandle<Result<(), String>>) {
 }
 
 fn debug_task_error(error: &str) {
-    warn!(target: "main", %error, "session task stopped during cleanup");
+    warn!(target: "main", "session task stopped during cleanup: {error}");
 }
 
 fn flatten_join(result: Result<Result<(), String>, tokio::task::JoinError>) -> Result<(), String> {

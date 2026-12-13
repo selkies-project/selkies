@@ -4,7 +4,7 @@
 
 [package]
 name = "selkies-qemu"
-description = "A QEMU D-Bus display and audio client of the session's Wayland compositor."
+description = "A QEMU D-Bus display, input, clipboard, and audio client of the session's Wayland compositor."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,14 +21,15 @@ name = "selkies-qemu"
 path = "src/main.rs"
 
 [dependencies]
-wayland-client.workspace = true
-wayland-protocols.workspace = true
-zbus.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
-rustix.workspace = true
-serde.workspace = true
+futures = "0.3"
+log = { version = "0.4", features = ["std"] }
+rustix = { version = "1", features = ["fs", "mm", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "tokio", "p2p", "proxy", "service"] }
 
 [dev-dependencies]
 tempfile = "3"

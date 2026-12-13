@@ -5,23 +5,28 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Wayland shared-memory allocation, two-slot scanout caching, and pixel conversion.
+//! Wayland shared-memory allocation, two-slot scanout caching, double-buffered inline frames,
+//! and pixel conversion.
 //!
-//! A `ScanoutMapPool` never maps QEMU's framebuffer into this process. It retains the descriptor,
-//! one `wl_shm_pool`, and at most two most-recently-used `wl_buffer` objects. Alternating QEMU
-//! backing slots therefore reuse both the pool and buffers without per-frame `mmap`, `munmap`, or
-//! Wayland object churn. Only the inline fallback owns an `mmap`, for its required CPU copy.
+//! A [`ScanoutMapPool`] never maps QEMU's framebuffer into this process. It retains the
+//! descriptor, one `wl_shm_pool`, and at most two most-recently-used `wl_buffer` objects.
+//! Alternating QEMU backing slots therefore reuse both the pool and buffers without per-frame
+//! `mmap`, `munmap`, or Wayland object churn. The inline fallback keeps up to two `wl_shm`
+//! buffers keyed by `wl_buffer.release` so writing a new frame never tears a buffer the
+//! compositor is still encoding.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
+use std::sync::Arc;
 #[cfg(not(target_os = "linux"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::ftruncate;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_shm::{self};
+use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 
 use crate::event::{
@@ -29,6 +34,14 @@ use crate::event::{
     PIXMAN_X8R8G8B8, is_native_shm_format,
 };
 use crate::wayland::surface::WaylandState;
+
+/// Per-buffer release flag updated by `wl_buffer::Event::Release`.
+pub(crate) type BufferBusy = Arc<AtomicBool>;
+
+/// Creates a fresh idle buffer flag.
+pub(crate) fn new_buffer_busy() -> BufferBusy {
+    Arc::new(AtomicBool::new(false))
+}
 
 /// An owned shared-memory mapping used only by inline frames and cursor sprites.
 pub(crate) struct ShmMapping {
@@ -64,6 +77,11 @@ impl ShmMapping {
         let pointer = NonNull::new(pointer.cast::<u8>())
             .ok_or_else(|| "shared-memory mapping returned a null pointer".to_owned())?;
         Ok(Self { fd, pointer, len })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: `pointer` addresses `len` readable bytes owned by `self`.
+        unsafe { std::slice::from_raw_parts(self.pointer.as_ptr(), self.len) }
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -110,6 +128,7 @@ pub(crate) struct InlineShmBuffer {
     pub(crate) mapping: ShmMapping,
     pub(crate) pool: WlShmPool,
     pub(crate) buffer: WlBuffer,
+    pub(crate) busy: BufferBusy,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) stride: u32,
@@ -117,13 +136,151 @@ pub(crate) struct InlineShmBuffer {
 }
 
 impl InlineShmBuffer {
+    pub(crate) fn allocate(
+        shm: &WlShm,
+        width: u32,
+        height: u32,
+        format: wl_shm::Format,
+        queue: &QueueHandle<WaylandState>,
+    ) -> Result<Self, String> {
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| "inline stride overflow".to_owned())?;
+        let length = usize::try_from(stride)
+            .ok()
+            .and_then(|s| usize::try_from(height).ok().and_then(|h| s.checked_mul(h)))
+            .ok_or_else(|| "inline buffer length overflow".to_owned())?;
+        let mapping = ShmMapping::new(length)?;
+        let pool = shm.create_pool(mapping.as_fd(), length as i32, queue, ());
+        let busy = new_buffer_busy();
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            format,
+            queue,
+            Arc::clone(&busy),
+        );
+        Ok(Self {
+            mapping,
+            pool,
+            buffer,
+            busy,
+            width,
+            height,
+            stride,
+            format,
+        })
+    }
+
     pub(crate) fn matches(&self, width: u32, height: u32, format: wl_shm::Format) -> bool {
         self.width == width && self.height == height && self.format == format
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     pub(crate) fn destroy(self) {
         self.buffer.destroy();
         self.pool.destroy();
+    }
+}
+
+/// Double-buffered inline shared-memory swapchain.
+///
+/// Allocates a second buffer on demand when the front buffer is still held by the compositor
+/// (`busy == true`), preventing in-place tearing against asynchronous encoders.
+pub(crate) struct InlineShmPair {
+    front: InlineShmBuffer,
+    back: Option<InlineShmBuffer>,
+}
+
+impl InlineShmPair {
+    pub(crate) fn new(front: InlineShmBuffer) -> Self {
+        Self { front, back: None }
+    }
+
+    pub(crate) fn matches(&self, width: u32, height: u32, format: wl_shm::Format) -> bool {
+        self.front.matches(width, height, format)
+    }
+
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.front.width, self.front.height)
+    }
+
+    pub(crate) fn front_buffer(&self) -> (&WlBuffer, &BufferBusy) {
+        (&self.front.buffer, &self.front.busy)
+    }
+
+    /// Selects an idle writable buffer for a full-frame inline scanout, allocating the second slot
+    /// lazily if the front slot is still held by the compositor.
+    pub(crate) fn acquire_for_scanout(
+        &mut self,
+        shm: &WlShm,
+        queue: &QueueHandle<WaylandState>,
+    ) -> &mut InlineShmBuffer {
+        if !self.front.is_busy() {
+            return &mut self.front;
+        }
+        if self.back.is_none()
+            && let Ok(slot) = InlineShmBuffer::allocate(
+                shm,
+                self.front.width,
+                self.front.height,
+                self.front.format,
+                queue,
+            )
+        {
+            self.back = Some(slot);
+        }
+        if let Some(back) = self.back.as_mut()
+            && !back.is_busy()
+        {
+            std::mem::swap(&mut self.front, back);
+        }
+        &mut self.front
+    }
+
+    /// Selects a writable buffer for a partial damage update, preserving prior pixels when
+    /// swapping away from a busy front buffer.
+    pub(crate) fn acquire_for_update(
+        &mut self,
+        shm: Option<&WlShm>,
+        queue: &QueueHandle<WaylandState>,
+    ) -> &mut InlineShmBuffer {
+        if !self.front.is_busy() {
+            return &mut self.front;
+        }
+        if self.back.is_none()
+            && let Some(shm) = shm
+            && let Ok(slot) = InlineShmBuffer::allocate(
+                shm,
+                self.front.width,
+                self.front.height,
+                self.front.format,
+                queue,
+            )
+        {
+            self.back = Some(slot);
+        }
+        if let Some(back) = self.back.as_mut()
+            && !back.is_busy()
+        {
+            back.mapping
+                .as_mut_slice()
+                .copy_from_slice(self.front.mapping.as_slice());
+            std::mem::swap(&mut self.front, back);
+        }
+        &mut self.front
+    }
+
+    pub(crate) fn destroy(self) {
+        self.front.destroy();
+        if let Some(back) = self.back {
+            back.destroy();
+        }
     }
 }
 
@@ -140,6 +297,7 @@ pub(crate) struct ScanoutBufferKey {
 struct CachedScanoutBuffer {
     key: ScanoutBufferKey,
     buffer: WlBuffer,
+    busy: BufferBusy,
 }
 
 /// One QEMU backing file and its two most recently used Wayland buffers.
@@ -176,12 +334,13 @@ impl ScanoutMapPool {
         key: ScanoutBufferKey,
         pool_size: i32,
         queue: &QueueHandle<WaylandState>,
-    ) -> WlBuffer {
+    ) -> (WlBuffer, BufferBusy) {
         if let Some(index) = self.buffers.iter().position(|cached| cached.key == key) {
             let cached = self.buffers.remove(index);
             let buffer = cached.buffer.clone();
+            let busy = Arc::clone(&cached.busy);
             self.buffers.push(cached);
-            return buffer;
+            return (buffer, busy);
         }
         if pool_size > self.pool_size {
             self.pool.resize(pool_size);
@@ -191,6 +350,7 @@ impl ScanoutMapPool {
             let oldest = self.buffers.remove(0);
             oldest.buffer.destroy();
         }
+        let busy = new_buffer_busy();
         let buffer = self.pool.create_buffer(
             key.offset,
             key.width,
@@ -198,17 +358,18 @@ impl ScanoutMapPool {
             key.stride,
             key.format,
             queue,
-            (),
+            Arc::clone(&busy),
         );
         self.buffers.push(CachedScanoutBuffer {
             key,
             buffer: buffer.clone(),
+            busy: Arc::clone(&busy),
         });
         #[cfg(test)]
         {
             self.buffers_created += 1;
         }
-        buffer
+        (buffer, busy)
     }
 
     pub(crate) fn destroy(self) {
@@ -444,11 +605,13 @@ mod tests {
             stride: 256,
             format: wl_shm::Format::Xrgb8888,
         };
-        let first = cached.buffer_for(key(4096), 12_288, &handle).id();
-        let second = cached.buffer_for(key(8192), 12_288, &handle).id();
+        let (first_buf, _) = cached.buffer_for(key(4096), 12_288, &handle);
+        let first = first_buf.id();
+        let (second_buf, _) = cached.buffer_for(key(8192), 12_288, &handle);
+        let second = second_buf.id();
         for frame in 0..500_u32 {
             let offset = if frame % 2 == 0 { 8192 } else { 4096 };
-            let buffer = cached.buffer_for(key(offset), 12_288, &handle);
+            let (buffer, _) = cached.buffer_for(key(offset), 12_288, &handle);
             let expected = if offset == 4096 {
                 first.clone()
             } else {

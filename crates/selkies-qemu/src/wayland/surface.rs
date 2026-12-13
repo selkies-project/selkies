@@ -7,26 +7,34 @@
 
 //! xdg-toplevel presentation, scanout buffers, output resize, and hardware cursor state.
 //!
-//! Each console is an opaque fullscreen surface on its corresponding `wl_output`, allowing the
-//! compositor to pass an unscaled DMA-BUF to a GPU encoder or read a `wl_shm` pool in place.
-//! Damage updates are batched into one commit per console; a new scanout always damages the full
-//! buffer when earlier damage was superseded.
+//! Each console is an opaque fullscreen surface on its corresponding `wl_output` with an explicit
+//! `wl_region` opaque region covering the buffer, allowing the compositor to pass an unscaled
+//! DMA-BUF (including `ARGB8888`/`ABGR8888`) to a GPU encoder or read a `wl_shm` pool in place
+//! without compositing. Damage updates are batched into one commit per console; a new scanout
+//! always damages the full buffer when earlier damage was superseded.
 
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use log::{debug, info, warn};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
-use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
+use wayland_client::protocol::wl_surface::{self, WlSurface};
+use wayland_client::protocol::wl_touch::WlTouch;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::{
     self, ZwpLinuxBufferParamsV1,
 };
@@ -35,18 +43,27 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
 };
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
-use crate::event::{Damage, DisplayEvent, InputEvent};
+use crate::event::{ClipboardEvent, Damage, DisplayEvent, InputEvent};
 use crate::wayland::buffer::{
-    InlineShmBuffer, ScanoutBufferKey, ScanoutMapPool, ShmMapping, blit_rows, clamp_damage,
-    inline_wl_format, native_wl_format, pool_size, premultiply_cursor,
+    BufferBusy, InlineShmBuffer, InlineShmPair, ScanoutBufferKey, ScanoutMapPool, ShmMapping,
+    blit_rows, clamp_damage, inline_wl_format, native_wl_format, new_buffer_busy, pool_size,
+    premultiply_cursor,
 };
+use crate::wayland::clipboard::WaylandClipboard;
 use crate::wayland::seat::{InputOutbox, SeatInputState};
+
+pub(crate) struct OutputInfo {
+    pub(crate) name: u32,
+    pub(crate) output: WlOutput,
+    pub(crate) scale: i32,
+}
 
 /// Complete state dispatched on one Wayland connection.
 pub(crate) struct WaylandState {
@@ -54,10 +71,14 @@ pub(crate) struct WaylandState {
     pub(crate) shm: Option<WlShm>,
     pub(crate) wm_base: Option<XdgWmBase>,
     pub(crate) seat: Option<WlSeat>,
-    pub(crate) outputs: Vec<(u32, WlOutput)>,
+    pub(crate) outputs: Vec<OutputInfo>,
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
     pub(crate) viewporter: Option<WpViewporter>,
+    pub(crate) subcompositor: Option<WlSubcompositor>,
+    pub(crate) single_pixel: Option<WpSinglePixelBufferManagerV1>,
+    black_buffer: Option<BackdropBuffer>,
     pub(crate) relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
+    pub(crate) clipboard: WaylandClipboard,
     pub(crate) surfaces: [Option<DisplaySurface>; 2],
     pending_buffers: [Option<ActiveBuffer>; 2],
     scanout_pools: [Option<ScanoutMapPool>; 2],
@@ -75,7 +96,9 @@ pub(crate) struct WaylandState {
     pub(crate) pointer: Option<WlPointer>,
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) keyboard: Option<WlKeyboard>,
+    pub(crate) touch: Option<WlTouch>,
     pub(crate) pointer_enter_serial: Option<u32>,
+    pub(crate) pointer_surface_is_toplevel: bool,
     pub(crate) focused_console: u32,
     pub(crate) input_tx: mpsc::Sender<InputEvent>,
     pub(crate) input_outbox: InputOutbox,
@@ -83,7 +106,11 @@ pub(crate) struct WaylandState {
 }
 
 impl WaylandState {
-    pub(crate) fn new(console_count: u32, input_tx: mpsc::Sender<InputEvent>) -> Self {
+    pub(crate) fn new(
+        console_count: u32,
+        input_tx: mpsc::Sender<InputEvent>,
+        clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+    ) -> Self {
         Self {
             compositor: None,
             shm: None,
@@ -92,7 +119,11 @@ impl WaylandState {
             outputs: Vec::new(),
             dmabuf: None,
             viewporter: None,
+            subcompositor: None,
+            single_pixel: None,
+            black_buffer: None,
             relative_pointer_manager: None,
+            clipboard: WaylandClipboard::new(clipboard_to_qemu),
             surfaces: std::array::from_fn(|_| None),
             pending_buffers: std::array::from_fn(|_| None),
             scanout_pools: std::array::from_fn(|_| None),
@@ -110,7 +141,9 @@ impl WaylandState {
             pointer: None,
             relative_pointer: None,
             keyboard: None,
+            touch: None,
             pointer_enter_serial: None,
+            pointer_surface_is_toplevel: false,
             focused_console: 0,
             input_tx,
             input_outbox: InputOutbox::default(),
@@ -138,15 +171,27 @@ impl WaylandState {
         self.relative_pointer.is_some()
     }
 
+    pub(crate) fn has_clipboard(&self) -> bool {
+        self.clipboard.device.is_some()
+    }
+
     pub(crate) fn init_primary(&mut self, queue: &QueueHandle<Self>) -> Result<(), String> {
         if self.compositor.is_none() || self.shm.is_none() || self.wm_base.is_none() {
             return Err(
                 "compositor must advertise wl_compositor, wl_shm, and xdg_wm_base".to_owned(),
             );
         }
-        let output = self.outputs.first().map(|(_, output)| output.clone());
-        self.surfaces[0] = Some(self.create_surface(0, output, queue)?);
+        let first_output = self
+            .outputs
+            .first()
+            .map(|info| (info.output.clone(), info.scale));
+        let (output, scale) = match first_output {
+            Some((output, scale)) => (Some(output), scale),
+            None => (None, 1),
+        };
+        self.surfaces[0] = Some(self.create_surface(0, output, scale, queue)?);
         self.maybe_init_secondary(queue)?;
+        self.ensure_data_control(queue);
         Ok(())
     }
 
@@ -154,6 +199,7 @@ impl WaylandState {
         &self,
         console: u32,
         output: Option<WlOutput>,
+        output_scale: i32,
         queue: &QueueHandle<Self>,
     ) -> Result<DisplaySurface, String> {
         let compositor = self
@@ -164,7 +210,7 @@ impl WaylandState {
             .wm_base
             .as_ref()
             .ok_or_else(|| "xdg_wm_base is unavailable".to_owned())?;
-        let surface = compositor.create_surface(queue, ());
+        let surface = compositor.create_surface(queue, console);
         let xdg_surface = wm_base.get_xdg_surface(&surface, queue, console);
         let toplevel = xdg_surface.get_toplevel(queue, console);
         toplevel.set_title(if console == 0 {
@@ -184,6 +230,13 @@ impl WaylandState {
             xdg_surface,
             toplevel,
             viewport,
+            viewport_cropped: false,
+            backdrop_size: None,
+            letterbox: None,
+            opaque_size: None,
+            output_scale: output_scale.max(1),
+            active_buffer_scale: 1,
+            active_y_invert: false,
             configured: false,
             pending_width: 0,
             pending_height: 0,
@@ -203,21 +256,24 @@ impl WaylandState {
         {
             return Ok(());
         }
-        let Some((name, output)) = self
+        let Some((name, output, scale)) = self
             .outputs
             .get(1)
-            .map(|(name, output)| (*name, output.clone()))
+            .map(|info| (info.name, info.output.clone(), info.scale))
         else {
             return Ok(());
         };
-        let mut display = self.create_surface(1, Some(output), queue)?;
+        let mut display = self.create_surface(1, Some(output), scale, queue)?;
         if let Some(buffer) = self.pending_buffers[1].take() {
             display.needs_commit = true;
             display.active = Some(buffer);
         }
         self.surfaces[1] = Some(display);
         self.secondary_output = Some(name);
-        info!(target: "wayland", output = name, "QEMU Console_1 fullscreen surface active");
+        info!(
+            target: "wayland",
+            "QEMU Console_1 fullscreen surface active on output {name}"
+        );
         Ok(())
     }
 
@@ -232,27 +288,57 @@ impl WaylandState {
         }
     }
 
-    pub(crate) fn surface_console(&self, surface: &WlSurface) -> Option<u32> {
-        self.surfaces
-            .iter()
-            .position(|display| {
-                display
-                    .as_ref()
-                    .is_some_and(|display| display.surface.id() == surface.id())
-            })
-            .and_then(|slot| u32::try_from(slot).ok())
+    /// Identifies which console a Wayland surface belongs to and whether it is the toplevel
+    /// surface (rather than a letterboxed child content surface).
+    pub(crate) fn surface_target(&self, surface: &WlSurface) -> Option<(u32, bool)> {
+        for (slot, display) in self.surfaces.iter().enumerate() {
+            let Some(display) = display.as_ref() else {
+                continue;
+            };
+            let console = u32::try_from(slot).ok()?;
+            if display.content_surface_matches(surface) {
+                return Some((console, false));
+            }
+            if display.surface.id() == surface.id() {
+                return Some((console, true));
+            }
+        }
+        None
     }
 
-    pub(crate) fn dimensions_for(&self, console: u32) -> (u32, u32) {
-        self.surface(console)
-            .map(|display| {
-                display
-                    .active
-                    .as_ref()
-                    .map(ActiveBuffer::dimensions)
-                    .unwrap_or((display.pending_width, display.pending_height))
-            })
-            .unwrap_or((0, 0))
+    pub(crate) fn surface_console(&self, surface: &WlSurface) -> Option<u32> {
+        self.surface_target(surface).map(|(console, _)| console)
+    }
+
+    /// Maps Wayland surface-local coordinates into the active guest content coordinate space
+    /// `(x, y, width, height)`, translating and clamping backdrop coordinates when letterboxed.
+    pub(crate) fn map_surface_coords(
+        &self,
+        console: u32,
+        is_toplevel: bool,
+        x: f64,
+        y: f64,
+    ) -> (f64, f64, u32, u32) {
+        let Some(display) = self.surface(console) else {
+            return (x, y, 0, 0);
+        };
+        if let Some(layer) = display.letterbox.as_ref() {
+            let (dst_x, dst_y, dst_w, dst_h) = layer.rect;
+            if is_toplevel {
+                let mapped_x = (x - f64::from(dst_x)).clamp(0.0, f64::from(dst_w));
+                let mapped_y = (y - f64::from(dst_y)).clamp(0.0, f64::from(dst_h));
+                return (mapped_x, mapped_y, dst_w, dst_h);
+            }
+            return (x, y, dst_w, dst_h);
+        }
+        let (width, height) = if let Some(active) = display.active.as_ref() {
+            let (bw, bh) = active.dimensions();
+            let scale = u32::try_from(display.active_buffer_scale.max(1)).unwrap_or(1);
+            (bw / scale, bh / scale)
+        } else {
+            (display.pending_width, display.pending_height)
+        };
+        (x, y, width, height)
     }
 
     fn surface(&self, console: u32) -> Option<&DisplaySurface> {
@@ -291,7 +377,7 @@ impl WaylandState {
                 );
             }
             DisplayEvent::UpdateMap { console, damage } => {
-                self.damage_active(console, damage, true);
+                self.damage_active(console, damage, true, queue);
             }
             DisplayEvent::ScanoutInline {
                 console,
@@ -310,7 +396,7 @@ impl WaylandState {
                 stride,
                 format,
                 data,
-            } => self.handle_update_inline(console, damage, stride, format, &data),
+            } => self.handle_update_inline(console, damage, stride, format, &data, queue),
             DisplayEvent::ScanoutDmabuf {
                 console,
                 fds,
@@ -341,7 +427,7 @@ impl WaylandState {
                 );
             }
             DisplayEvent::UpdateDmabuf { console, damage } => {
-                self.damage_active(console, damage, true);
+                self.damage_active(console, damage, true, queue);
             }
             DisplayEvent::CursorDefine {
                 width,
@@ -359,8 +445,56 @@ impl WaylandState {
         }
     }
 
+    fn ensure_black_buffer(&mut self, queue: &QueueHandle<Self>) {
+        if self.black_buffer.is_some() {
+            return;
+        }
+        if let Some(single_pixel) = self.single_pixel.as_ref() {
+            let buffer =
+                single_pixel.create_u32_rgba_buffer(0, 0, 0, u32::MAX, queue, new_buffer_busy());
+            self.black_buffer = Some(BackdropBuffer::SinglePixel(buffer));
+            return;
+        }
+        if let Some(shm) = self.shm.as_ref()
+            && let Ok(mut buffer) =
+                InlineShmBuffer::allocate(shm, 1, 1, wl_shm::Format::Xrgb8888, queue)
+        {
+            buffer.mapping.as_mut_slice().fill(0);
+            self.black_buffer = Some(BackdropBuffer::Shm(buffer));
+        }
+    }
+
+    fn commit_console(&mut self, console: u32, damage: &[Damage], queue: &QueueHandle<Self>) {
+        let Some(slot) = console_slot(console) else {
+            return;
+        };
+        let needs_black = self.surfaces[slot]
+            .as_ref()
+            .is_some_and(DisplaySurface::needs_letterbox);
+        if needs_black {
+            self.ensure_black_buffer(queue);
+        }
+        let compositor = self.compositor.as_ref();
+        let subcompositor = self.subcompositor.as_ref();
+        let viewporter = self.viewporter.as_ref();
+        let black_buffer = self.black_buffer.as_ref().map(BackdropBuffer::wl_buffer);
+        if let Some(display) = self.surfaces[slot].as_mut() {
+            display.commit_damage(
+                damage,
+                CommitEnv {
+                    console,
+                    compositor,
+                    subcompositor,
+                    viewporter,
+                    black_buffer,
+                },
+                queue,
+            );
+        }
+    }
+
     /// Commits all damage collected during one fairly selected display batch.
-    pub(crate) fn flush_damage(&mut self) {
+    pub(crate) fn flush_damage(&mut self, queue: &QueueHandle<Self>) {
         for console in 0..2_u32 {
             let Some(slot) = console_slot(console) else {
                 continue;
@@ -369,9 +503,7 @@ impl WaylandState {
             if damage.is_empty() {
                 continue;
             }
-            if let Some(display) = self.surface_mut(console) {
-                display.commit_damage(&damage);
-            }
+            self.commit_console(console, &damage, queue);
         }
     }
 
@@ -389,11 +521,17 @@ impl WaylandState {
         }
     }
 
-    fn damage_active(&mut self, console: u32, damage: Damage, defer: bool) {
+    fn damage_active(
+        &mut self,
+        console: u32,
+        damage: Damage,
+        defer: bool,
+        queue: &QueueHandle<Self>,
+    ) {
         let Some(slot) = console_slot(console) else {
             return;
         };
-        let Some(display) = self.surfaces[slot].as_mut() else {
+        let Some(display) = self.surfaces[slot].as_ref() else {
             return;
         };
         let Some(active) = display.active.as_ref() else {
@@ -408,7 +546,7 @@ impl WaylandState {
                 self.deferred_damage[slot].push(damage);
             }
         } else {
-            display.commit_damage(&[damage]);
+            self.commit_console(console, &[damage], queue);
         }
     }
 
@@ -459,34 +597,41 @@ impl WaylandState {
             .as_mut()
             .filter(|pool| pool.backing_id == backing_id)
         {
-            let buffer = pool.buffer_for(key, size, queue);
+            let (buffer, busy) = pool.buffer_for(key, size, queue);
             self.install_buffer(
                 console,
                 ActiveBuffer::Map {
                     buffer,
+                    busy,
                     width,
                     height,
                 },
                 damage,
+                queue,
             );
             return;
         }
         let pool = shm.create_pool(fd.as_fd(), size, queue, ());
         let mut cached = ScanoutMapPool::new(fd, backing_id, pool, size);
-        let buffer = cached.buffer_for(key, size, queue);
+        let (buffer, busy) = cached.buffer_for(key, size, queue);
         self.install_buffer(
             console,
             ActiveBuffer::Map {
                 buffer,
+                busy,
                 width,
                 height,
             },
             damage,
+            queue,
         );
         if let Some(old) = self.scanout_pools[slot].replace(cached) {
             old.destroy();
         }
-        debug!(target: "wayland", console, width, height, "shared-memory scanout pool attached");
+        debug!(
+            target: "wayland",
+            "console {console} shared-memory scanout pool attached ({width}x{height})"
+        );
     }
 
     #[expect(
@@ -506,10 +651,14 @@ impl WaylandState {
         let Some(wl_format) = inline_wl_format(format) else {
             return;
         };
+        let Some(shm) = self.shm.clone() else {
+            return;
+        };
         if let Some(display) = self.surface_mut(console)
-            && let Some(ActiveBuffer::Inline(buffer)) = display.active.as_mut()
-            && buffer.matches(width, height, wl_format)
+            && let Some(ActiveBuffer::Inline(pair)) = display.active.as_mut()
+            && pair.matches(width, height, wl_format)
         {
+            let buffer = pair.acquire_for_scanout(&shm, queue);
             blit_rows(
                 format,
                 data,
@@ -521,23 +670,16 @@ impl WaylandState {
                 width as usize,
                 height as usize,
             );
-            display.commit_damage(&[(0, 0, width as i32, height as i32)]);
+            self.commit_console(console, &[(0, 0, width as i32, height as i32)], queue);
             return;
         }
-        let Some(destination_stride) = width.checked_mul(4) else {
-            return;
-        };
-        let Some(length) = usize::try_from(destination_stride).ok().and_then(|stride| {
-            usize::try_from(height)
-                .ok()
-                .and_then(|height| stride.checked_mul(height))
-        }) else {
-            return;
-        };
-        let mut mapping = match ShmMapping::new(length) {
-            Ok(mapping) => mapping,
+        let mut buffer = match InlineShmBuffer::allocate(&shm, width, height, wl_format, queue) {
+            Ok(buffer) => buffer,
             Err(error) => {
-                warn!(target: "wayland", console, %error, "inline scanout allocation failed");
+                warn!(
+                    target: "wayland",
+                    "console {console} inline scanout allocation failed: {error}"
+                );
                 return;
             }
         };
@@ -545,38 +687,18 @@ impl WaylandState {
             format,
             data,
             stride as usize,
-            mapping.as_mut_slice(),
-            destination_stride as usize,
+            buffer.mapping.as_mut_slice(),
+            buffer.stride as usize,
             0,
             0,
             width as usize,
             height as usize,
         );
-        let Some(shm) = self.shm.as_ref() else {
-            return;
-        };
-        let pool = shm.create_pool(mapping.as_fd(), length as i32, queue, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            destination_stride as i32,
-            wl_format,
-            queue,
-            (),
-        );
         self.install_buffer(
             console,
-            ActiveBuffer::Inline(InlineShmBuffer {
-                mapping,
-                pool,
-                buffer,
-                width,
-                height,
-                stride: destination_stride,
-                format: wl_format,
-            }),
+            ActiveBuffer::Inline(InlineShmPair::new(buffer)),
             None,
+            queue,
         );
     }
 
@@ -587,14 +709,17 @@ impl WaylandState {
         stride: u32,
         format: u32,
         data: &[u8],
+        queue: &QueueHandle<Self>,
     ) {
+        let shm = self.shm.clone();
         let Some(display) = self.surface_mut(console) else {
             return;
         };
-        let Some(ActiveBuffer::Inline(buffer)) = display.active.as_mut() else {
+        let Some(ActiveBuffer::Inline(pair)) = display.active.as_mut() else {
             return;
         };
-        let Some((x, y, width, height)) = clamp_damage(damage, buffer.width, buffer.height) else {
+        let (buf_w, buf_h) = pair.dimensions();
+        let Some((x, y, width, height)) = clamp_damage(damage, buf_w, buf_h) else {
             return;
         };
         let source_x = usize::try_from((x - damage.0).max(0)).unwrap_or(0) * 4;
@@ -608,6 +733,7 @@ impl WaylandState {
         let Some(source) = data.get(source_start..) else {
             return;
         };
+        let buffer = pair.acquire_for_update(shm.as_ref(), queue);
         blit_rows(
             format,
             source,
@@ -646,13 +772,19 @@ impl WaylandState {
         let Some(dmabuf) = self.dmabuf.as_ref().filter(|proxy| proxy.version() >= 2) else {
             if !self.dmabuf_warned {
                 self.dmabuf_warned = true;
-                warn!(target: "wayland", "compositor has no zwp_linux_dmabuf_v1 v2; DMA-BUF scanout ignored");
+                warn!(
+                    target: "wayland",
+                    "compositor has no zwp_linux_dmabuf_v1 v2; DMA-BUF scanout ignored"
+                );
             }
             return;
         };
         let cropped = crop.0 != 0 || crop.1 != 0 || crop.2 != backing.0 || crop.3 != backing.1;
         if cropped && self.viewporter.is_none() {
-            warn!(target: "wayland", console, "cropped DMA-BUF requires wp_viewporter");
+            warn!(
+                target: "wayland",
+                "console {console} cropped DMA-BUF requires wp_viewporter"
+            );
             return;
         }
         let (Ok(backing_width), Ok(backing_height)) =
@@ -677,28 +809,48 @@ impl WaylandState {
                 modifier_low,
             );
         }
-        let flags = if y0_top {
-            zwp_linux_buffer_params_v1::Flags::empty()
-        } else {
-            zwp_linux_buffer_params_v1::Flags::YInvert
-        };
-        let buffer = params.create_immed(backing_width, backing_height, fourcc, flags, queue, ());
+        let busy = new_buffer_busy();
+        // Use `wl_surface.set_buffer_transform(Flipped180)` when QEMU marks a DMA-BUF inverted
+        // (`y0_top == true`) instead of the deprecated `zwp_linux_buffer_params_v1::YInvert` flag
+        // so both GLES compositors and direct-scanout checks see the transform explicitly.
+        let buffer = params.create_immed(
+            backing_width,
+            backing_height,
+            fourcc,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+            queue,
+            Arc::clone(&busy),
+        );
         params.destroy();
         self.install_buffer(
             console,
             ActiveBuffer::Dmabuf {
                 _fds: fds,
                 buffer,
+                busy,
                 width: crop.2,
                 height: crop.3,
                 crop: cropped.then_some(crop),
+                y0_top,
             },
             None,
+            queue,
         );
-        debug!(target: "wayland", console, width = crop.2, height = crop.3, cropped, "DMA-BUF scanout attached");
+        debug!(
+            target: "wayland",
+            "console {console} DMA-BUF scanout attached ({}x{}, cropped={cropped})",
+            crop.2,
+            crop.3
+        );
     }
 
-    fn install_buffer(&mut self, console: u32, buffer: ActiveBuffer, damage: Option<Damage>) {
+    fn install_buffer(
+        &mut self,
+        console: u32,
+        buffer: ActiveBuffer,
+        damage: Option<Damage>,
+        queue: &QueueHandle<Self>,
+    ) {
         let (width, height) = buffer.dimensions();
         let Some(display) = self.surface_mut(console) else {
             if let Some(slot) = console_slot(console) {
@@ -722,7 +874,11 @@ impl WaylandState {
         if let Some(old) = display.active.replace(buffer) {
             old.destroy();
         }
-        display.commit_damage(&[damage.unwrap_or((0, 0, width as i32, height as i32))]);
+        self.commit_console(
+            console,
+            &[damage.unwrap_or((0, 0, width as i32, height as i32))],
+            queue,
+        );
     }
 
     fn disable(&mut self, console: u32) {
@@ -735,12 +891,33 @@ impl WaylandState {
                 pool.destroy();
             }
         }
+        let output = self
+            .outputs
+            .get(usize::try_from(console).unwrap_or(0))
+            .map(|o| o.output.clone());
         if let Some(display) = self.surface_mut(console) {
+            if let Some(layer) = display.letterbox.take() {
+                layer.destroy();
+            }
             if let Some(active) = display.active.take() {
                 active.destroy();
             }
+            display.opaque_size = None;
+            display.backdrop_size = None;
+            display.viewport_cropped = false;
             if display.configured {
+                // Per xdg-shell, committing a null buffer unmaps the toplevel and resets its
+                // configure state. Request a fresh configure immediately so the next scanout
+                // (such as a guest VGA -> KMS mode switch) re-maps only after ack_configure.
+                display.configured = false;
+                display.needs_commit = false;
+                if let Some(viewport) = display.viewport.as_ref() {
+                    viewport.set_source(-1.0, -1.0, -1.0, -1.0);
+                    viewport.set_destination(-1, -1);
+                }
                 display.surface.attach(None, 0, 0);
+                display.surface.commit();
+                display.toplevel.set_fullscreen(output.as_ref());
                 display.surface.commit();
             }
         }
@@ -794,12 +971,13 @@ impl WaylandState {
             let mut mapping = match ShmMapping::new(length) {
                 Ok(mapping) => mapping,
                 Err(error) => {
-                    warn!(target: "wayland", %error, "cursor allocation failed");
+                    warn!(target: "wayland", "cursor allocation failed: {error}");
                     return;
                 }
             };
             premultiply_cursor(data, mapping.as_mut_slice());
             let pool = shm.create_pool(mapping.as_fd(), length as i32, queue, ());
+            let busy = new_buffer_busy();
             let buffer = pool.create_buffer(
                 0,
                 width,
@@ -807,11 +985,11 @@ impl WaylandState {
                 width * 4,
                 wl_shm::Format::Argb8888,
                 queue,
-                (),
+                Arc::clone(&busy),
             );
             let surface = self
                 .cursor_surface
-                .get_or_insert_with(|| compositor.create_surface(queue, ()));
+                .get_or_insert_with(|| compositor.create_surface(queue, u32::MAX));
             surface.attach(Some(&buffer), 0, 0);
             surface.damage_buffer(0, 0, width, height);
             surface.commit();
@@ -819,6 +997,7 @@ impl WaylandState {
                 mapping,
                 pool,
                 buffer,
+                busy,
                 width: width_u32,
                 height: height_u32,
                 stride: width_u32 * 4,
@@ -870,8 +1049,12 @@ impl WaylandState {
 
 impl Drop for WaylandState {
     fn drop(&mut self) {
+        self.clipboard.destroy();
         if let Some(pointer) = self.relative_pointer.take() {
             pointer.destroy();
+        }
+        if let Some(touch) = self.touch.take() {
+            touch.release();
         }
         for display in self.surfaces.iter_mut().flat_map(Option::take) {
             display.destroy();
@@ -885,6 +1068,58 @@ impl Drop for WaylandState {
         if let Some(buffer) = self.cursor_buffer.take() {
             buffer.destroy();
         }
+        if let Some(black) = self.black_buffer.take() {
+            black.destroy();
+        }
+    }
+}
+
+enum BackdropBuffer {
+    SinglePixel(WlBuffer),
+    Shm(InlineShmBuffer),
+}
+
+impl BackdropBuffer {
+    fn wl_buffer(&self) -> &WlBuffer {
+        match self {
+            Self::SinglePixel(buffer) => buffer,
+            Self::Shm(buffer) => &buffer.buffer,
+        }
+    }
+
+    fn destroy(self) {
+        match self {
+            Self::SinglePixel(buffer) => buffer.destroy(),
+            Self::Shm(buffer) => buffer.destroy(),
+        }
+    }
+}
+
+struct CommitEnv<'a> {
+    console: u32,
+    compositor: Option<&'a WlCompositor>,
+    subcompositor: Option<&'a WlSubcompositor>,
+    viewporter: Option<&'a WpViewporter>,
+    black_buffer: Option<&'a WlBuffer>,
+}
+
+/// Child subsurface used only when the guest buffer dimensions differ from the configured
+/// Wayland output size, keeping the guest centered with aspect-preserving letterboxing.
+struct LetterboxLayer {
+    surface: WlSurface,
+    subsurface: WlSubsurface,
+    viewport: WpViewport,
+    rect: (i32, i32, u32, u32),
+    viewport_cropped: bool,
+    opaque_size: Option<(i32, i32)>,
+    active_y_invert: bool,
+}
+
+impl LetterboxLayer {
+    fn destroy(self) {
+        self.viewport.destroy();
+        self.subsurface.destroy();
+        self.surface.destroy();
     }
 }
 
@@ -894,6 +1129,13 @@ pub(crate) struct DisplaySurface {
     xdg_surface: XdgSurface,
     toplevel: XdgToplevel,
     viewport: Option<WpViewport>,
+    viewport_cropped: bool,
+    backdrop_size: Option<(u32, u32)>,
+    letterbox: Option<LetterboxLayer>,
+    opaque_size: Option<(i32, i32)>,
+    output_scale: i32,
+    active_buffer_scale: i32,
+    active_y_invert: bool,
     configured: bool,
     pending_width: u32,
     pending_height: u32,
@@ -905,7 +1147,39 @@ pub(crate) struct DisplaySurface {
 }
 
 impl DisplaySurface {
-    fn commit_damage(&mut self, damage: &[Damage]) {
+    fn content_surface_matches(&self, surface: &WlSurface) -> bool {
+        self.letterbox
+            .as_ref()
+            .is_some_and(|layer| layer.surface.id() == surface.id())
+    }
+
+    fn needs_letterbox(&self) -> bool {
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        if !self.configured || self.configured_width == 0 || self.configured_height == 0 {
+            return false;
+        }
+        let (buf_w, buf_h) = active.dimensions();
+        let scale =
+            u32::try_from(choose_buffer_scale(buf_w, buf_h, self.output_scale)).unwrap_or(1);
+        buf_w / scale != self.configured_width || buf_h / scale != self.configured_height
+    }
+
+    fn requested_physical_size(&self) -> (u32, u32) {
+        let scale = u32::try_from(self.output_scale.max(1)).unwrap_or(1);
+        (
+            self.configured_width.saturating_mul(scale),
+            self.configured_height.saturating_mul(scale),
+        )
+    }
+
+    fn commit_damage(
+        &mut self,
+        damage: &[Damage],
+        env: CommitEnv<'_>,
+        queue: &QueueHandle<WaylandState>,
+    ) {
         if damage.is_empty() {
             return;
         }
@@ -916,6 +1190,52 @@ impl DisplaySurface {
         let Some(active) = self.active.as_ref() else {
             return;
         };
+        let (buf_w, buf_h) = active.dimensions();
+        let y_invert = active.is_y_inverted();
+        let target_scale = choose_buffer_scale(buf_w, buf_h, self.output_scale);
+        let scale_u32 = u32::try_from(target_scale).unwrap_or(1);
+        let logical_w = buf_w / scale_u32;
+        let logical_h = buf_h / scale_u32;
+
+        let want_letterbox = self.configured_width > 0
+            && self.configured_height > 0
+            && (logical_w != self.configured_width || logical_h != self.configured_height)
+            && self.viewport.is_some()
+            && env.compositor.is_some()
+            && env.subcompositor.is_some()
+            && env.viewporter.is_some()
+            && env.black_buffer.is_some();
+
+        if want_letterbox {
+            self.commit_letterboxed(damage, env, buf_w, buf_h, y_invert, queue);
+            return;
+        }
+
+        let leaving_letterbox = self.letterbox.take().map(LetterboxLayer::destroy).is_some();
+        if leaving_letterbox {
+            self.backdrop_size = None;
+            self.opaque_size = None;
+            if let Some(viewport) = self.viewport.as_ref() {
+                viewport.set_destination(-1, -1);
+            }
+        }
+
+        if y_invert != self.active_y_invert {
+            self.surface.set_buffer_transform(if y_invert {
+                wl_output::Transform::Flipped180
+            } else {
+                wl_output::Transform::Normal
+            });
+            self.active_y_invert = y_invert;
+        }
+        if target_scale != self.active_buffer_scale {
+            self.surface.set_buffer_scale(target_scale);
+            self.active_buffer_scale = target_scale;
+            self.opaque_size = None;
+        }
+        let logical_w_i32 = i32::try_from(logical_w).unwrap_or(0);
+        let logical_h_i32 = i32::try_from(logical_h).unwrap_or(0);
+
         if let Some(viewport) = self.viewport.as_ref() {
             if let ActiveBuffer::Dmabuf {
                 crop: Some((x, y, width, height)),
@@ -936,20 +1256,181 @@ impl DisplaySurface {
                     f64::from(width),
                     f64::from(height),
                 );
-                viewport.set_destination(width, height);
-            } else {
-                viewport.set_source(0.0, 0.0, -1.0, -1.0);
+                viewport.set_destination(logical_w_i32.max(1), logical_h_i32.max(1));
+                self.viewport_cropped = true;
+            } else if self.viewport_cropped {
+                // wp_viewport requires all four coordinates to be -1.0 to unset source.
+                viewport.set_source(-1.0, -1.0, -1.0, -1.0);
                 viewport.set_destination(-1, -1);
+                self.viewport_cropped = false;
             }
         }
-        self.surface.attach(Some(active.buffer()), 0, 0);
+
+        // Explicitly mark the surface opaque so compositors can direct-scanout ARGB/ABGR
+        // DMA-BUFs and SHM buffers without compositing.
+        if logical_w_i32 > 0
+            && logical_h_i32 > 0
+            && self.opaque_size != Some((logical_w_i32, logical_h_i32))
+            && let Some(compositor) = env.compositor
+        {
+            let region = compositor.create_region(queue, ());
+            region.add(0, 0, logical_w_i32, logical_h_i32);
+            self.surface.set_opaque_region(Some(&region));
+            region.destroy();
+            self.opaque_size = Some((logical_w_i32, logical_h_i32));
+        }
+
+        let (buffer, busy) = active.buffer_and_busy();
+        busy.store(true, Ordering::Release);
+        self.surface.attach(Some(buffer), 0, 0);
         for &(x, y, width, height) in damage {
             self.surface.damage_buffer(x, y, width, height);
         }
         self.surface.commit();
     }
 
+    fn commit_letterboxed(
+        &mut self,
+        damage: &[Damage],
+        env: CommitEnv<'_>,
+        buf_w: u32,
+        buf_h: u32,
+        y_invert: bool,
+        queue: &QueueHandle<WaylandState>,
+    ) {
+        let (
+            Some(active),
+            Some(parent_viewport),
+            Some(compositor),
+            Some(subcompositor),
+            Some(viewporter),
+            Some(black_buffer),
+        ) = (
+            self.active.as_ref(),
+            self.viewport.as_ref(),
+            env.compositor,
+            env.subcompositor,
+            env.viewporter,
+            env.black_buffer,
+        )
+        else {
+            return;
+        };
+
+        let out_w = self.configured_width;
+        let out_h = self.configured_height;
+        let rect = fit_rect(buf_w, buf_h, out_w, out_h);
+        let (dst_x, dst_y, dst_w, dst_h) = rect;
+        let dst_w_i32 = i32::try_from(dst_w).unwrap_or(1).max(1);
+        let dst_h_i32 = i32::try_from(dst_h).unwrap_or(1).max(1);
+        let out_w_i32 = i32::try_from(out_w).unwrap_or(1).max(1);
+        let out_h_i32 = i32::try_from(out_h).unwrap_or(1).max(1);
+
+        let mut parent_dirty = self.backdrop_size != Some((out_w, out_h));
+        let layer = self.letterbox.get_or_insert_with(|| {
+            parent_dirty = true;
+            let surface = compositor.create_surface(queue, env.console);
+            let subsurface = subcompositor.get_subsurface(&surface, &self.surface, queue, ());
+            subsurface.set_desync();
+            let viewport = viewporter.get_viewport(&surface, queue, ());
+            LetterboxLayer {
+                surface,
+                subsurface,
+                viewport,
+                rect: (0, 0, 0, 0),
+                viewport_cropped: false,
+                opaque_size: None,
+                active_y_invert: false,
+            }
+        });
+
+        if layer.rect != rect {
+            layer.subsurface.set_position(dst_x, dst_y);
+            layer.rect = rect;
+            parent_dirty = true;
+        }
+        if y_invert != layer.active_y_invert {
+            layer.surface.set_buffer_transform(if y_invert {
+                wl_output::Transform::Flipped180
+            } else {
+                wl_output::Transform::Normal
+            });
+            layer.active_y_invert = y_invert;
+        }
+        if let ActiveBuffer::Dmabuf {
+            crop: Some((x, y, width, height)),
+            ..
+        } = active
+        {
+            if let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+                i32::try_from(*x),
+                i32::try_from(*y),
+                i32::try_from(*width),
+                i32::try_from(*height),
+            ) {
+                layer.viewport.set_source(
+                    f64::from(x),
+                    f64::from(y),
+                    f64::from(width),
+                    f64::from(height),
+                );
+                layer.viewport_cropped = true;
+            }
+        } else if layer.viewport_cropped {
+            layer.viewport.set_source(-1.0, -1.0, -1.0, -1.0);
+            layer.viewport_cropped = false;
+        }
+        layer.viewport.set_destination(dst_w_i32, dst_h_i32);
+
+        if layer.opaque_size != Some((dst_w_i32, dst_h_i32)) {
+            let region = compositor.create_region(queue, ());
+            region.add(0, 0, dst_w_i32, dst_h_i32);
+            layer.surface.set_opaque_region(Some(&region));
+            region.destroy();
+            layer.opaque_size = Some((dst_w_i32, dst_h_i32));
+        }
+
+        let (buffer, busy) = active.buffer_and_busy();
+        busy.store(true, Ordering::Release);
+        layer.surface.attach(Some(buffer), 0, 0);
+        for &(x, y, width, height) in damage {
+            layer.surface.damage_buffer(x, y, width, height);
+        }
+        layer.surface.commit();
+
+        if parent_dirty {
+            if self.active_y_invert {
+                self.surface
+                    .set_buffer_transform(wl_output::Transform::Normal);
+                self.active_y_invert = false;
+            }
+            if self.active_buffer_scale != 1 {
+                self.surface.set_buffer_scale(1);
+                self.active_buffer_scale = 1;
+            }
+            if self.viewport_cropped {
+                parent_viewport.set_source(-1.0, -1.0, -1.0, -1.0);
+                self.viewport_cropped = false;
+            }
+            parent_viewport.set_destination(out_w_i32, out_h_i32);
+            if self.opaque_size != Some((out_w_i32, out_h_i32)) {
+                let region = compositor.create_region(queue, ());
+                region.add(0, 0, out_w_i32, out_h_i32);
+                self.surface.set_opaque_region(Some(&region));
+                region.destroy();
+                self.opaque_size = Some((out_w_i32, out_h_i32));
+            }
+            self.surface.attach(Some(black_buffer), 0, 0);
+            self.surface.damage_buffer(0, 0, 1, 1);
+            self.surface.commit();
+            self.backdrop_size = Some((out_w, out_h));
+        }
+    }
+
     fn destroy(mut self) {
+        if let Some(layer) = self.letterbox.take() {
+            layer.destroy();
+        }
         if let Some(active) = self.active.take() {
             active.destroy();
         }
@@ -962,27 +1443,70 @@ impl DisplaySurface {
     }
 }
 
+/// Computes the centered, aspect-preserving destination rectangle `(x, y, width, height)` for a
+/// guest framebuffer of `(src_w, src_h)` inside a Wayland output of `(out_w, out_h)`.
+pub(crate) fn fit_rect(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> (i32, i32, u32, u32) {
+    if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return (0, 0, out_w, out_h);
+    }
+    let lhs = u64::from(src_w) * u64::from(out_h);
+    let rhs = u64::from(out_w) * u64::from(src_h);
+    let (dst_w, dst_h) = if lhs >= rhs {
+        let h = ((u64::from(out_w) * u64::from(src_h) + u64::from(src_w) / 2) / u64::from(src_w))
+            .clamp(1, u64::from(out_h)) as u32;
+        (out_w, h)
+    } else {
+        let w = ((u64::from(out_h) * u64::from(src_w) + u64::from(src_h) / 2) / u64::from(src_h))
+            .clamp(1, u64::from(out_w)) as u32;
+        (w, out_h)
+    };
+    let x = i32::try_from(out_w.saturating_sub(dst_w) / 2).unwrap_or(0);
+    let y = i32::try_from(out_h.saturating_sub(dst_h) / 2).unwrap_or(0);
+    (x, y, dst_w, dst_h)
+}
+
+/// Picks `output_scale` only when the guest buffer dimensions are evenly divisible by it,
+/// matching Wayland's `wl_surface.set_buffer_scale` requirement.
+pub(crate) fn choose_buffer_scale(width: u32, height: u32, output_scale: i32) -> i32 {
+    let scale = output_scale.max(1);
+    let scale_u32 = u32::try_from(scale).unwrap_or(1);
+    if scale > 1 && width.is_multiple_of(scale_u32) && height.is_multiple_of(scale_u32) {
+        scale
+    } else {
+        1
+    }
+}
+
 enum ActiveBuffer {
     Map {
         buffer: WlBuffer,
+        busy: BufferBusy,
         width: u32,
         height: u32,
     },
-    Inline(InlineShmBuffer),
+    Inline(InlineShmPair),
     Dmabuf {
         _fds: Vec<OwnedFd>,
         buffer: WlBuffer,
+        busy: BufferBusy,
         width: u32,
         height: u32,
         crop: Option<(u32, u32, u32, u32)>,
+        y0_top: bool,
     },
 }
 
 impl ActiveBuffer {
-    fn buffer(&self) -> &WlBuffer {
+    /// QEMU's `y0_top` follows its OpenGL blit convention (`ui/gtk-egl.c`): `y0_top == false`
+    /// stores row 0 at the top of the DMA-BUF (standard Wayland/DRM top-down, no flip), while
+    /// `y0_top == true` stores row 0 at the bottom and needs `wl_output::Transform::Flipped180`.
+    fn is_y_inverted(&self) -> bool {
+        matches!(self, Self::Dmabuf { y0_top: true, .. })
+    }
+    fn buffer_and_busy(&self) -> (&WlBuffer, &BufferBusy) {
         match self {
-            Self::Map { buffer, .. } | Self::Dmabuf { buffer, .. } => buffer,
-            Self::Inline(buffer) => &buffer.buffer,
+            Self::Map { buffer, busy, .. } | Self::Dmabuf { buffer, busy, .. } => (buffer, busy),
+            Self::Inline(pair) => pair.front_buffer(),
         }
     }
 
@@ -991,14 +1515,14 @@ impl ActiveBuffer {
             Self::Map { width, height, .. } | Self::Dmabuf { width, height, .. } => {
                 (*width, *height)
             }
-            Self::Inline(buffer) => (buffer.width, buffer.height),
+            Self::Inline(pair) => pair.dimensions(),
         }
     }
 
     fn destroy(self) {
         match self {
             Self::Map { .. } => {}
-            Self::Inline(buffer) => buffer.destroy(),
+            Self::Inline(pair) => pair.destroy(),
             Self::Dmabuf { buffer, .. } => buffer.destroy(),
         }
     }
@@ -1034,12 +1558,20 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 }
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind(name, version.min(9), queue, ()));
+                    state.ensure_data_control(queue);
                 }
                 "wl_output" => {
-                    let output = registry.bind::<WlOutput, _, _>(name, version.min(4), queue, ());
-                    state.outputs.push((name, output));
+                    let output = registry.bind::<WlOutput, _, _>(name, version.min(4), queue, name);
+                    state.outputs.push(OutputInfo {
+                        name,
+                        output,
+                        scale: 1,
+                    });
                     if let Err(error) = state.maybe_init_secondary(queue) {
-                        warn!(target: "wayland", %error, "secondary surface initialization failed");
+                        warn!(
+                            target: "wayland",
+                            "secondary surface initialization failed: {error}"
+                        );
                     }
                 }
                 "zwp_linux_dmabuf_v1" => {
@@ -1048,18 +1580,30 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "wp_viewporter" => {
                     state.viewporter = Some(registry.bind(name, version.min(1), queue, ()));
                 }
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(registry.bind(name, version.min(1), queue, ()));
+                }
+                "wp_single_pixel_buffer_manager_v1" => {
+                    state.single_pixel = Some(registry.bind(name, version.min(1), queue, ()));
+                }
                 "zwp_relative_pointer_manager_v1" if state.relative_pointer_manager.is_none() => {
                     state.relative_pointer_manager =
                         Some(registry.bind(name, version.min(1), queue, ()));
                     state.ensure_relative_pointer(queue);
                 }
+                "ext_data_control_manager_v1"
+                    if state.clipboard.is_enabled() && state.clipboard.manager.is_none() =>
+                {
+                    state.clipboard.manager = Some(registry.bind(name, version.min(1), queue, ()));
+                    state.ensure_data_control(queue);
+                }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                if let Some(index) = state.outputs.iter().position(|(output, _)| *output == name) {
-                    let (_, output) = state.outputs.remove(index);
-                    if output.version() >= 3 {
-                        output.release();
+                if let Some(index) = state.outputs.iter().position(|info| info.name == name) {
+                    let info = state.outputs.remove(index);
+                    if info.output.version() >= 3 {
+                        info.output.release();
                     }
                     if state.secondary_output == Some(name) {
                         state.close_secondary();
@@ -1067,6 +1611,85 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlOutput, u32> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _output: &WlOutput,
+        event: wl_output::Event,
+        output_name: &u32,
+        _connection: &Connection,
+        _queue: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Scale { factor } = event {
+            let scale = factor.max(1);
+            if let Some(info) = state
+                .outputs
+                .iter_mut()
+                .find(|info| info.name == *output_name)
+            {
+                info.scale = scale;
+            }
+            // Update primary or secondary surface if it tracks this output.
+            let primary_name = state.outputs.first().map(|info| info.name);
+            let target_console = if primary_name == Some(*output_name) {
+                Some(0)
+            } else if state.secondary_output == Some(*output_name) {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(console) = target_console {
+                let mut resize = None;
+                if let Some(display) = state.surface_mut(console)
+                    && display.output_scale != scale
+                {
+                    display.output_scale = scale;
+                    if display.configured
+                        && display.configured_width > 0
+                        && display.configured_height > 0
+                    {
+                        let requested = display.requested_physical_size();
+                        if display.last_resize != Some(requested) {
+                            display.last_resize = Some(requested);
+                            resize = Some(requested);
+                        }
+                    }
+                }
+                if let Some((width, height)) = resize {
+                    state.emit_input(InputEvent::Resize {
+                        console,
+                        width,
+                        height,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<WlSurface, u32> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _surface: &WlSurface,
+        event: wl_surface::Event,
+        console: &u32,
+        _connection: &Connection,
+        _queue: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::Enter { output } = event
+            && let Some(info) = state
+                .outputs
+                .iter()
+                .find(|info| info.output.id() == output.id())
+        {
+            let scale = info.scale;
+            if let Some(display) = state.surface_mut(*console) {
+                display.output_scale = scale;
+            }
         }
     }
 }
@@ -1093,7 +1716,7 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
         event: xdg_surface::Event,
         console: &u32,
         _connection: &Connection,
-        _queue: &QueueHandle<Self>,
+        queue: &QueueHandle<Self>,
     ) {
         let xdg_surface::Event::Configure { serial } = event else {
             return;
@@ -1101,6 +1724,7 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
         proxy.ack_configure(serial);
         let console = *console;
         let mut resize = None;
+        let mut recommit = None;
         if let Some(display) = state.surface_mut(console) {
             let first = !display.configured;
             display.configured = true;
@@ -1109,19 +1733,22 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
             if display.pending_width > 0 && display.pending_height > 0 {
                 display.configured_width = display.pending_width;
                 display.configured_height = display.pending_height;
-                let requested = (display.pending_width, display.pending_height);
+                let requested = display.requested_physical_size();
                 if (changed || (console == 1 && first)) && display.last_resize != Some(requested) {
                     display.last_resize = Some(requested);
                     resize = Some(requested);
                 }
             }
-            if (first || display.needs_commit)
+            if (first || changed || display.needs_commit)
                 && let Some(active) = display.active.as_ref()
             {
                 let (width, height) = active.dimensions();
                 display.needs_commit = false;
-                display.commit_damage(&[(0, 0, width as i32, height as i32)]);
+                recommit = Some((0, 0, width as i32, height as i32));
             }
+        }
+        if let Some(damage) = recommit {
+            state.commit_console(console, &[damage], queue);
         }
         if let Some((width, height)) = resize {
             state.emit_input(InputEvent::Resize {
@@ -1173,15 +1800,18 @@ impl Dispatch<WlShm, ()> for WaylandState {
     }
 }
 
-impl Dispatch<WlBuffer, ()> for WaylandState {
+impl Dispatch<WlBuffer, BufferBusy> for WaylandState {
     fn event(
         _state: &mut Self,
         _proxy: &WlBuffer,
-        _event: wl_buffer::Event,
-        _data: &(),
+        event: wl_buffer::Event,
+        busy: &BufferBusy,
         _connection: &Connection,
         _queue: &QueueHandle<Self>,
     ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            busy.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1213,9 +1843,60 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for WaylandState {
 }
 
 delegate_noop!(WaylandState: ignore WlCompositor);
-delegate_noop!(WaylandState: ignore WlSurface);
+delegate_noop!(WaylandState: ignore WlRegion);
 delegate_noop!(WaylandState: ignore WlShmPool);
-delegate_noop!(WaylandState: ignore WlOutput);
+delegate_noop!(WaylandState: ignore WlSubcompositor);
+delegate_noop!(WaylandState: ignore WlSubsurface);
+delegate_noop!(WaylandState: ignore WpSinglePixelBufferManagerV1);
 delegate_noop!(WaylandState: ignore WpViewporter);
 delegate_noop!(WaylandState: ignore WpViewport);
 delegate_noop!(WaylandState: ignore ZwpRelativePointerManagerV1);
+delegate_noop!(WaylandState: ignore ExtDataControlManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_scale_only_applies_when_guest_dimensions_are_divisible() {
+        assert_eq!(choose_buffer_scale(1920, 1080, 2), 2);
+        assert_eq!(choose_buffer_scale(1921, 1080, 2), 1);
+        assert_eq!(choose_buffer_scale(640, 480, 1), 1);
+        assert_eq!(choose_buffer_scale(640, 480, 0), 1);
+    }
+
+    #[test]
+    fn dmabuf_y0_top_matches_qemu_memory_orientation() {
+        use wayland_client::Proxy;
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = wayland_client::Connection::from_socket(stream).unwrap();
+        let top_down = ActiveBuffer::Dmabuf {
+            _fds: Vec::new(),
+            buffer: WlBuffer::inert(connection.backend().downgrade()),
+            busy: new_buffer_busy(),
+            width: 1280,
+            height: 800,
+            crop: None,
+            y0_top: false,
+        };
+        let bottom_up = ActiveBuffer::Dmabuf {
+            _fds: Vec::new(),
+            buffer: WlBuffer::inert(connection.backend().downgrade()),
+            busy: new_buffer_busy(),
+            width: 1280,
+            height: 800,
+            crop: None,
+            y0_top: true,
+        };
+        assert!(!top_down.is_y_inverted());
+        assert!(bottom_up.is_y_inverted());
+    }
+
+    #[test]
+    fn fit_rect_preserves_aspect_ratio_and_centers_mismatched_guests() {
+        assert_eq!(fit_rect(1920, 1080, 2560, 1280), (142, 0, 2276, 1280));
+        assert_eq!(fit_rect(640, 480, 1920, 1080), (240, 0, 1440, 1080));
+        assert_eq!(fit_rect(1920, 1080, 1920, 1200), (0, 60, 1920, 1080));
+        assert_eq!(fit_rect(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
+    }
+}

@@ -32,6 +32,13 @@ pub const PIXMAN_R8G8B8A8: u32 = 0x2005_8888;
 
 /// Largest display side accepted from a peer.
 pub const MAX_DISPLAY_SIDE: u32 = 16_384;
+/// Maximum UTF-8 clipboard payload bridged in either direction (4 MiB).
+pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+/// UTF-8 plain text MIME type used by QEMU `org.qemu.Display1.Clipboard` and Wayland.
+pub const CLIPBOARD_MIME_UTF8: &str = "text/plain;charset=utf-8";
+/// QEMU selection id for the regular clipboard (`QEMU_CLIPBOARD_SELECTION_CLIPBOARD`).
+pub const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
+
 const DISPLAY_QUEUE_CAPACITY: usize = 64;
 
 /// A buffer damage rectangle `(x, y, width, height)`.
@@ -53,6 +60,25 @@ pub fn is_supported_inline_format(format: u32) -> bool {
             | PIXMAN_R8G8B8X8
             | PIXMAN_R8G8B8A8
     )
+}
+
+/// QEMU `org.qemu.Display1.MultiTouch.SendEvent` contact transition kinds (`QemuMultiTouchKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TouchKind {
+    Begin = 0,
+    Update = 1,
+    End = 2,
+    Cancel = 3,
+}
+
+/// A bidirectional clipboard update between Wayland and QEMU `org.qemu.Display1.Clipboard`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardEvent {
+    /// Set the selection's UTF-8 text content.
+    SetText { selection: u32, text: String },
+    /// Clear ownership of the selection.
+    Clear { selection: u32 },
 }
 
 /// A display or cursor transition produced by a QEMU listener.
@@ -158,7 +184,7 @@ impl DisplayEvent {
     }
 }
 
-/// Keyboard, pointer, and resize input produced by Wayland.
+/// Keyboard, pointer, touch, and resize input produced by Wayland.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
     Key {
@@ -172,6 +198,7 @@ pub enum InputEvent {
         y: f64,
         surface_width: u32,
         surface_height: u32,
+        enter: bool,
     },
     PointerRelative {
         console: u32,
@@ -187,6 +214,15 @@ pub enum InputEvent {
         console: u32,
         vertical: i32,
         horizontal: i32,
+    },
+    Touch {
+        console: u32,
+        kind: TouchKind,
+        slot: u64,
+        x: f64,
+        y: f64,
+        surface_width: u32,
+        surface_height: u32,
     },
     Resize {
         console: u32,

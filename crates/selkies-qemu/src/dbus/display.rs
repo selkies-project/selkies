@@ -29,27 +29,51 @@ pub const MAP_INTERFACE: &str = "org.qemu.Display1.Listener.Unix.Map";
 pub const DMABUF2_INTERFACE: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
 
 /// Guest geometry and input capabilities shared between listener callbacks and the input task.
+///
+/// Indexed by logical Wayland console slot (`0` or `1`), while [`Self::qemu_id`] records the
+/// underlying QEMU `Console_<id>` number (which may skip non-graphic text consoles).
 #[derive(Debug)]
 pub struct ConsoleState {
+    qemu_ids: [AtomicU32; 2],
     widths: [AtomicU32; 2],
     heights: [AtomicU32; 2],
     absolute: [AtomicBool; 2],
     keyboard: [AtomicBool; 2],
+    multitouch: [AtomicBool; 2],
 }
 
 impl Default for ConsoleState {
     fn default() -> Self {
         Self {
+            qemu_ids: [AtomicU32::new(0), AtomicU32::new(1)],
             widths: [AtomicU32::new(0), AtomicU32::new(0)],
             heights: [AtomicU32::new(0), AtomicU32::new(0)],
             absolute: [AtomicBool::new(true), AtomicBool::new(true)],
             keyboard: [AtomicBool::new(true), AtomicBool::new(false)],
+            multitouch: [AtomicBool::new(false), AtomicBool::new(false)],
         }
     }
 }
 
 impl ConsoleState {
-    /// Records a valid scanout size for pointer scaling.
+    /// Associates logical slot `console` (`0` or `1`) with QEMU's `Console_<qemu_id>`.
+    pub fn set_qemu_id(&self, console: u32, qemu_id: u32) {
+        if let Some(slot) = slot(console) {
+            self.qemu_ids[slot].store(qemu_id, Ordering::Release);
+        }
+    }
+
+    /// QEMU's `Console_<id>` number for logical slot `console`.
+    pub fn qemu_id(&self, console: u32) -> u32 {
+        slot(console).map_or(console, |slot| self.qemu_ids[slot].load(Ordering::Acquire))
+    }
+
+    /// Finds the logical slot (`0` or `1`) for a QEMU `Console_<qemu_id>`.
+    pub fn slot_for_qemu_id(&self, qemu_id: u32) -> Option<u32> {
+        (0..2_u32).find(|&console| self.qemu_id(console) == qemu_id)
+    }
+
+    /// Records a valid scanout size for pointer and touch scaling.
     pub fn set_size(&self, console: u32, width: u32, height: u32) {
         if let Some(slot) = slot(console) {
             self.widths[slot].store(width, Ordering::Release);
@@ -74,7 +98,7 @@ impl ConsoleState {
         }
     }
 
-    /// Whether relative motion must be integrated into an absolute position.
+    /// Whether pointer input uses `SetAbsPosition` (true) or `RelMotion` (false).
     pub fn is_absolute(&self, console: u32) -> bool {
         slot(console).is_none_or(|slot| self.absolute[slot].load(Ordering::Acquire))
     }
@@ -89,6 +113,18 @@ impl ConsoleState {
     /// Whether keys can be delivered directly to this console.
     pub fn has_keyboard(&self, console: u32) -> bool {
         slot(console).is_some_and(|slot| self.keyboard[slot].load(Ordering::Acquire))
+    }
+
+    /// Records whether an attached console exports `org.qemu.Display1.MultiTouch`.
+    pub fn set_multitouch(&self, console: u32, available: bool) {
+        if let Some(slot) = slot(console) {
+            self.multitouch[slot].store(available, Ordering::Release);
+        }
+    }
+
+    /// Whether multi-touch events can be delivered to this console.
+    pub fn has_multitouch(&self, console: u32) -> bool {
+        slot(console).is_some_and(|slot| self.multitouch[slot].load(Ordering::Acquire))
     }
 }
 

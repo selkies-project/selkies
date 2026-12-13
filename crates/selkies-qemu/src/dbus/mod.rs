@@ -5,33 +5,43 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! QEMU's peer-to-peer D-Bus protocol, implemented entirely with `zbus` 6.
+//! QEMU's D-Bus display, input, clipboard, and audio protocol, implemented with `zbus` 6.
 //!
-//! The control connection uses `EXTERNAL` authentication and Unix descriptor passing. Each
-//! `RegisterListener` call transfers one end of a socket pair; the other end becomes a `zbus`
-//! server connection exporting the client-side listener interfaces. No message bus, custom wire
-//! codec, cookie keyring, or QEMU process is involved.
+//! Supports every way QEMU and libvirt expose `-display dbus`:
+//! - Message bus (`Transport::Bus`, for `-display dbus,addr=...` and libvirt `<graphics type='dbus'/>`),
+//! - QMP handover (`Transport::Qmp`, `getfd` + `add_client("@dbus-display")` for `-display dbus,p2p=yes`),
+//! - Direct P2P address (`Transport::P2p`, for mock peers and direct P2P forwarders), and
+//! - Inherited connected P2P descriptor (`Transport::Fd`, for `virDomainOpenGraphicsFD`).
+//!
+//! Each `RegisterListener` call transfers one end of a Unix socket pair; the other end becomes a
+//! `zbus` P2P server connection exporting the client-side listener interfaces.
 
 pub mod audio;
+pub mod clipboard;
 pub mod display;
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
+use log::{debug, info, warn};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
-use tracing::{debug, info, warn};
 use zbus::connection::{AuthMechanism, Builder};
-use zbus::message::{Flags, Message};
-use zbus::{Connection, DynamicType, Guid, OwnedVariant};
+use zbus::message::{Flags, Message, Type as MessageType};
+use zbus::{Connection, DynamicType, MessageStream, OwnedVariant};
 
-use crate::config::Config;
-use crate::event::{DisplaySender, InputEvent};
+use crate::config::{Config, Transport};
+use crate::event::{ClipboardEvent, DisplaySender, InputEvent, TouchKind};
 use crate::keymap::{
     QEMU_BUTTON_WHEEL_DOWN, QEMU_BUTTON_WHEEL_LEFT, QEMU_BUTTON_WHEEL_RIGHT, QEMU_BUTTON_WHEEL_UP,
     evdev_to_qemu, linux_button_to_qemu,
 };
+use crate::qmp;
 use audio::{AudioInListener, AudioOut, AudioOutListener, Microphone};
+use clipboard::ClipboardBridge;
 use display::{ConsoleState, DisplayListener, Dmabuf2Listener, LISTENER_PATH, MapListener};
 
 /// QEMU's VM object path.
@@ -44,15 +54,20 @@ pub const CONSOLE_INTERFACE: &str = "org.qemu.Display1.Console";
 pub const KEYBOARD_INTERFACE: &str = "org.qemu.Display1.Keyboard";
 /// QEMU's mouse interface name.
 pub const MOUSE_INTERFACE: &str = "org.qemu.Display1.Mouse";
+/// QEMU's multi-touch interface name.
+pub const MULTITOUCH_INTERFACE: &str = "org.qemu.Display1.MultiTouch";
 const AUDIO_INTERFACE: &str = "org.qemu.Display1.Audio";
 const AUDIO_OUT_PATH: &str = "/org/qemu/Display1/AudioOutListener";
 const AUDIO_IN_PATH: &str = "/org/qemu/Display1/AudioInListener";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const VM_INTERFACE: &str = "org.qemu.Display1.VM";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The object path of a QEMU console head.
-pub fn console_path(console: u32) -> String {
-    format!("/org/qemu/Display1/Console_{console}")
+pub fn console_path(qemu_console_id: u32) -> String {
+    format!("/org/qemu/Display1/Console_{qemu_console_id}")
 }
 
 /// Identity and console topology read from `org.qemu.Display1.VM`.
@@ -63,115 +78,323 @@ pub struct VmInfo {
     pub console_ids: Vec<u32>,
 }
 
-/// Live control and callback connections for one QEMU peer.
+/// Capabilities probed from a running QEMU instance without registering active listeners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuProbe {
+    pub vm: VmInfo,
+    pub graphic_consoles: u32,
+    pub has_audio: bool,
+    pub has_clipboard_interface: bool,
+    pub vdagent: Option<qmp::VdagentStatus>,
+}
+
+/// Probes a running QEMU instance for graphic consoles, D-Bus audio, and clipboard support
+/// without attaching display or audio listeners.
+///
+/// # Errors
+///
+/// Returns an error if the QEMU transport cannot be reached or does not expose
+/// `org.qemu.Display1.VM`.
+pub async fn probe(
+    transport: &Transport,
+    wait_for_qemu: bool,
+    max_consoles: u32,
+    shutdown: watch::Receiver<bool>,
+) -> Result<QemuProbe, String> {
+    let (control, destination) =
+        connect_control_with_wait(transport, wait_for_qemu, shutdown).await?;
+    let vm = vm_info(&control, destination.as_deref()).await?;
+    let graphic_ids = select_graphic_consoles(
+        &control,
+        destination.as_deref(),
+        &vm.console_ids,
+        max_consoles,
+    )
+    .await?;
+    let graphic_consoles = u32::try_from(graphic_ids.len()).unwrap_or(0);
+    let has_audio = introspect_has_interface(
+        &control,
+        destination.as_deref(),
+        AUDIO_PATH,
+        AUDIO_INTERFACE,
+    )
+    .await;
+    let has_clipboard_interface = introspect_has_interface(
+        &control,
+        destination.as_deref(),
+        clipboard::CLIPBOARD_PATH,
+        clipboard::CLIPBOARD_INTERFACE,
+    )
+    .await;
+    let vdagent = match transport {
+        Transport::Qmp { socket } => qmp::query_vdagent(socket).await.ok(),
+        _ => None,
+    };
+    Ok(QemuProbe {
+        vm,
+        graphic_consoles,
+        has_audio,
+        has_clipboard_interface,
+        vdagent,
+    })
+}
+
+async fn introspect_has_interface(
+    connection: &Connection,
+    destination: Option<&str>,
+    path: &str,
+    interface: &str,
+) -> bool {
+    let Ok(reply) = connection
+        .call_method(
+            destination,
+            path,
+            Some("org.freedesktop.DBus.Introspectable"),
+            "Introspect",
+            &(),
+        )
+        .await
+    else {
+        return false;
+    };
+    let Ok(xml) = reply.body().deserialize::<String>() else {
+        return false;
+    };
+    let needle = format!("name=\"{interface}\"");
+    let single_quoted = format!("name='{interface}'");
+    xml.contains(&needle) || xml.contains(&single_quoted)
+}
+
+async fn connect_control_with_wait(
+    transport: &Transport,
+    wait_for_qemu: bool,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(Connection, Option<String>), String> {
+    let can_retry = wait_for_qemu && !matches!(transport, Transport::Fd { .. });
+    loop {
+        match open_control(transport).await {
+            Ok(pair) => match vm_info(&pair.0, pair.1.as_deref()).await {
+                Ok(_) => return Ok(pair),
+                Err(error) if can_retry => {
+                    debug!(target: "qemu", "waiting for QEMU Display1 VM: {error}");
+                }
+                Err(error) => return Err(error),
+            },
+            Err(error) if can_retry => {
+                debug!(target: "qemu", "waiting for QEMU transport: {error}");
+            }
+            Err(error) => return Err(error),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(WAIT_POLL_INTERVAL) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Err("canceled while waiting for QEMU".to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Live control, clipboard, and callback connections for one QEMU peer.
 pub struct QemuClient {
     control: Connection,
+    destination: Option<String>,
     callbacks: Vec<Connection>,
     consoles: Vec<u32>,
-    state: std::sync::Arc<ConsoleState>,
+    state: Arc<ConsoleState>,
+    clipboard: Option<ClipboardBridge>,
 }
 
 impl QemuClient {
-    /// Connects to QEMU, discovers consoles, and registers requested display and audio listeners.
+    /// Connects to QEMU, discovers graphic consoles, and registers requested display, audio, and
+    /// clipboard listeners.
+    ///
+    /// When `config.wait_for_qemu` is set, transient connection failures are retried until
+    /// `shutdown` fires.
     ///
     /// # Errors
     ///
-    /// The address, `EXTERNAL` handshake, VM properties, socket-pair registration, or listener
-    /// handshake may fail. The primary console is required; a requested but absent secondary
-    /// console is logged and skipped.
+    /// The transport, `EXTERNAL` handshake, VM properties, graphic console discovery, or display
+    /// listener registration may fail. Absent audio or clipboard interfaces are logged as warnings
+    /// so display and input sessions still connect to minimal VMs.
     pub async fn connect(
         config: &Config,
         sender: DisplaySender,
         audio_output: AudioOut,
-        microphone: std::sync::Arc<Microphone>,
+        microphone: Arc<Microphone>,
+        clipboard_to_wayland: Option<mpsc::Sender<ClipboardEvent>>,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<Self, String> {
-        let control = Builder::address(config.dbus_addr.as_str())
-            .p2p()
-            .auth_mechanism(AuthMechanism::External)
-            .method_timeout(Duration::from_secs(10))
-            .build()
-            .await
-            .map_err(|error| format!("connect QEMU D-Bus with EXTERNAL authentication: {error}"))?;
-        let vm = vm_info(&control).await?;
-        info!(target: "qemu", name = %vm.name, consoles = ?vm.console_ids, "QEMU D-Bus peer connected");
+        let (control, destination) =
+            connect_control_with_wait(&config.transport, config.wait_for_qemu, shutdown).await?;
 
-        let mut consoles = Vec::new();
-        for console in 0..config.consoles {
-            if vm.console_ids.contains(&console) {
-                consoles.push(console);
-            } else if console == 0 {
-                return Err("QEMU does not export Console_0".to_owned());
-            } else {
-                warn!(target: "qemu", console, "requested QEMU console is absent; continuing without it");
-            }
+        let vm = vm_info(&control, destination.as_deref()).await?;
+        info!(
+            target: "qemu",
+            "QEMU D-Bus peer connected: name={:?}, consoles={:?}",
+            vm.name,
+            vm.console_ids
+        );
+
+        let graphic_ids = select_graphic_consoles(
+            &control,
+            destination.as_deref(),
+            &vm.console_ids,
+            config.consoles,
+        )
+        .await?;
+        if graphic_ids.is_empty() {
+            return Err("QEMU exports no graphic console".to_owned());
         }
 
-        let state = std::sync::Arc::new(ConsoleState::default());
+        let state = Arc::new(ConsoleState::default());
         let mut callbacks = Vec::new();
-        for &console in &consoles {
+        let mut attached_slots = Vec::new();
+        for (slot_index, &qemu_id) in graphic_ids.iter().enumerate() {
+            let slot = u32::try_from(slot_index).expect("at most 2 graphic consoles");
+            state.set_qemu_id(slot, qemu_id);
+            let path = console_path(qemu_id);
             let absolute = property::<bool>(
                 &control,
-                &console_path(console),
+                destination.as_deref(),
+                &path,
                 MOUSE_INTERFACE,
                 "IsAbsolute",
             )
             .await
             .unwrap_or(true);
-            state.set_absolute(console, absolute);
-            let keyboard = property::<Vec<String>>(
+            state.set_absolute(slot, absolute);
+            let interfaces = property::<Vec<String>>(
                 &control,
-                &console_path(console),
+                destination.as_deref(),
+                &path,
                 CONSOLE_INTERFACE,
                 "Interfaces",
             )
             .await
-            .map_or(console == 0, |interfaces| {
-                interfaces
-                    .iter()
-                    .any(|interface| interface == KEYBOARD_INTERFACE)
+            .ok();
+            let keyboard = interfaces.as_ref().map_or(slot == 0, |list| {
+                list.iter().any(|iface| iface == KEYBOARD_INTERFACE)
             });
-            state.set_keyboard(console, keyboard);
+            let multitouch = interfaces
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|iface| iface == MULTITOUCH_INTERFACE));
+            state.set_keyboard(slot, keyboard);
+            state.set_multitouch(slot, multitouch);
+
             let callback = register_display_listener(
                 &control,
-                console,
+                destination.as_deref(),
+                slot,
+                qemu_id,
                 sender.clone(),
-                std::sync::Arc::clone(&state),
+                Arc::clone(&state),
                 config,
             )
             .await?;
             callbacks.push(callback);
-            info!(target: "qemu", console, absolute, shared_map = config.shared_map, dmabuf = config.dmabuf, "QEMU display listener registered");
+            attached_slots.push(slot);
+            info!(
+                target: "qemu",
+                "Console_{qemu_id} (slot {slot}) registered: absolute={absolute}, shared_map={}, dmabuf={}, multitouch={multitouch}",
+                config.shared_map,
+                config.dmabuf
+            );
         }
 
         if config.audio_mode.plays_output() {
-            let callback = register_audio_output(&control, audio_output).await?;
-            callbacks.push(callback);
-            info!(target: "audio", "QEMU AudioOutListener registered");
+            match register_audio_output(&control, destination.as_deref(), audio_output).await {
+                Ok(callback) => {
+                    callbacks.push(callback);
+                    info!(target: "audio", "QEMU AudioOutListener registered");
+                }
+                Err(error) => {
+                    warn!(
+                        target: "audio",
+                        "QEMU audio output unavailable ({error}); continuing without playback (ensure -display dbus,audiodev=<id>)"
+                    );
+                }
+            }
         }
         if config.microphone && config.audio_mode.captures_input() {
-            let callback = register_audio_input(&control, microphone).await?;
-            callbacks.push(callback);
-            info!(target: "audio", "QEMU AudioInListener registered");
+            match register_audio_input(&control, destination.as_deref(), microphone).await {
+                Ok(callback) => {
+                    callbacks.push(callback);
+                    info!(target: "audio", "QEMU AudioInListener registered");
+                }
+                Err(error) => {
+                    warn!(
+                        target: "audio",
+                        "QEMU audio input unavailable ({error}); continuing without microphone"
+                    );
+                }
+            }
         } else if config.microphone {
-            debug!(target: "audio", mode = ?config.audio_mode, "microphone requested without PulseAudio; AudioInListener not registered");
+            debug!(
+                target: "audio",
+                "microphone requested with {:?}; AudioInListener not registered",
+                config.audio_mode
+            );
+        }
+
+        let clipboard = if config.clipboard
+            && let Some(to_wayland) = clipboard_to_wayland
+        {
+            let bridge = ClipboardBridge::new(control.clone(), destination.clone(), to_wayland);
+            match bridge.register().await {
+                Ok(()) => {
+                    info!(target: "clipboard", "QEMU clipboard bridge registered");
+                    Some(bridge)
+                }
+                Err(error) => {
+                    debug!(
+                        target: "clipboard",
+                        "QEMU clipboard unavailable ({error}); continuing without clipboard"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if destination.is_some() {
+            let rule = format!(
+                "type='signal',interface='{PROPERTIES_INTERFACE}',member='PropertiesChanged',arg0='{MOUSE_INTERFACE}'"
+            );
+            if let Err(error) = control
+                .call_method(
+                    Some(DBUS_INTERFACE),
+                    DBUS_PATH,
+                    Some(DBUS_INTERFACE),
+                    "AddMatch",
+                    &(rule,),
+                )
+                .await
+            {
+                debug!(target: "qemu", "AddMatch for Mouse.PropertiesChanged failed: {error}");
+            }
         }
 
         Ok(Self {
             control,
+            destination,
             callbacks,
-            consoles,
+            consoles: attached_slots,
             state,
+            clipboard,
         })
     }
 
-    /// Consoles that completed listener registration.
+    /// Logical console slots (`0`, `1`) that completed listener registration.
     pub fn consoles(&self) -> &[u32] {
         &self.consoles
     }
 
-    /// Shared guest dimensions, primarily useful to diagnostics and tests.
-    pub fn console_state(&self) -> std::sync::Arc<ConsoleState> {
-        std::sync::Arc::clone(&self.state)
+    /// Shared guest dimensions and input capabilities.
+    pub fn console_state(&self) -> Arc<ConsoleState> {
+        Arc::clone(&self.state)
     }
 
     /// Number of live callback connections, including audio.
@@ -179,16 +402,28 @@ impl QemuClient {
         self.callbacks.len()
     }
 
-    /// Runs the input task until shutdown, channel closure, or control-peer disconnect.
+    /// Whether QEMU accepted clipboard registration.
+    pub fn has_clipboard(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
+    /// Runs the input, property-watch, and clipboard-forwarding task until shutdown, channel
+    /// closure, or control-peer disconnect.
     ///
     /// Held keys and buttons are released on every exit path. Pointer bursts are coalesced without
     /// reordering discrete events, and no lock is held across a D-Bus call.
     pub async fn run_input(
         &self,
         mut input: mpsc::Receiver<InputEvent>,
+        mut clipboard_from_wayland: Option<mpsc::Receiver<ClipboardEvent>>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), String> {
-        let mut driver = InputDriver::new(self.control.clone(), std::sync::Arc::clone(&self.state));
+        let mut driver = InputDriver::new(
+            self.control.clone(),
+            self.destination.clone(),
+            Arc::clone(&self.state),
+        );
+        let mut signals = MessageStream::from(&self.control);
         let outcome = 'input: loop {
             tokio::select! {
                 event = input.recv() => {
@@ -200,6 +435,25 @@ impl QemuClient {
                         }
                     }
                 }
+                clip = recv_optional(&mut clipboard_from_wayland), if clipboard_from_wayland.is_some() => {
+                    match clip {
+                        Some(event) => {
+                            if let Some(bridge) = self.clipboard.as_ref()
+                                && let Err(error) = bridge.handle_wayland_event(event).await
+                            {
+                                debug!(target: "clipboard", "clipboard send failed: {error}");
+                            }
+                        }
+                        None => {
+                            clipboard_from_wayland = None;
+                        }
+                    }
+                }
+                signal = signals.next() => {
+                    if let Some(Ok(message)) = signal {
+                        handle_properties_signal(&message, &self.state);
+                    }
+                }
                 _ = self.control.closed() => break Err("QEMU D-Bus control connection closed".to_owned()),
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -209,6 +463,9 @@ impl QemuClient {
             }
         };
         driver.release_all().await;
+        if let Some(bridge) = self.clipboard.as_ref() {
+            bridge.unregister().await;
+        }
         outcome
     }
 
@@ -218,24 +475,174 @@ impl QemuClient {
     }
 }
 
+async fn recv_optional<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match receiver.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn open_control(transport: &Transport) -> Result<(Connection, Option<String>), String> {
+    match transport {
+        Transport::Bus { addr, destination } => {
+            let connection = Builder::address(addr.as_str())
+                .auth_mechanism(AuthMechanism::External)
+                .method_timeout(Duration::from_secs(10))
+                .build()
+                .await
+                .map_err(|error| format!("connect D-Bus message bus {addr}: {error}"))?;
+            Ok((connection, Some(destination.clone())))
+        }
+        Transport::Qmp { socket } => {
+            let stream = qmp::open_dbus_p2p(socket).await?;
+            let connection = Builder::unix_stream(stream)
+                .p2p()
+                .auth_mechanism(AuthMechanism::External)
+                .method_timeout(Duration::from_secs(10))
+                .build()
+                .await
+                .map_err(|error| format!("D-Bus P2P handshake after QMP handover: {error}"))?;
+            Ok((connection, None))
+        }
+        Transport::P2p { addr } => {
+            let connection = Builder::address(addr.as_str())
+                .p2p()
+                .auth_mechanism(AuthMechanism::External)
+                .method_timeout(Duration::from_secs(10))
+                .build()
+                .await
+                .map_err(|error| format!("connect QEMU P2P D-Bus {addr}: {error}"))?;
+            Ok((connection, None))
+        }
+        Transport::Fd { fd } => {
+            let stream = adopt_unix_stream_fd(*fd)?;
+            let connection = Builder::unix_stream(stream)
+                .p2p()
+                .auth_mechanism(AuthMechanism::External)
+                .method_timeout(Duration::from_secs(10))
+                .build()
+                .await
+                .map_err(|error| format!("D-Bus P2P handshake on inherited fd {fd}: {error}"))?;
+            Ok((connection, None))
+        }
+    }
+}
+
+fn adopt_unix_stream_fd(raw_fd: i32) -> Result<StdUnixStream, String> {
+    // SAFETY: `raw_fd` was explicitly supplied by the parent launcher via `--dbus-fd` (>= 3)
+    // and is validated immediately with `fstat` before use; duplicating avoids double-close if
+    // adoption is retried.
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
+    let stat = rustix::fs::fstat(borrowed)
+        .map_err(|error| format!("fstat inherited descriptor {raw_fd}: {error}"))?;
+    let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+    if file_type != rustix::fs::FileType::Socket {
+        return Err(format!("inherited descriptor {raw_fd} is not a socket"));
+    }
+    let dup = rustix::io::fcntl_dupfd_cloexec(borrowed, 3)
+        .map_err(|error| format!("dup inherited descriptor {raw_fd}: {error}"))?;
+    Ok(StdUnixStream::from(dup))
+}
+
+async fn select_graphic_consoles(
+    control: &Connection,
+    destination: Option<&str>,
+    console_ids: &[u32],
+    requested: u32,
+) -> Result<Vec<u32>, String> {
+    let limit = usize::try_from(requested).unwrap_or(1).clamp(1, 2);
+    let mut selected = Vec::with_capacity(limit);
+    for &id in console_ids {
+        let path = console_path(id);
+        let kind = property::<String>(control, destination, &path, CONSOLE_INTERFACE, "Type").await;
+        match kind {
+            Ok(ref text) if !text.eq_ignore_ascii_case("Graphic") => {
+                debug!(target: "qemu", "skipping non-graphic Console_{id} (Type={text:?})");
+                continue;
+            }
+            Ok(_) | Err(_) => {
+                selected.push(id);
+                if selected.len() == limit {
+                    break;
+                }
+            }
+        }
+    }
+    if selected.len() < limit && limit > 1 {
+        warn!(
+            target: "qemu",
+            "requested {limit} graphic consoles, found {}; continuing with attached consoles",
+            selected.len()
+        );
+    }
+    Ok(selected)
+}
+
+fn handle_properties_signal(message: &Message, state: &ConsoleState) {
+    let header = message.header();
+    if header.message_type() != MessageType::Signal {
+        return;
+    }
+    if header.interface().map(|i| i.as_str()) != Some(PROPERTIES_INTERFACE)
+        || header.member().map(|m| m.as_str()) != Some("PropertiesChanged")
+    {
+        return;
+    }
+    let Some(path) = header.path().map(|p| p.as_str()) else {
+        return;
+    };
+    let Some(qemu_id) = path
+        .strip_prefix("/org/qemu/Display1/Console_")
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+    else {
+        return;
+    };
+    let Some(slot) = state.slot_for_qemu_id(qemu_id) else {
+        return;
+    };
+    let Ok((interface, mut changed, _invalidated)): Result<
+        (String, HashMap<String, OwnedVariant>, Vec<String>),
+        _,
+    > = message.body().deserialize() else {
+        return;
+    };
+    if interface != MOUSE_INTERFACE {
+        return;
+    }
+    if let Some(value) = changed.remove("IsAbsolute")
+        && let Ok(absolute) = bool::try_from(value)
+    {
+        let previous = state.is_absolute(slot);
+        state.set_absolute(slot, absolute);
+        if previous != absolute {
+            info!(
+                target: "input",
+                "Console_{qemu_id} mouse mode changed: absolute={absolute}"
+            );
+        }
+    }
+}
+
 async fn register_display_listener(
     control: &Connection,
-    console: u32,
+    destination: Option<&str>,
+    slot: u32,
+    qemu_id: u32,
     sender: DisplaySender,
-    state: std::sync::Arc<ConsoleState>,
+    state: Arc<ConsoleState>,
     config: &Config,
 ) -> Result<Connection, String> {
-    let (local, peer) = std::os::unix::net::UnixStream::pair()
+    let (local, peer) = StdUnixStream::pair()
         .map_err(|error| format!("create display listener socket pair: {error}"))?;
     let mut builder = Builder::unix_stream(local)
-        .server(Guid::generate())
         .p2p()
+        .auth_mechanism(AuthMechanism::External)
         .serve_at(
             LISTENER_PATH,
             DisplayListener::new(
-                console,
+                slot,
                 sender.clone(),
-                std::sync::Arc::clone(&state),
+                Arc::clone(&state),
                 config.shared_map,
                 config.dmabuf,
             ),
@@ -243,19 +650,19 @@ async fn register_display_listener(
     if config.shared_map {
         builder = builder.serve_at(
             LISTENER_PATH,
-            MapListener::new(console, sender.clone(), std::sync::Arc::clone(&state)),
+            MapListener::new(slot, sender.clone(), Arc::clone(&state)),
         );
     }
     if config.dmabuf {
-        builder = builder.serve_at(LISTENER_PATH, Dmabuf2Listener::new(console, sender, state));
+        builder = builder.serve_at(LISTENER_PATH, Dmabuf2Listener::new(slot, sender, state));
     }
-    let path = console_path(console);
+    let path = console_path(qemu_id);
     let fd = zbus::Fd::from(&peer);
     let server = async { builder.build().await.map_err(|error| error.to_string()) };
     let register = async {
         control
             .call_method(
-                None::<()>,
+                destination,
                 path.as_str(),
                 Some(CONSOLE_INTERFACE),
                 "RegisterListener",
@@ -265,7 +672,7 @@ async fn register_display_listener(
             .map_err(|error| error.to_string())
     };
     let (connection, _) = tokio::try_join!(server, register)
-        .map_err(|error| format!("register Console_{console} listener: {error}"))?;
+        .map_err(|error| format!("register Console_{qemu_id} listener: {error}"))?;
     drop(fd);
     drop(peer);
     Ok(connection)
@@ -273,20 +680,21 @@ async fn register_display_listener(
 
 async fn register_audio_output(
     control: &Connection,
+    destination: Option<&str>,
     output: AudioOut,
 ) -> Result<Connection, String> {
-    let (local, peer) = std::os::unix::net::UnixStream::pair()
+    let (local, peer) = StdUnixStream::pair()
         .map_err(|error| format!("create audio output socket pair: {error}"))?;
     let builder = Builder::unix_stream(local)
-        .server(Guid::generate())
         .p2p()
+        .auth_mechanism(AuthMechanism::External)
         .serve_at(AUDIO_OUT_PATH, AudioOutListener::new(output));
     let fd = zbus::Fd::from(&peer);
     let server = async { builder.build().await.map_err(|error| error.to_string()) };
     let register = async {
         control
             .call_method(
-                None::<()>,
+                destination,
                 AUDIO_PATH,
                 Some(AUDIO_INTERFACE),
                 "RegisterOutListener",
@@ -304,20 +712,21 @@ async fn register_audio_output(
 
 async fn register_audio_input(
     control: &Connection,
-    microphone: std::sync::Arc<Microphone>,
+    destination: Option<&str>,
+    microphone: Arc<Microphone>,
 ) -> Result<Connection, String> {
-    let (local, peer) = std::os::unix::net::UnixStream::pair()
+    let (local, peer) = StdUnixStream::pair()
         .map_err(|error| format!("create audio input socket pair: {error}"))?;
     let builder = Builder::unix_stream(local)
-        .server(Guid::generate())
         .p2p()
+        .auth_mechanism(AuthMechanism::External)
         .serve_at(AUDIO_IN_PATH, AudioInListener::new(microphone));
     let fd = zbus::Fd::from(&peer);
     let server = async { builder.build().await.map_err(|error| error.to_string()) };
     let register = async {
         control
             .call_method(
-                None::<()>,
+                destination,
                 AUDIO_PATH,
                 Some(AUDIO_INTERFACE),
                 "RegisterInListener",
@@ -334,10 +743,11 @@ async fn register_audio_input(
 }
 
 /// Reads the VM's identity and console list.
-pub async fn vm_info(connection: &Connection) -> Result<VmInfo, String> {
-    let name = property::<String>(connection, VM_PATH, VM_INTERFACE, "Name").await?;
-    let uuid = property::<String>(connection, VM_PATH, VM_INTERFACE, "UUID").await?;
-    let console_ids = property::<Vec<u32>>(connection, VM_PATH, VM_INTERFACE, "ConsoleIDs").await?;
+pub async fn vm_info(connection: &Connection, destination: Option<&str>) -> Result<VmInfo, String> {
+    let name = property::<String>(connection, destination, VM_PATH, VM_INTERFACE, "Name").await?;
+    let uuid = property::<String>(connection, destination, VM_PATH, VM_INTERFACE, "UUID").await?;
+    let console_ids =
+        property::<Vec<u32>>(connection, destination, VM_PATH, VM_INTERFACE, "ConsoleIDs").await?;
     Ok(VmInfo {
         name,
         uuid,
@@ -347,6 +757,7 @@ pub async fn vm_info(connection: &Connection) -> Result<VmInfo, String> {
 
 async fn property<T>(
     connection: &Connection,
+    destination: Option<&str>,
     path: &str,
     interface: &str,
     name: &str,
@@ -357,7 +768,7 @@ where
 {
     let reply = connection
         .call_method(
-            None::<()>,
+            destination,
             path,
             Some(PROPERTIES_INTERFACE),
             "Get",
@@ -374,6 +785,7 @@ where
 
 async fn call_noreply<B>(
     connection: &Connection,
+    destination: Option<&str>,
     path: &str,
     interface: &str,
     method: &str,
@@ -382,9 +794,13 @@ async fn call_noreply<B>(
 where
     B: Serialize + DynamicType,
 {
-    let message = Message::method_call(path, method)
+    let mut builder = Message::method_call(path, method)
         .interface(interface)
-        .with_flags(Flags::NO_REPLY_EXPECTED)
+        .with_flags(Flags::NO_REPLY_EXPECTED);
+    if let Some(dest) = destination {
+        builder = builder.destination(dest);
+    }
+    let message = builder
         .build(body)
         .map_err(|error| format!("encode {interface}.{method}: {error}"))?;
     connection
@@ -395,24 +811,34 @@ where
 
 struct InputDriver {
     control: Connection,
-    state: std::sync::Arc<ConsoleState>,
-    /// QEMU key number and owning console by evdev code.
+    destination: Option<String>,
+    state: Arc<ConsoleState>,
+    /// QEMU key number and owning console slot by evdev code.
     keys: HashMap<u32, (u32, u32)>,
     buttons: HashSet<(u32, u32)>,
     last_absolute: [(u32, u32); 2],
+    last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
+    requested_widths: [u32; 2],
 }
 
 impl InputDriver {
-    fn new(control: Connection, state: std::sync::Arc<ConsoleState>) -> Self {
+    fn new(control: Connection, destination: Option<String>, state: Arc<ConsoleState>) -> Self {
         Self {
             control,
+            destination,
             state,
             keys: HashMap::new(),
             buttons: HashSet::new(),
             last_absolute: [(0, 0); 2],
+            last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
+            requested_widths: [0, 0],
         }
+    }
+
+    fn path_for(&self, console_slot: u32) -> String {
+        console_path(self.state.qemu_id(console_slot))
     }
 
     async fn handle(&mut self, event: InputEvent) -> Result<(), String> {
@@ -432,7 +858,8 @@ impl InputDriver {
                 let method = if pressed { "Press" } else { "Release" };
                 call_noreply(
                     &self.control,
-                    &console_path(console),
+                    self.destination.as_deref(),
+                    &self.path_for(console),
                     KEYBOARD_INTERFACE,
                     method,
                     &(key,),
@@ -450,39 +877,26 @@ impl InputDriver {
                 y,
                 surface_width,
                 surface_height,
+                enter,
             } => {
-                let (x, y) = self.scale_absolute(console, x, y, surface_width, surface_height);
-                self.set_absolute(console, x, y).await?;
+                if self.state.is_absolute(console) {
+                    if let Some(slot) = console_slot(console) {
+                        self.last_surface_pointer[slot] = Some((x, y));
+                    }
+                    let (gx, gy) =
+                        self.scale_absolute(console, x, y, surface_width, surface_height);
+                    self.set_absolute(console, gx, gy).await?;
+                } else if let Some(slot) = console_slot(console) {
+                    // Guest is in relative mouse mode (e.g., BIOS/GRUB or no usb-tablet).
+                    // Re-anchor on pointer enter to avoid a jump; emit deltas on motion.
+                    let previous = self.last_surface_pointer[slot].replace((x, y));
+                    if !enter && let Some((px, py)) = previous {
+                        self.send_relative(console, x - px, y - py).await?;
+                    }
+                }
             }
             InputEvent::PointerRelative { console, dx, dy } => {
-                let Some(slot) = console_slot(console) else {
-                    return Ok(());
-                };
-                self.relative_remainder[slot].0 += dx;
-                self.relative_remainder[slot].1 += dy;
-                let dx = finite_i32(self.relative_remainder[slot].0);
-                let dy = finite_i32(self.relative_remainder[slot].1);
-                self.relative_remainder[slot].0 -= f64::from(dx);
-                self.relative_remainder[slot].1 -= f64::from(dy);
-                if dx == 0 && dy == 0 {
-                    return Ok(());
-                }
-                if self.state.is_absolute(console) {
-                    let (last_x, last_y) = self.last_absolute[slot];
-                    let (width, height) = self.state.size(console);
-                    let x = clamp_position(i64::from(last_x) + i64::from(dx), width);
-                    let y = clamp_position(i64::from(last_y) + i64::from(dy), height);
-                    self.set_absolute(console, x, y).await?;
-                } else {
-                    call_noreply(
-                        &self.control,
-                        &console_path(console),
-                        MOUSE_INTERFACE,
-                        "RelMotion",
-                        &(dx, dy),
-                    )
-                    .await?;
-                }
+                self.send_relative(console, dx, dy).await?;
             }
             InputEvent::PointerButton {
                 console,
@@ -498,7 +912,8 @@ impl InputDriver {
                 let method = if pressed { "Press" } else { "Release" };
                 call_noreply(
                     &self.control,
-                    &console_path(console),
+                    self.destination.as_deref(),
+                    &self.path_for(console),
                     MOUSE_INTERFACE,
                     method,
                     &(button,),
@@ -517,6 +932,29 @@ impl InputDriver {
             } => {
                 self.send_wheel(console, vertical, horizontal).await?;
             }
+            InputEvent::Touch {
+                console,
+                kind,
+                slot,
+                x,
+                y,
+                surface_width,
+                surface_height,
+            } => {
+                if !self.state.has_multitouch(console) {
+                    return Ok(());
+                }
+                let (gx, gy) = self.scale_absolute(console, x, y, surface_width, surface_height);
+                call_noreply(
+                    &self.control,
+                    self.destination.as_deref(),
+                    &self.path_for(console),
+                    MULTITOUCH_INTERFACE,
+                    "SendEvent",
+                    &(kind as u32, slot, f64::from(gx), f64::from(gy)),
+                )
+                .await?;
+            }
             InputEvent::Resize {
                 console,
                 width,
@@ -525,7 +963,14 @@ impl InputDriver {
                 if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
                     return Ok(());
                 }
-                let (primary_width, _) = self.state.size(0);
+                if let Some(slot) = console_slot(console) {
+                    self.requested_widths[slot] = width;
+                }
+                let primary_width = if self.requested_widths[0] > 0 {
+                    self.requested_widths[0]
+                } else {
+                    self.state.size(0).0
+                };
                 let x_offset = if console == 1 {
                     i32::try_from(primary_width).unwrap_or(0)
                 } else {
@@ -533,7 +978,8 @@ impl InputDriver {
                 };
                 call_noreply(
                     &self.control,
-                    &console_path(console),
+                    self.destination.as_deref(),
+                    &self.path_for(console),
                     CONSOLE_INTERFACE,
                     "SetUIInfo",
                     &(0_u16, 0_u16, x_offset, 0_i32, width, height),
@@ -544,7 +990,8 @@ impl InputDriver {
                 if console > 0 {
                     call_noreply(
                         &self.control,
-                        &console_path(console),
+                        self.destination.as_deref(),
+                        &self.path_for(console),
                         CONSOLE_INTERFACE,
                         "SetUIInfo",
                         &(0_u16, 0_u16, 0_i32, 0_i32, 0_u32, 0_u32),
@@ -553,6 +1000,39 @@ impl InputDriver {
                 }
             }
             InputEvent::ReleaseAll => self.release_all().await,
+        }
+        Ok(())
+    }
+
+    async fn send_relative(&mut self, console: u32, dx: f64, dy: f64) -> Result<(), String> {
+        let Some(slot) = console_slot(console) else {
+            return Ok(());
+        };
+        self.relative_remainder[slot].0 += dx;
+        self.relative_remainder[slot].1 += dy;
+        let dx = finite_i32(self.relative_remainder[slot].0);
+        let dy = finite_i32(self.relative_remainder[slot].1);
+        self.relative_remainder[slot].0 -= f64::from(dx);
+        self.relative_remainder[slot].1 -= f64::from(dy);
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        if self.state.is_absolute(console) {
+            let (last_x, last_y) = self.last_absolute[slot];
+            let (width, height) = self.state.size(console);
+            let x = clamp_position(i64::from(last_x) + i64::from(dx), width);
+            let y = clamp_position(i64::from(last_y) + i64::from(dy), height);
+            self.set_absolute(console, x, y).await?;
+        } else {
+            call_noreply(
+                &self.control,
+                self.destination.as_deref(),
+                &self.path_for(console),
+                MOUSE_INTERFACE,
+                "RelMotion",
+                &(dx, dy),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -580,7 +1060,8 @@ impl InputDriver {
     async fn set_absolute(&mut self, console: u32, x: u32, y: u32) -> Result<(), String> {
         call_noreply(
             &self.control,
-            &console_path(console),
+            self.destination.as_deref(),
+            &self.path_for(console),
             MOUSE_INTERFACE,
             "SetAbsPosition",
             &(x, y),
@@ -593,7 +1074,7 @@ impl InputDriver {
     }
 
     async fn send_wheel(&self, console: u32, vertical: i32, horizontal: i32) -> Result<(), String> {
-        let path = console_path(console);
+        let path = self.path_for(console);
         if vertical != 0 {
             let button = if vertical > 0 {
                 QEMU_BUTTON_WHEEL_UP
@@ -601,7 +1082,24 @@ impl InputDriver {
                 QEMU_BUTTON_WHEEL_DOWN
             };
             for _ in 0..vertical.unsigned_abs().min(32) {
-                call_noreply(&self.control, &path, MOUSE_INTERFACE, "Press", &(button,)).await?;
+                call_noreply(
+                    &self.control,
+                    self.destination.as_deref(),
+                    &path,
+                    MOUSE_INTERFACE,
+                    "Press",
+                    &(button,),
+                )
+                .await?;
+                call_noreply(
+                    &self.control,
+                    self.destination.as_deref(),
+                    &path,
+                    MOUSE_INTERFACE,
+                    "Release",
+                    &(button,),
+                )
+                .await?;
             }
         }
         if horizontal != 0 {
@@ -611,19 +1109,38 @@ impl InputDriver {
                 QEMU_BUTTON_WHEEL_LEFT
             };
             for _ in 0..horizontal.unsigned_abs().min(32) {
-                call_noreply(&self.control, &path, MOUSE_INTERFACE, "Press", &(button,)).await?;
+                call_noreply(
+                    &self.control,
+                    self.destination.as_deref(),
+                    &path,
+                    MOUSE_INTERFACE,
+                    "Press",
+                    &(button,),
+                )
+                .await?;
+                call_noreply(
+                    &self.control,
+                    self.destination.as_deref(),
+                    &path,
+                    MOUSE_INTERFACE,
+                    "Release",
+                    &(button,),
+                )
+                .await?;
             }
         }
         Ok(())
     }
 
     async fn release_all(&mut self) {
+        self.last_surface_pointer = [None, None];
         let keys: Vec<(u32, u32)> = self.keys.drain().map(|(_, held)| held).collect();
         let buttons: Vec<(u32, u32)> = self.buttons.drain().collect();
         for (console, key) in keys {
             let _ = call_noreply(
                 &self.control,
-                &console_path(console),
+                self.destination.as_deref(),
+                &self.path_for(console),
                 KEYBOARD_INTERFACE,
                 "Release",
                 &(key,),
@@ -633,7 +1150,8 @@ impl InputDriver {
         for (console, button) in buttons {
             let _ = call_noreply(
                 &self.control,
-                &console_path(console),
+                self.destination.as_deref(),
+                &self.path_for(console),
                 MOUSE_INTERFACE,
                 "Release",
                 &(button,),
@@ -708,6 +1226,7 @@ fn push_coalesced(batch: &mut Vec<InputEvent>, event: InputEvent) {
                 y: previous_y,
                 surface_width: previous_width,
                 surface_height: previous_height,
+                enter: false,
             }),
             InputEvent::PointerAbsolute {
                 console,
@@ -715,6 +1234,7 @@ fn push_coalesced(batch: &mut Vec<InputEvent>, event: InputEvent) {
                 y,
                 surface_width,
                 surface_height,
+                enter: false,
             },
         ) if *previous_console == console => {
             *previous_x = x;
@@ -732,6 +1252,31 @@ fn push_coalesced(batch: &mut Vec<InputEvent>, event: InputEvent) {
         ) if *previous_console == console => {
             *previous_dx += dx;
             *previous_dy += dy;
+        }
+        (
+            Some(InputEvent::Touch {
+                console: previous_console,
+                kind: TouchKind::Update,
+                slot: previous_slot,
+                x: previous_x,
+                y: previous_y,
+                surface_width: previous_width,
+                surface_height: previous_height,
+            }),
+            InputEvent::Touch {
+                console,
+                kind: TouchKind::Update,
+                slot,
+                x,
+                y,
+                surface_width,
+                surface_height,
+            },
+        ) if *previous_console == console && *previous_slot == slot => {
+            *previous_x = x;
+            *previous_y = y;
+            *previous_width = surface_width;
+            *previous_height = surface_height;
         }
         (_, event) => batch.push(event),
     }
@@ -768,6 +1313,7 @@ mod tests {
             y: 30.0,
             surface_width: 100,
             surface_height: 100,
+            enter: false,
         })
         .unwrap();
         tx.try_send(InputEvent::Key {
@@ -795,6 +1341,7 @@ mod tests {
                 y: 15.0,
                 surface_width: 100,
                 surface_height: 100,
+                enter: false,
             },
             &mut rx,
             8,
@@ -808,7 +1355,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(batch[1], InputEvent::Key { .. }));
+        assert!(matches!(batch[1], InputEvent::Key { evdev_code: 30, .. }));
         assert!(matches!(
             batch[2],
             InputEvent::PointerRelative {
@@ -822,11 +1369,11 @@ mod tests {
     #[test]
     fn numeric_position_conversion_is_finite_and_clamped() {
         assert_eq!(finite_u32(f64::NAN), 0);
-        assert_eq!(finite_u32(-2.0), 0);
-        assert_eq!(finite_u32(10.6), 11);
-        assert_eq!(finite_i32(f64::INFINITY), i32::MAX);
-        assert_eq!(clamp_position(-4, 100), 0);
-        assert_eq!(clamp_position(120, 100), 99);
-        assert_eq!(clamp_position(12, 0), 12);
+        assert_eq!(finite_u32(-5.0), 0);
+        assert_eq!(finite_u32(12.6), 13);
+        assert_eq!(finite_i32(f64::NAN), 0);
+        assert_eq!(finite_i32(-3.9), -3);
+        assert_eq!(clamp_position(-10, 100), 0);
+        assert_eq!(clamp_position(200, 100), 99);
     }
 }

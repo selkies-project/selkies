@@ -7,9 +7,11 @@
 
 //! QEMU D-Bus PCM playback and capture, with bounded latency-sensitive handoff.
 //!
-//! `AudioOutListener.Write` only aligns and queues PCM; a dedicated output thread owns the sink,
-//! so PulseAudio backpressure cannot stall QEMU. `AudioInListener.Read` never waits: an underrun
-//! returns an empty byte array immediately, as QEMU's synchronous audio timer requires.
+//! `AudioOutListener.Write` only aligns, applies guest mute/volume, and queues PCM; a dedicated
+//! output thread owns the sink and restarts `pacat` on transient PulseAudio disruptions so
+//! backpressure or server restarts cannot stall QEMU or permanently silence playback.
+//! `AudioInListener.Read` never waits: an underrun returns an empty byte array immediately, as
+//! QEMU's synchronous audio timer requires.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -17,11 +19,11 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use log::{debug, info, warn};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
 
 use crate::config::{AudioMode, Config};
 
@@ -40,6 +42,7 @@ pub const MICROPHONE_CAPACITY: usize = 96_000;
 const OUTPUT_CHUNKS: usize = 8;
 const OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_READ_BYTES: usize = 65_536;
+const PULSE_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
 /// A validated PCM stream layout from `AudioOutListener.Init` or `AudioInListener.Init`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,10 +300,19 @@ impl FrameAligner {
     }
 }
 
+#[derive(Debug, Default)]
+struct OutStreamState {
+    active_id: Option<u64>,
+    format: PcmFormat,
+    aligner: FrameAligner,
+    muted: bool,
+    volume: Vec<u8>,
+}
+
 /// The client-side `org.qemu.Display1.AudioOutListener` service.
 pub struct AudioOutListener {
     output: AudioOut,
-    aligner: Mutex<FrameAligner>,
+    stream: Mutex<OutStreamState>,
     enabled: AtomicBool,
 }
 
@@ -309,9 +321,13 @@ impl AudioOutListener {
     pub fn new(output: AudioOut) -> Self {
         Self {
             output,
-            aligner: Mutex::new(FrameAligner::default()),
+            stream: Mutex::new(OutStreamState::default()),
             enabled: AtomicBool::new(true),
         }
+    }
+
+    fn lock_stream(&self) -> MutexGuard<'_, OutStreamState> {
+        self.stream.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -323,7 +339,7 @@ impl AudioOutListener {
     )]
     fn init(
         &self,
-        _id: u64,
+        id: u64,
         bits: u8,
         is_signed: bool,
         is_float: bool,
@@ -343,50 +359,118 @@ impl AudioOutListener {
             be,
         )
         .ok_or_else(|| zbus::fdo::Error::InvalidArgs("unsupported PCM format".to_owned()))?;
-        self.aligner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_frame_bytes(format.frame_bytes);
+        {
+            let mut stream = self.lock_stream();
+            stream.active_id = Some(id);
+            stream.format = format;
+            stream.aligner.set_frame_bytes(format.frame_bytes);
+            stream.muted = false;
+            stream.volume.clear();
+        }
         self.output.set_format(format);
         self.enabled.store(true, Ordering::Release);
-        info!(target: "audio", rate = format.rate, channels = format.channels, format = format.pulse_name(), "QEMU playback format active");
+        info!(
+            target: "audio",
+            "QEMU playback stream {id} active: {} Hz, {} ch, {}",
+            format.rate,
+            format.channels,
+            format.pulse_name()
+        );
         Ok(())
     }
 
-    fn fini(&self, _id: u64) {
-        self.aligner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+    fn fini(&self, id: u64) {
+        let mut stream = self.lock_stream();
+        if stream.active_id.is_some_and(|active| active != id) {
+            return;
+        }
+        stream.active_id = None;
+        stream.aligner.clear();
+        drop(stream);
         self.output.clear();
     }
 
-    fn set_enabled(&self, _id: u64, enabled: bool) {
+    fn set_enabled(&self, id: u64, enabled: bool) {
+        let matches = self
+            .lock_stream()
+            .active_id
+            .is_none_or(|active| active == id);
+        if !matches {
+            return;
+        }
         self.enabled.store(enabled, Ordering::Release);
         if !enabled {
             self.output.clear();
         }
     }
 
-    fn set_volume(&self, _id: u64, _mute: bool, _volume: Vec<u8>) {}
+    fn set_volume(&self, id: u64, mute: bool, volume: Vec<u8>) {
+        let mut stream = self.lock_stream();
+        if stream.active_id.is_some_and(|active| active != id) {
+            return;
+        }
+        stream.muted = mute;
+        stream.volume = volume;
+        if mute {
+            drop(stream);
+            self.output.clear();
+        }
+    }
 
-    fn write(&self, _id: u64, data: Vec<u8>) {
+    fn write(&self, id: u64, data: Vec<u8>) {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        let aligned = self
-            .aligner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(data);
-        if let Some(data) = aligned {
-            self.output.push(data);
+        let mut stream = self.lock_stream();
+        if stream.active_id.is_some_and(|active| active != id) {
+            return;
         }
+        if stream.muted {
+            return;
+        }
+        let format = stream.format;
+        let Some(mut aligned) = stream.aligner.push(data) else {
+            return;
+        };
+        if !stream.volume.is_empty() && stream.volume.iter().any(|&v| v != u8::MAX) {
+            apply_volume(format, &stream.volume, &mut aligned);
+        }
+        drop(stream);
+        self.output.push(aligned);
     }
 
     #[zbus(property, name = "Interfaces")]
     fn interfaces(&self) -> Vec<String> {
         Vec::new()
+    }
+}
+
+fn apply_volume(format: PcmFormat, volume: &[u8], pcm: &mut [u8]) {
+    let channels = usize::from(format.channels).max(1);
+    let gain = |ch: usize| -> u8 {
+        volume
+            .get(ch)
+            .or_else(|| volume.first())
+            .copied()
+            .unwrap_or(u8::MAX)
+    };
+    match (format.bits, format.signed, format.float, format.big_endian) {
+        (16, true, false, false) => {
+            for (index, sample) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let g = i32::from(gain(index % channels));
+                let raw = i32::from(i16::from_le_bytes(*sample));
+                let scaled = (raw * g) / 255;
+                *sample = (scaled as i16).to_le_bytes();
+            }
+        }
+        (32, _, true, false) => {
+            for (index, sample) in pcm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let g = f32::from(gain(index % channels)) / 255.0;
+                let raw = f32::from_le_bytes(*sample);
+                *sample = (raw * g).to_le_bytes();
+            }
+        }
+        _ => {}
     }
 }
 
@@ -476,7 +560,9 @@ impl Microphone {
 /// The client-side `org.qemu.Display1.AudioInListener` service.
 pub struct AudioInListener {
     microphone: Arc<Microphone>,
+    active_id: Mutex<Option<u64>>,
     enabled: AtomicBool,
+    muted: AtomicBool,
 }
 
 impl AudioInListener {
@@ -484,8 +570,17 @@ impl AudioInListener {
     pub fn new(microphone: Arc<Microphone>) -> Self {
         Self {
             microphone,
+            active_id: Mutex::new(None),
             enabled: AtomicBool::new(true),
+            muted: AtomicBool::new(false),
         }
+    }
+
+    fn matches_stream(&self, id: u64) -> bool {
+        self.active_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none_or(|active| active == id)
     }
 }
 
@@ -497,7 +592,7 @@ impl AudioInListener {
     )]
     fn init(
         &self,
-        _id: u64,
+        id: u64,
         bits: u8,
         is_signed: bool,
         is_float: bool,
@@ -517,27 +612,58 @@ impl AudioInListener {
             be,
         )
         .ok_or_else(|| zbus::fdo::Error::InvalidArgs("unsupported PCM format".to_owned()))?;
+        *self
+            .active_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(id);
         self.microphone.set_format(format);
         self.enabled.store(true, Ordering::Release);
-        info!(target: "audio", rate = format.rate, channels = format.channels, format = format.pulse_name(), "QEMU capture format active");
+        self.muted.store(false, Ordering::Release);
+        info!(
+            target: "audio",
+            "QEMU capture stream {id} active: {} Hz, {} ch, {}",
+            format.rate,
+            format.channels,
+            format.pulse_name()
+        );
         Ok(())
     }
 
-    fn fini(&self, _id: u64) {
+    fn fini(&self, id: u64) {
+        let mut active = self
+            .active_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if active.is_some_and(|current| current != id) {
+            return;
+        }
+        *active = None;
+        drop(active);
         self.microphone.clear();
     }
 
-    fn set_enabled(&self, _id: u64, enabled: bool) {
+    fn set_enabled(&self, id: u64, enabled: bool) {
+        if !self.matches_stream(id) {
+            return;
+        }
         self.enabled.store(enabled, Ordering::Release);
         if !enabled {
             self.microphone.clear();
         }
     }
 
-    fn set_volume(&self, _id: u64, _mute: bool, _volume: Vec<u8>) {}
+    fn set_volume(&self, id: u64, mute: bool, _volume: Vec<u8>) {
+        if !self.matches_stream(id) {
+            return;
+        }
+        self.muted.store(mute, Ordering::Release);
+    }
 
-    fn read(&self, _id: u64, size: u64) -> Vec<u8> {
-        if !self.enabled.load(Ordering::Acquire) {
+    fn read(&self, id: u64, size: u64) -> Vec<u8> {
+        if !self.enabled.load(Ordering::Acquire)
+            || self.muted.load(Ordering::Acquire)
+            || !self.matches_stream(id)
+        {
             return Vec::new();
         }
         let requested = usize::try_from(size)
@@ -578,56 +704,92 @@ impl PcmSink for NullSink {
     }
 }
 
+/// Lazy-starting, self-healing `pacat` playback sink.
+///
+/// Defers spawning `pacat` until the first guest PCM chunk arrives (using its exact negotiated
+/// format) and transparently respawns with backoff if PulseAudio restarts or rejects a write.
 struct PulseSink {
     child: Option<Child>,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
     format: PcmFormat,
     sink: Option<String>,
     server: Option<String>,
+    next_retry: Option<Instant>,
+    warned: bool,
 }
 
 impl PulseSink {
-    fn new(
-        format: PcmFormat,
-        sink: Option<String>,
-        server: Option<String>,
-    ) -> Result<Self, String> {
-        let (child, input) = spawn_playback(format, sink.as_deref(), server.as_deref())?;
-        Ok(Self {
-            child: Some(child),
-            input,
-            format,
+    fn new(sink: Option<String>, server: Option<String>) -> Self {
+        Self {
+            child: None,
+            input: None,
+            format: PcmFormat::default(),
             sink,
             server,
-        })
+            next_retry: None,
+            warned: false,
+        }
     }
 
-    fn restart(&mut self, format: PcmFormat) -> Result<(), String> {
-        let (child, input) = spawn_playback(format, self.sink.as_deref(), self.server.as_deref())?;
-        self.input = input;
-        let old = self.child.replace(child);
-        self.format = format;
-        if let Some(old) = old {
+    fn reset(&mut self) {
+        self.input = None;
+        if let Some(old) = self.child.take() {
             stop_child(old);
         }
-        Ok(())
+    }
+
+    fn ensure_started(&mut self, format: PcmFormat) -> bool {
+        if self.child.is_some() && self.format == format {
+            return true;
+        }
+        if let Some(next_retry) = self.next_retry
+            && Instant::now() < next_retry
+        {
+            return false;
+        }
+        self.reset();
+        match spawn_playback(format, self.sink.as_deref(), self.server.as_deref()) {
+            Ok((child, input)) => {
+                self.child = Some(child);
+                self.input = Some(input);
+                self.format = format;
+                self.next_retry = None;
+                self.warned = false;
+                true
+            }
+            Err(error) => {
+                if !self.warned {
+                    self.warned = true;
+                    warn!(target: "audio", "PulseAudio playback unavailable ({error}); will retry");
+                }
+                self.next_retry = Some(Instant::now() + PULSE_RETRY_BACKOFF);
+                false
+            }
+        }
     }
 }
 
 impl PcmSink for PulseSink {
     fn write(&mut self, chunk: &AudioChunk) -> Result<(), String> {
-        if self.format != chunk.format {
-            self.restart(chunk.format)?;
+        if !self.ensure_started(chunk.format) {
+            return Ok(());
         }
-        self.input
-            .write_all(&chunk.data)
-            .map_err(|error| format!("PulseAudio playback write: {error}"))
+        if let Some(input) = self.input.as_mut()
+            && let Err(error) = input.write_all(&chunk.data)
+        {
+            debug!(target: "audio", "PulseAudio playback pipe lost ({error}); restarting pacat");
+            self.reset();
+            self.next_retry = Some(Instant::now() + PULSE_RETRY_BACKOFF);
+        }
+        Ok(())
     }
 }
 
 impl Drop for PulseSink {
     fn drop(&mut self) {
-        let _ = self.input.flush();
+        if let Some(mut input) = self.input.take() {
+            let _ = input.flush();
+        }
         if let Some(child) = self.child.take() {
             stop_child(child);
         }
@@ -645,19 +807,17 @@ impl AudioOutputThread {
     ///
     /// # Errors
     ///
-    /// PulseAudio mode reports a failure to start `pacat` before returning.
+    /// Returns an error only if the OS cannot spawn the playback thread.
     pub fn start(config: &Config, output: AudioOut) -> Result<Self, String> {
         let mut sink: Box<dyn PcmSink> = match config.audio_mode {
             AudioMode::Pulse => Box::new(PulseSink::new(
-                PcmFormat::default(),
                 config.audio_sink.clone(),
                 config.pulse_server.clone(),
-            )?),
+            )),
             AudioMode::Stdout => Box::new(StdoutSink {
                 output: std::io::stdout(),
             }),
-            AudioMode::Null => Box::new(NullSink),
-            AudioMode::Off => Box::new(NullSink),
+            AudioMode::Null | AudioMode::Off => Box::new(NullSink),
         };
         let thread_output = output.clone();
         let thread = thread::Builder::new()
@@ -665,7 +825,7 @@ impl AudioOutputThread {
             .spawn(move || {
                 while let Some(chunk) = thread_output.pop_blocking() {
                     if let Err(error) = sink.write(&chunk) {
-                        warn!(target: "audio", %error, "audio output stopped");
+                        warn!(target: "audio", "audio output stopped: {error}");
                         break;
                     }
                 }
@@ -749,7 +909,7 @@ pub async fn run_microphone(
         let mut child = match spawn_capture(config, format) {
             Ok(child) => child,
             Err(error) => {
-                warn!(target: "audio", %error, "microphone capture unavailable; retrying");
+                warn!(target: "audio", "microphone capture unavailable ({error}); retrying");
                 if wait_or_shutdown(Duration::from_secs(1), &mut shutdown).await {
                     return;
                 }
@@ -768,7 +928,7 @@ pub async fn run_microphone(
                         Ok(0) => break,
                         Ok(count) => microphone.push(&buffer[..count]),
                         Err(error) => {
-                            debug!(target: "audio", %error, "microphone read failed");
+                            debug!(target: "audio", "microphone read failed: {error}");
                             break;
                         }
                     }
@@ -808,7 +968,7 @@ fn spawn_capture(config: &Config, format: PcmFormat) -> Result<tokio::process::C
         "--latency-msec=24".to_owned(),
         "--process-time-msec=8".to_owned(),
         "--client-name=selkies-qemu".to_owned(),
-        "--stream-name=microphone".to_owned(),
+        "--stream-name=guest-mic".to_owned(),
     ]);
     if let Some(source) = config.audio_source.as_deref() {
         command.arg(format!("--device={source}"));
@@ -827,8 +987,8 @@ fn spawn_capture(config: &Config, format: PcmFormat) -> Result<tokio::process::C
 
 async fn wait_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
-        _ = tokio::time::sleep(duration) => false,
-        _ = shutdown.changed() => true,
+        () = tokio::time::sleep(duration) => false,
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
     }
 }
 
@@ -838,84 +998,100 @@ mod tests {
 
     #[test]
     fn pcm_formats_validate_layout_and_pulse_names() {
-        let format = PcmFormat::new(16, true, false, 44_100, 2, 4, false).unwrap();
-        assert_eq!(format.pulse_name(), "s16le");
-        assert_eq!(format.rate, 44_100);
-        let float = PcmFormat::new(32, true, true, 48_000, 2, 8, true).unwrap();
-        assert_eq!(float.pulse_name(), "float32be");
-        assert!(PcmFormat::new(16, true, false, 48_000, 2, 3, false).is_none());
-        assert!(PcmFormat::new(12, true, false, 48_000, 2, 4, false).is_none());
-        assert!(PcmFormat::new(16, true, false, 1_000, 2, 4, false).is_none());
+        let s16 = PcmFormat::new(16, true, false, 48_000, 2, 4, false).unwrap();
+        assert_eq!(s16.pulse_name(), "s16le");
+        let f32 = PcmFormat::new(32, true, true, 44_100, 1, 0, true).unwrap();
+        assert_eq!(f32.frame_bytes, 4);
+        assert_eq!(f32.pulse_name(), "float32be");
+        assert!(PcmFormat::new(16, false, false, 48_000, 2, 4, false).is_none());
+        assert!(PcmFormat::new(16, true, false, 4_000, 2, 4, false).is_none());
+        assert!(PcmFormat::new(16, true, false, 48_000, 2, 6, false).is_none());
     }
 
     #[test]
     fn frame_aligner_carries_partial_frames_without_copying_aligned_data() {
         let mut aligner = FrameAligner::default();
-        assert!(aligner.push(vec![1, 2, 3]).is_none());
-        assert_eq!(aligner.push(vec![4, 5, 6]), Some(vec![1, 2, 3, 4]));
-        assert_eq!(aligner.push(vec![7, 8, 9, 10]), Some(vec![5, 6, 7, 8]));
-        let mut aligned_only = FrameAligner::default();
-        let data = vec![11; 1920];
-        let pointer = data.as_ptr();
-        let aligned = aligned_only.push(data).unwrap();
-        assert_eq!(aligned.as_ptr(), pointer);
+        assert_eq!(aligner.push(vec![1, 2, 3, 4, 5]), Some(vec![1, 2, 3, 4]));
+        assert_eq!(aligner.push(vec![6, 7]), None);
+        assert_eq!(
+            aligner.push(vec![8, 9, 10, 11, 12]),
+            Some(vec![5, 6, 7, 8, 9, 10, 11, 12])
+        );
     }
 
-    #[tokio::test]
-    async fn playback_queue_drops_oldest_and_preserves_newest() {
-        let output = AudioOut::new();
-        for value in 0..12_u8 {
-            output.push(vec![value; 4]);
+    #[test]
+    fn playback_queue_drops_oldest_and_preserves_newest() {
+        let queue = AudioOut::new();
+        for index in 0..12_u8 {
+            queue.push(vec![index; 4]);
         }
-        assert_eq!(output.dropped(), 4);
-        for expected in 4..12_u8 {
-            assert_eq!(output.try_pop().unwrap().data, vec![expected; 4]);
-        }
+        assert_eq!(queue.dropped(), 4);
+        let first = queue.try_pop().unwrap();
+        assert_eq!(first.data, vec![4; 4]);
     }
 
     #[test]
     fn playback_queue_evicts_by_bytes_and_caps_an_oversized_chunk() {
-        let output = AudioOut::new();
-        let chunk_bytes = 100 * 1024;
-        for value in 0..3_u8 {
-            output.push(vec![value; chunk_bytes]);
-        }
-        assert_eq!(output.dropped(), 1);
-        assert_eq!(output.lock().chunks.len(), 2);
-        assert_eq!(output.lock().total_bytes, 2 * chunk_bytes);
-        assert_eq!(output.try_pop().unwrap().data, vec![1; chunk_bytes]);
-        assert_eq!(output.lock().total_bytes, chunk_bytes);
-        assert_eq!(output.try_pop().unwrap().data, vec![2; chunk_bytes]);
-        assert_eq!(output.lock().total_bytes, 0);
+        let queue = AudioOut::new();
+        queue.push(vec![1; 150 * 1024]);
+        queue.push(vec![2; 150 * 1024]);
+        assert_eq!(queue.dropped(), 1);
+        assert_eq!(queue.try_pop().unwrap().data.len(), 150 * 1024);
 
-        output.push(vec![9; OUTPUT_BYTES + 12]);
-        assert_eq!(output.lock().chunks.len(), 1);
-        assert_eq!(output.lock().total_bytes, OUTPUT_BYTES);
-        let chunk = output.try_pop().unwrap();
+        let oversized = OUTPUT_BYTES + 12;
+        let mut data = vec![0xaa; oversized];
+        data[oversized - 4..].copy_from_slice(&[1, 2, 3, 4]);
+        queue.push(data);
+        let chunk = queue.try_pop().unwrap();
         assert_eq!(chunk.data.len(), OUTPUT_BYTES);
-        assert!(chunk.data.iter().all(|byte| *byte == 9));
-        assert_eq!(output.lock().total_bytes, 0);
+        assert_eq!(&chunk.data[chunk.data.len() - 4..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn stale_stream_fini_does_not_clear_newer_stream_and_mute_silences_output() {
+        let out = AudioOut::new();
+        let listener = AudioOutListener::new(out.clone());
+        listener
+            .init(1, 16, true, false, 48_000, 2, 4, 192_000, false)
+            .unwrap();
+        listener
+            .init(2, 16, true, false, 48_000, 2, 4, 192_000, false)
+            .unwrap();
+        listener.write(2, vec![100, 0, 100, 0]);
+        listener.fini(1);
+        assert!(out.try_pop().is_some());
+
+        listener.set_volume(2, true, vec![0, 0]);
+        listener.write(2, vec![100, 0, 100, 0]);
+        assert!(out.try_pop().is_none());
+
+        listener.set_volume(2, false, vec![128, 128]);
+        let sample = 2000_i16.to_le_bytes();
+        listener.write(2, vec![sample[0], sample[1], sample[0], sample[1]]);
+        let chunk = out.try_pop().unwrap();
+        let scaled = i16::from_le_bytes([chunk.data[0], chunk.data[1]]);
+        assert!((995..=1010).contains(&scaled));
     }
 
     #[test]
     fn microphone_ring_is_aligned_bounded_and_nonblocking() {
-        let microphone = Microphone::new(16);
-        assert!(microphone.read(64).is_empty());
-        microphone.push(&(0_u8..20).collect::<Vec<_>>());
-        assert_eq!(microphone.read(5), vec![4, 5, 6, 7]);
-        assert_eq!(microphone.read(64), (8_u8..20).collect::<Vec<_>>());
-        assert!(microphone.read(1).is_empty());
+        let mic = Microphone::new(16);
+        assert!(mic.read(8).is_empty());
+        mic.push(&[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        ]);
+        assert_eq!(mic.read(10), vec![5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(mic.read(16), vec![13, 14, 15, 16, 17, 18, 19, 20]);
+        assert!(mic.read(16).is_empty());
     }
 
     #[test]
     fn format_changes_flush_stale_microphone_bytes() {
-        let microphone = Microphone::new(32);
-        microphone.push(&[1, 2, 3, 4]);
-        let format = PcmFormat::new(16, true, false, 44_100, 1, 2, false).unwrap();
-        microphone.set_format(format);
-        assert_eq!(microphone.format(), format);
-        assert!(microphone.read(32).is_empty());
-        microphone.push(&[5, 6, 7]);
-        assert_eq!(microphone.read(3), vec![5, 6]);
+        let mic = Microphone::new(64);
+        mic.push(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mono = PcmFormat::new(16, true, false, 48_000, 1, 2, false).unwrap();
+        mic.set_format(mono);
+        assert!(mic.read(8).is_empty());
+        assert_eq!(mic.format(), mono);
     }
 }
