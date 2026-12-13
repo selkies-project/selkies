@@ -73,6 +73,7 @@
 #include <linux/uinput.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -468,6 +469,8 @@ typedef struct {
     uint8_t mscbits[UDYN_BYTES(MSC_MAX)];
     uint8_t propbits[UDYN_BYTES(INPUT_PROP_MAX)];
     struct input_absinfo absinfo[ABS_CNT];
+    uint32_t event_size;
+    char uniq[32];
 } udyn_desc_t;
 
 static virtual_gamepad_definition_t virtual_dyn[UDYN_MAX];
@@ -483,7 +486,8 @@ static int udyn_bit(const uint8_t *a, int b, int max) {
 
 /* Fills definition slot `idx` for dynamic device /dev/input/event<num> from its
  * descriptor: an event node and its input/usb parents, no joydev node, with the
- * ID_INPUT_* class derived from the capability bits. */
+ * ID_INPUT_* class derived from the capability bits (an accelerometer by its
+ * input property) and the uniq its descriptor names. */
 static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     virtual_gamepad_definition_t *def = &virtual_dyn[idx];
     memset(def, 0, sizeof(*def));
@@ -494,6 +498,7 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     int is_js = udyn_bit(d->keybits, BTN_GAMEPAD, KEY_MAX) || udyn_bit(d->keybits, BTN_JOYSTICK, KEY_MAX);
     int is_mouse = udyn_bit(d->evbits, EV_REL, EV_MAX) && udyn_bit(d->keybits, BTN_MOUSE, KEY_MAX);
     int is_key = udyn_bit(d->evbits, EV_KEY, EV_MAX) && udyn_bit(d->keybits, KEY_A, KEY_MAX);
+    int is_accel = udyn_bit(d->propbits, INPUT_PROP_ACCELEROMETER, INPUT_PROP_MAX);
 
     snprintf(dyn_name_buf[idx], sizeof(dyn_name_buf[idx]), "%.*s",
              (int)sizeof(dyn_name_buf[idx]) - 1, d->name[0] ? d->name : "Selkies Virtual Input");
@@ -501,7 +506,8 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     snprintf(dyn_pid_buf[idx], sizeof(dyn_pid_buf[idx]), "0x%04x", d->product);
     snprintf(dyn_ver_buf[idx], sizeof(dyn_ver_buf[idx]), "0x%04x", d->version_id);
     snprintf(dyn_phys_buf[idx], sizeof(dyn_phys_buf[idx]), "selkies/virtinput/event%d/input0", num);
-    snprintf(dyn_uniq_buf[idx], sizeof(dyn_uniq_buf[idx]), "SUIN%04d", num);
+    if (d->uniq[0]) snprintf(dyn_uniq_buf[idx], sizeof(dyn_uniq_buf[idx]), "%s", d->uniq);
+    else snprintf(dyn_uniq_buf[idx], sizeof(dyn_uniq_buf[idx]), "SUIN%04d", num);
 
     snprintf(def->input_parent_sysname, sizeof(def->input_parent_sysname), "input%d", num);
     snprintf(def->input_parent_syspath, sizeof(def->input_parent_syspath),
@@ -515,7 +521,8 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     def->input_parent_sysattrs[6] = (key_value_pair_t){"id/bustype", "0006"};
     def->input_parent_sysattrs[7] = (key_value_pair_t){NULL, NULL};
     def->input_parent_properties[0] = (key_value_pair_t){"ID_INPUT", "1"};
-    def->input_parent_properties[1] = is_js ? (key_value_pair_t){"ID_INPUT_JOYSTICK", "1"}
+    def->input_parent_properties[1] = is_accel ? (key_value_pair_t){"ID_INPUT_ACCELEROMETER", "1"}
+                                    : is_js ? (key_value_pair_t){"ID_INPUT_JOYSTICK", "1"}
                                     : is_mouse ? (key_value_pair_t){"ID_INPUT_MOUSE", "1"}
                                     : is_key ? (key_value_pair_t){"ID_INPUT_KEYBOARD", "1"}
                                     : (key_value_pair_t){NULL, NULL};
@@ -528,7 +535,9 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     def->event_properties[0] = (key_value_pair_t){"DEVNAME", def->event_devnode};
     def->event_properties[1] = (key_value_pair_t){"ID_INPUT", "1"};
     int k = 2;
-    if (is_js) {
+    if (is_accel) {
+        def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_ACCELEROMETER", "1"};
+    } else if (is_js) {
         def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_JOYSTICK", "1"};
         if (udyn_bit(d->keybits, BTN_GAMEPAD, KEY_MAX))
             def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_GAMEPAD", "1"};
@@ -559,10 +568,16 @@ static bool udyn_read_desc(int num, udyn_desc_t *out) {
     snprintf(path, sizeof(path), "%s/selkies_event%d.desc", dir, num);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    // A regular file reads whole in one call, short only at its end.
+    memset(out, 0, sizeof(*out));
+    // A regular file reads whole in one call, short only at its end. A
+    // descriptor before version 3 ends before uniq; one before version 2
+    // before event_size too.
     ssize_t got = read(fd, out, sizeof(*out));
     close(fd);
-    return got == (ssize_t)sizeof(*out) && out->magic == UDYN_DESC_MAGIC;
+    if (got < (ssize_t)offsetof(udyn_desc_t, event_size) || out->magic != UDYN_DESC_MAGIC) return false;
+    if (out->version < 3 || got < (ssize_t)sizeof(*out)) out->uniq[0] = '\0';
+    out->uniq[sizeof(out->uniq) - 1] = '\0';
+    return true;
 }
 
 /* The dynamic slot already holding event<num>, or -1. Holds dyn_mutex. */

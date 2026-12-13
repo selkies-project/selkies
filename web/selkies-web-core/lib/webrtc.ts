@@ -116,12 +116,13 @@ export function isCursorData(value: unknown): value is CursorData {
  */
 export function isDisplayConfig(value: unknown): value is DisplayConfig {
 	if (!isRecord(value)) return false;
-	const { displays, layouts, wayland, finger_scroll, pen } = value;
+	const { displays, layouts, wayland, finger_scroll, pen, gamepad_motion } = value;
 	return (displays === undefined || (Array.isArray(displays) && displays.every((d: unknown): boolean => typeof d === 'string')))
 		&& (layouts === undefined || layouts === null || isRecord(layouts))
 		&& (wayland === undefined || typeof wayland === 'boolean')
 		&& (finger_scroll === undefined || typeof finger_scroll === 'boolean')
-		&& (pen === undefined || typeof pen === 'boolean');
+		&& (pen === undefined || typeof pen === 'boolean')
+		&& (gamepad_motion === undefined || typeof gamepad_motion === 'boolean');
 }
 
 /**
@@ -155,6 +156,8 @@ export interface DisplayConfig {
 	finger_scroll?: boolean;
 	/** Whether the session takes a pen's pressure, tilt and eraser. */
 	pen?: boolean;
+	/** Whether the session's gamepad slots take a pad's motion. */
+	gamepad_motion?: boolean;
 }
 
 /** A document the session printed. */

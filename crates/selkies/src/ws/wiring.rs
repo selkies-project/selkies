@@ -514,6 +514,10 @@ impl Input for DispatcherInput {
         self.0.pen_available()
     }
 
+    fn gamepad_motion_available(&self) -> bool {
+        self.0.gamepad_motion_available()
+    }
+
     async fn current_cursor(&self) -> Option<Json> {
         self.0
             .current_cursor()

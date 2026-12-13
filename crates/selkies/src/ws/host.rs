@@ -96,6 +96,9 @@ pub trait Input: Send + Sync {
     /// `DISPLAY_CONFIG_UPDATE`.
     fn pen_available(&self) -> bool;
 
+    /// Whether a gamepad slot takes a pad's motion (`js,m`), for `DISPLAY_CONFIG_UPDATE`.
+    fn gamepad_motion_available(&self) -> bool;
+
     /// The current cursor payload where the X11 cursor seed knows one.
     async fn current_cursor(&self) -> Option<Json>;
 

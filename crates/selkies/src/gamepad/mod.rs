@@ -20,10 +20,14 @@
 //! name ([`slot_denied`]): a slot holder drives the index of each slot it holds
 //! (`slot - 1`), a viewer without one drives none, a token without one drives none whatever
 //! its role, and a legacy controller, which already holds keyboard and mouse, stays
-//! unrestricted. The verbs are `js,c,<idx>,<base64 name>,<axes>,<buttons>` (associate a
-//! client pad with the slot), `js,d,<idx>` (release it, neutralizing what it held),
-//! `js,b,<idx>,<button>,<value>` and `js,a,<idx>,<axis>,<value>` (one control change), and
-//! `js,h,<idx>` (a held-state heartbeat). A slot whose heartbeat stops for
+//! unrestricted. The verbs are `js,c,<idx>,<base64 name>,<axes>,<buttons>[,<capabilities>]`
+//! (associate a client pad with the slot; `m` among the capabilities is a pad with motion),
+//! `js,d,<idx>` (release it, neutralizing what it held), `js,b,<idx>,<button>,<value>` and
+//! `js,a,<idx>,<axis>,<value>` (one control change), `js,m,<idx>,<ax>,<ay>,<az>,<gx>,<gy>,<gz>,<us>`
+//! (one motion sample, [`motion::MotionSample`]), and `js,h,<idx>` (a held-state heartbeat).
+//! A slot takes motion only where applications read it through the Input Interposer
+//! ([`GamepadSlots::motion_available`]); its pad then has motion sensors beside it while a
+//! client with motion drives it, and loses them to the next client without. A slot whose heartbeat stops for
 //! [`HEARTBEAT_WINDOW`] while controls are held is neutralized, so a tab that dies
 //! mid-press leaves no stuck button; the transport's own disconnect releases the slots a
 //! connection held ([`GamepadSlots::release_for_conn`]). Rumble goes to the one client
@@ -35,6 +39,7 @@
 pub mod abi;
 pub mod ff;
 pub mod mapper;
+pub mod motion;
 pub mod pad;
 #[cfg(test)]
 mod tests;
@@ -153,6 +158,8 @@ pub struct Association {
     pub client_name: String,
     pub client_num_btns: u32,
     pub client_num_axes: u32,
+    /// The client's pad reports motion, and the slot takes it.
+    pub motion: bool,
     pub since: Instant,
     pub conn: ConnId,
 }
@@ -223,6 +230,13 @@ impl GamepadSlots {
 
     pub fn socket_dir(&self) -> &Path {
         &self.socket_dir
+    }
+
+    /// Whether a slot takes a pad's motion: applications read the slots through the Input
+    /// Interposer, which serves their sensors, rather than kernel devices, which nothing would
+    /// pair with sensors.
+    pub fn motion_available(&self) -> bool {
+        !self.uinput_enabled
     }
 
     /// Bring every slot's servers up. Pads already running (a transport switch) are kept.
@@ -332,7 +346,26 @@ impl GamepadSlots {
                     });
                 let axes = num(4).unwrap_or(0.0) as u32;
                 let btns = num(5).unwrap_or(0.0) as u32;
-                self.connect(index, &name, btns, axes, conn);
+                let motion = toks.get(6).is_some_and(|caps| caps.contains('m'));
+                self.connect(index, &name, btns, axes, motion, conn);
+            }
+            "m" => {
+                let held = self
+                    .associations
+                    .lock()
+                    .get(&index)
+                    .is_some_and(|a| a.conn == conn && a.motion);
+                let values: Vec<f64> = (3..9).map_while(num).collect();
+                if let (true, [ax, ay, az, gx, gy, gz]) = (held, values.as_slice()) {
+                    pad.send_motion(&motion::MotionSample {
+                        accel: [*ax, *ay, *az],
+                        gyro: [*gx, *gy, *gz],
+                        time_us: toks
+                            .get(9)
+                            .and_then(|t| t.trim().parse::<u64>().ok())
+                            .map_or(0, |us| us as u32),
+                    });
+                }
             }
             "d" => self.disconnect(Some(index)),
             "b" | "a" => {
@@ -355,32 +388,42 @@ impl GamepadSlots {
     /// A fresh association starts with no heartbeat, so the previous client's last beat
     /// cannot date-stamp it into an immediate sweep, and the kernel device is brought up
     /// before the first input so applications see a plug event rather than a controller
-    /// appearing mid-press. A rumble playing on the slot goes to the new client at once.
+    /// appearing mid-press. A rumble playing on the slot goes to the new client at once. A pad
+    /// with motion gives the slot motion sensors where it takes them, and one without takes
+    /// them away ([`Pad::apply_motion`]).
     pub fn connect(
         &self,
         index: usize,
         client_name: &str,
         client_num_btns: u32,
         client_num_axes: u32,
+        motion: bool,
         conn: ConnId,
     ) {
         let Some(pad) = self.pads.get(index) else {
             error!(target: "gamepad", "Client association: Gamepad index {index} out of range (0-{}).", GAMEPAD_SLOTS - 1);
             return;
         };
+        let motion = motion && self.motion_available();
         info!(target: "gamepad",
-            "Client controller '{client_name}' ({client_num_btns}b, {client_num_axes}a) is now associated with persistent \
-             virtual gamepad slot {index}.");
+            "Client controller '{client_name}' ({client_num_btns}b, {client_num_axes}a{}) is now associated with \
+             persistent virtual gamepad slot {index}.", if motion { ", motion" } else { "" });
         self.associations.lock().insert(
             index,
             Association {
                 client_name: client_name.to_string(),
                 client_num_btns,
                 client_num_axes,
+                motion,
                 since: Instant::now(),
                 conn,
             },
         );
+        pad.want_motion(motion);
+        if motion != pad.has_motion() {
+            let pad = pad.clone();
+            tokio::spawn(async move { pad.apply_motion().await });
+        }
         self.heartbeats.lock().remove(&index);
         let pad = pad.clone();
         if pad.uinput_enabled() && !pad.has_uinput() {

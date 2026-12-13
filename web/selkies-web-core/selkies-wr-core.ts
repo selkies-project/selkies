@@ -698,6 +698,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let serverFingerScroll = false;
 	/** Whether the session takes a pen's pressure, tilt and eraser (the display config's `pen`). */
 	let serverPen = false;
+	/** Whether the session's gamepad slots take a pad's motion (the display config's `gamepad_motion`). */
+	let serverGamepadMotion = false;
 	/** Stream pixels per CSS pixel this page requests and draws at (lib/stream-density.ts). */
 	function streamDensity(): number {
 		return streamDensityOf({ useCssScaling, localScale: scalingDPI / 96, manual: window.manualResolution,
@@ -3278,6 +3280,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			input.displayId = displayId;
 			input.setFingerScroll(serverFingerScroll);
 			input.setPen(serverPen);
+			input.setGamepadMotion(serverGamepadMotion);
 			input.sendMotion = (data: string): void => {
 				if (isSharedMode && isStrictViewer && !collabInputGranted) return;
 				webrtc!.sendMotionMessage(data);
@@ -3600,6 +3603,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				if (input && input.setFingerScroll) input.setFingerScroll(serverFingerScroll);
 				serverPen = !!(config && config.pen);
 				if (input) input.setPen(serverPen);
+				serverGamepadMotion = !!(config && config.gamepad_motion);
+				if (input) input.setGamepadMotion(serverGamepadMotion);
 				if (input && input.setDisplayLayouts) {
 					input.setDisplayLayouts(latestDisplayLayouts, displayId);
 				}

@@ -558,6 +558,9 @@ impl Input for FakeInput {
     fn pen_available(&self) -> bool {
         false
     }
+    fn gamepad_motion_available(&self) -> bool {
+        false
+    }
     async fn current_cursor(&self) -> Option<Json> {
         None
     }

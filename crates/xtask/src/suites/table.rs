@@ -106,6 +106,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/mac_option_as_alt_audit.ts", "unit", 120),
     suite("tools/gamepad_poll_audit.ts", "unit", 120),
     suite("tools/gamepad_slots_audit.ts", "unit", 120),
+    suite("tools/gamepad_motion_audit.ts", "unit", 120),
     suite("tools/touch_gamepad_audit.ts", "unit", 120),
     suite("tools/docs_tables_audit.ts", "unit", 120),
     Suite {
@@ -477,6 +478,7 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     suite("e2e/gamepad_uinput.spec.ts", "e2e", 900),
+    suite("e2e/gamepad_motion.spec.ts", "e2e", 900),
     Suite {
         path: "e2e/gamepad_rumble.spec.ts",
         tier: "e2e",

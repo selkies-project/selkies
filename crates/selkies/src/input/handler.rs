@@ -962,6 +962,12 @@ impl Dispatcher {
         self.cfg.is_wayland && self.seat.is_some()
     }
 
+    /// Whether a gamepad slot takes a pad's motion (`js,m`); the display config tells the page
+    /// (`gamepad_motion`).
+    pub fn gamepad_motion_available(&self) -> bool {
+        self.gamepads.motion_available()
+    }
+
     /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
     /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`).
     /// The display config tells the page (`pen`); elsewhere a pen is the mouse.

@@ -25,6 +25,8 @@ pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 pub const EV_MSC: u16 = 0x04;
+pub const MSC_TIMESTAMP: u16 = 0x05;
+pub const INPUT_PROP_ACCELEROMETER: u16 = 0x06;
 pub const EV_FF: u16 = 0x15;
 pub const SYN_REPORT: u16 = 0;
 
@@ -223,13 +225,19 @@ fn pack_input_event_at(
 /// size: `struct timeval`'s members are `long`, 8 bytes on a 64-bit reader and 4 on a 32-bit
 /// one, which is what the interposer's architecture byte says.
 pub fn pack_evdev_report(ev_type: u16, code: u16, value: i32, arch_bits: u8) -> Vec<u8> {
+    pack_evdev_events(&[(ev_type, code, value)], arch_bits)
+}
+
+/// Pack `events` as one report, closed by its `SYN_REPORT`, each stamped now.
+pub fn pack_evdev_events(events: &[(u16, u16, i32)], arch_bits: u8) -> Vec<u8> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let (sec, usec) = (now.as_secs() as i64, i64::from(now.subsec_micros()));
-    let mut out = Vec::with_capacity(2 * input_event_size(arch_bits));
-    pack_input_event_at(&mut out, sec, usec, ev_type, code, value, arch_bits);
-    pack_input_event_at(&mut out, sec, usec, EV_SYN, SYN_REPORT, 0, arch_bits);
+    let mut out = Vec::with_capacity((events.len() + 1) * input_event_size(arch_bits));
+    for (ev_type, code, value) in events.iter().copied().chain([(EV_SYN, SYN_REPORT, 0)]) {
+        pack_input_event_at(&mut out, sec, usec, ev_type, code, value, arch_bits);
+    }
     out
 }
 

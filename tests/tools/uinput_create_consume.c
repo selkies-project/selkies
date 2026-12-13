@@ -1,7 +1,8 @@
 /* Exercises the interposer's app-created uinput path with no kernel node: one
    process opens /dev/uinput and builds a device, a second opens the resulting
-   /dev/input/eventN and checks its identity (EVIOCG*) and that the event stream
-   arrives byte for byte. Both run under the interposer preload. Prints PASS or
+   /dev/input/eventN and checks that it is a character device to stat, lstat and
+   fstat, its identity (EVIOCG*), and that the event stream arrives byte for
+   byte. Both run under the interposer preload. Prints PASS or
    FAIL and exits non-zero on failure. */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -18,6 +19,8 @@
 #include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -112,6 +115,24 @@ static int listed(const char *node) {
     return in_readdir && in_scandir;
 }
 
+/* Whether `path`, and `fd` open on it, are the character device an evdev node
+   is, input major and the node's number as minor: SDL skips a node stat()
+   fails on and tells devices apart by st_rdev, and libinput matches an open
+   fd to its node by fstat(). */
+static int forged(const char *path, int fd, int num) {
+    struct stat by_path, by_link, by_fd;
+    memset(&by_path, 0, sizeof by_path); memset(&by_link, 0, sizeof by_link); memset(&by_fd, 0, sizeof by_fd);
+    int got = stat(path, &by_path) == 0 && lstat(path, &by_link) == 0 && fstat(fd, &by_fd) == 0;
+    dev_t want = makedev(13, (unsigned)num);
+    int ok = got && S_ISCHR(by_path.st_mode) && S_ISCHR(by_link.st_mode) && S_ISCHR(by_fd.st_mode) &&
+             by_path.st_rdev == want && by_link.st_rdev == want && by_fd.st_rdev == want;
+    dprintf(2, "node %s: stat %o %u:%u lstat %o %u:%u fstat %o %u:%u (%d)\n", path,
+            (unsigned)by_path.st_mode, major(by_path.st_rdev), minor(by_path.st_rdev),
+            (unsigned)by_link.st_mode, major(by_link.st_rdev), minor(by_link.st_rdev),
+            (unsigned)by_fd.st_mode, major(by_fd.st_rdev), minor(by_fd.st_rdev), ok);
+    return ok;
+}
+
 static int run_consumer(int rd, int wr) {
     char sys[64] = {0};
     FILE *f = fdopen(rd, "r");
@@ -126,6 +147,7 @@ static int run_consumer(int rd, int wr) {
     for (int t = 0; t < 200 && fd < 0; t++) { fd = open(path, O_RDONLY); if (fd < 0) usleep(10000); }
     if (fd < 0) { dprintf(2, "consumer open %s: %s\n", path, strerror(errno)); return 1; }
     int list_ok = listed(sys);
+    int node_ok = forged(path, fd, atoi(sys + strlen("event")));
 
     char name[80] = {0}; ioctl(fd, EVIOCGNAME(sizeof name), name);
     struct input_id id; memset(&id, 0, sizeof id); ioctl(fd, EVIOCGID, &id);
@@ -160,7 +182,7 @@ static int run_consumer(int rd, int wr) {
     }
     dprintf(2, "stream match=%d\n", matched);
     close(fd);
-    return (matched && name_ok && id_ok && key_ok && abs_ok && list_ok) ? 0 : 1;
+    return (matched && name_ok && id_ok && key_ok && abs_ok && list_ok && node_ok) ? 0 : 1;
 }
 
 static volatile sig_atomic_t hold_stop;

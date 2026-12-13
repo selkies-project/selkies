@@ -742,6 +742,9 @@ static int make_socket_nonblocking(int sockfd) {
 /* Defined with the dynamic-uinput helpers below; access() and is_interposed_path
  * consult it to treat a live app-created node as one of ours. */
 static int udyn_path_live(const char *path);
+/* The node a consumer of an app-created device has open on `fd`, written to
+ * `path`; zero when `fd` is not one. The fstat hooks forge it. */
+static int udyn_consumer_node(int fd, char *path, size_t len);
 
 /**
  * Interposed access(): the device paths are always accessible (the real call
@@ -930,6 +933,16 @@ static void fill_fake_stat64(const char* path, struct stat64 *buf) {
 }
 #endif
 
+/* Whether `pathname` is a node this library forges: a pad's, or a live dynamic
+ * device's. */
+static int is_interposed_path(const char *pathname) {
+    if (!pathname) return 0;
+    for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
+        if (strcmp(pathname, interposers[i].open_dev_name) == 0) return 1;
+    }
+    return udyn_path_live(pathname);
+}
+
 int fstat(int fd, struct stat *buf) {
     if (!real_fstat) {
          if (load_real_func((void *)&real_fstat, "fstat") < 0) {
@@ -938,6 +951,12 @@ int fstat(int fd, struct stat *buf) {
          }
     }
 
+    char dyn[32];
+    if (udyn_consumer_node(fd, dyn, sizeof(dyn))) {
+        memset(buf, 0, sizeof(struct stat));
+        fill_fake_stat(dyn, buf);
+        return 0;
+    }
     if (no_interposed_handles()) {
         return real_fstat(fd, buf);
     }
@@ -965,17 +984,12 @@ int stat(const char *pathname, struct stat *buf) {
         }
     }
 
-    if (pathname) {
-        for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
-            if (strcmp(pathname, interposers[i].open_dev_name) == 0) {
-                memset(buf, 0, sizeof(struct stat));
-                fill_fake_stat(pathname, buf);
-                
-                sji_log_debug("Intercepted stat for %s, returning fake rdev %d:%d", 
-                    pathname, major(buf->st_rdev), minor(buf->st_rdev));
-                return 0;
-            }
-        }
+    if (is_interposed_path(pathname)) {
+        memset(buf, 0, sizeof(struct stat));
+        fill_fake_stat(pathname, buf);
+        sji_log_debug("Intercepted stat for %s, returning fake rdev %d:%d",
+            pathname, major(buf->st_rdev), minor(buf->st_rdev));
+        return 0;
     }
     return real_stat(pathname, buf);
 }
@@ -988,29 +1002,14 @@ int lstat(const char *pathname, struct stat *buf) {
         }
     }
 
-    if (pathname) {
-        for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
-            if (strcmp(pathname, interposers[i].open_dev_name) == 0) {
-                memset(buf, 0, sizeof(struct stat));
-                fill_fake_stat(pathname, buf);
-                
-                sji_log_debug("Intercepted lstat for %s, returning fake rdev %d:%d", 
-                    pathname, major(buf->st_rdev), minor(buf->st_rdev));
-                return 0;
-            }
-        }
+    if (is_interposed_path(pathname)) {
+        memset(buf, 0, sizeof(struct stat));
+        fill_fake_stat(pathname, buf);
+        sji_log_debug("Intercepted lstat for %s, returning fake rdev %d:%d",
+            pathname, major(buf->st_rdev), minor(buf->st_rdev));
+        return 0;
     }
     return real_lstat(pathname, buf);
-}
-
-/* inline: only the glibc-specific wrappers below call it, so musl builds would
- * otherwise warn about an unused static. */
-static inline int is_interposed_path(const char *pathname) {
-    if (!pathname) return 0;
-    for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
-        if (strcmp(pathname, interposers[i].open_dev_name) == 0) return 1;
-    }
-    return udyn_path_live(pathname);
 }
 
 #ifdef SJI_LFS64
@@ -1045,6 +1044,12 @@ int lstat64(const char *pathname, struct stat64 *buf) {
 int fstat64(int fd, struct stat64 *buf) {
     if (!real_fstat64) {
         if (load_real_func((void *)&real_fstat64, "fstat64") < 0) { errno = EFAULT; return -1; }
+    }
+    char dyn[32];
+    if (udyn_consumer_node(fd, dyn, sizeof(dyn))) {
+        memset(buf, 0, sizeof(struct stat64));
+        fill_fake_stat64(dyn, buf);
+        return 0;
     }
     if (no_interposed_handles()) {
         return real_fstat64(fd, buf);
@@ -1100,6 +1105,12 @@ int __fxstat(int ver, int fd, struct stat *buf) {
     if (!real___fxstat) {
         if (load_real_func((void *)&real___fxstat, "__fxstat") < 0) { errno = EFAULT; return -1; }
     }
+    char dyn[32];
+    if (udyn_consumer_node(fd, dyn, sizeof(dyn))) {
+        memset(buf, 0, sizeof(struct stat));
+        fill_fake_stat(dyn, buf);
+        return 0;
+    }
     if (no_interposed_handles()) {
         return real___fxstat(ver, fd, buf);
     }
@@ -1149,6 +1160,12 @@ int __lxstat64(int ver, const char *pathname, struct stat64 *buf) {
 int __fxstat64(int ver, int fd, struct stat64 *buf) {
     if (!real___fxstat64) {
         if (load_real_func((void *)&real___fxstat64, "__fxstat64") < 0) { errno = EFAULT; return -1; }
+    }
+    char dyn[32];
+    if (udyn_consumer_node(fd, dyn, sizeof(dyn))) {
+        memset(buf, 0, sizeof(struct stat64));
+        fill_fake_stat64(dyn, buf);
+        return 0;
     }
     if (no_interposed_handles()) {
         return real___fxstat64(ver, fd, buf);
@@ -1722,7 +1739,8 @@ connect_fail:
  * real and the app's device is a true kernel device. */
 
 #define UDYN_DESC_MAGIC 0x4a444e55u
-#define UDYN_DESC_VERSION 2u
+#define UDYN_DESC_VERSION 3u
+#define UDYN_UNIQ_LEN 32
 #define UDYN_BYTES(max) (((max) / 8) + 1)
 #define UDYN_MAX_CLIENTS 16
 
@@ -1733,7 +1751,10 @@ connect_fail:
  * which differs between i386 (16 bytes) and x86_64 (24 bytes): a 32-bit Steam
  * client creates the virtual gamepads a 64-bit game reads, and the kernel's
  * compat layer that would translate between them is not in this path. A
- * version 1 descriptor ends before it and is read as the reader's own size. */
+ * version 1 descriptor ends before it and is read as the reader's own size.
+ * uniq (version 3) is the EVIOCGUNIQ answer, which pairs a node with the
+ * device it belongs to (a pad's motion sensors with the pad, as SDL pairs
+ * them); empty, and before version 3, it is SUIN<N>. */
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -1750,6 +1771,7 @@ typedef struct {
     uint8_t propbits[UDYN_BYTES(INPUT_PROP_MAX)];
     struct input_absinfo absinfo[ABS_CNT];
     uint32_t event_size;
+    char uniq[UDYN_UNIQ_LEN];
 } udyn_desc_t;
 
 /* One app's open of /dev/uinput: the fd it drives (one end of a socketpair
@@ -1846,6 +1868,17 @@ static udyn_consumer_t *udyn_consumer_for_fd_locked(int fd) {
     for (size_t i = 0; i < sizeof(udyn_consumers) / sizeof(udyn_consumers[0]); i++)
         if (udyn_consumers[i].fd == fd) return &udyn_consumers[i];
     return NULL;
+}
+
+static int udyn_consumer_node(int fd, char *path, size_t len) {
+    if (!udyn_active || fd < 0) return 0;
+    pthread_mutex_lock(&udyn_mutex);
+    udyn_consumer_t *co = udyn_consumer_for_fd_locked(fd);
+    int num = co ? co->event_num : -1;
+    pthread_mutex_unlock(&udyn_mutex);
+    if (num < 0) return 0;
+    snprintf(path, len, "/dev/input/event%d", num);
+    return 1;
 }
 
 /* Drops client `idx` from a creator (holds udyn_mutex). */
@@ -2132,6 +2165,7 @@ static int udyn_open_consumer(const char *path, int flags) {
     if (num < 0 || !udyn_node_live(num)) return -2;
 
     udyn_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
     char dpath[PATH_MAX];
     udyn_desc_path(num, dpath, sizeof(dpath));
     int dfd = real_open(dpath, O_RDONLY | O_CLOEXEC);
@@ -2151,10 +2185,12 @@ static int udyn_open_consumer(const char *path, int flags) {
     real_close(dfd);
     if (got < offsetof(udyn_desc_t, event_size) || desc.magic != UDYN_DESC_MAGIC) return -2;
     size_t src_size = sizeof(struct input_event);
-    if (desc.version >= 2 && got == sizeof(desc) &&
+    if (desc.version >= 2 && got >= offsetof(udyn_desc_t, uniq) &&
         (desc.event_size == sizeof(sji_input_event32_t) || desc.event_size == sizeof(sji_input_event64_t))) {
         src_size = desc.event_size;
     }
+    if (desc.version < 3 || got < sizeof(desc)) desc.uniq[0] = '\0';
+    desc.uniq[UDYN_UNIQ_LEN - 1] = '\0';
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) { errno = EIO; return -1; }
@@ -2212,7 +2248,8 @@ static int udyn_consumer_ioctl(udyn_consumer_t *co, ioctl_request_t request, voi
     }
     if (nr == _IOC_NR(EVIOCGUNIQ(0))) {
         if (!arg || len == 0) { errno = EFAULT; return -1; }
-        snprintf((char *)arg, len, "SUIN%04d", co->event_num);
+        if (d->uniq[0]) snprintf((char *)arg, len, "%s", d->uniq);
+        else snprintf((char *)arg, len, "SUIN%04d", co->event_num);
         return (int)strlen((char *)arg);
     }
     if (nr == _IOC_NR(EVIOCGPROP(0))) {

@@ -306,6 +306,8 @@ const MOTION_SEND_INTERVAL_MS = 2;
  * each further message only queues behind what it holds.
  */
 const MOTION_BACKLOG_BYTES = 16 * 1024;
+/** The id the on-screen touch gamepad (web/universal-touch-gamepad) gives its pad, whose motion is the device's. */
+export const TOUCH_GAMEPAD_ID = 'Universal Touch Gamepad';
 
 /**
  * Animation frames gaming mode's pointer lock waits at most for the engine to
@@ -1913,6 +1915,10 @@ export class Input {
     _echoComposited!: boolean;
     fingerScroll!: boolean;
     pen!: boolean;
+    gamepadMotion!: boolean;
+    /** Whether the device has reported motion, which makes the touch gamepad's pad a pad with motion. */
+    _motionSeen!: boolean;
+    _motionListener!: ((event: DeviceMotionEvent) => void) | null;
     _fingerScrollTimer!: ReturnType<typeof setTimeout> | null;
     _fingerScrollAt!: number;
     _echoTimer!: ReturnType<typeof setTimeout> | null;
@@ -2079,6 +2085,9 @@ export class Input {
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
         this.fingerScroll = false;
         this.pen = false;
+        this.gamepadMotion = false;
+        this._motionSeen = false;
+        this._motionListener = null;
         this._fingerScrollTimer = null;
         /** When the stroke under way sent its last travel (`_fingerEndMs`). */
         this._fingerScrollAt = 0;
@@ -6113,6 +6122,84 @@ export class Input {
     }
 
     /**
+     * Sets whether the session's gamepad slots take a pad's motion: the
+     * display config's `gamepad_motion`. There the device's motion drives the
+     * slot of the on-screen touch gamepad's pad, which is announced with
+     * motion (`js,c`'s `m`) once the device has reported any
+     * (`_gamepadMotionSample`), so a device without sensors, or a permission
+     * refused, announces none. iOS reports motion only once asked on a
+     * gesture, so the first touch after this asks.
+     * @param enabled
+     */
+    setGamepadMotion(enabled: boolean): void {
+        const want = !!enabled && typeof DeviceMotionEvent !== 'undefined';
+        if (want === this.gamepadMotion) return;
+        this.gamepadMotion = want;
+        if (!want) {
+            if (this._motionListener) window.removeEventListener('devicemotion', this._motionListener);
+            this._motionListener = null;
+            return;
+        }
+        this._motionListener = this._gamepadMotionSample.bind(this);
+        window.addEventListener('devicemotion', this._motionListener);
+        const ask: unknown = Reflect.get(DeviceMotionEvent, 'requestPermission');
+        if (typeof ask === 'function') {
+            const gesture = (): void => {
+                window.removeEventListener('touchend', gesture, true);
+                const asked: unknown = Reflect.apply(ask, DeviceMotionEvent, []);
+                if (asked instanceof Promise) asked.catch((e: unknown) => console.warn('Device motion permission:', e));
+            };
+            window.addEventListener('touchend', gesture, true);
+        }
+    }
+
+    /**
+     * Sends one sample of the device's motion (`js,m`) for the slot the
+     * touch gamepad's pad drives: acceleration including gravity in m/s² and
+     * rotation in degrees a second, turned from the device's own axes into
+     * the screen's as it is rotated, which are a held controller's (x right,
+     * y up, z toward the player), and the sample time in microseconds. The
+     * first sample announces the pad again, with motion.
+     * @param event
+     */
+    _gamepadMotionSample(event: DeviceMotionEvent): void {
+        const a = event.accelerationIncludingGravity, r = event.rotationRate;
+        if (!a || !r || a.x === null || a.y === null || a.z === null ||
+            r.alpha === null || r.beta === null || r.gamma === null) return;
+        if (!this._motionSeen) {
+            this._motionSeen = true;
+            if (this.gamepadManager) this.gamepadManager.reannounce();
+        }
+        const position = this._touchGamepadPosition();
+        const index = position === null ? null : this._gamepadIndex(position);
+        if (index === null) return;
+        const legacy: unknown = Reflect.get(window, 'orientation');
+        const turned = screen.orientation ? screen.orientation.angle : typeof legacy === 'number' ? legacy : 0;
+        const angle = turned * Math.PI / 180;
+        const cos = Math.cos(angle), sin = Math.sin(angle);
+        const turn = (x: number, y: number): [number, number] => [x * cos - y * sin, x * sin + y * cos];
+        const [ax, ay] = turn(a.x, a.y), [gx, gy] = turn(r.beta, r.gamma);
+        const fixed = (v: number, digits: number): string => (Math.round(v * 10 ** digits) / 10 ** digits).toString();
+        const us = Math.round(event.timeStamp * 1000) % 4294967296;
+        (this.sendMotion || this.send)(['js,m', index, fixed(ax, 4), fixed(ay, 4), fixed(a.z, 4),
+                                        fixed(gx, 3), fixed(gy, 3), fixed(r.alpha, 3), us].join(','));
+    }
+
+    /** The slot position the touch gamepad's pad drives, or null. */
+    _touchGamepadPosition(): number | null {
+        if (!this.gamepadManager) return null;
+        let pads: Array<Gamepad | null>;
+        try {
+            pads = navigator.getGamepads();
+        } catch {
+            return null;
+        }
+        const position = this.gamepadManager.drivers.findIndex((i: number | null): boolean =>
+            i !== null && !!pads[i] && pads[i]!.id === TOUCH_GAMEPAD_ID);
+        return position < 0 ? null : position;
+    }
+
+    /**
      * The fields a pen's event adds to its position on the wire: pressure
      * (0 to 1), tilt and twist in degrees, flags (1 contact, 2 eraser, 4 out
      * of range) and the barrel button; null where the session or the event
@@ -6392,7 +6479,9 @@ export class Input {
      * slot drops what it held (`js,d`) first when another pad drove it, when
      * none drives it any more, or when the slot itself moved. The axis and
      * button counts are advisory: the server presents a fixed Xbox pad, and
-     * Firefox's non-standard axis layout is normalized on the way.
+     * Firefox's non-standard axis layout is normalized on the way. The touch
+     * gamepad's pad is a pad with motion where the device reports it
+     * (`setGamepadMotion`).
      * @param gamepad
      * @param switched
      * @param [position=0]
@@ -6405,7 +6494,8 @@ export class Input {
             this.send("js,d," + announced);
         }
         if (!gamepad || index === null) return;
-        this.send("js,c," + index + "," + this._encodeGamepadId(gamepad.id) + "," + gamepad.axes.length + "," + gamepad.buttons.length);
+        const motion = this.gamepadMotion && this._motionSeen && gamepad.id === TOUCH_GAMEPAD_ID ? ",m" : "";
+        this.send("js,c," + index + "," + this._encodeGamepadId(gamepad.id) + "," + gamepad.axes.length + "," + gamepad.buttons.length + motion);
         this._gamepadAnnounced[position] = index;
     }
 
