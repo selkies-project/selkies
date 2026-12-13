@@ -15,7 +15,9 @@
 // engine across the moments the client syncs the clipboard: load, focus, a
 // Ctrl+V chord with nothing on the clipboard, and one with text on it, which
 // is a real paste. With the client-to-session direction turned off by the
-// server (`enable_clipboard=out`), nothing reads on any engine. A selector
+// server (`enable_clipboard=out`), nothing reads on any engine. With
+// clipboard-read denied, Chromium's chord reads nothing and pastes through its
+// paste event, as the other engines do. A selector
 // names one engine, so the registry's per-engine cases each drive a third of
 // the matrix.
 //
@@ -61,7 +63,7 @@ const sent = async (page: Page): Promise<string[]> => {
 };
 
 /** What to close and the page; Firefox runs on the persistent profile. */
-async function openPage(engine: Engine, url: string, mode: string): Promise<[() => Promise<void>, Page]> {
+async function openPage(engine: Engine, url: string, mode: string, perms = PERMISSIONS[engine]): Promise<[() => Promise<void>, Page]> {
     let ctx: BrowserContext;
     let close: () => Promise<void>;
     if (engine === 'firefox') {
@@ -72,7 +74,6 @@ async function openPage(engine: Engine, url: string, mode: string): Promise<[() 
         ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
         close = () => browser.close();
     }
-    const perms = PERMISSIONS[engine];
     if (perms.length) await ctx.grantPermissions(perms, { origin: url }).catch(() => undefined);
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
     await ctx.addInitScript({ content: WIRE_TAP_JS });
@@ -116,18 +117,19 @@ async function provoke(page: Page): Promise<Counts> {
 
 const total = (c: Counts): number => c.load + c.focus + c.chord + c.paste;
 
-async function drive(host: Host, res: Checks, mode: string, engine: Engine, clipboardIn: boolean, display: string | undefined): Promise<void> {
-    const tag = `[${mode}/${engine}${clipboardIn ? '' : ', clipboard in off'}]`;
+async function drive(host: Host, res: Checks, mode: string, engine: Engine, clipboardIn: boolean, display: string | undefined, readDenied = false): Promise<void> {
+    const tag = `[${mode}/${engine}${clipboardIn ? '' : ', clipboard in off'}${readDenied ? ', clipboard-read denied' : ''}]`;
     if (engine === 'firefox' && mode === 'webrtc' && !openh264Version()) {
         res.skip(`${tag} no OpenH264 GMP plugin in ${FF_E2E_PROFILE}`, 'run tests/tools/fetch-openh264.sh to cover H.264 in Firefox');
         return;
     }
-    const { url } = await host.start({ label: `${engine}-${mode}${clipboardIn ? '' : '-out'}`, mode, ...(display ? { display } : {}), env: clipboardIn ? {} : { SELKIES_ENABLE_CLIPBOARD: 'out' } });
+    const { url } = await host.start({ label: `${engine}-${mode}${clipboardIn ? '' : '-out'}${readDenied ? '-denied' : ''}`, mode, ...(display ? { display } : {}), env: clipboardIn ? {} : { SELKIES_ENABLE_CLIPBOARD: 'out' } });
     try {
         let close: () => Promise<void>;
         let page: Page;
         try {
-            [close, page] = await openPage(engine, url, mode);
+            // Granting only the write leaves clipboard-read denied.
+            [close, page] = await openPage(engine, url, mode, readDenied ? ['clipboard-write'] : PERMISSIONS[engine]);
         } catch (e) {
             res.skip(`${tag} engine unavailable`, String(e).slice(0, 120));
             return;
@@ -139,6 +141,8 @@ async function drive(host: Host, res: Checks, mode: string, engine: Engine, clip
             const prompts = engine !== 'chromium';
             if (!clipboardIn) {
                 res.check(`${tag} nothing reads the clipboard`, total(counts) === 0, counts);
+            } else if (readDenied) {
+                res.check(`${tag} a Ctrl+V chord leaves the read to its paste event`, counts.chord === 0 && counts.paste === 0, counts);
             } else if (prompts) {
                 res.check(`${tag} the async read API is never entered`, total(counts) === 0, counts);
             } else {
@@ -180,6 +184,8 @@ for (const engine of ['firefox', 'chromium', 'webkit'] as const) {
                 for (const mode of ['websockets', 'webrtc']) await drive(host, res, mode, engine, true, xvfb?.display);
                 // With the client-to-session direction off, no engine reads at all.
                 await drive(host, res, 'websockets', engine, false, xvfb?.display);
+                // Denied clipboard-read, Chromium pastes through the paste event as the other engines do.
+                if (engine === 'chromium') for (const mode of ['websockets', 'webrtc']) await drive(host, res, mode, engine, true, xvfb?.display, true);
             } finally {
                 await xvfb?.release();
             }

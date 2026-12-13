@@ -273,16 +273,25 @@ for (const ctrlCode of ['ControlLeft', '']) {
     unwire();
 }
 
-// Granted or still to be asked, the chord reads as before.
+// Granted or still to be asked, the chord reads as before, and a paste event is left to the page.
 for (const permission of ['granted', 'prompt'] as const) {
-    const { reads, unwire } = wire({ permission });
+    const { reads, sent, unwire } = wire({ permission });
     await settle();
     const down = keyEvent('keydown', 'KeyV');
     press(down);
     check(`with clipboard-read ${permission}, a Chromium Ctrl+V still reads and holds its V`,
           reads.length === 1 && down.prevented && down.stopped,
           `reads=${reads.length} prevented=${down.prevented} stopped=${down.stopped}`);
+    let pastePrevented = false;
+    const paste = {
+        type: 'paste',
+        clipboardData: { items: [], getData: (t: string) => (t === 'text/plain' ? 'pasted from a menu' : '') },
+        preventDefault() { pastePrevented = true; },
+    };
+    for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(paste));
     await new Promise((r) => setTimeout(r, 150));
+    check(`... and its paste event sends nothing (${permission})`, sent.length === 0 && !pastePrevented,
+          `sent=${JSON.stringify(sent)} prevented=${pastePrevented}`);
     unwire();
 }
 
