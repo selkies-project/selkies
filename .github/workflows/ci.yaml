@@ -241,6 +241,8 @@ jobs:
         # Optimized: the bound on a 720p frame's host leg is a real build's, and an
         # unoptimized X11 conversion alone exceeds it
         run: cargo test --locked --profile iterate -p pixelflux --test frame_timing -- --include-ignored
+      - name: A capture's first frame and its clients' frame callbacks, from its start
+        run: cargo test --locked -p pixelflux --test capture_start -- --include-ignored
       - name: A nested session's screens on their own outputs
         run: cargo test --locked -p pixelflux --test wayland_multi_output -- --include-ignored
       - name: A window and a drag across the seam between two displays

@@ -109,7 +109,7 @@ use smithay::{
     output::{Mode as OutputMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel},
     reexports::{
         calloop::{
-            EventLoop, Interest, Mode, PostAction,
+            Dispatcher, EventLoop, Interest, Mode, PostAction,
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
@@ -4003,6 +4003,7 @@ fn start_capture_on_display(
     // screen; the deadline releases an output no client ever draws on.
     node.content_hold_until = Some(Instant::now() + WL_CONTENT_HOLD);
     state.output_nodes.insert(node_idx, node);
+    state.capture_started = true;
     wayland_alive().lock().unwrap().insert(display_id);
     answer_geometry_waiters(state, display_id, geometry_waiters);
 }
@@ -7441,6 +7442,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         input_interval: None,
         frame_idle_long: false,
         last_idle_service_at: None,
+        capture_started: false,
         deliver_reaper: Vec::new(),
         encode_reaper: Vec::new(),
         wm: None,
@@ -8846,10 +8848,9 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         })
         .expect("Failed to init wayland socket source");
 
-    let timer = Timer::immediate();
-    event_loop
-        .handle()
-        .insert_source(timer, move |_, _, state| {
+    let frame_timer: Dispatcher<'_, Timer, AppState> = Dispatcher::new(
+        Timer::immediate(),
+        move |_, _, state| {
             // Apply queued commands (input above all) BEFORE the render/encode work: a
             // command that raced the timer wakeup would otherwise wait out the whole tick.
             reap_dead_host(state);
@@ -8899,7 +8900,9 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 // and /proc plus a /dev/shm walk have no place in the render path.
                 let mut mem: Option<(usize, u64)> = None;
                 for node in &state.output_nodes {
-                    let Some(cap) = node.capture.as_ref() else { continue };
+                    let Some(cap) = node.capture.as_ref() else {
+                        continue;
+                    };
                     let frames = cap.encode_stats.frames.swap(0, Ordering::Relaxed);
                     let stripes = cap.encode_stats.stripes.swap(0, Ordering::Relaxed);
                     if crate::log::debug_enabled() {
@@ -8907,11 +8910,22 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                         let stripes_per_sec = f64::from(stripes) / elapsed;
                         let mode_str = cap.encode_stats.desc.lock().unwrap().clone();
                         let n_stripes = cap.encode_stats.n_stripes.load(Ordering::Relaxed);
-                        let (current_rss, shm_usage) = *mem
-                            .get_or_insert_with(|| (get_process_rss_bytes(), get_shm_usage_bytes()));
+                        let (current_rss, shm_usage) = *mem.get_or_insert_with(|| {
+                            (get_process_rss_bytes(), get_shm_usage_bytes())
+                        });
 
-                        println!("Display: {} Res: {}x{} Mode: {} Stripes: {} EncFPS: {:.2} EncStripes/s: {:.2} Mem: {}MB SHM: {}MB",
-                            node.id, cap.settings.width, cap.settings.height, mode_str, n_stripes, actual_fps, stripes_per_sec, current_rss / 1024 / 1024, shm_usage / 1024 / 1024);
+                        println!(
+                            "Display: {} Res: {}x{} Mode: {} Stripes: {} EncFPS: {:.2} EncStripes/s: {:.2} Mem: {}MB SHM: {}MB",
+                            node.id,
+                            cap.settings.width,
+                            cap.settings.height,
+                            mode_str,
+                            n_stripes,
+                            actual_fps,
+                            stripes_per_sec,
+                            current_rss / 1024 / 1024,
+                            shm_usage / 1024 / 1024
+                        );
                     }
                 }
                 state.last_log_time = now;
@@ -8950,7 +8964,10 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     IDLE_FRAME_INTERVAL
                 };
                 let idle = match wayland::wm::next_wake(state) {
-                    Some(at) => idle.min(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))),
+                    Some(at) => idle.min(
+                        at.saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    ),
                     None => idle,
                 };
                 state.frame_idle_long = idle == IDLE_FRAME_INTERVAL;
@@ -8984,8 +9001,16 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
             // A zero wait is a change no render could take yet (a busy encoder): retry shortly
             // rather than spin. Shorter waits stand, a boundary being a fraction of a millisecond
             // away at high frame rates.
-            TimeoutAction::ToDuration(if wait.is_zero() { Duration::from_millis(1) } else { wait })
-        })
+            TimeoutAction::ToDuration(if wait.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                wait
+            })
+        },
+    );
+    let frame_timer_token = event_loop
+        .handle()
+        .register_dispatcher(frame_timer.clone())
         .expect("Failed to init capture timer");
 
     event_loop
@@ -9009,6 +9034,12 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
     crate::wayland::ficlient::arm(crate::computer_use::app_wayland_socket_path());
 
     let ran = event_loop.run(None, &mut state, |state| {
+        if std::mem::take(&mut state.capture_started) {
+            frame_timer.as_source_mut().set_deadline(Instant::now());
+            if let Err(e) = state.loop_handle.update(&frame_timer_token) {
+                eprintln!("[Wayland] frame timer not brought forward for a starting capture: {e}");
+            }
+        }
         serve_changes(state);
         state.process_pending_clipboard_read();
         state.flush_pending_cursor();
