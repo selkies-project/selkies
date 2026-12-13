@@ -1968,19 +1968,7 @@ fn move_to_output_under(state: &mut AppState, window: &Window, rect: Rect) {
         if let Some(old) = old_output {
             old.leave(&surface);
         }
-        new_output.enter(&surface);
-        let scale = new_output.current_scale().fractional_scale();
-        with_states(&surface, |states| {
-            smithay::wayland::compositor::send_surface_state(
-                &surface,
-                states,
-                scale.ceil() as i32,
-                OutputTransform::Normal,
-            );
-            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                fs.set_preferred_scale(scale);
-            });
-        });
+        crate::wayland::frontend::show_on_output(&surface, &new_output);
     }
 }
 

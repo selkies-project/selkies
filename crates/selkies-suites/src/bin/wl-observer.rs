@@ -26,6 +26,10 @@
 //! - `WLOBS_FILL2` and `WLOBS_BLINK_MS` a second fill the surface alternates with on that period,
 //!   so a damage-driven capture keeps receiving frames from an otherwise still screen.
 //! - `WLOBS_TABLET=0` binds no tablet, as a client a pen reaches only as the pointer.
+//! - `WLOBS_FRACTIONAL=1` puts a 16x16 subsurface on the window and a fractional scale object on
+//!   each, as Firefox binds one on a subsurface, and prints `preferred_scale` (in 120ths) with the
+//!   `surface` (`toplevel` or `subsurface`) it reached; `late` adds the subsurface and its object
+//!   once the window shows, as a client adds a subsurface for a video.
 //! - `WLOBS_CURSOR` a cursor it sets on pointer enter, `SIZE` or `SIZExSCALE`: a black SIZE-pixel
 //!   square drawn from a buffer SCALE times as large, so the compositor shows this client's cursor
 //!   rather than its own (Mutter shows none over a surface that sets none).
@@ -39,9 +43,12 @@ use serde_json::Value;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
 use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_manager_v2, zwp_tablet_pad_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2,
 };
@@ -311,6 +318,30 @@ impl Dispatch<wl_output::WlOutput, ()> for Observer {
         }
     }
 }
+delegate_noop!(Observer: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Observer: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(Observer: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, &'static str> for Observer {
+    fn event(
+        _: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface: &&'static str,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            emit(
+                "preferred_scale",
+                &[
+                    ("surface", Value::from(*surface)),
+                    ("scale", Value::from(scale)),
+                ],
+            );
+        }
+    }
+}
 delegate_noop!(Observer: ignore zwp_tablet_manager_v2::ZwpTabletManagerV2);
 delegate_noop!(Observer: ignore zwp_tablet_v2::ZwpTabletV2);
 delegate_noop!(Observer: ignore zwp_tablet_pad_v2::ZwpTabletPadV2);
@@ -517,6 +548,32 @@ fn run(socket: &str) -> Result<(), String> {
         buffers.push(painted(fill2)?);
     }
     let buffer = &buffers[0];
+    let fractional = std::env::var("WLOBS_FRACTIONAL").unwrap_or_default();
+    let scales = if fractional.is_empty() {
+        None
+    } else {
+        let scales: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("wp_fractional_scale_manager_v1: {e}"))?;
+        scales.get_fractional_scale(&surface, &qh, "toplevel");
+        Some(scales)
+    };
+    let add_subsurface =
+        |scales: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1| -> Result<(), String> {
+            let subcompositor: wl_subcompositor::WlSubcompositor = globals
+                .bind(&qh, 1..=1, ())
+                .map_err(|e| format!("wl_subcompositor: {e}"))?;
+            let child = compositor.create_surface(&qh, ());
+            subcompositor.get_subsurface(&child, &surface, &qh, ());
+            child.attach(Some(&wayland::solid_buffer(&shm, &qh, 16, 16, 0xff00_00ff)?), 0, 0);
+            child.commit();
+            scales.get_fractional_scale(&child, &qh, "subsurface");
+            surface.commit();
+            Ok(())
+        };
+    if let Some(scales) = scales.as_ref().filter(|_| fractional == "1") {
+        add_subsurface(scales)?;
+    }
     surface.attach(Some(buffer), 0, 0);
     surface.commit();
     queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
@@ -528,6 +585,9 @@ fn run(socket: &str) -> Result<(), String> {
             ("configured", Value::from(state.asked.0 > 0)),
         ],
     );
+    if let Some(scales) = scales.as_ref().filter(|_| fractional == "late") {
+        add_subsurface(scales)?;
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(duration.max(0.0));
     let ended = if blink.is_zero() {
         wayland::dispatch_until(&mut queue, &mut state, deadline)

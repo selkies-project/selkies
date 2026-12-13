@@ -6673,23 +6673,14 @@ fn windows_on_display(
 /// and fractional scale, so a client draws at the new density rather than being stretched to
 /// it. The size a client keeps is the policy's business where one runs, and the fullscreen
 /// configure's otherwise.
-fn announce_scale_to_windows(state: &AppState, display_id: u32, output: &Output, scale: f64) {
-    let scale = scale.max(0.1);
+fn announce_scale_to_windows(state: &AppState, display_id: u32, output: &Output) {
     for window in windows_on_display(state, display_id, output) {
         if let Some(surface) = window.wl_surface() {
-            output.enter(&surface);
-            with_states(&surface, |states| {
-                smithay::wayland::compositor::send_surface_state(
-                    &surface,
-                    states,
-                    scale.ceil() as i32,
-                    Transform::Normal,
-                );
-                smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                    fs.set_preferred_scale(scale);
-                });
-            });
+            wayland::frontend::show_on_output(&surface, output);
         }
+    }
+    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        wayland::frontend::show_on_output(layer.wl_surface(), output);
     }
 }
 
@@ -6704,7 +6695,7 @@ fn configure_windows_for_mode(
     let scale = scale.max(0.1);
     let logical_width = (f64::from(width) / scale).round() as i32;
     let logical_height = (f64::from(height) / scale).round() as i32;
-    announce_scale_to_windows(state, display_id, output, scale);
+    announce_scale_to_windows(state, display_id, output);
     for window in windows_on_display(state, display_id, output) {
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
@@ -6822,7 +6813,7 @@ fn resize_output_on(state: &mut AppState, id: u32, width: i32, height: i32, scal
         }
     }
     if wayland::wm::active(state) {
-        announce_scale_to_windows(state, id, &output, scale);
+        announce_scale_to_windows(state, id, &output);
     } else {
         configure_windows_for_mode(state, id, &output, width, height, scale);
     }

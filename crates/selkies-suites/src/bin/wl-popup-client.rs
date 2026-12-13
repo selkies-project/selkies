@@ -12,7 +12,8 @@
 //! `POPUP_FILL` (ARGB hex). It prints a JSON line for each surface `mapped`, for
 //! `popup_configure` and `popup_done`, and for pointer enter, leave, motion and button events
 //! with the surface (`parent` or `popup`) they reached. It runs `POPUP_DURATION` seconds (60),
-//! ending early on SIGTERM.
+//! ending early on SIGTERM. `POPUP_FRACTIONAL=1` binds a fractional scale object on each surface
+//! and prints its `preferred_scale` (in 120ths) with the surface.
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -24,6 +25,9 @@ use wayland_client::protocol::{
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, backend::ObjectId, delegate_noop,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
@@ -251,6 +255,28 @@ delegate_noop!(Client: ignore wl_buffer::WlBuffer);
 delegate_noop!(Client: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
 delegate_noop!(Client: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(Client: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, &'static str> for Client {
+    fn event(
+        _: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface: &&'static str,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            emit(
+                "preferred_scale",
+                &[
+                    ("surface", Value::from(*surface)),
+                    ("scale", Value::from(scale)),
+                ],
+            );
+        }
+    }
+}
 
 fn color(name: &str, default: u32) -> u32 {
     std::env::var(name)
@@ -328,6 +354,13 @@ fn run(socket: &str, mode: &str) -> Result<(), String> {
     let popup_surface = compositor.create_surface(&qh, ());
     state.parent = Some(parent.id());
     state.popup = Some(popup_surface.id());
+    if std::env::var("POPUP_FRACTIONAL").as_deref() == Ok("1") {
+        let scales: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("wp_fractional_scale_manager_v1: {e}"))?;
+        scales.get_fractional_scale(&parent, &qh, "parent");
+        scales.get_fractional_scale(&popup_surface, &qh, "popup");
+    }
     let mut kept = Vec::new();
     let show = |surface: &wl_surface::WlSurface,
                 width: i32,

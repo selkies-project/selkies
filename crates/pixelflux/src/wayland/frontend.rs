@@ -304,6 +304,36 @@ pub fn callback_root(popups: &PopupManager, surface: &WlSurface) -> WlSurface {
     }
 }
 
+/// Puts every surface drawn from `root` on `output` at its scale: the surface, its subsurfaces and
+/// its popups with theirs enter the output and take its preferred buffer scale, and each
+/// fractional scale object among them its preferred scale, wherever in the tree the client bound
+/// one (Firefox binds it on a subsurface of its toplevel).
+pub fn show_on_output(root: &WlSurface, output: &Output) {
+    let scale = output.current_scale().fractional_scale();
+    let popups =
+        PopupManager::popups_for_surface(root).map(|(popup, _)| popup.wl_surface().clone());
+    for tree in std::iter::once(root.clone()).chain(popups) {
+        with_surface_tree_downward(
+            &tree,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, states, _| {
+                output.enter(surface);
+                smithay::wayland::compositor::send_surface_state(
+                    surface,
+                    states,
+                    scale.ceil() as i32,
+                    smithay::utils::Transform::Normal,
+                );
+                smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
+                    fs.set_preferred_scale(scale);
+                });
+            },
+            |_, _, _| true,
+        );
+    }
+}
+
 /// Whether `output` shows the client whose callbacks go out through `root`: one of its windows
 /// or layer surfaces, as `answer_frame_callbacks` reaches them.
 fn shows_surface(space: &Space<Window>, output: &Output, root: &WlSurface) -> bool {
@@ -1869,19 +1899,7 @@ impl CompositorHandler for AppState {
                 let at = rect.map(|r| (r.x, r.y)).unwrap_or(pos);
                 self.space.map_element(window.clone(), at, false);
                 window.on_commit();
-                target_output.enter(surface);
-                let scale = target_output.current_scale().fractional_scale();
-                with_states(surface, |states| {
-                    smithay::wayland::compositor::send_surface_state(
-                        surface,
-                        states,
-                        scale.ceil() as i32,
-                        smithay::utils::Transform::Normal,
-                    );
-                    smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                        fs.set_preferred_scale(scale);
-                    });
-                });
+                show_on_output(surface, &target_output);
                 let size = window.geometry().size;
                 crate::wayland::wm::window_mapped(
                     self,
@@ -1913,19 +1931,7 @@ impl CompositorHandler for AppState {
                 window.on_commit();
 
                 if !parked {
-                    target_output.enter(surface);
-                    let scale = target_output.current_scale().fractional_scale();
-                    with_states(surface, |states| {
-                        smithay::wayland::compositor::send_surface_state(
-                            surface,
-                            states,
-                            scale.ceil() as i32,
-                            smithay::utils::Transform::Normal,
-                        );
-                        smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                            fs.set_preferred_scale(scale);
-                        });
-                    });
+                    show_on_output(surface, &target_output);
 
                     if let Some(geo_out) = self.output_nodes[node_idx].logical_geometry() {
                         let (expected_w, expected_h) = (geo_out.size.w, geo_out.size.h);
@@ -2595,19 +2601,7 @@ impl AppState {
             {
                 old.leave(&surface);
             }
-            new_output.enter(&surface);
-            let scale = new_output.current_scale().fractional_scale();
-            with_states(&surface, |states| {
-                smithay::wayland::compositor::send_surface_state(
-                    &surface,
-                    states,
-                    scale.ceil() as i32,
-                    smithay::utils::Transform::Normal,
-                );
-                smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                    fs.set_preferred_scale(scale);
-                });
-            });
+            show_on_output(&surface, &new_output);
         }
         if let Some(toplevel) = window.toplevel() {
             let toplevel = toplevel.clone();
@@ -3443,14 +3437,21 @@ pub fn output_capture_constraints(
     })
 }
 
-/// Fractional-scale protocol: tells a newly-bound surface the output's current fractional
-/// scale so it renders at the right pixel density.
+/// Fractional-scale protocol: tells a newly-bound surface the current fractional scale of the
+/// output that shows it (the primary's until it is shown) so it renders at the right pixel
+/// density.
 impl FractionalScaleHandler for AppState {
     fn new_fractional_scale(
         &mut self,
         surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) {
-        if let Some(output) = self.primary_output() {
+        let root = callback_root(&self.popups, &surface);
+        let shown = self
+            .output_nodes
+            .iter()
+            .find(|node| shows_surface(&self.space, &node.output, &root))
+            .map(|node| &node.output);
+        if let Some(output) = shown.or_else(|| self.primary_output()) {
             let scale = output.current_scale().fractional_scale();
             with_states(&surface, |states| {
                 smithay::wayland::compositor::send_surface_state(
