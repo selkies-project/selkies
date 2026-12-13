@@ -2457,10 +2457,12 @@ impl VaapiEncoder {
 
     /// A VA surface over a dmabuf: through the PRIME 2 descriptor, which carries the format
     /// modifier, else the older external-buffer one where it reads the buffer as laid out
-    /// (`legacy_descriptor_reads`). The PRIME 2 descriptor is tried only where the driver lists
-    /// it (`imports_prime2`): Intel's i965 lists it for no configuration, yet answers an import
-    /// through it with a new blank surface rather than an error, which a Haswell session encodes
-    /// as black frames; the older descriptor reads the buffer's tiling from the kernel there.
+    /// (`legacy_descriptor_reads`). Modifiers the active driver accepts yet misreads are refused
+    /// ahead of `vaCreateSurfaces` (`driver_reads_modifier`). The PRIME 2 descriptor is tried
+    /// only where the driver lists it (`imports_prime2`): Intel's i965 lists it for no
+    /// configuration, yet answers an import through it with a new blank surface rather than an
+    /// error, which a Haswell session encodes as black frames; the older descriptor reads the
+    /// buffer's tiling from the kernel there.
     fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> Result<VASurfaceID, String> {
         let api = self.device.api;
         let display = self.device.display;
@@ -2501,6 +2503,11 @@ impl VaapiEncoder {
         };
         let planes: Vec<(u32, u32)> = dmabuf.strides().zip(dmabuf.offsets()).collect();
         let modifier = u64::from(dmabuf.format().modifier);
+        if !driver_reads_modifier(&self.device.vendor, modifier) {
+            return Err(format!(
+                "this VA-API driver does not read a dmabuf of modifier {modifier:#x} as laid out"
+            ));
+        }
         if modifier == DRM_FORMAT_MOD_LINEAR
             && !self.negotiated.fullcolor
             && self.device.rounds_linear_pitch()
@@ -3161,6 +3168,53 @@ const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// The DRM format modifier of rows packed one after another.
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
+/// Intel Gen 9-11 Yf-tiled layout (4 KB tile swizzle distinct from legacy Y-tiling).
+const I915_FORMAT_MOD_YF_TILED: u64 = 0x0100_0000_0000_0003;
+/// Intel Gen 12 render-compressed Y-tiled layout (2 planes, software aux table).
+const I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS: u64 = 0x0100_0000_0000_0006;
+/// Intel Gen 12 media-compressed Y-tiled layout (2 planes, software aux table).
+const I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS: u64 = 0x0100_0000_0000_0007;
+/// Intel Meteor Lake / Arrow Lake render-compressed Tile 4 layout (2 planes, software aux table).
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS: u64 = 0x0100_0000_0000_000d;
+/// Intel Meteor Lake / Arrow Lake media-compressed Tile 4 layout (2 planes, software aux table).
+const I915_FORMAT_MOD_4_TILED_MTL_MC_CCS: u64 = 0x0100_0000_0000_000e;
+/// Intel Meteor Lake / Arrow Lake render-compressed Tile 4 layout with a clear-color plane
+/// (3 planes, software aux table).
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = 0x0100_0000_0000_000f;
+
+/// Whether the VA-API driver named by `vendor` reads a DRM PRIME 2 dmabuf of `modifier` as it is
+/// laid out, rather than accepting `vaCreateSurfaces` and misreading the pixels.
+///
+/// Intel's iHD refuses Gen 9's CCS modifiers (`I915_FORMAT_MOD_Y_TILED_CCS`,
+/// `I915_FORMAT_MOD_Yf_TILED_CCS`), Gen 12's clear-color modifier
+/// (`I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC`), and all three Arc DG2 CCS modifiers
+/// (`I915_FORMAT_MOD_4_TILED_DG2_RC_CCS`, `I915_FORMAT_MOD_4_TILED_DG2_MC_CCS`,
+/// `I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC`) via `SetSurfaceParameterFromModifier`'s default case
+/// (`VA_STATUS_ERROR_INVALID_PARAMETER`), so `legacy_descriptor_reads` already keeps them off
+/// direct scanout. For Meteor Lake / Arrow Lake's `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC` and the
+/// multi-plane software-aux-table CCS modifiers, iHD's `SetSurfaceParameterFromModifier` returns
+/// success, yet its external-surface GMM setup drops the third clear-color plane, leaves
+/// `Surf.MmcMode` disabled (`GMM_MMC_DISABLED`), and leaves `BaseHeight` unaligned, so VPP
+/// converts the buffer into striped corruption (or hangs on 10-bit surfaces). The same switch
+/// also collapses `I915_FORMAT_MOD_Yf_TILED` onto plain `TILING_Y` without setting
+/// `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle. Refusing these modifiers ahead
+/// of `vaCreateSurfaces` sends direct scanout to the GLES compositor, whose Mesa `iris` importer
+/// reads all planes natively into the compositor's uncompressed target.
+fn driver_reads_modifier(vendor: &str, modifier: u64) -> bool {
+    if !vendor.contains("iHD") {
+        return true;
+    }
+    !matches!(
+        modifier,
+        I915_FORMAT_MOD_YF_TILED
+            | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
+            | I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_MC_CCS
+            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC
+    )
+}
+
 /// Whether the external-buffer descriptor reads a dmabuf of `modifier` as it is laid out, once
 /// the PRIME 2 descriptor answered `prime2` (None where it was not tried).
 ///
@@ -3206,6 +3260,46 @@ mod tests {
         assert!(legacy_descriptor_reads(DRM_FORMAT_MOD_LINEAR, refused));
         assert!(legacy_descriptor_reads(DRM_FORMAT_MOD_INVALID, None));
         assert!(legacy_descriptor_reads(dg2_rc_ccs_cc, unknown));
+    }
+
+    /// iHD refuses Intel's Yf-tiled and multi-plane software-aux-table CCS modifiers (including
+    /// Arrow Lake / Meteor Lake's `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC`) ahead of
+    /// `vaCreateSurfaces`, while keeping linear, uncompressed X/Y/Tile-4, and Xe2 single-plane
+    /// FlatCCS layouts, and leaving other drivers untouched.
+    #[test]
+    fn ihd_refuses_modifiers_that_it_misimports() {
+        let ihd = "Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()";
+        let radeonsi = "Mesa Gallium driver 25.0.7 for AMD Radeon Graphics";
+        for broken in [
+            I915_FORMAT_MOD_YF_TILED,
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+        ] {
+            assert!(!driver_reads_modifier(ihd, broken), "{broken:#x} on iHD");
+            assert!(
+                driver_reads_modifier(radeonsi, broken),
+                "{broken:#x} on non-iHD"
+            );
+        }
+        let x_tiled = 0x0100_0000_0000_0001;
+        let y_tiled = 0x0100_0000_0000_0002;
+        let tile4 = 0x0100_0000_0000_0009;
+        let lnl_ccs = 0x0100_0000_0000_0010;
+        let bmg_ccs = 0x0100_0000_0000_0011;
+        for allowed in [
+            DRM_FORMAT_MOD_LINEAR,
+            DRM_FORMAT_MOD_INVALID,
+            x_tiled,
+            y_tiled,
+            tile4,
+            lnl_ccs,
+            bmg_ccs,
+        ] {
+            assert!(driver_reads_modifier(ihd, allowed), "{allowed:#x} on iHD");
+        }
     }
 
     /// Intel's low-power H.264 encoder is named no more regions than its three native zones at a

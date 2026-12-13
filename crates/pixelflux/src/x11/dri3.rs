@@ -202,18 +202,19 @@ fn prune_modifier(modifiers: &mut Vec<u64>, chosen: u64) {
     }
 }
 
-/// Whether `modifier` is one of Intel's compressed (CCS) layouts. The plane count does not tell:
-/// DG2 and later keep the compression state outside the buffer, so theirs are single-plane, and
-/// the media driver reads such a buffer as if it were uncompressed. Intel's uncompressed
-/// layouts are the few named here; every other one it defines is a CCS variant.
-fn intel_compressed(modifier: u64) -> bool {
+/// Whether `modifier` is an Intel layout the VA-API media driver cannot read as laid out:
+/// either a compressed (CCS) variant (DG2 and later keep compression state outside the buffer,
+/// so theirs are single-plane and plane count does not tell) or `I915_FORMAT_MOD_Yf_TILED`,
+/// which iHD collapses onto plain `TILING_Y` without setting `TiledYf`. Intel's uncompressed
+/// layouts iHD reads cleanly are the three named here; dropping the rest ahead of GBM allocation
+/// keeps DRI3 on a zero-copy layout instead of failing at VA-API import.
+fn intel_unusable(modifier: u64) -> bool {
     const INTEL: u64 = 0x01;
     const X_TILED: u64 = 1;
     const Y_TILED: u64 = 2;
-    const YF_TILED: u64 = 3;
     const TILE4: u64 = 9;
     let layout = modifier & 0x00ff_ffff_ffff_ffff;
-    modifier >> 56 == INTEL && !matches!(layout, X_TILED | Y_TILED | YF_TILED | TILE4)
+    modifier >> 56 == INTEL && !matches!(layout, X_TILED | Y_TILED | TILE4)
 }
 
 /// Why the DRI3 path was not taken, for the one line that says so.
@@ -329,7 +330,7 @@ impl XScreen {
             } else {
                 modifiers_reply.window_modifiers
             };
-            modifiers.retain(|&m| !intel_compressed(m));
+            modifiers.retain(|&m| !intel_unusable(m));
         }
 
         let gc = conn.generate_id().map_err(|e| x_err("GC id", e))?;
@@ -1568,25 +1569,26 @@ where
 
 #[cfg(test)]
 mod modifier_tests {
-    use super::{intel_compressed, prune_modifier};
+    use super::{intel_unusable, prune_modifier};
 
     const CCS_CC: u64 = 0x0100_0000_0000_0008;
     const CCS: u64 = 0x0100_0000_0000_0006;
     const Y_TILED: u64 = 0x0100_0000_0000_0002;
+    const YF_TILED: u64 = 0x0100_0000_0000_0003;
 
-    /// The list Xvfb offers on an Arc card keeps its linear and tiled layouts and loses both
-    /// compressed ones, the single-plane one included.
+    /// The list Xvfb offers on an Intel card keeps linear, X-tiled, Y-tiled, and Tile-4 layouts
+    /// and drops both compressed layouts (single-plane included) and Yf-tiled.
     #[test]
     fn the_single_plane_compressed_layouts_are_not_offered() {
         const X_TILED: u64 = 0x0100_0000_0000_0001;
         const TILE4: u64 = 0x0100_0000_0000_0009;
         const DG2_RC_CCS: u64 = 0x0100_0000_0000_000a;
         const DG2_RC_CCS_CC: u64 = 0x0100_0000_0000_000c;
-        let mut mods = vec![0, X_TILED, TILE4, DG2_RC_CCS, DG2_RC_CCS_CC];
-        mods.retain(|&m| !intel_compressed(m));
+        let mut mods = vec![0, X_TILED, YF_TILED, TILE4, DG2_RC_CCS, DG2_RC_CCS_CC];
+        mods.retain(|&m| !intel_unusable(m));
         assert_eq!(mods, vec![0, X_TILED, TILE4]);
-        assert!(intel_compressed(CCS) && intel_compressed(CCS_CC));
-        assert!(!intel_compressed(Y_TILED) && !intel_compressed(0x00ff_ffff_ffff_ffff));
+        assert!(intel_unusable(CCS) && intel_unusable(CCS_CC) && intel_unusable(YF_TILED));
+        assert!(!intel_unusable(Y_TILED) && !intel_unusable(0x00ff_ffff_ffff_ffff));
     }
 
     /// A compressed layout the server offered is dropped and the rest stays offered, so the
