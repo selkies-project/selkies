@@ -81,8 +81,9 @@ const LAUNCH_FAILURE_WINDOW: Duration = Duration::from_secs(15);
 pub struct InputConfig {
     /// Whether the session is the pixelflux Wayland compositor rather than an X server.
     pub is_wayland: bool,
-    /// Whether that compositor captures a host session (`Settings::wayland_host_display`).
-    pub host_capture: bool,
+    /// Whether a pen has a tablet to reach: the capture compositor's own, or, where it captures
+    /// a host session (`Settings::wayland_host_display`), a uinput tablet `/dev/uinput` serves.
+    pub pen_tablet: bool,
     /// The X display to inject on; None for `$DISPLAY`.
     pub x_display: Option<String>,
     pub enable_cursors: bool,
@@ -114,7 +115,7 @@ impl Default for InputConfig {
     fn default() -> Self {
         Self {
             is_wayland: false,
-            host_capture: false,
+            pen_tablet: true,
             x_display: None,
             enable_cursors: true,
             cursor_size: -1,
@@ -138,7 +139,8 @@ impl InputConfig {
         let s = crate::settings::settings();
         Self {
             is_wayland: s.wayland().on,
-            host_capture: !s.wayland_host_display().trim().is_empty(),
+            pen_tablet: s.wayland_host_display().trim().is_empty()
+                || pixelflux::uinput::available(),
             x_display: None,
             enable_cursors: s.enable_cursors().on,
             cursor_size: s.cursor_size(),
@@ -961,10 +963,10 @@ impl Dispatcher {
     }
 
     /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
-    /// has a tablet, other than a host session's, which none of its injection paths gives one.
+    /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`).
     /// The display config tells the page (`pen`); elsewhere a pen is the mouse.
     pub fn pen_available(&self) -> bool {
-        self.finger_scroll_available() && !self.cfg.host_capture
+        self.finger_scroll_available() && self.cfg.pen_tablet
     }
 
     /// A touchpad's scroll on the Wayland seat, or its end with None, behind any key still

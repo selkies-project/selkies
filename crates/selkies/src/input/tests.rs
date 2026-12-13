@@ -1797,13 +1797,13 @@ async fn pen() {
 
     let cfg = InputConfig {
         is_wayland: true,
-        host_capture: true,
+        pen_tablet: false,
         ..Default::default()
     };
     let (host, _) = dispatcher(cfg, Some(seat.clone()));
     assert!(
         !host.pen_available(),
-        "a host session has no tablet to give a pen"
+        "a host session without a uinput tablet has none to give a pen"
     );
 
     let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));

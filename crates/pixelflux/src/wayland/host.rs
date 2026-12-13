@@ -1210,6 +1210,9 @@ pub struct HostSession {
     /// compositor offers neither libei nor a virtual keyboard or pointer, ahead
     /// of the portal's own methods.
     uinput: Option<crate::uinput::Pair>,
+    /// The kernel tablet browsers' pens reach the host by, where `/dev/uinput` serves one: no
+    /// compositor protocol, libei or portal carries a tablet.
+    pen: Option<Mutex<crate::uinput::Pen>>,
     /// The portal session when frames or an input device come through xdg-desktop-portal.
     portal: Option<Arc<PortalCtl>>,
     /// The grown display's own portal session, on the virtual monitor it exists by.
@@ -1493,12 +1496,14 @@ impl HostSession {
         if uinput.is_some() {
             println!("[HostCapture] input goes through kernel uinput devices.");
         }
+        let pen = crate::uinput::Pen::open().map(Mutex::new);
         Ok(Self {
             conn,
             vk,
             keyboard: Mutex::new(keyboard),
             vptr,
             uinput,
+            pen,
             portal,
             grown: grown_ctl,
             geoms,
@@ -2108,11 +2113,7 @@ impl HostSession {
             if let Some(u) = &self.uinput {
                 let (w, h) = self.extent();
                 if w > 1 && h > 1 {
-                    let scale = |v: f64, span: i32| {
-                        (v.clamp(0.0, f64::from(span - 1)) / f64::from(span - 1)
-                            * f64::from(crate::uinput::ABS_RANGE))
-                        .round() as i32
-                    };
+                    let scale = crate::uinput::abs_position;
                     let _ =
                         u.pointer
                             .emit(crate::uinput::EV_ABS, crate::uinput::ABS_X, scale(x, w));
@@ -2140,6 +2141,32 @@ impl HostSession {
         );
         vp.frame();
         let _ = self.conn.flush();
+    }
+
+    /// Whether browsers' pens reach the host as a tablet ([`Self::pen`]).
+    pub fn has_tablet(&self) -> bool {
+        self.pen.is_some()
+    }
+
+    /// A pen's sample on the host's uinput tablet, placed over the union layout as the uinput
+    /// pointer places its position.
+    pub fn pen(&self, s: &crate::PenSample) {
+        let (Some(pen), (w, h)) = (&self.pen, self.extent()) else {
+            return;
+        };
+        if w <= 1 || h <= 1 {
+            return;
+        }
+        if !s.out {
+            *self.pointer_at.lock().unwrap() = (s.x, s.y);
+        }
+        let (x, y) = (
+            crate::uinput::abs_position(s.x, w),
+            crate::uinput::abs_position(s.y, h),
+        );
+        if let Err(e) = pen.lock().unwrap().sample(s, x, y) {
+            eprintln!("[HostCapture] pen sample dropped: {e}");
+        }
     }
 
     /// Relative motion in union-layout units, sent as the host's own relative motion: the

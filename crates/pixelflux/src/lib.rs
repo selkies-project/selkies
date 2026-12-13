@@ -7570,14 +7570,19 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
     /// A pen's sample: the seat's tablet takes it on that pen's own pen or eraser tool, made on
     /// its first sample, which come into and leave proximity as a physical tool would, so a
     /// toolkit sees a tablet device with its pressure, tilt and twist (Xwayland turns it into
-    /// XInput tablet devices). A client that bound no tablet gets the pen as the pointer instead,
-    /// with the contact as the left button, and so does a nested host's seat, which has no
-    /// tablet; the choice holds for a whole stroke. A gone pen's tools are removed.
+    /// XInput tablet devices); a host session takes it on its uinput tablet. A client that bound
+    /// no tablet gets the pen as the pointer instead, with the contact as the left button, and
+    /// so does a host session without that tablet; the choice holds for a whole stroke. A gone
+    /// pen's tools are removed.
     fn handle_pen(state: &mut AppState, s: PenSample) {
         use smithay::backend::input::{
             TabletToolCapabilities, TabletToolDescriptor, TabletToolType,
         };
         use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
+        if let Some(host) = state.host.as_ref().filter(|host| host.has_tablet()) {
+            host.pen(&s);
+            return;
+        }
         let tablet_seat = state.seat.tablet_seat();
         let dh = state.dh.clone();
         let descriptor = |tool_type, end: u64| TabletToolDescriptor {
