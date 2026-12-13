@@ -593,7 +593,16 @@ impl X11 {
     ///
     /// Returns the refresh of each mode set; empty where every output's mode already runs
     /// at the target or carries no timings to change.
+    ///
+    /// The modes are made under the grab that sets them, for the reason [`X11::prepare_mode_set`]
+    /// gives.
     pub fn refresh_output_mode(&mut self, refresh: Option<f64>) -> Result<Vec<f64>> {
+        let rates = self.grabbed(|x| x.refresh_output_mode_grabbed(refresh))?;
+        self.sync()?;
+        Ok(rates)
+    }
+
+    fn refresh_output_mode_grabbed(&mut self, refresh: Option<f64>) -> Result<Vec<f64>> {
         let mut state = self.connected_output_state()?;
         let target = target_refresh(refresh);
         let ts = state.res.config_timestamp;
@@ -647,7 +656,6 @@ impl X11 {
             }
             rates.push(rate);
         }
-        self.sync()?;
         Ok(rates)
     }
 
