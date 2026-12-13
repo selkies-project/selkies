@@ -63,6 +63,17 @@ Object.assign(globalThis, {
     },
 });
 
+/** The clipboard-read state the stand-in permission reports; `null` leaves the Permissions API out. */
+let readPermission: PermissionState | null = null;
+Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    get: () => (readPermission === null ? {} : {
+        permissions: {
+            query: () => Promise.resolve({ state: readPermission, addEventListener: () => {} }),
+        },
+    }),
+});
+
 const { createClipboardGestures } = await import(
     '../../web/selkies-web-core/lib/clipboard-sync.ts');
 
@@ -98,15 +109,21 @@ function press(ev: FakeKey | KeyboardEvent): void {
 }
 
 /** Gestures wired on a fresh window, with a read that waits on `hold`. */
-function wire({ isChromium = true, hold = null }: { isChromium?: boolean; hold?: ReturnType<typeof gate> | null } = {}):
-    { reads: number[]; unwire: () => void } {
+function wire({ isChromium = true, hold = null, permission = null }: { isChromium?: boolean; hold?: ReturnType<typeof gate> | null; permission?: PermissionState | null } = {}):
+    { reads: number[]; sent: unknown[]; unwire: () => void } {
     listeners.length = 0;
     replayed.length = 0;
+    readPermission = permission;
     const reads: number[] = [];
+    const sent: unknown[] = [];
     const g = createClipboardGestures({
         isChromium,
-        clipboardSync: standIn<ClipboardSync>({}),
-        sendClipboardData: () => Promise.resolve(),
+        clipboardSync: standIn<ClipboardSync>({
+            localSig: (data: string | ArrayBuffer) => Promise.resolve(typeof data === 'string' ? data : `bytes:${data.byteLength}`),
+            noteLocal: () => true,
+            echoes: () => false,
+        }),
+        sendClipboardData: (data: string | ArrayBuffer) => { sent.push(data); return Promise.resolve(); },
         canSync: () => true,
         canRead: () => true,
         canWrite: () => true,
@@ -118,7 +135,7 @@ function wire({ isChromium = true, hold = null }: { isChromium?: boolean; hold?:
         },
     });
     g.wire();
-    return { reads, unwire: () => g.unwire() };
+    return { reads, sent, unwire: () => g.unwire() };
 }
 
 const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 20));
@@ -222,6 +239,50 @@ for (const ctrlCode of ['ControlLeft', '']) {
     press(keyEvent('keydown', 'KeyV'));
     await settle();
     check('outside Chromium the chord does not call the read', reads.length === 0, `reads=${reads.length}`);
+    unwire();
+}
+
+// Where the page may not read the clipboard (clipboard-read denied), Chromium's
+// chord read is refused every time, so the chord falls back to its own paste
+// event, as elsewhere: its default action is left to run, and the text that
+// event carries reaches the session ahead of the replayed V.
+{
+    // The previous check's chord, held for a paste event it never gets, replays once that wait runs out.
+    await new Promise((r) => setTimeout(r, 150));
+    const { reads, sent, unwire } = wire({ permission: 'denied' });
+    await settle();
+    const down = keyEvent('keydown', 'KeyV');
+    press(down);
+    check('with clipboard-read denied, a Chromium Ctrl+V does not call the read', reads.length === 0, `reads=${reads.length}`);
+    check('... and keeps its default action, the paste event', !down.prevented && down.stopped,
+          `prevented=${down.prevented} stopped=${down.stopped}`);
+    let pastePrevented = false;
+    const paste = {
+        type: 'paste',
+        clipboardData: { items: [], getData: (t: string) => (t === 'text/plain' ? 'copied on the client' : '') },
+        preventDefault() { pastePrevented = true; },
+    };
+    for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(paste));
+    await settle();
+    await new Promise((r) => setTimeout(r, 150));
+    check('... whose text is sent to the session', sent.length === 1 && sent[0] === 'copied on the client',
+          `sent=${JSON.stringify(sent)}`);
+    check('... and not also typed into the stream', pastePrevented, `prevented=${pastePrevented}`);
+    check('... then the V is replayed', replayed.length === 1 && replayed[0].__selkiesClipReplay === true,
+          `replayed=${replayed.length}`);
+    unwire();
+}
+
+// Granted or still to be asked, the chord reads as before.
+for (const permission of ['granted', 'prompt'] as const) {
+    const { reads, unwire } = wire({ permission });
+    await settle();
+    const down = keyEvent('keydown', 'KeyV');
+    press(down);
+    check(`with clipboard-read ${permission}, a Chromium Ctrl+V still reads and holds its V`,
+          reads.length === 1 && down.prevented && down.stopped,
+          `reads=${reads.length} prevented=${down.prevented} stopped=${down.stopped}`);
+    await new Promise((r) => setTimeout(r, 150));
     unwire();
 }
 

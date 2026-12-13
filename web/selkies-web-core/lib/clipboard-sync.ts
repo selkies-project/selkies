@@ -1603,7 +1603,9 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
  *   held for the send its own paste event starts. In Chromium the chord
  *   starts a read of its own and is held for it, since the clipboard can
  *   change without the window losing focus: a copy in another tab or
- *   from a tool outside the page leaves the focus read's value stale.
+ *   from a tool outside the page leaves the focus read's value stale. Where
+ *   the page's clipboard-read permission is denied, that read is refused on
+ *   every chord, so Chromium falls back to the paste event as elsewhere.
  * - Non-Chromium Ctrl/Cmd+C: Safari and Firefox reject `navigator.clipboard`
  *   from focus and message handlers, which have no transient activation, so
  *   the server clipboard is written inside the copy gesture through a
@@ -1669,6 +1671,34 @@ export function createClipboardGestures({
     let pasteSeenAt = -Infinity;
     /** The read and send the last Chromium paste chord started. */
     let chordReadInFlight: Promise<void> | null = null;
+    /** Whether Chromium has denied this page clipboard-read, which every chord read would then fail on. */
+    let readDenied = false;
+    /** Whether the permission is already followed, so wiring again adds no second listener. */
+    let readPermissionWatched = false;
+    /**
+     * Whether a paste chord reads the local clipboard itself rather than
+     * waiting for its paste event. Chromium's read needs clipboard-read: on
+     * `prompt` it asks, which the hold's bound outlasts, but on `denied` it
+     * rejects at once and the chord, its default action canceled, would paste
+     * nothing; the paste event carries the clipboard with no permission at all.
+     * @returns
+     */
+    function chordReads(): boolean {
+        return isChromium && !readDenied;
+    }
+    /**
+     * Follows the clipboard-read permission, so a change in the page's site
+     * settings takes effect on the next chord without a reload.
+     */
+    function watchReadPermission(): void {
+        if (readPermissionWatched || !isChromium || typeof navigator === 'undefined'
+            || !navigator.permissions || !navigator.permissions.query) return;
+        readPermissionWatched = true;
+        navigator.permissions.query({ name: 'clipboard-read' }).then((status: PermissionStatus): void => {
+            readDenied = status.state === 'denied';
+            status.addEventListener('change', (): void => { readDenied = status.state === 'denied'; });
+        }, (): void => { /* permission name unsupported */ });
+    }
     // How long a held chord waits for the paste event its keydown triggers,
     // which engines dispatch right after the keydown, in the same task.
     const PASTE_EVENT_WAIT_MS = 100;
@@ -1748,8 +1778,9 @@ export function createClipboardGestures({
         const writeInFlight = getDeferredWriteLanding ? getDeferredWriteLanding() : null;
         const readsClipboard = chord && ev.type === 'keydown' && !ev.isComposing
             && canSync() && canRead() && !inPageFormField();
-        const awaitsPasteEvent = !isChromium && readsClipboard;
-        if (isChromium && readsClipboard && !ev.repeat && readLocalClipboard) {
+        const reads = chordReads();
+        const awaitsPasteEvent = !reads && readsClipboard;
+        if (reads && readsClipboard && !ev.repeat && readLocalClipboard) {
             const read = readLocalClipboard().catch((): void => {});
             chordReadInFlight = read;
             read.then((): void => { if (chordReadInFlight === read) chordReadInFlight = null; });
@@ -1758,7 +1789,7 @@ export function createClipboardGestures({
             ((chord && (getSendInFlight() || writeInFlight || awaitsPasteEvent || chordReadInFlight))
                 || heldPasteReplayPending));
         if (!hold) return;
-        if (isChromium) ev.preventDefault();
+        if (reads) ev.preventDefault();
         ev.stopImmediatePropagation();
         heldPasteEvents.push(ev);
         if (!heldPasteReplayPending) {
@@ -1842,6 +1873,7 @@ export function createClipboardGestures({
      */
     function onPaste(event: ClipboardEvent): void {
         pasteSeenAt = performance.now();
+        if (chordReads()) return;
         if (!canSync() || !canRead()) return;
         if (inPageFormField()) return;
         // The input stack never saw the held V, so it would take the text this
@@ -1878,20 +1910,17 @@ export function createClipboardGestures({
     function wire(): void {
         window.addEventListener('keydown', holdPasteWhileClipboardInFlight, true);
         window.addEventListener('keyup', holdPasteWhileClipboardInFlight, true);
-        if (!isChromium) {
-            window.addEventListener('keydown', onCopyKeydown, true);
-            window.addEventListener('paste', onPaste, true);
-        }
+        window.addEventListener('paste', onPaste, true);
+        if (!isChromium) window.addEventListener('keydown', onCopyKeydown, true);
+        watchReadPermission();
     }
 
     /** Removes the listeners `wire` registered. */
     function unwire(): void {
         window.removeEventListener('keydown', holdPasteWhileClipboardInFlight, true);
         window.removeEventListener('keyup', holdPasteWhileClipboardInFlight, true);
-        if (!isChromium) {
-            window.removeEventListener('keydown', onCopyKeydown, true);
-            window.removeEventListener('paste', onPaste, true);
-        }
+        window.removeEventListener('paste', onPaste, true);
+        if (!isChromium) window.removeEventListener('keydown', onCopyKeydown, true);
     }
 
     return { wire, unwire };
