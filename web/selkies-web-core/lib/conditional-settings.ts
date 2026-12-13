@@ -267,6 +267,26 @@ export function resolveString(spec: SettingSpec, serverSettings: Record<string, 
 }
 
 /**
+ * Whether a clipboard direction is open: the user's pick, from a locked
+ * server value, else the page's own pick, else the server's default for the
+ * direction (`clipboard_send`, `clipboard_receive`); the deployment's policy
+ * (`enable_clipboard`, published as `clipboard_in_enabled` and
+ * `clipboard_out_enabled`) only ever closes it.
+ * @param serverSettings The `server_settings` payload, null before one came.
+ * @param direction `in` for the browser's copies going to the session, `out` for the session's coming to the browser.
+ * @param pick The page's pick, as stored (`"true"`, `"false"`), null for none.
+ * @returns
+ */
+export function clipboardDirectionOpen(serverSettings: Record<string, ServerSettingEntry> | null, direction: 'in' | 'out', pick: string | null): boolean {
+    if (serverSettings?.[`clipboard_${direction}_enabled`]?.value === false) return false;
+    return resolveConditionalSetting({
+        server: serverSettings?.[direction === 'in' ? 'clipboard_send' : 'clipboard_receive'],
+        stored: pick,
+        parse: (v) => v === 'true',
+    }) !== false;
+}
+
+/**
  * Whether a setting is explicitly pinned, so a dependency change must not
  * re-derive it: the client stored a choice, or the operator overrode or
  * locked it.

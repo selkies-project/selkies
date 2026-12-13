@@ -201,6 +201,8 @@ const SECTIONS: &[Section] = &[
             "enable_clipboard",
             "enable_binary_clipboard",
             "clipboard_seamless",
+            "clipboard_send",
+            "clipboard_receive",
             "file_transfers",
             "file_dialogs",
             "file_manager_path",

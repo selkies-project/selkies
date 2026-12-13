@@ -681,7 +681,12 @@ fn markup_decides_whether_a_copy_is_text() {
 
 #[test]
 fn clipboard_settings_are_client_overridable_bools_on_by_default() {
-    for name in ["clipboard_seamless", "keyboard_shortcuts"] {
+    for name in [
+        "clipboard_seamless",
+        "clipboard_send",
+        "clipboard_receive",
+        "keyboard_shortcuts",
+    ] {
         let def = crate::settings::DEFINITIONS
             .iter()
             .find(|d| d.name == name)

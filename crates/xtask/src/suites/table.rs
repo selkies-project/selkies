@@ -58,6 +58,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/clipboard_precedence_audit.ts", "unit", 120),
     suite("tools/clipboard_paste_chord_audit.ts", "unit", 120),
     suite("tools/clipboard_local_read_audit.ts", "unit", 120),
+    suite("tools/clipboard_directions_audit.ts", "unit", 120),
     suite("tools/hardware_keyboard_audit.ts", "unit", 120),
     suite("tools/clipboard_stream_audit.ts", "unit", 120),
     suite("tools/clipboard_digest_audit.ts", "unit", 120),
@@ -416,6 +417,20 @@ pub static SUITES: &[Suite] = &[
         tier: "e2e",
         timeout: 900,
         selectors: &["websockets", "webrtc"],
+        name: None,
+    },
+    Suite {
+        path: "e2e/clipboard_directions.spec.ts",
+        tier: "e2e",
+        timeout: 600,
+        selectors: &[
+            "websockets",
+            "webrtc",
+            "defaults-websockets",
+            "defaults-webrtc",
+            "locked-websockets",
+            "locked-webrtc",
+        ],
         name: None,
     },
     Suite {

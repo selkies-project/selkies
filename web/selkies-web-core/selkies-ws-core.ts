@@ -140,7 +140,7 @@ import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
@@ -6457,13 +6457,13 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     storeBool('print_auto', !!settings.print_auto);
   }
   if (settings.clipboard_in_enabled !== undefined) {
-    clipboard_in_enabled = !!settings.clipboard_in_enabled;
-    storeBool('clipboard_in_enabled', clipboard_in_enabled);
+    storeBool('clipboard_in_enabled', !!settings.clipboard_in_enabled);
+    clipboard_in_enabled = clipboardDirectionOpen(lastServerSettings, 'in', String(!!settings.clipboard_in_enabled));
     settingsChanged = true;
   }
   if (settings.clipboard_out_enabled !== undefined) {
-    clipboard_out_enabled = !!settings.clipboard_out_enabled;
-    storeBool('clipboard_out_enabled', clipboard_out_enabled);
+    storeBool('clipboard_out_enabled', !!settings.clipboard_out_enabled);
+    clipboard_out_enabled = clipboardDirectionOpen(lastServerSettings, 'out', String(!!settings.clipboard_out_enabled));
     settingsChanged = true;
   }
   if (settings.use_css_scaling !== undefined) {
@@ -9158,11 +9158,8 @@ class WorkerWebSocket {
               // Deployment policy the resize paths read; absent keeps resizing enabled.
               const er = obj.settings && obj.settings.enable_resize;
               if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
-              // The clipboard direction gates are deployment policy: the server value wins.
-              const cin = obj.settings && obj.settings.clipboard_in_enabled;
-              if (cin && typeof cin.value === 'boolean') clipboard_in_enabled = cin.value;
-              const cout = obj.settings && obj.settings.clipboard_out_enabled;
-              if (cout && typeof cout.value === 'boolean') clipboard_out_enabled = cout.value;
+              clipboard_in_enabled = clipboardDirectionOpen(obj.settings, 'in', getStringParam('clipboard_in_enabled', null));
+              clipboard_out_enabled = clipboardDirectionOpen(obj.settings, 'out', getStringParam('clipboard_out_enabled', null));
               const ebc = obj.settings && obj.settings.enable_binary_clipboard;
               if (ebc && typeof ebc.value === 'boolean') {
                 enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);

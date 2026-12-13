@@ -99,7 +99,7 @@ import { installAuthGuard } from './lib/auth-guard.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
@@ -2492,12 +2492,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			storeBool('clipboard_seamless', clipboard_seamless);
 		}
 		if (settings.clipboard_in_enabled !== undefined) {
-			clipboard_in_enabled = !!settings.clipboard_in_enabled;
-			storeBool('clipboard_in_enabled', clipboard_in_enabled);
+			storeBool('clipboard_in_enabled', !!settings.clipboard_in_enabled);
+			clipboard_in_enabled = clipboardDirectionOpen(lastServerSettings, 'in', String(!!settings.clipboard_in_enabled));
 		}
 		if (settings.clipboard_out_enabled !== undefined) {
-			clipboard_out_enabled = !!settings.clipboard_out_enabled;
-			storeBool('clipboard_out_enabled', clipboard_out_enabled);
+			storeBool('clipboard_out_enabled', !!settings.clipboard_out_enabled);
+			clipboard_out_enabled = clipboardDirectionOpen(lastServerSettings, 'out', String(!!settings.clipboard_out_enabled));
 		}
 		if (settings.use_css_scaling !== undefined) {
 			// Routed through the dashboard toggle's flow so the value reaches every layer.
@@ -3861,10 +3861,8 @@ perms = parsed;
 				}
 				const er = obj.settings && obj.settings.enable_resize;
 				if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
-				const cin = obj.settings && obj.settings.clipboard_in_enabled;
-				if (cin && typeof cin.value === 'boolean') clipboard_in_enabled = cin.value;
-				const cout = obj.settings && obj.settings.clipboard_out_enabled;
-				if (cout && typeof cout.value === 'boolean') clipboard_out_enabled = cout.value;
+				clipboard_in_enabled = clipboardDirectionOpen(obj.settings, 'in', getStringParam('clipboard_in_enabled', null));
+				clipboard_out_enabled = clipboardDirectionOpen(obj.settings, 'out', getStringParam('clipboard_out_enabled', null));
 				const ebc = obj.settings && obj.settings.enable_binary_clipboard;
 				if (ebc && typeof ebc.value === 'boolean') {
 					enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);

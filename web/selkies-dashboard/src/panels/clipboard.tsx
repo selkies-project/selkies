@@ -8,7 +8,7 @@ import { useState, useEffect, useRef } from "react";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { ActionButton, SwitchRow, Clip } from "@/panels/controls";
-import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf } from "@/utils";
+import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf, storedBool, type ServerSetting } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -73,6 +73,12 @@ const PREVIEW_MAX_PX = 128;
 /** What the clipboard box shows for a secret, which the core never hands over. */
 const CLIPBOARD_SECRET_MASK = '\u2022'.repeat(8);
 
+/** A switch's state: a locked server value, else the stored preference, else
+ * the server's value. A direction switch's server value is the deployment's
+ * default for it (`clipboard_send`, `clipboard_receive`). */
+const resolvedBool = (key: string, server: ServerSetting | undefined) =>
+	server?.locked ? server.value === true : storedBool(key, server ? server.value === true : true);
+
 export function Clipboard() {
 	const [dashboardClipboardContent, setDashboardClipboardContent] = useState(
 		() => getLastClipboardContent()?.text ?? '');
@@ -83,21 +89,12 @@ export function Clipboard() {
 	const [clipboardImage, setClipboardImage] = useState<File | null>(() => lastPickedImage);
 	const previewRef = useRef<HTMLCanvasElement>(null);
 	const [renderableSettings, setRenderableSettings] = useState(() => computeRenderableSettings(getLastServerSettings()));
-	const storedBool = (key: string, fallback: boolean) => {
-		const saved = localStorage.getItem(getPrefixedKey(key));
-		return saved !== null ? saved === 'true' : fallback;
-	};
-	/** A switch's starting state: a locked server value, else the stored
-	 * preference, else the server's value. The panel mounts when it opens,
-	 * after the server settings arrived. */
-	const startingBool = (key: string) => {
-		const server = getLastServerSettings()?.[key];
-		if (server?.locked) return !!server.value;
-		return storedBool(key, server ? !!server.value : true);
-	};
+	/** A switch's starting state; the panel mounts when it opens, after the
+	 * server settings arrived. */
+	const startingBool = (key: string, serverKey = key) => resolvedBool(key, getLastServerSettings()?.[serverKey]);
 	const [enableBinaryClipboard, setEnableBinaryClipboard] = useState(() => startingBool("enable_binary_clipboard"));
-	const [clipboardUp, setClipboardUp] = useState(() => storedBool("clipboard_in_enabled", true));
-	const [clipboardDown, setClipboardDown] = useState(() => storedBool("clipboard_out_enabled", true));
+	const [clipboardUp, setClipboardUp] = useState(() => startingBool("clipboard_in_enabled", "clipboard_send"));
+	const [clipboardDown, setClipboardDown] = useState(() => startingBool("clipboard_out_enabled", "clipboard_receive"));
 	const [clipboardSeamless, setClipboardSeamless] = useState(() => startingBool("clipboard_seamless"));
 
 	/** One clipboard switch: optimistic, stored, then posted like any setting. */
@@ -129,17 +126,13 @@ export function Clipboard() {
 		if (message.type === 'serverSettings') {
 			const payload = serverSettingsOf(message.payload);
 			setRenderableSettings(computeRenderableSettings(payload));
-			const s = payload?.enable_binary_clipboard;
-			if (s) {
-				const saved = localStorage.getItem(getPrefixedKey('enable_binary_clipboard'));
-				const final = s.locked ? s.value : (saved !== null ? saved === 'true' : s.value);
-				setEnableBinaryClipboard(final === true);
-			}
-			const seamless = payload?.clipboard_seamless;
-			if (seamless) {
-				setClipboardSeamless(seamless.locked ? seamless.value === true
-					: storedBool('clipboard_seamless', seamless.value === true));
-			}
+			const follow = (key: string, server: ServerSetting | undefined, set: (v: boolean) => void) => {
+				if (server) set(resolvedBool(key, server));
+			};
+			follow('enable_binary_clipboard', payload?.enable_binary_clipboard, setEnableBinaryClipboard);
+			follow('clipboard_seamless', payload?.clipboard_seamless, setClipboardSeamless);
+			follow('clipboard_in_enabled', payload?.clipboard_send, setClipboardUp);
+			follow('clipboard_out_enabled', payload?.clipboard_receive, setClipboardDown);
 		}
 	}), []);
 

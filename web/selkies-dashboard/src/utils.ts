@@ -242,9 +242,9 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.cpuEncodeThreading = isSettingRenderable(s.cpu_encode_threading);
   r.uiScaling = isSettingRenderable(s.scaling_dpi);
   r.binaryClipboard = isSettingRenderable(s.enable_binary_clipboard) && shown('clipboard_enabled');
-  // A direction the server refuses is not offered rather than offered dead.
-  r.clipboardUp = shown('clipboard_in_enabled');
-  r.clipboardDown = shown('clipboard_out_enabled');
+  // A direction the server refuses is not offered rather than offered dead, nor one whose default is locked.
+  r.clipboardUp = shown('clipboard_in_enabled') && isSettingRenderable(s.clipboard_send);
+  r.clipboardDown = shown('clipboard_out_enabled') && isSettingRenderable(s.clipboard_receive);
   r.clipboardSeamless = isSettingRenderable(s.clipboard_seamless) && shown('clipboard_enabled');
   r.keyboardShortcuts = isSettingRenderable(s.keyboard_shortcuts);
   r.useBrowserCursors = isSettingRenderable(s.use_browser_cursors);
