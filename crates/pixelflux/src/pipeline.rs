@@ -2039,6 +2039,13 @@ impl X11Pipeline {
         }
     }
 
+    /// Whether the session streams video with its chroma subsampled, which a still screen's
+    /// exact pixels (`still`) are laid over.
+    pub fn subsamples(&self) -> bool {
+        self.settings.codec.is_video()
+            && !encoders::session_fullcolor(self.hw.as_ref(), &self.settings)
+    }
+
     /// The codec the pipeline actually emits, after any demotion.
     pub fn codec(&self) -> Codec {
         self.settings.codec

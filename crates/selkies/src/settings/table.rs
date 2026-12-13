@@ -1686,6 +1686,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "video_lossless_still",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Send the exact pixels of a still screen beside a video stream whose chroma is subsampled (not full color), which the page lays over the video until that part of the screen changes: once the screen holds still for 300 ms, at most every 500 ms, lossless PNG tiles of what changed since, the whole screen first, a refresh past 4 MiB left to the video. Captures that hold their frames on the host and are told every change send them: Wayland's readback and shared-memory frames and an X server that shares its framebuffer (the images' Xvfb); a zero-copy session and an X server read through XShm and XDamage do not.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "second_screen",
         kind: Kind::Bool,
         default: "True",
@@ -3343,6 +3357,10 @@ impl Settings {
 
     pub fn video_paintover_burst_frames(&self) -> (Num, Num) {
         self.range_value("video_paintover_burst_frames")
+    }
+
+    pub fn video_lossless_still(&self) -> BoolSetting {
+        self.bool_setting("video_lossless_still")
     }
 
     pub fn second_screen(&self) -> BoolSetting {

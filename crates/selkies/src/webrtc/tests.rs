@@ -797,6 +797,7 @@ struct FakePipelineHost;
 
 impl PipelineHost for FakePipelineHost {
     fn video_frame(&self, _display_id: &str, _frame: Arc<selkies_rtc::rtp::EncodedFrame>) {}
+    fn still(&self, _display_id: &str, _updates: &[pixelflux::sink::StillUpdate]) {}
     fn audio_sample(&self, _stereo: bool, _sample: crate::webrtc::peer::AudioSample) {}
     fn encoder_demoted(&self, _display_id: &str, _encoder: &str) {}
     fn stream_info(&self, _display_id: &str, _info: serde_json::Map<String, Json>) {}
@@ -1234,6 +1235,45 @@ async fn grace_a_secondarys_stop_is_immediate() {
 }
 
 // A declined video track.
+
+#[tokio::test]
+async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it_drains() {
+    use crate::ws::protocol::still_message;
+    use pixelflux::sink::StillUpdate;
+    let tile = StillUpdate::Tile {
+        stamp: 2,
+        width: 64,
+        height: 32,
+        rect: [0, 0, 16, 16],
+        png: vec![1],
+    };
+    let clear = StillUpdate::Clear {
+        stamp: 3,
+        width: 64,
+        height: 32,
+        rects: vec![[0, 0, 16, 16]],
+    };
+    let (channel, mut rx) = ChannelTx::recording();
+    channel.send_still(&clear, still_message(&clear));
+    assert!(
+        rx.try_recv().is_err(),
+        "a page that did not ask is sent none"
+    );
+    channel.start_still();
+    channel.send_still(&tile, still_message(&tile));
+    channel.send_still(&clear, still_message(&clear));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ChannelOut::Binary(still_message(&clear)),
+        "the clear goes at once"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ChannelOut::Binary(still_message(&tile)),
+        "the tile once the channel drained"
+    );
+}
 
 #[tokio::test]
 async fn video_declined_is_said_once_the_channel_is_open() {

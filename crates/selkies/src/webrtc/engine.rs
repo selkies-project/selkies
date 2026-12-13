@@ -49,6 +49,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
+use pixelflux::sink::StillUpdate;
 use selkies_rtc::dtls::Certificate;
 use selkies_rtc::ice::{IceMuxes, IceTopology, open_muxes};
 use selkies_rtc::rtp::receiver::ReceivedFrame;
@@ -595,6 +596,27 @@ impl RtcEngine {
         if let Some(bridge) = bridge {
             let keyframe = frame.keyframe;
             bridge.set_data(frame, keyframe);
+        }
+    }
+
+    /// A display's still screen updates, toward every page of the display whose input channel
+    /// takes them (`ChannelTx::send_still`).
+    pub fn consume_still(&self, display_id: &str, updates: &[StillUpdate]) {
+        let channels: Vec<ChannelTx> = self
+            .peers
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.display_id == display_id && p.state == PeerState::Connected)
+            .filter_map(|(_, p)| p.channel.clone().filter(ChannelTx::is_open))
+            .collect();
+        if channels.is_empty() {
+            return;
+        }
+        for update in updates {
+            let message = crate::ws::protocol::still_message(update);
+            for channel in &channels {
+                channel.send_still(update, message.clone());
+            }
         }
     }
 
@@ -1527,6 +1549,12 @@ impl RtcEngine {
             if let Some(channel) = channel {
                 channel.set_gz();
                 channel.send_text("_gz,1");
+            }
+            return;
+        }
+        if msg == "_still,1" {
+            if let Some(channel) = channel {
+                channel.start_still();
             }
             return;
         }

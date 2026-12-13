@@ -11,12 +11,13 @@
 //! Text frames carry the control verbs. Binary frames are typed by their first byte:
 //! `0x01` Opus audio in pcmflux's native framing, `0x03` JPEG and `0x04` video stripes as
 //! pixelflux emits them (header and all), `0x02` a client's microphone Opus packet, `0x06` a
-//! webcam frame for the virtual camera, `0x05` gzip-wrapped control text, and `0x07` padding
-//! toward a page that sent `_pad,1`, which drops it unread (`PathProbe`). A client that
-//! sends `_gz,1` can inflate gzip: control text at or above `WS_GZIP_MIN_BYTES` then goes out
-//! as `0x05` frames, small latency-critical messages stay raw, and the server echoes the verb
-//! so the client gzips its own large sends, which the handler inflates back into text before
-//! dispatch, bounded by the per-message ceiling.
+//! webcam frame for the virtual camera, `0x05` gzip-wrapped control text, `0x07` padding
+//! toward a page that sent `_pad,1`, which drops it unread (`PathProbe`), and `0x08` the still
+//! screen's exact pixels toward a page that sent `_still,1` (`still_message`, which the WebRTC
+//! input channel carries too). A client that sends `_gz,1` can inflate gzip: control text at
+//! or above `WS_GZIP_MIN_BYTES` then goes out as `0x05` frames, small latency-critical messages
+//! stay raw, and the server echoes the verb so the client gzips its own large sends, which the
+//! handler inflates back into text before dispatch, bounded by the per-message ceiling.
 
 use std::io::Read;
 
@@ -24,6 +25,7 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use pixelflux::sink::StillUpdate;
 use serde_json::Value as Json;
 
 use crate::settings::WS_MAX_MESSAGE_BYTES;
@@ -36,6 +38,7 @@ pub const OPCODE_VIDEO: u8 = 0x04;
 pub const OPCODE_GZIP: u8 = 0x05;
 pub const OPCODE_WEBCAM: u8 = 0x06;
 pub const OPCODE_PADDING: u8 = 0x07;
+pub const OPCODE_STILL: u8 = 0x08;
 
 /// Bytes of a `0x06` webcam frame ahead of its payload: opcode, codec, flags.
 pub const WEBCAM_HEADER_LEN: usize = 3;
@@ -53,6 +56,53 @@ pub const WS_BULK_BACKLOG_BYTES: usize = 16 * 1024;
 pub const WS_BULK_BACKLOG_POLL_S: f64 = 0.002;
 /// How long a bulk sender waits for this host's own queue to drain before writing anyway.
 pub const BULK_DRAIN_TIMEOUT_S: f64 = 15.0;
+
+/// A still screen's update as both transports carry it (`pixelflux::still`): `0x08`, the kind
+/// (0 a tile, 1 a clear, 2 a reset), the `u32` frame it is stamped with, the frame's `u16` width
+/// and height, then a tile's `u16` x, y, width, and height and its PNG, or a clear's rectangles
+/// as as many such quadruples; big-endian, as the video header is.
+pub fn still_message(update: &StillUpdate) -> Bytes {
+    let (kind, stamp, width, height) = match update {
+        StillUpdate::Tile {
+            stamp,
+            width,
+            height,
+            ..
+        } => (0u8, stamp, width, height),
+        StillUpdate::Clear {
+            stamp,
+            width,
+            height,
+            ..
+        } => (1, stamp, width, height),
+        StillUpdate::Reset {
+            stamp,
+            width,
+            height,
+        } => (2, stamp, width, height),
+    };
+    let mut out = Vec::with_capacity(match update {
+        StillUpdate::Tile { png, .. } => png.len() + 18,
+        StillUpdate::Clear { rects, .. } => rects.len() * 8 + 10,
+        StillUpdate::Reset { .. } => 10,
+    });
+    out.extend_from_slice(&[OPCODE_STILL, kind]);
+    out.extend_from_slice(&stamp.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    let rects = match update {
+        StillUpdate::Tile { rect, .. } => std::slice::from_ref(rect),
+        StillUpdate::Clear { rects, .. } => rects.as_slice(),
+        StillUpdate::Reset { .. } => &[],
+    };
+    for v in rects.iter().flatten() {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    if let StillUpdate::Tile { png, .. } = update {
+        out.extend_from_slice(png);
+    }
+    Bytes::from(out)
+}
 
 /// A frame rate as a log line states it: to a hundredth, without trailing zeros, so
 /// 60000/1001 reads 59.94 and 60 reads 60.
@@ -429,6 +479,41 @@ mod tests {
             ClientSettings::parse(r#"{"video_crf": "abc"}"#),
             Err(SettingsParseError::Value(_))
         ));
+    }
+
+    #[test]
+    fn still_messages_carry_their_stamp_frame_and_rectangles() {
+        let tile = still_message(&StillUpdate::Tile {
+            stamp: 0x0102_0304,
+            width: 1920,
+            height: 1080,
+            rect: [16, 32, 64, 48],
+            png: vec![0x89, b'P'],
+        });
+        assert_eq!(
+            &tile[..],
+            &[
+                8, 0, 1, 2, 3, 4, 7, 128, 4, 56, 0, 16, 0, 32, 0, 64, 0, 48, 0x89, b'P'
+            ]
+        );
+        let clear = still_message(&StillUpdate::Clear {
+            stamp: 9,
+            width: 2,
+            height: 3,
+            rects: vec![[1, 2, 3, 4], [5, 6, 7, 8]],
+        });
+        assert_eq!(
+            &clear[..],
+            &[
+                8, 1, 0, 0, 0, 9, 0, 2, 0, 3, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8
+            ]
+        );
+        let reset = still_message(&StillUpdate::Reset {
+            stamp: 1,
+            width: 0,
+            height: 0,
+        });
+        assert_eq!(&reset[..], &[8, 2, 0, 0, 0, 1, 0, 0, 0, 0]);
     }
 
     #[test]

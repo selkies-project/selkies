@@ -35,7 +35,7 @@ use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use pixelflux::CaptureSettings;
 use pixelflux::encoders::Codec;
-use pixelflux::sink::{CursorImage, CursorSink};
+use pixelflux::sink::{CursorImage, CursorSink, StillUpdate};
 use serde_json::{Map, Value as Json, json};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
@@ -69,6 +69,7 @@ use crate::ws::link::{
 };
 use crate::ws::protocol::{
     BULK_DRAIN_TIMEOUT_S, ClientSettings, WS_BULK_BACKLOG_BYTES, WS_BULK_BACKLOG_POLL_S, fps_label,
+    still_message,
 };
 use crate::ws::relay::{
     RelayHost, RelayItem, RunEvent, VIDEO_RELAY_BUDGET_MIN_BYTES, VIDEO_RELAY_BUDGET_SECONDS,
@@ -3417,6 +3418,10 @@ impl WsService {
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             };
+            if !batch.still.is_empty() {
+                self.still_out(&display_id, &batch.still);
+                continue;
+            }
             self.reg.lock().framed.insert(display_id.clone());
             for frame in &batch.frames {
                 if frame.data.is_empty() {
@@ -3469,20 +3474,7 @@ impl WsService {
             budget = VIDEO_RELAY_BUDGET_MIN_BYTES
                 .max((kbps as f64 * 125.0 * VIDEO_RELAY_BUDGET_SECONDS) as usize);
             let owner = reg.owners.get(display_id).copied();
-            let mut keep: Vec<ClientId> = if display_id == PRIMARY_DISPLAY {
-                let secondary = reg.secondary_owners();
-                reg.clients
-                    .keys()
-                    .copied()
-                    .filter(|c| !secondary.contains(c) && !reg.video_paused.contains(c))
-                    .collect()
-            } else {
-                owner
-                    .into_iter()
-                    .filter(|o| reg.clients.contains_key(o))
-                    .collect()
-            };
-            keep.sort_unstable();
+            let keep = reg.streams_to(display_id);
             for id in &keep {
                 if Some(*id) == owner && !open {
                     gated_relay = group.get(id).cloned();
@@ -3543,6 +3535,62 @@ impl WsService {
         }
         if need_sync {
             self.schedule_idr(display_id, KeyFrameCause::Relay);
+        }
+    }
+
+    /// Hand a display's still screen updates to each page it streams to that lays them over its
+    /// video (`_still,1`): a clear or a reset at once, ahead of the frame it is stamped with, a
+    /// reset dropping the tiles still queued; a tile to the page's queue, which waits for the
+    /// page to take the one before (`run_still_tiles`).
+    fn still_out(&self, display_id: &str, updates: &[StillUpdate]) {
+        let clients: Vec<Arc<Client>> = {
+            let reg = self.reg.lock();
+            reg.streams_to(display_id)
+                .iter()
+                .filter_map(|id| reg.clients.get(id))
+                .filter(|c| c.still())
+                .cloned()
+                .collect()
+        };
+        if clients.is_empty() {
+            return;
+        }
+        for update in updates {
+            let message = still_message(update);
+            for client in &clients {
+                match update {
+                    StillUpdate::Tile { .. } => client.still_tiles.push(Some(message.clone())),
+                    _ => {
+                        if matches!(update, StillUpdate::Reset { .. }) {
+                            client.still_tiles.push(None);
+                        }
+                        let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write a page's still tiles one at a time, each once the page took the one before (a ping
+    /// written behind it was answered), so a frame waits behind one tile at most; until its
+    /// socket closes.
+    pub(crate) async fn run_still_tiles(self: Arc<Self>, client: Arc<Client>) {
+        while let Some(tile) = client.still_tiles.next(|| !client.closed()).await {
+            if client
+                .send_live(Frame::Binary(tile), "Still tile")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let sent = now();
+            client.ping_behind();
+            while client.uplink.lock().answered < sent
+                && now() - sent < BULK_DRAIN_TIMEOUT_S
+                && !client.closed()
+            {
+                tokio::time::sleep(Duration::from_secs_f64(WS_BULK_BACKLOG_POLL_S)).await;
+            }
         }
     }
 

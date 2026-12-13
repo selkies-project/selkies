@@ -1,0 +1,189 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * Lays the exact pixels of a still screen over a video stream whose chroma is
+ * subsampled. The server sends them once the screen holds still, as lossless
+ * PNG tiles, and says where the picture changed since; the page keeps each
+ * tile on a canvas above the video until a change reaches it, so colored
+ * text and thin lines show as captured while nothing moves, and the video
+ * shows through wherever something did. A page asks for them with `_still,1`
+ * on either transport.
+ *
+ * Each update is a `0x08` message: the kind (0 a tile, 1 a clear, 2 a reset),
+ * the `u32` frame it is stamped with, the frame's `u16` width and height,
+ * then a tile's `u16` x, y, width and height and its PNG, or a clear's
+ * rectangles as as many such quadruples, big-endian. The stamp makes the order
+ * the updates arrive in irrelevant: the page notes for each `BLOCK`-pixel
+ * block the latest clear that reached it, and a tile drawn after a later
+ * clear, or decoded across one, is cleared again where that clear reached. A
+ * reset drops everything and starts the stamps over from its own.
+ *
+ * The canvas sits in the container of whichever sink shows the stream, at that
+ * sink's box, `object-fit` and `image-rendering`, with the stream's size as its
+ * own, so the browser places and scales it as it does the video. It is above
+ * the sink and below the input layer, and takes no pointer events, so the
+ * cursor stays above it. It is hidden while it holds no tile, so a moving
+ * screen composites no empty canvas over the video.
+ * @module
+ */
+
+/** Side of the square blocks the server counts tiles and clears in, in frame pixels. */
+const BLOCK = 16;
+
+/** Bytes ahead of a tile's or a clear's rectangles: opcode, kind, stamp, width, height. */
+const HEADER = 10;
+
+/** What a core does with the still screen's updates. */
+export interface StillOverlay {
+  /** One `0x08` message, as either transport carries it. */
+  receive(data: ArrayBuffer): void;
+  /** Drops everything shown, as when the stream it was laid over ends. */
+  reset(): void;
+}
+
+/**
+ * Creates the overlay over whichever of `sinks` is shown first: the elements a
+ * core may present the stream on, topmost first.
+ * @param sinks The sinks, read again at every placement.
+ * @returns The overlay.
+ */
+export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[]): StillOverlay {
+  const canvas = document.createElement('canvas');
+  canvas.id = 'stillOverlay';
+  canvas.width = 0;
+  canvas.height = 0;
+  canvas.style.display = 'none';
+  const ctx = canvas.getContext('2d');
+  let cols = 0;
+  let clearedAt = new Uint32Array(0);
+  /** Which blocks hold a tile's pixels, and how many. */
+  let held = new Uint8Array(0);
+  let heldCount = 0;
+  /** Bumped by every resize, so a tile decoded across one is dropped. */
+  let generation = 0;
+  let container: HTMLElement | null = null;
+
+  /** Puts the canvas at the shown sink's box, or hides it where no sink is shown. */
+  const place = (): void => {
+    const sink = sinks().find((el): el is HTMLElement =>
+      el !== null && el.isConnected && getComputedStyle(el).display !== 'none') ?? null;
+    const parent = sink?.parentElement ?? null;
+    if (!sink || !parent || canvas.width === 0) {
+      if (canvas.style.display !== 'none') canvas.style.display = 'none';
+      return;
+    }
+    if (canvas.parentElement !== parent) parent.appendChild(canvas);
+    if (container !== parent) {
+      container = parent;
+      resizes.disconnect();
+      resizes.observe(parent);
+      mutations.disconnect();
+      mutations.observe(parent, { attributes: true, attributeFilter: ['style', 'class'], subtree: true, childList: true });
+    }
+    const box = sink.getBoundingClientRect();
+    const frame = parent.getBoundingClientRect();
+    const style = getComputedStyle(sink);
+    const css = [
+      'position:absolute', `display:${heldCount > 0 ? 'block' : 'none'}`, 'margin:0', 'padding:0', 'border:0',
+      'max-width:none', 'max-height:none', 'pointer-events:none', 'z-index:2',
+      `left:${box.left - frame.left - parent.clientLeft}px`, `top:${box.top - frame.top - parent.clientTop}px`,
+      `width:${box.width}px`, `height:${box.height}px`,
+      `object-fit:${style.objectFit}`, `image-rendering:${style.imageRendering}`,
+    ].join(';');
+    if (canvas.style.cssText !== css) canvas.style.cssText = css;
+  };
+  const resizes = new ResizeObserver(place);
+  const mutations = new MutationObserver((records: MutationRecord[]): void => {
+    if (records.some((r: MutationRecord): boolean => r.target !== canvas)) place();
+  });
+
+  /** Sizes the canvas for a `width` x `height` frame, empty, every block cleared at `stamp`. */
+  const resize = (width: number, height: number, stamp: number): void => {
+    generation++;
+    canvas.width = width;
+    canvas.height = height;
+    ctx?.clearRect(0, 0, width, height);
+    cols = Math.ceil(width / BLOCK);
+    clearedAt = new Uint32Array(cols * Math.ceil(height / BLOCK)).fill(stamp);
+    held = new Uint8Array(clearedAt.length);
+    heldCount = 0;
+    place();
+  };
+
+  /** Marks block `i` as holding a tile's pixels or not, showing or hiding the canvas as that changes. */
+  const hold = (i: number, on: boolean): void => {
+    if (held[i] === (on ? 1 : 0)) return;
+    held[i] = on ? 1 : 0;
+    heldCount += on ? 1 : -1;
+    if (heldCount === (on ? 1 : 0)) place();
+  };
+
+  /** The indices of the blocks a rectangle reaches. */
+  const blocks = (x: number, y: number, w: number, h: number): number[] => {
+    const out: number[] = [];
+    for (let by = Math.floor(y / BLOCK); by < Math.ceil((y + h) / BLOCK); by++) {
+      for (let bx = Math.floor(x / BLOCK); bx < Math.min(cols, Math.ceil((x + w) / BLOCK)); bx++) {
+        const i = by * cols + bx;
+        if (i < clearedAt.length) out.push(i);
+      }
+    }
+    return out;
+  };
+
+  /** Marks the blocks of a tile drawn, clearing again those a clear later than its `stamp` reached. */
+  const settle = (x: number, y: number, w: number, h: number, stamp: number): void => {
+    for (const i of blocks(x, y, w, h)) {
+      if (clearedAt[i] > stamp) ctx?.clearRect((i % cols) * BLOCK, Math.floor(i / cols) * BLOCK, BLOCK, BLOCK);
+      else hold(i, true);
+    }
+  };
+
+  /** Draws a tile's PNG, `png` its bytes, once decoded, unless a resize came between. */
+  const draw = (x: number, y: number, w: number, h: number, stamp: number, png: Uint8Array<ArrayBuffer>): void => {
+    if (blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) return;
+    const gen = generation;
+    createImageBitmap(new Blob([png], { type: 'image/png' })).then((bitmap: ImageBitmap): void => {
+      if (gen === generation) {
+        ctx?.drawImage(bitmap, x, y);
+        settle(x, y, w, h, stamp);
+      }
+      bitmap.close();
+    }).catch((): void => { /* an undecodable tile leaves the video showing */ });
+  };
+
+  return {
+    receive(data: ArrayBuffer): void {
+      if (data.byteLength < HEADER) return;
+      const v = new DataView(data);
+      const kind = v.getUint8(1);
+      const stamp = v.getUint32(2);
+      const width = v.getUint16(6);
+      const height = v.getUint16(8);
+      if (kind === 2) {
+        resize(width, height, stamp);
+        return;
+      }
+      if (width !== canvas.width || height !== canvas.height) resize(width, height, 0);
+      if (kind === 0 && data.byteLength > HEADER + 8) {
+        const [x, y, w, h] = [0, 2, 4, 6].map((o: number): number => v.getUint16(HEADER + o));
+        draw(x, y, w, h, stamp, new Uint8Array(data, HEADER + 8));
+        return;
+      }
+      for (let o = HEADER; kind === 1 && o + 8 <= data.byteLength; o += 8) {
+        const [x, y, w, h] = [0, 2, 4, 6].map((d: number): number => v.getUint16(o + d));
+        ctx?.clearRect(x, y, w, h);
+        for (const i of blocks(x, y, w, h)) {
+          clearedAt[i] = Math.max(clearedAt[i], stamp);
+          hold(i, false);
+        }
+      }
+    },
+    reset(): void {
+      resize(0, 0, 0);
+    },
+  };
+}

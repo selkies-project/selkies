@@ -607,6 +607,13 @@ impl Connection {
             self.client.set_pad();
             return Flow::Continue(());
         }
+        if message == "_still,1" {
+            // The page lays `0x08` still tiles over its video.
+            if self.client.set_still() {
+                tokio::spawn(self.service.clone().run_still_tiles(self.client.clone()));
+            }
+            return Flow::Continue(());
+        }
         if let Some(n) = message.strip_prefix("_sent,") {
             if let Ok(n) = n.parse::<u64>() {
                 say(&self.client, &format!("_sent,{n}")).await;

@@ -33,6 +33,7 @@
 //! | [`recording_sink`] | Unix-socket H.264 fan-out for external recording |
 //! | [`recorder`] | Built-in MP4 recorder (fMP4 muxer + API/env/REST control surfaces) |
 //! | [`sink`] | What a capture hands its consumer, and the traits a consumer implements to receive it |
+//! | [`still`] | Lossless tiles of a still screen beside a 4:2:0 stream, and where they went stale |
 //! | `python` | The Python bridge, with the `python` feature: the classes and functions `import pixelflux` sees |
 //! | [`computer_use`] | AI-agent desktop control (screenshots, input injection, the recorder's commands) |
 //! | [`nvgpufilter`] | Multi-GPU NVENC device filtering via ioctl |
@@ -166,6 +167,8 @@ pub mod report;
 pub mod screen_change;
 /// What a capture hands its consumer, and the traits a consumer implements to receive it.
 pub mod sink;
+/// The exact pixels of a still screen, laid over a 4:2:0 video stream.
+pub mod still;
 /// Kernel uinput devices, the first rung of host-capture input injection.
 pub mod uinput;
 /// Headless Wayland compositor and cursor rendering.
@@ -557,6 +560,13 @@ pub struct CaptureSettings {
     /// screen's constant-rate cleanup may run at (`pipeline::cleanup_rate`); 0 where none was
     /// said, which keeps the cleanup to the session's rate. Live, through `update_link_rate`.
     pub video_link_kbps: i32,
+    /// Whether a video session whose chroma is subsampled hands its consumer the exact pixels of
+    /// a still screen as well (`FrameSink::still`, the `still` module). Only a capture holding
+    /// its frames on the host and told every change its source made sends them: Wayland's
+    /// readback and shared-memory frames and the X11 shared framebuffer's; a zero-copy session
+    /// holds no copy to read, and XDamage misses directly rendered GL, which would leave a tile
+    /// standing over a change.
+    pub still_lossless: bool,
     /// Seconds between scheduled recovery keyframes; `<= 0` keeps the GOP infinite
     /// (IDRs only on demand: client join / reset, recorder connect).
     pub keyframe_interval_s: f64,
@@ -675,6 +685,7 @@ impl Default for CaptureSettings {
             video_bitrate_kbps: 4000,
             video_vbv_multiplier: 0.0,
             video_link_kbps: 0,
+            still_lossless: false,
             keyframe_interval_s: 0.0,
             video_min_qp: 0,
             video_max_qp: 0,
@@ -1588,7 +1599,7 @@ struct WlEncodeConfig {
     /// Weak, so the calloop's teardown owns the sink's lifetime: a strong handle held here
     /// could outlive the capture and unlink a successor's freshly bound socket path.
     recording_sink: Option<std::sync::Weak<crate::recording_sink::RecordingSink>>,
-    deliver_tx: std::sync::mpsc::SyncSender<Vec<EncodedStripe>>,
+    deliver_tx: std::sync::mpsc::SyncSender<Delivery>,
     controls: Arc<WlEncodeControls>,
     stats: Arc<WlEncodeStats>,
     report: Arc<report::StreamReport>,
@@ -1769,6 +1780,7 @@ fn wayland_encode_loop<B: WlPayload>(
     let height = settings.height;
     let mut stripes: Vec<StripeState> = Vec::with_capacity(MAX_STRIPE_CAPACITY);
     let mut hw_state = StripeState::default();
+    let mut still = crate::still::StillRefresh::default();
     // Mid-stream recovery state for the hardware session.
     let mut hw_error_streak: u32 = 0;
     let mut hw_rebuilt = false;
@@ -1846,6 +1858,35 @@ fn wayland_encode_loop<B: WlPayload>(
             || recording_sink
                 .as_ref()
                 .is_some_and(|s| s.should_force_idr());
+
+        if settings.still_lossless {
+            // A zero-copy session holds no copy of the frame to read (`still_lossless`).
+            let live = zero_copy.is_none()
+                && settings.codec.is_video()
+                && !encoders::session_fullcolor(video_encoder.as_ref(), &settings);
+            let changed = (!f.is_animated).then_some(&f.damage[..]);
+            let at = Instant::now();
+            let stride = (width.max(0) as usize) * 4;
+            let mut refresh = |data: Option<&[u8]>| {
+                let pixels = data.map(|data| crate::still::StillPixels {
+                    data,
+                    stride,
+                    rgba: cfg.use_gpu,
+                });
+                still.frame(width, height, changed, pixels, requested_idr, at)
+            };
+            let updates = match (live, f.shm.as_ref(), f.buf.rows()) {
+                (true, Some(shm), _) => {
+                    encode_shm_rows(shm, width, height, |rows, _| Ok(refresh(Some(rows))))
+                        .unwrap_or_else(|_| refresh(None))
+                }
+                (true, None, Some(rows)) => refresh(Some(rows)),
+                _ => refresh(None),
+            };
+            if !updates.is_empty() {
+                let _ = cfg.deliver_tx.send(Delivery::Still(updates));
+            }
+        }
 
         let mut out: Vec<EncodedStripe> = Vec::new();
         let mut given_up = false;
@@ -2121,7 +2162,7 @@ fn wayland_encode_loop<B: WlPayload>(
                 socket.write_frame(&out, settings.width, settings.height);
             }
             crate::recorder::wayland_tap(cfg.display_id, &out);
-            let _ = cfg.deliver_tx.send(out);
+            let _ = cfg.deliver_tx.send(Delivery::Frame(out));
         }
         if given_up {
             break;
@@ -3847,7 +3888,7 @@ fn start_capture_on_display(
     };
 
     {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Delivery>(1);
         let discard = Arc::new(AtomicBool::new(false));
         let thread_discard = discard.clone();
         let predecessor = prior_deliver_join;
@@ -3865,14 +3906,19 @@ fn start_capture_on_display(
             match cb {
                 Some(cb) => {
                     crate::boost_thread_priority(-10);
-                    while let Ok(stripes) = rx.recv() {
+                    while let Ok(delivery) = rx.recv() {
                         if thread_discard.load(Ordering::Relaxed)
                             || SHUTDOWN.load(Ordering::Relaxed)
                         {
                             continue;
                         }
-                        stream_report.tally(&stripes);
-                        cb.frames(stripes);
+                        match delivery {
+                            Delivery::Frame(stripes) => {
+                                stream_report.tally(&stripes);
+                                cb.frames(stripes);
+                            }
+                            Delivery::Still(updates) => cb.still(updates),
+                        }
                     }
                 }
                 None => while rx.recv().is_ok() {},
@@ -9671,6 +9717,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::encoders::software::{EncodedStripe, FrameTiming};
+use crate::sink::Delivery;
 
 /// Process-wide Wayland backend: input and capture share ONE compositor (constructed lazily).
 static WAYLAND_BACKEND: OnceLock<Mutex<Option<Arc<Compositor>>>> = OnceLock::new();
@@ -11189,24 +11236,33 @@ impl ScreenCapture {
         // do) so encode(N+1) never serializes behind deliver(N). Bounded at one
         // in-flight frame: a slower consumer backpressures the encoder by exactly
         // one frame instead of growing a queue, and no frame is ever dropped.
-        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
+        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Delivery>(1);
         let deliver_handle = thread::spawn(move || {
             crate::boost_thread_priority(-10);
-            while let Ok(frame) = deliver_rx.recv() {
+            while let Ok(delivery) = deliver_rx.recv() {
                 if SHUTDOWN.load(Ordering::Relaxed) {
                     continue;
                 }
-                cb.frames(frame);
+                match delivery {
+                    Delivery::Frame(frame) => cb.frames(frame),
+                    Delivery::Still(updates) => cb.still(updates),
+                }
             }
         });
         let deliver_thread_id = deliver_handle.thread().id();
 
+        if rs.still_lossless {
+            let still_tx = deliver_tx.clone();
+            *controls.still_sink.lock().unwrap() = Some(Box::new(move |updates| {
+                let _ = still_tx.send(Delivery::Still(updates));
+            }));
+        }
         let report = controls.report.clone();
         let on_frame = move |frame: Vec<EncodedStripe>| {
             report.tally(&frame);
             // Blocks only when the single slot is still occupied (consumer more
             // than one frame behind); a dropped receiver (stop) discards.
-            let _ = deliver_tx.send(frame);
+            let _ = deliver_tx.send(Delivery::Frame(frame));
         };
 
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
@@ -12082,9 +12138,9 @@ mod target_bind_fallback_tests {
         settings: CaptureSettings,
     ) -> (
         wayland::frontend::WlCapture,
-        std::sync::mpsc::Receiver<Vec<EncodedStripe>>,
+        std::sync::mpsc::Receiver<Delivery>,
     ) {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Delivery>(4);
         let pool = Arc::new(WlFramePool::of(vec![target(), target()]));
         let drain = pool.clone();
         let encode_join = thread::spawn(move || {
@@ -12205,9 +12261,9 @@ mod target_bind_fallback_tests {
             is_animated: false,
             captured_ns: 0,
         });
-        let stripes = rx
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the readback encoder delivers the frame");
+        let Ok(Delivery::Frame(stripes)) = rx.recv_timeout(Duration::from_secs(20)) else {
+            panic!("the readback encoder delivers the frame");
+        };
         assert!(!stripes.is_empty());
         assert!(stripes.iter().all(|s| s.codec == Codec::H264));
         assert!(stripes.iter().any(|s| !s.as_bytes().is_empty()));

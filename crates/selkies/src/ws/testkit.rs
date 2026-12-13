@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use pixelflux::encoders::Codec;
-use pixelflux::sink::{CursorSink, Frame as PxFrame, FrameTiming, Reference};
+use pixelflux::sink::{CursorSink, Frame as PxFrame, FrameTiming, Reference, StillUpdate};
 use pixelflux::{CaptureSettings, StreamInfo, StreamStats};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::broadcast;
@@ -118,6 +118,17 @@ impl FakeCapture {
         if let Some(tx) = self.tx.lock().as_ref() {
             let _ = tx.send(Arc::new(FrameBatch {
                 frames: vec![frame],
+                still: Vec::new(),
+            }));
+        }
+    }
+
+    /// Still screen updates through the capture's channel, as a batch of their own.
+    pub fn deliver_still(&self, still: Vec<StillUpdate>) {
+        if let Some(tx) = self.tx.lock().as_ref() {
+            let _ = tx.send(Arc::new(FrameBatch {
+                frames: Vec::new(),
+                still,
             }));
         }
     }

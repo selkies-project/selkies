@@ -204,6 +204,8 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
             .and_then(|v| v.extract::<f64>().ok())
             .unwrap_or(0.0),
         video_link_kbps: 0,
+        // The Python callback takes encoded frames alone.
+        still_lossless: false,
         keyframe_interval_s: settings
             .getattr("keyframe_interval_s")
             .ok()

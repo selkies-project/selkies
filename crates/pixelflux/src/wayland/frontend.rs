@@ -224,8 +224,7 @@ pub struct WlCapture {
     /// The frame count of the last publish that encodes the retained host frame.
     pub host_retained_use: u64,
     pub recording_sink: Option<Arc<crate::recording_sink::RecordingSink>>,
-    pub deliver_tx:
-        Option<std::sync::mpsc::SyncSender<Vec<crate::encoders::software::EncodedStripe>>>,
+    pub deliver_tx: Option<std::sync::mpsc::SyncSender<crate::sink::Delivery>>,
     pub deliver_join: Option<std::thread::JoinHandle<()>>,
     /// Raised at teardown so the deliver thread stops calling the sink and
     /// only drains: its exit is then bounded by the one in-flight call.

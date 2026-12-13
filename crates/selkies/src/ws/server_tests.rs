@@ -17,7 +17,7 @@ use crate::core::PRIMARY_DISPLAY;
 use crate::ws::client::testing::FakeSocket;
 use crate::ws::clock_tests::{advance, reset_clock};
 use crate::ws::host::{CaptureHandle, KeyFrameCause, TokenEntry};
-use crate::ws::protocol::gzip_frame;
+use crate::ws::protocol::{gzip_frame, still_message};
 use crate::ws::relay::RelayHost;
 use crate::ws::testkit::*;
 
@@ -336,6 +336,47 @@ async fn frames_fan_out_as_pixelflux_framed_them_and_acks_measure_the_owner() {
         owner.say(bad).await;
         assert_eq!(link.lock().acknowledged_frame_id, 2, "{bad} is refused");
     }
+}
+
+#[tokio::test]
+async fn still_updates_reach_the_pages_that_lay_them_over_their_video_ahead_of_their_frame() {
+    use pixelflux::sink::StillUpdate;
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say("SETTINGS,{}").await;
+    owner.say("_still,1").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    capture.deliver(1, 1, true);
+    settle().await;
+    let tile = StillUpdate::Tile {
+        stamp: 2,
+        width: 1280,
+        height: 720,
+        rect: [0, 0, 16, 16],
+        png: vec![1, 2, 3],
+    };
+    let clear = StillUpdate::Clear {
+        stamp: 3,
+        width: 1280,
+        height: 720,
+        rects: vec![[0, 0, 16, 16]],
+    };
+    // The tile waits for room on the path; the clear behind it does not.
+    capture.deliver_still(vec![tile.clone(), clear.clone()]);
+    capture.deliver(2, 1, false);
+    settle().await;
+    let sent = owner.binaries();
+    let at = |m: &Bytes| sent.iter().position(|b| b == m);
+    let (tile_at, clear_at) = (at(&still_message(&tile)), at(&still_message(&clear)));
+    let frame_at = sent.iter().position(|b| b[..4] == [0x04, 0x10, 0, 2]);
+    assert!(clear_at.is_some() && tile_at.is_some(), "{sent:?}");
+    assert!(clear_at < tile_at && clear_at < frame_at, "{sent:?}");
+    assert!(
+        viewer.binaries().iter().all(|b| b[0] != 0x08),
+        "a page that did not ask is sent none"
+    );
 }
 
 /// The bytes of the binary messages a page was sent: its count, having got them all.

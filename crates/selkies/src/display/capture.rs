@@ -231,6 +231,7 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     }
 
     cs.use_paint_over_quality = p.use_paint_over_quality;
+    cs.still_lossless = server.video_lossless_still().on;
     cs.paint_over_trigger_frames = 15;
     cs.damage_block_threshold = 10;
     cs.damage_block_duration = 20;

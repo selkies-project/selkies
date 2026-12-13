@@ -446,6 +446,28 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// The clients a display streams to, sorted: for the primary every client but the secondary
+    /// owners and the paused, for a secondary its owner alone.
+    pub fn streams_to(&self, display_id: &str) -> Vec<ClientId> {
+        let mut clients: Vec<ClientId> = if display_id == PRIMARY_DISPLAY {
+            let secondary = self.secondary_owners();
+            self.clients
+                .keys()
+                .copied()
+                .filter(|c| !secondary.contains(c) && !self.video_paused.contains(c))
+                .collect()
+        } else {
+            self.owners
+                .get(display_id)
+                .copied()
+                .into_iter()
+                .filter(|o| self.clients.contains_key(o))
+                .collect()
+        };
+        clients.sort_unstable();
+        clients
+    }
+
     /// The sockets owning a display other than the primary.
     pub fn secondary_owners(&self) -> HashSet<ClientId> {
         self.owners

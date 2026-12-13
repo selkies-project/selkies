@@ -394,8 +394,10 @@ export function takeMultiopus(offer: string, answer: string): string {
  * `onstreamstats`, `onlatencymeasurement`, `onserversettings`,
  * `ondisplaysettings`, `ondisplayconfig`, and `onccrate` receive the payload of the data channel
  * message of the same kind, `onconnection` the server's verdict on this
- * page's connection, true while it is poor, and `onpagevisibility` the
- * server's ask for this page's visibility (`page_visibility`).
+ * page's connection, true while it is poor, `onpagevisibility` the
+ * server's ask for this page's visibility (`page_visibility`), and `onstill`
+ * each of the still screen's updates (lib/still-overlay.ts), which the page
+ * asks for with `_still,1` as the channel opens where it is set.
  */
 export class WebRTCClient {
     signaling!: WebRTCSignaling;
@@ -416,6 +418,7 @@ export class WebRTCClient {
     onconnectionstatechange!: ((...args: [string]) => void) | null;
     ondatachannelopen!: (() => void) | null;
     ondatachannelclose!: (() => void) | null;
+    onstill!: ((data: ArrayBuffer) => void) | null;
     onstreaminfo!: ((info: StreamInfo) => void) | null;
     onlatencymeasurement!: ((...args: [number]) => void) | null;
     onplaystreamrequired!: (() => void) | null;
@@ -506,6 +509,8 @@ export class WebRTCClient {
 
 		
 		this.ondatachannelclose = null;
+
+		this.onstill = null;
 
 		
 		this.onstreaminfo = null;
@@ -981,6 +986,7 @@ export class WebRTCClient {
 			if (typeof CompressionStream !== 'undefined') {
 				channel.send('_gz,1');
 			}
+			if (this.onstill !== null) channel.send('_still,1');
 			if (this.ondatachannelopen !== null)
 				this.ondatachannelopen();
 		};
@@ -1022,6 +1028,10 @@ export class WebRTCClient {
 	_onPeerDataChannelMessage(event: MessageEvent<string | ArrayBuffer>): void {
 		if (event.data instanceof ArrayBuffer) {
 			const head = new Uint8Array(event.data, 0, Math.min(2, event.data.byteLength));
+			if (head[0] === 0x08 && this.onstill !== null) {
+				this.onstill(event.data);
+				return;
+			}
 			if (head[0] === 0x1f && head[1] === 0x8b) {
 				const routed = (async (): Promise<DataChannelMessage | null> => {
 					const text = await new Response(new Blob([event.data]).stream()

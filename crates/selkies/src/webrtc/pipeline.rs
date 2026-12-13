@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
 use pixelflux::CaptureSettings;
-use pixelflux::sink::CursorSink;
+use pixelflux::sink::{CursorSink, StillUpdate};
 use selkies_rtc::rtp::EncodedFrame;
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
@@ -148,6 +148,8 @@ pub trait MediaPipeline: Send + Sync {
 pub trait PipelineHost: Send + Sync + 'static {
     /// A frame of a display, in capture order, on the capture's fan-out task.
     fn video_frame(&self, display_id: &str, frame: Arc<EncodedFrame>);
+    /// A display's still screen updates, ahead of the frame they are stamped with.
+    fn still(&self, display_id: &str, updates: &[StillUpdate]);
     /// An audio frame, the stereo companion's where `stereo`.
     fn audio_sample(&self, stereo: bool, sample: AudioSample);
     /// A display's capture streams `encoder` in place of the one asked for.
@@ -331,6 +333,9 @@ impl PixelPipeline {
                 match rx.recv().await {
                     Ok(batch) => {
                         let Some(host) = host.upgrade() else { return };
+                        if !batch.still.is_empty() {
+                            host.still(&display, &batch.still);
+                        }
                         for frame in &batch.frames {
                             let mapped = encoded_frame(frame, &mut clock.lock());
                             let Some(mapped) = mapped else { continue };
@@ -420,9 +425,10 @@ impl PixelPipeline {
         let display = display.to_string();
         let mut rx = capture.subscribe();
         tokio::spawn(async move {
-            if tokio::time::timeout(FIRST_FRAME_WAIT, rx.recv())
-                .await
-                .is_err()
+            // A batch of still updates alone is no frame.
+            let frame =
+                async { while rx.recv().await.is_ok_and(|batch| batch.frames.is_empty()) {} };
+            if tokio::time::timeout(FIRST_FRAME_WAIT, frame).await.is_err()
                 && capture.is_capturing()
             {
                 warn!(target: "webrtc", "{}", crate::display::capture::no_first_frame(&display, "capture"));

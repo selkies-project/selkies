@@ -12,7 +12,10 @@
 //! a channel that completed the `_gz,1` handshake, on the writer task; smaller ones are not worth
 //! the CPU or the risk to input latency. A message larger than the peer's negotiated
 //! `a=max-message-size` is dropped and logged, which beats the peer hard-closing the channel; one
-//! that finds the channel no longer open is dropped like any not-ready channel's.
+//! that finds the channel no longer open is dropped like any not-ready channel's. A page that sent
+//! `_still,1` is sent the still screen's updates as binary messages (`ws::protocol::still_message`,
+//! which the WebSockets transport carries as they are): a clear or a reset at once, a tile once the
+//! peer acknowledged everything the channel sent before it (`send_still`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,12 +23,19 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use log::{debug, error};
+use pixelflux::sink::StillUpdate;
 use selkies_rtc::sctp::{DATA_CHANNEL_BULK_HIGH_WATER, DataChannel, Message, SendError};
 use serde_json::{Value as Json, json};
 use tokio::sync::mpsc;
 
+use crate::capture::StillTiles;
+
 /// The bytes a message must reach before it is worth compressing.
 pub const GZIP_MIN_BYTES: usize = 512;
+
+/// How long a still tile waits for the peer to acknowledge what the channel sent before it goes
+/// anyway.
+const STILL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One message on its way out.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +59,9 @@ pub struct ChannelTx {
     sink: Sink,
     gz: Arc<AtomicBool>,
     open: Arc<AtomicBool>,
+    /// The page lays the still screen's exact pixels over its video (`_still,1`), and the tiles
+    /// waiting for the channel to drain.
+    still: Arc<(AtomicBool, StillTiles)>,
 }
 
 /// Compress for the wire at gzip's default level.
@@ -92,6 +105,7 @@ impl ChannelTx {
             sink: Sink::Channel(channel),
             gz: Arc::new(AtomicBool::new(false)),
             open,
+            still: Arc::default(),
         }
     }
 
@@ -104,6 +118,7 @@ impl ChannelTx {
                 tx,
                 gz: Arc::new(AtomicBool::new(false)),
                 open: Arc::new(AtomicBool::new(true)),
+                still: Arc::default(),
             },
             rx,
         )
@@ -161,6 +176,59 @@ impl ChannelTx {
             }
         }
         let _ = self.tx.send(ChannelOut::Text(payload));
+    }
+
+    /// Mark the page as laying still tiles over its video (`_still,1`) and start their writer,
+    /// which sends one once the peer acknowledged everything the channel sent before it, so a
+    /// frame shares the path with one tile at most, until the channel closes; once.
+    pub fn start_still(&self) {
+        if self.still.0.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let channel = self.clone();
+        tokio::spawn(async move {
+            while let Some(tile) = channel.still.1.next(|| channel.is_open()).await {
+                channel.settle(STILL_DRAIN_TIMEOUT).await;
+                channel.send_binary(tile);
+            }
+        });
+    }
+
+    /// Wait until the peer acknowledged everything the channel sent, or `timeout` passed.
+    async fn settle(&self, timeout: Duration) {
+        let Sink::Channel(channel) = &self.sink else {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        while channel.buffered_amount().await > 0
+            && self.is_open()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// One still update toward a page laying them over its video, as `message`: a tile to the
+    /// writer `start_still` began, a clear or a reset at once, a reset dropping the tiles queued.
+    pub fn send_still(&self, update: &StillUpdate, message: Bytes) {
+        if !self.still.0.load(Ordering::Relaxed) {
+            return;
+        }
+        match update {
+            StillUpdate::Tile { .. } => self.still.1.push(Some(message)),
+            StillUpdate::Reset { .. } => {
+                self.still.1.push(None);
+                self.send_binary(message);
+            }
+            StillUpdate::Clear { .. } => self.send_binary(message),
+        }
+    }
+
+    fn send_binary(&self, bytes: Bytes) {
+        if self.is_open() {
+            let _ = self.tx.send(ChannelOut::Binary(bytes));
+        }
     }
 
     /// A `system` action, as the page's channel handler reads it.

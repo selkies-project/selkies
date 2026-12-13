@@ -5,10 +5,11 @@
  */
 
 //! What a capture hands its consumer, and the traits a consumer implements to receive it:
-//! the encoded frames of a capture ([`FrameSink`]), the pointer's image as it changes
-//! ([`CursorSink`]), the clipboard a client application copies to ([`ClipboardSink`]), the
-//! selection of an application compositor watched from outside ([`SelectionWatch`]), and the
-//! caret of the text field the compositor's keyboard focus is in ([`TextCaretSink`]).
+//! the encoded frames of a capture and the exact pixels of its still screen ([`FrameSink`]),
+//! the pointer's image as it changes ([`CursorSink`]), the clipboard a client application copies
+//! to ([`ClipboardSink`]), the selection of an application compositor watched from outside
+//! ([`SelectionWatch`]), and the caret of the text field the compositor's keyboard focus is in
+//! ([`TextCaretSink`]).
 //!
 //! Every sink is called on a thread pixelflux owns and never on a capture or compositor
 //! thread: a capture's deliver thread hands frames one batch at a time with one batch in
@@ -20,12 +21,26 @@
 
 pub use crate::encoders::reference::Reference;
 pub use crate::encoders::software::{EncodedStripe as Frame, FrameTiming};
+pub use crate::still::StillUpdate;
 
 /// A consumer of the frames a capture encodes.
 pub trait FrameSink: Send + Sync + 'static {
     /// Every stripe of one encoded frame, in capture order, each sharing the encoder's
     /// buffer.
     fn frames(&self, frames: Vec<Frame>);
+
+    /// The exact pixels of the still screen and where they went stale
+    /// (`CaptureSettings::still_lossless`), handed over before the stripes of the frame they
+    /// are stamped with. A consumer that lays no picture over the video takes none.
+    fn still(&self, updates: Vec<StillUpdate>) {
+        let _ = updates;
+    }
+}
+
+/// What a capture's deliver thread hands its sink, in capture order.
+pub enum Delivery {
+    Frame(Vec<Frame>),
+    Still(Vec<StillUpdate>),
 }
 
 impl<F: Fn(Vec<Frame>) + Send + Sync + 'static> FrameSink for F {

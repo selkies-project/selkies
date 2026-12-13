@@ -35,7 +35,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
-use pixelflux::sink::{CursorImage, CursorSink};
+use pixelflux::sink::{CursorImage, CursorSink, StillUpdate};
 use selkies_rtc::ice::{IceServer, IceTopology};
 use selkies_rtc::rtp::EncodedFrame;
 use selkies_rtc::rtp::clock;
@@ -2032,6 +2032,10 @@ impl EngineHost for WebRtcService {
 impl PipelineHost for WebRtcService {
     fn video_frame(&self, display_id: &str, frame: Arc<EncodedFrame>) {
         self.engine.consume_video(display_id, frame);
+    }
+
+    fn still(&self, display_id: &str, updates: &[StillUpdate]) {
+        self.engine.consume_still(display_id, updates);
     }
 
     fn audio_sample(&self, stereo: bool, sample: AudioSample) {

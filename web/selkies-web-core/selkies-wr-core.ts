@@ -127,6 +127,7 @@ import { isRoleVerdict } from './lib/input.ts';
 import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
+import { createStillOverlay } from './lib/still-overlay.ts';
 import { errorName, messageOf, stringOr } from './lib/narrow.ts';
 import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
@@ -398,6 +399,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	};
 
 	var videoElement: HTMLVideoElement | null = null;
+	/** The still screen's exact pixels over the stream's `<video>` (lib/still-overlay.ts). */
+	const stillOverlay = createStillOverlay(() => [videoElement]);
 	/**
 	 * Set on a fatal server verdict (close 4000/4001): blocks every recovery
 	 * reload, the peer connection's and the resume watchdog's, so a superseded
@@ -3269,6 +3272,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				location.reload();
 			};
 			webrtc = new WebRTCClient(signaling, videoElement, 1);
+			webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
+			webrtc.ondatachannelclose = (): void => stillOverlay.reset();
 			pageVisibilityWanted = false;
 			activeWebrtcClient = webrtc;
 			/** Strict viewers send nothing until collaboration is granted. */

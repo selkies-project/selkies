@@ -9,6 +9,10 @@
 //! `FrameSink` and fan out over a tokio broadcast channel to every relay that subscribed,
 //! each stripe's bytes shared with the encoder's buffer and never copied.
 //!
+//! The exact pixels of a still screen (`pixelflux::still`) ride the same channel, as batches of
+//! their own ahead of the frame whose stamp they carry, so a page is told a part of its picture
+//! went stale no later than it is sent the frame that changed it.
+//!
 //! The channel never blocks the deliver thread: a subscriber that falls behind loses the
 //! oldest frames from its own view of the channel and learns it did (`Lagged`), which is
 //! what a per-client relay uses to resynchronize, so one slow client can never back
@@ -16,19 +20,23 @@
 //! rate, tunables, reference reports) pass straight through to pixelflux, and what the
 //! capture runs on is read from pixelflux's report (`stream_info`) rather than inferred.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use log::debug;
-use pixelflux::sink::{Frame, FrameSink};
+use pixelflux::sink::{Frame, FrameSink, StillUpdate};
 use pixelflux::{CaptureSettings, Error, LiveTunables, ScreenCapture, StreamInfo, StreamStats};
 use tokio::sync::broadcast;
 
 use crate::core::DisplayId;
 
-/// Every stripe of one encoded frame, in capture order, as pixelflux delivered it.
+/// Every stripe of one encoded frame, in capture order, as pixelflux delivered it, or the still
+/// screen's updates handed over ahead of one, in a batch with no frames.
 pub struct FrameBatch {
     pub frames: Vec<Frame>,
+    pub still: Vec<StillUpdate>,
 }
 
 impl FrameBatch {
@@ -79,7 +87,51 @@ impl FrameSink for Fanout {
     fn frames(&self, frames: Vec<Frame>) {
         // No receiver is an ordinary moment (a capture outliving its last client); the
         // batch is dropped with it.
-        let _ = self.tx.send(Arc::new(FrameBatch { frames }));
+        let _ = self.tx.send(Arc::new(FrameBatch {
+            frames,
+            still: Vec::new(),
+        }));
+    }
+
+    fn still(&self, still: Vec<StillUpdate>) {
+        let _ = self.tx.send(Arc::new(FrameBatch {
+            frames: Vec::new(),
+            still,
+        }));
+    }
+}
+
+/// A page's still tiles waiting for room on its path, which one writer per page takes in turn, so a
+/// frame waits behind one tile at most; both transports' writers share it.
+#[derive(Default)]
+pub struct StillTiles {
+    queue: parking_lot::Mutex<VecDeque<Bytes>>,
+    wake: tokio::sync::Notify,
+}
+
+impl StillTiles {
+    /// Queue a tile, or, `None`, drop every queued one (a reset made them stale).
+    pub fn push(&self, tile: Option<Bytes>) {
+        let mut queue = self.queue.lock();
+        match tile {
+            Some(tile) => queue.push_back(tile),
+            None => queue.clear(),
+        }
+        drop(queue);
+        self.wake.notify_one();
+    }
+
+    /// The next tile, waiting for one; `None` once `open` says the page's path closed.
+    pub async fn next(&self, open: impl Fn() -> bool) -> Option<Bytes> {
+        loop {
+            if let Some(tile) = self.queue.lock().pop_front() {
+                return Some(tile);
+            }
+            if !open() {
+                return None;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.wake.notified()).await;
+        }
     }
 }
 
@@ -225,6 +277,7 @@ mod tests {
             reference: Reference::None,
         }]);
         let batch = rx.try_recv().unwrap();
+        assert!(batch.still.is_empty());
         assert_eq!(batch.frame_id(), Some(7));
         let bytes = frame_bytes(&batch.frames[0]);
         assert_eq!(bytes.as_ptr(), data.as_ptr());

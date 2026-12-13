@@ -76,6 +76,7 @@ const SECTIONS: &[Section] = &[
             "paint_over_jpeg_quality",
             "video_paintover_crf",
             "video_paintover_burst_frames",
+            "video_lossless_still",
             "use_cpu",
             "cpu_encode_threading",
             "gpu_id",

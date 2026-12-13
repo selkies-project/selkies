@@ -21,8 +21,8 @@
 //! - `WLOBS_OUTPUT` the output, in announcement order, it goes fullscreen on (0).
 //! - `WLOBS_MAXIMIZE=1` asks for a maximized window instead.
 //! - `WLOBS_FILL` an ARGB8888 color (hex) the surface is painted; unset leaves it transparent.
-//! - `WLOBS_BLOCK` a rectangle painted over the fill, `x,y,w,h,argb`, so the picture carries a
-//!   second known color.
+//! - `WLOBS_BLOCK` rectangles painted over the fill, `x,y,w,h,argb` each, `;` between them, so
+//!   the picture carries further known colors.
 //! - `WLOBS_FILL2` and `WLOBS_BLINK_MS` a second fill the surface alternates with on that period,
 //!   so a damage-driven capture keeps receiving frames from an otherwise still screen.
 //! - `WLOBS_TABLET=0` binds no tablet, as a client a pen reaches only as the pointer.
@@ -518,11 +518,12 @@ fn run(socket: &str) -> Result<(), String> {
     } else {
         (1280, 2160)
     };
-    // As the Python observer did, the block is painted over a fill only, never over a
+    // As the Python observer did, the blocks are painted over a fill only, never over a
     // transparent surface.
-    let block = std::env::var("WLOBS_BLOCK")
+    let blocks = std::env::var("WLOBS_BLOCK")
         .ok()
-        .and_then(|spec| wayland::Block::parse(&spec));
+        .and_then(|spec| wayland::Block::parse_all(&spec))
+        .unwrap_or_default();
     let painted = |color: u32| {
         wayland::painted_buffer(
             &shm,
@@ -530,7 +531,7 @@ fn run(socket: &str) -> Result<(), String> {
             width,
             height,
             color,
-            if color == 0 { None } else { block },
+            if color == 0 { &[] } else { &blocks },
         )
     };
     let blink = Duration::from_millis(

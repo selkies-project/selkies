@@ -1,0 +1,832 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The exact pixels of a still screen, beside a 4:2:0 video stream. No quantizer of a 4:2:0
+//! stream restores the chroma it subsampled, so colored text and thin lines stay inexact however
+//! far the paint-over refines a still screen. This module sends the captured picture as well, as
+//! lossless tiles the consumer lays over the video ([`StillUpdate`]), and says where the picture
+//! changed since, where the consumer drops them. The video itself is unchanged.
+//!
+//! The frame is a grid of `BLOCK`-pixel blocks, each dirty (changed since its tile was read),
+//! covered (the consumer holds its tile), or neither. A frame's damage marks its blocks dirty,
+//! and the covered ones among them are cleared, in that frame's [`StillUpdate::Clear`], which the
+//! capture hands over before the frame's stripes. Once no damage came for `STILL_AFTER`, at most
+//! every `REFRESH_EVERY`, the dirty blocks' bounding rectangle is read from the frame and encoded
+//! on a thread of its own, in tiles of at most `TILE_PIXELS` that hold a dirty block: the
+//! first time the whole frame, then only what changed. A refresh compressing past `MAX_BYTES` is
+//! skipped and its region left to the video until it changes again. PNG at deflate's fast level
+//! was measured against lossless WebP and QOI on 1080p and 4K editors: it encodes faster than
+//! WebP, Chromium, Firefox and WebKit decode it 1.6 to 2 times faster, and it costs 13 to 19
+//! percent more bytes; QOI has no browser decoder.
+//!
+//! Every update carries the frame it describes (`stamp`, counted across every capture of the
+//! process, so a capture that replaced another never repeats one), and neither its own ordering
+//! nor that of a transport is relied on: a tile is dropped here where damage reached one of its
+//! blocks after the frame it was read from, and the consumer drops one that a clear stamped later
+//! than it reaches. A resize or a requested key frame (a page joining or resynchronizing) starts
+//! over with [`StillUpdate::Reset`], as a capture's first frame does.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use image::ImageEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use rayon::prelude::*;
+use smithay::utils::{Physical, Rectangle};
+
+/// Side of the square blocks damage, clears, and tiles are counted in, in pixels.
+const BLOCK: i32 = 16;
+
+/// How long a screen goes without damage before it is refreshed.
+const STILL_AFTER: Duration = Duration::from_millis(300);
+
+/// The shortest interval between two refreshes.
+const REFRESH_EVERY: Duration = Duration::from_millis(500);
+
+/// The most pixels one tile carries: 16 rows of a 4K-wide refresh, about 30 kB of text, and at
+/// most 192 kB of RGB, within the 256 kB message a browser's data channel takes.
+const TILE_PIXELS: i32 = 64 * 1024;
+
+/// The most bytes one refresh may compress to.
+const MAX_BYTES: usize = 4 << 20;
+
+/// The frames every capture of the process saw, which stamps each update.
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// One update to the consumer's lossless picture of a `width` x `height` frame, in its pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StillUpdate {
+    /// The exact pixels of a rectangle, as an opaque RGB PNG, read from frame `stamp`.
+    Tile {
+        stamp: u32,
+        width: u16,
+        height: u16,
+        rect: [u16; 4],
+        png: Vec<u8>,
+    },
+    /// Rectangles (`x, y, width, height`) frame `stamp` changed: what lies there is stale.
+    Clear {
+        stamp: u32,
+        width: u16,
+        height: u16,
+        rects: Vec<[u16; 4]>,
+    },
+    /// Nothing held is valid from frame `stamp` on.
+    Reset { stamp: u32, width: u16, height: u16 },
+}
+
+/// Where a capture hands its updates, on its encode thread.
+pub type StillSink = Box<dyn FnMut(Vec<StillUpdate>) + Send>;
+
+/// A frame's pixels as the capture holds them: rows of four bytes a pixel from the frame's
+/// origin, BGRA or RGBA.
+#[derive(Clone, Copy)]
+pub struct StillPixels<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+    pub rgba: bool,
+}
+
+/// A refresh on its way through the encode thread.
+struct Job {
+    stamp: u32,
+    /// The tiles to encode, in frame pixels.
+    tiles: Vec<Rectangle<i32, Physical>>,
+    /// The refresh's bounding rectangle and its pixels, `stride` bytes a row.
+    rect: Rectangle<i32, Physical>,
+    pixels: Vec<u8>,
+    stride: usize,
+    rgba: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+/// A refresh's tiles: where each lies in the frame, and its PNG.
+type Encoded = Vec<(Rectangle<i32, Physical>, Vec<u8>)>;
+
+/// What a refresh came to: its tiles, or none where damage canceled it or it was too large.
+struct Done {
+    stamp: u32,
+    tiles: Option<Encoded>,
+}
+
+/// A refresh in flight: the frame it was read from, its tiles, and the flag that cancels it.
+struct InFlight {
+    stamp: u32,
+    tiles: Vec<Rectangle<i32, Physical>>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// One capture's lossless picture of its still screen (the module docblock).
+pub struct StillRefresh {
+    width: i32,
+    height: i32,
+    cols: usize,
+    dirty: Vec<bool>,
+    covered: Vec<bool>,
+    /// The last frame whose damage reached each block.
+    changed_at: Vec<u32>,
+    stamp: u32,
+    last_change: Instant,
+    last_refresh: Option<Instant>,
+    in_flight: Option<InFlight>,
+    /// A finished refresh taken off the worker ahead of `collect` (`settle`).
+    ready: Option<Done>,
+    worker: Option<(mpsc::Sender<Job>, mpsc::Receiver<Done>)>,
+}
+
+impl Default for StillRefresh {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            cols: 0,
+            dirty: Vec::new(),
+            covered: Vec::new(),
+            changed_at: Vec::new(),
+            stamp: 0,
+            last_change: Instant::now(),
+            last_refresh: None,
+            in_flight: None,
+            ready: None,
+            worker: None,
+        }
+    }
+}
+
+impl StillRefresh {
+    /// One captured `width` x `height` frame at `now`: the rectangles it changed (`None` for all
+    /// of it), its pixels where the host holds them, and whether a key frame was asked for. The
+    /// updates go to the consumer ahead of the frame's stripes.
+    pub fn frame(
+        &mut self,
+        width: i32,
+        height: i32,
+        changed: Option<&[Rectangle<i32, Physical>]>,
+        pixels: Option<StillPixels<'_>>,
+        restart: bool,
+        now: Instant,
+    ) -> Vec<StillUpdate> {
+        self.stamp = FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let mut out = Vec::new();
+        let (w, h) = (wire(width), wire(height));
+        if width != self.width || height != self.height || restart {
+            self.restart(width, height);
+            out.push(StillUpdate::Reset {
+                stamp: self.stamp,
+                width: w,
+                height: h,
+            });
+        }
+        let whole = [Rectangle::new((0, 0).into(), (width, height).into())];
+        let changed = changed.unwrap_or(&whole);
+        let mut cleared = vec![false; self.dirty.len()];
+        let mut any = false;
+        for rect in changed {
+            for i in self.blocks(*rect) {
+                any = true;
+                self.dirty[i] = true;
+                self.changed_at[i] = self.stamp;
+                cleared[i] |= std::mem::take(&mut self.covered[i]);
+            }
+        }
+        if any {
+            self.last_change = now;
+            if let Some(job) = &self.in_flight
+                && job
+                    .tiles
+                    .iter()
+                    .any(|b| changed.iter().any(|r| r.overlaps(*b)))
+            {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let rects = self.runs(&cleared);
+        if !rects.is_empty() {
+            out.push(StillUpdate::Clear {
+                stamp: self.stamp,
+                width: w,
+                height: h,
+                rects,
+            });
+        }
+        self.collect(w, h, &mut out);
+        if self.wants_pixels(now)
+            && let Some(pixels) = pixels
+        {
+            self.refresh(pixels, now);
+        }
+        out
+    }
+
+    /// Whether a refresh is due at `now` and waits for a frame's pixels.
+    pub fn wants_pixels(&self, now: Instant) -> bool {
+        self.in_flight.is_none()
+            && now.duration_since(self.last_change) >= STILL_AFTER
+            && self
+                .last_refresh
+                .is_none_or(|at| now.duration_since(at) >= REFRESH_EVERY)
+            && self.dirty.contains(&true)
+    }
+
+    /// Start over at `width` x `height`: every block dirty, none covered, the refresh in flight
+    /// abandoned.
+    fn restart(&mut self, width: i32, height: i32) {
+        self.width = width.max(0);
+        self.height = height.max(0);
+        self.cols = in_blocks(self.width) as usize;
+        let n = self.cols * in_blocks(self.height) as usize;
+        self.dirty = vec![true; n];
+        self.covered = vec![false; n];
+        self.changed_at = vec![self.stamp; n];
+        if let Some(job) = self.in_flight.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The indices of the blocks `rect` reaches.
+    fn blocks(&self, rect: Rectangle<i32, Physical>) -> impl Iterator<Item = usize> + use<> {
+        let x0 = rect.loc.x.max(0) / BLOCK;
+        let y0 = rect.loc.y.max(0) / BLOCK;
+        let x1 = in_blocks((rect.loc.x + rect.size.w).min(self.width));
+        let y1 = in_blocks((rect.loc.y + rect.size.h).min(self.height));
+        let cols = self.cols;
+        (y0..y1).flat_map(move |y| (x0..x1).map(move |x| y as usize * cols + x as usize))
+    }
+
+    /// The marked blocks as rectangles, one per run along a row of blocks, in frame pixels.
+    fn runs(&self, marked: &[bool]) -> Vec<[u16; 4]> {
+        let mut rects = Vec::new();
+        for (row, line) in marked.chunks(self.cols.max(1)).enumerate() {
+            let mut x = 0;
+            while x < line.len() {
+                if !line[x] {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < line.len() && line[x] {
+                    x += 1;
+                }
+                let r = self.clip(start as i32 * BLOCK, row as i32 * BLOCK, (x - start) as i32);
+                rects.push([wire(r.loc.x), wire(r.loc.y), wire(r.size.w), wire(r.size.h)]);
+            }
+        }
+        rects
+    }
+
+    /// The rectangle of `blocks` blocks from `(x, y)` along a row of blocks, within the frame.
+    fn clip(&self, x: i32, y: i32, blocks: i32) -> Rectangle<i32, Physical> {
+        let w = (blocks * BLOCK).min(self.width - x);
+        let h = BLOCK.min(self.height - y);
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// Hand over a finished refresh's tiles that no damage reached since, covering their
+    /// blocks; the blocks of the others are dirty again.
+    fn collect(&mut self, w: u16, h: u16, out: &mut Vec<StillUpdate>) {
+        let Some(done) = self
+            .ready
+            .take()
+            .or_else(|| self.worker.as_ref().and_then(|(_, rx)| rx.try_recv().ok()))
+        else {
+            return;
+        };
+        // A refresh a restart abandoned finishes for no one.
+        if self
+            .in_flight
+            .as_ref()
+            .is_none_or(|job| job.stamp != done.stamp)
+        {
+            return;
+        }
+        let Some(job) = self.in_flight.take() else {
+            return;
+        };
+        let Some(tiles) = done.tiles else {
+            // Too large stays to the video; a canceled one was reached by damage, which marked
+            // its blocks, but its other tiles were never covered.
+            if job.cancel.load(Ordering::Relaxed) {
+                for tile in job.tiles {
+                    self.blocks(tile).for_each(|i| self.dirty[i] = true);
+                }
+            }
+            return;
+        };
+        for (rect, png) in tiles {
+            let blocks: Vec<usize> = self.blocks(rect).collect();
+            if blocks.iter().any(|&i| self.changed_at[i] > done.stamp) {
+                blocks.iter().for_each(|&i| self.dirty[i] = true);
+                continue;
+            }
+            blocks.iter().for_each(|&i| self.covered[i] = true);
+            out.push(StillUpdate::Tile {
+                stamp: done.stamp,
+                width: w,
+                height: h,
+                rect: [
+                    wire(rect.loc.x),
+                    wire(rect.loc.y),
+                    wire(rect.size.w),
+                    wire(rect.size.h),
+                ],
+                png,
+            });
+        }
+    }
+
+    /// Read the dirty blocks' bounding rectangle out of `pixels` and hand it to the encode
+    /// thread, in tiles that hold a dirty block.
+    fn refresh(&mut self, pixels: StillPixels<'_>, now: Instant) {
+        let Some(rect) = self.dirty_bounds() else {
+            return;
+        };
+        // Rows of whole blocks, and a picture wider than a tile of one block row cut across.
+        let rows = ((TILE_PIXELS / rect.size.w.max(1) / BLOCK).max(1) * BLOCK)
+            .min(in_blocks(rect.size.h) * BLOCK);
+        let cols = (TILE_PIXELS / rows / BLOCK).max(1) * BLOCK;
+        let mut tiles = Vec::new();
+        for y in (rect.loc.y..rect.loc.y + rect.size.h).step_by(rows as usize) {
+            for x in (rect.loc.x..rect.loc.x + rect.size.w).step_by(cols as usize) {
+                let tile = Rectangle::new(
+                    (x, y).into(),
+                    (
+                        cols.min(rect.loc.x + rect.size.w - x),
+                        rows.min(rect.loc.y + rect.size.h - y),
+                    )
+                        .into(),
+                );
+                let blocks: Vec<usize> = self.blocks(tile).collect();
+                if blocks.iter().any(|&i| self.dirty[i]) {
+                    blocks.iter().for_each(|&i| self.dirty[i] = false);
+                    tiles.push(tile);
+                }
+            }
+        }
+        let stride = rect.size.w as usize * 4;
+        let mut copy = Vec::with_capacity(stride * rect.size.h as usize);
+        for row in rect.loc.y..rect.loc.y + rect.size.h {
+            let at = row as usize * pixels.stride + rect.loc.x as usize * 4;
+            let Some(line) = pixels.data.get(at..at + stride) else {
+                return;
+            };
+            copy.extend_from_slice(line);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            stamp: self.stamp,
+            tiles: tiles.clone(),
+            rect,
+            pixels: copy,
+            stride,
+            rgba: pixels.rgba,
+            cancel: cancel.clone(),
+        };
+        let (tx, _) = self.worker.get_or_insert_with(spawn_worker);
+        if tx.send(job).is_ok() {
+            self.in_flight = Some(InFlight {
+                stamp: self.stamp,
+                tiles,
+                cancel,
+            });
+            self.last_refresh = Some(now);
+        }
+    }
+
+    /// The bounding rectangle of the dirty blocks, within the frame.
+    fn dirty_bounds(&self) -> Option<Rectangle<i32, Physical>> {
+        let cols = self.cols.max(1);
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for (i, _) in self.dirty.iter().enumerate().filter(|(_, d)| **d) {
+            let (x, y) = (i % cols, i / cols);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+        (x0 != usize::MAX).then(|| {
+            let (x, y) = (x0 as i32 * BLOCK, y0 as i32 * BLOCK);
+            let w = (x1 as i32 * BLOCK).min(self.width) - x;
+            let h = (y1 as i32 * BLOCK).min(self.height) - y;
+            Rectangle::new((x, y).into(), (w, h).into())
+        })
+    }
+
+    /// Wait for the refresh in flight to finish, for the tests.
+    #[cfg(test)]
+    fn settle(&mut self) {
+        if let Some((_, rx)) = &self.worker {
+            self.ready = rx.recv_timeout(Duration::from_secs(10)).ok();
+        }
+    }
+}
+
+/// The blocks `pixels` (0 or more) span.
+fn in_blocks(pixels: i32) -> i32 {
+    (pixels.max(0) + BLOCK - 1) / BLOCK
+}
+
+/// A size or coordinate as the wire carries it.
+fn wire(v: i32) -> u16 {
+    v.clamp(0, i32::from(u16::MAX)) as u16
+}
+
+/// The thread refreshes are encoded on, their tiles in parallel; it ends with its capture.
+fn spawn_worker() -> (mpsc::Sender<Job>, mpsc::Receiver<Done>) {
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("pxf-still".into())
+        .spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                let start = Instant::now();
+                let tiles = encode(&job);
+                let r = job.rect;
+                match &tiles {
+                    Some(t) => crate::log::debug!(
+                        "[Still] Refresh of {}x{} at {},{}: {} tiles, {} bytes, encoded in {:.1} ms.",
+                        r.size.w,
+                        r.size.h,
+                        r.loc.x,
+                        r.loc.y,
+                        t.len(),
+                        t.iter().map(|(_, png)| png.len()).sum::<usize>(),
+                        start.elapsed().as_secs_f64() * 1e3
+                    ),
+                    None => crate::log::debug!(
+                        "[Still] Refresh of {}x{} at {},{} left to the video: {}.",
+                        r.size.w,
+                        r.size.h,
+                        r.loc.x,
+                        r.loc.y,
+                        if job.cancel.load(Ordering::Relaxed) {
+                            "the picture changed under it"
+                        } else {
+                            "past its bound"
+                        }
+                    ),
+                }
+                if done_tx
+                    .send(Done {
+                        stamp: job.stamp,
+                        tiles,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    (job_tx, done_rx)
+}
+
+/// A job's tiles as PNGs of their RGB, or none where it was canceled or came out past
+/// `MAX_BYTES`.
+fn encode(job: &Job) -> Option<Encoded> {
+    let tiles: Option<Vec<_>> = job
+        .tiles
+        .par_iter()
+        .map(|tile| {
+            if job.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut rgb = Vec::with_capacity(tile.size.w as usize * tile.size.h as usize * 3);
+            let (r, b) = if job.rgba { (0, 2) } else { (2, 0) };
+            for row in tile.loc.y..tile.loc.y + tile.size.h {
+                let at = (row - job.rect.loc.y) as usize * job.stride
+                    + (tile.loc.x - job.rect.loc.x) as usize * 4;
+                for px in job.pixels[at..at + tile.size.w as usize * 4]
+                    .as_chunks::<4>()
+                    .0
+                {
+                    rgb.extend_from_slice(&[px[r], px[1], px[b]]);
+                }
+            }
+            let mut png = Vec::new();
+            PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+                .write_image(
+                    &rgb,
+                    tile.size.w as u32,
+                    tile.size.h as u32,
+                    image::ExtendedColorType::Rgb8,
+                )
+                .ok()?;
+            Some((*tile, png))
+        })
+        .collect();
+    tiles.filter(|t| {
+        !job.cancel.load(Ordering::Relaxed)
+            && t.iter().map(|(_, p)| p.len()).sum::<usize>() <= MAX_BYTES
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: i32 = 200;
+    const H: i32 = 120;
+
+    /// A `W` x `H` BGRA frame whose pixel at `(x, y)` reads `seed` in its own colors.
+    fn picture(seed: u8) -> Vec<u8> {
+        picture_of(W, H, seed)
+    }
+
+    fn picture_of(w: i32, h: i32, seed: u8) -> Vec<u8> {
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                px.extend_from_slice(&[(x as u8) ^ seed, (y as u8).wrapping_mul(3), seed, 0]);
+            }
+        }
+        px
+    }
+
+    fn pixels(data: &[u8]) -> Option<StillPixels<'_>> {
+        pixels_of(data, W)
+    }
+
+    fn pixels_of(data: &[u8], w: i32) -> Option<StillPixels<'_>> {
+        Some(StillPixels {
+            data,
+            stride: (w * 4) as usize,
+            rgba: false,
+        })
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// The tiles among `updates`, each checked pixel for pixel against the BGRA `frame`.
+    fn tiles(updates: &[StillUpdate], frame: &[u8]) -> Vec<[u16; 4]> {
+        tiles_of(updates, frame, W)
+    }
+
+    fn tiles_of(updates: &[StillUpdate], frame: &[u8], w: i32) -> Vec<[u16; 4]> {
+        updates
+            .iter()
+            .filter_map(|u| match u {
+                StillUpdate::Tile { rect, png, .. } => {
+                    let img = image::load_from_memory(png).unwrap().to_rgb8();
+                    let [x, y, tw, th] = rect.map(u32::from);
+                    assert_eq!(img.dimensions(), (tw, th));
+                    for (tx, ty, p) in img.enumerate_pixels() {
+                        let at = (((y + ty) * w as u32 + x + tx) * 4) as usize;
+                        assert_eq!(
+                            p.0,
+                            [frame[at + 2], frame[at + 1], frame[at]],
+                            "pixel {tx},{ty} of {rect:?}"
+                        );
+                    }
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The area the tiles among `updates` cover.
+    fn area(rects: &[[u16; 4]]) -> u32 {
+        rects
+            .iter()
+            .map(|r| u32::from(r[2]) * u32::from(r[3]))
+            .sum()
+    }
+
+    #[test]
+    fn a_still_screen_is_sent_whole_once_then_only_what_changed() {
+        let mut still = StillRefresh::default();
+        let t = Instant::now();
+        let a = picture(1);
+        let first = still.frame(W, H, None, pixels(&a), false, t);
+        assert!(matches!(
+            first[0],
+            StillUpdate::Reset {
+                width: 200,
+                height: 120,
+                ..
+            }
+        ));
+        assert!(
+            still
+                .frame(W, H, Some(&[]), pixels(&a), false, t + STILL_AFTER / 2)
+                .is_empty()
+        );
+        assert!(
+            still
+                .frame(W, H, Some(&[]), pixels(&a), false, t + STILL_AFTER)
+                .is_empty()
+        );
+        still.settle();
+        let whole = still.frame(W, H, Some(&[]), pixels(&a), false, t + STILL_AFTER);
+        assert_eq!(area(&tiles(&whole, &a)), (W * H) as u32);
+
+        // A change clears the blocks it reaches and, once still again, is all that is sent.
+        let mut b = a.clone();
+        for x in 50..60 {
+            b[((70 * W + x) * 4) as usize] ^= 0xff;
+        }
+        let t = t + Duration::from_secs(1);
+        let moved = still.frame(W, H, Some(&[rect(50, 70, 10, 1)]), pixels(&b), false, t);
+        assert!(
+            matches!(&moved[..], [StillUpdate::Clear { width: 200, height: 120, rects, .. }] if rects == &[[48, 64, 16, 16]]),
+            "{moved:?}"
+        );
+        assert!(
+            still
+                .frame(W, H, Some(&[]), pixels(&b), false, t + STILL_AFTER)
+                .is_empty()
+        );
+        still.settle();
+        let again = still.frame(W, H, Some(&[]), pixels(&b), false, t + STILL_AFTER);
+        assert_eq!(tiles(&again, &b), vec![[48, 64, 16, 16]]);
+        // Nothing dirty is left to send.
+        let later = t + STILL_AFTER + REFRESH_EVERY * 2;
+        assert!(
+            still
+                .frame(W, H, Some(&[]), pixels(&b), false, later)
+                .is_empty()
+        );
+        assert!(still.in_flight.is_none());
+    }
+
+    #[test]
+    fn a_tile_damage_reached_after_its_frame_is_held_back_and_sent_again() {
+        let (w, h) = (1024, 256);
+        let mut still = StillRefresh::default();
+        let t = Instant::now();
+        let a = picture_of(w, h, 2);
+        still.frame(w, h, None, pixels_of(&a, w), false, t);
+        still.frame(w, h, Some(&[]), pixels_of(&a, w), false, t + STILL_AFTER);
+        still.settle();
+        // The tile the damage reaches is dropped; nothing covered it, so nothing is cleared.
+        let b = picture_of(w, h, 3);
+        let t = t + STILL_AFTER;
+        let mid = still.frame(w, h, Some(&[rect(0, 0, 4, 4)]), pixels_of(&b, w), false, t);
+        let sent = tiles_of(&mid, &a, w);
+        assert!(
+            !sent.is_empty() && sent.iter().all(|r| r[1] >= 16),
+            "{sent:?}"
+        );
+        assert!(!mid.iter().any(|u| matches!(u, StillUpdate::Clear { .. })));
+        assert!(area(&sent) < (w * h) as u32);
+        // Once still, the dropped tile goes, read from the new frame.
+        let t = t + STILL_AFTER + REFRESH_EVERY;
+        still.frame(w, h, Some(&[]), pixels_of(&b, w), false, t);
+        still.settle();
+        let rest = still.frame(w, h, Some(&[]), pixels_of(&b, w), false, t);
+        let resent = tiles_of(&rest, &b, w);
+        assert_eq!(area(&sent) + area(&resent), (w * h) as u32);
+    }
+
+    #[test]
+    fn a_refresh_damage_reaches_while_it_encodes_is_read_again_whole() {
+        let (w, h) = (3840, 2160);
+        let mut still = StillRefresh::default();
+        let t = Instant::now();
+        let a = picture_of(w, h, 7);
+        still.frame(w, h, None, pixels_of(&a, w), false, t);
+        still.frame(w, h, Some(&[]), pixels_of(&a, w), false, t + STILL_AFTER);
+        let first = still.frame(
+            w,
+            h,
+            Some(&[rect(0, 0, 4, 4)]),
+            pixels_of(&a, w),
+            false,
+            t + STILL_AFTER,
+        );
+        still.settle();
+        let first = [
+            first,
+            still.frame(w, h, Some(&[]), pixels_of(&a, w), false, t + STILL_AFTER),
+        ]
+        .concat();
+        let t = t + Duration::from_secs(2);
+        still.frame(w, h, Some(&[]), pixels_of(&a, w), false, t);
+        still.settle();
+        let second = still.frame(w, h, Some(&[]), pixels_of(&a, w), false, t);
+        assert_eq!(
+            area(&tiles_of(&first, &a, w)) + area(&tiles_of(&second, &a, w)),
+            (w * h) as u32
+        );
+    }
+
+    #[test]
+    fn a_resize_or_a_requested_key_frame_starts_over() {
+        let mut still = StillRefresh::default();
+        let t = Instant::now();
+        let a = picture(4);
+        still.frame(W, H, None, pixels(&a), false, t);
+        still.frame(W, H, Some(&[]), pixels(&a), false, t + STILL_AFTER);
+        still.settle();
+        still.frame(W, H, Some(&[]), pixels(&a), false, t + STILL_AFTER);
+        let before = still.stamp;
+        let restarted = still.frame(W, H, Some(&[]), pixels(&a), true, t + STILL_AFTER * 2);
+        assert!(matches!(restarted[0], StillUpdate::Reset { stamp, .. } if stamp > before));
+        // A refresh in flight across a restart is never handed over.
+        let t = t + Duration::from_secs(2);
+        still.frame(W, H, Some(&[]), pixels(&a), false, t);
+        still.settle();
+        let resized = still.frame(W - 8, H, Some(&[]), None, false, t);
+        assert!(
+            matches!(
+                &resized[..],
+                [StillUpdate::Reset {
+                    width: 192,
+                    height: 120,
+                    ..
+                }]
+            ),
+            "{resized:?}"
+        );
+    }
+
+    #[test]
+    fn a_refresh_past_its_bound_is_left_to_the_video() {
+        let (w, h) = (1920, 1080);
+        let mut noise = vec![0u8; (w * h * 4) as usize];
+        let mut x = 0x9e37_79b9u32;
+        for b in &mut noise {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let px = Some(StillPixels {
+            data: &noise,
+            stride: (w * 4) as usize,
+            rgba: true,
+        });
+        let mut still = StillRefresh::default();
+        let t = Instant::now();
+        still.frame(w, h, None, px, false, t);
+        still.frame(w, h, Some(&[]), px, false, t + STILL_AFTER);
+        still.settle();
+        assert!(
+            still
+                .frame(w, h, Some(&[]), px, false, t + STILL_AFTER)
+                .is_empty()
+        );
+        // Nor is it read again before the picture changes.
+        still.frame(w, h, Some(&[]), px, false, t + STILL_AFTER + REFRESH_EVERY);
+        assert!(still.in_flight.is_none());
+    }
+
+    #[test]
+    fn a_picture_wider_than_a_tile_is_cut_across() {
+        let (w, h) = (7680, 40);
+        let flat = vec![0x40u8; (w * h * 4) as usize];
+        let px = Some(StillPixels {
+            data: &flat,
+            stride: (w * 4) as usize,
+            rgba: false,
+        });
+        let mut still = StillRefresh::default();
+        let t = Instant::now();
+        still.frame(w, h, None, px, false, t);
+        still.frame(w, h, Some(&[]), px, false, t + STILL_AFTER);
+        still.settle();
+        let rects: Vec<[u16; 4]> = still
+            .frame(w, h, Some(&[]), px, false, t + STILL_AFTER)
+            .iter()
+            .filter_map(|u| match u {
+                StillUpdate::Tile { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rects
+                .iter()
+                .all(|r| i32::from(r[2]) * i32::from(r[3]) <= TILE_PIXELS),
+            "{rects:?}"
+        );
+        assert_eq!(area(&rects), (w * h) as u32);
+    }
+
+    #[test]
+    fn rgba_rows_come_out_as_the_same_colors() {
+        let a = picture(5);
+        let rgba: Vec<u8> = a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[2], p[1], p[0], p[3]])
+            .collect();
+        let mut still = StillRefresh::default();
+        let t = Instant::now();
+        let px = Some(StillPixels {
+            data: &rgba,
+            stride: (W * 4) as usize,
+            rgba: true,
+        });
+        still.frame(W, H, None, px, false, t);
+        still.frame(W, H, Some(&[]), px, false, t + STILL_AFTER);
+        still.settle();
+        let whole = still.frame(W, H, Some(&[]), px, false, t + STILL_AFTER);
+        assert_eq!(area(&tiles(&whole, &a)), (W * H) as u32);
+    }
+}

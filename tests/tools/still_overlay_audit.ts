@@ -1,0 +1,149 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/**
+ * The still screen's tiles lie over the video only where nothing changed
+ * since they were read (lib/still-overlay.ts): a tile lands where it says, a
+ * clear stamped later than a tile still decoding clears its blocks again once
+ * it lands, a tile every block of which a later clear reached is not decoded,
+ * a reset drops a tile decoding across it, a server's that counts its stamps
+ * from the beginning again included, and a tile of another frame size
+ * starts the canvas over. The canvas sits at the shown sink's box above it,
+ * takes no pointer, and shows only while it holds a tile and a sink is shown. The canvas, its context,
+ * the decoder, and the observers are stand-ins: the context keeps which tile
+ * covers each pixel.
+ *
+ * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+ * @module
+ */
+import { createStillOverlay } from '../../web/selkies-web-core/lib/still-overlay.ts';
+import { standIn } from './stand_in.ts';
+
+let failed = 0;
+
+/** Prints one check's line and counts a failure. */
+function check(label: string, ok: boolean, detail: unknown = ''): void {
+    if (!ok) failed++;
+    console.log(`${ok ? 'PASS' : 'FAIL'}  [still-overlay] ${label}  ${JSON.stringify(detail)}`);
+}
+
+/** Which tile covers each pixel of the canvas, by the tag its bitmap carries. */
+let owner: (string | null)[] = [];
+let width = 0;
+const canvas = {
+    id: '', style: { display: '', cssText: '' }, parentElement: null as unknown,
+    get width(): number { return width; },
+    set width(w: number) { width = w; owner = []; },
+    height: 0,
+};
+const paint = (x: number, y: number, w: number, h: number, tag: string | null): void => {
+    for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) owner[yy * width + xx] = tag;
+};
+const at = (x: number, y: number): string | null => owner[y * width + x] ?? null;
+const context = {
+    clearRect: (x: number, y: number, w: number, h: number): void => { paint(x, y, w, h, null); },
+    drawImage: (bitmap: { tag: string; width: number; height: number }, x: number, y: number): void => {
+        paint(x, y, bitmap.width, bitmap.height, bitmap.tag);
+    },
+};
+Object.assign(canvas, { getContext: () => context });
+
+/** The decodes asked for, settled by hand. */
+const decodes: { tag: string; settle: () => void }[] = [];
+let decoded = 0;
+const container = {
+    clientLeft: 0, clientTop: 0,
+    appendChild: (): void => { canvas.parentElement = container; },
+    getBoundingClientRect: () => ({ left: 10, top: 20 }),
+};
+const sink = {
+    isConnected: true, parentElement: container,
+    getBoundingClientRect: () => ({ left: 10, top: 60, width: 64, height: 32 }),
+};
+let sinkShown = true;
+Object.assign(globalThis, {
+    document: { createElement: () => canvas },
+    getComputedStyle: () => ({ display: sinkShown ? 'block' : 'none', objectFit: 'contain', imageRendering: 'pixelated' }),
+    ResizeObserver: class { observe(): void {} disconnect(): void {} },
+    MutationObserver: class { observe(): void {} disconnect(): void {} },
+    createImageBitmap: (blob: Blob): Promise<unknown> => new Promise((resolve) => {
+        void blob.arrayBuffer().then((bytes) => {
+            const [w, h, tag] = new TextDecoder().decode(bytes).split(',');
+            decoded++;
+            decodes.push({ tag, settle: () => { resolve({ tag, width: Number(w), height: Number(h), close: () => {} }); } });
+        });
+    }),
+});
+
+const overlay = createStillOverlay(() => [standIn<HTMLElement>(sink)]);
+
+/** A `0x08` message: kind, stamp, the frame's size, then rectangles, then a tile's stand-in PNG. */
+function message(kind: number, stamp: number, frame: [number, number], rects: number[][], png = ''): ArrayBuffer {
+    const body = new TextEncoder().encode(png);
+    const out = new DataView(new ArrayBuffer(10 + rects.length * 8 + body.length));
+    out.setUint8(0, 8); out.setUint8(1, kind); out.setUint32(2, stamp); out.setUint16(6, frame[0]); out.setUint16(8, frame[1]);
+    rects.flat().forEach((v, i) => { out.setUint16(10 + i * 2, v); });
+    new Uint8Array(out.buffer).set(body, 10 + rects.length * 8);
+    return out.buffer;
+}
+const FRAME: [number, number] = [64, 32];
+const tile = (stamp: number, x: number, y: number, w: number, h: number, tag: string): ArrayBuffer =>
+    message(0, stamp, FRAME, [[x, y, w, h]], `${w},${h},${tag}`);
+const clear = (stamp: number, ...rects: number[][]): ArrayBuffer => message(1, stamp, FRAME, rects);
+/** Lets the stand-in decoder see what was asked of it, then settles every decode. */
+async function land(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (const d of decodes.splice(0)) d.settle();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+overlay.receive(message(2, 1, FRAME, []));
+check('a reset sizes the canvas for the frame and lays it at the sink\'s box', canvas.width === 64 && canvas.height === 32
+    && canvas.style.cssText.includes('left:0px') && canvas.style.cssText.includes('top:40px')
+    && canvas.style.cssText.includes('width:64px') && canvas.style.cssText.includes('object-fit:contain')
+    && canvas.style.cssText.includes('image-rendering:pixelated') && canvas.style.cssText.includes('pointer-events:none')
+    && canvas.style.cssText.includes('z-index:2'), canvas.style.cssText);
+
+const shownBefore = canvas.style.cssText.includes('display:block');
+overlay.receive(tile(2, 0, 0, 32, 16, 'a'));
+await land();
+check('a tile lands where it says, the canvas shown once it holds one', at(0, 0) === 'a' && at(31, 15) === 'a' && at(32, 0) === null
+    && !shownBefore && canvas.style.cssText.includes('display:block'), [at(0, 0), at(31, 15), at(32, 0), shownBefore]);
+
+overlay.receive(clear(3, [16, 0, 16, 16]));
+check('a clear takes the tile off the blocks it names', at(15, 0) === 'a' && at(16, 0) === null, [at(15, 0), at(16, 0)]);
+
+overlay.receive(tile(4, 32, 0, 32, 32, 'b'));
+await new Promise((resolve) => setTimeout(resolve, 0));
+overlay.receive(clear(5, [48, 16, 16, 16]));
+await land();
+check('a clear stamped later than a tile still decoding clears its blocks again once it lands',
+    at(32, 0) === 'b' && at(47, 31) === 'b' && at(48, 16) === null && at(63, 31) === null, [at(32, 0), at(47, 31), at(48, 16), at(63, 31)]);
+
+const before = decoded;
+overlay.receive(tile(4, 48, 16, 16, 16, 'stale'));
+await land();
+check('a tile every block of which a later clear reached is not decoded', decoded === before && at(48, 16) === null, decoded - before);
+
+// A server started anew counts its stamps from the beginning again.
+overlay.receive(tile(6, 0, 16, 16, 16, 'c'));
+await new Promise((resolve) => setTimeout(resolve, 0));
+overlay.receive(message(2, 1, FRAME, []));
+await land();
+check('a reset drops what was shown and a tile decoding across it, whatever their stamps', at(0, 0) === null && at(0, 16) === null && at(32, 0) === null, [at(0, 0), at(0, 16)]);
+
+overlay.receive(message(0, 2, [128, 64], [[0, 0, 16, 16]], '16,16,d'));
+await land();
+check('a tile of another frame size starts the canvas over at that size', canvas.width === 128 && canvas.height === 64 && at(0, 0) === 'd', [canvas.width, canvas.height, at(0, 0)]);
+
+overlay.receive(message(1, 3, [128, 64], [[0, 0, 16, 16]]));
+check('the canvas hides once a clear took its last tile off', canvas.style.cssText.includes('display:none'), canvas.style.cssText);
+
+sinkShown = false;
+overlay.reset();
+check('with no sink shown the canvas hides', canvas.style.display === 'none' || canvas.style.cssText.includes('display:none'), canvas.style);
+
+process.exit(failed ? 1 : 0);

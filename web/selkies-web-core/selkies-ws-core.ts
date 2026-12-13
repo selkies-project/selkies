@@ -25,12 +25,13 @@
  * height`, `u16` the id of the frame it predicts from -- its own id when it
  * predicts from nothing or the encoder does not say -- then the coded data),
  * `0x05` a gzip-wrapped control text once the client
- * advertised `_gz,1`, and `0x07` padding, dropped unread, once it advertised
- * `_pad,1` (the server probing a cut stream's path). From the
- * client: `0x02` microphone Opus, `0x06` webcam frames (startWebcamCapture),
- * and `0x05` gzipped large text once the server echoed `_gz,1`. Text messages
- * are control. The client sends `SETTINGS,{json}`, `r,WxH,displayId`,
- * `START_VIDEO`, `STOP_VIDEO`, `START_AUDIO`, `STOP_AUDIO`,
+ * advertised `_gz,1`, `0x07` padding, dropped unread, once it advertised
+ * `_pad,1` (the server probing a cut stream's path), and `0x08` the still
+ * screen's exact pixels once it advertised `_still,1` (lib/still-overlay.ts).
+ * From the client: `0x02` microphone Opus, `0x06` webcam frames
+ * (startWebcamCapture), and `0x05` gzipped large text once the server echoed
+ * `_gz,1`. Text messages are control. The client sends `SETTINGS,{json}`,
+ * `r,WxH,displayId`, `START_VIDEO`, `STOP_VIDEO`, `START_AUDIO`, `STOP_AUDIO`,
  * `REQUEST_KEYFRAME`, `LOST_FRAME <id>` (a frame the decoder dropped, which
  * the encoder then predicts past), `DECODE_PACE <fps>` (the rate the decoder
  * keeps up with, 0 for any; lib/decode-pace.ts),
@@ -180,6 +181,7 @@ import type { StreamInfo, StreamSample } from './lib/stream-stats.ts';
 import type { PrintDocument } from './lib/webrtc.ts';
 import { isCursorData, isDisplayConfig } from './lib/webrtc.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
+import { createStillOverlay } from './lib/still-overlay.ts';
 import { asError, elementByTag, errorName, fields, isRecord, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 
 installAuthGuard();
@@ -461,6 +463,8 @@ window.currentAudioDropped = 0;
  * canvas path.
  */
 let videoElement: HTMLVideoElement | null = null;
+/** The still screen's exact pixels over whichever sink shows the stream (lib/still-overlay.ts). */
+const stillOverlay = createStillOverlay(() => [canvas, videoWorkerCanvas, videoElement]);
 let videoFrameWriter: WritableStreamDefaultWriter<VideoFrame> | null = null;
 let videoTrack: MediaStreamTrack | null = null;
 let mstgActive = false;
@@ -8304,6 +8308,7 @@ class WorkerWebSocket {
     }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
+    try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
     window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
     if (!isSharedMode) {
       const settingsPrefix = `${storageAppName}_`;
@@ -8514,6 +8519,10 @@ class WorkerWebSocket {
       if (dataView.getUint8(0) === 0x07) return;
       streamStats.noteBytes(arrayBuffer.byteLength);
       const dataTypeByte = dataView.getUint8(0);
+      if (dataTypeByte === 0x08) {
+        stillOverlay.receive(arrayBuffer);
+        return;
+      }
       // When the socket's thread took the message, or failing that now.
       const arrival = !streamStats.open ? NaN : event.at! > 0 ? event.at! : performance.timeOrigin + performance.now();
 
@@ -9602,6 +9611,7 @@ class WorkerWebSocket {
   const onSocketClose = (event: SocketClose): void => {
     console.log('[websockets] Connection closed', event);
     pageVisibilityWanted = false;
+    stillOverlay.reset();
     streamStats.disconnected();
     // No renewal will come; a rumble playing stops now rather than at its lease.
     if (window.webrtcInput && typeof window.webrtcInput.stopRumble === 'function') window.webrtcInput.stopRumble();

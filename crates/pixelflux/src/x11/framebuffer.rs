@@ -710,6 +710,14 @@ impl FramebufferGrab {
         self.drawn.fill(u64::MAX);
     }
 
+    /// Mark the whole screen missing from every surface, nothing drawn: the surfaces were kept
+    /// in the other form (pixels or planes) meanwhile.
+    pub(crate) fn refill(&mut self) {
+        for p in self.pending.iter_mut() {
+            p.fill(u64::MAX);
+        }
+    }
+
     /// Mark the area at (`x`, `y`), `width` x `height`, in screen coordinates, missing from
     /// surface `idx`: an overlay drawn onto it.
     pub(crate) fn overlaid(&mut self, idx: usize, x: i32, y: i32, width: i32, height: i32) {

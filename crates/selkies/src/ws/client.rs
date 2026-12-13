@@ -34,6 +34,7 @@ use serde_json::Value as Json;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_websockets::{CloseCode, Message};
 
+use crate::capture::StillTiles;
 use crate::files::pacing::{SessionPing, UplinkClock};
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
 use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame};
@@ -350,6 +351,10 @@ pub struct Client {
     pub uplink: Mutex<Uplink>,
     gz: AtomicBool,
     pad: AtomicBool,
+    /// The page lays the still screen's exact pixels over its video (`_still,1`).
+    still: AtomicBool,
+    /// The still screen's tiles waiting for room on the path (`WsService::run_still_tiles`).
+    pub still_tiles: StillTiles,
     /// The answers of the pings written by `ping_behind_answered`, by counter.
     pong_answers: Mutex<Vec<(u64, PongAnswer)>>,
     tx: mpsc::UnboundedSender<Outgoing>,
@@ -423,6 +428,8 @@ impl Client {
             uplink: Mutex::new(Uplink::default()),
             gz: AtomicBool::new(false),
             pad: AtomicBool::new(false),
+            still: AtomicBool::new(false),
+            still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
             stale_audio: AtomicU64::new(0),
             flight: Mutex::new(Flight::default()),
@@ -479,6 +486,15 @@ impl Client {
 
     pub fn set_pad(&self) {
         self.pad.store(true, Ordering::Relaxed);
+    }
+
+    pub fn still(&self) -> bool {
+        self.still.load(Ordering::Relaxed)
+    }
+
+    /// Mark the page as laying still tiles over its video; whether it was not already.
+    pub fn set_still(&self) -> bool {
+        !self.still.swap(true, Ordering::Relaxed)
     }
 
     /// The page sent something (pings and pongs are the browser's own).
