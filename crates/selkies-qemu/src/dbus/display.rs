@@ -28,12 +28,13 @@ pub const MAP_INTERFACE: &str = "org.qemu.Display1.Listener.Unix.Map";
 /// `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` interface name.
 pub const DMABUF2_INTERFACE: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
 
-/// Geometry and pointer mode shared between listener callbacks and the input task.
+/// Guest geometry and input capabilities shared between listener callbacks and the input task.
 #[derive(Debug)]
 pub struct ConsoleState {
     widths: [AtomicU32; 2],
     heights: [AtomicU32; 2],
     absolute: [AtomicBool; 2],
+    keyboard: [AtomicBool; 2],
 }
 
 impl Default for ConsoleState {
@@ -42,6 +43,7 @@ impl Default for ConsoleState {
             widths: [AtomicU32::new(0), AtomicU32::new(0)],
             heights: [AtomicU32::new(0), AtomicU32::new(0)],
             absolute: [AtomicBool::new(true), AtomicBool::new(true)],
+            keyboard: [AtomicBool::new(true), AtomicBool::new(false)],
         }
     }
 }
@@ -75,6 +77,18 @@ impl ConsoleState {
     /// Whether relative motion must be integrated into an absolute position.
     pub fn is_absolute(&self, console: u32) -> bool {
         slot(console).is_none_or(|slot| self.absolute[slot].load(Ordering::Acquire))
+    }
+
+    /// Records whether an attached console exports `org.qemu.Display1.Keyboard`.
+    pub fn set_keyboard(&self, console: u32, available: bool) {
+        if let Some(slot) = slot(console) {
+            self.keyboard[slot].store(available, Ordering::Release);
+        }
+    }
+
+    /// Whether keys can be delivered directly to this console.
+    pub fn has_keyboard(&self, console: u32) -> bool {
+        slot(console).is_some_and(|slot| self.keyboard[slot].load(Ordering::Acquire))
     }
 }
 

@@ -26,7 +26,7 @@ Options:
   --audio-sink NAME         PulseAudio playback sink [server default]
   --audio-source NAME       PulseAudio capture source [server default]
   --pulse-server SERVER     PulseAudio server [PULSE_SERVER]
-  --microphone              Enable QEMU AudioInListener and PulseAudio capture
+  --microphone              Enable QEMU AudioInListener in PulseAudio mode
   --no-dmabuf               Disable zero-copy DMA-BUF scanouts
   --no-shm                  Disable zero-copy shared-memory scanouts
   --log-level LEVEL         error, warn, info, or debug [info]
@@ -67,6 +67,11 @@ impl AudioMode {
     /// Whether QEMU's audio output listener should be registered.
     pub fn plays_output(self) -> bool {
         self != Self::Off
+    }
+
+    /// Whether QEMU's audio input listener and PulseAudio capture should be enabled.
+    pub fn captures_input(self) -> bool {
+        self == Self::Pulse
     }
 }
 
@@ -289,6 +294,14 @@ mod tests {
             config.wayland_socket_path().unwrap(),
             PathBuf::from("/runtime/wayland-1")
         );
+    }
+
+    #[test]
+    fn microphone_capture_requires_pulseaudio_mode() {
+        assert!(AudioMode::Pulse.captures_input());
+        for mode in [AudioMode::Null, AudioMode::Stdout, AudioMode::Off] {
+            assert!(!mode.captures_input());
+        }
     }
 
     #[test]

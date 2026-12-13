@@ -11,6 +11,8 @@
 //! AT set-1 key numbers: extended `E0` keys carry bit 8, while the two Meta keys use QEMU's
 //! special `0xdb` and `0xdc` values. QEMU performs the later QKeyCode conversion itself.
 
+use tracing::debug;
+
 /// QEMU's left Meta key number.
 pub const QEMU_KEY_META_LEFT: u32 = 0xdb;
 /// QEMU's right Meta key number.
@@ -49,7 +51,10 @@ pub fn evdev_to_qemu(code: u32) -> Option<u32> {
         125 => Some(QEMU_KEY_META_LEFT),
         126 => Some(QEMU_KEY_META_RIGHT),
         127 => Some(0x100 | 0x5d),
-        _ => None,
+        _ => {
+            debug!(target: "input", evdev_code = code, "unknown evdev key code ignored");
+            None
+        }
     }
 }
 
@@ -61,7 +66,10 @@ pub fn linux_button_to_qemu(button: u32) -> Option<u32> {
         0x111 => Some(2),
         0x113 => Some(5),
         0x114 => Some(6),
-        _ => None,
+        _ => {
+            debug!(target: "input", linux_button = button, "unknown evdev mouse button ignored");
+            None
+        }
     }
 }
 
@@ -79,6 +87,16 @@ mod tests {
         assert_eq!(evdev_to_qemu(0), None);
         assert_eq!(evdev_to_qemu(84), None);
         assert_eq!(evdev_to_qemu(99), None);
+    }
+
+    #[test]
+    fn unknown_evdev_keys_and_buttons_return_none_without_panicking() {
+        for code in [0, 84, 99, u32::MAX] {
+            assert_eq!(evdev_to_qemu(code), None);
+        }
+        for button in [0, 0x115, u32::MAX] {
+            assert_eq!(linux_button_to_qemu(button), None);
+        }
     }
 
     #[test]

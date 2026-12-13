@@ -90,7 +90,7 @@ async fn run(mut config: Config) -> Result<(), String> {
         .saturating_add(1);
     info!(target: "main", consoles = ?client.consoles(), callbacks = client.callback_count(), "QEMU session bridge active");
 
-    let microphone_task = if config.microphone {
+    let microphone_task = if config.microphone && config.audio_mode.captures_input() {
         let config = config.clone();
         let shutdown = shutdown_receiver.clone();
         Some(tokio::spawn(async move {

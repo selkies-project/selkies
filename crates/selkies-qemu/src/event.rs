@@ -162,6 +162,7 @@ impl DisplayEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
     Key {
+        console: u32,
         evdev_code: u32,
         pressed: bool,
     },

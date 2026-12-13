@@ -15,12 +15,12 @@
 pub mod audio;
 pub mod display;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zbus::connection::{AuthMechanism, Builder};
 use zbus::message::{Flags, Message};
 use zbus::{Connection, DynamicType, Guid, OwnedVariant};
@@ -118,6 +118,19 @@ impl QemuClient {
             .await
             .unwrap_or(true);
             state.set_absolute(console, absolute);
+            let keyboard = property::<Vec<String>>(
+                &control,
+                &console_path(console),
+                CONSOLE_INTERFACE,
+                "Interfaces",
+            )
+            .await
+            .map_or(console == 0, |interfaces| {
+                interfaces
+                    .iter()
+                    .any(|interface| interface == KEYBOARD_INTERFACE)
+            });
+            state.set_keyboard(console, keyboard);
             let callback = register_display_listener(
                 &control,
                 console,
@@ -135,10 +148,12 @@ impl QemuClient {
             callbacks.push(callback);
             info!(target: "audio", "QEMU AudioOutListener registered");
         }
-        if config.microphone {
+        if config.microphone && config.audio_mode.captures_input() {
             let callback = register_audio_input(&control, microphone).await?;
             callbacks.push(callback);
             info!(target: "audio", "QEMU AudioInListener registered");
+        } else if config.microphone {
+            debug!(target: "audio", mode = ?config.audio_mode, "microphone requested without PulseAudio; AudioInListener not registered");
         }
 
         Ok(Self {
@@ -381,7 +396,8 @@ where
 struct InputDriver {
     control: Connection,
     state: std::sync::Arc<ConsoleState>,
-    keys: HashSet<u32>,
+    /// QEMU key number and owning console by evdev code.
+    keys: HashMap<u32, (u32, u32)>,
     buttons: HashSet<(u32, u32)>,
     last_absolute: [(u32, u32); 2],
     relative_remainder: [(f64, f64); 2],
@@ -392,7 +408,7 @@ impl InputDriver {
         Self {
             control,
             state,
-            keys: HashSet::new(),
+            keys: HashMap::new(),
             buttons: HashSet::new(),
             last_absolute: [(0, 0); 2],
             relative_remainder: [(0.0, 0.0); 2],
@@ -402,25 +418,30 @@ impl InputDriver {
     async fn handle(&mut self, event: InputEvent) -> Result<(), String> {
         match event {
             InputEvent::Key {
+                console,
                 evdev_code,
                 pressed,
             } => {
                 let Some(key) = evdev_to_qemu(evdev_code) else {
                     return Ok(());
                 };
+                let console = self.keys.get(&evdev_code).map_or_else(
+                    || keyboard_console(&self.state, console),
+                    |(console, _)| *console,
+                );
                 let method = if pressed { "Press" } else { "Release" };
                 call_noreply(
                     &self.control,
-                    &console_path(0),
+                    &console_path(console),
                     KEYBOARD_INTERFACE,
                     method,
                     &(key,),
                 )
                 .await?;
                 if pressed {
-                    self.keys.insert(key);
+                    self.keys.insert(evdev_code, (console, key));
                 } else {
-                    self.keys.remove(&key);
+                    self.keys.remove(&evdev_code);
                 }
             }
             InputEvent::PointerAbsolute {
@@ -597,12 +618,12 @@ impl InputDriver {
     }
 
     async fn release_all(&mut self) {
-        let keys: Vec<u32> = self.keys.drain().collect();
+        let keys: Vec<(u32, u32)> = self.keys.drain().map(|(_, held)| held).collect();
         let buttons: Vec<(u32, u32)> = self.buttons.drain().collect();
-        for key in keys {
+        for (console, key) in keys {
             let _ = call_noreply(
                 &self.control,
-                &console_path(0),
+                &console_path(console),
                 KEYBOARD_INTERFACE,
                 "Release",
                 &(key,),
@@ -619,6 +640,14 @@ impl InputDriver {
             )
             .await;
         }
+    }
+}
+
+fn keyboard_console(state: &ConsoleState, focused: u32) -> u32 {
+    if focused == 1 && state.has_keyboard(1) {
+        1
+    } else {
+        0
     }
 }
 
@@ -719,6 +748,18 @@ mod tests {
     }
 
     #[test]
+    fn secondary_keyboard_focus_falls_back_when_unavailable() {
+        let state = ConsoleState::default();
+        assert_eq!(keyboard_console(&state, 1), 0);
+        assert_eq!(keyboard_console(&state, u32::MAX), 0);
+        state.set_keyboard(1, true);
+        assert_eq!(keyboard_console(&state, 1), 1);
+        assert_eq!(keyboard_console(&state, 0), 0);
+        state.set_keyboard(1, false);
+        assert_eq!(keyboard_console(&state, 1), 0);
+    }
+
+    #[test]
     fn input_coalescing_preserves_discrete_event_order() {
         let (tx, mut rx) = mpsc::channel(16);
         tx.try_send(InputEvent::PointerAbsolute {
@@ -730,6 +771,7 @@ mod tests {
         })
         .unwrap();
         tx.try_send(InputEvent::Key {
+            console: 0,
             evdev_code: 30,
             pressed: true,
         })

@@ -289,6 +289,17 @@ impl Dispatch<WlSeat, ()> for WaylandState {
     }
 }
 
+impl WaylandState {
+    fn pointer_leave(&mut self) {
+        self.pointer_enter_serial = None;
+        self.seat_state.reset();
+    }
+
+    fn keyboard_leave(&mut self) {
+        self.emit_input(InputEvent::ReleaseAll);
+    }
+}
+
 impl Dispatch<WlKeyboard, ()> for WaylandState {
     fn event(
         state: &mut Self,
@@ -299,6 +310,11 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
         _queue: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                if let Some(console) = state.surface_console(&surface) {
+                    state.focused_console = console;
+                }
+            }
             wl_keyboard::Event::Key {
                 key,
                 state: WEnum::Value(key_state),
@@ -310,11 +326,12 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     _ => return,
                 };
                 state.emit_input(InputEvent::Key {
+                    console: state.focused_console,
                     evdev_code: key,
                     pressed,
                 });
             }
-            wl_keyboard::Event::Leave { .. } => state.emit_input(InputEvent::ReleaseAll),
+            wl_keyboard::Event::Leave { .. } => state.keyboard_leave(),
             wl_keyboard::Event::Keymap { fd, .. } => drop(fd),
             _ => {}
         }
@@ -337,7 +354,9 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 surface_x,
                 surface_y,
             } => {
-                let console = state.surface_console(&surface);
+                let Some(console) = state.surface_console(&surface) else {
+                    return;
+                };
                 state.focused_console = console;
                 state.pointer_enter_serial = Some(serial);
                 state.apply_cursor();
@@ -400,11 +419,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     state.emit_input(event);
                 }
             }
-            wl_pointer::Event::Leave { .. } => {
-                state.pointer_enter_serial = None;
-                state.seat_state.reset();
-                state.emit_input(InputEvent::ReleaseAll);
-            }
+            wl_pointer::Event::Leave { .. } => state.pointer_leave(),
             _ => {}
         }
     }
@@ -491,6 +506,42 @@ mod tests {
     }
 
     #[test]
+    fn pointer_focus_changes_do_not_release_held_keys() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut state = WaylandState::new(2, sender);
+        state.emit_input(InputEvent::Key {
+            console: 0,
+            evdev_code: 30,
+            pressed: true,
+        });
+        state.pointer_leave();
+        state.focused_console = 1;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(InputEvent::Key {
+                console: 0,
+                pressed: true,
+                ..
+            })
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn keyboard_leave_releases_held_keys() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut state = WaylandState::new(2, sender);
+        state.emit_input(InputEvent::Key {
+            console: 1,
+            evdev_code: 30,
+            pressed: true,
+        });
+        state.keyboard_leave();
+        assert!(matches!(receiver.try_recv(), Ok(InputEvent::Key { .. })));
+        assert!(matches!(receiver.try_recv(), Ok(InputEvent::ReleaseAll)));
+    }
+
+    #[test]
     fn outbox_preserves_discrete_events_and_latest_motion() {
         let (sender, mut receiver) = mpsc::channel(2);
         let mut outbox = InputOutbox::default();
@@ -509,6 +560,7 @@ mod tests {
                 outbox.emit(
                     &sender,
                     InputEvent::Key {
+                        console: 0,
                         evdev_code: 30,
                         pressed: true,
                     },

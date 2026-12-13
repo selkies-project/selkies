@@ -232,15 +232,15 @@ impl WaylandState {
         }
     }
 
-    pub(crate) fn surface_console(&self, surface: &WlSurface) -> u32 {
-        if self.surfaces[1]
-            .as_ref()
-            .is_some_and(|display| display.surface.id() == surface.id())
-        {
-            1
-        } else {
-            0
-        }
+    pub(crate) fn surface_console(&self, surface: &WlSurface) -> Option<u32> {
+        self.surfaces
+            .iter()
+            .position(|display| {
+                display
+                    .as_ref()
+                    .is_some_and(|display| display.surface.id() == surface.id())
+            })
+            .and_then(|slot| u32::try_from(slot).ok())
     }
 
     pub(crate) fn dimensions_for(&self, console: u32) -> (u32, u32) {

@@ -702,6 +702,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
         });
         input_sender
             .send(InputEvent::Key {
+                console: 0,
                 evdev_code: 30,
                 pressed: true,
             })
@@ -717,6 +718,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
         );
         input_sender
             .send(InputEvent::Key {
+                console: 0,
                 evdev_code: 30,
                 pressed: false,
             })
@@ -838,6 +840,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
 
         input_sender
             .send(InputEvent::Key {
+                console: 0,
                 evdev_code: 42,
                 pressed: true,
             })
@@ -886,6 +889,92 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyboard_focus_routes_to_secondary_and_shutdown_releases_owner() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start(&[0, 1]);
+        let (display_sender, _display_receiver) = display_channel();
+        let client = Arc::new(
+            QemuClient::connect(
+                &config(&peer, 2, AudioMode::Off, false),
+                display_sender,
+                AudioOut::new(),
+                Microphone::new(MICROPHONE_CAPACITY),
+            )
+            .await
+            .unwrap(),
+        );
+        let (input_sender, input_receiver) = mpsc::channel(8);
+        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+        let input_task = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.run_input(input_receiver, shutdown_receiver).await }
+        });
+
+        input_sender
+            .send(InputEvent::Key {
+                console: 1,
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 1,
+                key: 0x1e,
+                pressed: true,
+            }
+        );
+        input_sender
+            .send(InputEvent::Key {
+                console: 0,
+                evdev_code: 30,
+                pressed: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 1,
+                key: 0x1e,
+                pressed: false,
+            }
+        );
+
+        input_sender
+            .send(InputEvent::Key {
+                console: 1,
+                evdev_code: 42,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 1,
+                key: 0x2a,
+                pressed: true,
+            }
+        );
+        shutdown_sender.send(true).unwrap();
+        input_task.await.unwrap().unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 1,
+                key: 0x2a,
+                pressed: false,
+            }
+        );
+    })
+    .await
+    .expect("focused keyboard peer test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn audio_out_and_in_listeners_deliver_pcm_without_qemu() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let peer = MockPeer::start(&[0]);
@@ -893,7 +982,7 @@ async fn audio_out_and_in_listeners_deliver_pcm_without_qemu() {
         let output = AudioOut::new();
         let microphone = Microphone::new(MICROPHONE_CAPACITY);
         let client = QemuClient::connect(
-            &config(&peer, 1, AudioMode::Null, true),
+            &config(&peer, 1, AudioMode::Pulse, true),
             display_sender,
             output.clone(),
             Arc::clone(&microphone),
@@ -952,6 +1041,29 @@ async fn audio_out_and_in_listeners_deliver_pcm_without_qemu() {
     })
     .await
     .expect("audio peer test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audio_input_listener_is_skipped_without_pulseaudio() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for mode in [AudioMode::Null, AudioMode::Stdout] {
+            let peer = MockPeer::start(&[0]);
+            let (display_sender, _display_receiver) = display_channel();
+            let client = QemuClient::connect(
+                &config(&peer, 1, mode, true),
+                display_sender,
+                AudioOut::new(),
+                Microphone::new(MICROPHONE_CAPACITY),
+            )
+            .await
+            .unwrap();
+            assert_eq!(client.callback_count(), 2);
+            assert!(!peer.state.listeners.lock().await.contains_key("audio-in"));
+            assert!(peer.state.listeners.lock().await.contains_key("audio-out"));
+        }
+    })
+    .await
+    .expect("audio input registration test timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

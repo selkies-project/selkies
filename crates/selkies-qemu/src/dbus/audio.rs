@@ -38,6 +38,7 @@ pub const DEFAULT_PCM_FORMAT: PcmFormat = PcmFormat {
 /// Maximum queued microphone bytes, 500 ms at the default format.
 pub const MICROPHONE_CAPACITY: usize = 96_000;
 const OUTPUT_CHUNKS: usize = 8;
+const OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_READ_BYTES: usize = 65_536;
 
 /// A validated PCM stream layout from `AudioOutListener.Init` or `AudioInListener.Init`.
@@ -128,9 +129,29 @@ pub struct AudioChunk {
 #[derive(Debug, Default)]
 struct OutputState {
     chunks: VecDeque<AudioChunk>,
+    total_bytes: usize,
     format: PcmFormat,
     closed: bool,
     dropped: u64,
+}
+
+impl OutputState {
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.total_bytes = 0;
+    }
+
+    fn pop(&mut self) -> Option<AudioChunk> {
+        let chunk = self.chunks.pop_front()?;
+        self.total_bytes = self.total_bytes.saturating_sub(chunk.data.len());
+        Some(chunk)
+    }
+
+    fn drop_oldest(&mut self) {
+        if self.pop().is_some() {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -161,12 +182,12 @@ impl AudioOut {
     fn set_format(&self, format: PcmFormat) {
         let mut state = self.lock();
         if state.format != format {
-            state.chunks.clear();
+            state.clear();
             state.format = format;
         }
     }
 
-    fn push(&self, data: Vec<u8>) {
+    fn push(&self, mut data: Vec<u8>) {
         if data.is_empty() {
             return;
         }
@@ -174,18 +195,28 @@ impl AudioOut {
         if state.closed {
             return;
         }
-        while state.chunks.len() >= OUTPUT_CHUNKS {
-            state.chunks.pop_front();
-            state.dropped = state.dropped.saturating_add(1);
-        }
         let format = state.format;
+        let frame_bytes = usize::try_from(format.frame_bytes).unwrap_or(1).max(1);
+        let maximum_chunk = OUTPUT_BYTES / frame_bytes * frame_bytes;
+        let data = if data.len() > maximum_chunk {
+            data.split_off(data.len() - maximum_chunk)
+        } else {
+            data
+        };
+        while !state.chunks.is_empty()
+            && (state.chunks.len() >= OUTPUT_CHUNKS
+                || state.total_bytes.saturating_add(data.len()) > OUTPUT_BYTES)
+        {
+            state.drop_oldest();
+        }
+        state.total_bytes = state.total_bytes.saturating_add(data.len());
         state.chunks.push_back(AudioChunk { format, data });
         drop(state);
         self.shared.ready.notify_one();
     }
 
     fn clear(&self) {
-        self.lock().chunks.clear();
+        self.lock().clear();
     }
 
     /// Closes the queue and wakes the output thread.
@@ -196,7 +227,7 @@ impl AudioOut {
 
     /// Takes the next queued chunk without waiting.
     pub fn try_pop(&self) -> Option<AudioChunk> {
-        self.lock().chunks.pop_front()
+        self.lock().pop()
     }
 
     /// Number of chunks shed to keep playback current.
@@ -207,7 +238,7 @@ impl AudioOut {
     fn pop_blocking(&self) -> Option<AudioChunk> {
         let mut state = self.lock();
         loop {
-            if let Some(chunk) = state.chunks.pop_front() {
+            if let Some(chunk) = state.pop() {
                 return Some(chunk);
             }
             if state.closed {
@@ -708,7 +739,7 @@ pub async fn run_microphone(
     microphone: Arc<Microphone>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    if config.audio_mode != AudioMode::Pulse {
+    if !config.audio_mode.captures_input() {
         return;
     }
     let mut formats = microphone.subscribe_format();
@@ -840,6 +871,30 @@ mod tests {
         for expected in 4..12_u8 {
             assert_eq!(output.try_pop().unwrap().data, vec![expected; 4]);
         }
+    }
+
+    #[test]
+    fn playback_queue_evicts_by_bytes_and_caps_an_oversized_chunk() {
+        let output = AudioOut::new();
+        let chunk_bytes = 100 * 1024;
+        for value in 0..3_u8 {
+            output.push(vec![value; chunk_bytes]);
+        }
+        assert_eq!(output.dropped(), 1);
+        assert_eq!(output.lock().chunks.len(), 2);
+        assert_eq!(output.lock().total_bytes, 2 * chunk_bytes);
+        assert_eq!(output.try_pop().unwrap().data, vec![1; chunk_bytes]);
+        assert_eq!(output.lock().total_bytes, chunk_bytes);
+        assert_eq!(output.try_pop().unwrap().data, vec![2; chunk_bytes]);
+        assert_eq!(output.lock().total_bytes, 0);
+
+        output.push(vec![9; OUTPUT_BYTES + 12]);
+        assert_eq!(output.lock().chunks.len(), 1);
+        assert_eq!(output.lock().total_bytes, OUTPUT_BYTES);
+        let chunk = output.try_pop().unwrap();
+        assert_eq!(chunk.data.len(), OUTPUT_BYTES);
+        assert!(chunk.data.iter().all(|byte| *byte == 9));
+        assert_eq!(output.lock().total_bytes, 0);
     }
 
     #[test]
