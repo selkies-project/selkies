@@ -34,7 +34,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use nix::sys::signal::{Signal, killpg};
+#[cfg(target_os = "linux")]
 use nix::unistd::Pid;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -460,6 +462,7 @@ impl JobBoard {
         let mut board = self.inner.lock();
         if let Some(job) = board.jobs.iter_mut().find(|j| j.id == id) {
             job.pgid = Some(pgid);
+            #[cfg(target_os = "linux")]
             if job.cancel {
                 let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
             }
@@ -554,7 +557,10 @@ impl JobBoard {
             JobState::Running if !job.cancel => {
                 job.cancel = true;
                 if let Some(pgid) = job.pgid {
+                    #[cfg(target_os = "linux")]
                     let _ = killpg(Pid::from_raw(pgid), Signal::SIGTERM);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = pgid;
                 }
                 None
             }

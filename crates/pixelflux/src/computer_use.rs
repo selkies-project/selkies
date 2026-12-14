@@ -27,11 +27,15 @@ pub mod server;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The keymap library the Wayland compositor's keymap shares, where named keysym
+/// resolution has to match what the clients type.
+#[cfg(target_os = "linux")]
 use smithay::input::keyboard::xkb;
 
 use base64::Engine;
@@ -39,7 +43,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use image::{ImageBuffer, ImageFormat, Rgba};
 use serde::Deserialize;
 
+/// The command type the compositor channel carries, where a compositor exists.
+#[cfg(target_os = "linux")]
 use crate::ThreadCommand;
+/// The keysym of a literal character: the compositor's own mapping on Linux, and the
+/// Unicode-plane encoding — the same wire value — wherever that keymap does not exist.
+#[cfg(target_os = "linux")]
 use crate::wayland::keymap::keysym_for_char;
 
 fn clamp<T: PartialOrd>(v: T, lo: T, hi: T) -> T {
@@ -210,13 +219,16 @@ impl ReadbackSlot {
     }
 }
 
-/// A screenshot the GPU is still reading back into a [`ReadbackSlot`].
+/// A screenshot the GPU is still reading back into a [`ReadbackSlot`]. Linux alone: the
+/// fence it waits on is the compositor renderer's.
+#[cfg(target_os = "linux")]
 pub struct GpuReadback {
     pub(crate) slot: Arc<ReadbackSlot>,
     pub(crate) sync: smithay::backend::renderer::sync::SyncPoint,
     pub(crate) len: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl GpuReadback {
     /// Wait for the readback until `deadline`, then copy the pixels out of the slot.
     fn resolve(self, deadline: Instant) -> Result<ScreenshotBuffer, String> {
@@ -233,6 +245,8 @@ impl GpuReadback {
 /// A screenshot's pixels: in the caller's buffer, or still on their way from the GPU.
 pub enum ScreenshotPixels {
     Ready(ScreenshotBuffer),
+    /// The compositor's GPU readback, where the fence is the renderer's own.
+    #[cfg(target_os = "linux")]
     Gpu(GpuReadback),
 }
 
@@ -253,12 +267,16 @@ pub struct ScreenshotFrame {
 
 impl ScreenshotFrame {
     /// The frame with its pixels in the caller's buffer, a GPU readback waited for until
-    /// `deadline` and copied out.
+    /// `deadline` and copied out. The deadline serves the GPU arm, which is Linux's.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn resolve(self, deadline: Instant) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
         let pixels = match self.pixels {
             ScreenshotPixels::Ready(pixels) => pixels,
             ScreenshotPixels::Gpu(readback) => readback.resolve(deadline)?,
         };
+        #[cfg(not(target_os = "linux"))]
+        let ScreenshotPixels::Ready(pixels) = self.pixels;
         Ok(Self {
             pixels: ScreenshotPixels::Ready(pixels),
             ..self
@@ -266,6 +284,10 @@ impl ScreenshotFrame {
     }
 
     fn encode_png(self) -> Result<Vec<u8>, String> {
+        // The GPU arm is Linux's; off it the Ready pixels are all there are.
+        #[cfg(not(target_os = "linux"))]
+        let ScreenshotPixels::Ready(mut pixels) = self.pixels;
+        #[cfg(target_os = "linux")]
         let ScreenshotPixels::Ready(mut pixels) = self.pixels else {
             return Err("Screenshot pixels are still being read back".to_string());
         };
@@ -427,11 +449,34 @@ fn keysym_for_key_spec(name: &str) -> u32 {
     if let (Some(c), None) = (chars.next(), chars.next()) {
         return keysym_for_char(c);
     }
-    let sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS).raw();
-    if sym != 0 {
-        return sym;
+    // A name needs the keymap library, which exists where the Wayland keymap does; an
+    // unresolvable keysym is what the caller's unsupported-key path reports.
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
     }
-    xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE).raw()
+    #[cfg(target_os = "linux")]
+    {
+        let sym = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS).raw();
+        if sym != 0 {
+            return sym;
+        }
+        xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE).raw()
+    }
+}
+
+/// The Unicode-plane keysym of a literal character, the encoding the wire carries for text:
+/// the Latin-1 range as itself, everything else as its code point set high. Legacy-plane
+/// resolution needs the keymap the Wayland backend owns; a backend that maps keys itself
+/// reads the Unicode plane off this same value.
+#[cfg(not(target_os = "linux"))]
+fn keysym_for_char(c: char) -> u32 {
+    let cp = c as u32;
+    if (0x20..=0xFF).contains(&cp) {
+        cp
+    } else {
+        0x0100_0000 | cp
+    }
 }
 
 fn is_modifier(scancode: u32) -> bool {
@@ -506,12 +551,14 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Wayland implementation: every primitive is a `ThreadCommand` on the compositor's calloop
 /// channel, so injection and readback serialize naturally with rendering and encoding.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct CuWaylandBackend {
     tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
     wake_tx: smithay::reexports::calloop::channel::Sender<()>,
 }
 
+#[cfg(target_os = "linux")]
 impl CuBackend for CuWaylandBackend {
     fn name(&self) -> &'static str {
         "wayland"
@@ -941,6 +988,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
             // a virtual-keyboard client, since keys on pixelflux's own seat carry an
             // overlay keymap the inner compositor never sees. Falls through to the
             // local seat if the app socket is unreachable.
+            #[cfg(target_os = "linux")]
             if b.name() == "wayland"
                 && let Some(sock) = app_wayland_socket_path()
             {
@@ -1226,6 +1274,7 @@ fn handle_action_inner(req: CuActionRequest, b: &dyn CuBackend) -> Result<String
     }
 }
 
+#[cfg(target_os = "linux")]
 static WAYLAND_BACKEND: Mutex<Option<CuWaylandBackend>> = Mutex::new(None);
 
 /// Body of a [`record_start`] request. All fields are optional; unset ones fall back to the
@@ -1374,6 +1423,7 @@ static CU_APP_WAYLAND_DISPLAY: Mutex<Option<String>> = Mutex::new(None);
 /// and for relative pointer motion into a nested KWin session.
 pub fn set_app_wayland_display(display: Option<String>) {
     *CU_APP_WAYLAND_DISPLAY.lock().unwrap() = display.filter(|s| !s.is_empty());
+    #[cfg(target_os = "linux")]
     crate::wayland::ficlient::arm(app_wayland_socket_path());
 }
 
@@ -1381,6 +1431,7 @@ pub fn set_app_wayland_display(display: Option<String>) {
 /// local seat. The ABI value selkies set wins; a standalone CU (no selkies) falls
 /// back to PIXELFLUX_APP_WAYLAND_DISPLAY. A value naming pixelflux's own
 /// compositor means nothing is nested.
+#[cfg(target_os = "linux")]
 pub(crate) fn app_wayland_socket_path() -> Option<String> {
     let name = CU_APP_WAYLAND_DISPLAY
         .lock()
@@ -1396,6 +1447,7 @@ pub(crate) fn app_wayland_socket_path() -> Option<String> {
 
 /// Make the Wayland compositor the preferred CU backend: once a live calloop sender is
 /// registered, every subsequent request routes to it instead of an X11 connection.
+#[cfg(target_os = "linux")]
 pub fn register_wayland_backend(
     tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
     wake_tx: smithay::reexports::calloop::channel::Sender<()>,
@@ -1411,6 +1463,7 @@ pub fn register_wayland_backend(
 /// directly from its compositor; X11 subscribes via `DAMAGE` on a background connection) and
 /// returns the current screen change counter for `display`.
 pub fn screen_change_counter(display: u32) -> u64 {
+    #[cfg(target_os = "linux")]
     if WAYLAND_BACKEND.lock().unwrap().is_none() {
         crate::x11::computer_use::ensure_x11_change_watcher();
     }
@@ -1425,6 +1478,7 @@ pub fn wait_for_screen_change(
     timeout: Duration,
     quiet: Duration,
 ) -> crate::screen_change::WaitResult {
+    #[cfg(target_os = "linux")]
     if WAYLAND_BACKEND.lock().unwrap().is_none() {
         crate::x11::computer_use::ensure_x11_change_watcher();
     }
@@ -1433,6 +1487,7 @@ pub fn wait_for_screen_change(
 
 /// The registered compositor's command channel, if a Wayland compositor is running in this
 /// process. The recorder uses it to attach to (or start) a capture without any Python client.
+#[cfg(target_os = "linux")]
 pub(crate) fn wayland_command_sender()
 -> Option<smithay::reexports::calloop::channel::Sender<ThreadCommand>> {
     WAYLAND_BACKEND
@@ -1445,11 +1500,25 @@ pub(crate) fn wayland_command_sender()
 /// Pick the backend for one request: the registered Wayland compositor when present,
 /// otherwise a fresh private connection to `DISPLAY`. The X11 connection is per-request so a
 /// restarted X server never leaves the CU thread holding a dead connection.
+#[cfg(target_os = "linux")]
 pub(crate) fn resolve_backend() -> Result<Box<dyn CuBackend>, String> {
     if let Some(backend) = WAYLAND_BACKEND.lock().unwrap().clone() {
         return Ok(Box::new(backend));
     }
     crate::x11::computer_use::CuX11Backend::connect().map(|be| Box::new(be) as Box<dyn CuBackend>)
+}
+
+/// The Windows CU backend: a GDI screenshot of the desktop and `SendInput` for its actions.
+#[cfg(target_os = "windows")]
+pub(crate) fn resolve_backend() -> Result<Box<dyn CuBackend>, String> {
+    Ok(Box::new(crate::windows::computer_use::CuWindowsBackend))
+}
+
+/// The CU backend where no desktop is held: the actions report the absence rather than acting
+/// on nothing.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn resolve_backend() -> Result<Box<dyn CuBackend>, String> {
+    Err("the Computer Use backend is not wired for this OS yet".to_string())
 }
 
 /// A request a transport answers as a bad request, with the JSON reply saying why: a body that
@@ -1590,7 +1659,10 @@ mod record_path_tests {
     fn a_named_recording_stays_in_the_operators_directory() {
         assert_eq!(
             named_record_path(Some("/rec"), "take.mp4").unwrap(),
-            "/rec/take.mp4"
+            std::path::Path::new("/rec")
+                .join("take.mp4")
+                .to_string_lossy()
+                .into_owned()
         );
         for name in ["/etc/passwd", "../x.mp4", "a/b.mp4", "..", ".", ""] {
             assert!(named_record_path(Some("/rec"), name).is_err(), "{name:?}");
@@ -1604,13 +1676,16 @@ mod record_path_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::{GpuReadback, ScreenshotPixels};
     use super::{
-        GpuReadback, ReadbackSlot, ScreenshotAdmission, ScreenshotBuffers, ScreenshotFrame,
-        ScreenshotPixelFormat, ScreenshotPixels, encode_png_rgba,
+        ReadbackSlot, ScreenshotAdmission, ScreenshotBuffers, ScreenshotFrame,
+        ScreenshotPixelFormat, encode_png_rgba,
     };
     use std::io::Cursor;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+    #[cfg(target_os = "linux")]
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1694,10 +1769,12 @@ mod tests {
         }
     }
 
-    /// A fence the test signals by hand.
+    /// A fence the test signals by hand. The compositor's fence ABI is Linux's.
+    #[cfg(target_os = "linux")]
     #[derive(Debug, Default)]
     struct TestFence(std::sync::atomic::AtomicBool);
 
+    #[cfg(target_os = "linux")]
     impl smithay::backend::renderer::sync::Fence for TestFence {
         fn is_signaled(&self) -> bool {
             self.0.load(Ordering::Acquire)
@@ -1732,6 +1809,8 @@ mod tests {
         assert!(!slot.in_use());
     }
 
+    /// Linux alone: the readback it drives waits on the compositor renderer's fence.
+    #[cfg(target_os = "linux")]
     #[test]
     fn screenshot_gpu_readback_waits_for_its_fence_until_the_deadline() {
         let mapping = [9u8; 12];
@@ -1771,9 +1850,11 @@ mod tests {
     }
 
     /// Shares a [`TestFence`] with the sync point that takes it.
+    #[cfg(target_os = "linux")]
     #[derive(Debug)]
     struct TestFenceRef(Arc<TestFence>);
 
+    #[cfg(target_os = "linux")]
     impl smithay::backend::renderer::sync::Fence for TestFenceRef {
         fn is_signaled(&self) -> bool {
             self.0.is_signaled()

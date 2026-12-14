@@ -11,9 +11,11 @@
 //! archive exists; the wait before the first byte is that packing, and the temporary is
 //! unlinked as it is created, so it outlives nothing. Symlinks are not
 //! followed, FIFOs and devices are left out, and every file is read through a descriptor opened
-//! `O_NOFOLLOW` relative to its own directory's descriptor, so no link planted before the walk
-//! or swapped in during it puts content from outside the root into an archive the user asked
-//! for the tree's contents of. The root is refused like every route that acts rather than lists,
+//! without following a link relative to its own directory's descriptor, so no link planted before
+//! the walk or swapped in during it puts content from outside the root into an archive the user
+//! asked for the tree's contents of. On Windows the walk enumerates native directory handles and
+//! opens each file relative to one with normal reparse processing disabled. The root is refused
+//! like every route that acts rather than lists,
 //! view-only credentials are refused the archive like the listing and the bytes, and another
 //! site's page is refused too: an image or a link there would spend the pack on the session's
 //! cached login.
@@ -29,7 +31,6 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -37,12 +38,20 @@ use std::sync::atomic::Ordering;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use nix::fcntl::AtFlags;
-use nix::fcntl::{OFlag, openat};
-use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 use zip::write::SimpleFileOptions;
 
-use super::confine::{FileRoot, local_time};
+#[cfg(target_os = "linux")]
+use nix::fcntl::AtFlags;
+#[cfg(target_os = "linux")]
+use nix::fcntl::{OFlag, openat};
+#[cfg(target_os = "linux")]
+use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, AsRawFd};
+
+#[cfg(not(target_os = "linux"))]
+use super::confine::mtime_pair;
+use super::confine::{DirFd, FileRoot, local_time};
 use super::transfer::{Download, is_conditional, serve_paced_download};
 use super::{FilesState, RequestAuth, json_error, query_param, text};
 use crate::http::auth::Grant;
@@ -71,6 +80,7 @@ impl From<io::Error> for ArchiveError {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<nix::Error> for ArchiveError {
     fn from(e: nix::Error) -> Self {
         ArchiveError::Io(e.into())
@@ -83,24 +93,86 @@ impl From<zip::result::ZipError> for ArchiveError {
     }
 }
 
+/// An entry's `lstat` as the platform serves it to a walk: the stat struct on Linux, the
+/// standard library's metadata off it, which carries the same answers through the helpers
+/// below.
+#[cfg(target_os = "linux")]
+type EntryStat = FileStat;
+#[cfg(not(target_os = "linux"))]
+type EntryStat = std::fs::Metadata;
+
 /// The kind of a status.
+#[cfg(target_os = "linux")]
 fn kind(st: &FileStat) -> SFlag {
     SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT
+}
+
+/// Whether a walked entry is a regular file, never a link, a FIFO, or a device.
+#[cfg(target_os = "linux")]
+fn entry_is_regular(st: &EntryStat) -> bool {
+    kind(st) == SFlag::S_IFREG
+}
+
+/// Whether a walked entry is a regular file (the Linux body's docs).
+#[cfg(not(target_os = "linux"))]
+fn entry_is_regular(st: &EntryStat) -> bool {
+    st.is_file()
+}
+
+/// A walked entry's size in bytes.
+#[cfg(target_os = "linux")]
+fn entry_size(st: &EntryStat) -> u64 {
+    st.st_size as u64
+}
+
+/// A walked entry's size in bytes (the Linux body's docs).
+#[cfg(not(target_os = "linux"))]
+fn entry_size(st: &EntryStat) -> u64 {
+    st.len()
+}
+
+/// A walked entry's modification time in whole seconds.
+#[cfg(target_os = "linux")]
+fn entry_mtime(st: &EntryStat) -> i64 {
+    st.st_mtime
+}
+
+/// A walked entry's modification time in whole seconds (the Linux body's docs).
+#[cfg(not(target_os = "linux"))]
+fn entry_mtime(st: &EntryStat) -> i64 {
+    mtime_pair(st).0
+}
+
+/// The permission bits a walked entry carries into the archive: its own on Linux, and the
+/// archive's default off it, where a file holds no bits to carry.
+#[cfg(target_os = "linux")]
+fn entry_mode(st: &EntryStat) -> u32 {
+    st.st_mode & 0o777
+}
+
+/// The permission bits a walked entry carries into the archive (the Linux body's docs).
+#[cfg(not(target_os = "linux"))]
+fn entry_mode(_st: &EntryStat) -> u32 {
+    0o644
+}
+
+/// Count one non-file entry, returning whether it remains within the archive's bound. Directories
+/// and other entries carry no file bytes or ZIP entry, but still cost a bounded walk time and space.
+fn count_other(others: &mut usize, max_others: usize) -> bool {
+    *others += 1;
+    *others <= max_others
 }
 
 /// Walk the tree under `dir_fd` top-down, never descending a symlinked directory, calling
 /// `visit` for every entry that is not a directory with its own directory's descriptor, its
 /// name, its path relative to the top, and its `lstat`; `visit` returns `false` to stop.
-/// Every entry that is not a regular file, directories included, is counted in `others`, and
-/// the walk stops once it is past `max_others`: those carry no bytes and no zip entry, so the
-/// bounds `visit` keeps on the files would otherwise let a tree of nothing but directories be
-/// walked without end.
+#[cfg(target_os = "linux")]
 fn walk(
-    dir_fd: &OwnedFd,
+    dir_fd: &DirFd,
     prefix: &Path,
     others: &mut usize,
     max_others: usize,
-    visit: &mut dyn FnMut(&OwnedFd, &OsStr, &Path, &FileStat) -> bool,
+    visit: &mut dyn FnMut(&DirFd, &OsStr, &Path, &EntryStat) -> bool,
 ) -> bool {
     let Ok(listing) = std::fs::read_dir(format!("/proc/self/fd/{}", dir_fd.as_raw_fd())) else {
         return true;
@@ -115,11 +187,8 @@ fn walk(
         ) else {
             continue;
         };
-        if kind(&st) != SFlag::S_IFREG {
-            *others += 1;
-            if *others > max_others {
-                return false;
-            }
+        if kind(&st) != SFlag::S_IFREG && !count_other(others, max_others) {
+            return false;
         }
         if kind(&st) == SFlag::S_IFDIR {
             subdirs.push(name);
@@ -141,11 +210,111 @@ fn walk(
     true
 }
 
+/// Walk native Windows directory handles, refusing a link at every descent or leaf open. An
+/// entry changed after enumeration is checked again on its own handle, never opened by path.
+#[cfg(target_os = "windows")]
+fn walk(
+    dir: &DirFd,
+    prefix: &Path,
+    others: &mut usize,
+    max_others: usize,
+    visit: &mut dyn FnMut(&DirFd, &OsStr, &Path, &EntryStat) -> bool,
+) -> bool {
+    let mut subdirs = Vec::new();
+    for entry in super::windows::read_directory(dir) {
+        let Ok(entry) = entry else { continue };
+        let name = entry.name;
+        if entry.reparse {
+            if !count_other(others, max_others) {
+                return false;
+            }
+            continue;
+        }
+        if entry.directory {
+            if !count_other(others, max_others) {
+                return false;
+            }
+            subdirs.push(name);
+            continue;
+        }
+        let Some(st) = super::windows::open_read_file(dir, &name, false)
+            .ok()
+            .and_then(|file| file.metadata().ok())
+        else {
+            continue;
+        };
+        if !entry_is_regular(&st) && !count_other(others, max_others) {
+            return false;
+        }
+        if !visit(dir, &name, &prefix.join(&name), &st) {
+            return false;
+        }
+    }
+    for name in subdirs {
+        let Ok(sub) = super::windows::open_directory(dir, &name, false, false) else {
+            continue;
+        };
+        if super::windows::is_reparse(&sub).unwrap_or(true) {
+            continue;
+        }
+        if !walk(&sub, &prefix.join(&name), others, max_others, visit) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Walk by canonical path where no native directory backend exists (the Linux body's docs).
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn walk(
+    dir: &DirFd,
+    prefix: &Path,
+    others: &mut usize,
+    max_others: usize,
+    visit: &mut dyn FnMut(&DirFd, &OsStr, &Path, &EntryStat) -> bool,
+) -> bool {
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    let mut subdirs = Vec::new();
+    for entry in listing.flatten() {
+        let name = entry.file_name();
+        let Ok(st) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if st.is_dir() {
+            if !count_other(others, max_others) {
+                return false;
+            }
+            subdirs.push(name);
+            continue;
+        }
+        if !entry_is_regular(&st) && !count_other(others, max_others) {
+            return false;
+        }
+        if !visit(dir, &name, &prefix.join(&name), &st) {
+            return false;
+        }
+    }
+    for name in subdirs {
+        if !walk(
+            &dir.join(&name),
+            &prefix.join(&name),
+            others,
+            max_others,
+            visit,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The total size and count of the regular files an archive of `dir_fd` would carry, by
 /// `lstat` without reading contents, stopping as soon as either is past its bound; an entry
-/// that vanishes mid-walk is skipped rather than failing the request. A tree with more than
-/// `max_entries` entries that are not regular files counts as past the bound too.
-pub fn archive_source_bounds(dir_fd: &OwnedFd, max_entries: usize) -> (u64, usize) {
+/// that vanishes mid-walk is skipped rather than failing the request. More than `max_entries`
+/// directories or other non-file entries are also past the bound.
+pub fn archive_source_bounds(dir_fd: &DirFd, max_entries: usize) -> (u64, usize) {
     let (mut total, mut count, mut others) = (0u64, 0usize, 0usize);
     walk(
         dir_fd,
@@ -153,10 +322,10 @@ pub fn archive_source_bounds(dir_fd: &OwnedFd, max_entries: usize) -> (u64, usiz
         &mut others,
         max_entries,
         &mut |_, _, _, st| {
-            if kind(st) != SFlag::S_IFREG {
+            if !entry_is_regular(st) {
                 return true;
             }
-            total += st.st_size as u64;
+            total += entry_size(st);
             count += 1;
             total <= ARCHIVE_MAX_SOURCE_BYTES && count <= max_entries
         },
@@ -191,6 +360,51 @@ fn zip_date_time(mtime: i64) -> zip::DateTime {
     .unwrap_or_default()
 }
 
+/// Open the entry `name` in `dir` for reading without following a link, with the stat the
+/// pack reads its size, time, and mode from, or `None` where it is not a regular file: a
+/// link, a FIFO, or a device is left out of the archive rather than read.
+#[cfg(target_os = "linux")]
+fn open_regular(dir: &DirFd, name: &OsStr) -> Option<(std::fs::File, EntryStat)> {
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let fd = openat(dir.as_fd(), name, flags, Mode::empty()).ok()?;
+    let st = fstat(&fd).ok()?;
+    if kind(&st) != SFlag::S_IFREG {
+        return None;
+    }
+    Some((std::fs::File::from(fd), st))
+}
+
+/// Open a plain file relative to its pinned Windows directory, rejecting a reparse object.
+#[cfg(target_os = "windows")]
+fn open_regular(dir: &DirFd, name: &OsStr) -> Option<(std::fs::File, EntryStat)> {
+    let file = super::windows::open_read_file(dir, name, false).ok()?;
+    if super::windows::is_reparse(&file).ok()? {
+        return None;
+    }
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then_some((file, metadata))
+}
+
+/// Open an entry by resolved path where no native directory backend exists.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn open_regular(dir: &DirFd, name: &OsStr) -> Option<(std::fs::File, EntryStat)> {
+    let st = std::fs::symlink_metadata(dir.join(name)).ok()?;
+    if !st.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(dir.join(name)).ok()?;
+    Some((file, st))
+}
+
+/// One Windows entry's slash-separated name, the standard ZIP spelling expected by readers.
+#[cfg(target_os = "windows")]
+fn zip_entry_name(path: &Path) -> String {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Write the regular files under `dir_fd` to a zip archive in the temporary directory and
 /// return it open and already unlinked, so it lives exactly as long as the stream reading it.
 ///
@@ -198,7 +412,7 @@ fn zip_date_time(mtime: i64) -> zip::DateTime {
 /// bits ride along, no set-ID or sticky bit, into an archive another machine may extract; a
 /// modification time an entry cannot hold is clamped rather than failing the pack.
 pub fn build_directory_archive(
-    dir_fd: &OwnedFd,
+    dir_fd: &DirFd,
     max_entries: usize,
 ) -> Result<std::fs::File, ArchiveError> {
     let mut archive = zip::ZipWriter::new(tempfile::tempfile()?);
@@ -212,16 +426,12 @@ pub fn build_directory_archive(
         &mut others,
         max_entries,
         &mut |dir, name, rel, _| {
-            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-            let Ok(fd) = openat(dir.as_fd(), name, flags, Mode::empty()) else {
+            let Some((mut source, st)) = open_regular(dir, name) else {
                 return true;
             };
-            let Ok(st) = fstat(&fd) else {
-                return true;
-            };
-            if kind(&st) != SFlag::S_IFREG {
-                return true;
-            }
+            #[cfg(target_os = "windows")]
+            let entry_name = zip_entry_name(rel);
+            #[cfg(not(target_os = "windows"))]
             let entry_name = rel.to_string_lossy().into_owned();
             entries += 1;
             if entries > max_entries {
@@ -230,14 +440,13 @@ pub fn build_directory_archive(
             }
             let options = SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
-                .last_modified_time(zip_date_time(st.st_mtime))
-                .unix_permissions(st.st_mode & 0o777)
-                .large_file(st.st_size as u64 >= ARCHIVE_ZIP64_FROM);
+                .last_modified_time(zip_date_time(entry_mtime(&st)))
+                .unix_permissions(entry_mode(&st))
+                .large_file(entry_size(&st) >= ARCHIVE_ZIP64_FROM);
             if let Err(e) = archive.start_file(&entry_name, options) {
                 failure = Some(e.into());
                 return false;
             }
-            let mut source = std::fs::File::from(fd);
             let mut buf = vec![0u8; 1 << 20];
             loop {
                 let n = match source.read(&mut buf) {
@@ -359,8 +568,19 @@ mod tests {
     use super::*;
     use crate::http::testing::tempfile_dir;
 
-    fn open_dir(path: &Path) -> OwnedFd {
+    #[cfg(target_os = "linux")]
+    fn open_dir(path: &Path) -> DirFd {
         std::fs::File::open(path).unwrap().into()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn open_dir(path: &Path) -> DirFd {
+        crate::files::windows::open_root(path).unwrap()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    fn open_dir(path: &Path) -> DirFd {
+        path.to_path_buf()
     }
 
     /// A tree's directories and other entries are bounded like its files, so a tree of nothing

@@ -595,7 +595,8 @@ pub fn detach(port: &Arc<dyn DemandTransport>) {
     demands().detach(port);
 }
 
-#[cfg(test)]
+/// The virtual-camera devices and demand sockets the tests drive are Linux's.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::collections::HashSet;

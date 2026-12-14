@@ -24,6 +24,8 @@
 //!   for a streaming client it taps that stream (and paces recovery keyframes through the
 //!   standard `RequestIdr` command); when the output is idle it starts its own capture with no
 //!   Python callback and taps the identical delivery point.
+//! * **Windows**: every selected real monitor gets an independent
+//!   [`crate::ScreenCapture`] using WGC and H.264, and one writer of its own.
 //!
 //! Frames cross into the recorder through one bounded queue, mirroring the Unix-socket sink's
 //! isolation contract: the delivery thread only clones an `Arc` and `try_send`s, an overflowing
@@ -31,10 +33,12 @@
 //! writer thread. Timestamps are wall-clock, so the damage-driven, variable-rate frame flow
 //! lands at its true times in the MP4.
 //!
-//! Sound comes from an Ogg Opus stream on a Unix socket, the shape pcmflux serves, read by a
-//! thread of its own: the `OpusHead` declares the track, and each packet's decode time is
-//! its place under its page's granule position, laid onto the recording clock from the first
-//! packet's arrival.
+//! On Linux sound comes from an Ogg Opus stream on a Unix socket, the shape pcmflux serves,
+//! read by a thread of its own: the `OpusHead` declares the track, and each packet's decode time
+//! is its place under its page's granule position, laid onto the recording clock from the first
+//! packet's arrival. A Windows host delivers raw Opus straight from its WASAPI capture through
+//! [`write_audio_frame`], using the same arrival/sample-clock anchor without a socket hop or
+//! an audio-library dependency in pixelflux.
 //!
 //! An MP4 holds one picture size, so a recording is a set of files. Each recorded screen has a
 //! writer of its own, and a writer opens its next file when its screen's picture changes size
@@ -45,39 +49,68 @@
 //! named `-display<id>` (`take-display2.mp4`, `take-display2-2.mp4`); views are left out,
 //! the screen they show being recorded already. The first screen's files carry the audio.
 //! A caller that checked the named path hands over its directory as it opened it
-//! ([`RecordDir::Held`]), and every file is created there by name, `O_NOFOLLOW`, never by a
-//! path looked up again. The named file replaces a file of this user's alone already there, or,
+//! ([`RecordDir::Held`]), and every file is created there by its last component alone —
+//! `O_NOFOLLOW` on Linux, a reparse point never followed on Windows — never by a path looked
+//! up again. The named file replaces a file of this user's alone already there, or,
 //! where the caller keeps what is there ([`Existing::Keep`]), is created new at the first free
 //! name of `-2`, `-3` before the extension, which the recording then goes by; every later file
 //! is created new, skipping names already taken.
 
 pub mod mp4;
 pub mod ogg;
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::{write_audio_error, write_audio_frame};
 
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
+use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+#[cfg(any(target_os = "linux", all(test, target_os = "windows")))]
+use std::sync::mpsc::sync_channel;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::sync::{Arc, Mutex};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::time::Instant;
 
 use crate::CaptureSettings;
+#[cfg(target_os = "linux")]
 use crate::ThreadCommand;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::encoders::software::EncodedStripe;
 
 /// Recorder queue bound, matching the socket sink's stalled-consumer policy: a writer that
 /// falls this far behind loses frames instead of growing memory or blocking the encoder.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const QUEUE_CAP: usize = 256;
 
 /// What crosses into the writer: a video frame as its `Arc`-shared encoded payload, the byte
 /// offset where the Annex-B stream starts (past the wire header when present), the
 /// wall-clock capture time, and its screen's lifetime count ([`TapEntry::epoch`]); or an
 /// audio packet with its decode time on the 48 kHz clock.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 enum Tap {
     #[expect(
         clippy::rc_buffer,
@@ -93,10 +126,12 @@ enum Tap {
 pub const SETTLE: Duration = Duration::from_secs(1);
 
 /// Frames held at a new size while it settles; past this the size counts as settled.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const HELD_CAP: usize = 240;
 
 /// Audio packets held before the video's first IDR opens the file: ten seconds of 20 ms
 /// packets, the oldest dropped past that.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 const EARLY_AUDIO_CAP: usize = 500;
 
 /// Which capture system feeds the recording.
@@ -127,9 +162,12 @@ pub struct RecordOptions {
     pub capture: Option<CaptureSettings>,
     /// Unix socket serving an Ogg Opus stream to record as the audio track; empty for none.
     pub audio_socket: String,
-    /// On Wayland, also record every other screen that delivers frames while the recording
-    /// runs, each into files of its own; views are left out. X11 records the root, which
-    /// holds every screen already.
+    /// The track description for Opus packets the host sends through [`write_audio_frame`]
+    /// on Windows. No socket or audio dependency crosses into pixelflux; `None` is video-only.
+    #[cfg(target_os = "windows")]
+    pub audio: Option<ogg::OpusHead>,
+    /// Also record every other monitor or Wayland screen, each into files of its own. Wayland
+    /// views are left out; X11 records the root, which holds every screen already.
     pub all_screens: bool,
     /// Where the files are created: by `path`, or in a directory the caller holds.
     pub dir: RecordDir,
@@ -149,6 +187,14 @@ pub enum Existing {
     Keep,
 }
 
+/// The open directory a recording's files are created against: the POSIX descriptor the
+/// caller opened on Linux, a native directory object on Windows, and the resolved path the
+/// confinement hands back where no recorder runs.
+#[cfg(not(target_os = "windows"))]
+type HeldDir = std::os::fd::OwnedFd;
+#[cfg(target_os = "windows")]
+type HeldDir = std::fs::File;
+
 /// Where a recording's files are created.
 #[derive(Clone, Debug, Default)]
 pub enum RecordDir {
@@ -158,12 +204,13 @@ pub enum RecordDir {
     /// In this directory, each file by the last component of its path: the caller resolved
     /// the named path's directory and opened it, so a link swapped into that path since moves
     /// no file out of it. The paths stay what the status reports.
-    Held(Arc<OwnedFd>),
+    Held(Arc<HeldDir>),
     /// The named path's directory, which the caller could not open: the failure creating the
     /// named file reports, after the refusals that come before it.
     Unopened(Arc<std::io::Error>),
 }
 
+#[cfg(target_os = "linux")]
 impl RecordDir {
     /// Create the file `path` names for writing, readable by its owner alone and never through
     /// a link: truncating one already there, or with `exclusive` a new one only.
@@ -225,10 +272,53 @@ impl RecordDir {
 }
 
 /// The last component of `path`, as `openat` takes it.
+#[cfg(target_os = "linux")]
 fn leaf_name(path: &str) -> std::io::Result<CString> {
     std::path::Path::new(path)
         .file_name()
         .and_then(|name| CString::new(name.as_bytes()).ok())
+        .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(target_os = "windows")]
+impl RecordDir {
+    /// Create the file `path` names for writing, readable by its owner alone and never through
+    /// a link: truncating one already there, or with `exclusive` a new one only. Truncation
+    /// happens only after the opened handle passed those checks, and a file this call created
+    /// is rolled back where one does not.
+    fn create(&self, path: &str, exclusive: bool) -> std::io::Result<std::fs::File> {
+        let (file, created) = match self {
+            RecordDir::Path => create_by_path(path, exclusive),
+            RecordDir::Held(dir) => windows::create_in_dir(dir, &leaf_name(path)?, exclusive),
+            RecordDir::Unopened(e) => {
+                return Err(match e.raw_os_error() {
+                    Some(code) => std::io::Error::from_raw_os_error(code),
+                    None => std::io::Error::new(e.kind(), e.to_string()),
+                });
+            }
+        }?;
+        if let Err(error) = checked_windows_recording(&file) {
+            if created {
+                discard_new_recording(&file);
+            }
+            return Err(error);
+        }
+        if !exclusive && let Err(error) = file.set_len(0) {
+            if created {
+                discard_new_recording(&file);
+            }
+            return Err(error);
+        }
+        Ok(file)
+    }
+}
+
+/// The last component of `path`, as the handle-relative creation names it.
+#[cfg(target_os = "windows")]
+fn leaf_name(path: &str) -> std::io::Result<std::ffi::OsString> {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_os_string())
         .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
 }
 
@@ -250,6 +340,8 @@ impl RecordOptions {
             backend,
             capture: None,
             audio_socket: std::env::var("PIXELFLUX_RECORD_AUDIO").unwrap_or_default(),
+            #[cfg(target_os = "windows")]
+            audio: None,
             all_screens: false,
             dir: RecordDir::Path,
             existing: Existing::Replace,
@@ -271,6 +363,7 @@ impl RecordOptions {
 
 /// Live counters shared between the feeding side (delivery threads), the writer threads, and
 /// the status surfaces.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct RecShared {
     start: Instant,
     enqueued: AtomicU64,
@@ -281,6 +374,7 @@ struct RecShared {
     error: Mutex<Option<String>>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl RecShared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -313,6 +407,7 @@ impl RecShared {
 }
 
 /// One recorded screen: the files its writer has opened, the last the one being written.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct ScreenShared {
     display_id: u32,
     files: Mutex<Vec<RecordedFile>>,
@@ -362,6 +457,7 @@ pub struct RecordingStatus {
 
 /// One screen's feed in the Wayland tap; cloneable so the delivery thread can drop the
 /// registry lock before doing any work.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct TapEntry {
     tx: SyncSender<Tap>,
@@ -374,6 +470,7 @@ struct TapEntry {
     epoch: Arc<AtomicU64>,
 }
 
+#[cfg(target_os = "linux")]
 impl TapEntry {
     fn new(tx: SyncSender<Tap>, idr: Option<IdrRequester>) -> Self {
         Self {
@@ -387,6 +484,7 @@ impl TapEntry {
 
 /// The Wayland recording's screens, consulted by [`wayland_tap`] and the compositor's output
 /// notices.
+#[cfg(target_os = "linux")]
 struct WlRegistry {
     shared: Arc<RecShared>,
     keyframe_interval_us: u64,
@@ -404,6 +502,7 @@ struct WlRegistry {
     writers: Vec<thread::JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
 struct OthersCtx {
     base: String,
     dir: RecordDir,
@@ -411,12 +510,14 @@ struct OthersCtx {
 }
 
 /// Sends `ThreadCommand::RequestIdr` for one display over the compositor's command channel.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct IdrRequester {
     tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
     display_id: u32,
 }
 
+#[cfg(target_os = "linux")]
 impl IdrRequester {
     fn request(&self) {
         let _ = self.tx.send(ThreadCommand::RequestIdr {
@@ -426,6 +527,7 @@ impl IdrRequester {
 }
 
 /// How the active recording is fed and what must be torn down on stop.
+#[cfg(target_os = "linux")]
 enum RecordingMode {
     /// Recorder-owned X11 capture: its controls and capture thread.
     X11Own {
@@ -439,6 +541,7 @@ enum RecordingMode {
     WaylandAttached,
 }
 
+#[cfg(target_os = "linux")]
 struct ActiveRecording {
     path: String,
     backend: &'static str,
@@ -452,19 +555,25 @@ struct ActiveRecording {
     audio: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
 static ACTIVE: Mutex<Option<ActiveRecording>> = Mutex::new(None);
+#[cfg(target_os = "linux")]
 static LAST_FINISHED: Mutex<Option<RecordingStatus>> = Mutex::new(None);
 /// Fast idle guard for [`wayland_tap`]: the delivery threads pay one relaxed atomic load
 /// per frame while no recording is armed.
+#[cfg(target_os = "linux")]
 static WL_TAP_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
 static WL_TAP: Mutex<Option<WlRegistry>> = Mutex::new(None);
 /// The compositor's views (outputs cut from another's screen), which a recording of every
 /// screen leaves out.
+#[cfg(target_os = "linux")]
 static VIEWS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
 /// Delivery-layer feed from the Wayland pipelines (readback encode loop and zero-copy
 /// tick). Near-zero cost when idle; while recording it clones an `Arc` into the bounded
 /// queue and never blocks. A screen new to a recording of every screen gets its writer here.
+#[cfg(target_os = "linux")]
 pub(crate) fn wayland_tap(display_id: u32, stripes: &[EncodedStripe]) {
     if !WL_TAP_ARMED.load(Ordering::Relaxed) {
         return;
@@ -490,6 +599,7 @@ pub(crate) fn wayland_tap(display_id: u32, stripes: &[EncodedStripe]) {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl WlRegistry {
     /// The feed for `display_id`, starting a writer for a screen new to a recording of every
     /// screen; `None` for a screen this recording leaves out.
@@ -536,6 +646,7 @@ impl WlRegistry {
 }
 
 /// The compositor added output `id`, a view of another's screen when `view`.
+#[cfg(target_os = "linux")]
 pub(crate) fn output_created(id: u32, view: bool) {
     let mut views = VIEWS.lock().unwrap();
     let views = views.get_or_insert_with(HashSet::new);
@@ -548,6 +659,7 @@ pub(crate) fn output_created(id: u32, view: bool) {
 
 /// The compositor destroyed output `id`: the file its screen is being recorded into is
 /// closed, and the screen's next keyframe, should it come back, opens another.
+#[cfg(target_os = "linux")]
 pub(crate) fn output_destroyed(id: u32) {
     if let Some(v) = VIEWS.lock().unwrap().as_mut() {
         v.remove(&id);
@@ -565,6 +677,7 @@ pub(crate) fn output_destroyed(id: u32) {
 /// The compositor resized output `id`: a capture the recorder runs on it restarts at the new
 /// size, unless a streaming client has taken the display over. Runs on the compositor thread;
 /// the restart is queued behind the resize.
+#[cfg(target_os = "linux")]
 pub(crate) fn output_resized(id: u32, width: i32, height: i32, scale: f64) {
     if !WL_TAP_ARMED.load(Ordering::Relaxed) {
         return;
@@ -594,6 +707,7 @@ pub(crate) fn output_resized(id: u32, width: i32, height: i32, scale: f64) {
 
 /// Issue a standard request-IDR when the cadence interval has elapsed. Compare-and-swap on
 /// the last-request stamp so concurrent delivery threads emit one request per interval.
+#[cfg(target_os = "linux")]
 fn pace_idr_requests(shared: &RecShared, last: &AtomicU64, idr: &IdrRequester, interval_us: u64) {
     if interval_us == 0 {
         return;
@@ -612,6 +726,7 @@ fn pace_idr_requests(shared: &RecShared, last: &AtomicU64, idr: &IdrRequester, i
 /// Enqueue one delivered frame for muxing. Only H.264 is recordable; JPEG or another codec is
 /// counted and skipped so the surfaces can report a
 /// clear "nothing recordable" error instead of writing a corrupt file.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn offer_frame(shared: &RecShared, tx: &SyncSender<Tap>, epoch: u64, stripes: &[EncodedStripe]) {
     if stripes.is_empty() {
         return;
@@ -648,6 +763,7 @@ fn offer_frame(shared: &RecShared, tx: &SyncSender<Tap>, epoch: u64, stripes: &[
 }
 
 /// Where one screen's writer puts its files.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct ScreenOut {
     /// The recording's named path, which the file names derive from.
     base: String,
@@ -663,7 +779,11 @@ struct ScreenOut {
 
 /// The `index`th file of a screen: the named path itself for the first screen's first, then
 /// `-<index>` and, for another screen, `-display<id>` before the extension.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn file_name(base: &str, display: Option<u32>, index: u32) -> String {
+    #[cfg(target_os = "windows")]
+    let dir_end = base.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    #[cfg(not(target_os = "windows"))]
     let dir_end = base.rfind('/').map_or(0, |i| i + 1);
     let (stem, ext) = match base[dir_end..].rfind('.') {
         Some(dot) if dot > 0 => base.split_at(dir_end + dot),
@@ -681,6 +801,7 @@ fn file_name(base: &str, display: Option<u32>, index: u32) -> String {
 
 /// A file being written: its writer, its entry in the screen's list, the picture size its
 /// header states, where it starts on the recording clock, and the screen lifetime it holds.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct OpenFile {
     writer: mp4::FragmentWriter<std::io::BufWriter<std::fs::File>>,
     entry: usize,
@@ -691,6 +812,7 @@ struct OpenFile {
 }
 
 /// Frames at a new picture size, held while the size settles.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct Held {
     cfg: mp4::TrackConfig,
     samples: Vec<(Vec<u8>, bool, u64)>,
@@ -698,6 +820,7 @@ struct Held {
 }
 
 /// One screen's writer: its files, and the next one's number.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 struct ScreenFiles {
     out: ScreenOut,
     screen: Arc<ScreenShared>,
@@ -706,6 +829,7 @@ struct ScreenFiles {
     early_audio: VecDeque<(Vec<u8>, u64)>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl ScreenFiles {
     /// Open the next file at `cfg`'s picture, its timeline from `pts_us` (from zero for the
     /// named file), with the audio held for it.
@@ -844,11 +968,13 @@ impl ScreenFiles {
 }
 
 /// A recording-clock time in microseconds on the audio track's 48 kHz clock.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn audio_ticks(us: u64) -> u64 {
     us * u64::from(mp4::OPUS_TIMESCALE) / 1_000_000
 }
 
 /// Start a screen's writer thread and list the screen; `None` when the thread does not start.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn spawn_writer(
     rx: Receiver<Tap>,
     out: ScreenOut,
@@ -884,6 +1010,7 @@ fn spawn_writer(
 /// the file is closed and the next opened with them; a frame from a newer lifetime of the
 /// screen closes the file, and the next keyframe opens another. Runs until every sender is
 /// dropped (stop) or a write error occurs, then finishes the open file.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn writer_thread(
     rx: Receiver<Tap>,
     out: ScreenOut,
@@ -981,18 +1108,27 @@ fn writer_thread(
     if let Err(e) = files.close() {
         shared.set_error(e);
     }
-    if files.out.first.take().is_some() {
+    let never_written = files.out.first.take();
+    if never_written.is_some() {
         shared.set_error(
             "no recordable H.264 frames received (the session must produce a single \
              full-frame H.264 stream; JPEG and the other codecs cannot be recorded)"
                 .to_string(),
         );
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(never_written) = never_written {
+        discard_new_recording(&never_written);
+    }
+    #[cfg(target_os = "linux")]
+    if never_written.is_some() {
         files.out.dir.remove(&files.out.base);
     }
 }
 
 /// Connect to the audio sink within a moment and read its headers: the reader positioned
 /// at the first audio packet, and the `OpusHead` the track is declared from.
+#[cfg(target_os = "linux")]
 fn open_audio(path: &str) -> Result<(ogg::PageReader<UnixStream>, ogg::OpusHead), String> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let stream = loop {
@@ -1026,6 +1162,7 @@ fn open_audio(path: &str) -> Result<(ogg::PageReader<UnixStream>, ogg::OpusHead)
 /// producer that sends nothing through a silence (pcmflux's silence gate) leaves the gap
 /// before the page, which then lands after it rather than against the page before; a final
 /// page whose granule trims its end starts where the one before ended.
+#[cfg(target_os = "linux")]
 fn page_start(position: u64, granule: u64, samples: u64) -> u64 {
     granule.saturating_sub(samples).max(position)
 }
@@ -1034,6 +1171,7 @@ fn page_start(position: u64, granule: u64, samples: u64) -> u64 {
 /// clock from the first packet's arrival. Packets wait for their page's last, which carries
 /// the granule; an unfinished page's packets at the stream's end follow the page before. Ends
 /// with the stream, or on stop.
+#[cfg(target_os = "linux")]
 fn audio_thread(
     mut reader: ogg::PageReader<UnixStream>,
     tx: SyncSender<Tap>,
@@ -1102,6 +1240,7 @@ fn audio_thread(
 /// Capture settings for a recorder-owned capture: explicit settings when given (validated
 /// H.264), otherwise derived defaults, always forced to the one recordable shape (full-frame
 /// H.264, no socket rebind, scheduled recovery keyframes).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn own_capture_settings(opts: &RecordOptions) -> Result<CaptureSettings, String> {
     let mut s = match &opts.capture {
         Some(explicit) => {
@@ -1133,6 +1272,7 @@ fn own_capture_settings(opts: &RecordOptions) -> Result<CaptureSettings, String>
 }
 
 /// Start a recording. Exactly one may be active per process; returns the initial status.
+#[cfg(target_os = "linux")]
 pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
     let mut guard = ACTIVE.lock().unwrap();
     if guard.is_some() {
@@ -1401,6 +1541,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
     Ok(status)
 }
 
+#[cfg(target_os = "linux")]
 impl ActiveRecording {
     fn status(&self, active: bool) -> RecordingStatus {
         assemble_status(
@@ -1416,6 +1557,7 @@ impl ActiveRecording {
 
 /// A recording's status from its screens' files: live (`active`), or final once every writer
 /// has finished.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn assemble_status(
     path: &str,
     backend: &'static str,
@@ -1454,11 +1596,68 @@ fn assemble_status(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn arm_tap(registry: WlRegistry) {
     *WL_TAP.lock().unwrap() = Some(registry);
     WL_TAP_ARMED.store(true, Ordering::Relaxed);
 }
 
+/// Start a native Windows recording of the selected monitor, or of every monitor when
+/// `RecordOptions::all_screens` is set.
+#[cfg(target_os = "windows")]
+pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
+    windows::start(opts)
+}
+
+#[cfg(target_os = "windows")]
+pub fn stop() -> Result<RecordingStatus, String> {
+    windows::stop()
+}
+
+#[cfg(target_os = "windows")]
+pub fn status() -> Option<RecordingStatus> {
+    windows::status()
+}
+
+#[cfg(target_os = "windows")]
+pub fn finalize_on_exit() {
+    windows::finalize_on_exit();
+}
+
+#[cfg(target_os = "windows")]
+pub fn autostart_from_env() {
+    windows::autostart_from_env();
+}
+
+/// Start a recording where no capture backend exists: the entry point reports the absence
+/// rather than pretending a recording is running.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn start(_opts: RecordOptions) -> Result<RecordingStatus, String> {
+    Err("recording is not wired for this OS yet".to_string())
+}
+
+/// Stop the active recording: none can be active here.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn stop() -> Result<RecordingStatus, String> {
+    Err("no recording is active".to_string())
+}
+
+/// The current status: no recording can be active or finished here.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn status() -> Option<RecordingStatus> {
+    None
+}
+
+/// Finalize any active recording at interpreter shutdown: none can be active here.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn finalize_on_exit() {}
+
+/// `PIXELFLUX_RECORD=<path>`: recording does not exist on this OS, so the environment
+/// variable names a feature this build reports absent.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn autostart_from_env() {}
+
+#[cfg(target_os = "linux")]
 fn disarm_tap() -> Option<WlRegistry> {
     WL_TAP_ARMED.store(false, Ordering::Relaxed);
     WL_TAP.lock().unwrap().take()
@@ -1466,6 +1665,7 @@ fn disarm_tap() -> Option<WlRegistry> {
 
 /// Stop the active recording, finalize the MP4, and return the final status. Errors when no
 /// recording is active or when nothing recordable was ever received.
+#[cfg(target_os = "linux")]
 pub fn stop() -> Result<RecordingStatus, String> {
     let active = ACTIVE
         .lock()
@@ -1540,6 +1740,7 @@ pub fn stop() -> Result<RecordingStatus, String> {
 
 /// The current status: the live recording when one is active, otherwise the last finished
 /// one; `None` when the process has never recorded.
+#[cfg(target_os = "linux")]
 pub fn status() -> Option<RecordingStatus> {
     let guard = ACTIVE.lock().unwrap();
     if let Some(a) = guard.as_ref() {
@@ -1551,6 +1752,7 @@ pub fn status() -> Option<RecordingStatus> {
 
 /// Finalize any active recording at interpreter shutdown so the MP4's last buffered sample
 /// is flushed. Best-effort; the fragmented layout keeps even an unflushed file playable.
+#[cfg(target_os = "linux")]
 pub fn finalize_on_exit() {
     if ACTIVE.lock().unwrap().is_some() {
         let _ = stop();
@@ -1560,6 +1762,7 @@ pub fn finalize_on_exit() {
 /// `PIXELFLUX_RECORD=<path>`: record from process start. X11 (via `DISPLAY`) starts
 /// immediately; otherwise a background thread waits for the in-process Wayland compositor to
 /// come up and then starts. Retries transient failures until the deadline.
+#[cfg(target_os = "linux")]
 pub fn autostart_from_env() {
     use std::sync::OnceLock;
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -1652,6 +1855,7 @@ pub fn file_to_json(f: &RecordedFile) -> serde_json::Value {
 /// Open the recording's file. The recording is the desktop: readable by its owner alone,
 /// never written through a link someone else may have planted at a predictable name in a
 /// shared directory, nor into a file there that is another's, or has another name too.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn open_recording(dir: &RecordDir, path: &str) -> Result<std::fs::File, String> {
     let file = dir
         .create(path, false)
@@ -1661,6 +1865,7 @@ fn open_recording(dir: &RecordDir, path: &str) -> Result<std::fs::File, String> 
 
 /// The named file as `existing` says ([`open_recording`] where it replaces), and the path it
 /// took: the named one, or where it keeps a file already there, the first free name after it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn open_named(
     dir: &RecordDir,
     path: &str,
@@ -1677,6 +1882,7 @@ fn open_named(
 
 /// `file`, opened at `path`, made readable by its owner alone where it is this user's and has
 /// no other name.
+#[cfg(target_os = "linux")]
 fn this_users_alone(file: std::fs::File, path: &str) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = file
@@ -1690,8 +1896,99 @@ fn this_users_alone(file: std::fs::File, path: &str) -> Result<std::fs::File, St
     Ok(file)
 }
 
+/// The Windows creation inspected the handle it returned — no reparse point, no file with
+/// another name — and restricted it to the session account, so the file it hands back already
+/// is this user's alone.
+#[cfg(target_os = "windows")]
+fn this_users_alone(file: std::fs::File, _path: &str) -> Result<std::fs::File, String> {
+    Ok(file)
+}
+
+/// Mark the file this handle names for deletion when the handle closes: the rollback of the
+/// empty object the recorder itself created where a check failed after it, and of a
+/// recording's first file no recordable frame reached, the one case that removes a file the
+/// recorder opened to replace, as every backend's writer does. A file that was there before
+/// is never deleted by a check's failure.
+#[cfg(target_os = "windows")]
+fn discard_new_recording(file: &std::fs::File) {
+    use ::windows::Win32::Foundation::HANDLE;
+    use ::windows::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    use std::os::windows::io::AsRawHandle;
+    let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the file owns this borrowed handle for the call, and the information pointer and
+    // supplied size describe the operation that marks only the object this handle names deleted.
+    let _ = unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&information as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+}
+
+/// Check the object behind a Windows recording handle, not a path that could be swapped: no
+/// reparse point, no file with another name, and readable by its session account alone.
+#[cfg(target_os = "windows")]
+fn checked_windows_recording(file: &std::fs::File) -> std::io::Result<()> {
+    use ::windows::Win32::Foundation::HANDLE;
+    use ::windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    use std::os::windows::io::AsRawHandle;
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open file owns the borrowed handle for the call, and the information
+    // structure is the output this API expects.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the recording path is a reparse point",
+        ));
+    }
+    if information.nNumberOfLinks != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the recording file has another name",
+        ));
+    }
+    windows::restrict_file_access(file)
+}
+
+/// Open the named file by its path, without following a reparse point, so the object the
+/// handle names is what is written; a name already there is opened only where it is being
+/// replaced, never truncated before its handle passed the checks. The file, and whether this
+/// call created it.
+#[cfg(target_os = "windows")]
+fn create_by_path(path: &str, exclusive: bool) -> std::io::Result<(std::fs::File, bool)> {
+    use ::windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
+    };
+    use std::os::windows::fs::OpenOptionsExt;
+    let options = || {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC | DELETE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        options
+    };
+    match options().create_new(true).open(path) {
+        Ok(file) => Ok((file, true)),
+        Err(error) if !exclusive && error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok((options().open(path)?, false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Create a file the caller did not name, next to the one it did: a new file only, never one
 /// already there nor through a link, readable by its owner alone.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn open_new_recording(dir: &RecordDir, path: &str) -> std::io::Result<std::fs::File> {
     dir.create(path, true)
 }
@@ -1699,6 +1996,7 @@ fn open_new_recording(dir: &RecordDir, path: &str) -> std::io::Result<std::fs::F
 /// Create the first of a screen's file names ([`file_name`]) from the `next`th on that is
 /// free, by [`open_new_recording`], a name already taken skipped: the file and its path, `next`
 /// moved past it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn create_free(
     dir: &RecordDir,
     base: &str,
@@ -1717,21 +2015,41 @@ fn create_free(
     }
 }
 
-#[cfg(test)]
+/// Shared writer cases stand on temporary native files; compositor and socket cases name
+/// their platform beside the harness they need.
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::io::Write;
     use std::path::Path;
 
     /// A directory held by descriptor, as the caller opened it.
+    #[cfg(target_os = "linux")]
     fn held(dir: &Path) -> RecordDir {
         RecordDir::Held(Arc::new(std::fs::File::open(dir).unwrap().into()))
+    }
+
+    /// A directory held as a native object, as the caller opened it: the backup-semantics
+    /// flag is what makes a directory openable as a file.
+    #[cfg(target_os = "windows")]
+    fn held(dir: &Path) -> RecordDir {
+        use std::os::windows::fs::OpenOptionsExt;
+        RecordDir::Held(Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(::windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(dir)
+                .unwrap(),
+        ))
     }
 
     /// The recording opens only into a file of this user's alone: a new one, or one of its
     /// own made private, never through a link nor into a file that has another name too; a
     /// file it names next opens new only. By the path and in a held directory alike, and a
     /// directory the caller could not open is the failure the named file reports.
+    /// Linux alone: the hardening it probes is POSIX's.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_recording_opens_only_into_a_file_of_this_users_alone() {
         use std::os::unix::fs::PermissionsExt;
@@ -1794,6 +2112,7 @@ mod tests {
     /// free name, never through a link nor into a file already there, readable by its owner
     /// alone, by the path and in a held directory alike; the next files of a recording that
     /// took `take-3.mp4` are named after it. A recording that replaces takes the named path.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_recording_that_keeps_files_takes_the_first_free_name() {
         use std::os::unix::fs::PermissionsExt;
@@ -1819,6 +2138,40 @@ mod tests {
             assert_eq!(mode, 0o600, "{form}");
             assert_eq!(file_name(&path, None, 2), p("take-3-2.mp4"));
             assert_eq!(file_name(&path, Some(2), 1), p("take-3-display2.mp4"));
+            let (_, path) = open_named(&dir_form, &p("new.mp4"), Existing::Keep).unwrap();
+            assert_eq!(path, p("new.mp4"), "{form}: a free name is taken as it is");
+            let (_, path) = open_named(&dir_form, &p("take.mp4"), Existing::Replace).unwrap();
+            assert_eq!(path, p("take.mp4"), "{form}");
+            assert_eq!(std::fs::metadata(dir.join("take.mp4")).unwrap().len(), 0);
+        }
+    }
+
+    /// A recording that keeps the files already there creates its named file new at the first
+    /// free name, never over a file already there, by the path and in a held directory alike;
+    /// the next files of a recording that took `take-2.mp4` are named after it. A recording
+    /// that replaces takes the named path and truncates it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_recording_that_keeps_files_takes_the_first_free_name() {
+        for form in ["path", "held"] {
+            let tmp = scratch(&format!("keep-{form}"));
+            let dir = tmp.path();
+            let dir_form = if form == "held" {
+                held(dir)
+            } else {
+                RecordDir::Path
+            };
+            let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(dir.join("take.mp4"), b"first").unwrap();
+            let (_, path) = open_named(&dir_form, &p("take.mp4"), Existing::Keep).unwrap();
+            assert_eq!(path, p("take-2.mp4"), "{form}");
+            assert_eq!(
+                std::fs::read(dir.join("take.mp4")).unwrap(),
+                b"first",
+                "{form}"
+            );
+            assert_eq!(file_name(&path, None, 2), p("take-2-2.mp4"));
+            assert_eq!(file_name(&path, Some(2), 1), p("take-2-display2.mp4"));
             let (_, path) = open_named(&dir_form, &p("new.mp4"), Existing::Keep).unwrap();
             assert_eq!(path, p("new.mp4"), "{form}: a free name is taken as it is");
             let (_, path) = open_named(&dir_form, &p("take.mp4"), Existing::Replace).unwrap();
@@ -1924,6 +2277,11 @@ mod tests {
         );
         assert_eq!(file_name("/r.d/take", None, 2), "/r.d/take-2");
         assert_eq!(file_name("/r/.take", None, 2), "/r/.take-2");
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            file_name(r"C:\records\take.mp4", Some(1), 2),
+            r"C:\records\take-display1-2.mp4"
+        );
     }
 
     /// A keyframe at a new picture size closes the file and opens the next at that size once
@@ -2051,6 +2409,7 @@ mod tests {
     /// removed from there, after the directory's name was swapped for a link elsewhere: the
     /// named file, the next one at a new size, and another screen's, each reported by its
     /// named path.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_held_directory_keeps_its_files_when_its_name_is_swapped() {
         let tmp = scratch("held");
@@ -2112,6 +2471,7 @@ mod tests {
 
     /// Recording every screen: the first screen's frames go to its own writer, another screen
     /// gets a writer of its own on its first frame, and a view of a screen gets none.
+    #[cfg(target_os = "linux")]
     #[test]
     fn every_screen_routes_to_a_writer_of_its_own() {
         let tmp = scratch("route");
@@ -2187,6 +2547,8 @@ mod tests {
     /// Each packet keeps its place under its page's granule: contiguous pages follow each other,
     /// the page after a gap a gated producer left sits after that gap, the packets of one page
     /// follow one another, and a final page whose granule trims its end follows the one before.
+    /// Linux alone: it feeds the reader over a Unix socket pair.
+    #[cfg(target_os = "linux")]
     #[test]
     fn audio_packets_keep_their_place_across_a_gap() {
         let (mut writer, reader) = UnixStream::pair().unwrap();

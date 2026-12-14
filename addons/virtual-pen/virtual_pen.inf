@@ -1,0 +1,53 @@
+; This Source Code Form is subject to the terms of the Mozilla Public
+; License, v. 2.0. If a copy of the MPL was not distributed with this
+; file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={4d1e55b2-f16f-11cf-88cb-001111000030}
+Provider=%ManufacturerName%
+CatalogFile=virtual_pen.cat
+DriverVer=11/23/2026,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ManufacturerName%=Selkies,NTamd64
+
+[Selkies.NTamd64]
+%DeviceName%=VirtualPen_Install, Root\SelkiesVirtualPen
+
+[VirtualPen_Install]
+Include=hid.inf
+Needs=HID_HIDDevice
+
+[VirtualPen_Install.HW]
+AddReg=VirtualPen_DeviceReg
+
+[VirtualPen_DeviceReg]
+HKR,,DeviceType,0x00010001,1
+
+[VirtualPen_Install.Services]
+Include=hid.inf
+Needs=HID_HIDDevice.Services
+AddService=SelkiesVirtualPen,0x00000002,VirtualPen_Service_Install
+
+[VirtualPen_Service_Install]
+ServiceType=1                ; SERVICE_KERNEL_DRIVER
+StartType=3                  ; SERVICE_DEMAND_START
+ErrorControl=1               ; SERVICE_ERROR_NORMAL
+ServiceBinary=%12%\virtual_pen.sys
+
+[SourceDisksFiles]
+virtual_pen.sys=1
+
+[SourceDisksNames]
+1=%DiskName%
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[Strings]
+ManufacturerName="Selkies"
+DeviceName="Selkies Virtual Pen"
+DiskName="Selkies Virtual Pen install disk"

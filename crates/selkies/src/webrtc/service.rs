@@ -847,6 +847,10 @@ impl WebRtcService {
         {
             entry.insert("value".into(), json!(false));
         }
+        payload.insert(
+            "server_os".into(),
+            json!({"value": if cfg!(target_os = "windows") { "windows" } else { "linux" }}),
+        );
         json!({"settings": payload})
     }
 
@@ -1595,6 +1599,8 @@ impl WebRtcService {
         for pipeline in pipelines {
             pipeline.stop().await;
         }
+        #[cfg(target_os = "windows")]
+        self.deps.display.retire_displays().await;
         if let Some(registry) = self.registry.read().clone() {
             registry.close_clients();
         }

@@ -355,11 +355,9 @@ impl AppsRunner {
             reason = "the app runner, given a name valid_app_name took"
         )]
         let mut command = Command::new(&runner);
-        command
-            .arg(op.verb())
-            .arg(app)
-            .process_group(0)
-            .kill_on_drop(true);
+        command.arg(op.verb()).arg(app).kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        command.process_group(0);
         let (mut child, mut reader) = match spawn_merged(command, &env) {
             Ok(pair) => pair,
             Err(e) => {
@@ -396,16 +394,20 @@ impl AppsRunner {
                 }
             }
         }
-        use std::os::unix::process::ExitStatusExt;
         let status = match exited {
             Some(status) => status,
             None => child.wait().await,
         }
         .ok()?;
-        Some(
+        #[cfg(target_os = "linux")]
+        let code = {
+            use std::os::unix::process::ExitStatusExt;
             status
                 .code()
-                .unwrap_or_else(|| -status.signal().unwrap_or(1)),
-        )
+                .unwrap_or_else(|| -status.signal().unwrap_or(1))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let code = status.code().unwrap_or(1);
+        Some(code)
     }
 }

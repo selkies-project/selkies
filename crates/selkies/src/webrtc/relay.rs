@@ -274,6 +274,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg(target_os = "linux")]
     async fn slower_consumer_gets_recent_frames_not_a_backlog() {
         let source = latest();
         let relay = MediaRelay::new(source.clone());

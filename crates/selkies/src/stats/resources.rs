@@ -201,7 +201,7 @@ impl<T> Latch<T> {
     }
 
     /// `None` before the first use, `Some(true)` once initialized, `Some(false)` once failed.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn status(&self) -> Option<bool> {
         match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
             LatchState::Untried => None,
@@ -843,8 +843,11 @@ fn stat_value(path: &Path, key: &str) -> Option<u64> {
 
 /// The processors this process may run on.
 fn allowed_cores() -> f64 {
-    // SAFETY: a zeroed cpu_set_t is a valid empty set, and the call writes within its size.
+    // The kernel's own affinity answer, where the kernel names the calls; elsewhere the
+    // standard library's parallelism already carries the process's affinity mask.
+    #[cfg(target_os = "linux")]
     let count = unsafe {
+        // SAFETY: a zeroed cpu_set_t is a valid empty set, and the call writes within its size.
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
             libc::CPU_COUNT(&set)
@@ -852,6 +855,7 @@ fn allowed_cores() -> f64 {
             0
         }
     };
+    #[cfg(target_os = "linux")]
     if count > 0 {
         return f64::from(count);
     }
@@ -913,7 +917,7 @@ impl SystemUsage {
             cpu_dir: None,
             mem_dir: None,
             last: None,
-            system: sysinfo::System::new().ok(),
+            system: Some(sysinfo::System::new()),
         };
         for line in read_trimmed(proc_cgroup).unwrap_or_default().lines() {
             let parts: Vec<&str> = line.splitn(3, ':').collect();
@@ -1405,7 +1409,8 @@ impl ResourceMonitor {
     }
 }
 
-#[cfg(test)]
+/// The fabricated `/proc`, `/sys`, cgroup, and DRM trees are Linux resource sources.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     //! The host's CPU and memory under each cgroup layout, the DRM and NVIDIA GPU readers, and the
     //! monitor's sampling gate, driven against fabricated `/sys` and `/proc` trees with a clock the

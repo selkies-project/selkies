@@ -785,15 +785,11 @@ impl H264SampleBuilder {
                 continue;
             }
             match nal[0] & 0x1f {
-                7 => {
-                    if self.sps.as_deref() != Some(nal) {
-                        self.sps = Some(nal.to_vec());
-                    }
+                7 if self.sps.as_deref() != Some(nal) => {
+                    self.sps = Some(nal.to_vec());
                 }
-                8 => {
-                    if self.pps.as_deref() != Some(nal) {
-                        self.pps = Some(nal.to_vec());
-                    }
+                8 if self.pps.as_deref() != Some(nal) => {
+                    self.pps = Some(nal.to_vec());
                 }
                 5 => {
                     sync = true;

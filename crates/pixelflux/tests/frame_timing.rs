@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
+#![cfg(target_os = "linux")]
 
 //! Every frame a capture delivers carries its capture and encode instants, on X11 and on the
 //! in-process compositor, encoded in hardware where the node has it and in software:

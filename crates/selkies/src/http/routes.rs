@@ -140,7 +140,7 @@ async fn handle_switch(State(state): State<AppState>, _grant: Grant, body: Bytes
 /// The session's mode as `/api/session` answers it: whether the desktop shell runs, whether the
 /// window manager's menus offer the switch, whether the server may switch it, and whether the
 /// session's application runs (`null` where there is no `autostart`).
-fn session_mode_body(mode: selkies_wm::core::SessionMode) -> Json {
+fn session_mode_body(mode: crate::wm::SessionMode) -> Json {
     json!({
         "desktop": mode.desktop,
         "switchable": mode.switchable,

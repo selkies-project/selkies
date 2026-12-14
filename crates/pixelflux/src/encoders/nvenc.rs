@@ -28,12 +28,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use libloading::{Library, Symbol};
+// The dmabuf a Wayland capture or an X server hands a zero-copy session is a Linux buffer
+// object, so the type and the helpers that read it stay with the paths that produce one.
+#[cfg(target_os = "linux")]
 use smithay::backend::allocator::{Buffer, Fourcc, dmabuf::Dmabuf};
 
 use super::client_pins::{ClientPins, HostRegister, RowsOwner};
@@ -586,6 +590,7 @@ enum DmaBufInput {
 /// The fourcc a dmabuf is described with for CUDA's EGL import: the alpha-carrying twin of an
 /// X-format, since the NVIDIA driver refuses XRGB/XBGR images there while the bytes lie identically
 /// and NVENC ignores the alpha channel of ARGB/ABGR input.
+#[cfg(target_os = "linux")]
 fn egl_import_fourcc(code: Fourcc) -> Fourcc {
     match code {
         Fourcc::Xrgb8888 => Fourcc::Argb8888,
@@ -594,6 +599,7 @@ fn egl_import_fourcc(code: Fourcc) -> Fourcc {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fourcc_nvenc_format(code: Fourcc) -> Option<NV_ENC_BUFFER_FORMAT> {
     match code {
         Fourcc::Argb8888 | Fourcc::Xrgb8888 => {
@@ -1041,6 +1047,8 @@ pub(crate) fn probe_codecs(encode_node_index: i32) -> Result<Vec<(Codec, super::
     let cuda = std::mem::ManuallyDrop::new(NvencEncoder::load_cuda()?);
     let nvenc_lib = std::mem::ManuallyDrop::new(NvencEncoder::load_nvenc()?);
     nvenc_negotiate(&nvenc_lib);
+    // The ioctl filter names the render node a container was handed, a Linux kernel service.
+    #[cfg(target_os = "linux")]
     crate::nvgpufilter::install();
     unsafe {
         let res = (cuda.cuInit)(0);
@@ -2287,6 +2295,8 @@ impl NvencEncoder {
         let nvenc_lib = Arc::new(Self::load_nvenc()?);
         nvenc_negotiate(&nvenc_lib);
 
+        // The ioctl filter names the render node a container was handed, a Linux kernel service.
+        #[cfg(target_os = "linux")]
         crate::nvgpufilter::install();
 
         type Libraries = (
@@ -2910,7 +2920,7 @@ impl NvencEncoder {
                 dmabuf_cache: HashMap::new(),
                 external_inputs: Vec::new(),
                 pinned_hosts: HashMap::new(),
-                client_pins: ClientPins::default(),
+                client_pins: ClientPins,
                 cuda,
                 egl,
                 _nvenc_lib: nvenc_lib,
@@ -4542,6 +4552,10 @@ impl NvencEncoder {
     /// Encode a dmabuf frame zero-copy, by importing it through EGL into CUDA and, where the
     /// driver allows, handing the mapped plane to NVENC as its input.
     ///
+    /// Linux alone: the dmabuf, its EGL import, and the X server's blit semaphore are this OS's,
+    /// and the Windows session takes host pixels (the D3D11 input of its own capture backend is
+    /// the next milestone's).
+    ///
     /// Applies any pending ConstQP change, then works under the pushed CUDA context:
     ///
     /// 1. **Import once, cache by fd with an identity check**: the cache is keyed by the dmabuf fd
@@ -4564,6 +4578,7 @@ impl NvencEncoder {
     ///
     /// The dmabuf fd is read out before the context is pushed so an early `?` return cannot leave the
     /// CUDA context stack imbalanced.
+    #[cfg(target_os = "linux")]
     pub fn encode(
         &mut self,
         dmabuf: &Dmabuf,
@@ -4579,6 +4594,7 @@ impl NvencEncoder {
     /// (`blit_semaphore_fd`), so it runs on the GPU right behind the blit instead of after the
     /// CPU has learnt of it. NVENC reads its input on the default stream, as the copy and the
     /// convert do, so one wait there orders all of it.
+    #[cfg(target_os = "linux")]
     pub fn encode_after_blit(
         &mut self,
         dmabuf: &Dmabuf,
@@ -4591,7 +4607,9 @@ impl NvencEncoder {
 
     /// A new semaphore for the X server to signal after a blit and `encode_after_blit` to wait
     /// on: made on this session's GPU, imported into its context in place of any earlier one,
-    /// and returned as the fd the server imports.
+    /// and returned as the fd the server imports. Linux alone with the X server it serves: the
+    /// semaphore is an OPAQUE_FD pair, a Linux kernel handle.
+    #[cfg(target_os = "linux")]
     pub fn blit_semaphore_fd(&mut self) -> Result<std::os::fd::OwnedFd, String> {
         use std::os::fd::IntoRawFd;
         unsafe {
@@ -4634,6 +4652,7 @@ impl NvencEncoder {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn encode_frame(
         &mut self,
         dmabuf: &Dmabuf,
@@ -5644,7 +5663,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod gpu_tests {
     use super::*;
     use crate::encoders::reference::REFERENCE_FRAMES;
@@ -5840,6 +5859,7 @@ pub(crate) mod gpu_tests {
     /// Test helper: one CBR bench row. Encodes `seq` on `enc`, its first frame as the warm-up key
     /// frame, and prints the achieved rate at `fps`, the smallest and largest frame, and the luma
     /// PSNR of every decoded frame against its source.
+    #[cfg(target_os = "linux")]
     fn cbr_row(
         label: &str,
         enc: &mut NvencEncoder,
@@ -7254,6 +7274,7 @@ pub(crate) mod gpu_tests {
 
     /// Test helper: `value` placed so it ends where a page the process cannot touch begins, so a
     /// driver reading or writing past it faults. The mapping lives as long as the process.
+    #[cfg(target_os = "linux")]
     fn guarded<T>(value: T) -> &'static mut T {
         unsafe {
             let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
@@ -7283,6 +7304,7 @@ pub(crate) mod gpu_tests {
     /// the structs it is handed: each is placed against a page the process cannot touch, where a
     /// read or write past it faults, and every version runs in a process of its own, pinned there
     /// with `PIXELFLUX_NVENC_MAX_API`. Ignored by default.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore]
     fn gpu_the_driver_stays_inside_the_structs_it_is_handed() {
@@ -8389,6 +8411,7 @@ pub(crate) mod gpu_tests {
     /// the difference; ignored by default.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_bench_slices() {
         let (w, h) = (1920usize, 1080usize);
         let n: usize = std::env::var("NVENC_BENCH_FRAMES")
@@ -8444,6 +8467,7 @@ pub(crate) mod gpu_tests {
     /// move the target from 8000 kbit/s at 60 fps. Ignored by default.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_bench_cbr_policy() {
         let (w, h) = (1920usize, 1080usize);
         let env = |name: &str, default: usize| {
@@ -8527,6 +8551,7 @@ pub(crate) mod gpu_tests {
     /// `strictGOPTarget` off, and a quantizer ceiling of 51. Ignored by default.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_bench_cbr_rate_control() {
         let (w, h) = (1920usize, 1080usize);
         let env = |name: &str, default: usize| {
@@ -8987,6 +9012,7 @@ pub(crate) mod gpu_tests {
     /// back with neutral chroma, whichever way the driver mapped the import — pitch-linear, read
     /// in place, or a CUDA array, read through a texture. Neither case copies the RGB.
     /// Ignored by default.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore]
     fn gpu_dmabuf_chroma_is_sited_at_the_block_center() {
@@ -9030,6 +9056,7 @@ pub(crate) mod gpu_tests {
 
     /// A dmabuf painted with alternating single-pixel columns of blue and yellow, whose pair
     /// averages to gray.
+    #[cfg(target_os = "linux")]
     fn column_dmabuf(
         gbm: &gbm::Device<std::fs::File>,
         renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
@@ -9647,6 +9674,7 @@ pub(crate) mod gpu_tests {
 
     /// Thread CPU time, for the per-frame CPU cost of an encode path independent of how long
     /// the thread waited on the GPU.
+    #[cfg(target_os = "linux")]
     fn thread_cpu() -> std::time::Duration {
         let mut ts = libc::timespec {
             tv_sec: 0,
@@ -9657,6 +9685,7 @@ pub(crate) mod gpu_tests {
     }
 
     /// Test helper: run `f` `n` times and report wall and thread-CPU microseconds per call.
+    #[cfg(target_os = "linux")]
     fn per_frame(label: &str, n: usize, mut f: impl FnMut(usize)) -> (f64, f64) {
         let t0 = std::time::Instant::now();
         let c0 = thread_cpu();
@@ -9673,6 +9702,7 @@ pub(crate) mod gpu_tests {
     /// `PIXELFLUX_TEST_RENDER_NODE`, else the NVIDIA GPU's, brought up exactly as the compositor
     /// brings them up, or `None` where GBM allocates nothing there, as `probe_wayland_gpu`
     /// finds (NVIDIA's GBM backend arrived in driver 495), which the caller skips.
+    #[cfg(target_os = "linux")]
     pub(crate) fn gpu_render() -> Option<(
         gbm::Device<std::fs::File>,
         smithay::backend::renderer::gles::GlesRenderer,
@@ -9729,6 +9759,7 @@ pub(crate) mod gpu_tests {
     /// Test helper: allocate a `w×h` ARGB8888 render-target dmabuf on `gbm` and paint it with
     /// the GLES renderer — `BG` everywhere and an `FG` block at `block_rect(seed)` — waiting for
     /// the render to land before returning, as the compositor does before encoding.
+    #[cfg(target_os = "linux")]
     pub(crate) fn painted_dmabuf(
         gbm: &gbm::Device<std::fs::File>,
         renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
@@ -9746,6 +9777,7 @@ pub(crate) mod gpu_tests {
     }
 
     /// Test helper: paint `dmabuf` (`w×h`) as `painted_dmabuf` does, over what it held.
+    #[cfg(target_os = "linux")]
     pub(crate) fn paint_dmabuf(
         renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
         dmabuf: &mut Dmabuf,
@@ -9862,6 +9894,7 @@ pub(crate) mod gpu_tests {
     /// a render node of the NVIDIA GPU.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_dmabuf_direct_and_copy_paths_decode_to_the_paint() {
         use crate::webcam::decode::{Codec, VideoDecoder};
         let (w, h) = (1920u32, 1080u32);
@@ -9947,6 +9980,7 @@ pub(crate) mod gpu_tests {
     /// the streams for a decoder that takes them. Ignored by default.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_dmabuf_ten_bit_arms_agree() {
         let (w, h) = (1920u32, 1080u32);
         let Some((gbm, mut renderer)) = gpu_render() else {
@@ -10078,6 +10112,7 @@ pub(crate) mod gpu_tests {
     /// adaptive quantization, 1080p CBR on both codecs. Prints all; ignored by default.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_bench_tuning() {
         let (w, h) = (1920u32, 1080u32);
         let n: usize = std::env::var("NVENC_BENCH_FRAMES")
@@ -10353,6 +10388,7 @@ pub(crate) mod gpu_tests {
     /// copy, 1080p, two painted buffers alternating. Prints both; ignored by default.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_bench_dmabuf_paths() {
         let (w, h) = (1920u32, 1080u32);
         let n: usize = std::env::var("NVENC_BENCH_FRAMES")
@@ -10396,6 +10432,7 @@ pub(crate) mod gpu_tests {
     /// upload as a synchronous copy. Prints all; ignored by default.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_bench_readback_upload() {
         let (w, h) = (1920u32, 1080u32);
         let n: usize = std::env::var("NVENC_BENCH_FRAMES")
@@ -10483,6 +10520,7 @@ pub(crate) mod gpu_tests {
     /// default.
     #[test]
     #[ignore]
+    #[cfg(target_os = "linux")]
     fn gpu_bench_lock_strategies() {
         let s = settings(1920, 1080, 60.0);
         let mut enc = host_session(&s).expect("NVENC init");
@@ -11163,6 +11201,7 @@ mod decision_tests {
     /// The dmabuf fourcc picks the NVENC packed format with the same byte order: XR24 / AR24 are
     /// B,G,R,A in memory and so NVENC `ARGB`; XB24 / AB24 are R,G,B,A and so `ABGR`; anything else
     /// has no packed 8-bit NVENC equivalent.
+    #[cfg(target_os = "linux")]
     #[test]
     fn fourcc_selects_nvenc_byte_order() {
         for code in [Fourcc::Argb8888, Fourcc::Xrgb8888] {
@@ -11189,6 +11228,7 @@ mod decision_tests {
     }
 
     /// The EGL import names X-formats by their alpha twin and leaves everything else alone.
+    #[cfg(target_os = "linux")]
     #[test]
     fn egl_import_names_alpha_twins() {
         assert_eq!(egl_import_fourcc(Fourcc::Xrgb8888), Fourcc::Argb8888);

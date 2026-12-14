@@ -33,18 +33,29 @@ pub const UDP_SOCKET_BUFFER_SIZE: usize = 262_144;
 
 /// The local addresses host candidates are gathered on, but those of the interfaces `ignored`
 /// names: each entry an interface name, or a prefix of names ending in `*`.
+///
+/// Windows reports tentative IPv4 addresses while duplicate-address detection is still running;
+/// binding one at an ephemeral port distinguishes those from an address that is ready. Each probe
+/// closes at once and sends nothing, so candidates that cannot be bound never reach a mux, where
+/// opening the real port would fail.
 pub fn host_addresses(use_ipv4: bool, use_ipv6: bool, ignored: &[String]) -> Vec<IpAddr> {
     let Ok(interfaces) = rtc_shared::ifaces::ifaces() else {
         return Vec::new();
     };
-    gatherable(
+    let addresses = gatherable(
         interfaces
             .iter()
             .filter_map(|interface| Some((interface.name.as_str(), interface.addr?))),
         use_ipv4,
         use_ipv6,
         ignored,
-    )
+    );
+    #[cfg(target_os = "windows")]
+    let addresses = addresses
+        .into_iter()
+        .filter(|address| std::net::UdpSocket::bind((*address, 0)).is_ok())
+        .collect();
+    addresses
 }
 
 /// The addresses among `interfaces`, each an interface name and one of its addresses, that
@@ -61,10 +72,8 @@ fn gatherable<'a>(
             continue;
         }
         match addr {
-            SocketAddr::V4(v4) if use_ipv4 => {
-                if !v4.ip().is_loopback() {
-                    addresses.push(IpAddr::V4(*v4.ip()));
-                }
+            SocketAddr::V4(v4) if use_ipv4 && !v4.ip().is_loopback() => {
+                addresses.push(IpAddr::V4(*v4.ip()));
             }
             SocketAddr::V6(v6) if use_ipv6 && !v6.ip().is_loopback() && v6.scope_id() == 0 => {
                 addresses.push(IpAddr::V6(*v6.ip()));

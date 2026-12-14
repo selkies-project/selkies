@@ -25,6 +25,7 @@ use crate::settings::{settings, socket_dir};
 /// on; the facts a log reader needs before any client line makes sense.
 pub fn startup_summary() -> String {
     let s = settings();
+    #[cfg(target_os = "linux")]
     let backend = if s.wayland().on {
         let host = s.wayland_host_display();
         if host.is_empty() {
@@ -41,6 +42,8 @@ pub fn startup_summary() -> String {
                 .unwrap_or_else(|| "no DISPLAY".into())
         )
     };
+    #[cfg(not(target_os = "linux"))]
+    let backend = "Windows".to_string();
     let (lo, hi) = s.framerate();
     let fps = if lo == hi {
         format!("{lo}")
@@ -89,6 +92,7 @@ async fn wait_for_app_ready() {
 
 /// Resolve until the first of SIGTERM, SIGHUP, or Ctrl-C; later signals are absorbed while
 /// the teardown runs.
+#[cfg(target_os = "linux")]
 async fn shutdown_signal() -> &'static str {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).ok();
@@ -98,6 +102,14 @@ async fn shutdown_signal() -> &'static str {
         _ = async { match term.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => "SIGTERM",
         _ = async { match hup.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => "SIGHUP",
     }
+}
+
+/// Resolve until Ctrl-C, the one signal the console carries on this OS; later signals are
+/// absorbed while the teardown runs.
+#[cfg(not(target_os = "linux"))]
+async fn shutdown_signal() -> &'static str {
+    let _ = tokio::signal::ctrl_c().await;
+    "Ctrl-C"
 }
 
 /// Bring the pixelflux compositor socket up on Wayland before any session app starts, so an
@@ -110,6 +122,8 @@ async fn shutdown_signal() -> &'static str {
 /// desktop, whose applications are this compositor's own clients, it starts at the configured
 /// DPI's scale too; a session compositor an image runs is scaled once the service starts
 /// ([`crate::session_screens::SessionScreens::realize_startup_dpi`]).
+/// Linux alone: the compositor it brings up is the in-process Wayland one.
+#[cfg(target_os = "linux")]
 fn bring_up_wayland() {
     let ((width, height), render, auto_gpu, cursor, host, socket, scale) = {
         let s = settings();
@@ -174,6 +188,10 @@ fn bring_up_wayland() {
         Err(e) => warn!(target: "server", "Wayland display not initialized: {e}"),
     }
 }
+
+/// Nothing to bring up where no compositor runs: the Wayland socket is Linux's.
+#[cfg(not(target_os = "linux"))]
+fn bring_up_wayland() {}
 
 /// Say where Computer Use is served and open the listener a bind names
 /// (`http::computer_use`); a listener that cannot come up is a warning, and the session goes

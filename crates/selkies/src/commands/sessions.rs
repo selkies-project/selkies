@@ -338,7 +338,8 @@ impl Desktops {
     }
 }
 
-#[cfg(test)]
+/// The session sockets and process identities the tests create are Linux's.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

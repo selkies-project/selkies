@@ -27,6 +27,8 @@ const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// Held around spawning coturn, and shared by the tests that rebind a port they just closed:
 /// a forked child holds a copy of every socket until it execs, keeping a closed port bound.
 static FORK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+/// One quiet port window is loaned to one test at a time, including while its reader shuts down.
+static PORT_WINDOWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn free_udp_port() -> u16 {
     std::net::UdpSocket::bind((LOOPBACK, 0))
@@ -1497,10 +1499,12 @@ fn port_range_bounds_are_rejected_rather_than_clamped() {
     );
 }
 
-/// A window whose `taken` lowest ports are held, with its highest free.
+/// A quiet non-ephemeral window whose `taken` lowest ports are held, with its highest free.
+///
+/// Selecting this window through the kernel's ephemeral allocator lets another parallel test
+/// claim the freed port before the ICE gatherer reaches it.
 fn occupied_window(taken: u16) -> ((u16, u16), Vec<std::net::UdpSocket>, u16) {
-    for _ in 0..20 {
-        let base = free_udp_port();
+    for base in 20000u16..=30000 {
         if base.checked_add(taken).is_none() {
             continue;
         }
@@ -1526,8 +1530,8 @@ fn occupied_window(taken: u16) -> ((u16, u16), Vec<std::net::UdpSocket>, u16) {
 
 #[tokio::test]
 async fn host_candidates_bind_inside_the_window() {
-    let base = free_udp_port().min(65535 - 24);
-    let window = (base, base + 24);
+    let _port_window = PORT_WINDOWS.lock().await;
+    let (window, _held, _) = occupied_window(24);
     let config = IceConfig {
         port_range: Some(window),
         ..loopback_config(true, false)
@@ -1542,6 +1546,7 @@ async fn host_candidates_bind_inside_the_window() {
 
 #[tokio::test]
 async fn held_ports_are_retried_past_in_every_order() {
+    let _port_window = PORT_WINDOWS.lock().await;
     let _no_fork = FORK.read().await;
     let (window, held, free) = occupied_window(3);
     let ordered: Vec<u16> = (window.0..=window.1).collect();

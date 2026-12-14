@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
+#![cfg(target_os = "linux")]
 
 //! Screenshots of the in-process Wayland compositor, as a Computer Use client takes them: a
 //! view answers at its own size with no capture running, two outputs asked at once both

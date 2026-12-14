@@ -118,6 +118,12 @@ impl WebRtcService {
     /// current size would churn RandR or restart the capture for nothing; the last request counts
     /// as applied too, or a request the realized size differs from would read as pending forever.
     pub(crate) async fn resize_primary_display(&self, res: &str) {
+        // A VNC framebuffer owns its geometry; a client resize would restart the capture and
+        // drop the console's only viewer.
+        if !settings().vnc_url().is_empty() {
+            debug!(target: "webrtc", "VNC source owns the framebuffer size; ignoring resize to {res}");
+            return;
+        }
         if self.server_locked_dims().is_some() {
             warn!(target: "webrtc", "Client attempted to resize to {res} but server is in manual resolution mode. Request ignored.");
             return;
@@ -166,55 +172,61 @@ impl WebRtcService {
             info!(target: "webrtc", "Wayland capture resized to {w}x{h} (requested {target_w}x{target_h})");
             return;
         }
-        let mut rects = HashMap::new();
-        rects.insert("primary".to_string(), (0, 0, target_w, target_h));
-        self.retarget_ahead_of_root(&rects, target_w, target_h)
-            .await;
-        let realized = self
-            .deps
-            .display
-            .resize_display(&format!("{target_w}x{target_h}"), pipeline.framerate())
-            .await;
-        match realized {
-            Some((realized_w, realized_h)) => {
-                if (realized_w, realized_h) != (target_w, target_h) {
-                    info!(target: "webrtc", "resize_display realized {realized_w}x{realized_h} for request {target_w}x{target_h}");
-                }
-                let (stream_w, stream_h) = if (realized_w, realized_h) != (target_w, target_h)
-                    && realized_w >= target_w
-                    && realized_h >= target_h
-                {
-                    // A mode rounded past the request (RandR's 8-pixel cells) streams the requested
-                    // size from its origin, so the page draws it 1:1 rather than scaled by the
-                    // rounding.
-                    pipeline
-                        .update_capture_region(0, 0, target_w, target_h)
-                        .await;
-                    (target_w, target_h)
-                } else {
-                    pipeline.follow_root().await;
-                    (realized_w, realized_h)
-                };
-                let (_, _, region) = pipeline.geometry();
-                pipeline.set_geometry(stream_w, stream_h, region);
-                {
-                    let mut st = self.st.lock();
-                    st.last_resize_success = true;
-                    st.last_resize_request = Some((target_w, target_h));
-                    if let Some(d) = st.displays.get_mut("primary") {
-                        d.width = stream_w;
-                        d.height = stream_h;
+        {
+            let mut rects = HashMap::new();
+            rects.insert("primary".to_string(), (0, 0, target_w, target_h));
+            self.retarget_ahead_of_root(&rects, target_w, target_h)
+                .await;
+            let realized = self
+                .deps
+                .display
+                .resize_display(&format!("{target_w}x{target_h}"), pipeline.framerate())
+                .await;
+            match realized {
+                Some((realized_w, realized_h)) => {
+                    if (realized_w, realized_h) != (target_w, target_h) {
+                        info!(target: "webrtc", "resize_display realized {realized_w}x{realized_h} for request {target_w}x{target_h}");
                     }
+                    let (stream_w, stream_h) = if !cfg!(target_os = "windows")
+                        && (realized_w, realized_h) != (target_w, target_h)
+                        && realized_w >= target_w
+                        && realized_h >= target_h
+                    {
+                        // A mode rounded past the request (RandR's 8-pixel cells) streams the requested
+                        // size from its origin, so the page draws it 1:1 rather than scaled by the
+                        // rounding.
+                        pipeline
+                            .update_capture_region(0, 0, target_w, target_h)
+                            .await;
+                        (target_w, target_h)
+                    } else {
+                        pipeline.follow_root().await;
+                        (realized_w, realized_h)
+                    };
+                    let (_, _, region) = pipeline.geometry();
+                    pipeline.set_geometry(stream_w, stream_h, region);
+                    #[cfg(target_os = "windows")]
+                    // WGC must reopen on the newly primary output; its region call is a no-op.
+                    pipeline.restart_screen().await;
+                    {
+                        let mut st = self.st.lock();
+                        st.last_resize_success = true;
+                        st.last_resize_request = Some((target_w, target_h));
+                        if let Some(d) = st.displays.get_mut("primary") {
+                            d.width = stream_w;
+                            d.height = stream_h;
+                        }
+                    }
+                    self.engine
+                        .send_remote_resolution(&format!("{stream_w}x{stream_h}"), "primary");
                 }
-                self.engine
-                    .send_remote_resolution(&format!("{stream_w}x{stream_h}"), "primary");
+                None => {
+                    error!(target: "webrtc", "resize_display('{target_w}x{target_h}') reported failure");
+                    self.st.lock().last_resize_success = false;
+                }
             }
-            None => {
-                error!(target: "webrtc", "resize_display('{target_w}x{target_h}') reported failure");
-                self.st.lock().last_resize_success = false;
-            }
+            pipeline.revive_screen().await;
         }
-        pipeline.revive_screen().await;
     }
 
     /// Grow first, shrink after: before the X11 root changes to `root_w`x`root_h`, move each live

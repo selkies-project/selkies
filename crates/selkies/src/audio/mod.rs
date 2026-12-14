@@ -37,26 +37,58 @@
 //! opens a surround capture with (`SURROUND_SINK_MAPS`), so the sound server has nothing to remix
 //! between them: applications see a 5.1 or 7.1 device rather than a stereo one whose two channels
 //! the capture would only spread over six or eight.
+//!
+//! The data planes run with pcmflux on Linux and Windows. Linux also drives the sound-server
+//! control plane above; the Windows engine and microphone uplink use WASAPI. On other targets
+//! `stub.rs` answers the surface the transports and routes reach, reporting that no backend is
+//! wired so audio and microphone messages keep their wire shape and receive explicit refusals.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+#[cfg(target_os = "linux")]
 mod control;
+#[cfg(target_os = "linux")]
 mod engine;
+#[cfg(target_os = "windows")]
+#[path = "engine.rs"]
+mod engine_win;
+#[cfg(target_os = "linux")]
 mod microphone;
+#[cfg(target_os = "windows")]
+mod microphone_win;
+#[cfg(target_os = "linux")]
 mod pulse;
+#[cfg(not(target_os = "linux"))]
+mod stub;
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use pcmflux::AudioCaptureSettings;
 
+#[cfg(target_os = "linux")]
 pub use control::{
     AudioControl, AudioControlError, BackendKind, Connector, ControlBackend, PactlRunner,
     PulseNode, ensure_capture_sink, parse_pactl_list,
 };
+#[cfg(target_os = "linux")]
 pub use engine::{
     AUDIO_RED_DISTANCE, AudioEngine, AudioGuard, AudioPacket, ClientId, Framing, HEALTH_INTERVAL,
     HealthCheck, HealthMonitor, PtsClock, RED_SETTLE, RESTART_FLOOR, RedCapability,
 };
+#[cfg(target_os = "windows")]
+pub use engine_win::{
+    AUDIO_RED_DISTANCE, AudioEngine, AudioGuard, AudioPacket, ClientId, Framing, HEALTH_INTERVAL,
+    HealthCheck, HealthMonitor, PtsClock, RED_SETTLE, RESTART_FLOOR, RedCapability,
+};
+#[cfg(target_os = "linux")]
 pub use microphone::{MicWrite, MicrophoneUplink, microphone_playback_settings};
+#[cfg(target_os = "windows")]
+pub use microphone_win::{MicWrite, MicrophoneUplink, microphone_playback_settings};
+#[cfg(target_os = "linux")]
 pub use pulse::PulseBackend;
+#[cfg(not(target_os = "linux"))]
+pub use stub::{AudioControl, BackendKind, PulseNode, ensure_capture_sink};
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub use stub::{AudioEngine, AudioPacket, Framing, MicWrite, MicrophoneUplink};
 
 /// The sink whose monitor the server captures when `audio_device_name` names none.
 pub const DEFAULT_CAPTURE_SINK: &str = "output";
@@ -125,6 +157,7 @@ pub fn capture_channels() -> i32 {
 /// zeros, so a WebRTC receiver extrapolating across the gap extrapolates silence. Its concealment
 /// counter rises for the same reason, which is why that counter says nothing about loss on a
 /// quiet desktop.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn opus_capture_settings(
     audio_device_name: Option<&str>,
     channels: i32,
@@ -146,6 +179,8 @@ pub fn opus_capture_settings(
     }
 }
 
+/// The settings the audio module's own tests install.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[cfg(test)]
 pub(crate) fn install_test_settings() {
     crate::settings::install(crate::settings::Settings::parse(&[], &|_| None));
@@ -163,6 +198,8 @@ mod tests {
         assert_eq!(capture_sink_name(Some(".monitor")), "output");
     }
 
+    /// The pcmflux settings are a property of the native capture backends.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn opus_capture_settings_pin_the_latency_floor_to_the_frame() {
         let s = opus_capture_settings(Some("output.monitor"), 2, 128000, 10.0);

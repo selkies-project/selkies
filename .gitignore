@@ -36,3 +36,5 @@ docs/reference/
 
 # Vite's dependency cache for the touch gamepad's test page
 web/universal-touch-gamepad/.vite/
+
+.env

@@ -3,6 +3,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
+
+#![cfg(target_os = "linux")]
+
 //! The agent's change-driven wait on X11, against an X server of its own. One test, since the
 //! process keeps one watcher of the root, on the display it first saw.
 

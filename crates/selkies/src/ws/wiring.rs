@@ -103,6 +103,18 @@ impl CaptureHandle for DisplayCapture {
         text(DisplayCapture::update_capture_region(self, x, y, w, h))
     }
 
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        let info = DisplayCapture::stream_info(self)?.info;
+        if info.source_width <= 0 || info.source_height <= 0 || info.width <= 0 || info.height <= 0
+        {
+            return None;
+        }
+        Some((
+            f64::from(info.source_width) / f64::from(info.width),
+            f64::from(info.source_height) / f64::from(info.height),
+        ))
+    }
+
     fn active_codec(&self) -> Option<String> {
         DisplayCapture::active_codec(self)
     }
@@ -422,11 +434,20 @@ impl Display for ServerDisplay {
     }
 
     async fn host_output_capacity(&self) -> Option<i64> {
-        let compositor = pixelflux::running_compositor()?;
-        tokio::task::spawn_blocking(move || compositor.output_capacity().ok())
-            .await
-            .ok()
-            .flatten()
+        // Off Linux no compositor runs in this process, so the answer is the one a Linux
+        // session without one gives.
+        #[cfg(target_os = "linux")]
+        {
+            let compositor = pixelflux::running_compositor()?;
+            tokio::task::spawn_blocking(move || compositor.output_capacity().ok())
+                .await
+                .ok()
+                .flatten()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     fn session_screen_capability(&self) -> (bool, String) {
@@ -594,6 +615,10 @@ impl InputHost for WsInputHost {
                 )
             })
             .collect()
+    }
+
+    fn video_to_native_scale(&self, display_id: &str) -> Option<(f64, f64)> {
+        self.service.capture_of(display_id)?.video_to_native_scale()
     }
 
     async fn resize(&self, resolution: &str, display_id: &DisplayId) {

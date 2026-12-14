@@ -18,8 +18,8 @@
 //!   session's applications preload
 //! - `share/selkies/`: the xkb data and the buses' configuration
 //!
-//! A single-file executable unpacks this tree, its `bin/selkies` included, and becomes that
-//! server before anything else ([`super::carried`]), so nothing here differs for it.
+//! On Linux, a single-file executable unpacks this tree, its `bin/selkies` included, and becomes
+//! that server before anything else, so nothing here differs for it.
 //!
 //! The launcher takes each program from the bundle where the bundle has it and from the host
 //! otherwise ([`Bundle::program`]), passing the bundled one the paths its compiled-in defaults
@@ -190,6 +190,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn the_session_takes_bin_the_bundles_xkb_where_the_host_has_none_and_unnamed_interposers() {
         let root = tree();
         let bundle = Bundle::at(&root).unwrap();

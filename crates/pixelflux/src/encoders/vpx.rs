@@ -38,7 +38,7 @@
 //! took 1.6 without the map, and VP9 0.6 where it took 1.9; a 256x256 change beside a clean
 //! screen at 2560x1600 took VP8 3.5 ms where it took 4.5, and VP9 4.1 where it took 6.4.
 
-use std::ffi::{CStr, c_int, c_long, c_uint, c_void};
+use std::ffi::{CStr, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
 
 use codec_sys::vpx::*;
@@ -109,7 +109,7 @@ pub fn encodes_444() -> bool {
 /// need.
 pub fn encodes_ten_bit() -> bool {
     (unsafe { vpx_codec_get_caps(vpx_codec_vp9_cx()) })
-        & vpx_codec_caps_t::from(VPX_CODEC_CAP_HIGHBITDEPTH)
+        & VPX_CODEC_CAP_HIGHBITDEPTH as vpx_codec_caps_t
         != 0
 }
 
@@ -298,7 +298,7 @@ impl VpxEncoder {
                 iface,
                 &me.cfg,
                 if ten_bit {
-                    vpx_codec_flags_t::from(VPX_CODEC_USE_HIGHBITDEPTH)
+                    VPX_CODEC_USE_HIGHBITDEPTH as vpx_codec_flags_t
                 } else {
                     0
                 },
@@ -967,11 +967,7 @@ impl VpxEncoder {
         }
         let key = force_idr || !self.references.has_reference();
         let pts = self.references.next_pts();
-        let mut flags: c_long = if key {
-            c_long::from(VPX_EFLAG_FORCE_KF)
-        } else {
-            0
-        };
+        let mut flags: c_long = if key { VPX_EFLAG_FORCE_KF as c_long } else { 0 };
         self.plan = self.references.plan(key);
         self.arm_active_map(!key && self.last_refresh.refreshes(self.plan.predict_from))?;
         self.active_map.clear();
@@ -1001,7 +997,7 @@ impl VpxEncoder {
                 }
             }
             _ => {
-                flags |= c_long::from(VP8_EFLAG_NO_UPD_ENTROPY);
+                flags |= VP8_EFLAG_NO_UPD_ENTROPY as c_long;
                 if !key {
                     for (buffer, no_ref, no_upd, force) in [
                         (
@@ -1024,12 +1020,12 @@ impl VpxEncoder {
                         ),
                     ] {
                         if self.plan.predict_from != buffer {
-                            flags |= c_long::from(no_ref);
+                            flags |= no_ref as c_long;
                         }
                         if self.plan.refresh.refreshes(buffer) {
-                            flags |= c_long::from(force);
+                            flags |= force as c_long;
                         } else {
-                            flags |= c_long::from(no_upd);
+                            flags |= no_upd as c_long;
                         }
                     }
                 }
@@ -1072,7 +1068,7 @@ impl VpxEncoder {
                 pts as i64,
                 1,
                 flags,
-                u64::from(VPX_DL_REALTIME),
+                VPX_DL_REALTIME as c_ulong,
             )
         };
         if res != VPX_CODEC_OK {

@@ -1,0 +1,47 @@
+; This Source Code Form is subject to the terms of the Mozilla Public
+; License, v. 2.0. If a copy of the MPL was not distributed with this
+; file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={4d1e55b2-f16f-11cf-88cb-001111000030}
+Provider=%ManufacturerName%
+CatalogFile=virtual_usb.cat
+DriverVer=11/25/2026,1.0.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ManufacturerName%=Selkies,NTamd64
+
+[Selkies.NTamd64]
+%DeviceName%=VirtualUsb_Install, Root\SelkiesVirtualUsb
+
+[VirtualUsb_Install]
+Include=hid.inf
+Needs=HID_HIDDevice
+
+[VirtualUsb_Install.Services]
+Include=hid.inf
+Needs=HID_HIDDevice.Services
+AddService=SelkiesVirtualUsb,0x00000002,VirtualUsb_Service_Install
+
+[VirtualUsb_Service_Install]
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\virtual_usb.sys
+
+[SourceDisksFiles]
+virtual_usb.sys=1
+
+[SourceDisksNames]
+1=%DiskName%
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[Strings]
+ManufacturerName="Selkies"
+DeviceName="Selkies Virtual USB"
+DiskName="Selkies Virtual USB install disk"

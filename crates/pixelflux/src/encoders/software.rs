@@ -30,9 +30,15 @@ use super::session::PeakOffset;
 #[cfg(feature = "gpl")]
 use super::sps::{WideFrameNum, h264_frame_num_range};
 use crate::CaptureSettings;
+#[cfg(not(target_os = "linux"))]
+use crate::geometry::{Physical, Rectangle};
 use crate::ledger::{BlockLedger, RefinePace, RefreshPace};
 use crate::pipeline::{Cleanup, Damage};
 use rayon::prelude::*;
+/// The geometry the stripes are cut from: smithay's Rectangle on Linux, where the capture
+/// backends hand the pipeline smithay rectangles and this must be the same type, and the
+/// crate's own geometry anywhere else, where smithay does not build.
+#[cfg(target_os = "linux")]
 use smithay::utils::{Physical, Rectangle};
 #[cfg(feature = "gpl")]
 use std::ffi::CString;
@@ -2022,7 +2028,7 @@ impl FrameTiming {
         let timing = FrameTiming {
             capture_ns,
             encode_start_ns,
-            encode_end_ns: crate::wayland::host::now_ns(),
+            encode_end_ns: crate::clock::now_ns(),
         };
         for stripe in stripes {
             stripe.timing = timing;
@@ -3491,7 +3497,7 @@ mod tests {
         assert!(super::rate_control(&cbr).1 > 0);
     }
 
-    use super::{Codec, StripeState, compute_stripe_geometries};
+    use super::{Codec, Rectangle, StripeState, compute_stripe_geometries};
 
     /// Without `gpl` a constant-rate stripe is cleaned up through OpenH264's rate control past the
     /// frames it skips: a page coded far over the target is followed by seconds of skipped frames,
@@ -3791,7 +3797,7 @@ mod tests {
             ..Default::default()
         };
         let mut stripes = Vec::new();
-        let full = [smithay::utils::Rectangle::new((0, 0).into(), (w, h).into())];
+        let full = [Rectangle::new((0, 0).into(), (w, h).into())];
         let dirty = super::encode_cpu(
             &mut stripes,
             &pixels,
@@ -4938,7 +4944,7 @@ mod qp_bound_sweep {
     /// A capped CRF's key frame costs at most two encodes, the first of a session measuring
     /// itself and coding once more aimed into the bucket, and one after a key frame before it,
     /// aimed from the start: each within the buffer.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_codes_a_key_frame_in_at_most_two_encodes() {
         const VBV_KBIT: i32 = 1500;
@@ -5020,7 +5026,7 @@ mod qp_bound_sweep {
 
     /// A capped CRF session its content starves overshoots the buffer rather than code past
     /// quantizer 51, where x264 forces skips that leave rows frozen on old content.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_codes_no_quantizer_past_51() {
         let mut enc =
@@ -5241,7 +5247,7 @@ mod qp_bound_sweep {
     /// uncapped one does, byte for byte: the key frame that opens it and the frames after it, a
     /// scroll, the cleanup of the still screen after it at the paint-over quality, a key frame a
     /// client asks for in that cleanup, and the scroll after.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_codes_as_uncapped_under_a_peak_it_never_reaches() {
         use crate::encoders::codec::{FRAME_KEY, parse_video_type};
@@ -5302,7 +5308,7 @@ mod qp_bound_sweep {
     /// `peak` kbps (0 uncapped), then held still under `then` kbps, the paint-over armed or not
     /// (`paint`), returning the decoded pictures, each frame's bytes, the key frames after the
     /// first, and whether coarse blocks are left (`BlockLedger::coarse`).
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     fn scroll_then_still(
         peak: i32,
         then: i32,
@@ -5314,7 +5320,7 @@ mod qp_bound_sweep {
     }
 
     /// `scroll_then_still` under the peak `peaks` names for each frame (0 uncapped throughout).
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     fn scroll_then_still_under(
         peaks: &dyn Fn(usize) -> i32,
         frames: usize,
@@ -5381,7 +5387,7 @@ mod qp_bound_sweep {
     }
 
     /// The luma of the still page `scroll_then_still` ends on, as the stripe path converts it.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     fn still_page_luma() -> Vec<u8> {
         crate::encoders::scrolled_text(W, H, 60)
             .as_chunks::<4>()
@@ -5397,7 +5403,7 @@ mod qp_bound_sweep {
     /// refresh lands at 38.5-38.6 dB on any host; the uncapped rate factor's own result moves
     /// with the host's cores, which set x264's slice threads (37.9 dB on four, 38.6-38.8 on one
     /// to three).
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_refreshes_what_it_coded_bound_once_its_peak_lets_go() {
         const NEAR_DB: f64 = 0.5;
@@ -5422,7 +5428,7 @@ mod qp_bound_sweep {
 
     /// A still page's paint-over cleanup runs on a capped CRF stripe whose peak let go as on an
     /// uncapped one, the refresh leaving it alone: the page comes to the paint-over quality.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_refresh_leaves_the_paint_over_to_run() {
         const FRAMES: usize = 300;
@@ -5444,7 +5450,7 @@ mod qp_bound_sweep {
     /// left coarse is owed to the still blocks and refreshed at its quality within the peak: no
     /// still frame past the bucket's room, and the page comes to the uncapped paint-over's
     /// quality.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_paints_over_within_the_peak() {
         const FRAMES: usize = 600;
@@ -5483,7 +5489,7 @@ mod qp_bound_sweep {
     /// room cannot take in one frame is owed to the still blocks and refreshed at its quality
     /// within the peak, no still frame past the room, and the page comes to the uncapped
     /// paint-over's quality.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_holds_its_paint_over_to_the_room() {
         const FRAMES: usize = 600;
@@ -5525,7 +5531,7 @@ mod qp_bound_sweep {
 
     /// The refresh of a peak that let go on a slow link spreads over frames within the peak:
     /// the page's still frames average no more than it, and the refresh still ends.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_paces_its_refresh_within_the_peak() {
         const FRAMES: usize = 600;
@@ -5553,7 +5559,7 @@ mod qp_bound_sweep {
     /// again, past the bucket, as it does without a refresh (556 kB at quantizer 27; 702 kB at
     /// 20 after the refresh's frames, held at the session's quantizer, left x264's rate factor
     /// reading less complexity), and the peak binds from the next.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_refresh_yields_to_motion_within_the_peak() {
         use crate::encoders::codec::{FRAME_KEY, VIDEO_HEADER_LEN, parse_video_type};
@@ -5638,7 +5644,7 @@ mod qp_bound_sweep {
 
     /// A capped CRF stripe whose peak binds refines nothing of its still half, so the moving half
     /// stays within the peak, paint-over armed or not.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_refines_nothing_while_its_peak_binds() {
         use crate::CaptureSettings;
@@ -5693,7 +5699,7 @@ mod qp_bound_sweep {
     /// A capped CRF session takes each new peak congestion control steers it to live: no key
     /// frame, and a scroll after a cut codes within the lower peak, where before it the rate
     /// factor's picture fit under the higher one.
-    #[cfg(feature = "gpl")]
+    #[cfg(all(feature = "gpl", target_os = "linux"))]
     #[test]
     fn x264_capped_crf_moves_its_peak_without_a_key_frame() {
         use crate::encoders::codec::{FRAME_KEY, h264_frame_type};

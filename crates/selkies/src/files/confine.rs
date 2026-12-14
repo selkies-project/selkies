@@ -13,37 +13,58 @@
 //! makes, so a route acts on a path a request names through the check or not at all. The routes
 //! that create, list, and pack do not act on that path either: [`FileRoot::open_dir_fd`] walks the
 //! components through directory descriptors, opening each relative to the one before and verifying
-//! where it landed from the descriptor itself (`/proc/self/fd`, the kernel's own record of the
-//! object, which a name swapped after the open cannot change), and the act is named through the
-//! held descriptor, so a symlink planted between the check and the act cannot steer it outside the
-//! root, the one case the string check cannot see. An in-tree symlink stays what it always was, a
-//! link the manager follows the way the resolved path did.
+//! where it landed from the descriptor itself (`/proc/self/fd` on Linux, the handle's normalized
+//! final name on Windows), and the act is named through the held descriptor. A name swapped after
+//! the open cannot change that object. An in-tree link stays what it always was, a link the manager
+//! follows the way the resolved path did.
 //!
 //! The routes that hand a file out (the index's download and listing, a printed document, a
-//! catalog icon) and the recording act on the canonical path the check resolved, by descriptor:
-//! [`FileRoot::pin`] walks it from the root without following a link, since it holds none, and
-//! opens its entry `O_NOFOLLOW`, so what the check answered for is what they serve, list, take,
-//! or record into ([`Pinned`], [`FileRoot::pin_parent`]). An in-tree link a request names was
-//! followed by the check, so they act on its target.
+//! catalog icon, and the web client) and the recording act on the canonical path the check
+//! resolved, by descriptor: [`FileRoot::pin`] walks it from the root without following a link,
+//! since the canonical path holds none, and opens its entry without following one either. On Linux
+//! this is `O_PATH` and `O_NOFOLLOW`; on Windows it is a native handle opened relative to its
+//! parent with reparse processing disabled. What the check answered for is what they serve, list,
+//! take, or record into ([`Pinned`], [`FileRoot::pin_parent`]).
 
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the confinement, where the request-facing modules name a path to the filesystem"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "the confinement, where the request-facing modules name a path to the filesystem"
+    )
 )]
 
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::Metadata;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "linux")]
 use nix::errno::Errno;
+#[cfg(target_os = "linux")]
 use nix::fcntl::{OFlag, open, openat};
+#[cfg(target_os = "linux")]
 use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
+#[cfg(target_os = "linux")]
 use nix::unistd::{UnlinkatFlags, unlinkat};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+
+/// An open directory or pinned object a confinement act names through: a native descriptor, or
+/// the canonical path on a platform where this crate has no native descriptor backend.
+#[cfg(target_os = "linux")]
+pub type DirFd = OwnedFd;
+/// An open Windows directory or file object whose native path can be queried by handle.
+#[cfg(target_os = "windows")]
+pub type DirFd = std::fs::File;
+/// The canonical path where no native descriptor backend exists.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub type DirFd = PathBuf;
 
 /// The most entries the file manager's JSON listing returns for one folder: a folder past it
 /// is refused rather than listed in part, and no request can make the server stat and
@@ -77,6 +98,7 @@ impl From<io::Error> for WalkError {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<nix::Error> for WalkError {
     fn from(e: nix::Error) -> Self {
         WalkError::Io(io::Error::from(e))
@@ -88,14 +110,19 @@ impl From<nix::Error> for WalkError {
 /// Empty and `.` components are dropped, and a `..` surviving the normalization is the escape;
 /// a path that normalizes to nothing is no components, which is the root itself. A NUL byte
 /// names nothing on the filesystem and is refused with the escapes, rather than failing the
-/// calls that would see it.
+/// calls that would see it. Off Linux the backslash is a separator too, so a path is split on
+/// both there and no `..` survives inside what one OS calls a single component.
 pub fn file_parts(rel: &str) -> Option<Vec<String>> {
     if rel.contains('\0') {
         return None;
     }
     let rel = rel.trim_matches(|c| c == '/' || c == '\\');
+    #[cfg(target_os = "linux")]
+    let components = rel.split('/');
+    #[cfg(not(target_os = "linux"))]
+    let components = rel.split(['/', '\\']);
     let mut parts: Vec<&str> = Vec::new();
-    for component in rel.split('/') {
+    for component in components {
         match component {
             "" | "." => {}
             ".." => match parts.last() {
@@ -140,7 +167,26 @@ pub fn realpath(path: &Path) -> PathBuf {
     }
 }
 
+/// A file's modification time as `(seconds, nanoseconds)`: the stat field pair on Linux,
+/// the standard library's instant off it, where the metadata serves no stat fields.
+pub fn mtime_pair(st: &Metadata) -> (i64, i64) {
+    #[cfg(target_os = "linux")]
+    {
+        (st.mtime(), st.mtime_nsec())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        st.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| {
+                (d.as_secs() as i64, i64::from(d.subsec_nanos()))
+            })
+    }
+}
+
 /// Where a descriptor's open really landed, from the kernel's record of it.
+#[cfg(target_os = "linux")]
 pub fn fd_path(fd: &OwnedFd) -> io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
@@ -160,16 +206,21 @@ impl Confined {
 /// The entry a [`Confined`] path named when [`FileRoot::pin`] opened it, held by descriptor, so
 /// a name swapped since cannot change what the route acts on.
 ///
-/// The descriptor is `O_PATH`: pinning reads nothing, so it needs no permission the path's
-/// lookup did not, and every act goes through [`Pinned::proc_path`], which the kernel resolves
-/// to this object while checking the permissions an open of the path would.
+/// On Linux the descriptor is `O_PATH`: pinning reads nothing, so it needs no permission the path's
+/// lookup did not, and acts that take a path use [`Pinned::proc_path`]. On Windows the descriptor
+/// is a native read handle obtained relative to its pinned parent, with reparse processing
+/// disabled; [`Pinned::open_file`] clones that handle and [`Pinned::metadata`] measures the same
+/// object, never a path looked up again.
 #[derive(Debug)]
 pub struct Pinned {
     path: Confined,
-    fd: OwnedFd,
+    fd: DirFd,
     /// The directory the entry was opened in; `None` for the root itself.
-    dir: Option<OwnedFd>,
+    dir: Option<DirFd>,
+    #[cfg(target_os = "linux")]
     kind: SFlag,
+    #[cfg(not(target_os = "linux"))]
+    meta: Metadata,
     size: u64,
 }
 
@@ -179,9 +230,16 @@ impl Pinned {
         self.path.as_path()
     }
 
-    /// Whether the entry is a regular file.
+    /// Whether the entry was a regular file when it was pinned.
     pub fn is_file(&self) -> bool {
-        self.kind == SFlag::S_IFREG
+        #[cfg(target_os = "linux")]
+        {
+            self.kind == SFlag::S_IFREG
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.meta.is_file()
+        }
     }
 
     /// The entry's size when it was pinned.
@@ -189,23 +247,80 @@ impl Pinned {
         self.size
     }
 
-    /// `/proc/self/fd/N` for the held descriptor: a path to this object, whatever its name
-    /// leads to now, for the calls that take a path (`File::open`, `read_dir`, `ServeFile`).
-    pub fn proc_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+    /// Open the pinned object for reading without resolving its request name again. Windows
+    /// duplicates the held native handle; elsewhere this opens the descriptor path below.
+    pub fn open_file(&self) -> io::Result<std::fs::File> {
+        #[cfg(target_os = "windows")]
+        {
+            let mut file = self.fd.try_clone()?;
+            if self.is_file() {
+                std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+            }
+            Ok(file)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::fs::File::open(self.proc_path())
+        }
     }
 
-    /// Remove the entry's name from the directory it was opened in.
+    /// Measure the pinned object itself, rather than the name it originally had.
+    pub fn metadata(&self) -> io::Result<Metadata> {
+        #[cfg(target_os = "windows")]
+        {
+            self.fd.metadata()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::fs::metadata(self.proc_path())
+        }
+    }
+
+    /// The descriptor's filesystem path off Windows: `/proc/self/fd/N` on Linux, and the native
+    /// fallback path on a platform without a descriptor backend. Windows has no equivalent;
+    /// callers there use [`Pinned::open_file`] and [`Pinned::metadata`].
+    #[cfg(not(target_os = "windows"))]
+    pub fn proc_path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            self.fd.clone()
+        }
+    }
+
+    /// Remove the entry's name from the directory it was opened in. The Windows implementation
+    /// marks the no-follow child opened through the held parent for deletion and returns the
+    /// native outcome; it never removes by the canonical path.
     pub fn remove_file(&self) -> io::Result<()> {
-        let (Some(dir), Some(leaf)) = (&self.dir, self.path.as_path().file_name()) else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        Ok(unlinkat(dir.as_fd(), leaf, UnlinkatFlags::NoRemoveDir)?)
+        #[cfg(target_os = "linux")]
+        {
+            let (Some(dir), Some(leaf)) = (&self.dir, self.path.as_path().file_name()) else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            Ok(unlinkat(dir.as_fd(), leaf, UnlinkatFlags::NoRemoveDir)?)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (Some(dir), Some(leaf)) = (&self.dir, self.path.as_path().file_name()) else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            super::windows::try_remove_file(dir, leaf)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let (Some(dir), Some(leaf)) = (&self.dir, self.path.as_path().file_name()) else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            std::fs::remove_file(dir.join(leaf))
+        }
     }
 }
 
 /// A root directory and the confinement of every path named under it: the file manager, the
-/// print spool, the apps catalog's icons.
+/// print spool, the apps catalog's icons, and the web client.
 #[derive(Clone, Debug)]
 pub struct FileRoot {
     base: PathBuf,
@@ -226,16 +341,25 @@ impl FileRoot {
     /// starts with the root's followed by the separator, so a sibling whose name extends the
     /// root's is not read as inside it. A root of `/` is a prefix that already ends in one.
     pub fn within(&self, resolved: &Path) -> bool {
-        let base = self.base.as_os_str().as_bytes();
-        let candidate = resolved.as_os_str().as_bytes();
-        if candidate == base {
-            return true;
+        #[cfg(target_os = "linux")]
+        {
+            let base = self.base.as_os_str().as_bytes();
+            let candidate = resolved.as_os_str().as_bytes();
+            if candidate == base {
+                return true;
+            }
+            let mut prefix = base.to_vec();
+            if prefix.last() != Some(&b'/') {
+                prefix.push(b'/');
+            }
+            candidate.starts_with(&prefix)
         }
-        let mut prefix = base.to_vec();
-        if prefix.last() != Some(&b'/') {
-            prefix.push(b'/');
+        // The same containment by components, the spelling the standard library serves off
+        // Linux, where an `OsStr` has no bytes to compare.
+        #[cfg(not(target_os = "linux"))]
+        {
+            resolved.starts_with(&self.base)
         }
-        candidate.starts_with(&prefix)
     }
 
     /// Resolve a root-relative path to its canonical path at or under the root, or `None` when
@@ -250,6 +374,13 @@ impl FileRoot {
     /// validated.
     pub fn resolve_file_path(&self, rel: &str) -> Option<Confined> {
         let parts = file_parts(rel)?;
+        #[cfg(target_os = "windows")]
+        if parts
+            .iter()
+            .any(|part| super::windows::validate_leaf(OsStr::new(part)).is_err())
+        {
+            return None;
+        }
         let Some((leaf, dirs)) = parts.split_last() else {
             return Some(Confined(self.base.clone()));
         };
@@ -287,7 +418,8 @@ impl FileRoot {
     /// [`WalkError::Escape`] instead of handing the caller an object to act outside with.
     /// With `create`, a missing component is made in place first; what the walk itself
     /// created is inside the descriptor it came from, so it needs no verification.
-    pub fn open_dir_fd(&self, parts: &[String], create: bool) -> Result<OwnedFd, WalkError> {
+    #[cfg(target_os = "linux")]
+    pub fn open_dir_fd(&self, parts: &[String], create: bool) -> Result<DirFd, WalkError> {
         let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
         let mut fd = open(&self.base, dir_flags, Mode::empty())?;
         for part in parts {
@@ -318,6 +450,65 @@ impl FileRoot {
         Ok(fd)
     }
 
+    /// Walk every component relative to the directory handle before it. A missing one is
+    /// created under that same handle where `create` asks, and each resulting object's own
+    /// final name is checked before the next open or the route receives it.
+    #[cfg(target_os = "windows")]
+    pub fn open_dir_fd(&self, parts: &[String], create: bool) -> Result<DirFd, WalkError> {
+        let mut dir = super::windows::open_root(&self.base)?;
+        if !self.within(&super::windows::final_path(&dir)?) {
+            return Err(WalkError::Escape(String::new()));
+        }
+        for part in parts {
+            if matches!(part.as_str(), "" | "." | "..") || part.contains('/') || part.contains('\\')
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("not a name component: {part:?}"),
+                )
+                .into());
+            }
+            let opened = super::windows::open_directory(&dir, OsStr::new(part), create, true)?;
+            let resolved = super::windows::final_path(&opened)?;
+            if !self.within(&resolved) {
+                return Err(WalkError::Escape(part.clone()));
+            }
+            dir = opened;
+        }
+        Ok(dir)
+    }
+
+    /// The walk where no native directory backend exists (module docs), resolved by canonical
+    /// path components. A backslash is a separator on the OSes this serves.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn open_dir_fd(&self, parts: &[String], create: bool) -> Result<DirFd, WalkError> {
+        let mut dir = self.base.clone();
+        for part in parts {
+            if matches!(part.as_str(), "" | "." | "..") || part.contains('/') || part.contains('\\')
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("not a name component: {part:?}"),
+                )
+                .into());
+            }
+            dir.push(part);
+            if create && !dir.is_dir() {
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let resolved = realpath(&dir);
+            if !self.within(&resolved) {
+                return Err(WalkError::Escape(part.clone()));
+            }
+            dir = resolved;
+        }
+        Ok(dir)
+    }
+
     /// Open the directory `parts` names under the root as a descriptor, with the canonical
     /// path it opened to, or `None` when that sits outside the root.
     ///
@@ -327,7 +518,8 @@ impl FileRoot {
     /// listable the way the resolved string path allowed it while one resolving outside is
     /// refused. `O_DIRECTORY` refuses a file or a FIFO before anything is read, so a FIFO
     /// cannot hold the open waiting for a writer; the error is `NotADirectory`.
-    pub fn open_resolved_fd(&self, parts: &[String]) -> io::Result<Option<(OwnedFd, PathBuf)>> {
+    #[cfg(target_os = "linux")]
+    pub fn open_resolved_fd(&self, parts: &[String]) -> io::Result<Option<(DirFd, PathBuf)>> {
         let (leaf, dirs) = match parts.split_last() {
             Some(split) => split,
             None => (&String::new(), parts),
@@ -352,25 +544,92 @@ impl FileRoot {
         Ok(Some((fd, resolved)))
     }
 
-    /// The directory `target` sits in, held by an `O_PATH` descriptor walked down from the
-    /// root one component at a time, no component followed through a link.
-    ///
-    /// `target` is canonical, so no directory on it was a link when the check resolved it: a
-    /// link met on the walk was swapped in since and ends it (`ENOTDIR`), as a component that
-    /// is missing or not a directory ends it the way the path's lookup would have failed.
-    /// `O_PATH` takes no more than the search permission that lookup takes, so a directory
-    /// that can be searched but not read is walked as the path was. Where the walk landed is
-    /// verified from the descriptor ([`fd_path`]), so a directory moved out of the root while
-    /// it ran is [`WalkError::Escape`].
-    pub fn pin_parent(&self, target: &Confined) -> Result<OwnedFd, WalkError> {
+    /// Open one directory through its parent handle and verify its final object. `None` is an
+    /// escape; the directory-only native open refuses a leaf of another type.
+    #[cfg(target_os = "windows")]
+    pub fn open_resolved_fd(&self, parts: &[String]) -> io::Result<Option<(DirFd, PathBuf)>> {
+        let (leaf, dirs) = match parts.split_last() {
+            Some(split) => split,
+            None => (&String::new(), parts),
+        };
+        let parent = match self.open_dir_fd(dirs, false) {
+            Ok(dir) => dir,
+            Err(WalkError::Escape(_)) => return Ok(None),
+            Err(WalkError::Io(e)) => return Err(e),
+        };
+        let dir = if leaf.is_empty() {
+            parent
+        } else {
+            super::windows::open_directory(&parent, OsStr::new(leaf), false, true)?
+        };
+        let resolved = super::windows::final_path(&dir)?;
+        if !self.within(&resolved) {
+            return Ok(None);
+        }
+        Ok(Some((dir, resolved)))
+    }
+
+    /// The resolved directory where no native handle backend exists (module docs).
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn open_resolved_fd(&self, parts: &[String]) -> io::Result<Option<(DirFd, PathBuf)>> {
+        let (leaf, dirs) = match parts.split_last() {
+            Some(split) => split,
+            None => (&String::new(), parts),
+        };
+        let mut dir = match self.open_dir_fd(dirs, false) {
+            Ok(dir) => dir,
+            Err(WalkError::Escape(_)) => return Ok(None),
+            Err(WalkError::Io(e)) => return Err(e),
+        };
+        if !leaf.is_empty() {
+            dir.push(leaf);
+        }
+        let resolved = realpath(&dir);
+        if !self.within(&resolved) {
+            return Ok(None);
+        }
+        if !std::fs::metadata(&resolved)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "not a directory",
+            ));
+        }
+        Ok(Some((resolved.clone(), resolved)))
+    }
+
+    /// Measure a named child through an already-scoped directory handle, or return `None` when
+    /// its target resolves elsewhere. In-tree links can report their verified target without
+    /// revealing the kind, size, or timestamps of an object outside the root.
+    #[cfg(target_os = "windows")]
+    pub fn child_metadata(
+        &self,
+        parent: &DirFd,
+        name: &OsStr,
+    ) -> io::Result<Option<std::fs::Metadata>> {
+        let object = super::windows::open_read_file(parent, name, true)?;
+        if !self.within(&super::windows::final_path(&object)?) {
+            return Ok(None);
+        }
+        Ok(Some(object.metadata()?))
+    }
+
+    /// The directory `target` sits in, held by a descriptor walked down from the root one
+    /// component at a time, no component followed through a link. `target` is canonical, so a
+    /// link met on the walk was swapped in since the check and ends it. The descriptor's own
+    /// location is verified before it is returned.
+    pub fn pin_parent(&self, target: &Confined) -> Result<DirFd, WalkError> {
         match target.as_path().parent() {
             Some(dir) if self.within(dir) => self.pin_dir(dir),
             _ => Err(WalkError::Escape(target.as_path().display().to_string())),
         }
     }
 
-    /// The directory `dir`, at or under the root, by the walk [`FileRoot::pin_parent`] takes.
-    fn pin_dir(&self, dir: &Path) -> Result<OwnedFd, WalkError> {
+    /// The directory `dir`, at or under the root, by the Linux no-follow walk.
+    #[cfg(target_os = "linux")]
+    fn pin_dir(&self, dir: &Path) -> Result<DirFd, WalkError> {
         let escape = || WalkError::Escape(dir.display().to_string());
         let rel = dir.strip_prefix(&self.base).map_err(|_| escape())?;
         let mut fd = open(
@@ -391,6 +650,58 @@ impl FileRoot {
         Ok(fd)
     }
 
+    /// The directory `dir`, held by a native Windows handle. A reparse component opened without
+    /// following it is refused: the canonical target contained none when the check resolved it.
+    #[cfg(target_os = "windows")]
+    fn pin_dir(&self, dir: &Path) -> Result<DirFd, WalkError> {
+        let escape = || WalkError::Escape(dir.display().to_string());
+        let rel = dir.strip_prefix(&self.base).map_err(|_| escape())?;
+        let mut fd = super::windows::open_root(&self.base)?;
+        if !self.within(&super::windows::final_path(&fd)?) {
+            return Err(escape());
+        }
+        for component in rel.components() {
+            let Component::Normal(name) = component else {
+                return Err(escape());
+            };
+            fd = super::windows::open_directory(&fd, name, false, false)?;
+            if super::windows::is_reparse(&fd)? {
+                return Err(WalkError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a pinned directory component became a reparse point",
+                )));
+            }
+            if !self.within(&super::windows::final_path(&fd)?) {
+                return Err(escape());
+            }
+        }
+        Ok(fd)
+    }
+
+    /// The directory `dir` by canonical path where no native descriptor backend exists.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    fn pin_dir(&self, dir: &Path) -> Result<DirFd, WalkError> {
+        let escape = || WalkError::Escape(dir.display().to_string());
+        let rel = dir.strip_prefix(&self.base).map_err(|_| escape())?;
+        let mut fd = self.base.clone();
+        for component in rel.components() {
+            let Component::Normal(name) = component else {
+                return Err(escape());
+            };
+            fd.push(name);
+            if std::fs::symlink_metadata(&fd)?.file_type().is_symlink() {
+                return Err(WalkError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a pinned directory component became a link",
+                )));
+            }
+        }
+        if !self.within(&realpath(&fd)) {
+            return Err(escape());
+        }
+        Ok(fd)
+    }
+
     /// The entry `target` names, held as a [`Pinned`]: its directory by
     /// [`FileRoot::pin_parent`], then the entry relative to that descriptor, `O_PATH` and
     /// `O_NOFOLLOW`, verified from its own descriptor like the walk.
@@ -399,6 +710,7 @@ impl FileRoot {
     /// which the path's open fails on too: a link there is refused (`ELOOP`), never followed.
     /// `O_PATH` reads nothing, so a FIFO is held without waiting for a writer and a file that
     /// cannot be read is held without reading it, and each is answered as its path was.
+    #[cfg(target_os = "linux")]
     pub fn pin(&self, target: &Confined) -> Result<Pinned, WalkError> {
         let (fd, dir) = match target.as_path().file_name() {
             Some(leaf) if target.as_path() != self.base => {
@@ -423,6 +735,66 @@ impl FileRoot {
             dir,
             kind,
             size: u64::try_from(stat.st_size).unwrap_or(0),
+        })
+    }
+
+    /// The entry `target` names held by a native Windows handle. Neither its parent walk nor its
+    /// leaf follows a reparse point; final-path queries only verify the objects already opened.
+    /// Kind and size come from that handle's own metadata.
+    #[cfg(target_os = "windows")]
+    pub fn pin(&self, target: &Confined) -> Result<Pinned, WalkError> {
+        let (fd, dir) = match target.as_path().file_name() {
+            Some(leaf) if target.as_path() != self.base => {
+                let dir = self.pin_parent(target)?;
+                let fd = super::windows::open_read_file(&dir, leaf, false)?;
+                if super::windows::is_reparse(&fd)? {
+                    return Err(WalkError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "a pinned entry became a reparse point",
+                    )));
+                }
+                if !self.within(&super::windows::final_path(&fd)?) {
+                    return Err(WalkError::Escape(target.as_path().display().to_string()));
+                }
+                (fd, Some(dir))
+            }
+            _ => (self.pin_dir(&self.base)?, None),
+        };
+        let meta = fd.metadata()?;
+        let size = meta.len();
+        Ok(Pinned {
+            path: target.clone(),
+            fd,
+            dir,
+            meta,
+            size,
+        })
+    }
+
+    /// The resolved object where no native descriptor backend exists.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn pin(&self, target: &Confined) -> Result<Pinned, WalkError> {
+        let (fd, dir) = match target.as_path().file_name() {
+            Some(_) if target.as_path() != self.base => {
+                let dir = self.pin_parent(target)?;
+                (target.as_path().to_path_buf(), Some(dir))
+            }
+            _ => (self.pin_dir(&self.base)?, None),
+        };
+        let meta = std::fs::symlink_metadata(&fd)?;
+        if meta.file_type().is_symlink() {
+            return Err(WalkError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a pinned entry became a link",
+            )));
+        }
+        let size = meta.len();
+        Ok(Pinned {
+            path: target.clone(),
+            fd,
+            dir,
+            meta,
+            size,
         })
     }
 
@@ -466,6 +838,25 @@ pub fn listing_status(path: &Path, root: &FileRoot) -> io::Result<(Metadata, boo
     Ok((stat, is_dir))
 }
 
+/// A listing entry's kind, size, and timestamp. Ordinary entries use their handle-reported
+/// values; only a reparse entry needs a scoped target lookup, with an outside target shown as
+/// the link itself. A target which cannot be opened is omitted as it is through [`listing_status`].
+#[cfg(target_os = "windows")]
+fn listing_entry_status(
+    root: &FileRoot,
+    dir: &DirFd,
+    entry: &super::windows::DirectoryEntry,
+) -> Option<(bool, u64, (i64, i64))> {
+    if !entry.reparse {
+        return Some((entry.directory, entry.size, entry.mtime));
+    }
+    match root.child_metadata(dir, &entry.name) {
+        Ok(Some(metadata)) => Some((metadata.is_dir(), metadata.len(), mtime_pair(&metadata))),
+        Ok(None) => Some((false, entry.size, entry.mtime)),
+        Err(_) => None,
+    }
+}
+
 /// One row of the HTML file index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexItem {
@@ -480,7 +871,7 @@ pub struct IndexItem {
 
 /// One directory's entries as the file index renders them, directories first then by
 /// lowercase name, with the parent row first where `include_parent`. The directory is read
-/// through the descriptor that pinned it ([`Pinned::proc_path`]), never by its name.
+/// through the descriptor that pinned it, never by its request name.
 pub fn scan_directory(
     dir: &Pinned,
     include_parent: bool,
@@ -495,44 +886,82 @@ pub fn scan_directory(
             is_dir: true,
         });
     }
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir.proc_path())? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                log::warn!(target: "server", "Skipping unreadable directory entry: {e}");
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut entries = Vec::new();
+        for entry in super::windows::read_directory(&dir.fd) {
+            let entry = entry?;
+            let Some((is_dir, size, (secs, nsec))) = listing_entry_status(root, &dir.fd, &entry)
+            else {
                 continue;
+            };
+            let mut name = entry.name.as_encoded_bytes().to_vec();
+            if is_dir {
+                name.push(b'/');
             }
-        };
-        let (stat, is_dir) = match listing_status(&entry.path(), root) {
-            Ok(status) => status,
-            Err(e) => {
-                log::warn!(target: "server", "Skipping unreadable directory entry {:?}: {e}", entry.file_name());
-                continue;
-            }
-        };
-        let mut name = entry.file_name().as_bytes().to_vec();
-        if is_dir {
-            name.push(b'/');
+            entries.push(IndexItem {
+                name,
+                size: if is_dir {
+                    "-".into()
+                } else {
+                    format!("{:.1} KB", size as f64 / 1024.0)
+                },
+                mtime: local_time(secs, nsec)
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
+                is_dir,
+            });
         }
-        entries.push(IndexItem {
-            name,
-            size: if is_dir {
-                "-".into()
-            } else {
-                format!("{:.1} KB", stat.len() as f64 / 1024.0)
-            },
-            mtime: local_time(stat.mtime(), stat.mtime_nsec())
-                .strftime("%Y-%m-%d %H:%M:%S")
-                .to_string(),
-            is_dir,
+        entries.sort_by(|a, b| {
+            (!a.is_dir, a.name.to_ascii_lowercase()).cmp(&(!b.is_dir, b.name.to_ascii_lowercase()))
         });
+        items.extend(entries);
+        Ok(items)
     }
-    entries.sort_by(|a, b| {
-        (!a.is_dir, a.name.to_ascii_lowercase()).cmp(&(!b.is_dir, b.name.to_ascii_lowercase()))
-    });
-    items.extend(entries);
-    Ok(items)
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir.proc_path())? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    log::warn!(target: "server", "Skipping unreadable directory entry: {e}");
+                    continue;
+                }
+            };
+            let (stat, is_dir) = match listing_status(&entry.path(), root) {
+                Ok(status) => status,
+                Err(e) => {
+                    log::warn!(target: "server", "Skipping unreadable directory entry {:?}: {e}", entry.file_name());
+                    continue;
+                }
+            };
+            let mut name = entry.file_name().as_encoded_bytes().to_vec();
+            if is_dir {
+                name.push(b'/');
+            }
+            let (secs, nsec) = mtime_pair(&stat);
+            entries.push(IndexItem {
+                name,
+                size: if is_dir {
+                    "-".into()
+                } else {
+                    format!("{:.1} KB", stat.len() as f64 / 1024.0)
+                },
+                mtime: local_time(secs, nsec)
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
+                is_dir,
+            });
+        }
+        entries.sort_by(|a, b| {
+            (!a.is_dir, a.name.to_ascii_lowercase()).cmp(&(!b.is_dir, b.name.to_ascii_lowercase()))
+        });
+        items.extend(entries);
+        Ok(items)
+    }
 }
 
 /// A file time in the host's local zone.
@@ -581,8 +1010,8 @@ impl From<io::Error> for BrowseError {
 /// then by lowercase name; `rel` is the normalized root-relative spelling for the `path`
 /// fields. `None` when the entry resolved outside the root at open time, the race-only
 /// spelling of the refusal [`FileRoot::resolve_file_path`] gives statically. The listing reads
-/// the pinned directory through its `/proc/self/fd` path, the descriptor the confinement
-/// opened, never a name that could have been swapped since the path was validated.
+/// the pinned directory through its `/proc/self/fd` path on Linux or its native directory
+/// handle on Windows, never a name that could have been swapped since the path was validated.
 pub fn browse_dir(
     root: &FileRoot,
     parts: &[String],
@@ -593,7 +1022,41 @@ pub fn browse_dir(
         return Ok(None);
     };
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()))? {
+    // Where the pinned directory is listed from: the kernel's record of the descriptor on
+    // Linux, the resolved path on a platform without a native backend (module docs).
+    #[cfg(target_os = "windows")]
+    for entry in super::windows::read_directory(&dir_fd) {
+        let entry = entry?;
+        if entries.len() >= max_entries {
+            return Err(BrowseError::TooLarge);
+        }
+        let Some((is_dir, size, (secs, nsec))) = listing_entry_status(root, &dir_fd, &entry) else {
+            continue;
+        };
+        let name = entry.name.to_string_lossy().into_owned();
+        let path = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        entries.push(BrowseEntry {
+            size: (!is_dir).then_some(size),
+            mtime: isoformat(secs, nsec),
+            name,
+            path,
+            is_dir,
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let listing = {
+        #[cfg(target_os = "linux")]
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+        #[cfg(not(target_os = "linux"))]
+        let dir = dir_fd.clone();
+        std::fs::read_dir(dir)?
+    };
+    #[cfg(not(target_os = "windows"))]
+    for entry in listing {
         let Ok(entry) = entry else { continue };
         if entries.len() >= max_entries {
             return Err(BrowseError::TooLarge);
@@ -607,9 +1070,10 @@ pub fn browse_dir(
         } else {
             format!("{rel}/{name}")
         };
+        let (secs, nsec) = mtime_pair(&stat);
         entries.push(BrowseEntry {
             size: if is_dir { None } else { Some(stat.len()) },
-            mtime: isoformat(stat.mtime(), stat.mtime_nsec()),
+            mtime: isoformat(secs, nsec),
             name,
             path,
             is_dir,
@@ -647,6 +1111,7 @@ pub(crate) mod seam {
     static ARMED: Mutex<Vec<(PathBuf, Action)>> = Mutex::new(Vec::new());
 
     /// Run `action` right after the next check that resolves to `resolved`.
+    #[cfg(target_os = "linux")]
     pub(crate) fn arm(resolved: &Path, action: impl FnOnce() + Send + 'static) {
         ARMED
             .lock()
@@ -674,9 +1139,12 @@ mod tests {
     //! The confinement primitives and the descriptor walk.
 
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::symlink;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
 
+    #[cfg(target_os = "linux")]
     fn scratch(prefix: &str) -> PathBuf {
         let dir = tempfile::Builder::new()
             .prefix(&format!("{prefix}-"))
@@ -690,6 +1158,7 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
+    #[cfg(target_os = "linux")]
     fn raises_escape(root: &FileRoot, p: &[&str]) -> bool {
         matches!(
             root.open_dir_fd(&parts(p), false),
@@ -718,8 +1187,17 @@ mod tests {
         );
         assert_eq!(file_parts(""), Some(vec![]));
         assert_eq!(file_parts(".//real/"), Some(parts(&["real"])));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            file_parts("a\\..\\b"),
+            Some(parts(&["b"])),
+            "off Linux the backslash separates and normalizes like the slash"
+        );
     }
 
+    /// The resolve and walk cases read the Unix tree the confinement was built around:
+    /// symlinks, a FIFO, and the kernel's record of a descriptor.
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolve_confines_to_the_root() {
         let base = scratch("selkies-confinement");
@@ -800,6 +1278,7 @@ mod tests {
         assert_eq!(fd_path(&fd).unwrap(), PathBuf::from("/tmp"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_descriptor_walk_verifies_each_open() {
         let base = scratch("selkies-walk");
@@ -874,6 +1353,7 @@ mod tests {
     /// What the check resolved is what is pinned: a name swapped for a link since is refused,
     /// at the leaf or above it, and a pinned entry and directory stay the objects they were
     /// when their names move away.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_pin_holds_what_the_check_resolved() {
         let base = scratch("selkies-pin");

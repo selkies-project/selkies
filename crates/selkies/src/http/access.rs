@@ -344,7 +344,10 @@ mod tests {
         let Ok(lock) = std::fs::read_to_string(lock) else {
             return;
         };
-        let versions = lock.matches("\nname = \"matchit\"\n").count();
+        let versions = lock
+            .replace('\r', "")
+            .matches("\nname = \"matchit\"\n")
+            .count();
         assert_eq!(
             versions, 1,
             "Cargo.lock holds {versions} versions of matchit; the access table's has to be axum's"

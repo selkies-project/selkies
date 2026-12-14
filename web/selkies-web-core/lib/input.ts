@@ -67,7 +67,10 @@
  * Wire messages: `kd,<keysym>`, `ku,<keysym>`, `kh,<keysym>,...`, `kr`;
  * `m,<x>,<y>,<mask>,<magnitude>` (absolute) and
  * `m2,<dx>,<dy>,<mask>,<magnitude>` (relative; scroll pulses ride mask bits
- * 3 to 7); `p,<0|1>` and `SET_NATIVE_CURSOR_RENDERING,<0|1>` on pointer lock
+ * 3 to 7); `pen,<x>,<y>,<mask>,<pressure>,<tiltX>,<tiltY>,<tool>` for a stylus,
+ * its pressure in 0..65535, its tilt in signed degrees and its tool as 0 pen,
+ * 1 eraser, 2 brush, 3 pencil;
+ * `p,<0|1>` and `SET_NATIVE_CURSOR_RENDERING,<0|1>` on pointer lock
  * changes, the latter also where trackpad mode gets no pointer echo; `js,c`,
  * `js,d`, `js,b`, `js,a`, and `js,h` for gamepads, whose
  * rumble comes back as the system action `rumble,<slot>,<strong>,<weak>,<ms>`
@@ -76,7 +79,10 @@
  * where the session takes a touchpad's scroll as a finger's, `sf,<dx>,<dy>`
  * in stream pixels and `sfe` at its end (`setFingerScroll`); and, from a
  * session that knows the focused text field's caret, the system action
- * `caret,<display>,<x>,<y>,<w>,<h>` or `caret,none` (`onCaret`).
+ * `caret,<display>,<x>,<y>,<w>,<h>` or `caret,none` (`onCaret`). A controller's USB companion
+ * app sends `usb,list`, `usb,claim,<id>`, `usb,release,<id>`, `usb,cancel,<id>,<endpoint>` and
+ * `usb,submit,<id>,<endpoint>,<base64>`; the server answers with `usb_list`, `usb_claim`,
+ * `usb_release`, `usb_cancel`, `usb_data` or `usb_error` system actions.
  * @module
  */
 
@@ -2016,6 +2022,8 @@ export class Input {
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
     _TAP_MAX_DURATION!: number;
     _trackpadMode!: boolean;
+    /** Whether the server streams a Windows desktop, where the cursor is drawn from shape updates and never composited into the frames. */
+    _serverWindows!: boolean;
     _trackpadTouches!: Map<number, TrackpadTouch>;
     _trackpadGestureMode!: string | null;
     _trackpadReleaseTimer!: ReturnType<typeof setTimeout> | null;
@@ -2251,6 +2259,7 @@ export class Input {
         /** How long a finger that shared the screen with another may stay down and still tap, in milliseconds. */
         this._TAP_MAX_DURATION = 250;
         this._trackpadMode = false;
+        this._serverWindows = false;
         this._trackpadTouches = new Map();
         this._trackpadGestureMode = null;
         /** Pending release of the button a trackpad tap pressed; a touch landing before it fires drags. */
@@ -5077,6 +5086,13 @@ export class Input {
     }
 
     /**
+     * @param windows Whether the server streams a Windows desktop.
+     */
+    setServerWindows(windows: boolean): void {
+        this._serverWindows = windows;
+    }
+
+    /**
      * The transport connected again: a page that still holds pointer lock on
      * the stream asks the new connection to composite the cursor again (`p,1`,
      * `SET_NATIVE_CURSOR_RENDERING,1`). The lock hid the page's own cursor, and
@@ -5087,7 +5103,7 @@ export class Input {
     resumePointerLock(): void {
         if (!this._isStreamLocked()) return;
         this.send("p,1");
-        this.send("SET_NATIVE_CURSOR_RENDERING,1");
+        if (!this._serverWindows) this.send("SET_NATIVE_CURSOR_RENDERING,1");
     }
 
     /**
@@ -6376,8 +6392,12 @@ export class Input {
         this._relCarryY = 0;
         if (this._isStreamLocked()) {
             this.send("p,1");
-            this.send("SET_NATIVE_CURSOR_RENDERING,1");
-            this.cursorDiv.style.visibility = 'hidden';
+            if (this._serverWindows) {
+                this.cursorDiv.style.visibility = 'visible';
+            } else {
+                this.send("SET_NATIVE_CURSOR_RENDERING,1");
+                this.cursorDiv.style.visibility = 'hidden';
+            }
         } else {
             this.send("p,0");
             this.send("SET_NATIVE_CURSOR_RENDERING,0");
@@ -6615,6 +6635,7 @@ export class Input {
      * @param onFailure
      */
     _requestPointerLock(element: Element, again: () => void, onFailure: (err: Error) => void): void {
+        if (this._serverWindows) return;
         const askRaw = Input._asksRawMotion();
         const lockPromise = askRaw
             ? element.requestPointerLock({ unadjustedMovement: true })
@@ -6773,9 +6794,17 @@ export class Input {
         if (this._cursorImageBitmap || this._cursorBase64Data) {
             if (this.use_browser_cursors) {
                 this._updateBrowserCursor();
-            } else {
+            } else if (this._cursorImageBitmap) {
                 this.cursorDiv.style.display = 'block';
                 this._drawAndScaleCursor();
+            } else if (this._cursorBase64Data) {
+                this._cursorBitmapFromBase64(this._cursorBase64Data).then((bitmap: ImageBitmap): void => {
+                    this._cursorImageBitmap = bitmap;
+                    if (this.inputAttached && !this.use_browser_cursors && !this._trackpadMode) {
+                        this.cursorDiv.style.display = 'block';
+                        this._drawAndScaleCursor();
+                    }
+                });
             }
         }
         this.listeners_context.push(addListener(window, 'keydown', this._handleKeyDown, this, true));

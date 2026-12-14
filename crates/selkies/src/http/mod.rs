@@ -52,7 +52,8 @@ pub mod tls;
 pub mod tokens;
 pub mod verdict;
 
-#[cfg(test)]
+/// End-to-end routes are exercised over the server's Unix-socket listener.
+#[cfg(all(test, target_os = "linux"))]
 mod route_tests;
 #[cfg(test)]
 pub(crate) mod testing;

@@ -1630,6 +1630,72 @@ async fn stats_go_only_to_a_page_that_asked() {
     assert!(typed(&owner.texts().await, "stream_info").is_some());
 }
 
+/// The browser needs the fitted output, not the requested bounding box, when they differ.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn the_stream_resolution_reports_the_fitted_output() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    settle().await;
+    owner.clear().await;
+    rig.service
+        .publish_stream_info(
+            PRIMARY_DISPLAY,
+            serde_json::from_value(json!({"width": 1000, "height": 624})).unwrap(),
+        )
+        .await;
+    let resolution =
+        typed(&owner.texts().await, "stream_resolution").expect("the fitted output dimensions");
+    assert_eq!(resolution["displayId"], json!("primary"));
+    assert_eq!(resolution["width"], json!(1000));
+    assert_eq!(resolution["height"], json!(624));
+}
+
+/// A larger fixed-mode fallback keeps the entire realized desktop instead of cropping to the tab.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn a_larger_realized_output_is_not_cropped_back_to_the_request() {
+    let rig = Rig::new();
+    *rig.display.root.lock() = Some((1920, 1080));
+    *rig.display.whole_single_output.lock() = true;
+    let owner = rig.owner("a").await;
+    settle().await;
+
+    assert_eq!(
+        rig.layout(PRIMARY_DISPLAY)
+            .map(|layout| (layout.w, layout.h)),
+        Some((1920, 1080))
+    );
+    assert_eq!(rig.service.st.lock().displays[PRIMARY_DISPLAY].width, 1920);
+    let capture = rig.primary_capture();
+    assert!(capture.has("start 1920x1080"), "{:?}", capture.calls.lock());
+    let resolution = typed(&owner.texts().await, "stream_resolution").unwrap();
+    assert_eq!(resolution["width"], json!(1920));
+    assert_eq!(resolution["height"], json!(1080));
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_shutdown_stops_capture_and_retires_dynamic_displays_once() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    rig.service.shutdown().await;
+    assert!(!capture.is_capturing_now());
+    let retirements = || {
+        rig.display
+            .calls
+            .lock()
+            .iter()
+            .filter(|call| call.as_str() == "retire")
+            .count()
+    };
+    assert_eq!(retirements(), 1);
+    rig.service.shutdown().await;
+    assert_eq!(retirements(), 1);
+}
+
 #[tokio::test]
 async fn reconciliation_waits_for_publication_and_leaves_the_send_set_clean() {
     let rig = Rig::new();
@@ -2736,6 +2802,8 @@ async fn native_cursor_rendering_reconfigures_a_running_capture() {
     assert!(capture.has("tunables"));
 }
 
+/// Extended display geometry here is the X root framebuffer's, not the Windows output fit.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_second_display_extends_the_layout() {
     let rig = Rig::new();
@@ -3384,13 +3452,13 @@ async fn sessions_list_the_pages_and_one_can_be_disconnected() {
         let task = tokio::spawn(async move { service.sessions().await });
         tokio::time::sleep(Duration::from_millis(5)).await;
         // A page's network process answers the ping.
-        let pings: Vec<Bytes> = owner
+        let pings: Vec<Vec<u8>> = owner
             .page
             .sent
             .lock()
             .iter()
             .filter_map(|f| match f {
-                crate::ws::client::Frame::Ping(p) => Some(p.clone()),
+                crate::ws::client::Frame::Ping(p) => Some(p.to_vec()),
                 _ => None,
             })
             .collect();
@@ -3448,6 +3516,7 @@ async fn the_ping_for_a_key_frames_arrival_is_written_behind_it() {
 // --- A single-display Wayland resize -------------------------------------------------------------
 
 /// What the screens were asked since the last call, the capture compositor's and the session's.
+#[cfg(target_os = "linux")]
 fn sized(rig: &Rig) -> Vec<String> {
     std::mem::take(&mut *rig.display.calls.lock())
         .into_iter()
@@ -3457,6 +3526,7 @@ fn sized(rig: &Rig) -> Vec<String> {
 
 /// A nested session's screen is its own compositor's, so the in-place resize carries it along;
 /// the Wayland setting is read once per process.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_lone_wayland_resize_carries_the_session_screen, in a process of its own"]
 async fn a_lone_wayland_resize_in_its_process() {
@@ -3527,6 +3597,7 @@ async fn a_lone_wayland_resize_in_its_process() {
 }
 
 /// A pass that laid the display out at its old size is in flight when the resize arrives.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_lone_wayland_resize_during_a_pass_is_the_size_kept, in a process of its own"]
 async fn a_lone_wayland_resize_during_a_pass_in_its_process() {
@@ -3570,6 +3641,7 @@ async fn a_lone_wayland_resize_during_a_pass_in_its_process() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lone_wayland_resize_during_a_pass_is_the_size_kept() {
     crate::session_screens::testing::run_isolated(
@@ -3578,6 +3650,7 @@ fn a_lone_wayland_resize_during_a_pass_is_the_size_kept() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lone_wayland_resize_carries_the_session_screen() {
     crate::session_screens::testing::run_isolated(
@@ -3588,6 +3661,7 @@ fn a_lone_wayland_resize_carries_the_session_screen() {
 
 /// A realized-geometry read folds in what the compositor made of the size a pass laid out, and
 /// leaves a size the page asked for during the pass to the pass that lays it out.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by a_request_during_a_pass_outlives_its_realized_read, in a process of its own"]
 async fn a_request_during_a_pass_in_its_process() {
@@ -3643,6 +3717,7 @@ async fn a_request_during_a_pass_in_its_process() {
     assert_eq!(size(&rig), (1600, 832));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_request_during_a_pass_outlives_its_realized_read() {
     crate::session_screens::testing::run_isolated(
@@ -3682,6 +3757,7 @@ async fn the_color_scheme_is_the_primary_pages_alone() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "run by an_operators_color_scheme_is_locked, in a process of its own"]
 async fn an_operators_color_scheme_is_locked_in_its_process() {
@@ -3706,6 +3782,7 @@ async fn an_operators_color_scheme_is_locked_in_its_process() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_operators_color_scheme_is_locked() {
     crate::session_screens::testing::run_isolated(

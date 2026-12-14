@@ -2110,6 +2110,7 @@ async fn receive_gates_and_verbs() {
     for extreme in [
         "m,99999999999,-99999999999,0,0",
         "m2,99999999999,-99999999999,0,0",
+        "pen,99999999999,-99999999999,999999999,999999999,-999,999,99",
         "kd,-1",
         "kd,99999999999",
         "kd,4294967295",
@@ -2118,7 +2119,23 @@ async fn receive_gates_and_verbs() {
         h.on_message(extreme, "primary", A).await;
     }
     for malformed in [
-        "kd", "kd,x", "ku,", "m", "m,1", "p", "_f", "_crf,x", "co", "co,", "vp,1", "s", "r", "",
+        "kd",
+        "kd,x",
+        "ku,",
+        "m",
+        "m,1",
+        "pen",
+        "pen,1,2",
+        "pen,1,2,1,1,1",
+        "p",
+        "_f",
+        "_crf,x",
+        "co",
+        "co,",
+        "vp,1",
+        "s",
+        "r",
+        "",
         ",",
     ] {
         h.on_message(malformed, "primary", A).await;
@@ -2197,6 +2214,24 @@ async fn wayland_reset_rides_the_worker() {
         );
     }
     h.disconnect().await;
+}
+
+/// USB verbs answer the controlling client from the host interface, and refuse a malformed
+/// device id before it can reach a system action.
+#[tokio::test]
+async fn usb_verbs_answer_the_controlling_client() {
+    let (h, rec) = dispatcher(InputConfig::default(), None);
+    h.on_message("usb,list", "primary", A).await;
+    h.on_message("usb,claim,bus-1:2", "primary", A).await;
+    h.on_message("usb,submit,bus-1:2,1,AAEC", "primary", A)
+        .await;
+    h.on_message("usb,claim,bad,id", "primary", A).await;
+    h.on_message("usb,unknown", "primary", A).await;
+    let sent = rec.sent.lock().unwrap();
+    assert_eq!(sent.len(), 3, "only the well-formed verbs answer");
+    assert_eq!(sent[0].1, "usb_list,[]");
+    assert_eq!(sent[1].1, "usb_claim,bus-1:2,fail");
+    assert!(sent[2].1.starts_with("usb_error,bus-1:2,"));
 }
 
 /// A chord the mouse's back button synthesizes is one queue entry on Wayland.

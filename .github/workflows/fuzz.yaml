@@ -3,9 +3,10 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Fuzzes the parsers of what a peer sends in selkies-rtc (rtp, sctp, sdp,
-# stun), pixelflux (sps, keyframe), and pcmflux (red) with ClusterFuzzLite:
-# changed code for five minutes on a pull request, and every fuzzer for an
-# hour a day, whose corpus is then pruned. Corpora and crashes are kept as artifacts.
+# stun), selkies-usb (tunnel, usbip), selkies-device-link (stream), pixelflux (sps,
+# keyframe), and pcmflux (red) with ClusterFuzzLite: changed code for five minutes on a pull
+# request, and every fuzzer for an hour a day, whose corpus is then pruned. Corpora and crashes
+# are kept as artifacts.
 name: Fuzz
 
 on:
@@ -15,6 +16,12 @@ on:
       - "crates/selkies-rtc/src/**"
       - "crates/selkies-rtc/vendor/**"
       - "crates/selkies-rtc/fuzz/**"
+      - "crates/selkies-usb/Cargo.toml"
+      - "crates/selkies-usb/src/**"
+      - "crates/selkies-usb/fuzz/**"
+      - "crates/selkies-device-link/Cargo.toml"
+      - "crates/selkies-device-link/src/**"
+      - "crates/selkies-device-link/fuzz/**"
       - "crates/pixelflux/src/encoders/bits.rs"
       - "crates/pixelflux/src/encoders/codec.rs"
       - "crates/pixelflux/src/encoders/sps.rs"

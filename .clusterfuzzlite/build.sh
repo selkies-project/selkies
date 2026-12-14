@@ -5,7 +5,7 @@
 
 # Build each independent fuzz workspace in the OSS-Fuzz builder. The native
 # targets compile their parser modules directly and need no media libraries.
-for crate in crates/selkies-rtc crates/pixelflux crates/pcmflux; do
+for crate in crates/selkies-rtc crates/selkies-usb crates/selkies-device-link crates/pixelflux crates/pcmflux; do
   (
     cd "${crate}"
     cargo fuzz build -O

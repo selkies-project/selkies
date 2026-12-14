@@ -89,7 +89,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -429,6 +429,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let sessionEverConnected = false;
 	let transportAdvised = false;
 	const ADVICE_FAILED_SESSIONS = 2;
+	/**
+	 * The requested encoded size in physical pixels and its CSS container.
+	 * Compared with the track's intrinsic size to detect a realized size that
+	 * differs from the request (snapping, a rejected resize).
+	 */
+	var lastRequestedStreamRes: [number, number, number, number] | null = null;
 	/** Screen Wake Lock sentinel, null while not held. */
 	let wakeLockSentinel: WakeLockSentinel | null = null;
 	let preferredOutputDeviceId: string | null = null;
@@ -1530,6 +1536,36 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	}
 
 	/**
+	 * Calculates the centered box for the whole target image inside its container.
+	 * @param targetWidth Image width in stream pixels.
+	 * @param targetHeight Image height in stream pixels.
+	 * @param containerWidth Available CSS width.
+	 * @param containerHeight Available CSS height.
+	 * @returns The CSS dimensions and offsets that contain the image without cropping or distortion,
+	 * or `null` when any input is non-finite or non-positive.
+	 */
+	function containedStyle(targetWidth: number, targetHeight: number, containerWidth: number, containerHeight: number) {
+		if (![targetWidth, targetHeight, containerWidth, containerHeight].every(Number.isFinite)
+			|| targetWidth <= 0 || targetHeight <= 0 || containerWidth <= 0 || containerHeight <= 0) {
+			return null;
+		}
+		const targetAspectRatio = targetWidth / targetHeight;
+		const containerAspectRatio = containerWidth / containerHeight;
+		const width = targetAspectRatio > containerAspectRatio
+			? containerWidth
+			: containerHeight * targetAspectRatio;
+		const height = targetAspectRatio > containerAspectRatio
+			? containerWidth / targetAspectRatio
+			: containerHeight;
+		return {
+			width,
+			height,
+			top: (containerHeight - height) / 2,
+			left: (containerWidth - width) / 2,
+		};
+	}
+
+	/**
 	 * Sizes and centers the video element for a manual resolution; the exact
 	 * size is centered too, or a larger viewport would pin the box top-left.
 	 * Exact is one stream pixel per device pixel, independent of the HiDPI
@@ -1557,18 +1593,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const containerWidth = container!.clientWidth;
 		const containerHeight = container!.clientHeight;
 		if (scaleToFit) {
-			const targetAspectRatio = targetWidth / targetHeight;
-			const containerAspectRatio = containerWidth / containerHeight;
-			let cssWidth, cssHeight;
-			if (targetAspectRatio > containerAspectRatio) {
-				cssWidth = containerWidth;
-				cssHeight = containerWidth / targetAspectRatio;
-			} else {
-				cssHeight = containerHeight;
-				cssWidth = containerHeight * targetAspectRatio;
-			}
-			const topOffset = (containerHeight - cssHeight) / 2;
-			const leftOffset = (containerWidth - cssWidth) / 2;
+			const box = containedStyle(targetWidth, targetHeight, containerWidth, containerHeight);
+			if (!box) return;
+			const cssWidth = box.width;
+			const cssHeight = box.height;
+			const topOffset = box.top;
+			const leftOffset = box.left;
 			videoElement!.style.position = 'absolute';
 			videoElement!.style.width = `${cssWidth}px`;
 			videoElement!.style.height = `${cssHeight}px`;
@@ -1595,53 +1625,54 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	}
 
 	/**
-	 * Publishes `streamResolutionDiverged`: whether the decoded track, whose
-	 * intrinsic size is the resolution the server realized, is off the element's
-	 * CSS box times the density, be it by the request's own alignment or by a
-	 * mode the server chose instead. Input then maps through the video's fitted
-	 * box rather than window math. Nothing changes until a frame is decoded.
-	 */
-	function updateStreamDivergence(): void {
-		if (!videoElement) return;
-		const { videoWidth, videoHeight, offsetWidth, offsetHeight } = videoElement;
-		if (!(videoWidth > 0 && videoHeight > 0 && offsetWidth > 0 && offsetHeight > 0)) return;
-		window.streamResolutionDiverged =
-			!streamFillsBox(videoWidth, videoHeight, offsetWidth, offsetHeight, streamDensity());
-	}
-
-	/**
 	 * Sizes the video element to the window: the buffer hint in physical
 	 * pixels, the on-screen box in CSS pixels (styling it with physical pixels
 	 * overflows the viewport by dpr squared on HiDPI displays), and its
 	 * `image-rendering` for the density. The stream the server realizes can
 	 * be a few pixels off the box (a mode's cell alignment), so the browser
 	 * scales every frame, a resample Chromium's software compositor pays a
-	 * frame of latency for when it is smoothed.
+	 * frame of latency for when it is smoothed. A realized size of another
+	 * aspect ratio uses the same contain fit as manual mode instead.
 	 * @param targetWidth Window width in CSS pixels.
 	 * @param targetHeight Window height in CSS pixels.
 	 */
 	function resetToWindowResolution(targetWidth: number, targetHeight: number): void {
-		if (!videoElement) return;
+		if (!videoElement || !Number.isFinite(targetWidth) || !Number.isFinite(targetHeight)
+			|| targetWidth <= 0 || targetHeight <= 0) return;
 
-		const dpr = streamDensity();
-		const logicalWidth = alignResolution(targetWidth * dpr);
-		const logicalHeight = alignResolution(targetHeight * dpr);
-		console.log(`resetToWinRes logicalWidth: ${logicalWidth} logicalHeight: ${logicalHeight}`)
+		const realizedWidth = videoElement.videoWidth;
+		const realizedHeight = videoElement.videoHeight;
+		const diverged = realizedWidth > 0 && realizedHeight > 0 && (lastRequestedStreamRes
+			? realizedWidth !== lastRequestedStreamRes[0] || realizedHeight !== lastRequestedStreamRes[1]
+			: window.streamResolutionDiverged);
+		window.streamResolutionDiverged = diverged;
+		const dpr = diverged ? 1 : streamDensity();
+		const logicalWidth = diverged ? realizedWidth : alignResolution(targetWidth * dpr);
+		const logicalHeight = diverged ? realizedHeight : alignResolution(targetHeight * dpr);
 		if (videoElement.width !== logicalWidth || videoElement.height !== logicalHeight) {
 			videoElement.width = logicalWidth;
 			videoElement.height = logicalHeight;
-			console.log(`Video Element set to: ${logicalWidth}x${logicalHeight}`);
+			console.log(`Video buffer hint set to: ${logicalWidth}x${logicalHeight}`);
 		}
 
 		videoElement.style.position = 'absolute';
-		videoElement.style.width = `${Math.round(targetWidth)}px`;
-		videoElement.style.height = `${Math.round(targetHeight)}px`;
-		videoElement.style.top = '0px';
-		videoElement.style.left = '0px';
-		videoElement.style.objectFit = 'fill';
-		updateStreamDivergence();
+		if (diverged) {
+			const box = containedStyle(realizedWidth, realizedHeight, targetWidth, targetHeight);
+			if (!box) return;
+			videoElement.style.width = `${box.width}px`;
+			videoElement.style.height = `${box.height}px`;
+			videoElement.style.top = `${box.top}px`;
+			videoElement.style.left = `${box.left}px`;
+			videoElement.style.objectFit = 'contain';
+		} else {
+			videoElement.style.width = `${Math.round(targetWidth)}px`;
+			videoElement.style.height = `${Math.round(targetHeight)}px`;
+			videoElement.style.top = '0px';
+			videoElement.style.left = '0px';
+			videoElement.style.objectFit = 'fill';
+		}
 		updateVideoImageRendering();
-		console.log(`Resized to window resolution: ${logicalWidth}x${logicalHeight} (css ${targetWidth}x${targetHeight})`);
+		console.log(`Resized video with ${videoElement.style.objectFit}: buffer ${logicalWidth}x${logicalHeight}, window ${targetWidth}x${targetHeight}`);
 	}
 
 	/**
@@ -1789,6 +1820,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			}
 		}
 		const resString = `${realWidth}x${realHeight}`;
+		const uncappedWidth = alignResolution(width * (window.manualResolution ? 1 : dpr));
+		const uncappedHeight = alignResolution(height * (window.manualResolution ? 1 : dpr));
+		const capped = uncappedWidth > STREAM_SIDE_CAP || uncappedHeight > STREAM_SIDE_CAP;
+		window.streamResolutionDiverged = false;
+		lastRequestedStreamRes = capped || window.manualResolution
+			? null
+			: [realWidth, realHeight, width, height];
 		console.log(`Sending resolution to server: ${resString}, Pixel Ratio Used: ${dpr}, useCssScaling: ${useCssScaling}`);
 		webrtc!.sendDataChannelMessage(`r,${resString}`);
 	}
@@ -1915,6 +1953,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			console.log("Skipping loading last session settings in shared mode.");
 			return;
 		}
+		window.streamResolutionDiverged = false;
 		if (webrtc) pushScalingDpi();
 		if (input) {
 			input.resumePointerEcho();
@@ -3126,7 +3165,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				updateStatusDisplay();
 			});
 			videoElement.addEventListener('resize', (): void => {
-				updateStreamDivergence();
+				// The track's intrinsic size is the realized resolution; a divergence from the
+				// request routes input through the video's fitted box instead of window math.
+				const vw = videoElement!.videoWidth, vh = videoElement!.videoHeight;
+				if (vw > 0 && vh > 0 && lastRequestedStreamRes) {
+					window.streamResolutionDiverged =
+						(vw !== lastRequestedStreamRes[0] || vh !== lastRequestedStreamRes[1]);
+				}
+				if (!isSharedMode && !window.manualResolution && lastRequestedStreamRes) {
+					resetToWindowResolution(lastRequestedStreamRes[2], lastRequestedStreamRes[3]);
+				}
 				if (!isSharedMode) updateVideoImageRendering();
 				// The realized buffer just settled. A resize that did not change the
 				// requested density (a window dragged to a screen of another density)
@@ -3353,6 +3401,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			};
 
 			signaling.ondisconnect = (reconnect: boolean): void => {
+				window.streamResolutionDiverged = false;
+				lastRequestedStreamRes = null;
 				if (pcRecoveryTimer !== null) {
 					clearTimeout(pcRecoveryTimer);
 					pcRecoveryTimer = null;
@@ -3749,6 +3799,11 @@ perms = parsed;
 						setIntParam('manual_width', rw);
 						setIntParam('manual_height', rh);
 						applyManualStyle(manualWidth, manualHeight, scaleLocal);
+					} else if (rw > 0 && rh > 0 && !window.manualResolution && !isSharedMode && input) {
+						const [cssWidth, cssHeight] = input.getWindowResolution();
+						const [requestedWidth, requestedHeight] = streamResolution(cssWidth, cssHeight);
+						window.streamResolutionDiverged = rw !== requestedWidth || rh !== requestedHeight;
+						resetToWindowResolution(cssWidth, cssHeight);
 					}
 				} else {
 					webrtc!._setStatus('Server sent acknowledgment for ' + action);
@@ -3865,6 +3920,8 @@ perms = parsed;
 				}
 				const ce = obj.settings && obj.settings.command_enabled;
 				serverCommandEnabled = (ce && typeof ce.value === 'boolean') ? ce.value : true;
+				const so = obj.settings && obj.settings.server_os;
+				if (input && so && typeof so.value === 'string') input.setServerWindows(so.value === 'windows');
 				if (!startPolicyApplied) {
 					startPolicyApplied = true;
 					applyStartPolicy(obj.settings);

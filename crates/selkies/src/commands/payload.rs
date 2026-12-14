@@ -11,8 +11,8 @@
 //! [`SERVER`] entry is not that server again but [`Server`], what turns the one into the other,
 //! so the archive's digest covers the server too.
 //!
-//! `cargo xtask executable` writes it and the server reads it ([`super::carried`]), each from
-//! this one file.
+//! On Linux, `cargo xtask executable` writes it and the server reads it, each from this one
+//! file.
 
 /// The footer's last bytes.
 const MAGIC: &[u8; 16] = b"selkies-bundle-1";

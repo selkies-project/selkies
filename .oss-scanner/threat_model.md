@@ -14,7 +14,7 @@
   signaling, ICE/STUN/TURN, DTLS, SCTP, RTP/RTCP); a viewer token (watch only); a gamepad slot token; a read-write
   collaborator; the controller (full token or Basic auth user); the orchestrator holding the master token
   (`POST /api/tokens`, the signaling server peer). Apart from that ladder, the holder of the Computer Use token
-  (`computer_use_token`): it reaches `/api/computer-use`, `/api/recording`, and the paths kept from pixelflux's own
+  (`computer_use_token`): it reaches `/api/computer-use`, `/api/recording`, `/api/wait`, and the paths kept from pixelflux's own
   server (`/computer-use`, `/record_start`, `/record_stop`, `/record_status`) and nothing else, and there holds the
   session user's reach (the screen, keyboard and pointer input, and a recording written inside
   `PIXELFLUX_RECORD_DIR` or the file manager's directory). No principal of the ladder reaches the Computer Use
@@ -37,16 +37,27 @@
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings, the one file `ui_icon` names served under the client's three fixed
   icon names alone, and the one file `ui_unfocused_image` names under `unfocused.svg` alone),
-  `files` (upload, download, recording, screenshot, print, apps routes), `ws` (data plane, binary opcodes in
+  `files` (upload, download, recording, screenshot, print, apps routes, and `GET /api/wait`: a viewer reads only
+  whether the screen changed, a sequence number, and elapsed time, never pixels beyond what its stream and screenshot
+  already show; the wait's idle and upper bounds are capped at 60 seconds), `ws` (data plane, binary opcodes in
   `protocol.rs`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),
   `input` (`Dispatcher::on_message`, the input authority in `authority.rs`: one table of every verb and the least
-  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused),
+  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused;
+  `usb` is controller-only (`Need::Controller`) and secure-mode input-authorized, so an ordinary Viewer
+  neither sends USB messages nor reaches the Windows virtual input endpoint through them; pen samples ride
+  `pn` (Collaborator, like the host tablet) and feed the Windows digitizer endpoint, and the experimental
+  one-way VHF USB pipe is likewise a native driver endpoint, not a separately declared HTTP route, a viewer
+  capability, or a USB transfer-response path),
   `core` (`Role`), and on a Wayland session the display control socket (`display/control.rs`,
   `$XDG_RUNTIME_DIR/selkies-display-<the compositor's socket name>`, mode 0600, a peer of another uid closed
   unanswered), which takes one `resize WxH` line from `selkies resize` and sizes the primary's screen, fitted
   under the RandR ceiling and never over another display's output: it is the session user's alone, as the X
-  server `selkies resize` reaches on X11 is. Native media entry
+  server `selkies resize` reaches on X11 is. On Windows the display agent
+  (`crates/selkies-display-agent`) serves one-line commands (`status`, `use-virtual`, `restore`, `quit`) on the
+  named pipe `\\.\pipe\selkies-display-agent`: a local user who can open the pipe can promote the Virtual Display
+  Driver output to primary or restore the saved layout, so the pipe is the agent process's own and the agent is
+  run by the operator who trusts its callers; no network principal reaches it. Native media entry
   points include browser webcam bitstreams and H.264 SPS input in `crates/pixelflux/src/{webcam,encoders/sps.rs}`,
   microphone Opus and RED in `crates/pcmflux/src/red.rs`, the Computer Use action and recorder requests in
   `crates/pixelflux/src/computer_use.rs` (JSON a token holder sends), and untrusted Wayland buffers and local
@@ -215,7 +226,8 @@
   the three tests in `crates/selkies/src/webrtc/tests.rs` that hold a peer gathering against a silent STUN server.
 - The access rules have generated tests to start a reproducer from: in `http/route_tests.rs`,
   `every_declared_route_answers_every_credential_as_declared` (every declared route, each credential, every auth
-  mode, through the real gate) and `BELOW_CONTROLLER` (every route declared short of a controller's, with why); in
+  mode, through the real gate) and `BELOW_CONTROLLER` (every route declared short of a controller's, with why,
+  including `GET /api/wait` for the viewer-visible screen activity above); in
   `input/authority.rs`, `every_entry_is_enforced_for_every_sender` and the pinned viewer and collaborator sets; and
   `files::confine::seam`, which swaps a name between the confinement's check and the act that follows it
   (`files/route_tests.rs`, `a_name_swapped_after_the_check_is_not_followed`).
@@ -232,8 +244,11 @@
   VA-API through a pure-Rust mock driver; pcmflux covers RED parsing and Ogg page construction and round trips.
   GPU, render-node, encoder-device, and physical sound-server tests remain `#[ignore]` without their hardware.
   `crates/pixelflux/fuzz` drives the SPS reads and the frame-kind reads the webcam uplink runs on a client's
-  bitstream (`sps`, `keyframe`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets. DTLS and SRTP
-  are parsed by the pinned `rtc-dtls` and `rtc-srtp` crates, not here, so they have no target of their own.
+  bitstream (`sps`, `keyframe`), and `crates/pcmflux/fuzz` drives RED, beside the WebRTC targets.
+  `crates/selkies-usb/fuzz` drives the bounded `tunnel` and `usbip` decoders whose future server and companion
+  callers supply peer bytes, and `crates/selkies-device-link/fuzz` drives `stream`, their incremental reassembler,
+  with valid and malformed seeds beside each target. DTLS and SRTP are parsed by the pinned `rtc-dtls` and `rtc-srtp`
+  crates, not here, so they have no target of their own.
 - The full server needs a display, PulseAudio and a GPU or software encoder; reproducers that need no display are
   preferred.
 

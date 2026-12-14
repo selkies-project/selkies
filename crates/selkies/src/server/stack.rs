@@ -187,6 +187,10 @@ impl PublishedDevices {
     /// Open the devices where asked for, once per process, since applications hold them
     /// across a transport switch.
     pub async fn open(&self, dispatcher: &Arc<Dispatcher>) {
+        #[cfg(target_os = "windows")]
+        crate::input::pen_win::install_pen_device();
+        #[cfg(target_os = "windows")]
+        crate::input::usb_win::install_usb_host();
         use crate::gamepad::virtual_device::{publish_wanted, published_device_specs};
         let (wanted, dir) = {
             let s = settings();

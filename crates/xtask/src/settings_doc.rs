@@ -123,8 +123,9 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Backends",
-        lead: "The X11 or Wayland capture backend and the GPU it renders on.",
+        lead: "The local X11, Wayland, or Windows capture backend, a remote VNC source, and the GPU it renders on.",
         names: &[
+            "vnc_url",
             "wayland",
             "wm",
             "desktop",

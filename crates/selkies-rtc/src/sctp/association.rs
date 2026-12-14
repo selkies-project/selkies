@@ -642,12 +642,10 @@ impl Sctp {
                 self.gather(now);
                 self.close_all();
             }
-            Event::AssociationLost { id, .. } => {
-                if self.channels.contains_key(&id) {
-                    self.channels.remove(&id);
-                    self.events
-                        .push_back(SctpEvent::ChannelState(id, ChannelState::Closed));
-                }
+            Event::AssociationLost { id, .. } if self.channels.contains_key(&id) => {
+                self.channels.remove(&id);
+                self.events
+                    .push_back(SctpEvent::ChannelState(id, ChannelState::Closed));
             }
             Event::Stream(StreamEvent::Opened { id }) => {
                 if let Some(assoc) = self.assoc.as_mut() {

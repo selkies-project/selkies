@@ -38,6 +38,7 @@ fn resize_tool(prog: &str, args: &[String]) -> i32 {
         eprintln!("usage: {prog} <WxH>");
         return 2;
     };
+    #[cfg(target_os = "linux")]
     if let Some(answer) = selkies::display::control::request_resize(resolution) {
         println!("{answer}");
         return 0;
@@ -134,6 +135,7 @@ fn main() -> ExitCode {
         print!("{}", Settings::help_text(&selkies::commands::help_epilog()));
         return ExitCode::SUCCESS;
     }
+    #[cfg(target_os = "linux")]
     selkies::commands::carried::become_unpacked();
     if selkies::commands::standalone::wanted(&args, |name| std::env::var(name).ok()) {
         return ExitCode::from(selkies::commands::standalone::main().clamp(0, 255) as u8);

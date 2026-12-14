@@ -182,10 +182,8 @@ impl Servers {
                     continue;
                 };
                 match uri.scheme.as_str() {
-                    "stun" => {
-                        if out.stun.is_none() {
-                            out.stun = Some((uri.host, uri.port));
-                        }
+                    "stun" if out.stun.is_none() => {
+                        out.stun = Some((uri.host, uri.port));
                     }
                     "turn" | "turns" => {
                         if out.turn.is_some() {

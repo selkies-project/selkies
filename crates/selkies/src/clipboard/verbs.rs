@@ -52,7 +52,7 @@ pub(crate) struct Multipart {
 
 impl Multipart {
     /// Whether a transfer is open.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn in_progress(&self) -> bool {
         self.transfer.is_some()
     }

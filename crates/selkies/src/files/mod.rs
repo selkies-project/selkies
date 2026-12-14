@@ -31,16 +31,99 @@
 pub mod apps;
 pub mod archive;
 pub mod confine;
+#[cfg(target_os = "linux")]
 pub mod dialogs;
+/// No portal file dialogs off Linux: the routes answer unavailable and no dialog is ever
+/// waiting, so callers keep one interface on every platform.
+#[cfg(not(target_os = "linux"))]
+pub mod dialogs {
+    use std::sync::Arc;
+
+    use axum::extract::{Path as UrlPath, Request, State};
+    use axum::http::StatusCode;
+    use axum::response::Response;
+
+    use super::{FilesState, json_error};
+    use crate::http::auth::Grant;
+
+    /// No portal hook where no portal runs.
+    pub fn portal_hook() -> Option<()> {
+        None
+    }
+
+    /// Nothing to serve off Linux.
+    pub fn serve_alone() {}
+
+    /// Nothing to attach off Linux.
+    pub fn attach(_files: &Arc<FilesState>) {}
+
+    /// No dialog is ever waiting off Linux.
+    pub fn pending_announcements() -> Vec<(String, serde_json::Value)> {
+        Vec::new()
+    }
+
+    /// No earlier runs off Linux.
+    pub fn clear_earlier_runs() {}
+
+    fn unavailable() -> Response {
+        json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "File dialogs are not available on this platform",
+        )
+    }
+
+    /// `POST /api/file-dialog/{id}/upload`, unavailable off Linux.
+    pub async fn handle_upload(
+        State(_state): State<Arc<FilesState>>,
+        _grant: Grant,
+        UrlPath(_id): UrlPath<String>,
+        _request: Request,
+    ) -> Response {
+        unavailable()
+    }
+
+    /// `POST /api/file-dialog/{id}/answer`, unavailable off Linux.
+    pub async fn handle_answer(
+        State(_state): State<Arc<FilesState>>,
+        _grant: Grant,
+        UrlPath(_id): UrlPath<String>,
+        _request: Request,
+    ) -> Response {
+        unavailable()
+    }
+
+    /// `GET /api/file-dialog/{id}/file`, unavailable off Linux.
+    pub async fn handle_file(
+        State(_state): State<Arc<FilesState>>,
+        _grant: Grant,
+        UrlPath(_id): UrlPath<String>,
+        _request: Request,
+    ) -> Response {
+        unavailable()
+    }
+}
 pub mod index;
 pub mod index_html;
 pub mod manager;
 pub mod pacing;
 pub mod printing;
 pub mod recording;
+/// The Windows spool watcher, the backend behind `printing::SpoolWatcher`.
+#[cfg(target_os = "windows")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the operator's print spool, created when its configured watcher starts"
+)]
+pub(crate) mod spool_win;
 pub mod transfer;
 pub mod upload;
+pub mod wait;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows;
 
+/// The route suites read the Unix tree the confinement was built around: symlinks, a FIFO,
+/// and the Unix file mode.
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod route_tests;
 
@@ -198,10 +281,16 @@ pub(crate) struct ChunkState {
     pub(crate) offset: u64,
     /// When the last slice landed, on the pacing clock.
     pub(crate) ts: f64,
-    /// The destination's directories under the root.
+    /// The destination's directories under the root, used to reopen an idle Linux staging file
+    /// for expiry where no native parent handle is retained.
+    #[cfg(not(target_os = "windows"))]
     pub(crate) dirs: Vec<String>,
     /// The staging file's name, a hidden sibling of the destination.
     pub(crate) part: String,
+    /// Its scoped parent on Windows, retained so append, finalization, cancellation, and expiry
+    /// never resolve the destination directory again after the first chunk.
+    #[cfg(target_os = "windows")]
+    pub(crate) parent: Arc<confine::DirFd>,
     /// A slice is streaming into the staging file.
     pub(crate) busy: bool,
 }
@@ -221,7 +310,12 @@ pub struct FilesState {
     pub(crate) chunked: Mutex<HashMap<PathBuf, ChunkState>>,
     /// Folder packs run at most two at a time: each stages a full copy of the folder on disk.
     pub(crate) archive_pool: Arc<tokio::sync::Semaphore>,
+    /// The recording's server-owned audio capture, where pcmflux runs.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) recording_audio: tokio::sync::Mutex<Option<pcmflux::AudioCapture>>,
+    /// Serialize the recorder, its audio source, and every REST start/stop on Windows.
+    #[cfg(target_os = "windows")]
+    pub(crate) recording_lifecycle: tokio::sync::Mutex<()>,
     pub(crate) hooks: Mutex<Hooks>,
     pub(crate) print_watching: AtomicBool,
     /// [`confine::FILE_LISTING_MAX_ENTRIES`], lowered by the tests.
@@ -263,7 +357,10 @@ impl FilesState {
             upload_pacer: Arc::new(TransferPacer::adaptive()),
             chunked: Mutex::new(HashMap::new()),
             archive_pool: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             recording_audio: tokio::sync::Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            recording_lifecycle: tokio::sync::Mutex::new(()),
             hooks: Mutex::new(hooks),
             print_watching: AtomicBool::new(false),
             listing_limit: AtomicUsize::new(confine::FILE_LISTING_MAX_ENTRIES),
@@ -370,8 +467,8 @@ impl FilesState {
 /// The routes under `/api`: `POST /upload`, `GET /file-manager/browse`,
 /// `POST /file-manager/mkdir`, `GET /file-manager/zip`, `GET /files/` and `GET /files/{path}`,
 /// `GET /print/{name}`, `GET /apps/metadata.yml`, `GET /apps/img/{name}`,
-/// `GET|POST|DELETE /recording`, and `GET /screenshot`. A viewer reads the catalog, the
-/// recorder's state, and a screenshot, what the stream shows anyway, and nothing else.
+/// `GET|POST|DELETE /recording`, `GET /screenshot`, and `GET /wait`. A viewer reads the catalog,
+/// the recorder's state, the screen and its change state, and nothing else.
 pub fn routes() -> Routes<Arc<FilesState>> {
     let controller = |refusal: &'static str| Access::Controller(Refusal::Text(refusal));
     let controller_json = |refusal: &'static str| Access::Controller(Refusal::Json(refusal));
@@ -432,6 +529,7 @@ pub fn routes() -> Routes<Arc<FilesState>> {
         .post("/recording", record, recording::handle_recording_start)
         .delete("/recording", record, recording::handle_recording_stop)
         .get("/screenshot", Access::Viewer, recording::handle_screenshot)
+        .get("/wait", Access::Viewer, wait::handle_wait)
         .nest("/api")
 }
 
@@ -461,11 +559,19 @@ pub(crate) fn query_param(uri: &axum::http::Uri, key: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// The description of an OS error alone (`strerror`), never a path of the server's.
+/// The description of an OS error alone (`strerror`), never a path of the server's: the errno
+/// table's own text on Linux, the error's message off it, where no errno table is linked.
 pub(crate) fn strerror(e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(code) => nix::errno::Errno::from_raw(code).desc().to_string(),
-        None => e.to_string(),
+    #[cfg(target_os = "linux")]
+    {
+        match e.raw_os_error() {
+            Some(code) => nix::errno::Errno::from_raw(code).desc().to_string(),
+            None => e.to_string(),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        e.to_string()
     }
 }
 
@@ -482,17 +588,23 @@ pub(crate) mod testing {
     //! A router under a fixed [`RequestAuth`] and an audit recorder, for the route suites.
 
     use super::*;
+    #[cfg(target_os = "linux")]
     use axum::body::Body;
+    #[cfg(target_os = "linux")]
     use axum::http::{Method, Request};
+    #[cfg(target_os = "linux")]
     use http_body_util::BodyExt;
+    #[cfg(target_os = "linux")]
     use tower::ServiceExt;
 
     /// Keeps every audit event the routes emit.
+    #[cfg(target_os = "linux")]
     #[derive(Default)]
     pub struct Recorder {
         pub events: Mutex<Vec<(String, Json)>>,
     }
 
+    #[cfg(target_os = "linux")]
     impl AuditSink for Recorder {
         fn emit(&self, event: &str, fields: Map<String, Json>) {
             self.events
@@ -512,6 +624,7 @@ pub(crate) mod testing {
     }
 
     /// A state rooted at `root` with uploads and downloads on, no cap, and `recorder` auditing.
+    #[cfg(target_os = "linux")]
     pub fn state(root: &std::path::Path, recorder: Arc<Recorder>) -> Arc<FilesState> {
         let config = FilesConfig {
             file_manager_path: root.to_string_lossy().into_owned(),
@@ -532,6 +645,7 @@ pub(crate) mod testing {
     }
 
     /// The credentials a test request presents.
+    #[cfg(target_os = "linux")]
     #[derive(Clone, Copy)]
     pub enum Who {
         Controller,
@@ -541,6 +655,7 @@ pub(crate) mod testing {
     /// The auth the middleware would leave for `who`: an `Origin` header is never allowed
     /// (the empty allowed-origins rule with no matching `Host`), so a request without one
     /// passes the origin rule.
+    #[cfg(target_os = "linux")]
     fn auth_for(headers: &HeaderMap) -> RequestAuth {
         RequestAuth {
             origin_allowed: headers.get(header::ORIGIN).is_none(),
@@ -550,6 +665,7 @@ pub(crate) mod testing {
     }
 
     /// Send `method uri` with `headers` and `body` through the router for `state` as `who`.
+    #[cfg(target_os = "linux")]
     pub async fn call(
         state: &Arc<FilesState>,
         who: Who,
@@ -587,6 +703,7 @@ pub(crate) mod testing {
     }
 
     /// `call` with an empty body.
+    #[cfg(target_os = "linux")]
     pub async fn get(
         state: &Arc<FilesState>,
         who: Who,
@@ -597,19 +714,23 @@ pub(crate) mod testing {
     }
 
     /// The body parsed as JSON.
+    #[cfg(target_os = "linux")]
     pub fn json(body: &[u8]) -> Json {
         serde_json::from_slice(body).unwrap_or(Json::Null)
     }
 
     /// A transport with one session socket whose peer answers each ping the moment it goes
     /// out: a transfer gauged over it reads a clear path.
+    #[cfg(target_os = "linux")]
     pub struct AnsweringSessions {
         clock: Arc<pacing::UplinkClock>,
     }
 
     /// The socket's peer, which answers into the clock that pings it.
+    #[cfg(target_os = "linux")]
     struct Answering(std::sync::OnceLock<std::sync::Weak<pacing::UplinkClock>>);
 
+    #[cfg(target_os = "linux")]
     impl pacing::SessionPing for Answering {
         fn ping(&self, payload: &[u8]) -> bool {
             if let Some(clock) = self.0.get().and_then(std::sync::Weak::upgrade) {
@@ -619,6 +740,7 @@ pub(crate) mod testing {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl AnsweringSessions {
         pub fn new() -> Arc<AnsweringSessions> {
             let peer = Arc::new(Answering(std::sync::OnceLock::new()));
@@ -633,6 +755,7 @@ pub(crate) mod testing {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl SessionDirectory for AnsweringSessions {
         fn uplink_sessions(&self) -> Vec<UplinkSession> {
             vec![UplinkSession {
