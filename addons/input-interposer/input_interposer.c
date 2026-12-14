@@ -1315,7 +1315,7 @@ static int next_synth_slot_locked(sji_dir_stream_t *st) {
 /* Tags a /dev/input stream so its readdir augments the listing; a stream that
  * cannot be tagged (table full, other directory) behaves like the real one. */
 DIR *opendir(const char *name) {
-    if (!real_opendir && load_real_func(&real_opendir, "opendir") < 0) {
+    if (load_real_func(&real_opendir, "opendir") < 0) {
         errno = EFAULT;
         return NULL;
     }
@@ -1336,7 +1336,7 @@ DIR *opendir(const char *name) {
 /* Releases the tag before the DIR* is freed, so a later opendir reusing the
  * pointer starts clean. */
 int closedir(DIR *dirp) {
-    if (!real_closedir && load_real_func(&real_closedir, "closedir") < 0) {
+    if (load_real_func(&real_closedir, "closedir") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -1351,7 +1351,7 @@ int closedir(DIR *dirp) {
  * duplicated), then one synthetic evdev entry per call until the bound slots
  * are exhausted, then NULL. readdir64 below is the same for dirent64. */
 struct dirent *readdir(DIR *dirp) {
-    if (!real_readdir && load_real_func(&real_readdir, "readdir") < 0) {
+    if (load_real_func(&real_readdir, "readdir") < 0) {
         errno = EFAULT;
         return NULL;
     }
@@ -1456,7 +1456,7 @@ static int sji_scandir_compare(const void *a, const void *b) {
 int scandir(const char *dirp, struct dirent ***namelist,
             int (*filter)(const struct dirent *),
             int (*compar)(const struct dirent **, const struct dirent **)) {
-    if (!real_scandir && load_real_func(&real_scandir, "scandir") < 0) {
+    if (load_real_func(&real_scandir, "scandir") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -1472,7 +1472,7 @@ int scandir(const char *dirp, struct dirent ***namelist,
 
 #ifdef SJI_LFS64
 struct dirent64 *readdir64(DIR *dirp) {
-    if (!real_readdir64 && load_real_func(&real_readdir64, "readdir64") < 0) {
+    if (load_real_func(&real_readdir64, "readdir64") < 0) {
         errno = EFAULT;
         return NULL;
     }
@@ -1537,7 +1537,7 @@ static int sji_scandir64_compare(const void *a, const void *b) {
 int scandir64(const char *dirp, struct dirent64 ***namelist,
               int (*filter)(const struct dirent64 *),
               int (*compar)(const struct dirent64 **, const struct dirent64 **)) {
-    if (!real_scandir64 && load_real_func(&real_scandir64, "scandir64") < 0) {
+    if (load_real_func(&real_scandir64, "scandir64") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2450,7 +2450,7 @@ static int common_open_logic(const char *pathname, int flags, js_interposer_t **
 /* Device paths get a socket handle from common_open_logic(); everything else
  * goes to the real open(), with the mode argument pulled only when NEEDS_MODE. */
 int open(const char *pathname, int flags, ...) {
-    if (!real_open && load_real_func(&real_open, "open") < 0) {
+    if (load_real_func(&real_open, "open") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2478,8 +2478,8 @@ int open(const char *pathname, int flags, ...) {
 
 /* As open(); falls back to the real open() when no real open64 exists. */
 int open64(const char *pathname, int flags, ...) {
-    if (!real_open64 && load_real_func(&real_open64, "open64") < 0 &&
-        !real_open && load_real_func(&real_open, "open") < 0) {
+    if (load_real_func(&real_open64, "open64") < 0 &&
+        load_real_func(&real_open, "open") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2536,7 +2536,7 @@ static const char *resolve_at_path(int dirfd, const char *pathname, char *full, 
 
 /* As open(), with a relative path resolved against dirfd for the device match. */
 int openat(int dirfd, const char *pathname, int flags, ...) {
-    if (!real_openat && load_real_func(&real_openat, "openat") < 0) {
+    if (load_real_func(&real_openat, "openat") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2567,8 +2567,8 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
 
 /* As openat(); falls back to the real openat() when no real openat64 exists. */
 int openat64(int dirfd, const char *pathname, int flags, ...) {
-    if (!real_openat64 && load_real_func(&real_openat64, "openat64") < 0 &&
-        !real_openat && load_real_func(&real_openat, "openat") < 0) {
+    if (load_real_func(&real_openat64, "openat64") < 0 &&
+        load_real_func(&real_openat, "openat") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2606,7 +2606,7 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
 /* The fortified two-argument open family (see real___open_2 above): the same
  * device match, the real checked entry point otherwise. */
 int __open_2(const char *file, int oflag) {
-    if (!real___open_2 && load_real_func(&real___open_2, "__open_2") < 0) {
+    if (load_real_func(&real___open_2, "__open_2") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2616,7 +2616,7 @@ int __open_2(const char *file, int oflag) {
 }
 
 int __open64_2(const char *file, int oflag) {
-    if (!real___open64_2 && load_real_func(&real___open64_2, "__open64_2") < 0) {
+    if (load_real_func(&real___open64_2, "__open64_2") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2626,7 +2626,7 @@ int __open64_2(const char *file, int oflag) {
 }
 
 int __openat_2(int dirfd, const char *file, int oflag) {
-    if (!real___openat_2 && load_real_func(&real___openat_2, "__openat_2") < 0) {
+    if (load_real_func(&real___openat_2, "__openat_2") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2637,7 +2637,7 @@ int __openat_2(int dirfd, const char *file, int oflag) {
 }
 
 int __openat64_2(int dirfd, const char *file, int oflag) {
-    if (!real___openat64_2 && load_real_func(&real___openat64_2, "__openat64_2") < 0) {
+    if (load_real_func(&real___openat64_2, "__openat64_2") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2730,7 +2730,7 @@ static void inotify_forget_fd(int fd) {
 }
 
 int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
-    if (!real_inotify_add_watch && load_real_func(&real_inotify_add_watch, "inotify_add_watch") < 0) {
+    if (load_real_func(&real_inotify_add_watch, "inotify_add_watch") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2777,7 +2777,7 @@ int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
 }
 
 int inotify_rm_watch(int fd, int wd) {
-    if (!real_inotify_rm_watch && load_real_func(&real_inotify_rm_watch, "inotify_rm_watch") < 0) {
+    if (load_real_func(&real_inotify_rm_watch, "inotify_rm_watch") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2872,7 +2872,7 @@ static ssize_t inotify_read(int fd, void *buf, size_t count) {
 }
 
 int close(int fd) {
-    if (!real_close && load_real_func(&real_close, "close") < 0) {
+    if (load_real_func(&real_close, "close") < 0) {
         sji_log_error("CRITICAL: real_close not loaded. Cannot proceed with close call.");
         errno = EFAULT;
         return -1;
@@ -3046,7 +3046,7 @@ static int recv_event_rest_blocking(int fd, void *buf, size_t *consumed, size_t 
  * write passes straight through, and an app that opened neither pays nothing
  * (udyn_active and the open-handle count stay zero). */
 ssize_t write(int fd, const void *buf, size_t count) {
-    if (!real_write && load_real_func(&real_write, "write") < 0) {
+    if (load_real_func(&real_write, "write") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -3071,7 +3071,7 @@ ssize_t write(int fd, const void *buf, size_t count) {
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
-    if (!real_read && load_real_func(&real_read, "read") < 0) {
+    if (load_real_func(&real_read, "read") < 0) {
         sji_log_error("CRITICAL: real_read not loaded. Cannot proceed with read call.");
         errno = EFAULT;
         return -1;
@@ -3262,7 +3262,7 @@ ssize_t read(int fd, void *buf, size_t count) {
  * for every fd, then an interposed handle or shadowed inotify fd is served by
  * read() above. */
 ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
-    if (!real___read_chk && load_real_func(&real___read_chk, "__read_chk") < 0) {
+    if (load_real_func(&real___read_chk, "__read_chk") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -3283,7 +3283,7 @@ ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
  * O_NONBLOCK first, as epoll consumers expect; only that handle's connection
  * is affected. */
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
-    if (!real_epoll_ctl && load_real_func(&real_epoll_ctl, "epoll_ctl") < 0) {
+    if (load_real_func(&real_epoll_ctl, "epoll_ctl") < 0) {
         sji_log_error("CRITICAL: real_epoll_ctl not loaded. Cannot proceed with epoll_ctl call.");
         errno = EFAULT;
         return -1;
@@ -3758,7 +3758,7 @@ exit_ev_ioctl:
  * and a same-slot match is still correct because corr is device-global.
  */
 int ioctl(int fd, ioctl_request_t request, ...) {
-    if (!real_ioctl && load_real_func(&real_ioctl, "ioctl") < 0) {
+    if (load_real_func(&real_ioctl, "ioctl") < 0) {
         sji_log_error("CRITICAL: real_ioctl not loaded. Cannot proceed with ioctl call.");
         errno = EFAULT;
         return -1;
