@@ -147,7 +147,7 @@ const endAt = css.indexOf(RULES_END);
 if (startAt >= 0 && endAt > startAt) {
   css = css.slice(0, startAt) + RULES + css.slice(endAt + RULES_END.length);
 } else {
-  css = `${css.replace(/\s+$/, '')}\n\n${RULES}\n`;
+  css = `${css.trimEnd()}\n\n${RULES}\n`;
 }
 
 fs.writeFileSync(file, crlf ? css.replace(/\n/g, '\r\n') : css, 'utf8');

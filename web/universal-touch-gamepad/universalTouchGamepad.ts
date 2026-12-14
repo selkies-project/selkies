@@ -542,11 +542,11 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
         }
         if (valueStr.toLowerCase().startsWith('calc(')) {
             if (scale !== 1.0 && !valueStr.includes('%')) {
-                 return valueStr.replace(/(\d+(\.\d+)?)px/g, (match: string, p1: string) => (parseFloat(p1) * scale) + 'px');
+                 return valueStr.replace(/\b(\d+(?:\.\d+)?)px/g, (match: string, p1: string) => (Number.parseFloat(p1) * scale) + 'px');
             }
             return valueStr;
         }
-        const numericalPart = parseFloat(valueStr);
+        const numericalPart = Number.parseFloat(valueStr);
         const unit = valueStr.replace(String(numericalPart), '');
         return (numericalPart * scale) + (unit || 'px');
     }
@@ -569,7 +569,7 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
 
         if (profile.joysticks) {
             profile.joysticks.forEach(joyConfig => {
-                const baseSizeUnscaled = parseFloat(joyConfig.style.size);
+                const baseSizeUnscaled = Number.parseFloat(joyConfig.style.size);
                 const baseSize = baseSizeUnscaled * scale;
                 const handleRelSizeFactor = 0.6;
                 const handleSize = baseSize * handleRelSizeFactor;
@@ -616,8 +616,8 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                         for (let i = 0; i < e.changedTouches.length; i++) {
                             if (e.changedTouches[i].identifier === activeTouchId) {
                                 updateStick(e.changedTouches[i], base, handle, baseSizeUnscaled, handleRelSizeFactor);
-                                const initialX = parseFloat(base.dataset.touchInitialClientX ?? '');
-                                const initialY = parseFloat(base.dataset.touchInitialClientY ?? '');
+                                const initialX = Number.parseFloat(base.dataset.touchInitialClientX ?? '');
+                                const initialY = Number.parseFloat(base.dataset.touchInitialClientY ?? '');
                                 const currentX = e.changedTouches[i].clientX;
                                 const currentY = e.changedTouches[i].clientY;
                                 const deltaX = Math.abs(currentX - initialX);
@@ -635,7 +635,7 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
                         if (activeTouchId === null) return;
                         for (let i = 0; i < e.changedTouches.length; i++) {
                             if (e.changedTouches[i].identifier === activeTouchId) {
-                                const touchStartTime = parseInt(base.dataset.touchStartTime || '0');
+                                const touchStartTime = Number.parseInt(base.dataset.touchStartTime || '0');
                                 const touchDuration = Date.now() - touchStartTime;
                                 const movedSignificant = base.dataset.movedSignificant === "true";
                                 if (joyConfig.clickButtonIndex !== undefined && touchDuration < STICK_TAP_DURATION_THRESHOLD && !movedSignificant) {
@@ -757,8 +757,8 @@ export const TOUCH_GAMEPAD_ID = "Universal Touch Gamepad";
 
                 if (isPreview && btnConfig.label && scale < 0.5) {
                     if (!(typeof btnConfig.label === 'string' && btnConfig.label.trim().startsWith('<svg'))) {
-                        let previewFontSize = parseFloat(btnConfig.style.fontSize || '14px') * 0.7;
-                        if (btnStyles.fontSize) previewFontSize = parseFloat(btnStyles.fontSize) * 0.7;
+                        let previewFontSize = Number.parseFloat(btnConfig.style.fontSize || '14px') * 0.7;
+                        if (btnStyles.fontSize) previewFontSize = Number.parseFloat(btnStyles.fontSize) * 0.7;
                         if (btnConfig.shape === 'squircle') previewFontSize *= 0.8;
                         btnStyles.fontSize = `${previewFontSize}px`;
                         if (btnConfig.label.length > 3 && btnConfig.shape !== 'squircle') {

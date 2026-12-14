@@ -345,7 +345,7 @@ export function SoftKeysPanel({ open, style }: { open: boolean; style?: React.CS
       return;
     }
     const publish = () => root.style.setProperty(
-      '--soft-keys-top', `${parseFloat(getComputedStyle(panel).bottom) + panel.offsetHeight}px`);
+      '--soft-keys-top', `${Number.parseFloat(getComputedStyle(panel).bottom) + panel.offsetHeight}px`);
     observer.current = new ResizeObserver(publish);
     observer.current.observe(panel);
     publish();

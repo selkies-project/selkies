@@ -64,7 +64,7 @@ let consoleHookInstalled = false;
  */
 export function redactDiagnosticText(text: string): string {
     return text
-        .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@"'`,;]+@/gi, '$1[redacted]@')
+        .replace(/:\/\/[^/\s@"'`,;]+@/g, '://[redacted]@')
         .replace(/\b(turns?:)[^\s"'`,;]+/gi, '$1[redacted]')
         .replace(/\b(stuns?:)[^\s"'`,;]+/gi, '$1[redacted]')
         .replace(/\b(Bearer|Basic)\s+[^\s"'`,;]+/gi, '$1 [redacted]')

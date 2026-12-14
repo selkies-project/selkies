@@ -224,7 +224,7 @@ export function followsDisplay(stored: string | null, span: FramerateSpan | null
  */
 export function requestedFramerate(stored: string | null, displayRate: number | null, span: FramerateSpan | null): number | null {
   if (stored !== null && stored !== FRAMERATE_DISPLAY) {
-    const rate = parseFloat(stored);
+    const rate = Number.parseFloat(stored);
     return Number.isFinite(rate) ? rate : null;
   }
   if (!span || !displayRate || !followsDisplay(stored, span)) return null;

@@ -55,6 +55,9 @@ const tsRules = {
   '@typescript-eslint/no-unsafe-member-access': 'error',
   '@typescript-eslint/no-unsafe-return': 'error',
   '@typescript-eslint/no-unsafe-type-assertion': 'error',
+  // A promise is awaited, handled, or let go with `void`.
+  '@typescript-eslint/no-floating-promises': 'error',
+  '@typescript-eslint/no-misused-promises': ['error', { checksVoidReturn: false }],
   // The `.js` files were never held to these three style rules, which the
   // typescript-eslint preset adds; the conversion keeps each declaration as it was.
   'no-var': 'off',

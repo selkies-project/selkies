@@ -79,7 +79,7 @@ export function Notices() {
           duration: Infinity,
           className: "transport-advice",
           description: canSwitch ? t("notifications.webrtcFailedSwitch") : t("notifications.webrtcFailedNoSwitch"),
-          action: canSwitch ? { label: t("notifications.switchToWebsockets"), onClick: () => { switchStreamMode("websockets"); } } : undefined,
+          action: canSwitch ? { label: t("notifications.switchToWebsockets"), onClick: () => { void switchStreamMode("websockets"); } } : undefined,
         });
         return;
       }

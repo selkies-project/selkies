@@ -542,7 +542,7 @@ export function useReveal(): Reveal {
 function readDock(): Dock {
   const placement = localStorage.getItem(getPrefixedKey("edge_placement"));
   const stored = localStorage.getItem(getPrefixedKey("edge_offset"));
-  const offset = stored === null ? NaN : Number(stored);
+  const offset = stored === null ? Number.NaN : Number(stored);
   return {
     placement: PLACEMENTS.find((candidate) => candidate === placement) ?? DEFAULT_DOCK.placement,
     offset: Number.isFinite(offset) && offset >= 0 && offset <= 1 ? offset : DEFAULT_DOCK.offset,

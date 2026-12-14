@@ -1841,7 +1841,7 @@ const KeyboardUtil = {
         }
         const fkey = /^F([1-9]|1[0-2])$/.exec(code);
         if (fkey) {
-            return KeyTable.XK_F1 + (parseInt(fkey[1], 10) - 1);
+            return KeyTable.XK_F1 + (Number.parseInt(fkey[1], 10) - 1);
         }
         const punct: Record<string, number> = {
             'Minus': 0x2d, 'Equal': 0x3d, 'BracketLeft': 0x5b, 'BracketRight': 0x5d,
@@ -2105,8 +2105,8 @@ export class Input {
         this._chromeInsetY = null;
         this._sampleClientX = -1e9;
         this._sampleClientY = -1e9;
-        this._sampleAnchorX = NaN;
-        this._sampleAnchorY = NaN;
+        this._sampleAnchorX = Number.NaN;
+        this._sampleAnchorY = Number.NaN;
         this._geometryTimer = null;
         this.buttonMask = 0;
         this.gamepadManager = null;
@@ -2138,7 +2138,7 @@ export class Input {
         /** Likewise the `pointermove`s no older than their pointer's last raw update. */
         this._frameEvents = [];
         /** The time of the last `pointermove` in a frame whose motion the frame-aligned events carried. */
-        this._frameSentTime = NaN;
+        this._frameSentTime = Number.NaN;
         this.onmenuhotkey = null;
         this.gamingMode = false;
         /** The browser holds the keys for this fullscreen (`_gamingFullscreenOptions`). */
@@ -2490,7 +2490,7 @@ export class Input {
      */
     async updateServerCursor(cursorData: { curdata: string; handle: string | number; hotx: string | number; hoty: string | number }): Promise<void> {
         if (!cursorData.curdata ||
-            parseInt(String(cursorData.handle), 10) === 0)
+            Number.parseInt(String(cursorData.handle), 10) === 0)
         {
             this._cursorImageBitmap = null;
             this._cursorBase64Data = null;
@@ -2500,8 +2500,8 @@ export class Input {
             }
             return;
         }
-        this._rawHotspotX = parseInt(String(cursorData.hotx)) || 0;
-        this._rawHotspotY = parseInt(String(cursorData.hoty)) || 0;
+        this._rawHotspotX = Number.parseInt(String(cursorData.hotx)) || 0;
+        this._rawHotspotY = Number.parseInt(String(cursorData.hoty)) || 0;
         this._cursorBase64Data = cursorData.curdata;
         this._cursorImageBitmap = null;
         if (!this.inputAttached) {
@@ -4194,7 +4194,7 @@ export class Input {
      * @param event
      * @param after The time up to which samples have been sent already, NaN for none.
      */
-    _sendCoalescedContact(event: PointerEvent, after: number = NaN): void {
+    _sendCoalescedContact(event: PointerEvent, after: number = Number.NaN): void {
         if (event.buttons === 0 || typeof event.getCoalescedEvents !== 'function' ||
             this._isStreamLocked()) {
             return;
@@ -4335,8 +4335,8 @@ export class Input {
                 if (!touch.moved) {
                     // A finger that reported nothing carries no client position, so its travel is NaN and it stays unmoved.
                     const reported = Array.from(changedTouches).find((t: Touch): boolean => t.identifier === touch.id);
-                    const dx = (reported ? reported.clientX : NaN) - touch.startX;
-                    const dy = (reported ? reported.clientY : NaN) - touch.startY;
+                    const dx = (reported ? reported.clientX : Number.NaN) - touch.startX;
+                    const dy = (reported ? reported.clientY : Number.NaN) - touch.startY;
                     if (dx * dx + dy * dy > this._TAP_THRESHOLD_DISTANCE_SQ) {
                         touch.moved = true;
                     }
@@ -6634,10 +6634,10 @@ export class Input {
      */
     _requestPointerLock(element: Element, again: () => void, onFailure: (err: Error) => void): void {
         const askRaw = Input._asksRawMotion();
-        const lockPromise = askRaw
+        const lockPromise: Promise<void> | undefined = askRaw
             ? element.requestPointerLock({ unadjustedMovement: true })
             : element.requestPointerLock();
-        if (!lockPromise || typeof lockPromise.catch !== 'function') return;
+        if (lockPromise === undefined) return;
         lockPromise.catch((err: DOMException): void => {
             if (err && err.name === 'NotSupportedError' && askRaw) {
                 Input._rawMotionRefused = true;
@@ -6723,7 +6723,7 @@ export class Input {
         const ratio = window.devicePixelRatio || 1;
         const offsetRatioWidth = bodyWidth * ratio;
         const offsetRatioHeight = bodyHeight * ratio;
-        return [ Math.max(1, parseInt(String(offsetRatioWidth - offsetRatioWidth % 2))), Math.max(1, parseInt(String(offsetRatioHeight - offsetRatioHeight % 2))) ];
+        return [ Math.max(1, Number.parseInt(String(offsetRatioWidth - offsetRatioWidth % 2))), Math.max(1, Number.parseInt(String(offsetRatioHeight - offsetRatioHeight % 2))) ];
     }
 
     /** Re-derives the window math after a layout change. */
@@ -6923,7 +6923,7 @@ export class Input {
         this._rawPositions = this._framed ? null : true;
         this._rawEvents = [];
         this._frameEvents = [];
-        this._frameSentTime = NaN;
+        this._frameSentTime = Number.NaN;
         this._endFingerScroll();
         this._relCarryX = 0;
         this._relCarryY = 0;
@@ -7051,14 +7051,14 @@ export class Input {
             return;
         }
         const ask = (raw: boolean): void => {
-            let request: Promise<void>;
+            let request: Promise<void> | undefined;
             try {
                 request = raw ? el.requestPointerLock({ unadjustedMovement: true }) : el.requestPointerLock();
             } catch (e) {
                 go();
                 return;
             }
-            if (!request || typeof request.then !== 'function') {
+            if (request === undefined) {
                 go();
                 return;
             }

@@ -212,7 +212,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const touchGamepadSetup = React.useRef(false);
   const [trackpad, setTrackpad] = React.useState(false);
   const [trackpadSpeed, setTrackpadSpeedState] = React.useState<number>(() => {
-    const stored = parseFloat(localStorage.getItem(getPrefixedKey(TRACKPAD_SPEED_KEY)) ?? "");
+    const stored = Number.parseFloat(localStorage.getItem(getPrefixedKey(TRACKPAD_SPEED_KEY)) ?? "");
     return TRACKPAD_SPEEDS.includes(stored) ? stored : 1;
   });
   const [keyboardButton, setKeyboardButton] = React.useState(true);

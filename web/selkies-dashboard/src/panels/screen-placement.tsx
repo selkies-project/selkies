@@ -28,7 +28,7 @@ export function ScreenPlacement() {
   const { placements, launchWindow, dismissPlacements } = useDashboard();
   if (!placements) return null;
   return (
-    <div className="screen-placement-overlay fixed inset-0 z-[2150]" onClick={dismissPlacements}>
+    <div className="screen-placement-overlay fixed inset-0 z-[2150]" role="presentation" onClick={dismissPlacements}>
       {SIDES.filter(({ side }) => placements[side] !== undefined).map(({ side, glyph, className }) => (
         <div key={side} className={`absolute ${className}`}>
           <Button className="size-24 text-4xl transition-none active:not-aria-[haspopup]:translate-y-0"

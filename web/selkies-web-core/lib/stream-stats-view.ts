@@ -344,14 +344,14 @@ export function streamMeters(latest: StreamSample | null): StreamMeter[] {
     detail: `${Math.round(share(gotten, total))}%`,
     bar: false,
   });
-  const meters: StreamMeter[] = [used('cpu', Math.min(100, latest.cpu_percent ?? NaN))];
+  const meters: StreamMeter[] = [used('cpu', Math.min(100, latest.cpu_percent ?? Number.NaN))];
   if (typeof latest.gpu_percent === 'number') {
     meters.push(used('gpu', Math.min(100, latest.gpu_percent)));
   }
-  meters.push(amounts('mem', numberOr(latest.mem_used) ?? NaN, numberOr(latest.mem_total) ?? NaN));
-  const gpuTotal = numberOr(latest.gpu_mem_total) ?? NaN;
+  meters.push(amounts('mem', numberOr(latest.mem_used) ?? Number.NaN, numberOr(latest.mem_total) ?? Number.NaN));
+  const gpuTotal = numberOr(latest.gpu_mem_total) ?? Number.NaN;
   if (typeof latest.gpu_percent === 'number' && gpuTotal > 0) {
-    meters.push(amounts('gpumem', numberOr(latest.gpu_mem_used) ?? NaN, gpuTotal));
+    meters.push(amounts('gpumem', numberOr(latest.gpu_mem_used) ?? Number.NaN, gpuTotal));
   }
   return meters;
 }

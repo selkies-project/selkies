@@ -677,7 +677,7 @@ export class WebRTCClient {
 						}
 					}
 					const ptimeMatch = sdp.sdp.match(/^a=ptime:(\d+)/m);
-					const minptime = Math.max(3, Math.min(10, ptimeMatch ? parseInt(ptimeMatch[1], 10) : 10));
+					const minptime = Math.max(3, Math.min(10, ptimeMatch ? Number.parseInt(ptimeMatch[1], 10) : 10));
 					if (!(new RegExp('[^-]minptime=' + minptime + '[^\\d]', 'gm').test(local_sdp.sdp!)) && (/[^-]useinbandfec=/gm.test(local_sdp.sdp!))) {
 						console.log("Overriding WebRTC SDP to allow low-latency audio packet (minptime=" + minptime + ")");
 						if (/[^-]minptime=\d+/gm.test(local_sdp.sdp!)) {
@@ -1040,7 +1040,7 @@ export class WebRTCClient {
 					if (msg === null || this._requiresOrderedDelivery(msg)) {
 						return msg;
 					}
-					this._routeDataChannelMessage(msg);
+					void this._routeDataChannelMessage(msg);
 					return null;
 				})().catch((e: unknown): null => {
 					this._setError("failed to decompress data channel message: " + e);
@@ -1065,7 +1065,7 @@ export class WebRTCClient {
 		}
 		if (!this._requiresOrderedDelivery(msg)) {
 			try {
-				this._routeDataChannelMessage(msg);
+				void this._routeDataChannelMessage(msg);
 			} catch (e) {
 				this._setError("failed to handle data channel message: " + e);
 			}
@@ -1271,9 +1271,7 @@ export class WebRTCClient {
 	 * @param threshold Bytes.
 	 */
 	async waitForDataChannelDrain(threshold: number = 1024 * 1024): Promise<void> {
-		if (this._sendQueue) {
-			try { await this._sendQueue; } catch (e) { /* queued send failed; proceed */ }
-		}
+		try { await this._sendQueue; } catch (e) { /* queued send failed; proceed */ }
 		const ch = this._send_channel;
 		if (!ch || ch.readyState !== 'open' || ch.bufferedAmount <= threshold) return;
 		ch.bufferedAmountLowThreshold = threshold;

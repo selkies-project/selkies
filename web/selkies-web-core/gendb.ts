@@ -94,12 +94,12 @@ function parseSdlLine(line: string): PadMapping | null {
     const typeChar = rawValue.charAt(0);
 
     if (typeChar === 'a' || typeChar === 'b') {
-      const index = parseInt(rawValue.substring(1), 10);
+      const index = Number.parseInt(rawValue.substring(1), 10);
       mapping[sdlName] = { type: typeChar === 'a' ? 'axis' : 'button', index: index };
     } else if (typeChar === 'h') {
       const hatParts = rawValue.substring(1).split('.');
-      const index = parseInt(hatParts[0], 10);
-      const mask = parseInt(hatParts[1], 10);
+      const index = Number.parseInt(hatParts[0], 10);
+      const mask = Number.parseInt(hatParts[1], 10);
       mapping[sdlName] = { type: 'hat', index: index, mask: mask };
     }
   }
@@ -159,7 +159,7 @@ async function archivedCopy(commit: string): Promise<Buffer> {
   const tar = zlib.gunzipSync(Buffer.from(await (await fetchOk(url)).arrayBuffer()));
   const field = (from: number, length: number) => tar.toString('latin1', from, from + length).split('\0')[0];
   for (let at = 0; at + 512 <= tar.length && tar[at] !== 0; ) {
-    const size = parseInt(field(at + 124, 12).trim(), 8);
+    const size = Number.parseInt(field(at + 124, 12).trim(), 8);
     if (!Number.isSafeInteger(size)) break;
     const prefix = field(at + 345, 155);
     const name = (prefix ? `${prefix}/` : '') + field(at, 100);

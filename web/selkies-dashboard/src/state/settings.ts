@@ -110,13 +110,13 @@ const deriveDpi = (manual: { w: number; h: number }): number => {
 const manualResolution = (serverSettings: ServerSettings | null): { w: number; h: number } => {
     const forced = serverSettings?.manual_resolution?.value === true;
     const server = {
-        w: parseInt(String(serverSettings?.manual_width?.value), 10) || 0,
-        h: parseInt(String(serverSettings?.manual_height?.value), 10) || 0,
+        w: Number.parseInt(String(serverSettings?.manual_width?.value), 10) || 0,
+        h: Number.parseInt(String(serverSettings?.manual_height?.value), 10) || 0,
     };
     if (forced && server.w > 0 && server.h > 0) return server;
     return {
-        w: parseInt(localStorage.getItem(getPrefixedKey('manual_width')) ?? '', 10) || 0,
-        h: parseInt(localStorage.getItem(getPrefixedKey('manual_height')) ?? '', 10) || 0,
+        w: Number.parseInt(localStorage.getItem(getPrefixedKey('manual_width')) ?? '', 10) || 0,
+        h: Number.parseInt(localStorage.getItem(getPrefixedKey('manual_height')) ?? '', 10) || 0,
     };
 };
 
@@ -187,8 +187,8 @@ const readCpuThreadingStored = readExplicitStored(CPU_ENCODE_THREADING_SPEC);
 const DEFAULT_VIDEO_BITRATE = 8000;
 
 const roundDownToEven = (num: number) => {
-    const n = parseInt(num.toString(), 10);
-    return isNaN(n) ? 0 : Math.floor(n / 2) * 2;
+    const n = Number.parseInt(num.toString(), 10);
+    return Number.isNaN(n) ? 0 : Math.floor(n / 2) * 2;
 };
 
 /**
@@ -247,7 +247,7 @@ export function useStreamSettings() {
     const serverEncoderList: string[] | undefined = serverSettings?.encoder?.allowed;
     useEffect(() => {
         let live = true;
-        decoderSupportReady.then(() => {
+        void decoderSupportReady.then(() => {
             if (!live) return;
             setEncoderOptionsShown((serverEncoderList || (isWebrtc ? encoderOptionsRTC : encoderOptions)).slice());
         });
@@ -262,22 +262,22 @@ export function useStreamSettings() {
         return saved !== null ? saved === 'true' : true;
     });
     const [selectedDpi, setSelectedDpi] = useState(() =>
-        parseInt(readStored("scaling_dpi") ?? "", 10) || deriveDpi(manualResolution(serverSettings)));
+        Number.parseInt(readStored("scaling_dpi") ?? "", 10) || deriveDpi(manualResolution(serverSettings)));
     const [videoBitRate, setVideoBitRate] = useState(() => {
-        const parsed = parseInt(readStored("video_bitrate") ?? "", 10);
-        return !isNaN(parsed) ? parsed : DEFAULT_VIDEO_BITRATE;
+        const parsed = Number.parseInt(readStored("video_bitrate") ?? "", 10);
+        return !Number.isNaN(parsed) ? parsed : DEFAULT_VIDEO_BITRATE;
     });
-    const [audioBitRate, setAudioBitRate] = useState(() => parseInt(readStored("audio_bitrate") ?? "", 10) || DEFAULT_AUDIO_BITRATE);
+    const [audioBitRate, setAudioBitRate] = useState(() => Number.parseInt(readStored("audio_bitrate") ?? "", 10) || DEFAULT_AUDIO_BITRATE);
     const [encoder, setEncoder] = useState(() => readStored("encoder") || "h264enc");
     const [webcamEncoderChoice, setWebcamEncoderChoice] = useState(() => readStored("webcam_encoder"));
-    const [framerate, setFramerate] = useState(() => parseFloat(readStored("framerate") ?? "") || 60);
+    const [framerate, setFramerate] = useState(() => Number.parseFloat(readStored("framerate") ?? "") || 60);
     /** The stored frame-rate choice: a rate, `FRAMERATE_DISPLAY`, or null for none. */
     const [framerateChoice, setFramerateChoice] = useState<string | null>(() => readStored("framerate"));
     /** The display's refresh the core measured, null until it has. */
     const [displayRate, setDisplayRate] = useState<number | null>(() => window.displayRefreshRate ?? null);
     const [videoCRF, setVideoCRF] = useState(() => {
         const saved = readStored("video_crf");
-        return saved !== null ? parseInt(saved, 10) : 25;
+        return saved !== null ? Number.parseInt(saved, 10) : 25;
     });
     /**
      * State the conditional settings read; rebuilt each render so the hooks
@@ -367,15 +367,15 @@ export function useStreamSettings() {
     const fullColorCodec = codecOfEncoder(encoder);
     useEffect(() => {
         let live = true;
-        canDecodeFullColor(fullColorCodec).then((ok: boolean) => { if (live) setFullColorDecodable(ok); });
+        void canDecodeFullColor(fullColorCodec).then((ok: boolean) => { if (live) setFullColorDecodable(ok); });
         return () => { live = false; };
     }, [fullColorCodec]);
     const [videoStreamingMode, setVideoStreamingMode] = useConditionalSetting(VIDEO_STREAMING_MODE_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     // Pre-settings fallbacks mirror the server defaults (the settings table).
-    const [jpegQuality, setJpegQuality] = useState(() => parseInt(readStored("jpeg_quality") ?? "", 10) || 40);
-    const [paintOverJpegQuality, setPaintOverJpegQuality] = useState(() => parseInt(readStored("paint_over_jpeg_quality") ?? "", 10) || 90);
-    const [videoPaintoverCRF, setVideoPaintoverCRF] = useState(() => parseInt(readStored("video_paintover_crf") ?? "", 10) || 18);
-    const [videoPaintoverBurstFrames, setVideoPaintoverBurstFrames] = useState(() => parseInt(readStored("video_paintover_burst_frames") ?? "", 10) || 5);
+    const [jpegQuality, setJpegQuality] = useState(() => Number.parseInt(readStored("jpeg_quality") ?? "", 10) || 40);
+    const [paintOverJpegQuality, setPaintOverJpegQuality] = useState(() => Number.parseInt(readStored("paint_over_jpeg_quality") ?? "", 10) || 90);
+    const [videoPaintoverCRF, setVideoPaintoverCRF] = useState(() => Number.parseInt(readStored("video_paintover_crf") ?? "", 10) || 18);
+    const [videoPaintoverBurstFrames, setVideoPaintoverBurstFrames] = useState(() => Number.parseInt(readStored("video_paintover_burst_frames") ?? "", 10) || 5);
     const [usePaintOverQuality, setUsePaintOverQuality] = useConditionalSetting(USE_PAINT_OVER_QUALITY_SPEC, serverSettings, paintOverCtx, resolveBoolean, readPaintOverStored);
     // Push the resolved paint-over value so the encoder agrees.
     const syncPaintOver = useEffectEvent(() => {
@@ -414,7 +414,7 @@ export function useStreamSettings() {
     const tenBitAsked = tenBitFormat(fullColorCodec, tenBitFullColor);
     useEffect(() => {
         let live = true;
-        canDecodeTenBit(fullColorCodec, tenBitFullColor).then((ok: boolean) => {
+        void canDecodeTenBit(fullColorCodec, tenBitFullColor).then((ok: boolean) => {
             if (live) setTenBitAnswer({ format: tenBitFormat(fullColorCodec, tenBitFullColor), ok });
         });
         return () => { live = false; };
@@ -482,10 +482,10 @@ export function useStreamSettings() {
     }
     function seed(): void {
         if (!serverSettings) return;
-        const getStoredInt = (key: string) => parseInt(readStored(key) ?? "", 10);
+        const getStoredInt = (key: string) => Number.parseInt(readStored(key) ?? "", 10);
         const clamped = (setting: ServerSetting, key: string): number => {
             const stored = getStoredInt(key);
-            return !isNaN(stored) ? Math.max(setting.min!, Math.min(setting.max!, stored)) : Number(setting.default);
+            return !Number.isNaN(stored) ? Math.max(setting.min!, Math.min(setting.max!, stored)) : Number(setting.default);
         };
 
         const s_encoder = serverSettings.encoder;
@@ -498,8 +498,8 @@ export function useStreamSettings() {
             setEncoderOptionsShown(s_encoder.allowed!);
         }
         if (serverSettings.framerate) {
-            const stored = parseFloat(readStored("framerate") ?? "");
-            setFramerate((!isNaN(stored)
+            const stored = Number.parseFloat(readStored("framerate") ?? "");
+            setFramerate((!Number.isNaN(stored)
                 ? Math.max(serverSettings.framerate.min!, Math.min(serverSettings.framerate.max!, stored))
                 : Number(serverSettings.framerate.default)));
         }
@@ -508,11 +508,11 @@ export function useStreamSettings() {
         if (s_audio_bitrate) {
             const stored = getStoredInt("audio_bitrate");
             // `allowed` holds string bps ("128000"), `stored`/`value` are numbers.
-            const final = !isNaN(stored)
+            const final = !Number.isNaN(stored)
                 ? (s_audio_bitrate.allowed
-                    ? (s_audio_bitrate.allowed.includes(String(stored)) ? stored : parseInt(String(s_audio_bitrate.value), 10))
+                    ? (s_audio_bitrate.allowed.includes(String(stored)) ? stored : Number.parseInt(String(s_audio_bitrate.value), 10))
                     : Math.max(s_audio_bitrate.min ?? stored, Math.min(s_audio_bitrate.max ?? stored, stored)))
-                : parseInt(String(s_audio_bitrate.value), 10);
+                : Number.parseInt(String(s_audio_bitrate.value), 10);
             setAudioBitRate(final);
         }
         if (serverSettings.video_crf) setVideoCRF(clamped(serverSettings.video_crf, "video_crf"));
@@ -525,7 +525,7 @@ export function useStreamSettings() {
         if (s_scaling_dpi) {
             const stored = getStoredInt("scaling_dpi");
             const storedAllowed = s_scaling_dpi.allowed!.includes(String(stored));
-            const serverVal = parseInt(String(s_scaling_dpi.value), 10);
+            const serverVal = Number.parseInt(String(s_scaling_dpi.value), 10);
             const derived = deriveDpi(manualResolution(serverSettings));
             setSelectedDpi(s_scaling_dpi.overridden ? serverVal : storedAllowed ? stored : derived);
         }
@@ -534,8 +534,8 @@ export function useStreamSettings() {
     useEffect(() => {
         const s_scaling_dpi = serverSettings?.scaling_dpi;
         if (!serverSettings || !s_scaling_dpi) return;
-        const storedAllowed = s_scaling_dpi.allowed!.includes(String(parseInt(readStored("scaling_dpi") ?? "", 10)));
-        const serverVal = parseInt(String(s_scaling_dpi.value), 10);
+        const storedAllowed = s_scaling_dpi.allowed!.includes(String(Number.parseInt(readStored("scaling_dpi") ?? "", 10)));
+        const serverVal = Number.parseInt(String(s_scaling_dpi.value), 10);
         const derived = deriveDpi(manualResolution(serverSettings));
         if (!storedAllowed && !s_scaling_dpi.overridden && derived !== serverVal) debouncedPostSetting({ scaling_dpi: derived });
     }, [serverSettings, streamMode, debouncedPostSetting, isWebrtc]);
@@ -557,7 +557,7 @@ export function useStreamSettings() {
     const ensureAudioDevices = useCallback(() => {
         if (audioDevicesRequested.current) return;
         audioDevicesRequested.current = true;
-        (async () => {
+        void (async () => {
             setIsLoadingAudioDevices(true);
             setAudioDeviceError(null);
             setAudioInputDevices([]);
@@ -610,7 +610,7 @@ export function useStreamSettings() {
     const toggleHidpi = () => writeConditional(HIDPI_SPEC, !hidpiEnabled, setHidpiEnabled, { persist: true });
 
     const setDpi = (value: string) => {
-        const newDpi = parseInt(value, 10);
+        const newDpi = Number.parseInt(value, 10);
         setSelectedDpi(newDpi);
         localStorage.setItem(getPrefixedKey('scaling_dpi'), newDpi.toString());
         debouncedPostSetting({ scaling_dpi: newDpi });
@@ -648,9 +648,9 @@ export function useStreamSettings() {
     const framerateIndex: number = framerateStopIndex(framerateOptions, framerate, framerateFollows);
     const videoCRFChoices: number[] = stopsWithin(CRF_STOPS, serverSettings?.video_crf?.min ?? 5, serverSettings?.video_crf?.max ?? 50);
     const videoPaintoverCRFChoices: number[] = stopsWithin(CRF_STOPS, serverSettings?.video_paintover_crf?.min ?? 5, serverSettings?.video_paintover_crf?.max ?? 50);
-    const audioBitrateChoices: number[] = (serverSettings?.audio_bitrate?.allowed?.map((v: string) => parseInt(v, 10))) || audioBitrateOptions;
+    const audioBitrateChoices: number[] = (serverSettings?.audio_bitrate?.allowed?.map((v: string) => Number.parseInt(v, 10))) || audioBitrateOptions;
     const dpiScalingChoices: { label: string; value: number }[] = (serverSettings?.scaling_dpi?.allowed?.map((v: string) => {
-        const value = parseInt(v, 10);
+        const value = Number.parseInt(v, 10);
         return { label: `${Math.round((value / 96) * 100)}%`, value };
     })) || dpiScalingOptions;
 
@@ -685,7 +685,7 @@ export function useStreamSettings() {
     const deriveDpiForResolution = () => {
         const s = serverSettings?.scaling_dpi;
         if (s?.locked || s?.overridden) return;
-        if (s?.allowed?.includes(String(parseInt(readStored('scaling_dpi') ?? '', 10)))) return;
+        if (s?.allowed?.includes(String(Number.parseInt(readStored('scaling_dpi') ?? '', 10)))) return;
         const derived = deriveDpi(manualResolution(serverSettings));
         setSelectedDpi(derived);
         debouncedPostSetting({ scaling_dpi: derived });
@@ -705,9 +705,9 @@ export function useStreamSettings() {
     };
 
     const setManualResolution = () => {
-        const width = parseInt(manualWidth.trim(), 10);
-        const height = parseInt(manualHeight.trim(), 10);
-        if (isNaN(width) || width <= 0 || isNaN(height) || height <= 0) {
+        const width = Number.parseInt(manualWidth.trim(), 10);
+        const height = Number.parseInt(manualHeight.trim(), 10);
+        if (Number.isNaN(width) || width <= 0 || Number.isNaN(height) || height <= 0) {
             alert(t('alerts.invalidResolution'));
             return;
         }
@@ -717,7 +717,7 @@ export function useStreamSettings() {
 
     const choosePreset = (preset: string) => {
         setPresetValue(preset);
-        const [width, height] = preset.split('x').map((part) => parseInt(part, 10));
+        const [width, height] = preset.split('x').map((part) => Number.parseInt(part, 10));
         if (width > 0 && height > 0) applyManualResolution(width, height);
     };
 
@@ -870,7 +870,7 @@ export function useStreamSettings() {
         forceAlignedResolution, toggleForceAligned: () => writeConditional(FORCE_ALIGNED_RESOLUTION_SPEC, !forceAlignedResolution, setForceAlignedResolution, { persist: true }),
         selectedDpi, dpiScalingChoices, setDpi,
         /** A single allowed stop, or an operator-set DPI, leaves nothing to change. */
-        dpiDisabled: !serverSettings || (serverSettings.scaling_dpi?.allowed?.length ?? NaN) <= 1 || serverSettings.scaling_dpi?.overridden === true,
+        dpiDisabled: !serverSettings || (serverSettings.scaling_dpi?.allowed?.length ?? Number.NaN) <= 1 || serverSettings.scaling_dpi?.overridden === true,
         manualWidth, manualHeight, presetValue,
         setManualWidth: (value: string) => { setManualWidth(value); setPresetValue(""); },
         setManualHeight: (value: string) => { setManualHeight(value); setPresetValue(""); },

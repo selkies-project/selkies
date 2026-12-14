@@ -26,6 +26,7 @@
  */
 
 import type { ClipboardDecodeStream, ClipboardWorkerBridge, DecodedClipboard } from './clipboard-worker-bridge.ts';
+import { hashBytes } from './clipboard-codec.ts';
 import { errorName, fields, messageOf, stringOr } from './narrow.ts';
 
 export type LocalClipboardContent = { kind: 'text'; text: string } | { kind: 'image'; blob: Blob; mime: string } | { kind: 'flavours'; html: string; text: string };
@@ -621,7 +622,7 @@ export function createLocalClipboardSender({
         if (!navigator.permissions || !navigator.permissions.query) return;
         try {
             const st = await navigator.permissions.query({ name: 'clipboard-read' });
-            if (st.state === 'granted') readAndSend();
+            if (st.state === 'granted') void readAndSend();
         } catch (_) { /* permission name unsupported (non-Chromium engines) */ }
     }
 
@@ -678,7 +679,7 @@ export function createDeferredClipboardWriter(): DeferredClipboardWriter {
         const entry = { promise, settled: !w.settled };
         if (w.settled) w.settled.then((): void => { entry.settled = true; }, (): void => { entry.settled = true; });
         inFlight = entry;
-        promise.finally((): void => { if (inFlight === entry) inFlight = null; });
+        void promise.finally((): void => { if (inFlight === entry) inFlight = null; });
     }
 
     /**
@@ -821,7 +822,7 @@ export function createSecretClipboardGuard({ isChromium, writer, onCleared }: { 
     }
 
     if (isChromium && typeof window !== 'undefined') {
-        window.addEventListener('focus', (): void => { if (secret && secret.due) takeBack(); });
+        window.addEventListener('focus', (): void => { if (secret && secret.due) void takeBack(); });
     }
 
     return {
@@ -992,7 +993,7 @@ export function createIncomingClipboard({
         const settled = Promise.all(types.map((t: string): Promise<Blob> => landing.parts[t].promise));
         settled.then((): void => { landing.settled = true; }, (): void => {});
         lastLanding = landing;
-        writer.write(async (): Promise<void> => {
+        void writer.write(async (): Promise<void> => {
             const item: Record<string, Promise<Blob>> = {};
             for (const type of types) item[type] = landing.parts[type].promise;
             try {
@@ -1095,7 +1096,7 @@ export function createIncomingClipboard({
         } else if (t.kind === 'image') {
             onImageWriteFailed(new Error('the local clipboard takes no images here'));
         } else if (typeof navigator !== 'undefined' && navigator.clipboard) {
-            writeText((t.kind === 'text' ? content.text : (content.text || content.html))!, t.secret);
+            void writeText((t.kind === 'text' ? content.text : (content.text || content.html))!, t.secret);
         }
     }
 
@@ -1307,11 +1308,6 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
         lastSyncedText = typeof text === 'string' && text ? sameLines(text) : null;
     }
 
-    function hashBytes(h: number, u8: Uint8Array): number {
-        for (let i = 0; i < u8.length; i++) h = ((h << 5) + h + u8[i]) | 0;
-        return h;
-    }
-
     /**
      * Both signature forms of a value. Text and byte-backed values are
      * content-hashed so two distinct payloads of equal size still differ; a
@@ -1324,7 +1320,7 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
         if (typeof data === 'string') {
             const text = sameLines(data);
             let h = 5381;
-            for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+            for (let i = 0; i < text.length; i++) h = Math.imul(h, 33) + text.charCodeAt(i);
             return { full: `t:${text.length}:${h}`, legacy: null };
         }
         if ('__clipDigest' in data) {
@@ -1783,7 +1779,7 @@ export function createClipboardGestures({
         if (reads && readsClipboard && !ev.repeat && readLocalClipboard) {
             const read = readLocalClipboard().catch((): void => {});
             chordReadInFlight = read;
-            read.then((): void => { if (chordReadInFlight === read) chordReadInFlight = null; });
+            void read.then((): void => { if (chordReadInFlight === read) chordReadInFlight = null; });
         }
         const hold = modHold || (pasteV &&
             ((chord && (getSendInFlight() || writeInFlight || awaitsPasteEvent || chordReadInFlight))
@@ -1811,7 +1807,7 @@ export function createClipboardGestures({
                 if (inflight.length === 0) { replayHeldPasteEvents(); return; }
                 const remaining = PASTE_HOLD_MAX_MS - (performance.now() - holdStart);
                 if (remaining <= 0) { dropHeldPasteKeydowns(); return; }
-                Promise.race([
+                void Promise.race([
                     Promise.all(inflight).then((): string => 'settled', (): string => 'failed'),
                     new Promise((r: (value: unknown) => void): void => { setTimeout((): void => r('timeout'), remaining); }),
                 ]).then((outcome: unknown): void => {
@@ -1852,12 +1848,12 @@ export function createClipboardGestures({
                 writePromise = navigator.clipboard.write([new ClipboardItem(items)]);
             } catch (err) {
                 console.warn(`navigator.clipboard.write unavailable on Ctrl+C, using execCommand: ${String(err && errorName(err))}`);
-                clipboardSync.copyViaExecCommand(textPromise);
+                void clipboardSync.copyViaExecCommand(textPromise);
             }
             if (writePromise && writePromise.catch) {
                 writePromise.catch((err: Error | null): void => {
                     console.warn(`navigator.clipboard.write rejected on Ctrl+C, using execCommand: ${err && err.name} - ${err && err.message}`);
-                    clipboardSync.copyViaExecCommand(textPromise);
+                    void clipboardSync.copyViaExecCommand(textPromise);
                 });
             }
         }
@@ -1903,7 +1899,7 @@ export function createClipboardGestures({
             await sendClipboardData(data, mime);
         }).catch((err: Error | null): void => console.warn(`Paste could not reach the session: ${err && err.name}`));
         pasteSendInFlight = sending;
-        sending.finally((): void => { if (pasteSendInFlight === sending) pasteSendInFlight = null; });
+        void sending.finally((): void => { if (pasteSendInFlight === sending) pasteSendInFlight = null; });
     }
 
     /** Registers the listeners; called before input attaches so the hold runs first. */

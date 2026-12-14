@@ -93,7 +93,7 @@ export function installAuthGuard(): void {
   };
   let chain = 0;
   const stamp = readStamp();
-  if (stamp && Date.now() - stamp.at < WINDOW_MS) chain = stamp.n | 0;
+  if (stamp && Date.now() - stamp.at < WINDOW_MS) chain = Math.trunc(stamp.n) || 0;
   let reloading = false;
   let capWarned = false;
   const reloadOnce = (): void => {

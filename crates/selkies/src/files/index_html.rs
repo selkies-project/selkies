@@ -356,7 +356,9 @@ pub const FILE_INDEX_FOOTER: &str = r#"    </div> <!-- closes .page-container --
                 const j = text.indexOf(webPathPrefix);
                 if (j !== -1) {
                     const tail = text.slice(j + webPathPrefix.length);
-                    h1.textContent = diskPathPrefix.replace(/\/+$/, '') + '/' + tail;
+                    let prefix = diskPathPrefix;
+                    while (prefix.endsWith('/')) prefix = prefix.slice(0, -1);
+                    h1.textContent = prefix + '/' + tail;
                 }
             }
 

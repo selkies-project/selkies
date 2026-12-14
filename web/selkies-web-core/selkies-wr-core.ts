@@ -145,7 +145,7 @@ let detectedKeyboardLayout: string | null = null;
 let persistentSettingsSent = false;
 /** The live WebRTCClient, mirrored here for module-scope consumers. */
 let activeWebrtcClient: WebRTCClient | null = null;
-detectKeyboardLayout().then((layout: string | null): void => {
+void detectKeyboardLayout().then((layout: string | null): void => {
     detectedKeyboardLayout = layout;
     if (layout && persistentSettingsSent && activeWebrtcClient) {
         try {
@@ -655,7 +655,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
         playerInputTargetIndex = undefined;
     } else if (hash.startsWith('#player')) {
         clientRole = CLIENT_VIEWER;
-        const playerNum = parseInt(hash.substring(7), 10);
+        const playerNum = Number.parseInt(hash.substring(7), 10);
         clientSlot = playerNum || null;
         if (playerNum >= 2 && playerNum <= 4) {
             detectedSharedModeType = `player${playerNum}`;
@@ -754,14 +754,14 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const getIntParam = <D extends number | null>(key: string, default_value: D): number | D => {
 		const prefixedKey = storageKeyFor(key);
 		const value = window.localStorage.getItem(prefixedKey);
-		return (value === null || value === undefined) ? default_value : parseInt(value);
+		return (value === null || value === undefined) ? default_value : Number.parseInt(value);
 	};
 	/** Like getIntParam but keeps fractions: range-bounded settings can be floats. */
 	const getFloatParam = <D>(key: string, default_value: D): number | D => {
 		const prefixedKey = storageKeyFor(key);
 		const value = window.localStorage.getItem(prefixedKey);
-		const parsed = parseFloat(value ?? '');
-		return (value === null || value === undefined || isNaN(parsed)) ? default_value : parsed;
+		const parsed = Number.parseFloat(value ?? '');
+		return (value === null || value === undefined || Number.isNaN(parsed)) ? default_value : parsed;
 	};
 	const setIntParam = (key: string, value: number | null): void => {
 		const prefixedKey = storageKeyFor(key);
@@ -828,7 +828,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const finalSetting = isMultiMonitorActive ? true : userPreference;
 		if (input && typeof input.setUseBrowserCursors === 'function') {
 			console.log(`Applying effective cursor setting. Multi-monitor: ${isMultiMonitorActive}, User Pref: ${userPreference}, Final: ${finalSetting}`);
-			input.setUseBrowserCursors(finalSetting);
+			void input.setUseBrowserCursors(finalSetting);
 		}
 		try {
 			window.postMessage({ type: 'effectiveCursorState', value: finalSetting }, window.location.origin);
@@ -904,7 +904,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			try { webrtc!.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
 		}
 		armResumeWatchdog();
-		requestWakeLock();
+		void requestWakeLock();
 	}
 
 	/** Keeps the screen awake while streaming; a no-op when held or where the API is absent. */
@@ -1188,11 +1188,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				}
 			}
 			else if (setting.allowed !== undefined) {
-				const isNumericEnum = !isNaN(parseFloat(setting.allowed[0]));
+				const isNumericEnum = !Number.isNaN(Number.parseFloat(setting.allowed[0]));
 				const clientValueStr = isNumericEnum
-					? getIntParam(storeKey, parseInt(String(setting.value), 10))!.toString()
+					? getIntParam(storeKey, Number.parseInt(String(setting.value), 10))!.toString()
 					: getStringParam(storeKey, setting.value);
-				const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? parseInt(String(val), 10) : val; };
+				const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? Number.parseInt(String(val), 10) : val; };
 				if (wasUnset) {
 					applyRuntime(setting.value);
 				} else if (!(typeof clientValueStr === 'string' && setting.allowed.includes(clientValueStr))) {
@@ -1202,7 +1202,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					changes[key] = setting.value;
 				} else {
 					applyRuntime(clientValueStr);
-					if (isNumericEnum) setIntParam(storeKey, parseInt(String(clientValueStr), 10));
+					if (isNumericEnum) setIntParam(storeKey, Number.parseInt(String(clientValueStr), 10));
 					else setStringParam(storeKey, clientValueStr);
 				}
 			}
@@ -1487,8 +1487,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					if (booleanSettingKeys.includes(baseKey)) {
 						value = (value === 'true');
 					} else if (integerSettingKeys.includes(baseKey)) {
-						value = parseInt(value!, 10);
-						if (isNaN(value)) continue;
+						value = Number.parseInt(value!, 10);
+						if (Number.isNaN(value)) continue;
 					}
 					settingsToSend[baseKey] = value;
 				}
@@ -2103,9 +2103,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
 					break;
 				}
-				const width = parseInt(String(message.width), 10);
-				const height = parseInt(String(message.height), 10);
-				if (isNaN(width) || width <= 0 || isNaN(height) || height <= 0) {
+				const width = Number.parseInt(String(message.width), 10);
+				const height = Number.parseInt(String(message.height), 10);
+				if (Number.isNaN(width) || width <= 0 || Number.isNaN(height) || height <= 0) {
 					console.error('Received invalid width/height for setManualResolution:', message);
 					break;
 				}
@@ -2235,7 +2235,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					pipelinesToggledByUser.add('webcam');
 					webcamDemandRefused = false;
 					if (message.enabled) {
-						startWebcamCapture();
+						void startWebcamCapture();
 					} else {
 						stopWebcamCapture();
 					}
@@ -2259,13 +2259,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					console.log("Shared mode: Clipboard write to server blocked.");
 					break;
 				}
-				localClipboardSender.sendExplicit(message.text!);
+				void localClipboardSender.sendExplicit(message.text!);
 				break;
 			case 'printRequest':
 				printDocument(message.url!);
 				break;
 			case 'clipboardCopySecret':
-				incomingClipboard.copySecret();
+				void incomingClipboard.copySecret();
 				break;
 			case 'clipboardImageUpdate': {
 				// Every skip surfaces a notification: a dead click reads as a bug.
@@ -2295,7 +2295,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			case 'audioDeviceSelected':
 				if (message.context === 'output' && message.deviceId) {
 					preferredOutputDeviceId = message.deviceId;
-					applyOutputDevice();
+					void applyOutputDevice();
 				} else if (message.context === 'input' && message.deviceId) {
 					preferredInputDeviceId = message.deviceId;
 					if (isMicrophoneActive && webrtc && typeof webrtc.setMicrophone === 'function') {
@@ -2432,30 +2432,30 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (settings.video_10bit !== undefined) passthrough.video_10bit = !!settings.video_10bit;
 		if (settings.video_streaming_mode !== undefined) passthrough.video_streaming_mode = !!settings.video_streaming_mode;
 		if (settings.use_paint_over_quality !== undefined) passthrough.use_paint_over_quality = !!settings.use_paint_over_quality;
-		if (settings.video_paintover_crf !== undefined) passthrough.video_paintover_crf = parseInt(String(settings.video_paintover_crf), 10);
-		if (settings.video_paintover_burst_frames !== undefined) passthrough.video_paintover_burst_frames = parseInt(String(settings.video_paintover_burst_frames), 10);
+		if (settings.video_paintover_crf !== undefined) passthrough.video_paintover_crf = Number.parseInt(String(settings.video_paintover_crf), 10);
+		if (settings.video_paintover_burst_frames !== undefined) passthrough.video_paintover_burst_frames = Number.parseInt(String(settings.video_paintover_burst_frames), 10);
 		if (settings.force_aligned_resolution !== undefined) passthrough.force_aligned_resolution = !!settings.force_aligned_resolution;
 		if (settings.use_cpu !== undefined) passthrough.use_cpu = !!settings.use_cpu;
 		if (settings.cpu_encode_threading !== undefined) passthrough.cpu_encode_threading = !!settings.cpu_encode_threading;
 		if (settings.encoder !== undefined) passthrough.encoder = settings.encoder;
 	if (settings.displayPosition !== undefined) passthrough.displayPosition = settings.displayPosition;
 		if (settings.video_bitrate !== undefined) {
-			videoBitRate = parseInt(String(settings.video_bitrate), 10);
+			videoBitRate = Number.parseInt(String(settings.video_bitrate), 10);
 			webrtc!.sendDataChannelMessage(`vb,${videoBitRate}`);
 			storeInt('video_bitrate', videoBitRate);
 			if (!fromServer) forgetCcStart(storageDisplayId);
 		}
 		if (settings.framerate !== undefined) {
 			const followsDisplay = settings.framerate === FRAMERATE_DISPLAY;
-			storeString('framerate', followsDisplay ? FRAMERATE_DISPLAY : String(parseFloat(String(settings.framerate))));
-			const rate = followsDisplay ? requestedStreamFramerate() : parseFloat(String(settings.framerate));
+			storeString('framerate', followsDisplay ? FRAMERATE_DISPLAY : String(Number.parseFloat(String(settings.framerate))));
+			const rate = followsDisplay ? requestedStreamFramerate() : Number.parseFloat(String(settings.framerate));
 			if (typeof rate === 'number' && Number.isFinite(rate)) {
 				videoFramerate = framerateAsked = rate;
 				webrtc!.sendDataChannelMessage(`_arg_fps,${rate}`);
 			}
 		}
 		if (settings.audio_bitrate !== undefined) {
-			audioBitRate = parseInt(String(settings.audio_bitrate));
+			audioBitRate = Number.parseInt(String(settings.audio_bitrate));
 			webrtc!.sendDataChannelMessage(`ab,${audioBitRate}`);
 			storeInt('audio_bitrate', audioBitRate);
 		}
@@ -2466,8 +2466,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			console.log("Encoder switched to:", encoder);
 		}
 		if (settings.scaling_dpi !== undefined) {
-			const dpi = parseInt(String(settings.scaling_dpi), 10);
-			if (!isNaN(dpi) && dpi > 0) {
+			const dpi = Number.parseInt(String(settings.scaling_dpi), 10);
+			if (!Number.isNaN(dpi) && dpi > 0) {
 				// Not persisted: the pin belongs to the dashboard's explicit slider pick; pinning
 				// every post would freeze the DPI across displays of different devicePixelRatio.
 				scalingDPI = dpi;
@@ -2526,7 +2526,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			console.log(`Rate control mode set to ${rateControlMode}`);
 		}
 		if (settings.video_crf !== undefined) {
-			crf = parseInt(String(settings.video_crf), 10);
+			crf = Number.parseInt(String(settings.video_crf), 10);
 			webrtc!.sendDataChannelMessage(`_crf,${crf}`);
 			storeInt('video_crf', crf);
 			console.log(`Video CRF set to ${crf}`);
@@ -2574,11 +2574,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		console.log('[display] Streaming with what the display does:', changed);
 		for (const [name, value] of Object.entries(changed)) window[name] = value;
 		if (changed.encoder !== undefined) encoder = String(changed.encoder);
-		if (changed.video_crf !== undefined) crf = parseInt(String(changed.video_crf), 10);
-		if (changed.video_bitrate !== undefined) videoBitRate = parseInt(String(changed.video_bitrate), 10);
-		if (changed.audio_bitrate !== undefined) audioBitRate = parseInt(String(changed.audio_bitrate), 10);
+		if (changed.video_crf !== undefined) crf = Number.parseInt(String(changed.video_crf), 10);
+		if (changed.video_bitrate !== undefined) videoBitRate = Number.parseInt(String(changed.video_bitrate), 10);
+		if (changed.audio_bitrate !== undefined) audioBitRate = Number.parseInt(String(changed.audio_bitrate), 10);
 		if (changed.rate_control_mode !== undefined) rateControlMode = String(changed.rate_control_mode);
-		const rate = parseFloat(String(changed.framerate));
+		const rate = Number.parseFloat(String(changed.framerate));
 		if (Number.isFinite(rate)) videoFramerate = framerateAsked = rate;
 		if (lastServerSettings) {
 			window.postMessage({ type: 'serverSettings', payload: { ...lastServerSettings } }, window.location.origin);
@@ -2737,7 +2737,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				presentMeter.reset();
 				videoNotShown = 0;
 				presentWatch = watchVideo(videoElement, presentMeter,
-					(frame: VideoFrameCallbackMetadata): number => (typeof frame.receiveTime === 'number' ? frame.presentationTime - frame.receiveTime : NaN));
+					(frame: VideoFrameCallbackMetadata): number => (typeof frame.receiveTime === 'number' ? frame.presentationTime - frame.receiveTime : Number.NaN));
 			}
 			return;
 		}
@@ -2836,7 +2836,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				connectionStat.connectionStatType = stats.general.connectionType
 				connectionStat.connectionBytesReceived = (stats.general.bytesReceived * 1e-6).toFixed(2) + " MBytes";
 				connectionStat.connectionBytesSent = (stats.general.bytesSent * 1e-6).toFixed(2) + " MBytes";
-				connectionStat.connectionAvailableBandwidth = (parseInt(String(stats.general.availableReceiveBandwidth)) / 1e+6).toFixed(2) + " mbps";
+				connectionStat.connectionAvailableBandwidth = (Number.parseInt(String(stats.general.availableReceiveBandwidth)) / 1e+6).toFixed(2) + " mbps";
 
 				connectionStat.connectionCodec = stats.video.codecName;
 				connectionStat.connectionVideoDecoder = stats.video.decoder;
@@ -2854,10 +2854,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				connectionStat.connectionAudioPacketsDiscarded = stats.audio.packetsDiscarded;
 				statsStart = now;
 
-				connectionStat.connectionVideoLatency = parseInt(String(Math.round(rtt + (1000.0 * (stats.video.jitterBufferDelay - previousVideoJitterBufferDelay) / (stats.video.jitterBufferEmittedCount - previousVideoJitterBufferEmittedCount) || 0))));
+				connectionStat.connectionVideoLatency = Number.parseInt(String(Math.round(rtt + (1000.0 * (stats.video.jitterBufferDelay - previousVideoJitterBufferDelay) / (stats.video.jitterBufferEmittedCount - previousVideoJitterBufferEmittedCount) || 0))));
 				previousVideoJitterBufferDelay = stats.video.jitterBufferDelay;
 				previousVideoJitterBufferEmittedCount = stats.video.jitterBufferEmittedCount;
-				connectionStat.connectionAudioLatency = parseInt(String(Math.round(rtt + (1000.0 * (stats.audio.jitterBufferDelay - previousAudioJitterBufferDelay) / (stats.audio.jitterBufferEmittedCount - previousAudioJitterBufferEmittedCount) || 0))));
+				connectionStat.connectionAudioLatency = Number.parseInt(String(Math.round(rtt + (1000.0 * (stats.audio.jitterBufferDelay - previousAudioJitterBufferDelay) / (stats.audio.jitterBufferEmittedCount - previousAudioJitterBufferEmittedCount) || 0))));
 				const _audioJitterMs = 1000.0 * (stats.audio.jitterBufferDelay - previousAudioJitterBufferDelay) / (stats.audio.jitterBufferEmittedCount - previousAudioJitterBufferEmittedCount) || 0;
 				window.currentAudioBufferSize = Math.max(0, Math.round(_audioJitterMs / 20));
 				previousAudioJitterBufferDelay = stats.audio.jitterBufferDelay;
@@ -2894,7 +2894,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			clearTimeout(statsTimer);
 			statsTimer = null;
 		}
-		statsTick();
+		void statsTick();
 	}
 
 	/**
@@ -2939,7 +2939,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	async function handleWindowFocus(): Promise<void> {
 		webrtc!.sendDataChannelMessage("kr");
 		if (isChromium) {
-			readLocalClipboardAndSend();
+			void readLocalClipboardAndSend();
 		}
 	}
 
@@ -3360,7 +3360,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				}
 				videoElement!.style.cursor = "auto";
 				incomingClipboard.reset();
-				releaseWakeLock();
+				void releaseWakeLock();
 				// No renewal will come; a rumble playing stops now rather than at its lease.
 				if (input) input.stopRumble();
 				if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
@@ -3443,7 +3443,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 						window.postMessage({ type: 'transportAdvice', offer: null }, window.location.origin);
 					}
 					try { sessionStorage.removeItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
-					entryPageTag(sessionAuthHeaders()).then((tag: string | null): void => {
+					void entryPageTag(sessionAuthHeaders()).then((tag: string | null): void => {
 						if (tag === null) return;
 						if (entryPageBaseline === null) entryPageBaseline = tag;
 						else if (tag !== entryPageBaseline) location.reload();
@@ -3455,8 +3455,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					if (!statWatchEnabled) {
 						enableStatWatch();
 					}
-					requestWakeLock();
-					applyOutputDevice();
+					void requestWakeLock();
+					void applyOutputDevice();
 					armResumeWatchdog();
 				} else if (state === "failed" || state === "disconnected") {
 					if (input) input.stopRumble();
@@ -3514,15 +3514,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				}
 
 				loadLastSessionSettings();
-				settleFullColorSupport().then(settleTenBitSupport).then(sendClientPersistedSettings);
+				void settleFullColorSupport().then(settleTenBitSupport).then(sendClientPersistedSettings);
 
 				// One loop per channel: a reopened channel restarts it.
 				if (metricsLoopId !== null) clearInterval(metricsLoopId);
 				metricsLoopId = setInterval(async (): Promise<void> => {
-					if (connectionStat.connectionFrameRate === parseInt(String(connectionStat.connectionFrameRate), 10)) {
+					if (connectionStat.connectionFrameRate === Number.parseInt(String(connectionStat.connectionFrameRate), 10)) {
 						webrtc!.sendDataChannelMessage(`_f,${connectionStat.connectionFrameRate}`);
 					}
-					if (connectionStat.connectionLatency === parseInt(String(connectionStat.connectionLatency), 10)) {
+					if (connectionStat.connectionLatency === Number.parseInt(String(connectionStat.connectionLatency), 10)) {
 						webrtc!.sendDataChannelMessage(`_l,${connectionStat.connectionLatency}`);
 					}
 				}, 5000)
@@ -3597,7 +3597,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			}
 
 			webrtc.oncursorchange = (cursorData: CursorData): void => {
-				input!.updateServerCursor(cursorData);
+				void input!.updateServerCursor(cursorData);
 			}
 
 			/** A secondary joining or leaving flips the multi-monitor cursor override. */
@@ -3633,7 +3633,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc.onccrate = (kbps: number): void => rememberCcStart(storageDisplayId, kbps);
 			webrtc.onprintdocument = (doc: PrintDocument): void => {
 				// A second display page is the same browser as the primary one.
-				if (printJobs && !urlFragmentKeyword().startsWith('#display2')) printJobs.announce(doc.name, doc.size_bytes);
+				if (printJobs && !urlFragmentKeyword().startsWith('#display2')) void printJobs.announce(doc.name, doc.size_bytes);
 			};
 			webrtc.onfiledialog = (message: Record<string, unknown>): void => {
 				if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(message);
@@ -3733,7 +3733,7 @@ perms = parsed;
 					const [subject, wanted] = action.slice('capture_demand,'.length).split(',');
 					if (subject === 'webcam' && !pipelinesToggledByUser.has('webcam')) {
 						if (wanted !== '1') stopWebcamCapture();
-						else if (!webcamDemandRefused) startWebcamCapture(true);
+						else if (!webcamDemandRefused) void startWebcamCapture(true);
 					} else if (subject === 'microphone' && !pipelinesToggledByUser.has('microphone')
 						&& webrtc && typeof webrtc.setMicrophone === 'function') {
 						if (wanted !== '1') setMicrophone(false);
@@ -3741,8 +3741,8 @@ perms = parsed;
 					}
 				} else if (action.startsWith('resolution,')) {
 					const dims = action.slice('resolution,'.length).split('x');
-					const rw = parseInt(dims[0], 10);
-					const rh = parseInt(dims[1], 10);
+					const rw = Number.parseInt(dims[0], 10);
+					const rh = Number.parseInt(dims[1], 10);
 					if (rw > 0 && rh > 0 && window.manualResolution &&
 						(manualWidth !== rw || manualHeight !== rh)) {
 						manualWidth = rw;
@@ -3804,7 +3804,7 @@ perms = parsed;
 				}
 				if (untouched('webcam') && !startsOn('webcam_on_demand', false) && startsOn('webcam_on_start', false)
 					&& !lockedOff('webcam_enabled')) {
-					startWebcamCapture();
+					void startWebcamCapture();
 				}
 				const gamepadStored = window.localStorage.getItem(storageKeyFor('isGamepadEnabled')) !== null;
 				if (untouched('gamepad') && !gamepadStored) {
@@ -3853,10 +3853,10 @@ perms = parsed;
 				followDisplayFramerate();
 				const fcEntry = obj.settings && obj.settings.video_fullcolor;
 				fullColorLocked = !!(fcEntry && fcEntry.locked);
-				if (fcEntry) declineUndecodableFullColor();
+				if (fcEntry) void declineUndecodableFullColor();
 				const tbEntry = obj.settings && obj.settings.video_10bit;
 				tenBitLocked = !!(tbEntry && tbEntry.locked);
-				if (tbEntry) declineUndecodableTenBit();
+				if (tbEntry) void declineUndecodableTenBit();
 				const wce = obj.settings && obj.settings.webcam_encoder;
 				const wceValue = wce ? stringOr(wce.value) : undefined;
 				if (wce && wceValue !== undefined && WEBCAM_ENCODER_PREFERENCES.includes(wceValue)) {
@@ -3883,7 +3883,7 @@ perms = parsed;
 				if (cssScaling !== useCssScaling) {
 					window.postMessage({ type: 'setUseCssScaling', value: cssScaling }, window.location.origin);
 				}
-				maybeSendInitialClipboard();
+				void maybeSendInitialClipboard();
 				titleFromSettings(obj.settings);
 				window.postMessage({ type: 'serverSettings', payload: obj.settings }, window.location.origin);
 				if (Object.keys(changes).length > 0) {
@@ -3892,8 +3892,8 @@ perms = parsed;
 				}
 				if (obj.settings.manual_resolution && obj.settings.manual_resolution.value === true) {
 					console.log("Server settings payload confirms manual mode. Switching to manual resize handlers.");
-					const serverWidth = obj.settings.manual_width ? parseInt(String(obj.settings.manual_width.value), 10) : 0;
-					const serverHeight = obj.settings.manual_height ? parseInt(String(obj.settings.manual_height.value), 10) : 0;
+					const serverWidth = obj.settings.manual_width ? Number.parseInt(String(obj.settings.manual_width.value), 10) : 0;
+					const serverHeight = obj.settings.manual_height ? Number.parseInt(String(obj.settings.manual_height.value), 10) : 0;
 					if (serverWidth > 0 && serverHeight > 0) {
 						console.log(`Applying server-enforced manual resolution: ${serverWidth}x${serverHeight}`);
 						window.manualResolution = true;
@@ -3989,7 +3989,7 @@ perms = parsed;
 			window.removeEventListener("focus", handleWindowFocus);
 			window.removeEventListener("blur", handleWindowBlur);
 			document.removeEventListener('visibilitychange', handleVisibilityChange);
-			releaseWakeLock();
+			void releaseWakeLock();
 			preferredOutputDeviceId = null;
 			clipboardGestures.unwire();
 

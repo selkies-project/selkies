@@ -49,7 +49,7 @@ export function Markdown({ text, className = "text-sm" }: { text: string; classN
       blocks.push(<pre key={blocks.length} className="overflow-x-auto rounded-md bg-muted p-2 font-mono text-xs">{code.join("\n")}</pre>);
       continue;
     }
-    const heading = /^(#{1,4})\s+(.*)$/.exec(line);
+    const heading = /^(#{1,4})\s+(\S.*)$/.exec(line);
     if (heading) {
       blocks.push(<div key={blocks.length} className="mt-1 font-semibold"><Inline text={heading[2]} /></div>);
       index += 1;
