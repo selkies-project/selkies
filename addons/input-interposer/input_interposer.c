@@ -2478,10 +2478,11 @@ int open(const char *pathname, int flags, ...) {
 
 /* As open(); falls back to the real open() when no real open64 exists. */
 int open64(const char *pathname, int flags, ...) {
-    if (load_real_func(&real_open64, "open64") < 0 &&
-        load_real_func(&real_open, "open") < 0) {
-        errno = EFAULT;
-        return -1;
+    if (load_real_func(&real_open64, "open64") < 0) {
+        if (load_real_func(&real_open, "open") < 0) {
+            errno = EFAULT;
+            return -1;
+        }
     }
 
     js_interposer_t *interposer = NULL;
@@ -2567,10 +2568,11 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
 
 /* As openat(); falls back to the real openat() when no real openat64 exists. */
 int openat64(int dirfd, const char *pathname, int flags, ...) {
-    if (load_real_func(&real_openat64, "openat64") < 0 &&
-        load_real_func(&real_openat, "openat") < 0) {
-        errno = EFAULT;
-        return -1;
+    if (load_real_func(&real_openat64, "openat64") < 0) {
+        if (load_real_func(&real_openat, "openat") < 0) {
+            errno = EFAULT;
+            return -1;
+        }
     }
 
     char full_path[4096];
