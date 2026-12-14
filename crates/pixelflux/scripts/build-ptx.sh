@@ -20,7 +20,7 @@ src="${here}/../src/encoders/argb_to_nv12.cu"
 out="${here}/../src/encoders/argb_to_nv12.ptx"
 nvcc="${1:-nvcc}"
 ccbin=()
-[ $# -ge 2 ] && ccbin=(-ccbin "$2")
+[[ $# -ge 2 ]] && ccbin=(-ccbin "$2")
 tmp="$(mktemp -d)"
 trap 'rm -rf "${tmp}"' EXIT
 "${nvcc}" "${ccbin[@]}" -ptx -arch=compute_52 -o "${tmp}/out.ptx" "${src}"

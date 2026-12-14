@@ -28,10 +28,10 @@ apt-get clean && sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-
 # packages above pulled in, so a package change surfaces here rather than
 # reaching a user as a desktop that will not paint.
 icon_theme=$(for n in Adwaita breeze oxygen hicolor; do
-    [ -d "/usr/share/icons/${n}" ] && { echo "${n}"; break; }
+    [[ -d "/usr/share/icons/${n}" ]] && { echo "${n}"; break; }
 done)
 theme=$(for n in ambiance system light; do
-    [ -d "/usr/share/lxqt/themes/${n}" ] && { echo "${n}"; break; }
+    [[ -d "/usr/share/lxqt/themes/${n}" ]] && { echo "${n}"; break; }
 done)
 sudo mkdir -pm755 /etc/xdg/lxqt /etc/xdg/pcmanfm-qt/lxqt
 printf '[General]\nicon_theme=%s\ntheme=%s\n' "${icon_theme}" "${theme}" \

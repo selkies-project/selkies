@@ -45,11 +45,11 @@ declare -A COMMITS=(
 fetch() {
     local url="$1" ref="$2" dir="$3" try commit
     local expected="${COMMITS[${dir##*/}@${ref}]:-}"
-    [ -n "${expected}" ] || { echo "no commit recorded for ${dir##*/} ${ref}" >&2; return 1; }
+    [[ -n "${expected}" ]] || { echo "no commit recorded for ${dir##*/} ${ref}" >&2; return 1; }
     for try in 1 2 3 4 5; do
         if git clone --depth 1 --branch "${ref}" "${url}" "${dir}"; then
             commit="$(git -C "${dir}" rev-parse HEAD)"
-            [ "${commit}" = "${expected}" ] && return 0
+            [[ "${commit}" = "${expected}" ]] && return 0
             echo "${dir##*/} ${ref} is at ${commit}, not ${expected}" >&2
             return 1
         fi

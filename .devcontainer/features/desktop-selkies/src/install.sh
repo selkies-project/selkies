@@ -72,7 +72,7 @@ apt-get clean && apt-get update && apt-get install --no-install-recommends -y \
 apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/debconf/* /var/log/* /tmp/* /var/tmp/*
 
 # Install desktop environment (LXQt), unless "none" was selected
-if [ "${DESKTOP:-lxqt}" != "none" ]; then
+if [[ "${DESKTOP:-lxqt}" != "none" ]]; then
     ./install-desktop-environment.sh
 fi
 
@@ -83,7 +83,7 @@ fi
 WHEELS="$(mktemp -d)"
 ./fetch-release-wheels.sh "${WHEELS}" "${RELEASE:-latest}"
 PIN=""
-[ "${RELEASE:-latest}" = latest ] || PIN="==${RELEASE#v}"
+[[ "${RELEASE:-latest}" = latest ]] || PIN="==${RELEASE#v}"
 SELKIES="$(ls "${WHEELS}"/selkies-*.whl 2> /dev/null || echo "selkies${PIN}")"
 PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir --retries 5 --timeout 60 --find-links "${WHEELS}" "${SELKIES}"
 rm -rf "${WHEELS}"

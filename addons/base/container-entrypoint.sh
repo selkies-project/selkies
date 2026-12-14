@@ -29,7 +29,7 @@ is_true() {
   local value
   value="$(setting_value "$1")"
   value="${value,,}"
-  [ "${value}" = "true" ] || [ "${value}" = "1" ]
+  [[ "${value}" = "true" ]] || [[ "${value}" = "1" ]]
 }
 
 # Wait for XDG_RUNTIME_DIR to exist (created by the image ENV or the caller)
@@ -44,20 +44,20 @@ chmod 700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
 
 # The time zone and the account password from the environment. Neither is fatal
 # here: a read-only /etc is a legitimate way to run this.
-if [ -n "${TZ-}" ] && [ -e "/usr/share/zoneinfo/${TZ}" ]; then
+if [[ -n "${TZ-}" ]] && [[ -e "/usr/share/zoneinfo/${TZ}" ]]; then
   ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime 2>/dev/null &&
     printf '%s\n' "${TZ}" > /etc/timezone 2>/dev/null ||
     echo "selkies: cannot set the time zone to ${TZ}" >&2
 fi
-if [ -n "${PASSWD-}" ]; then
+if [[ -n "${PASSWD-}" ]]; then
   echo "$(id -nu):${PASSWD}" | chpasswd 2>/dev/null ||
     echo "$(id -nu):${PASSWD}" | sudo-root chpasswd 2>/dev/null ||
     echo "selkies: cannot change the password of $(id -nu)" >&2
 fi
 # The login selkies resolves from these variables, in the server's order, is one
 # anybody knows while it is still the PASSWD this image publishes.
-if { [ -z "$(setting_value "${SELKIES_ENABLE_BASIC_AUTH-}")" ] || is_true "${SELKIES_ENABLE_BASIC_AUTH-}"; } &&
-  [ "${SELKIES_BASIC_AUTH_PASSWORD-${PASSWORD-${PASSWD-}}}" = "mypasswd" ]; then
+if { [[ -z "$(setting_value "${SELKIES_ENABLE_BASIC_AUTH-}")" ]] || is_true "${SELKIES_ENABLE_BASIC_AUTH-}"; } &&
+  [[ "${SELKIES_BASIC_AUTH_PASSWORD-${PASSWORD-${PASSWD-}}}" = "mypasswd" ]]; then
   echo "selkies: the login password is the placeholder this image publishes; set PASSWD or SELKIES_BASIC_AUTH_PASSWORD before anyone else can reach this container" >&2
 fi
 
@@ -93,7 +93,7 @@ export LD_PRELOAD="${SELKIES_INTERPOSER}:${FAKE_UDEV_LIB}:${SELKIES_WEBCAM_INTER
 # directory has to exist for a listing to be augmented. Only when the container
 # has none of its own: a real one passed in from the host keeps its own
 # ownership and mode.
-if [ ! -d /dev/input ]; then
+if [[ ! -d /dev/input ]]; then
   # shellcheck disable=SC2174  # /dev always exists, so -m applies to the leaf
   mkdir -pm1777 /dev/input || sudo-root mkdir -pm1777 /dev/input || echo 'Failed to create the /dev/input directory the joystick interposer lists into'
 fi
@@ -112,7 +112,7 @@ fi
 # when not configured: the settings default applies.
 SELKIES_MODE="$(setting_value "${SELKIES_MODE-}")"
 SELKIES_MODE="${SELKIES_MODE,,}"
-if [ -n "${SELKIES_MODE}" ]; then
+if [[ -n "${SELKIES_MODE}" ]]; then
   export SELKIES_MODE
 fi
 
@@ -136,14 +136,14 @@ EOF
 # 124 and up is timeout's own status or a signal: the bring-up wedged or died on
 # this driver stack, which the session would then do on every restart. A report
 # that merely could not be had exits 1 and settles nothing.
-if [ "${gpu_status}" -ge 124 ]; then
+if [[ "${gpu_status}" -ge 124 ]]; then
   echo "GPU: the renderer bring-up did not survive this driver stack (status ${gpu_status})"
   export SELKIES_GPU_PRESENT="true"
   export SELKIES_GPU_ACCELERATED="false"
 fi
 # With no report at all, the driver's own devices are the only signal left that
 # this is the NVIDIA stack.
-if [ -z "${SELKIES_GPU_DRIVER-}" ] && ls /dev/nvidia* >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+if [[ -z "${SELKIES_GPU_DRIVER-}" ]] && ls /dev/nvidia* >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
   export SELKIES_GPU_DRIVER="nvidia"
 fi
 
@@ -159,10 +159,10 @@ fi
 # not, Mesa is left to render in software rather than fail. DISABLE_ZINK=true
 # keeps Zink out either way.
 dri3_server="false"
-if [ -n "${SELKIES_GPU_RENDER_NODE:-}" ] && [ "${SELKIES_GPU_ACCELERATED-}" != "false" ]; then
+if [[ -n "${SELKIES_GPU_RENDER_NODE:-}" ]] && [[ "${SELKIES_GPU_ACCELERATED-}" != "false" ]]; then
   dri3_server="true"
 fi
-if [ "${dri3_server}" = "true" ] && [ -n "${SELKIES_GPU_GL_VENDOR-}" ]; then
+if [[ "${dri3_server}" = "true" ]] && [[ -n "${SELKIES_GPU_GL_VENDOR-}" ]]; then
   export __GLX_VENDOR_LIBRARY_NAME="${SELKIES_GPU_GL_VENDOR}"
   gl_path="GLX on the ${SELKIES_GPU_GL_VENDOR} library through the X server's DRI3"
 else
@@ -175,20 +175,20 @@ case "${SELKIES_GPU_MESA_DRIVER-}" in
   zink)
     if is_true "${DISABLE_ZINK-false}"; then
       gl_path="${gl_path}, Mesa in software (DISABLE_ZINK is set)"
-    elif [ "${SELKIES_GPU_VULKAN_PRESENTS-}" = "false" ]; then
+    elif [[ "${SELKIES_GPU_VULKAN_PRESENTS-}" = "false" ]]; then
       gl_path="${gl_path}, Mesa in software: the Vulkan driver cannot present into a window"
     else
       export MESA_LOADER_DRIVER_OVERRIDE="zink"
       export GALLIUM_DRIVER="zink"
       # Zink presents through DRI3 where the X server has it; the software
       # framebuffer server has the DRI2 path only.
-      [ "${dri3_server}" = "true" ] || export LIBGL_KOPPER_DRI2="1"
+      [[ "${dri3_server}" = "true" ]] || export LIBGL_KOPPER_DRI2="1"
       gl_path="${gl_path}, Mesa through Zink on the Vulkan driver"
     fi ;;
   *)
     gl_path="${gl_path}, Mesa in software" ;;
 esac
-[ -z "${SELKIES_GPU_DRIVER-}" ] || echo "GL: ${gl_path}"
+[[ -z "${SELKIES_GPU_DRIVER-}" ]] || echo "GL: ${gl_path}"
 unset dri3_server gl_path
 
 # A GPU the compositor cannot reach is a reason to run X11 instead, where the
@@ -200,8 +200,8 @@ unset dri3_server gl_path
 # composites in software, which shares no dmabuf, so a GL client aimed at the
 # Vulkan driver would produce buffers it cannot accept — the Zink override and
 # the NVIDIA GLX routing go with it.
-if [ "${SELKIES_WAYLAND}" = "true" ] && [ "${SELKIES_GPU_PRESENT-}" = "true" ] \
-   && [ "${SELKIES_GPU_ACCELERATED-}" = "false" ]; then
+if [[ "${SELKIES_WAYLAND}" = "true" ]] && [[ "${SELKIES_GPU_PRESENT-}" = "true" ]] \
+   && [[ "${SELKIES_GPU_ACCELERATED-}" = "false" ]]; then
   if is_true "${SELKIES_WAYLAND_X11_FALLBACK-true}"; then
     echo 'GPU: the compositor cannot reach it; starting X11 so the session keeps it'
     export SELKIES_WAYLAND="false"
@@ -221,7 +221,7 @@ fi
 # running on top. START_DESKTOP is SELKIES_DESKTOP's older name: the desktop
 # image sets SELKIES_DESKTOP itself, so a START_DESKTOP that is set can only be
 # the deployment's word, and it decides.
-if [ -n "${START_DESKTOP-}" ]; then
+if [[ -n "${START_DESKTOP-}" ]]; then
   echo "START_DESKTOP is deprecated; it sets SELKIES_DESKTOP=${START_DESKTOP}, the name to use instead"
   export SELKIES_DESKTOP="${START_DESKTOP}"
 fi
@@ -249,7 +249,7 @@ canonicalize_mode SELKIES_WM
 
 # Default display for the X11 backend. In Wayland mode the session compositor's
 # XWayland server owns it instead, and takes the first free number.
-if [ "${SELKIES_WAYLAND}" = "true" ]; then
+if [[ "${SELKIES_WAYLAND}" = "true" ]]; then
   export DISPLAY="${DISPLAY:-:0}"
   # Session compositor for the Wayland backend, one a desktop built on this
   # image installs: it nests inside the capture compositor, which without the
@@ -262,11 +262,11 @@ if [ "${SELKIES_WAYLAND}" = "true" ]; then
   if is_true "${SELKIES_WM-}"; then
     # The capture compositor manages its own windows and runs Xwayland, so no
     # compositor nests inside it; a compositor named beside the mode is set aside.
-    if [ -n "${SELKIES_WAYLAND_COMPOSITOR}" ] && [ "${SELKIES_WAYLAND_COMPOSITOR}" != "none" ]; then
+    if [[ -n "${SELKIES_WAYLAND_COMPOSITOR}" ]] && [[ "${SELKIES_WAYLAND_COMPOSITOR}" != "none" ]]; then
       echo "SELKIES_WM: the Selkies window manager manages the windows; SELKIES_WAYLAND_COMPOSITOR=${SELKIES_WAYLAND_COMPOSITOR} is set aside"
     fi
     SELKIES_WAYLAND_COMPOSITOR=none
-  elif [ -z "${SELKIES_WAYLAND_COMPOSITOR}" ]; then
+  elif [[ -z "${SELKIES_WAYLAND_COMPOSITOR}" ]]; then
     # A WAYLAND_DISPLAY set before this script ran names an operator's own
     # session (the capture display is exported later), so capture it rather
     # than nest in it; connect-probed, since a stale socket file outlives its
@@ -276,21 +276,21 @@ if [ "${SELKIES_WAYLAND}" = "true" ]; then
       /*) _wl_sock="${WAYLAND_DISPLAY}" ;;
       *)  _wl_sock="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY-}" ;;
     esac
-    if [ -n "${SELKIES_WAYLAND_HOST_DISPLAY-}" ]; then
+    if [[ -n "${SELKIES_WAYLAND_HOST_DISPLAY-}" ]]; then
       # An operator naming the host display asks for host capture outright:
       # that compositor owns the session, so nesting one here is wrong.
       echo "SELKIES_WAYLAND_HOST_DISPLAY=${SELKIES_WAYLAND_HOST_DISPLAY}: capturing the named compositor"
       export SELKIES_WAYLAND_HOST_DISPLAY
       SELKIES_WAYLAND_COMPOSITOR=none
-    elif [ -n "${WAYLAND_DISPLAY-}" ] \
-       && [ -S "${_wl_sock}" ] \
+    elif [[ -n "${WAYLAND_DISPLAY-}" ]] \
+       && [[ -S "${_wl_sock}" ]] \
        && nc -Uz "${_wl_sock}" 2>/dev/null; then
       echo "Wayland compositor detected at ${_wl_sock}: capturing it directly"
       export SELKIES_WAYLAND_HOST_DISPLAY="${_wl_sock}"
       SELKIES_WAYLAND_COMPOSITOR=none
     fi
     unset _wl_sock
-  elif [ "${SELKIES_WAYLAND_COMPOSITOR}" != "none" ] && ! command -v "${SELKIES_WAYLAND_COMPOSITOR}" >/dev/null 2>&1; then
+  elif [[ "${SELKIES_WAYLAND_COMPOSITOR}" != "none" ]] && ! command -v "${SELKIES_WAYLAND_COMPOSITOR}" >/dev/null 2>&1; then
     echo "SELKIES_WAYLAND_COMPOSITOR=${SELKIES_WAYLAND_COMPOSITOR} is not installed; applications stay on the capture compositor"
     SELKIES_WAYLAND_COMPOSITOR=none
   fi
@@ -312,8 +312,8 @@ export PULSE_SERVER="${PULSE_SERVER:-unix:${PULSE_RUNTIME_PATH}/native}"
 # CUPS_SERVER, a network scheduler, is kept and leaves that queue unused, and
 # with printing off nothing listens on the socket, so the variable stays unset
 # and libcups finds a scheduler the way it does anywhere else.
-if [ -z "${CUPS_SERVER-}" ] &&
-   { [ -z "$(setting_value "${SELKIES_PRINTING_ENABLED-}")" ] || is_true "${SELKIES_PRINTING_ENABLED-}"; }; then
+if [[ -z "${CUPS_SERVER-}" ]] &&
+   { [[ -z "$(setting_value "${SELKIES_PRINTING_ENABLED-}")" ]] || is_true "${SELKIES_PRINTING_ENABLED-}"; }; then
   export CUPS_SERVER="${XDG_RUNTIME_DIR}/selkies-cups/cups.sock"
 fi
 
@@ -329,8 +329,8 @@ public_address() {
   for family in -4 -6; do
     answer="$(dig "${family}" TXT +short @ns1.google.com o-o.myaddr.l.google.com 2>/dev/null \
               | tr -d '"' | grep -v '^;;' | head -n 1)"
-    [ -z "${answer}" ] && continue
-    [ "${family}" = "-6" ] && answer="[${answer}]"
+    [[ -z "${answer}" ]] && continue
+    [[ "${family}" = "-6" ]] && answer="[${answer}]"
     echo "${answer}"
     return
   done
@@ -343,7 +343,7 @@ resolved_address() {
   local host answer
   host="$(echo "$1" | tr -d '[]')"
   answer="$(getent ahostsv4 "${host}" 2>/dev/null | awk '{print $1; exit}')"
-  if [ -z "${answer}" ]; then
+  if [[ -z "${answer}" ]]; then
     answer="$(getent ahostsv6 "${host}" 2>/dev/null | awk '{print "[" $1 "]"; exit}')"
   fi
   echo "${answer}"
@@ -353,14 +353,14 @@ resolved_address() {
 # REST service, or a host and port with either credentials or a shared secret.
 # Anything short of that and the container runs its own.
 external_turn_configured() {
-  [ -n "${SELKIES_TURN_REST_URI}" ] && return 0
-  [ -n "${SELKIES_TURN_HOST}" ] && [ -n "${SELKIES_TURN_PORT}" ] || return 1
-  [ -n "${SELKIES_TURN_SHARED_SECRET}" ] && return 0
-  [ -n "${SELKIES_TURN_USERNAME}" ] && [ -n "${SELKIES_TURN_PASSWORD}" ]
+  [[ -n "${SELKIES_TURN_REST_URI}" ]] && return 0
+  [[ -n "${SELKIES_TURN_HOST}" ]] && [[ -n "${SELKIES_TURN_PORT}" ]] || return 1
+  [[ -n "${SELKIES_TURN_SHARED_SECRET}" ]] && return 0
+  [[ -n "${SELKIES_TURN_USERNAME}" ]] && [[ -n "${SELKIES_TURN_PASSWORD}" ]]
 }
 
 export SELKIES_ENABLE_INTERNAL_TURN="false"
-if [ "${SELKIES_MODE}" = "webrtc" ] || is_true "${SELKIES_ENABLE_DUAL_MODE-true}"; then
+if [[ "${SELKIES_MODE}" = "webrtc" ]] || is_true "${SELKIES_ENABLE_DUAL_MODE-true}"; then
   if ! external_turn_configured; then
     export SELKIES_ENABLE_INTERNAL_TURN="true"
     TURN_RANDOM_PASSWORD="$(tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 24)"
@@ -392,7 +392,7 @@ done > "${ENV_FILE}"
 # keeps its filesystem, so a deleted service would be gone from the image copy for
 # good, past any later change of SELKIES_WAYLAND or of what is installed.
 drop_service() {
-  [ -d "/etc/service/$1" ] || return 0
+  [[ -d "/etc/service/$1" ]] || return 0
   { : > "/etc/service/$1/down"; } 2>/dev/null ||
     sudo-root sh -c ": > '/etc/service/$1/down'" 2>/dev/null || true
 }
@@ -404,14 +404,14 @@ done
 # A desktop layered on this image runs under the server's window manager
 # (SELKIES_DESKTOP); without it, the nested compositor manages the windows on
 # Wayland and nothing does on X11.
-if [ "${SELKIES_WAYLAND}" = "true" ]; then
+if [[ "${SELKIES_WAYLAND}" = "true" ]]; then
   drop_service xvfb
-  if [ "${SELKIES_WAYLAND_COMPOSITOR}" = "none" ]; then
+  if [[ "${SELKIES_WAYLAND_COMPOSITOR}" = "none" ]]; then
     # No nested session compositor either way: host capture leaves window
     # management (and any XWayland) to the operator's own compositor, while
     # a bare none leaves applications on the capture compositor with neither.
     drop_service wayland
-    if [ -n "${SELKIES_WAYLAND_HOST_DISPLAY-}" ]; then
+    if [[ -n "${SELKIES_WAYLAND_HOST_DISPLAY-}" ]]; then
       echo "Wayland backend: capturing the operator's compositor at ${SELKIES_WAYLAND_HOST_DISPLAY}; it keeps its own window management"
     elif is_true "${SELKIES_WM-}"; then
       _desktop=""
