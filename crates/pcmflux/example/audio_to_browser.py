@@ -74,8 +74,6 @@ async def send_audio_chunks(websocket, queue):
                 queue.task_done()
     except websockets.exceptions.ConnectionClosed:
         pass
-    except asyncio.CancelledError:
-        pass
     finally:
         # Unpin anything still queued so the pooled buffers recycle.
         while True:
@@ -94,17 +92,14 @@ async def status_logger():
     PulseAudio connection, and a capture can also die mid-run once its reconnect
     budget is spent; polling `state` / `last_error` is how either is noticed.
     """
-    try:
-        while True:
-            await asyncio.sleep(5)
-            depths = [c['queue'].qsize() for c in g_clients.values()]
-            print(f"[server] capture={g_module.state}, clients={len(depths)}, "
-                  f"queued(max)={max(depths) if depths else 0}, "
-                  f"dropped={g_dropped}")
-            if g_module.last_error:
-                print(f"[server] audio capture failed: {g_module.last_error}")
-    except asyncio.CancelledError:
-        pass
+    while True:
+        await asyncio.sleep(5)
+        depths = [c['queue'].qsize() for c in g_clients.values()]
+        print(f"[server] capture={g_module.state}, clients={len(depths)}, "
+              f"queued(max)={max(depths) if depths else 0}, "
+              f"dropped={g_dropped}")
+        if g_module.last_error:
+            print(f"[server] audio capture failed: {g_module.last_error}")
 
 async def health_check(connection, request):
     """
@@ -166,10 +161,7 @@ async def ws_handler(websocket):
         g_clients.pop(websocket, None)
         if not send_task.done():
             send_task.cancel()
-            try:
-                await send_task
-            except asyncio.CancelledError:
-                pass
+            await asyncio.wait([send_task])
         print(f"Client disconnected. Remaining clients: {len(g_clients)}")
 
         # If this was the last client, stop the audio capture to save resources.
