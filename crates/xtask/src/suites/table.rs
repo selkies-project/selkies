@@ -101,6 +101,7 @@ pub static SUITES: &[Suite] = &[
     },
     suite("tools/key_palette_audit.ts", "unit", 120),
     suite("tools/pointer_cadence_audit.ts", "unit", 120),
+    suite("tools/pointer_chord_audit.ts", "unit", 120),
     suite("tools/mac_ctrl_click_audit.ts", "unit", 120),
     suite("tools/diagnostics_audit.ts", "unit", 120),
     suite("tools/mac_option_as_alt_audit.ts", "unit", 120),

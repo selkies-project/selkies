@@ -3889,8 +3889,19 @@ export class Input {
         if (this._trackpadMode || sentRaw) return;
         const dpr_for_input_coords = this._inputDpr();
         const down = (event.type === 'mousedown' || event.type === 'pointerdown' ? 1 : 0);
+        const altGraph = typeof event.getModifierState === 'function' &&
+            event.getModifierState('AltGraph');
         if (down) {
             this._releaseDesyncedModifiers(event);
+            // On Windows, physical ControlLeft is deferred by 100 ms to
+            // disambiguate AltGr. A primary click arriving during that window
+            // disarms the timer and sends ControlLeft ahead of the pointer
+            // packet so the remote sees Ctrl+click in order.
+            if (this._altGrArmed && event.ctrlKey && !altGraph) {
+                this._altGrArmed = false;
+                clearTimeout(this._altGrTimeout);
+                this._sendKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
+            }
         }
         if (down && event.target === this.element && document.activeElement !== this.element) {
             this._focusCompositionHost();
@@ -3957,9 +3968,11 @@ export class Input {
         }
         // Pen pointer events drive the mask too: their preventDefault()
         // suppresses the compatibility mousedown.
+        let changedButtonMask = 0;
         if (event.type === 'mousedown' || event.type === 'mouseup' ||
             ((event.type === 'pointerdown' || event.type === 'pointerup') && event.button >= 0)) {
-            var mask = 1 << this._pressedButton(event, down);
+            const mask = 1 << this._pressedButton(event, down);
+            changedButtonMask = mask;
             if (down) {
                 this.buttonMask |= mask;
             } else {
@@ -3984,11 +3997,32 @@ export class Input {
             this._flushCoalescedMouseMove();
             if (pen !== null) {
                 this._sendPointer([ "pn", outX, outY, pen ], false);
-            } else if (mtype === "m2") {
-                const moved = this._relativeToServer(outX, outY);
-                this._sendPointer([ "m2", moved[0], moved[1], this.buttonMask, 0 ], false);
             } else {
-                this._sendPointer([ "m", outX, outY, this.buttonMask, 0 ], false);
+                // If a trusted primary-button event reports Ctrl or Shift whose
+                // keydown never reached this handler, wrap only this pointer
+                // packet in momentary kd/ku pairs so modifiers cannot stick.
+                const modifiers = changedButtonMask === 1 && event.isTrusted
+                    ? this._missingChordModifiers({
+                        ctrl: event.ctrlKey && !altGraph,
+                        shift: event.shiftKey,
+                        alt: false,
+                        meta: false,
+                    })
+                    : [];
+                const [x, y] = mtype === "m2"
+                    ? this._relativeToServer(outX, outY)
+                    : [outX, outY];
+                if (modifiers.length > 0) {
+                    this._noteMomentaryChordMods(modifiers);
+                    for (const keysym of modifiers) this.send(`kd,${keysym}`);
+                }
+                try {
+                    this._sendPointer([ mtype, x, y, this.buttonMask, 0 ], false);
+                } finally {
+                    for (let i = modifiers.length - 1; i >= 0; i--) {
+                        this.send(`ku,${modifiers[i]}`);
+                    }
+                }
             }
         }
     }
