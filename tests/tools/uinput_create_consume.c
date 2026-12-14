@@ -147,7 +147,10 @@ static int run_consumer(int rd, int wr) {
     for (int t = 0; t < 200 && fd < 0; t++) { fd = open(path, O_RDONLY); if (fd < 0) usleep(10000); }
     if (fd < 0) { dprintf(2, "consumer open %s: %s\n", path, strerror(errno)); return 1; }
     int list_ok = listed(sys);
-    int node_ok = forged(path, fd, atoi(sys + strlen("event")));
+    char *end = NULL;
+    long num = strncmp(sys, "event", 5) == 0 ? strtol(sys + 5, &end, 10) : -1;
+    if (num < 0 || num > INT_MAX || end == sys + 5 || *end != 0) { dprintf(2, "consumer: %s is no event node\n", sys); return 1; }
+    int node_ok = forged(path, fd, (int)num);
 
     char name[80] = {0}; ioctl(fd, EVIOCGNAME(sizeof name), name);
     struct input_id id; memset(&id, 0, sizeof id); ioctl(fd, EVIOCGID, &id);
