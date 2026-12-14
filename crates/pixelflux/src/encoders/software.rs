@@ -1639,6 +1639,12 @@ pub fn stripes_hold_quantizer(settings: &CaptureSettings) -> bool {
     cfg!(feature = "gpl") || !settings.video_cbr_mode
 }
 
+/// Whether a constant-rate session has frames of a cleanup or a burst left to send
+/// (`StripeState::h264_burst_frames_remaining`).
+pub fn stripes_in_burst(stripes: &[StripeState], settings: &CaptureSettings) -> bool {
+    settings.video_cbr_mode && stripes.iter().any(|st| st.h264_burst_frames_remaining > 0)
+}
+
 /// Whether a frame that holds still codes the software H.264 session at the paint-over quality
 /// instead of its own (`encode_cpu`): at a constant quality, where its cleanup falls due, its
 /// burst is held, or it keeps the quality it was cleaned up at. A constant rate holds none there.
@@ -2559,7 +2565,7 @@ pub fn encode_cpu_from(
                             wait,
                         );
                     }
-                    if hash_damage || !current {
+                    if (hash_damage && is_dirty) || !current {
                         enc.constant_blocks(std::iter::empty());
                     } else {
                         enc.constant_blocks(stripe_state.ledger.unchanged());

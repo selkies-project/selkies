@@ -14,7 +14,7 @@ use crate::CaptureSettings;
 use crate::encoders::session::{HostPlanes, PlaneLayout};
 use crate::encoders::software::{
     EncodedStripe, StripeState, acknowledge_reference, encode_cpu_from, held_input,
-    invalidate_reference, release_input, stripes_held_still,
+    invalidate_reference, release_input, stripes_held_still, stripes_in_burst,
 };
 use crate::encoders::{self, Codec, FrameEncoder, FrameSource};
 use smithay::utils::{Physical, Rectangle};
@@ -2523,11 +2523,13 @@ impl X11Pipeline {
             );
             if self.settings.codec.is_video() && self.settings.video_streaming_mode && !reported {
                 // As a full frame above: a frame that codes a stripe at the paint-over quality
-                // while it holds still is hashed before it is encoded, and decided on its own
-                // change as well as the one before. Only that frame's rectangles are its own
-                // change, outside which the encoder may code blocks as constant.
+                // while it holds still, or that a constant rate's cleanup or burst sends, is
+                // hashed before it is encoded, and decided on its own change as well as the one
+                // before. Only that frame's rectangles are its own change, outside which the
+                // encoder may code blocks as constant.
                 let hashed = (self.settings.cleans_up()
-                    && stripes_held_still(&self.stripes, &self.settings))
+                    && (stripes_held_still(&self.stripes, &self.settings)
+                        || stripes_in_burst(&self.stripes, &self.settings)))
                 .then(|| {
                     hash_bands(
                         &mut self.bands,
