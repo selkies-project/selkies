@@ -1284,15 +1284,9 @@ pub struct AppState {
     /// When idle frame callbacks were last serviced, bounding the wake
     /// handler's servicing to frame pace under an input storm.
     pub last_idle_service_at: Option<Instant>,
-    /// A capture started and the frame timer is still to be brought forward for it, which the
-    /// event loop does after the dispatch that started it. The timer may sit on its idle
-    /// deadline, or on a slower capture's next boundary, and it alone renders a frame no
-    /// change asks for and answers the clients' frame callbacks: left to that deadline, a
-    /// capture of a still screen would send its first frame up to the idle interval after its
-    /// start, and a client drawing on frame callbacks would wait as long for its next one.
-    /// Fired at once, the timer renders the first frame and takes its cadence from the new
-    /// capture; a change marked on the capture instead would render that frame and leave the
-    /// callbacks to the old deadline.
+    /// A capture started in this dispatch, possibly inside the frame timer's own callback: the
+    /// event loop then fires the timer at once rather than at its pending (often idle) deadline,
+    /// for the capture's first frame and its clients' frame callbacks.
     pub capture_started: bool,
     /// Deliver threads of stopped captures, joined without blocking the event
     /// loop: the timer tick reaps the finished ones, and the shutdown Barrier

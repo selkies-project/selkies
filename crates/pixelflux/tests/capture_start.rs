@@ -8,13 +8,9 @@
 //! as the start lands, and its clients' frame callbacks come at its cadence from there, wherever
 //! the compositor's frame timer stood.
 //!
-//! With nothing captured that timer fires at its idle interval, a quarter second, and a start
-//! left to its next fire waits for it at some phases of the interval and not at others. So each
-//! case starts its capture a number of times, a step further into the interval each time, and
-//! holds every start to the bound: beside an idle client, which commits nothing a frame could
-//! come with; beside one drawing on frame callbacks, which has to be answered at the capture's
-//! cadence from the start on; and on a second display while the first one captures, whose own
-//! cadence the timer already keeps and has to keep through the other's starts.
+//! Each case starts its capture [`STARTS`] times, a step further into the timer's idle interval
+//! each time: beside an idle client, beside one drawing on frame callbacks, and on a second
+//! display while the first one captures, whose cadence has to hold through the other's starts.
 //!
 //! A binary of its own, the compositor being one per process, and ignored where cargo runs
 //! every test at once: `cargo test -p pixelflux --test capture_start -- --include-ignored`.
@@ -156,9 +152,8 @@ fn judge_first_frames(res: &mut Results, label: &str, started: &[Started]) {
     );
 }
 
-/// Every start answers the drawing client's frame callback within two frame periods and goes
-/// on at the cadence: more than half the watched periods' callbacks, where the idle interval's
-/// would be one or two.
+/// Every start answers the drawing client's frame callback within two frame periods, and goes
+/// on answering in more than half of the watched periods.
 fn judge_callbacks(res: &mut Results, label: &str, started: &[Started]) {
     res.check(
         &format!("{label}: every start answers a frame callback within two frame periods"),
