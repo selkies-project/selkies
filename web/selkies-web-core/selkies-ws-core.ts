@@ -2463,6 +2463,7 @@ function closeDecoder() {
 
 function configureDecoder(codec, w, h, software, description) {
   closeDecoder();
+  startWireStats();
   try {
     dec = new VideoDecoder({ output: (f) => {
                                pace.decoded(); statsFormat = f.format; tellFacts();
@@ -2524,6 +2525,26 @@ const avcFramed = (codec) => wireAvcc && typeof codec === 'string' && codec.star
 // just left, still in flight, and must not build (and lose) a decoder here.
 let wireExpect = null;
 let wireChunks = 0, wireFrames = 0, wireLastId = -1, wireStatsTimer = null, wireGen = 0;
+// Also runs for a decoder the page feeds chunk by chunk, whose presented frames
+// the page's watchdog and decode pace read from here alike.
+function startWireStats() {
+  if (wireStatsTimer) return;
+  wireStatsTimer = setInterval(() => {
+    if (!wireChunks && !presentedFrames) return;
+    const rows = {};
+    if (stripedOn) {
+      for (const y in jpegRowHeights) rows[y] = jpegRowHeights[y];
+    } else if (dec && wireH > 0) {
+      rows[0] = wireH;
+    }
+    self.postMessage({ type: 'wireStats', gen: wireGen, chunks: wireChunks, frames: wireFrames, lastId: wireLastId, presents: presentedFrames, rows: rows });
+    wireChunks = 0; wireFrames = 0; presentedFrames = 0;
+    if (!stripedOn && dec) {
+      const fps = pace.second();
+      if (fps !== undefined) self.postMessage({ type: 'decodePace', fps: fps });
+    }
+  }, 1000);
+}
 // The codec helpers by source: a bundler renames the module bindings they
 // share, which a stringified function would carry in here unresolved.
 ${wireCodecsSource.replace(/^export /gm, '')}
@@ -2776,23 +2797,7 @@ self.onmessage = (e) => {
     wireChunks = 0; wireFrames = 0; wireLastId = -1; presentedFrames = 0;
     wirePort = m.port;
     m.port.onmessage = (ev) => onWire(ev.data);
-    if (!wireStatsTimer) {
-      wireStatsTimer = setInterval(() => {
-        if (!wireChunks && !presentedFrames) return;
-        const rows = {};
-        if (stripedOn) {
-          for (const y in jpegRowHeights) rows[y] = jpegRowHeights[y];
-        } else if (dec && wireH > 0) {
-          rows[0] = wireH;
-        }
-        self.postMessage({ type: 'wireStats', gen: wireGen, chunks: wireChunks, frames: wireFrames, lastId: wireLastId, presents: presentedFrames, rows: rows });
-        wireChunks = 0; wireFrames = 0; presentedFrames = 0;
-        if (!stripedOn && dec) {
-          const fps = pace.second();
-          if (fps !== undefined) self.postMessage({ type: 'decodePace', fps: fps });
-        }
-      }, 1000);
-    }
+    startWireStats();
     return;
   }
   if (m.type === 'tellNextFrame') { tellNextFrame = true; return; }
@@ -3221,7 +3226,10 @@ function ensureVideoWorker(): boolean {
         // full-frame rate stays a wire measure.
         if (currentEncoderMode === 'jpeg') frameCount += (m.presents || 0);
         else divertedWireFramesThisPeriod += m.frames;
-        if ((m.presents || 0) > 0) lastVideoOutputAt = performance.now();
+        if ((m.presents || 0) > 0) {
+          lastVideoOutputAt = performance.now();
+          if (codecRefusalUnanswerable) endCodecRefusal();
+        }
         if (m.lastId >= 0) { lastReceivedVideoFrameId = m.lastId; lastReceivedVideoFrameAt = performance.now(); }
         if (m.rows) window.videoStripeRows = m.rows;
         if (isSharedMode && m.chunks > 0) lastSharedVideoChunkTime = performance.now();
@@ -10947,12 +10955,15 @@ let lastKeyframeRequestTime = 0;
  * (a recreated stripe decoder, a shared viewer joining). The GOP is
  * infinite, so this is the only recovery path and shared viewers request
  * too; debounced here, harder for shared viewers, and rate-limited server-side.
+ * @param [replaced] For a decoder just rebuilt in place of the stream's last
+ *     one, which goes out at once.
  */
-function requestKeyframe(): void {
-    // A stream this browser cannot decode, whose encoder it cannot change, is not helped by one.
-    if (codecRefusalUnanswerable) return;
+function requestKeyframe(replaced = false): void {
+    // A stream this browser cannot decode, whose encoder it cannot change, is not helped by one,
+    // short of a decoder that replaced the one refusing it.
+    if (codecRefusalUnanswerable && !replaced) return;
     const now = performance.now();
-    if (now - lastKeyframeRequestTime < (isSharedMode ? 1500 : 500)) return;
+    if (!replaced && now - lastKeyframeRequestTime < (isSharedMode ? 1500 : 500)) return;
     lastKeyframeRequestTime = now;
     if (websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.send("REQUEST_KEYFRAME");
@@ -10975,8 +10986,7 @@ function restartDecodersForAcceleration(): void {
         try { videoWorker.postMessage({ type: 'closeDecoder' }); } catch (_) {}
     }
     clearAllVncStripeDecoders();
-    lastKeyframeRequestTime = 0;
-    requestKeyframe();
+    requestKeyframe(true);
 }
 
 /**
