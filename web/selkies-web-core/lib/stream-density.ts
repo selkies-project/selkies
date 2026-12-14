@@ -61,7 +61,7 @@ export const DPI_UNITY_ROWS = 1080;
 /** The stop nearest a density, clamped at both ends. */
 function snapDpi(target: number): number {
   return DPI_STOPS.reduce((prev: number, cur: number) =>
-    Math.abs(cur - target) < Math.abs(prev - target) ? cur : prev);
+    Math.abs(cur - target) < Math.abs(prev - target) ? cur : prev, DPI_STOPS[0]);
 }
 
 /**

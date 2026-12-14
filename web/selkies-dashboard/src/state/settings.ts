@@ -97,7 +97,7 @@ const deriveDpi = (manual: { w: number; h: number }): number => {
     const dpr = window.devicePixelRatio || 1;
     const target = rows > 0 ? 96 * rows / DPI_UNITY_ROWS : Math.round(dpr * 4) * 24;
     return dpiScalingOptions.reduce((prev, curr) =>
-        Math.abs(curr.value - target) < Math.abs(prev.value - target) ? curr : prev
+        Math.abs(curr.value - target) < Math.abs(prev.value - target) ? curr : prev, dpiScalingOptions[0]
     ).value;
 };
 
