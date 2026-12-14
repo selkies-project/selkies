@@ -3855,6 +3855,9 @@ export class Input {
      * the page-drawn cursor.
      * Ctrl+Shift+Click takes pointer lock, and in gaming mode a click re-arms
      * it after an Escape unlock while the click still goes to the server.
+     * A trusted primary press or release reporting Control or Shift that the
+     * session does not hold, its keydown having gone elsewhere, carries them
+     * around itself alone, as a key chord does (`_missingChordModifiers`).
      */
     _mouseButtonMovement(event: ButtonMotionEvent): void {
         const raw = event.type === 'pointerrawupdate';
@@ -3889,14 +3892,12 @@ export class Input {
         if (this._trackpadMode || sentRaw) return;
         const dpr_for_input_coords = this._inputDpr();
         const down = (event.type === 'mousedown' || event.type === 'pointerdown' ? 1 : 0);
-        const altGraph = typeof event.getModifierState === 'function' &&
-            event.getModifierState('AltGraph');
+        // An engine without the AltGraph flag reports AltGr as Ctrl+Alt.
+        const altGraph = (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) ||
+            this._keysymHeld(KeyTable.XK_ISO_Level3_Shift);
         if (down) {
             this._releaseDesyncedModifiers(event);
-            // On Windows, physical ControlLeft is deferred by 100 ms to
-            // disambiguate AltGr. A primary click arriving during that window
-            // disarms the timer and sends ControlLeft ahead of the pointer
-            // packet so the remote sees Ctrl+click in order.
+            // The press must not overtake the Control the Windows AltGr timer still holds back.
             if (this._altGrArmed && event.ctrlKey && !altGraph) {
                 this._altGrArmed = false;
                 clearTimeout(this._altGrTimeout);
@@ -3968,11 +3969,10 @@ export class Input {
         }
         // Pen pointer events drive the mask too: their preventDefault()
         // suppresses the compatibility mousedown.
-        let changedButtonMask = 0;
+        let mask = 0;
         if (event.type === 'mousedown' || event.type === 'mouseup' ||
             ((event.type === 'pointerdown' || event.type === 'pointerup') && event.button >= 0)) {
-            const mask = 1 << this._pressedButton(event, down);
-            changedButtonMask = mask;
+            mask = 1 << this._pressedButton(event, down);
             if (down) {
                 this.buttonMask |= mask;
             } else {
@@ -3995,35 +3995,19 @@ export class Input {
             this._queueCoalescedMouseMove(pen === null ? mtype : "pn", outX, outY, this.buttonMask, pen ?? undefined);
         } else {
             this._flushCoalescedMouseMove();
+            const missingMods = pen === null && mask === 1 && event.isTrusted
+                ? this._missingChordModifiers({ ctrl: event.ctrlKey && !altGraph, alt: false, meta: false, shift: event.shiftKey })
+                : [];
+            for (const m of missingMods) this.send("kd," + m);
             if (pen !== null) {
                 this._sendPointer([ "pn", outX, outY, pen ], false);
+            } else if (mtype === "m2") {
+                const moved = this._relativeToServer(outX, outY);
+                this._sendPointer([ "m2", moved[0], moved[1], this.buttonMask, 0 ], false);
             } else {
-                // If a trusted primary-button event reports Ctrl or Shift whose
-                // keydown never reached this handler, wrap only this pointer
-                // packet in momentary kd/ku pairs so modifiers cannot stick.
-                const modifiers = changedButtonMask === 1 && event.isTrusted
-                    ? this._missingChordModifiers({
-                        ctrl: event.ctrlKey && !altGraph,
-                        shift: event.shiftKey,
-                        alt: false,
-                        meta: false,
-                    })
-                    : [];
-                const [x, y] = mtype === "m2"
-                    ? this._relativeToServer(outX, outY)
-                    : [outX, outY];
-                if (modifiers.length > 0) {
-                    this._noteMomentaryChordMods(modifiers);
-                    for (const keysym of modifiers) this.send(`kd,${keysym}`);
-                }
-                try {
-                    this._sendPointer([ mtype, x, y, this.buttonMask, 0 ], false);
-                } finally {
-                    for (let i = modifiers.length - 1; i >= 0; i--) {
-                        this.send(`ku,${modifiers[i]}`);
-                    }
-                }
+                this._sendPointer([ "m", outX, outY, this.buttonMask, 0 ], false);
             }
+            for (const m of missingMods.reverse()) this.send("ku," + m);
         }
     }
 

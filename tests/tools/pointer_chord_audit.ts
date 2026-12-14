@@ -5,23 +5,20 @@
  */
 
 /**
- * Ordering of modifier keys and primary-button pointer events on Windows and
- * when modifier keydown events are lost before reaching the client (#757).
- *
- * On Windows, a physical `ControlLeft` keydown arms a 100 ms timer to
- * disambiguate `AltGr`. A fast Ctrl-click arriving before that timer expires
- * must disarm the timer and send `XK_Control_L` ahead of the pointer packet
- * rather than letting the click land without Control. When `ctrlKey` or
- * `shiftKey` is reported on a trusted primary-button transition whose keydown
- * never arrived, only that pointer packet is wrapped in momentary `kd`/`ku`
- * pairs so modifiers cannot stick after a missing keyup.
+ * What a click under Control or Shift puts on the wire when the modifier's
+ * keydown has not gone out. On Windows a physical left Control waits 100 ms
+ * for the right Alt that would make it AltGr, and a click inside that wait
+ * sends the Control first, once. A trusted primary press or release reporting
+ * Control or Shift that the session does not hold carries them around itself
+ * alone, so nothing stays held; AltGr's Control, a pen, a secondary button,
+ * and an untrusted click carry nothing.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 
 import { Input } from '../../web/selkies-web-core/lib/input.ts';
-import { type StandIn, standIn } from './stand_in.ts';
+import { type StandIn, type VirtualTimer, standIn } from './stand_in.ts';
 
 let failed = 0;
 
@@ -33,48 +30,39 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 
 const CONTROL_L = 0xffe3;
 const SHIFT_L = 0xffe1;
+const ISO_LEVEL3_SHIFT = 0xfe03;
 const CONTROL_DOWN = `kd,${CONTROL_L}`;
 const CONTROL_UP = `ku,${CONTROL_L}`;
 const SHIFT_DOWN = `kd,${SHIFT_L}`;
 const SHIFT_UP = `ku,${SHIFT_L}`;
 
 let now = 1000;
-let nextTimerId = 1;
-const timers = new Map<number, { fn: () => void; at: number }>();
-
+let timers: VirtualTimer[] = [];
+let timerSeq = 0;
 Object.defineProperty(globalThis, 'performance', { value: { now: () => now }, configurable: true });
 Object.assign(globalThis, {
     setTimeout: (fn: () => void, ms = 0): number => {
-        const id = nextTimerId++;
-        timers.set(id, { fn, at: now + ms });
+        const id = ++timerSeq;
+        timers.push({ id, at: now + ms, fn });
         return id;
     },
-    clearTimeout: (id: number): void => {
-        timers.delete(id);
-    },
+    clearTimeout: (id: number): void => { timers = timers.filter((t) => t.id !== id); },
     setInterval: () => 0,
     clearInterval: () => {},
 });
 
-/** Advances the fake clock and fires due timers in deadline order. */
+/** Runs every timer due within `ms`, in order. */
 function advance(ms: number): void {
-    const target = now + ms;
-    while (true) {
-        let nextId: number | undefined;
-        let nextAt = target + 1;
-        for (const [id, entry] of timers) {
-            if (entry.at <= target && entry.at < nextAt) {
-                nextAt = entry.at;
-                nextId = id;
-            }
-        }
-        if (nextId === undefined) break;
-        const entry = timers.get(nextId)!;
-        timers.delete(nextId);
-        now = entry.at;
-        entry.fn();
+    const end = now + ms;
+    for (;;) {
+        timers.sort((a, b) => a.at - b.at || a.id - b.id);
+        const next = timers[0];
+        if (!next || next.at > end) break;
+        timers.shift();
+        now = next.at;
+        next.fn();
     }
-    now = target;
+    now = end;
 }
 
 const element: StandIn<HTMLElement> = {
@@ -121,7 +109,7 @@ function setWindowsPlatform(): void {
 }
 
 function makeInput(): { input: Input; sent: string[] } {
-    timers.clear();
+    timers = [];
     lockedElement = null;
     setWindowsPlatform();
     const sent: string[] = [];
@@ -249,6 +237,22 @@ const same = (a: string[], b: string[]): boolean => JSON.stringify(a) === JSON.s
     );
 }
 
+// 2b. AltGr from an engine without the AltGraph flag: ISO_Level3_Shift held, a click reporting Ctrl+Alt.
+{
+    const { input, sent } = makeInput();
+    input._handleKeyDown(keyEvent('keydown', 'ControlLeft', 'Control', { ctrl: true }));
+    now += 1;
+    input._handleKeyDown(keyEvent('keydown', 'AltRight', 'Alt', { ctrl: true, alt: true }));
+    now += 10;
+    input._mouseButtonMovement(pointerEvent('mousedown', { button: 0, buttons: 1, ctrl: true, alt: true }));
+    const out = wire(sent);
+    check(
+        "AltGr's Ctrl+Alt without the AltGraph flag wraps no Control around the click",
+        same(out, [`kd,${ISO_LEVEL3_SHIFT}`, 'm,10,20,1,0']),
+        out.join(' '),
+    );
+}
+
 // 3. Synthetic event without getModifierState must not throw.
 {
     const { input, sent } = makeInput();
@@ -310,9 +314,8 @@ const same = (a: string[], b: string[]): boolean => JSON.stringify(a) === JSON.s
     input._mouseButtonMovement(pointerEvent('mousedown', { button: 0, buttons: 1, ctrl: true, shift: true, trusted: true }));
     const bothOut = wire(sent);
     check(
-        'lost Ctrl+Shift wraps and releases in reverse order and notes momentary chord mods',
-        same(bothOut, [CONTROL_DOWN, SHIFT_DOWN, 'm,10,20,1,0', SHIFT_UP, CONTROL_UP]) &&
-            input._momentaryChordMods.has(CONTROL_L) && input._momentaryChordMods.has(SHIFT_L),
+        'lost Ctrl+Shift wraps and releases in reverse order',
+        same(bothOut, [CONTROL_DOWN, SHIFT_DOWN, 'm,10,20,1,0', SHIFT_UP, CONTROL_UP]),
         bothOut.join(' '),
     );
 }
