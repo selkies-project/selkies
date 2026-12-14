@@ -28,14 +28,18 @@
 //! keeps x265's reading across encodes to the session's two pictures, and the capture's surface
 //! goes back to its pool once the encode returns.
 //!
+//! x265 4.4 with the patches takes a constant rate's new bitrate or VBV, and a constant
+//! quality's coarser rate factor, with the next frame (`x265_encoder_reconfig`), only within
+//! the level and tier the stream declares: where a move changes either it keeps the old values,
+//! reporting success ("Cannot reconfigure rate-control"), and the session re-opens the encoder
+//! once the frame after shows it. A finer rate factor, a new frame rate, and any change on an
+//! x265 without the patches or on kvazaar re-open it too, its first frame a key frame.
+//!
 //! The constant quality runs uncapped where a caller asks for a capped one
-//! (`RateSettings::capped`). x265's capped CRF (a VBV at the peak) moves its peak live only
-//! within the level and tier it derives from that peak: `x265_encoder_reconfig` keeps the old
-//! VBV, reporting success, where a move changes either (4.2: "Cannot reconfigure
-//! rate-control"), so a peak cut from the High tier's range into the Main one would cost a
-//! key frame, as a capped session at a pinned level's Main tier would cost the picture
-//! uncapped content takes past that tier's rate. kvazaar's rate control targets a rate and has
-//! no capped quality.
+//! (`RateSettings::capped`): a capped CRF (a VBV at the peak) whose peak is cut from the High
+//! tier's range into the Main one would cost a key frame, as a capped session at a pinned
+//! level's Main tier would cost the picture uncapped content takes past that tier's rate.
+//! kvazaar's rate control targets a rate and has no capped quality.
 
 use std::ffi::CString;
 
@@ -57,6 +61,9 @@ pub struct HevcEncoder {
     /// Whether the next frame is the first after an open, which the encoder codes as a key
     /// frame on its own.
     fresh: bool,
+    /// Whether the rate or quality changed since the encoder last took one, which it takes with
+    /// the next frame where the library retunes a running encoder (`Backend::retune`).
+    retune: bool,
     next_pts: u64,
     pending: Pending,
     /// The quantizer the next frame is held at whatever the rate control (`hold_quantizer`).
@@ -90,6 +97,10 @@ const HEVC_REACH_FINER: u32 = 6;
 pub fn ten_bit() -> bool {
     Backend::ten_bit()
 }
+
+/// Whether the build's software HEVC encoder takes a new rate or quality while it runs.
+#[cfg(test)]
+pub(crate) const RETUNES: bool = Backend::RETUNES;
 
 /// What a backend answered for one submitted picture, with the quantizer it was coded at.
 struct Coded {
@@ -133,6 +144,7 @@ impl HevcEncoder {
             rate,
             omit_headers: settings.omit_stripe_headers,
             fresh: true,
+            retune: false,
             next_pts: 0,
             pending: Pending::default(),
             held: None,
@@ -248,6 +260,7 @@ impl HevcEncoder {
             self.quality.current,
         )?;
         self.fresh = true;
+        self.retune = false;
         Ok(())
     }
 
@@ -263,14 +276,20 @@ impl HevcEncoder {
         }
     }
 
-    /// Re-open the encoder when a rate or frame-rate setting changed: neither library's rate
-    /// control takes a new target while it runs.
+    /// Apply a rate or frame-rate change: a new bitrate or VBV with the next frame where the
+    /// library retunes a running encoder (`Backend::RETUNES`), a new frame rate by re-opening it.
     pub fn reconfigure_rate(&mut self, settings: &CaptureSettings) -> Result<(), String> {
         let Some(rate) = self.rate.changed(settings) else {
             return Ok(());
         };
+        let live = Backend::RETUNES && rate.fps == self.rate.fps;
         self.rate = rate;
-        self.reopen()
+        if live {
+            self.retune = true;
+            Ok(())
+        } else {
+            self.reopen()
+        }
     }
 
     /// Encode one packed host frame at the quality index `crf`, as a key frame when `force_idr`.
@@ -320,16 +339,28 @@ impl HevcEncoder {
         crf: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
-        if !self.rate.cbr
-            && self
-                .quality
-                .update(Codec::H265.quantizer(crf as i32))
-                .is_some()
-        {
+        if !self.backend.settled() {
             self.reopen()?;
+        }
+        let was = self.quality.current;
+        if !self.rate.cbr
+            && let Some(q) = self.quality.update(Codec::H265.quantizer(crf as i32))
+        {
+            // A finer rate factor re-opens: the key frame it costs brings the still blocks,
+            // which the frames after it would skip, to the new quality at once.
+            if Backend::RETUNES && q > was {
+                self.retune = true;
+            } else {
+                self.reopen()?;
+            }
         }
         let held = self.held.take();
         if force_idr && !self.fresh && !Backend::KEY_ON_REQUEST {
+            self.reopen()?;
+        }
+        if std::mem::take(&mut self.retune)
+            && (self.fresh || !self.backend.retune(self.rate, self.quality.current))
+        {
             self.reopen()?;
         }
         let key = force_idr || self.fresh;
@@ -475,6 +506,10 @@ mod x265 {
         pictures: [[Vec<u64>; 3]; 2],
         aligned: [[usize; 3]; 2],
         current: usize,
+        /// The rate-control options the encoder was last handed (`rate_options`).
+        options: Vec<(&'static str, String)>,
+        /// The rate-control values before a retune the encoder has yet to code a frame after.
+        retuned_from: Option<[f64; 4]>,
     }
 
     impl Drop for Backend {
@@ -505,6 +540,13 @@ mod x265 {
         pub const HOLDS_QUANTIZER: bool = true;
         pub const REFINES: bool = true;
         pub const CONSTANT_BLOCKS: bool = true;
+        /// Whether a running encoder takes a new bitrate, VBV, or rate factor (`retune`): 4.4's
+        /// x265_encoder_reconfig hands them to the rate control with the next frame (before it,
+        /// the call reports success and the rate control keeps its old set), and the patched
+        /// one starts the rate control's accounting over at a new bitrate, where 4.4's own
+        /// holds the history to it: a step from 4 to 2 Mbit/s 20 s in held the quantizer at its
+        /// far end and the stream to 0.15-0.3 Mbit/s of picture for six seconds.
+        pub const RETUNES: bool = cfg!(x265_reconfig_abr);
         /// Quality index steps finer than the paint-over one x265 codes a refined block at
         /// (`FrameEncoder::refines`). Its ultrafast analysis settles many a still block on its merge
         /// candidate before the offset's quantizer counts, so refining takes 1080p text beside a video
@@ -587,6 +629,8 @@ mod x265 {
                 pictures: Default::default(),
                 aligned: [[0; 3]; 2],
                 current: 0,
+                options: Self::rate_options(rate, q),
+                retuned_from: None,
             };
             let (preset, tune) = (c"ultrafast", c"zerolatency");
             if unsafe {
@@ -639,7 +683,7 @@ mod x265 {
             options.push(("qp-offsets", "1".into()));
             #[cfg(x265_input_layout)]
             options.push(("copy-pic", "0".into()));
-            options.extend(Self::rate_options(rate, q));
+            options.extend(me.options.iter().cloned());
             for (name, value) in &options {
                 me.set(name, value)?;
             }
@@ -691,6 +735,47 @@ mod x265 {
                 }
             }
             Ok(me)
+        }
+
+        /// The rate-control values the encoder codes its next frame with.
+        fn rate_state(&self) -> [f64; 4] {
+            let mut p: x265_param = unsafe { std::mem::zeroed() };
+            unsafe { ((*self.api).encoder_parameters.unwrap())(self.encoder, &mut p) };
+            [
+                p.rc.bitrate.into(),
+                p.rc.vbvMaxBitrate.into(),
+                p.rc.vbvBufferSize.into(),
+                p.rc.rfConstant,
+            ]
+        }
+
+        /// Hand the running encoder `rate` at quantizer `q`, which it takes with the next frame;
+        /// `false` where it refuses them. Where they would move the stream's level or tier it
+        /// keeps the old ones and still reports success, which `settled` tells after that frame.
+        pub fn retune(&mut self, rate: RateSettings, q: u32) -> bool {
+            let options = Self::rate_options(rate, q);
+            if options == self.options {
+                return true;
+            }
+            let before = self.rate_state();
+            if options
+                .iter()
+                .any(|(name, value)| self.set(name, value).is_err())
+                || unsafe { ((*self.api).encoder_reconfig.unwrap())(self.encoder, self.params) }
+                    != 0
+            {
+                return false;
+            }
+            self.options = options;
+            self.retuned_from = Some(before);
+            true
+        }
+
+        /// Whether the encoder coded the frame after the last retune with what it was handed.
+        pub fn settled(&mut self) -> bool {
+            self.retuned_from
+                .take()
+                .is_none_or(|before| self.rate_state() != before)
         }
 
         /// The first pixel of plane `p` of picture `picture`, and the bytes from it to the
@@ -930,6 +1015,7 @@ mod kvazaar {
         pub const HOLDS_QUANTIZER: bool = false;
         pub const REFINES: bool = true;
         pub const CONSTANT_BLOCKS: bool = false;
+        pub const RETUNES: bool = false;
         /// Quality index steps finer than the paint-over one kvazaar codes a refined block at
         /// (`FrameEncoder::refines`): 1080p text beside a video went from 38.5 dB to 43.2, 45.8,
         /// and 48.0 at a constant quality at 0, 3, and 6 steps finer, where kvazaar's cleanup of
@@ -947,6 +1033,15 @@ mod kvazaar {
                     (*self.config).framerate_denom as u32,
                 )
             }
+        }
+
+        /// kvazaar's rate control takes no new target while it runs (`RETUNES`).
+        pub fn retune(&mut self, _rate: RateSettings, _q: u32) -> bool {
+            false
+        }
+
+        pub fn settled(&mut self) -> bool {
+            true
         }
 
         fn set(&self, name: &str, value: &str) -> Result<(), String> {
@@ -1378,6 +1473,114 @@ mod tests {
             }
         }
         assert!(spent > 2 * sent, "{sent} bytes sent of {spent} spent");
+    }
+
+    /// A new rate reaches a running x265 with the next frame and no key frame, the last of two
+    /// that come before a frame taking effect; one that moves the stream's level re-opens the
+    /// encoder after that frame, whose successor is a key frame at the new rate.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn a_rate_step_retunes_within_the_level_and_reopens_across_it() {
+        if !Backend::RETUNES {
+            return;
+        }
+        let (w, h) = (640usize, 480usize);
+        let mut settings = CaptureSettings {
+            width: w as i32,
+            height: h as i32,
+            target_fps: 30.0,
+            codec: Codec::H265,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 2000,
+            ..Default::default()
+        };
+        let mut enc = HevcEncoder::new(&settings, false).expect("session");
+        let mut seed = 1u32;
+        let (mut kinds, mut bytes) = (Vec::new(), Vec::new());
+        for t in 0..100usize {
+            // 640x480 at 30 fps is level 3, whose Main tier ends at 6 Mbit/s.
+            for kbps in match t {
+                30 => &[1000, 3000][..],
+                60 => &[12000][..],
+                _ => &[][..],
+            } {
+                settings.video_bitrate_kbps = *kbps;
+                enc.reconfigure_rate(&settings).expect("rate");
+            }
+            let bgra: Vec<u8> = (0..w * h * 4)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let out = enc
+                .encode_host(&bgra, w * 4, false, t as u64, 25, t == 0)
+                .expect("encode");
+            kinds.push(super::super::codec::parse_video_type(out[1]).map(|(_, k)| k));
+            bytes.push(enc.last_size().unwrap_or(0));
+        }
+        let key = Some(super::super::codec::FRAME_KEY);
+        let keys: Vec<usize> = (0..kinds.len()).filter(|&t| kinds[t] == key).collect();
+        assert_eq!(keys, [0, 61], "key frames");
+        let kbps = |r: std::ops::Range<usize>| {
+            let n = r.len() as f64;
+            bytes[r].iter().sum::<usize>() as f64 * 8.0 * 30.0 / n / 1000.0
+        };
+        let (before, retuned, reopened) = (kbps(15..30), kbps(40..60), kbps(75..100));
+        assert!(
+            (1600.0..2400.0).contains(&before)
+                && (2500.0..3500.0).contains(&retuned)
+                && reopened > 9000.0,
+            "{before:.0} / {retuned:.0} / {reopened:.0} kbps"
+        );
+    }
+
+    /// A coarser rate factor reaches a running x265 with no key frame and the frames after it
+    /// spend less; a finer one re-opens it.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn a_coarser_rate_factor_retunes_and_a_finer_one_reopens() {
+        if !Backend::RETUNES {
+            return;
+        }
+        let (w, h) = (320usize, 240usize);
+        let settings = CaptureSettings {
+            width: w as i32,
+            height: h as i32,
+            target_fps: 30.0,
+            codec: Codec::H265,
+            video_crf: 20,
+            ..Default::default()
+        };
+        let mut enc = HevcEncoder::new(&settings, false).expect("session");
+        let mut seed = 1u32;
+        let (mut keys, mut bytes) = (Vec::new(), Vec::new());
+        // A coarser factor waits out the hysteresis (`Quality::update`), a finer one applies at once.
+        for t in 0..100usize {
+            let crf = match t {
+                0..10 => 20,
+                10..90 => 40,
+                _ => 20,
+            };
+            let bgra: Vec<u8> = (0..w * h * 4)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let out = enc
+                .encode_host(&bgra, w * 4, false, t as u64, crf, t == 0)
+                .expect("encode");
+            if super::super::codec::parse_video_type(out[1]).map(|(_, k)| k)
+                == Some(super::super::codec::FRAME_KEY)
+            {
+                keys.push(t);
+            }
+            bytes.push(out.len());
+        }
+        assert_eq!(keys, [0, 90], "key frames");
+        let sum = |r: std::ops::Range<usize>| bytes[r].iter().sum::<usize>();
+        assert!(sum(80..90) * 2 < sum(1..10), "{bytes:?}");
     }
 
     /// The library is configured at the capture's rate as the fraction it names.

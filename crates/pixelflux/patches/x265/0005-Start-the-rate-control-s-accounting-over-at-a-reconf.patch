@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seungmin Kim <8457324+ehfd@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:27:57 +0900
+Subject: [PATCH 5/5] Start the rate control's accounting over at a reconfigured
+ bitrate
+
+x265_encoder_reconfig hands a new average bitrate to the rate control, but
+the state that holds a one-pass ABR encode to its bitrate was accumulated
+at the old one. The feedback weighs every bit spent so far against the
+time so far at the new bitrate, so a step from 4 to 2 Mbit/s twenty
+seconds into a 720p screen encode reads as forty seconds of debt: the
+overflow clips at twice the quantizer scale and the stream, padded to its
+rate with filler under strict CBR, carried 0.15 to 0.3 Mbit/s of picture
+for six seconds. Scaling that history by the ratio of the bitrates does
+not cure it: the rate factor then assumes the bits fall in proportion to
+the quantizer scale, which a screen's do not (a cut from 4 to 2 Mbit/s
+needed 1.5 QP, the scaled rate factor asked for 6, and the frames at the
+higher one coded as skips, 0.2-0.6 Mbit/s for a second), and it corrects
+at the pace of the whole encode; a raise likewise went straight to the
+finest quantizer the old history implied.
+
+A new bitrate now starts the ABR accounting over, as the reset after blank
+frames does (checkAndResetABR): counts, totals, rate factor and frame
+predictors start afresh at the new bitrate on the next frame, the VBV and
+its fill carry on. Two-pass encodes, CRF and CQP are untouched.
+X265_RECONFIG_RESTARTS_ABR says the library does.
+---
+ source/encoder/ratecontrol.cpp | 10 +++++++++-
+ source/x265.h                  |  6 +++++-
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/source/encoder/ratecontrol.cpp b/source/encoder/ratecontrol.cpp
+index 4e1c1b2..2235058 100644
+--- a/source/encoder/ratecontrol.cpp
++++ b/source/encoder/ratecontrol.cpp
+@@ -1109,7 +1109,15 @@ void RateControl::reconfigureRC()
+             m_qpConstant[P_SLICE] = m_qpConstant[I_SLICE] = m_qpConstant[B_SLICE] = m_qp;
+         }
+     }
+-    m_bitrate = (double)m_param->rc.bitrate * 1000;
++    double bitrate = (double)m_param->rc.bitrate * 1000;
++    /* A one-pass ABR encode's feedback and rate factor sum its history at the bitrate it was
++     * spent at: a new bitrate starts them over at it, as the reset after blank frames does
++     * (checkAndResetABR). The VBV and its fill carry on. */
++    bool restart = m_param->rc.rateControlMode == X265_RC_ABR && !m_2pass && m_framesDone > 0 &&
++                   m_curSlice && bitrate != m_bitrate;
++    m_bitrate = bitrate;
++    if (restart)
++        init(*m_curSlice->m_sps);
+ }
+ 
+ void RateControl::initHRD(SPS& sps)
+diff --git a/source/x265.h b/source/x265.h
+index 09cd6de..7dd46dd 100644
+--- a/source/x265.h
++++ b/source/x265.h
+@@ -2702,7 +2702,11 @@ void x265_configure_vbv_end(x265_encoder* enc, x265_picture* picture, double tot
+  *      other presets, many of the speed shortcuts used in ultrafast cannot be
+  *      switched out of; using reconfig to switch between ultrafast and other
+  *      presets is not recommended without a more fine-grained breakdown of
+- *      parameters to take this into account. */
++ *      parameters to take this into account.
++ *
++ *      a new average bitrate of a one-pass ABR encode starts its rate control's
++ *      accounting over at it: X265_RECONFIG_RESTARTS_ABR says so. */
++#define X265_RECONFIG_RESTARTS_ABR 1
+ int x265_encoder_reconfig(x265_encoder *, x265_param *);
+ 
+ /* x265_encoder_reconfig_zone:
+-- 
+2.53.0
+

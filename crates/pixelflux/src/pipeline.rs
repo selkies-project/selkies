@@ -2144,8 +2144,8 @@ impl X11Pipeline {
 
     /// Apply a runtime rate-control / framerate change: the CBR target bitrate + VBV (kbps /
     /// kb; ignored unless CBR is active) and the target fps. NVENC and libvpx reconfigure their
-    /// live session; SVT-AV1 takes a new bitrate live where the library can and re-opens
-    /// otherwise, as x265 and kvazaar always do; a VA-API session takes a constant-rate target
+    /// live session; SVT-AV1 and x265 take a new bitrate live where the library can and re-open
+    /// otherwise, as kvazaar always does; a VA-API session takes a constant-rate target
     /// with the next picture and starts a new sequence for any other change; the CPU path
     /// picks the new values up on the next `process()` (encode_cpu reads the updated settings
     /// and reconfigures its encoder).

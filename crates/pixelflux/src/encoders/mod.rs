@@ -1616,7 +1616,7 @@ impl FrameEncoder {
     }
 
     /// Whether a change of the session's constant quality re-opens it, so the frame it applies
-    /// to is a key frame: x265 and kvazaar take no new quality while they run, and SVT-AV1 none
+    /// to is a key frame: x265 takes no finer quality while it runs, kvazaar none, and SVT-AV1 none
     /// until a capped session's peak binds (`SvtAv1Encoder::reopens_on_quality`). The cleanup of a
     /// constant-quality session counts such a refresh as its key frame.
     pub fn reopens_on_quality(&self) -> bool {
@@ -2411,12 +2411,14 @@ mod software_tests {
             .unwrap_or_else(|e| panic!("decode: {e:?}"))
     }
 
-    /// Whether the session takes a new bitrate without a key frame: libvpx, and SVT-AV1 where the
-    /// release takes one with a picture. A new quantizer reaches libvpx alone live.
+    /// Whether the session takes a new bitrate without a key frame: libvpx, SVT-AV1 where the
+    /// release takes one with a picture, and x265 where it retunes a running encoder. A finer
+    /// quantizer reaches libvpx alone live.
     fn takes_a_live_rate(enc: &FrameEncoder) -> bool {
         match enc.backend_name() {
             "libvpx" => true,
             "svt-av1" => codec_sys::svtav1::HAS_EVENTS,
+            "x265" => hevc::RETUNES,
             _ => false,
         }
     }
