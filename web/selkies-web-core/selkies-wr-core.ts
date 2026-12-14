@@ -101,7 +101,7 @@ import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
@@ -3272,7 +3272,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				location.reload();
 			};
 			webrtc = new WebRTCClient(signaling, videoElement, 1);
-			webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
+			// WebKit's Linux ports ask for no still tiles: rendering in software, their video under the tiles showed changes late.
+			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
 			webrtc.ondatachannelclose = (): void => stillOverlay.reset();
 			pageVisibilityWanted = false;
 			activeWebrtcClient = webrtc;
