@@ -8308,7 +8308,7 @@ class WorkerWebSocket {
     }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
-    // WebKit's Linux ports ask for no still tiles: rendering in software, their video under the tiles showed changes late.
+    // WebKit's Linux ports ask for no still tiles: rendering in software, their video could stop presenting once tiles arrived.
     if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) {
       try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
     }
