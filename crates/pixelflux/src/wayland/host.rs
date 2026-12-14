@@ -3132,7 +3132,7 @@ fn control_loop(
                         drain_pipe(wake_rd.as_raw_fd());
                     }
                     if wl {
-                        let _ = guard.read();
+                        guard.read().ok();
                     } else {
                         drop(guard);
                     }
@@ -3326,7 +3326,7 @@ fn pump_ctrl(conn: &Connection, queue: &mut EventQueue<CtrlState>, state: &mut C
     ) {
         Ok(readable) => {
             if readable {
-                let _ = guard.read();
+                guard.read().ok();
             } else {
                 drop(guard);
             }
@@ -3515,7 +3515,7 @@ fn pump_until(
             return Ok(Pump::Control);
         }
         if wl {
-            let _ = guard.read();
+            guard.read().ok();
         } else {
             drop(guard);
             if deadline.is_some_and(|d| Instant::now() >= d) {

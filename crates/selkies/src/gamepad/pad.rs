@@ -268,7 +268,7 @@ impl Pad {
             st.evdev_clients.clear();
         }
         for path in [&self.js_path, &self.evdev_path] {
-            let _ = std::fs::remove_file(path);
+            let _ = tokio::fs::remove_file(path).await;
         }
         if !self.plug_in(&me).await {
             error!(target: "gamepad", "Gamepad {}: could not bind its nodes again after a replug.", self.js_path.display());
@@ -334,12 +334,12 @@ impl Pad {
     async fn bind(&self, path: &Path) -> Option<UnixListener> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
-            && let Err(e) = std::fs::create_dir_all(dir)
+            && let Err(e) = tokio::fs::create_dir_all(dir).await
         {
             error!(target: "gamepad", "Failed to create directory {} for socket: {e}", dir.display());
             return None;
         }
-        match std::fs::symlink_metadata(path) {
+        match tokio::fs::symlink_metadata(path).await {
             Ok(meta) => {
                 let owner = meta.uid();
                 let me = unsafe { libc::geteuid() };
@@ -349,7 +349,7 @@ impl Pad {
                          point js_socket_path at a directory of this user's own.", path.display());
                     return None;
                 }
-                if let Err(e) = std::fs::remove_file(path) {
+                if let Err(e) = tokio::fs::remove_file(path).await {
                     error!(target: "gamepad", "Could not remove the stale socket at {}: {e}", path.display());
                     return None;
                 }
@@ -815,7 +815,7 @@ impl Pad {
             reason = "the slot's sockets in the gamepad socket directory, named for its index"
         )]
         for path in [&self.js_path, &self.evdev_path] {
-            match std::fs::remove_file(path) {
+            match tokio::fs::remove_file(path).await {
                 Ok(()) => debug!(target: "gamepad", "Removed socket file: {}", path.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {

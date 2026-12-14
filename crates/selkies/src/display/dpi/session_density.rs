@@ -600,7 +600,7 @@ async fn the_ladder_reaches_in_its_process() {
         served.contains("Xft/DPI 147456"),
         "and the xsettingsd file: {served}"
     );
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         here.try_wait().expect("readable").and_then(|s| s.signal()),

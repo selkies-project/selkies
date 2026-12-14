@@ -245,7 +245,7 @@ impl GamepadSlots {
             clippy::disallowed_methods,
             reason = "the socket directory js_socket_path names, else the runtime directory"
         )]
-        if let Err(e) = std::fs::create_dir_all(&self.socket_dir) {
+        if let Err(e) = tokio::fs::create_dir_all(&self.socket_dir).await {
             error!(target: "gamepad", "Failed to create directory {} for gamepad sockets: {e}", self.socket_dir.display());
             return;
         }

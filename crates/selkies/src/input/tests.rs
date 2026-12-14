@@ -2412,9 +2412,10 @@ async fn real_x_server_round_trip() {
     h.release_conn(1);
 
     // A layout with a second group: the group is locked around the key and put back.
-    let set = std::process::Command::new("setxkbmap")
+    let set = tokio::process::Command::new("setxkbmap")
         .args(["us,ru"])
         .status()
+        .await
         .unwrap();
     assert!(set.success());
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2455,9 +2456,10 @@ async fn real_x_server_round_trip() {
         .await
         .unwrap();
     assert_eq!(locked, 0, "the lock goes back once its linger ends");
-    let set = std::process::Command::new("setxkbmap")
+    let set = tokio::process::Command::new("setxkbmap")
         .args(["us"])
         .status()
+        .await
         .unwrap();
     assert!(set.success());
 
