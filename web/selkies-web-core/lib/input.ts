@@ -3057,15 +3057,15 @@ export class Input {
         }
         if (this.isComposing || event.isComposing || event.keyCode === 229) {
             const armedCtrl = this._altGrArmed;
-            const optionDeadChord = event.key === 'Dead' &&
-                this._macOptionAsAltActive(event) && _altPositionHeld(event);
-            // A dead key composes with the key after it: macOS Option+E is
-            // the acute accent's, never Alt+E, unless mac_option_as_alt is on.
-            if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl || optionDeadChord) &&
-                (event.key !== 'Dead' || optionDeadChord) && !this._composesText(event)) {
+            // A dead key composes with the key after it: macOS Option+E is the
+            // acute accent's, never Alt+E, unless mac_option_as_alt is on, which
+            // makes every Option chord Alt+key, whatever the layout composes.
+            const optionChord = this._macOptionAsAltActive(event) && _altPositionHeld(event);
+            if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl || optionChord) &&
+                (event.key !== 'Dead' || optionChord) && !this._composesText(event)) {
                 const chordKeysym = KeyboardUtil.getKeysymFromCode(event.code);
                 if (chordKeysym) {
-                    if ((this.isComposing || event.isComposing) && !optionDeadChord) {
+                    if ((this.isComposing || event.isComposing) && !optionChord) {
                         this._pendingChord = {
                             keysym: chordKeysym,
                             ctrl: event.ctrlKey || armedCtrl, alt: event.altKey,
@@ -3073,7 +3073,7 @@ export class Input {
                             at: performance.now(),
                         };
                     } else {
-                        if (optionDeadChord) {
+                        if (optionChord) {
                             if (this.isComposing) {
                                 // WebKit starts the dead-key composition and streams its
                                 // accent before keydown arrives: erase it and suppress the
@@ -3090,7 +3090,7 @@ export class Input {
                         }
                         const missingMods = this._missingChordModifiers({
                             ctrl: event.ctrlKey || armedCtrl,
-                            alt: event.altKey || optionDeadChord,
+                            alt: event.altKey || optionChord,
                             meta: event.metaKey && !this._commandIsControl(),
                             shift: event.shiftKey,
                         });
@@ -3109,8 +3109,10 @@ export class Input {
         let keysym = KeyboardUtil.getKeysym(event);
 
         // Gecko reports a macOS Option dead key outside the IME guard (keyCode 0,
-        // isComposing false) with key === 'Dead', which yields a null keysym.
-        if (keysym === null && event.key === 'Dead' &&
+        // isComposing false) with key === 'Dead', and an Option key a layout gives
+        // no character (Unicode Hex Input's non-hex keys) has none either: both
+        // yield a null keysym, which mac_option_as_alt reads by position.
+        if (keysym === null &&
             this._macOptionAsAltActive(event) && _altPositionHeld(event)) {
             keysym = KeyboardUtil.getKeysymFromCode(event.code);
             this._suppressDeadCompositionArmedAt = performance.now();
@@ -3406,8 +3408,8 @@ export class Input {
         this.compositionString = "";
         this._lastTextInputCommit = null;
         this._pendingChord = null;
-        if (this._suppressDeadCompositionArmedAt > 0 &&
-            (performance.now() - this._suppressDeadCompositionArmedAt) < 150) {
+        if (this._optionHeldAsAlt() || (this._suppressDeadCompositionArmedAt > 0 &&
+            (performance.now() - this._suppressDeadCompositionArmedAt) < 150)) {
             this._suppressDeadComposition = true;
             this._suppressDeadCompositionArmedAt = 0;
         } else {
@@ -3692,6 +3694,17 @@ export class Input {
             return false;
         }
         return _altPositionHeld(event) && this._altShiftsLevel(event);
+    }
+
+    /**
+     * Whether an Option key is down as Alt under `mac_option_as_alt`: then no
+     * composition is the user's text, including one macOS chains after the
+     * dead accent it commits when another Option key follows.
+     * @returns
+     */
+    _optionHeldAsAlt(): boolean {
+        return (browser.isMac() || browser.isIOS()) && Input.macOptionAsAlt &&
+            ('AltLeft' in this._keyDownList || 'AltRight' in this._keyDownList);
     }
 
     /** Whether the current physical keyboard event runs with macOS Option mapped to Alt. */

@@ -37,7 +37,6 @@ const ALT_R = 0xffea;
 const SUPER_L = 0xffeb;
 const CONTROL_L = 0xffe3;
 const MODE_SWITCH = 0xff7e;
-const BACKSPACE = 0xff08;
 const KEY_E = 'e'.codePointAt(0)!;
 const KEY_F = 'f'.codePointAt(0)!;
 const KEY_L = 'l'.codePointAt(0)!;
@@ -277,13 +276,61 @@ function makeInput(platform: string, on: boolean, userAgent?: string): { input: 
     input._compositionEnd(compEvent('compositionend', '´'));
     now += 10;
     input._handleKeyUp(keyEvent('keyup', { key: 'Meta', code: 'AltLeft', location: 1 }));
-    const acute = '´'.codePointAt(0)!;
-    check('WebKit macOS Option+E erases pre-keydown accent and sends Alt_L + e',
+    check('WebKit macOS Option+E streams no pre-keydown accent and sends Alt_L + e',
+        JSON.stringify(sent) === JSON.stringify([`kd,${ALT_L}`, `kd,${KEY_E}`, `ku,${KEY_E}`, `ku,${ALT_L}`]),
+        JSON.stringify(sent));
+}
+
+// 8b. Blink, quick repeats: the next Option key arrives inside the open dead-key composition, which macOS commits and
+// chains a new one after; neither the committed accent nor the chained one reaches the session, nor does Option+O's o
+// slash typed into the open composition.
+{
+    const { input, sent } = makeInput('MacIntel', true);
+    now += 10;
+    input._handleKeyDown(keyEvent('keydown', { key: 'Alt', code: 'AltLeft', location: 1, alt: true }));
+    now += 10;
+    input._handleKeyDown(keyEvent('keydown', { key: 'Dead', code: 'KeyE', keyCode: 229, alt: true }));
+    input._compositionStart(compEvent('compositionstart', ''));
+    input._compositionUpdate(compEvent('compositionupdate', '´'));
+    input._handleKeyUp(keyEvent('keyup', { key: 'Dead', code: 'KeyE', keyCode: 229, alt: true }));
+    now += 400;
+    input._handleKeyDown(keyEvent('keydown', { key: 'Dead', code: 'KeyE', keyCode: 229, alt: true, composing: true }));
+    input._compositionEnd(compEvent('compositionend', '´'));
+    input._handleTextInput(textEvent('´'));
+    now += 400;
+    input._compositionStart(compEvent('compositionstart', ''));
+    input._compositionUpdate(compEvent('compositionupdate', '´'));
+    input._handleKeyUp(keyEvent('keyup', { key: 'Dead', code: 'KeyE', keyCode: 229, alt: true }));
+    now += 400;
+    input._handleKeyDown(keyEvent('keydown', { key: 'ø', code: 'KeyO', keyCode: 229, alt: true, composing: true }));
+    input._compositionEnd(compEvent('compositionend', '´ø'));
+    input._handleTextInput(textEvent('´ø'));
+    now += 10;
+    input._handleKeyUp(keyEvent('keyup', { key: 'Alt', code: 'AltLeft', location: 1 }));
+    const KEY_O = 'o'.codePointAt(0)!;
+    check('quick Option+E, Option+E, Option+O send three Alt chords and no accent or o slash',
         JSON.stringify(sent) === JSON.stringify([
-            `kd,${ALT_L}`, `kd,${acute}`, `ku,${acute}`, `kd,${BACKSPACE}`, `ku,${BACKSPACE}`,
-            `kd,${KEY_E}`, `ku,${KEY_E}`, `ku,${ALT_L}`,
+            `kd,${ALT_L}`, `kd,${KEY_E}`, `ku,${KEY_E}`, `kd,${KEY_E}`, `ku,${KEY_E}`, `kd,${KEY_O}`, `ku,${KEY_O}`,
+            `ku,${ALT_L}`,
         ]),
         JSON.stringify(sent));
+}
+
+// 8c. Unicode Hex Input gives Option+G no character: Blink reports it as an IME key or as an unidentified one, and
+// either is Alt+g by position.
+for (const keyCode of [229, 0]) {
+    const { input, sent } = makeInput('MacIntel', true);
+    now += 10;
+    input._handleKeyDown(keyEvent('keydown', { key: 'Alt', code: 'AltLeft', location: 1, alt: true }));
+    now += 10;
+    input._handleKeyDown(keyEvent('keydown', { key: 'Unidentified', code: 'KeyG', keyCode, alt: true }));
+    now += 10;
+    input._handleKeyUp(keyEvent('keyup', { key: 'Unidentified', code: 'KeyG', keyCode, alt: true }));
+    input._handleKeyUp(keyEvent('keyup', { key: 'Alt', code: 'AltLeft', location: 1 }));
+    const KEY_G = 'g'.codePointAt(0)!;
+    const want = [`kd,${ALT_L}`, `kd,${KEY_G}`, `ku,${KEY_G}`, `ku,${ALT_L}`];
+    check(`Unicode Hex Input Option+G with no character (keyCode ${keyCode}) sends Alt_L + g`,
+        JSON.stringify(sent) === JSON.stringify(want), JSON.stringify(sent));
 }
 
 // 9. Gecko macOS Option dead key (keyCode 0, not composing): sends Alt_L + e.
