@@ -169,7 +169,10 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
     const background = wayland ? WL_FILL : 0;
     // Firefox answers an H.264 m-line only from the profile carrying the OpenH264 plugin.
     const persistent = engine === 'firefox' && mode === 'webrtc';
-    const browser: Browser | null = persistent ? null : await launchBrowser(engine);
+    // A Firefox screenshot snapshots the worker's OffscreenCanvas from the page thread, and on the
+    // shared buffer provider page and worker can stall until the 10 s snapshot timeout.
+    const browser: Browser | null = persistent ? null
+        : await launchBrowser(engine, { 'gfx.offscreencanvas.shared-provider': false });
     const held: Held[] = [];
     let ctx: BrowserContext | null = null;
     const viewport = { width: FRAME.width / dpr, height: FRAME.height / dpr };

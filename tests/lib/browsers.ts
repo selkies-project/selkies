@@ -77,10 +77,11 @@ export function webkitGlSinkReady(): boolean {
  * `<video>` carries the audio, so Firefox is given the autoplay allowance
  * Chromium gets through its switches.
  * @param engine The engine.
+ * @param firefoxPrefs Preferences Firefox is given besides those.
  * @returns The browser.
  * @throws {Error} For WebKit where GStreamer lacks its sink's plugin.
  */
-export function launchBrowser(engine: Engine = 'chromium'): Promise<Browser> {
+export function launchBrowser(engine: Engine = 'chromium', firefoxPrefs: Record<string, string | number | boolean> = {}): Promise<Browser> {
     if (engine === 'firefox') {
         const executablePath = process.env.E2E_FIREFOX || undefined;
         return firefox.launch({
@@ -90,6 +91,7 @@ export function launchBrowser(engine: Engine = 'chromium'): Promise<Browser> {
                 'media.autoplay.default': 0,
                 'media.autoplay.blocking_policy': 0,
                 'media.autoplay.block-webaudio': false,
+                ...firefoxPrefs,
             },
             ...(executablePath ? { executablePath, channel: 'moz-firefox' } : {}),
         });
