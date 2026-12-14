@@ -354,11 +354,28 @@ impl FileRoot {
             }
             candidate.starts_with(&prefix)
         }
-        // The same containment by components, the spelling the standard library serves off
-        // Linux, where an `OsStr` has no bytes to compare.
+        // Off Linux the candidates arrive as `final_path` spellings (verbatim
+        // `\\?\C:\...`) while the root is the configured path: compare both normalized
+        // -- verbatim prefixes stripped, separators unified, case folded -- at a
+        // separator boundary, so a sibling extending the root's name is not inside it.
         #[cfg(not(target_os = "linux"))]
         {
-            resolved.starts_with(&self.base)
+            fn normalized(path: &Path) -> String {
+                let mut text = path.to_string_lossy().replace('\\', "/").to_lowercase();
+                for prefix in ["//?/", "//./", "/??/"] {
+                    if let Some(rest) = text.strip_prefix(prefix) {
+                        text = rest.to_string();
+                        break;
+                    }
+                }
+                if let Some(rest) = text.strip_prefix("unc/") {
+                    text = format!("//{rest}");
+                }
+                text.trim_end_matches('/').to_string()
+            }
+            let base = normalized(&self.base);
+            let candidate = normalized(resolved);
+            candidate == base || candidate.starts_with(&format!("{base}/"))
         }
     }
 
@@ -1164,6 +1181,26 @@ mod tests {
             root.open_dir_fd(&parts(p), false),
             Err(WalkError::Escape(_))
         )
+    }
+
+    /// Off Linux, `within` compares a verbatim final path against the configured root by
+    /// normalized spelling: a child is inside, a sibling extending the root's name is
+    /// not, and drive-letter case does not change either answer.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn within_matches_final_paths_against_the_configured_root() {
+        let root = FileRoot::new(PathBuf::from(r"C:\selkies\files"));
+        assert!(root.within(Path::new(r"\\?\C:\selkies\files")));
+        assert!(root.within(Path::new(r"\\?\C:\selkies\files\sub\doc.pdf")));
+        assert!(
+            root.within(Path::new(r"c:\SELKIES\FILES\sub\doc.pdf")),
+            "case does not change containment"
+        );
+        assert!(
+            !root.within(Path::new(r"\\?\C:\selkies\files-extra\doc.pdf")),
+            "a sibling extending the root's name is outside"
+        );
+        assert!(!root.within(Path::new(r"\\?\D:\selkies\files\doc.pdf")));
     }
 
     #[test]

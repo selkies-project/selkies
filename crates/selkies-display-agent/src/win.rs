@@ -331,7 +331,10 @@ pub fn use_virtual(state_path: &Path) -> Result<String, String> {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("state directory could not be created: {err}"))?;
         }
-        std::fs::write(state_path, Snapshot { outputs }.serialize())
+        let text = Snapshot { outputs }
+            .serialize()
+            .map_err(|err| format!("snapshot could not be serialized: {err}"))?;
+        std::fs::write(state_path, text)
             .map_err(|err| format!("snapshot could not be written: {err}"))?;
     }
     promote(&virtual_output.name)?;

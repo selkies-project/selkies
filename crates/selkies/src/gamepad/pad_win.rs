@@ -452,12 +452,14 @@ mod tests {
         );
         // The bus reports the still pad on its way up, so the loud report is the one
         // among those relayed whose motors are actually driven.
-        let relayed = seen.lock().unwrap();
-        let (strong, weak, ms) = relayed
-            .iter()
-            .copied()
-            .find(|(s, _, _)| *s > 0.8)
-            .expect("the loud report is relayed");
+        let (strong, weak, ms) = {
+            let relayed = seen.lock().unwrap();
+            relayed
+                .iter()
+                .copied()
+                .find(|(s, _, _)| *s > 0.8)
+                .expect("the loud report is relayed")
+        };
         assert!(weak > 0.3, "both motors relayed: {strong}, {weak}");
         assert_eq!(ms, RUMBLE_DURATION_MS);
         pad.close().await;

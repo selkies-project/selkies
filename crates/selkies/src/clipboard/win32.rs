@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -141,7 +141,8 @@ fn get(format: u32) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Put bytes on the clipboard under `format`. The clipboard owns the allocation after this call.
+/// Put bytes on the clipboard under `format`. The clipboard owns the allocation only after
+/// `SetClipboardData` succeeds; every failure path frees it here.
 fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
         return Ok(());
@@ -150,6 +151,9 @@ fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("GlobalAlloc: {e:?}"))?;
     let ptr = unsafe { GlobalLock(mem) };
     if ptr.is_null() {
+        unsafe {
+            let _ = GlobalFree(Some(mem));
+        };
         return Err("GlobalLock failed".to_string());
     }
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len()) };
@@ -157,9 +161,15 @@ fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
         let _ = GlobalUnlock(mem);
     };
     let handle = HANDLE(mem.0);
-    unsafe { SetClipboardData(format, Some(handle)) }
-        .map(|_| ())
-        .map_err(|e| format!("SetClipboardData: {e:?}"))
+    match unsafe { SetClipboardData(format, Some(handle)) } {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            unsafe {
+                let _ = GlobalFree(Some(mem));
+            };
+            Err(format!("SetClipboardData: {e:?}"))
+        }
+    }
 }
 
 /// UTF-16LE text to a `Payload`, dropping the terminating NUL.
@@ -180,17 +190,21 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     let le = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?))
     };
-    let width = le(4)? as usize;
+    let width = le(4)?;
     let raw_height = le(8)? as i32;
     let bpp = u16::from_le_bytes(dib.get(14..16)?.try_into().ok()?) as usize;
     let compression = le(16)?;
     if width == 0 || width > 16384 || bpp != 32 || compression != 0 {
         return None;
     }
-    let height = raw_height.unsigned_abs() as usize;
-    if height == 0 || width * height > MAX_IMAGE {
+    let height = raw_height.unsigned_abs();
+    // Compared in `u64` so a hostile height cannot overflow `usize` (32-bit) past the cap.
+    if height == 0
+        || u64::from(width) * u64::from(height) > u64::try_from(MAX_IMAGE).unwrap_or(u64::MAX)
+    {
         return None;
     }
+    let (width, height) = (width as usize, height as usize);
     let stride = ((width * bpp).div_ceil(32)) * 4;
     let pixels = dib.get(40..)?.get(..stride.checked_mul(height)?)?;
     let mut rgba = Vec::with_capacity(width * height * 4);
@@ -217,10 +231,15 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 /// PNG bytes to a bottom-up 32-bit BGRA DIB with a `BITMAPINFOHEADER`.
 fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     let decoded = image::load_from_memory(png).ok()?.to_rgba8();
-    let (width, height) = (decoded.width() as usize, decoded.height() as usize);
-    if width == 0 || height == 0 || width * height > MAX_IMAGE {
+    let (width, height) = (decoded.width(), decoded.height());
+    // Compared in `u64` so the product cannot overflow `usize` (32-bit) past the cap.
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > u64::try_from(MAX_IMAGE).unwrap_or(u64::MAX)
+    {
         return None;
     }
+    let (width, height) = (width as usize, height as usize);
     let stride = width * 4;
     let mut dib = Vec::with_capacity(40 + stride * height);
     let header: [u8; 20] = [

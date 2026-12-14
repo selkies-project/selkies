@@ -85,10 +85,19 @@ impl Snapshot {
             .map(|o| o.name.as_str())
     }
 
-    /// The snapshot as state-file text: one `output|...` line per output.
-    pub fn serialize(&self) -> String {
+    /// The snapshot as state-file text: one `output|...` line per output. Fails, and
+    /// writes nothing the caller could mistake for a layout, where a name or hardware
+    /// id holds a framing character (`|`, a newline, or NUL) the format cannot carry.
+    pub fn serialize(&self) -> Result<String, String> {
         let mut text = String::from("selkies-display-agent-state v1\n");
         for o in &self.outputs {
+            for field in [o.name.as_str(), o.hardware_id.as_str()] {
+                if field.bytes().any(|b| matches!(b, b'|' | b'\n' | b'\r' | 0)) {
+                    return Err(format!(
+                        "snapshot field holds a framing character: {field:?}"
+                    ));
+                }
+            }
             text.push_str(&format!(
                 "output|{}|{}|{}|{}|{}|{}|{}|{}\n",
                 o.name,
@@ -101,15 +110,20 @@ impl Snapshot {
                 u8::from(o.primary)
             ));
         }
-        text
+        Ok(text)
     }
 
-    /// Parse state-file text from [`Snapshot::serialize`].
+    /// Parse state-file text from [`Snapshot::serialize`]. The header line and `output`
+    /// lines are the whole format: any other line is refused rather than skipped, so a
+    /// truncated or hand-edited state file cannot restore a layout it only partly saved.
     pub fn parse(text: &str) -> Result<Snapshot, String> {
         let mut outputs = Vec::new();
         for line in text.lines() {
-            let Some(rest) = line.strip_prefix("output|") else {
+            if line == "selkies-display-agent-state v1" {
                 continue;
+            }
+            let Some(rest) = line.strip_prefix("output|") else {
+                return Err(format!("malformed snapshot line: {line}"));
             };
             let fields: Vec<&str> = rest.split('|').collect();
             if fields.len() != 8 {
@@ -189,9 +203,22 @@ mod tests {
                 rec("\\\\.\\DISPLAY12", "Root\\MttVDD", false),
             ],
         };
-        let parsed = Snapshot::parse(&snapshot.serialize()).expect("the snapshot parses");
+        let text = snapshot.serialize().expect("the snapshot serializes");
+        let parsed = Snapshot::parse(&text).expect("the snapshot parses");
         assert_eq!(parsed, snapshot);
         assert_eq!(parsed.primary_name(), Some("\\\\.\\DISPLAY1"));
+    }
+
+    /// A field holding a framing character is refused at write time instead of corrupting
+    /// the saved layout, and the reader refuses lines it does not know.
+    #[test]
+    fn a_snapshot_field_with_a_framing_character_is_refused() {
+        let bad = Snapshot {
+            outputs: vec![rec("\\\\.\\DISPLAY|1", "Root\\MttVDD", true)],
+        };
+        assert!(bad.serialize().is_err());
+        assert!(Snapshot::parse("selkies-display-agent-state v1\nbogus line\n").is_err());
+        assert!(Snapshot::parse("output|\\\\.\\DISPLAY1|x\n").is_err());
     }
 
     /// The virtual output is found among physical ones, and none is found without one.
