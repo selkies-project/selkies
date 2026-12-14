@@ -259,7 +259,7 @@ static bool fake_udev_search_dir(const char *dir) {
     }
     bool found = false;
     struct dirent *entry;
-    while (!found && (entry = readdir(d)) != NULL) {
+    while ((entry = readdir(d)) != NULL) {
         if (strncmp(entry->d_name, "libudev.so.1", strlen("libudev.so.1")) != 0 || strstr(entry->d_name, "fake")) {
             continue;
         }
@@ -269,6 +269,9 @@ static bool fake_udev_search_dir(const char *dir) {
             continue;
         }
         found = fake_udev_try_real(path);
+        if (found) {
+            break;
+        }
     }
     closedir(d);
     return found;
@@ -1367,7 +1370,10 @@ static struct udev_device *parent_cache_put(struct udev_device *dev, const char 
         return NULL;
     }
     struct parent_cache *entry = (struct parent_cache *)calloc(1, sizeof(*entry));
-    if (!entry || !(entry->key = strdup(key))) {
+    if (entry) {
+        entry->key = strdup(key);
+    }
+    if (!entry || !entry->key) {
         free(entry);
         return parent; // uncached: the reference leaks rather than the lookup failing
     }
