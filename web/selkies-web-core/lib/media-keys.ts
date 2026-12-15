@@ -26,8 +26,12 @@
  *
  * WebKit sets the place in the track a page shows to the element's own whenever
  * that jumps, so at each turn of the loop the system's controls would go back to
- * 0:00. There the anchor plays the tone as a stream without an end (`endlessTone`),
- * for which WebKit gives the keys as for a file.
+ * 0:00. There the anchor plays a stream without an end (`endlessStream`), for which
+ * WebKit gives the keys as for a file, silent or not. The AudioContext it comes from
+ * never runs: one that does is the page's current media to WebKit, which has no
+ * seeking in it, and takes the seek bar from the system's controls. That is for
+ * Apple's WebKit: the one on Linux does not start a stream until sound comes out of
+ * it, and is given the file.
  *
  * Without a player to control, or with the setting off, the page is to be no
  * media player at all. Stopping the anchor is not enough: Firefox keeps a page
@@ -114,45 +118,31 @@ export function anchorTone(): Blob {
   return new Blob([view.buffer], { type: 'audio/wav' });
 }
 
-/** The sound of an anchor. */
-interface Tone {
-  /** Has it sound, where the browser held it back before the user acted on the page. */
-  wake(): void;
-  /** Frees it. */
-  end(): void;
-}
-
 /**
  * Gives the anchor the tone as a file it loops.
  * @param anchor The anchor.
- * @returns The sound.
+ * @returns Frees the file.
  */
-function loopedTone(anchor: HTMLAudioElement): Tone {
+function loopedTone(anchor: HTMLAudioElement): () => void {
   const url = URL.createObjectURL(anchorTone());
   anchor.src = url;
   anchor.loop = true;
-  return { wake: () => { /* a file plays as its element does */ }, end: () => { URL.revokeObjectURL(url); } };
+  return () => { URL.revokeObjectURL(url); };
 }
 
 /**
- * Gives the anchor the tone as a stream, whose place never jumps.
+ * Gives the anchor a silent stream, whose place never jumps.
  * @param anchor The anchor.
  * @param view The anchor's window.
- * @returns The sound.
+ * @returns Frees the stream.
  */
-function endlessTone(anchor: HTMLAudioElement, view: Window & typeof globalThis): Tone {
+function endlessStream(anchor: HTMLAudioElement, view: Window & typeof globalThis): () => void {
   const context = new view.AudioContext();
-  const tone = context.createOscillator();
-  const level = context.createGain();
-  const out = context.createMediaStreamDestination();
-  tone.frequency.value = TONE_HZ;
-  level.gain.value = TONE_PEAK / 32768;
-  tone.connect(level);
-  level.connect(out);
-  tone.start();
-  anchor.srcObject = out.stream;
-  const ignore = (): void => { /* refused before a gesture, or closed meanwhile */ };
-  return { wake: () => { context.resume().catch(ignore); }, end: () => { context.close().catch(ignore); } };
+  const ignore = (): void => { /* closed meanwhile */ };
+  // Left alone, it would start by itself once the user has acted on the page.
+  context.suspend().catch(ignore);
+  anchor.srcObject = context.createMediaStreamDestination().stream;
+  return () => { context.close().catch(ignore); };
 }
 
 /**
@@ -186,7 +176,7 @@ export function createMediaKeys(io: StoredPicks & {
 }): MediaKeys {
   const setting = createSettingToggle(MEDIA_KEYS_SPEC, 'setMediaKeys', io, () => { apply(); });
   let player: PlayerState | null = null;
-  let hold: { frame: HTMLIFrameElement; anchor: HTMLAudioElement; tone: Tone; session: MediaSession; track: string } | null = null;
+  let hold: { frame: HTMLIFrameElement; anchor: HTMLAudioElement; free: () => void; session: MediaSession; track: string } | null = null;
   let primed = false;
   let primeTimer: ReturnType<typeof setTimeout> | undefined;
   let confirmTimer: ReturnType<typeof setTimeout> | undefined;
@@ -229,10 +219,10 @@ export function createMediaKeys(io: StoredPicks & {
       return null;
     }
     const anchor = inside.createElement('audio');
-    const webkit = /AppleWebKit\//.test(navigator.userAgent) && !/Chrom(e|ium)\//.test(navigator.userAgent);
-    const tone = webkit && inside.defaultView ? endlessTone(anchor, inside.defaultView) : loopedTone(anchor);
+    const safari = /(Macintosh|iPhone|iPad).*AppleWebKit\//.test(navigator.userAgent) && !/Chrom(e|ium)\//.test(navigator.userAgent);
+    const free = safari && inside.defaultView ? endlessStream(anchor, inside.defaultView) : loopedTone(anchor);
     inside.body.append(anchor);
-    hold = { frame, anchor, tone, session, track };
+    hold = { frame, anchor, free, session, track };
     return hold;
   }
 
@@ -240,7 +230,6 @@ export function createMediaKeys(io: StoredPicks & {
   async function playAnchor(): Promise<void> {
     const held = hold;
     if (!held || !held.anchor.paused) return;
-    held.tone.wake();
     try {
       await held.anchor.play();
     } catch (err) {
@@ -280,7 +269,7 @@ export function createMediaKeys(io: StoredPicks & {
     if (!hold) return false;
     hold.anchor.pause();
     hold.frame.remove();
-    hold.tone.end();
+    hold.free();
     hold = null;
     return true;
   }
