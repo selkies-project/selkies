@@ -1847,7 +1847,7 @@ const KeyboardUtil = {
         }
         const fkey = /^F([1-9]|1[0-2])$/.exec(code);
         if (fkey) {
-            return KeyTable.XK_F1 + (parseInt(fkey[1], 10) - 1);
+            return KeyTable.XK_F1 + (Number.parseInt(fkey[1], 10) - 1);
         }
         const punct: Record<string, number> = {
             'Minus': 0x2d, 'Equal': 0x3d, 'BracketLeft': 0x5b, 'BracketRight': 0x5d,
@@ -2113,8 +2113,8 @@ export class Input {
         this._chromeInsetY = null;
         this._sampleClientX = -1e9;
         this._sampleClientY = -1e9;
-        this._sampleAnchorX = NaN;
-        this._sampleAnchorY = NaN;
+        this._sampleAnchorX = Number.NaN;
+        this._sampleAnchorY = Number.NaN;
         this._geometryTimer = null;
         this.buttonMask = 0;
         this.gamepadManager = null;
@@ -2146,7 +2146,7 @@ export class Input {
         /** Likewise the `pointermove`s no older than their pointer's last raw update. */
         this._frameEvents = [];
         /** The time of the last `pointermove` in a frame whose motion the frame-aligned events carried. */
-        this._frameSentTime = NaN;
+        this._frameSentTime = Number.NaN;
         this.onmenuhotkey = null;
         this.gamingMode = false;
         /** The browser holds the keys for this fullscreen (`_gamingFullscreenOptions`). */
@@ -2499,7 +2499,7 @@ export class Input {
      */
     async updateServerCursor(cursorData: { curdata: string; handle: string | number; hotx: string | number; hoty: string | number }): Promise<void> {
         if (!cursorData.curdata ||
-            parseInt(String(cursorData.handle), 10) === 0)
+            Number.parseInt(String(cursorData.handle), 10) === 0)
         {
             this._cursorImageBitmap = null;
             this._cursorBase64Data = null;
@@ -2509,8 +2509,8 @@ export class Input {
             }
             return;
         }
-        this._rawHotspotX = parseInt(String(cursorData.hotx)) || 0;
-        this._rawHotspotY = parseInt(String(cursorData.hoty)) || 0;
+        this._rawHotspotX = Number.parseInt(String(cursorData.hotx)) || 0;
+        this._rawHotspotY = Number.parseInt(String(cursorData.hoty)) || 0;
         this._cursorBase64Data = cursorData.curdata;
         this._cursorImageBitmap = null;
         if (!this.inputAttached) {
@@ -3066,15 +3066,15 @@ export class Input {
         }
         if (this.isComposing || event.isComposing || event.keyCode === 229) {
             const armedCtrl = this._altGrArmed;
-            const optionDeadChord = event.key === 'Dead' &&
-                this._macOptionAsAltActive(event) && _altPositionHeld(event);
-            // A dead key composes with the key after it: macOS Option+E is
-            // the acute accent's, never Alt+E, unless mac_option_as_alt is on.
-            if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl || optionDeadChord) &&
-                (event.key !== 'Dead' || optionDeadChord) && !this._composesText(event)) {
+            // A dead key composes with the key after it: macOS Option+E is the
+            // acute accent's, never Alt+E, unless mac_option_as_alt is on, which
+            // makes every Option chord Alt+key, whatever the layout composes.
+            const optionChord = this._macOptionAsAltActive(event) && _altPositionHeld(event);
+            if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl || optionChord) &&
+                (event.key !== 'Dead' || optionChord) && !this._composesText(event)) {
                 const chordKeysym = KeyboardUtil.getKeysymFromCode(event.code);
                 if (chordKeysym) {
-                    if ((this.isComposing || event.isComposing) && !optionDeadChord) {
+                    if ((this.isComposing || event.isComposing) && !optionChord) {
                         this._pendingChord = {
                             keysym: chordKeysym,
                             ctrl: event.ctrlKey || armedCtrl, alt: event.altKey,
@@ -3082,7 +3082,7 @@ export class Input {
                             at: performance.now(),
                         };
                     } else {
-                        if (optionDeadChord) {
+                        if (optionChord) {
                             if (this.isComposing) {
                                 // WebKit starts the dead-key composition and streams its
                                 // accent before keydown arrives: erase it and suppress the
@@ -3099,7 +3099,7 @@ export class Input {
                         }
                         const missingMods = this._missingChordModifiers({
                             ctrl: event.ctrlKey || armedCtrl,
-                            alt: event.altKey || optionDeadChord,
+                            alt: event.altKey || optionChord,
                             meta: event.metaKey && !this._commandIsControl(),
                             shift: event.shiftKey,
                         });
@@ -3118,8 +3118,10 @@ export class Input {
         let keysym = KeyboardUtil.getKeysym(event);
 
         // Gecko reports a macOS Option dead key outside the IME guard (keyCode 0,
-        // isComposing false) with key === 'Dead', which yields a null keysym.
-        if (keysym === null && event.key === 'Dead' &&
+        // isComposing false) with key === 'Dead', and an Option key a layout gives
+        // no character (Unicode Hex Input's non-hex keys) has none either: both
+        // yield a null keysym, which mac_option_as_alt reads by position.
+        if (keysym === null &&
             this._macOptionAsAltActive(event) && _altPositionHeld(event)) {
             keysym = KeyboardUtil.getKeysymFromCode(event.code);
             this._suppressDeadCompositionArmedAt = performance.now();
@@ -3415,8 +3417,8 @@ export class Input {
         this.compositionString = "";
         this._lastTextInputCommit = null;
         this._pendingChord = null;
-        if (this._suppressDeadCompositionArmedAt > 0 &&
-            (performance.now() - this._suppressDeadCompositionArmedAt) < 150) {
+        if (this._optionHeldAsAlt() || (this._suppressDeadCompositionArmedAt > 0 &&
+            (performance.now() - this._suppressDeadCompositionArmedAt) < 150)) {
             this._suppressDeadComposition = true;
             this._suppressDeadCompositionArmedAt = 0;
         } else {
@@ -3703,6 +3705,17 @@ export class Input {
         return _altPositionHeld(event) && this._altShiftsLevel(event);
     }
 
+    /**
+     * Whether an Option key is down as Alt under `mac_option_as_alt`: then no
+     * composition is the user's text, including one macOS chains after the
+     * dead accent it commits when another Option key follows.
+     * @returns
+     */
+    _optionHeldAsAlt(): boolean {
+        return (browser.isMac() || browser.isIOS()) && Input.macOptionAsAlt &&
+            ('AltLeft' in this._keyDownList || 'AltRight' in this._keyDownList);
+    }
+
     /** Whether the current physical keyboard event runs with macOS Option mapped to Alt. */
     _macOptionAsAltActive(event: KeyboardEvent): boolean {
         return (browser.isMac() || browser.isIOS()) && Input.macOptionAsAlt && _isPhysicalKey(event);
@@ -3864,6 +3877,9 @@ export class Input {
      * the page-drawn cursor.
      * Ctrl+Shift+Click takes pointer lock, and in gaming mode a click re-arms
      * it after an Escape unlock while the click still goes to the server.
+     * A trusted primary press or release reporting Control or Shift that the
+     * session does not hold, its keydown having gone elsewhere, carries them
+     * around itself alone, as a key chord does (`_missingChordModifiers`).
      */
     _mouseButtonMovement(event: ButtonMotionEvent): void {
         const raw = event.type === 'pointerrawupdate';
@@ -3898,8 +3914,17 @@ export class Input {
         if (this._trackpadMode || sentRaw) return;
         const dpr_for_input_coords = this._inputDpr();
         const down = (event.type === 'mousedown' || event.type === 'pointerdown' ? 1 : 0);
+        // An engine without the AltGraph flag reports AltGr as Ctrl+Alt.
+        const altGraph = (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) ||
+            this._keysymHeld(KeyTable.XK_ISO_Level3_Shift);
         if (down) {
             this._releaseDesyncedModifiers(event);
+            // The press must not overtake the Control the Windows AltGr timer still holds back.
+            if (this._altGrArmed && event.ctrlKey && !altGraph) {
+                this._altGrArmed = false;
+                clearTimeout(this._altGrTimeout);
+                this._sendKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
+            }
         }
         if (down && event.target === this.element && document.activeElement !== this.element) {
             this._focusCompositionHost();
@@ -3966,9 +3991,10 @@ export class Input {
         }
         // Pen pointer events drive the mask too: their preventDefault()
         // suppresses the compatibility mousedown.
+        let mask = 0;
         if (event.type === 'mousedown' || event.type === 'mouseup' ||
             ((event.type === 'pointerdown' || event.type === 'pointerup') && event.button >= 0)) {
-            var mask = 1 << this._pressedButton(event, down);
+            mask = 1 << this._pressedButton(event, down);
             if (down) {
                 this.buttonMask |= mask;
             } else {
@@ -3991,6 +4017,10 @@ export class Input {
             this._queueCoalescedMouseMove(pen === null ? mtype : "pn", outX, outY, this.buttonMask, pen ?? undefined);
         } else {
             this._flushCoalescedMouseMove();
+            const missingMods = pen === null && mask === 1 && event.isTrusted
+                ? this._missingChordModifiers({ ctrl: event.ctrlKey && !altGraph, alt: false, meta: false, shift: event.shiftKey })
+                : [];
+            for (const m of missingMods) this.send("kd," + m);
             if (pen !== null) {
                 this._sendPointer([ "pn", outX, outY, pen ], false);
             } else if (mtype === "m2") {
@@ -3999,6 +4029,7 @@ export class Input {
             } else {
                 this._sendPointer([ "m", outX, outY, this.buttonMask, 0 ], false);
             }
+            for (const m of missingMods.reverse()) this.send("ku," + m);
         }
     }
 
@@ -4185,7 +4216,7 @@ export class Input {
      * @param event
      * @param after The time up to which samples have been sent already, NaN for none.
      */
-    _sendCoalescedContact(event: PointerEvent, after: number = NaN): void {
+    _sendCoalescedContact(event: PointerEvent, after: number = Number.NaN): void {
         if (event.buttons === 0 || typeof event.getCoalescedEvents !== 'function' ||
             this._isStreamLocked()) {
             return;
@@ -4326,8 +4357,8 @@ export class Input {
                 if (!touch.moved) {
                     // A finger that reported nothing carries no client position, so its travel is NaN and it stays unmoved.
                     const reported = Array.from(changedTouches).find((t: Touch): boolean => t.identifier === touch.id);
-                    const dx = (reported ? reported.clientX : NaN) - touch.startX;
-                    const dy = (reported ? reported.clientY : NaN) - touch.startY;
+                    const dx = (reported ? reported.clientX : Number.NaN) - touch.startX;
+                    const dy = (reported ? reported.clientY : Number.NaN) - touch.startY;
                     if (dx * dx + dy * dy > this._TAP_THRESHOLD_DISTANCE_SQ) {
                         touch.moved = true;
                     }
@@ -6637,10 +6668,10 @@ export class Input {
     _requestPointerLock(element: Element, again: () => void, onFailure: (err: Error) => void): void {
         if (this._serverWindows) return;
         const askRaw = Input._asksRawMotion();
-        const lockPromise = askRaw
+        const lockPromise: Promise<void> | undefined = askRaw
             ? element.requestPointerLock({ unadjustedMovement: true })
             : element.requestPointerLock();
-        if (!lockPromise || typeof lockPromise.catch !== 'function') return;
+        if (lockPromise === undefined) return;
         lockPromise.catch((err: DOMException): void => {
             if (err && err.name === 'NotSupportedError' && askRaw) {
                 Input._rawMotionRefused = true;
@@ -6726,7 +6757,7 @@ export class Input {
         const ratio = window.devicePixelRatio || 1;
         const offsetRatioWidth = bodyWidth * ratio;
         const offsetRatioHeight = bodyHeight * ratio;
-        return [ Math.max(1, parseInt(String(offsetRatioWidth - offsetRatioWidth % 2))), Math.max(1, parseInt(String(offsetRatioHeight - offsetRatioHeight % 2))) ];
+        return [ Math.max(1, Number.parseInt(String(offsetRatioWidth - offsetRatioWidth % 2))), Math.max(1, Number.parseInt(String(offsetRatioHeight - offsetRatioHeight % 2))) ];
     }
 
     /** Re-derives the window math after a layout change. */
@@ -6934,7 +6965,7 @@ export class Input {
         this._rawPositions = this._framed ? null : true;
         this._rawEvents = [];
         this._frameEvents = [];
-        this._frameSentTime = NaN;
+        this._frameSentTime = Number.NaN;
         this._endFingerScroll();
         this._relCarryX = 0;
         this._relCarryY = 0;
@@ -7062,14 +7093,14 @@ export class Input {
             return;
         }
         const ask = (raw: boolean): void => {
-            let request: Promise<void>;
+            let request: Promise<void> | undefined;
             try {
                 request = raw ? el.requestPointerLock({ unadjustedMovement: true }) : el.requestPointerLock();
             } catch (e) {
                 go();
                 return;
             }
-            if (!request || typeof request.then !== 'function') {
+            if (request === undefined) {
                 go();
                 return;
             }

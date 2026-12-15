@@ -941,7 +941,7 @@ function applyEffectiveCursorSetting(): void {
     const finalSetting = isMultiMonitorActive ? true : userPreference;
     if (window.webrtcInput && typeof window.webrtcInput.setUseBrowserCursors === 'function') {
         console.log(`Applying effective cursor setting. Multi-monitor: ${isMultiMonitorActive}, User Pref: ${userPreference}, Final: ${finalSetting}`);
-        window.webrtcInput.setUseBrowserCursors(finalSetting);
+        void window.webrtcInput.setUseBrowserCursors(finalSetting);
     }
     try {
         window.postMessage({ type: 'effectiveCursorState', value: finalSetting }, window.location.origin);
@@ -1641,7 +1641,7 @@ let shownSampledAt = 0, notShown = 0;
 function takeArrival(timestamp: number): number {
   const at = pageDecode.arrivals.get(timestamp);
   pageDecode.arrivals.delete(timestamp);
-  return at! > 0 ? at! : NaN;
+  return at! > 0 ? at! : Number.NaN;
 }
 
 /**
@@ -1846,13 +1846,13 @@ const prefixedStorageKey = (key: string): string => {
  */
 const getIntParam = <D extends number | null>(key: string, default_value: D): number | D => {
   const value = window.localStorage.getItem(prefixedStorageKey(key));
-  return (value === null || value === undefined) ? default_value : parseInt(value);
+  return (value === null || value === undefined) ? default_value : Number.parseInt(value);
 };
 /** Float variant of getIntParam, for range settings with fractional bounds. */
 const getFloatParam = <D>(key: string, default_value: D): number | D => {
   const value = window.localStorage.getItem(prefixedStorageKey(key));
-  const parsed = parseFloat(value ?? '');
-  return (value === null || value === undefined || isNaN(parsed)) ? default_value : parsed;
+  const parsed = Number.parseFloat(value ?? '');
+  return (value === null || value === undefined || Number.isNaN(parsed)) ? default_value : parsed;
 };
 /** Stores a setting's value as a string; `null` removes the key. */
 const setParam = (key: string, value: number | boolean | string | null | undefined): void => {
@@ -2036,11 +2036,11 @@ function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEn
       }
     }
     else if (setting.allowed !== undefined) {
-      const isNumericEnum = !isNaN(parseFloat(setting.allowed[0]));
+      const isNumericEnum = !Number.isNaN(Number.parseFloat(setting.allowed[0]));
       const clientValueStr = isNumericEnum
-        ? getIntParam(storeKey, parseInt(String(setting.value), 10))!.toString()
+        ? getIntParam(storeKey, Number.parseInt(String(setting.value), 10))!.toString()
         : getStringParam(storeKey, setting.value);
-      const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? parseInt(String(val), 10) : val; };
+      const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? Number.parseInt(String(val), 10) : val; };
       if (wasUnset) {
         applyRuntime(setting.value);
       } else if (!(typeof clientValueStr === 'string' && setting.allowed.includes(clientValueStr))) {
@@ -2050,7 +2050,7 @@ function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEn
         changes[key] = setting.value;
       } else {
         applyRuntime(clientValueStr);
-        if (isNumericEnum) setIntParam(storeKey, parseInt(String(clientValueStr), 10));
+        if (isNumericEnum) setIntParam(storeKey, Number.parseInt(String(clientValueStr), 10));
         else setStringParam(storeKey, clientValueStr);
       }
     }
@@ -2162,7 +2162,7 @@ const enterFullscreen = (gaming: boolean): void => {
 const playStream = (): void => {
   if (playButtonElement) playButtonElement.classList.add('hidden');
   if (statusDisplayElement) statusDisplayElement.classList.add('hidden');
-  requestWakeLock();
+  void requestWakeLock();
   console.log("playStream called in WebSocket mode - UI elements hidden.");
 };
 
@@ -2463,6 +2463,7 @@ function closeDecoder() {
 
 function configureDecoder(codec, w, h, software, description) {
   closeDecoder();
+  startWireStats();
   try {
     dec = new VideoDecoder({ output: (f) => {
                                pace.decoded(); statsFormat = f.format; tellFacts();
@@ -2524,6 +2525,26 @@ const avcFramed = (codec) => wireAvcc && typeof codec === 'string' && codec.star
 // just left, still in flight, and must not build (and lose) a decoder here.
 let wireExpect = null;
 let wireChunks = 0, wireFrames = 0, wireLastId = -1, wireStatsTimer = null, wireGen = 0;
+// Also runs for a decoder the page feeds chunk by chunk, whose presented frames
+// the page's watchdog and decode pace read from here alike.
+function startWireStats() {
+  if (wireStatsTimer) return;
+  wireStatsTimer = setInterval(() => {
+    if (!wireChunks && !presentedFrames) return;
+    const rows = {};
+    if (stripedOn) {
+      for (const y in jpegRowHeights) rows[y] = jpegRowHeights[y];
+    } else if (dec && wireH > 0) {
+      rows[0] = wireH;
+    }
+    self.postMessage({ type: 'wireStats', gen: wireGen, chunks: wireChunks, frames: wireFrames, lastId: wireLastId, presents: presentedFrames, rows: rows });
+    wireChunks = 0; wireFrames = 0; presentedFrames = 0;
+    if (!stripedOn && dec) {
+      const fps = pace.second();
+      if (fps !== undefined) self.postMessage({ type: 'decodePace', fps: fps });
+    }
+  }, 1000);
+}
 // The codec helpers by source: a bundler renames the module bindings they
 // share, which a stringified function would carry in here unresolved.
 ${wireCodecsSource.replace(/^export /gm, '')}
@@ -2776,23 +2797,7 @@ self.onmessage = (e) => {
     wireChunks = 0; wireFrames = 0; wireLastId = -1; presentedFrames = 0;
     wirePort = m.port;
     m.port.onmessage = (ev) => onWire(ev.data);
-    if (!wireStatsTimer) {
-      wireStatsTimer = setInterval(() => {
-        if (!wireChunks && !presentedFrames) return;
-        const rows = {};
-        if (stripedOn) {
-          for (const y in jpegRowHeights) rows[y] = jpegRowHeights[y];
-        } else if (dec && wireH > 0) {
-          rows[0] = wireH;
-        }
-        self.postMessage({ type: 'wireStats', gen: wireGen, chunks: wireChunks, frames: wireFrames, lastId: wireLastId, presents: presentedFrames, rows: rows });
-        wireChunks = 0; wireFrames = 0; presentedFrames = 0;
-        if (!stripedOn && dec) {
-          const fps = pace.second();
-          if (fps !== undefined) self.postMessage({ type: 'decodePace', fps: fps });
-        }
-      }, 1000);
-    }
+    startWireStats();
     return;
   }
   if (m.type === 'tellNextFrame') { tellNextFrame = true; return; }
@@ -2864,8 +2869,8 @@ function createVideoTrackGenerator(): {track: MediaStreamTrack, writable: Writab
  */
 function playSinkVideo(): void {
   if (!videoElement || !videoElement.paused || !videoElement.srcObject) return;
-  const p = videoElement.play();
-  if (!p || !p.catch) return;
+  const p: Promise<void> | undefined = videoElement.play();
+  if (p === undefined) return;
   p.catch((e: Error): void => {
     if (!videoElement!.paused || sinkPlayRefused) return;
     sinkPlayRefused = true;
@@ -2883,9 +2888,9 @@ function playSinkVideo(): void {
  */
 function playOnGesture(): void {
   if (videoElement && videoElement.paused && videoElement.srcObject) {
-    const p = videoElement.play();
+    const p: Promise<void> | undefined = videoElement.play();
     if (sinkPlayRefused) requestKeyframe();
-    if (p && p.then) {
+    if (p !== undefined) {
       p.then((): void => {
         if (!sinkPlayRefused) return;
         sinkPlayRefused = false;
@@ -2909,14 +2914,15 @@ function ensureMstgWriter(): boolean {
   videoTrack = gen.track;
   try { videoFrameWriter = gen.writable.getWriter(); }
   catch (e) { console.warn('track writer failed:', e); try { videoTrack.stop(); } catch (_) {} videoTrack = null; return false; }
-  if (videoFrameWriter.closed && videoFrameWriter.closed.catch) {
+  const closed: Promise<void> | undefined = videoFrameWriter.closed;
+  if (closed !== undefined) {
     const w = videoFrameWriter;
-    videoFrameWriter.closed.catch((): void => { if (videoFrameWriter === w) deactivateMstg(); });
+    closed.catch((): void => { if (videoFrameWriter === w) deactivateMstg(); });
   }
   try { videoElement.srcObject = new MediaStream([videoTrack]); }
   catch (e) {
     console.warn('srcObject failed:', e);
-    try { videoFrameWriter.close(); } catch (_) {} videoFrameWriter = null;
+    videoFrameWriter.close().catch((): void => {}); videoFrameWriter = null;
     try { videoTrack.stop(); } catch (_) {} videoTrack = null;
     return false;
   }
@@ -2926,7 +2932,7 @@ function ensureMstgWriter(): boolean {
 
 /** Closes the track generator writer and detaches its stream from the `<video>`. */
 function teardownMstgWriter(): void {
-  if (videoFrameWriter) { try { videoFrameWriter.close(); } catch (e) {} videoFrameWriter = null; }
+  if (videoFrameWriter) { videoFrameWriter.close().catch((): void => {}); videoFrameWriter = null; }
   if (videoTrack) { try { videoTrack.stop(); } catch (e) {} videoTrack = null; }
   if (videoElement) { try { videoElement.srcObject = null; } catch (e) {} }
 }
@@ -3040,7 +3046,7 @@ function wireSocketToVideoWorker(): void {
     // answer is forwarded once it lands, so a stripe decoder built before it
     // does not feed Annex B to an engine that refuses it.
     const worker = videoWorker;
-    h264FramingReady.then((answer: string): void => {
+    void h264FramingReady.then((answer: string): void => {
       if (videoWorker !== worker) return;
       try { worker.postMessage({ type: 'wireHints', avcc: answer === 'avcc' }); } catch (e) { /* respawns fresh */ }
     });
@@ -3220,7 +3226,10 @@ function ensureVideoWorker(): boolean {
         // full-frame rate stays a wire measure.
         if (currentEncoderMode === 'jpeg') frameCount += (m.presents || 0);
         else divertedWireFramesThisPeriod += m.frames;
-        if ((m.presents || 0) > 0) lastVideoOutputAt = performance.now();
+        if ((m.presents || 0) > 0) {
+          lastVideoOutputAt = performance.now();
+          if (codecRefusalUnanswerable) endCodecRefusal();
+        }
         if (m.lastId >= 0) { lastReceivedVideoFrameId = m.lastId; lastReceivedVideoFrameAt = performance.now(); }
         if (m.rows) window.videoStripeRows = m.rows;
         if (isSharedMode && m.chunks > 0) lastSharedVideoChunkTime = performance.now();
@@ -3415,7 +3424,7 @@ function presentFrameToWorker(frame: VideoFrame): boolean {
     return true;
   }
   try {
-    videoWorker!.postMessage({ frame, at: streamStats.open ? takeArrival(frame.timestamp) : NaN }, [frame]);
+    videoWorker!.postMessage({ frame, at: streamStats.open ? takeArrival(frame.timestamp) : Number.NaN }, [frame]);
     videoWorkerInFlight++;
   }
   catch (e) { try { frame.close(); } catch (_) {} deactivateVideoWorker(); return true; }
@@ -3670,7 +3679,7 @@ body {
  */
 async function settleFullColorSupport(): Promise<void> {
     // Every 4:4:4 profile is asked now, so a later ladder step can read the answers.
-    for (const c of ['h264', 'h265', 'vp9']) canDecodeFullColor(c);
+    for (const c of ['h264', 'h265', 'vp9']) void canDecodeFullColor(c);
     const codec = codecOfEncoder(currentEncoderMode);
     if (!codecCarriesFullColor(codec)) return;
     if (await canDecodeFullColor(codec)) return;
@@ -3800,7 +3809,7 @@ function answerTenBitDecodeError(): boolean {
     if (tenBitDecoded(codec, !!(stream && stream.fullcolor)) === true) return false;
     if (video_10bit) {
         if (!stream) return false;
-        declineUndecodableTenBit(`no 10-bit picture of ${decoding}`);
+        void declineUndecodableTenBit(`no 10-bit picture of ${decoding}`);
     } else if (performance.now() - tenBitDeclinedAt >= SOFTWARE_DECODE_SETTLE_MS) {
         return false;
     }
@@ -3928,7 +3937,7 @@ function answerRefusedCodec(label: string, codec: string): void {
     // A refusal under 10-bit is answered by turning 10-bit off first, which keeps
     // the codec and its chroma, where this engine shows no 10-bit picture of it.
     if (video_10bit && !tenBitLocked && !isSharedMode && codecCarriesTenBit(codec)) {
-        declineUndecodableTenBit(`no decoder for ${label}`).then((declined: boolean): void => {
+        void declineUndecodableTenBit(`no decoder for ${label}`).then((declined: boolean): void => {
             if (!declined) answerRefusedFormat(label, codec);
         });
         return;
@@ -3948,7 +3957,7 @@ function answerRefusedFormat(label: string, codec: string): void {
     // Once it is off, a refusal is the 4:4:4 stream still in flight.
     if (isFullColorProfile(label) && !fullColorLocked && !isSharedMode) {
         if (!video_fullcolor) return;
-        declineUndecodableFullColor(`no decoder for ${label}`).then((declined: boolean): void => {
+        void declineUndecodableFullColor(`no decoder for ${label}`).then((declined: boolean): void => {
             if (!declined) stepRefusalLadder(label, codec);
         });
         return;
@@ -4053,7 +4062,7 @@ onColorSchemeChange((scheme: string): void => {
 });
 
 // The late keyboard layout hint; the session state it checks lives in this closure.
-keyboardLayoutProbe.then((layout: string | null): void => {
+void keyboardLayoutProbe.then((layout: string | null): void => {
     if (layout && initialSettingsSent && !isSharedMode && websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.send(`SETTINGS,${JSON.stringify({ keyboardLayout: layout })}`);
     }
@@ -4906,7 +4915,7 @@ function stripeCompositePresent(): void {
   lastVideoOutputAt = performance.now();
   lastPresentedVideoFrameId = stripePendingFrameId;
   lastPresentedVideoFrameAt = performance.now();
-  const at = compositeArrival > 0 ? compositeArrival : NaN;
+  const at = compositeArrival > 0 ? compositeArrival : Number.NaN;
   compositeArrival = -Infinity;
   if (stripeWorkerActive && stripeWorker) {
     try { stripeWorker.postMessage({ type: 'commit', at }); } catch (e) { /* ignore */ }
@@ -5096,7 +5105,7 @@ const requestWakeLock = async (): Promise<void> => {
 
 /** A press over the stream takes the screen wake lock. */
 const wakeOnPress = (): void => {
-  requestWakeLock();
+  void requestWakeLock();
 };
 
 /** The stream's overlay takes right clicks for the remote desktop, not a browser menu. */
@@ -5208,7 +5217,7 @@ function resumeCarriedPipelines(): void {
   if (carried.toggled.has('video') && !carried.video && websocket && websocket.readyState === WebSocket.OPEN) {
     websocket.send('STOP_VIDEO');
   }
-  if (carried.microphone) startMicrophoneCapture();
+  if (carried.microphone) void startMicrophoneCapture();
   if (carried.webcam) startWebcamCapture();
 }
 
@@ -5632,7 +5641,7 @@ function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): v
   }
   if (untouched('microphone') && !startsOn('microphone_on_demand', false) && startsOn('microphone_on_start', false)
       && microphoneEnabled && !lockedOff('microphone_enabled')) {
-    startMicrophoneCapture();
+    void startMicrophoneCapture();
   }
   if (untouched('webcam') && !startsOn('webcam_on_demand', false) && startsOn('webcam_on_start', false)
       && webcamEnabled && !lockedOff('webcam_enabled')) {
@@ -5835,9 +5844,9 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
         break;
       }
-      const width = parseInt(String(message.width), 10);
-      const height = parseInt(String(message.height), 10);
-      if (isNaN(width) || width <= 0 || isNaN(height) || height <= 0) {
+      const width = Number.parseInt(String(message.width), 10);
+      const height = Number.parseInt(String(message.height), 10);
+      if (Number.isNaN(width) || width <= 0 || Number.isNaN(height) || height <= 0) {
         console.error('Received invalid width/height for setManualResolution:', message);
         break;
       }
@@ -5911,13 +5920,13 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         console.log("Shared mode: Clipboard write to server blocked.");
         break;
       }
-      sendExplicitClipboard(message.text!);
+      void sendExplicitClipboard(message.text!);
       break;
     case 'printRequest':
       printDocument(message.url!);
       break;
     case 'clipboardCopySecret':
-      incomingClipboard.copySecret();
+      void incomingClipboard.copySecret();
       break;
     case 'clipboardImageUpdate': {
       if (isSharedMode) {
@@ -6044,7 +6053,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         pipelinesToggledByUser.add('microphone');
         micDemandRefused = false;
         if (desiredState) {
-          startMicrophoneCapture();
+          void startMicrophoneCapture();
         } else {
           stopMicrophoneCapture();
         }
@@ -6103,7 +6112,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         }
       } else if (context === 'output') {
         preferredOutputDeviceId = deviceId;
-        applyOutputDevice();
+        void applyOutputDevice();
       } else {
         console.warn(`Unknown context in audioDeviceSelected message: ${context}`);
       }
@@ -6314,8 +6323,8 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
       if (decodePaceStream) forgetDecodePace(decodePaceStream);
       if (decodePace !== null) followDecodePace(null);
     }
-    storeString('framerate', followsDisplay ? FRAMERATE_DISPLAY : String(parseFloat(String(settings.framerate))));
-    const rate = followsDisplay ? requestedStreamFramerate() : parseFloat(String(settings.framerate));
+    storeString('framerate', followsDisplay ? FRAMERATE_DISPLAY : String(Number.parseFloat(String(settings.framerate))));
+    const rate = followsDisplay ? requestedStreamFramerate() : Number.parseFloat(String(settings.framerate));
     if (typeof rate === 'number' && Number.isFinite(rate)) {
       framerate = rate;
       framerateAsked = rate;
@@ -6365,7 +6374,7 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     }
   }
   if (settings.video_crf !== undefined) {
-    video_crf = parseInt(String(settings.video_crf), 10);
+    video_crf = Number.parseInt(String(settings.video_crf), 10);
     storeInt('video_crf', video_crf);
     settingsChanged = true;
   }
@@ -6398,12 +6407,12 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     settingsChanged = true;
   }
   if (settings.jpeg_quality !== undefined) {
-    jpeg_quality = parseInt(String(settings.jpeg_quality), 10);
+    jpeg_quality = Number.parseInt(String(settings.jpeg_quality), 10);
     storeInt('jpeg_quality', jpeg_quality);
     settingsChanged = true;
   }
   if (settings.paint_over_jpeg_quality !== undefined) {
-    paint_over_jpeg_quality = parseInt(String(settings.paint_over_jpeg_quality), 10);
+    paint_over_jpeg_quality = Number.parseInt(String(settings.paint_over_jpeg_quality), 10);
     storeInt('paint_over_jpeg_quality', paint_over_jpeg_quality);
     settingsChanged = true;
   }
@@ -6420,12 +6429,12 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     settingsChanged = true;
   }
   if (settings.video_paintover_crf !== undefined) {
-    video_paintover_crf = parseInt(String(settings.video_paintover_crf), 10);
+    video_paintover_crf = Number.parseInt(String(settings.video_paintover_crf), 10);
     storeInt('video_paintover_crf', video_paintover_crf);
     settingsChanged = true;
   }
   if (settings.video_paintover_burst_frames !== undefined) {
-    video_paintover_burst_frames = parseInt(String(settings.video_paintover_burst_frames), 10);
+    video_paintover_burst_frames = Number.parseInt(String(settings.video_paintover_burst_frames), 10);
     storeInt('video_paintover_burst_frames', video_paintover_burst_frames);
     settingsChanged = true;
   }
@@ -6436,7 +6445,7 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     settingsChanged = true;
   }
   if (settings.scaling_dpi !== undefined) {
-    scalingDPI = parseInt(String(settings.scaling_dpi), 10);
+    scalingDPI = Number.parseInt(String(settings.scaling_dpi), 10);
     // Not stored: the localStorage pin is the dashboard's explicit slider pick;
     // the payload builder rides the live value either way.
     settingsChanged = true;
@@ -6499,13 +6508,13 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     settingsChanged = true;
   }
   if (settings.video_bitrate !== undefined) {
-    videoBitrate = parseInt(String(settings.video_bitrate), 10);
+    videoBitrate = Number.parseInt(String(settings.video_bitrate), 10);
     storeInt('video_bitrate', videoBitrate);
     if (!fromServer) forgetCcStart(displayId);
     settingsChanged = true;
   }
   if (settings.audio_bitrate !== undefined) {
-    audio_bitrate = parseInt(String(settings.audio_bitrate), 10);
+    audio_bitrate = Number.parseInt(String(settings.audio_bitrate), 10);
     storeInt('audio_bitrate', audio_bitrate);
     settingsChanged = true;
   }
@@ -6619,7 +6628,7 @@ function initWebsockets(): void {
   // Firefox and WebKit raise a paste prompt on every focus read, so only
   // Chromium reads on focus; every engine also reads on the paste gestures.
   if (isChromium) {
-    window.addEventListener('focus', (): void => { readLocalClipboardAndSend(); });
+    window.addEventListener('focus', (): void => { void readLocalClipboardAndSend(); });
   }
 
   /** Paste-ordering hold and the copy/paste gestures (lib/clipboard-sync.ts); only the gates and the send are per-core. */
@@ -7657,7 +7666,7 @@ class WorkerWebSocket {
         
         console.log(`Playback AudioContext state changed to: ${audioContext.state}`);
         if (audioContext.state === 'running') {
-          applyOutputDevice();
+          void applyOutputDevice();
         }
       };
     }
@@ -8055,7 +8064,7 @@ class WorkerWebSocket {
     } catch (error) {
       console.error('Error initializing Playback AudioWorklet:', error);
       if (audioContext && audioContext.state !== 'closed') {
-        audioContext.close();
+        void audioContext.close();
       }
       audioContext = null;
       releaseOutputRoute();
@@ -8300,7 +8309,7 @@ class WorkerWebSocket {
     await settleTenBitSupport();
     if (await h264FramingReady === 'avcc') console.info('[Selkies] H.264 decodes here with an avcC description; frames are reframed for it.');
     // The first answer is the baseline; a later one that differs is a new build.
-    entryPageChanged().then((changed: boolean): void => { if (changed) location.reload(); });
+    void entryPageChanged().then((changed: boolean): void => { if (changed) location.reload(); });
     wsEverOpened = true;
     try { sessionStorage.removeItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
     if (typeof DecompressionStream !== 'undefined') {
@@ -8308,7 +8317,10 @@ class WorkerWebSocket {
     }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
-    try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
+    // WebKit's Linux ports ask for no still tiles: rendering in software, their video could stop presenting once tiles arrived.
+    if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) {
+      try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
+    }
     window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
     if (!isSharedMode) {
       const settingsPrefix = `${storageAppName}_`;
@@ -8353,8 +8365,8 @@ class WorkerWebSocket {
             if (booleanSettingKeys.includes(baseKey)) {
               value = (value === 'true');
             } else if (integerSettingKeys.includes(baseKey)) {
-              value = parseInt(value!, 10);
-              if (isNaN(value)) continue;
+              value = Number.parseInt(value!, 10);
+              if (Number.isNaN(value)) continue;
             }
             settingsToSend[baseKey] = value;
           }
@@ -8524,7 +8536,7 @@ class WorkerWebSocket {
         return;
       }
       // When the socket's thread took the message, or failing that now.
-      const arrival = !streamStats.open ? NaN : event.at! > 0 ? event.at! : performance.timeOrigin + performance.now();
+      const arrival = !streamStats.open ? Number.NaN : event.at! > 0 ? event.at! : performance.timeOrigin + performance.now();
 
       if (dataTypeByte === 0x03 || dataTypeByte === 0x04) {
         window.videoChunksReceived++;
@@ -8572,7 +8584,7 @@ class WorkerWebSocket {
             }
           } else {
             console.warn("AudioDecoderWorker not ready. Attempting to initialize audio pipeline.");
-            initializeAudio().then((): void => {
+            void initializeAudio().then((): void => {
               if (audioDecoderWorker) {
                 const opusFrames = extractOpusFrames(arrayBuffer);
                 for (const opusDataArrayBuffer of opusFrames) {
@@ -8606,7 +8618,7 @@ class WorkerWebSocket {
 
         if (canProcessJpeg) {
           if (jpegDataBuffer.byteLength === 0) return;
-          decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival);
+          void decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival);
         }
 
       } else if (dataTypeByte === 0x04) {
@@ -8815,7 +8827,7 @@ class WorkerWebSocket {
     } else if (typeof event.data === 'string') {
       if (event.data.startsWith('CC_RATE ')) {
         // The rate congestion control has held this display at, for a restarted server to start at.
-        rememberCcStart(displayId, parseFloat(event.data.substring(8)));
+        rememberCcStart(displayId, Number.parseFloat(event.data.substring(8)));
         return;
       }
       if (event.data.startsWith('CONNECTION ')) {
@@ -8914,7 +8926,7 @@ class WorkerWebSocket {
         }
       }
       if (event.data.startsWith('MK_ACCESS,')) {
-        const accessLevel = parseInt(event.data.split(',')[1]);
+        const accessLevel = Number.parseInt(event.data.split(',')[1]);
         const hasAccess = (accessLevel === 1);
         console.log(`Received MK_ACCESS update: ${hasAccess}`);
         publishViewerGrants({ input: hasAccess });
@@ -8979,7 +8991,7 @@ class WorkerWebSocket {
             if (hash === '#shared') {
                 clientRole = 'viewer'; clientSlot = null;
             } else if (hash.startsWith('#player')) {
-                clientRole = 'viewer'; clientSlot = parseInt(hash.substring(7), 10) || null;
+                clientRole = 'viewer'; clientSlot = Number.parseInt(hash.substring(7), 10) || null;
                 // #playerN addresses slot N, the same 0-based input target an assigned slot yields.
                 if (clientSlot !== null) playerInputTargetIndex = clientSlot - 1;
             } else {
@@ -9005,8 +9017,8 @@ class WorkerWebSocket {
             // would pin a scarce hardware decode session.
         }
 
-        initializeAudio().then((kept: true | undefined): void => {
-          if (!kept) initializeDecoderAudio();
+        void initializeAudio().then((kept: true | undefined): void => {
+          if (!kept) void initializeDecoderAudio();
         });
 
         if (isTokenAuthMode) {
@@ -9123,8 +9135,8 @@ class WorkerWebSocket {
                   clearAllVncStripeDecoders();
                   cleanupJpegStripeQueue();
               }
-              if (Number.isFinite(parseFloat(String(window['framerate'])))) {
-                  framerate = parseFloat(String(window['framerate']));
+              if (Number.isFinite(Number.parseFloat(String(window['framerate'])))) {
+                  framerate = Number.parseFloat(String(window['framerate']));
               }
               const fr = obj.settings.framerate;
               framerateSpan = fr && fr.min !== undefined ? { min: fr.min, max: fr.max! } : null;
@@ -9134,7 +9146,7 @@ class WorkerWebSocket {
               }
               const fcEntry = obj.settings && obj.settings.video_fullcolor;
               fullColorLocked = !!(fcEntry && fcEntry.locked);
-              if (video_fullcolor) declineUndecodableFullColor('full color the server announced is not decoded here');
+              if (video_fullcolor) void declineUndecodableFullColor('full color the server announced is not decoded here');
               if (typeof window['video_10bit'] === 'boolean') {
                   video_10bit = window['video_10bit'];
               }
@@ -9194,7 +9206,7 @@ class WorkerWebSocket {
               }
               inputToggles.resolve(obj.settings);
               // After the gates above, so the one-time initial push honors them.
-              maybeSendInitialClipboard();
+              void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
               window.postMessage({ type: 'serverSettings', payload: obj.settings }, window.location.origin);
               if (Object.keys(changes).length > 0) {
@@ -9206,7 +9218,7 @@ class WorkerWebSocket {
                 encoderBackends = isEncoderBackends(backends) ? backends : null;
               }
               // After the backend table, which says whether the stream runs at 10 bits at all.
-              if (video_10bit) declineUndecodableTenBit('10-bit the server announced is not decoded here');
+              if (video_10bit) void declineUndecodableTenBit('10-bit the server announced is not decoded here');
               returnTenBitWorker();
               if (typeof window['encoder'] === 'string') settleServerEncoder(window['encoder'], obj.settings.encoder);
               const serverForcesManual = obj.settings && obj.settings.manual_resolution && obj.settings.manual_resolution.value === true;
@@ -9214,8 +9226,8 @@ class WorkerWebSocket {
               if (serverForcesManual || window.manual_resolution) {
                   console.log(`Manual resolution mode active (Server forced: ${serverForcesManual}, Client pref: ${window.manual_resolution}). Switching to manual resize handlers.`);
                   if (serverForcesManual) {
-                      const serverWidth = obj.settings.manual_width ? parseInt(String(obj.settings.manual_width.value), 10) : 0;
-                      const serverHeight = obj.settings.manual_height ? parseInt(String(obj.settings.manual_height.value), 10) : 0;
+                      const serverWidth = obj.settings.manual_width ? Number.parseInt(String(obj.settings.manual_width.value), 10) : 0;
+                      const serverHeight = obj.settings.manual_height ? Number.parseInt(String(obj.settings.manual_height.value), 10) : 0;
                       if (serverWidth > 0 && serverHeight > 0) {
                           console.log(`Applying server-enforced manual resolution: ${serverWidth}x${serverHeight}`);
                           window.manual_resolution = true;
@@ -9253,7 +9265,7 @@ class WorkerWebSocket {
             }
           } else if (obj.type === 'print_document') {
             // A second display page is the same browser as the primary one.
-            if (!urlFragmentKeyword().startsWith('#display2')) printJobs.announce(obj.name, obj.size_bytes);
+            if (!urlFragmentKeyword().startsWith('#display2')) void printJobs.announce(obj.name, obj.size_bytes);
           } else if (obj.type === 'file_dialog') {
             if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(obj);
           } else if (obj.type === 'pipeline_status') {
@@ -9291,8 +9303,8 @@ class WorkerWebSocket {
              if (sharedClientState === 'error' || sharedClientState === 'idle') {
                console.log(`Shared mode: Received stream_resolution while in state '${sharedClientState}'. Ignoring.`);
              } else {
-               const physicalNewWidth = parseInt(String(obj.width), 10);
-               const physicalNewHeight = parseInt(String(obj.height), 10);
+               const physicalNewWidth = Number.parseInt(String(obj.width), 10);
+               const physicalNewHeight = Number.parseInt(String(obj.height), 10);
 
                if (physicalNewWidth > 0 && physicalNewHeight > 0) {
                  // Shared-mode sizing works in physical stream pixels; the
@@ -9321,8 +9333,8 @@ class WorkerWebSocket {
                }
              }
            } else {
-             const appliedWidth = parseInt(String(obj.width), 10);
-             const appliedHeight = parseInt(String(obj.height), 10);
+             const appliedWidth = Number.parseInt(String(obj.width), 10);
+             const appliedHeight = Number.parseInt(String(obj.height), 10);
              if (appliedWidth > 0 && appliedHeight > 0) {
                // The realized resolution can differ from the request (encoder
                // alignment, RandR cell snapping, a rejected mode-set); canvas,
@@ -9366,7 +9378,7 @@ class WorkerWebSocket {
             const cursorData: unknown = JSON.parse(event.data.substring(7));
             if (!isCursorData(cursorData)) throw new Error('not a cursor');
             if (window.webrtcInput && typeof window.webrtcInput.updateServerCursor === 'function') {
-                window.webrtcInput.updateServerCursor(cursorData);
+                void window.webrtcInput.updateServerCursor(cursorData);
             }
           } catch (e) {
             console.error('Error parsing cursor data:', e);
@@ -9378,7 +9390,7 @@ class WorkerWebSocket {
         } else if (event.data.startsWith('clipboard_start,')) {
             const parts = event.data.split(',');
             // Consumed at a payload's first frame, so message order decides which payload settles the connect-time fetch.
-            incomingClipboard.begin(parts[1], parseInt(parts[2], 10), consumeInitClipboardFetch());
+            incomingClipboard.begin(parts[1], Number.parseInt(parts[2], 10), consumeInitClipboardFetch());
         } else if (event.data.startsWith('clipboard_data,')) {
             // Handed to the worker as it arrives, so the page never holds the payload.
             incomingClipboard.push(event.data.substring(15));
@@ -9516,7 +9528,7 @@ class WorkerWebSocket {
             }, 50);
           }
           if (audioContext) {
-            try { audioContext.close(); } catch (e) { console.error("Error closing AudioContext on AUDIO_DISABLED:", e); }
+            audioContext.close().catch((e: unknown): void => { console.error("Error closing AudioContext on AUDIO_DISABLED:", e); });
             audioContext = null;
             releaseOutputRoute();
             audioWorkletNode = null;
@@ -9544,7 +9556,7 @@ class WorkerWebSocket {
             else if (!webcamDemandRefused) startWebcamCapture(true);
           } else if (subject === 'microphone' && microphoneEnabled && !pipelinesToggledByUser.has('microphone')) {
             if (wanted !== '1') stopMicrophoneCapture();
-            else if (!micDemandRefused) startMicrophoneCapture(true);
+            else if (!micDemandRefused) void startMicrophoneCapture(true);
           }
         }
       }
@@ -9592,7 +9604,7 @@ class WorkerWebSocket {
       clearInterval(backpressureIntervalId);
       backpressureIntervalId = null;
     }
-    releaseWakeLock();
+    void releaseWakeLock();
     if (isSharedMode) {
         console.error("Shared mode: WebSocket error. Resetting shared state to 'error'.");
         sharedClientState = 'error';
@@ -9669,7 +9681,7 @@ class WorkerWebSocket {
     isMicrophoneActive = false;
     // What a drop that does not come back soon gives up.
     const teardown = (): void => {
-      releaseWakeLock();
+      void releaseWakeLock();
       if (audioDecoderWorker) {
         audioDecoderWorker.postMessage({
           type: 'close'
@@ -9732,7 +9744,7 @@ class WorkerWebSocket {
    */
   const bindSessionSocket = (): void => {
     gzipTextSends(websocket!);
-    websocket!.onopen = onSocketOpen;
+    websocket!.onopen = (): void => { void onSocketOpen(); };
     websocket!.onmessage = onSocketMessage;
     websocket!.onerror = onSocketError;
     websocket!.onclose = onSocketClose;
@@ -9906,7 +9918,7 @@ const MULTIOPUS_CLIENT_LAYOUTS: Record<number, { streams: number; coupled: numbe
  * @returns 1, 2, 6, or 8; 2 when unset or unknown.
  */
 function getAudioChannelCount(): number {
-  const ch = parseInt(String(window.audio_channels), 10);
+  const ch = Number.parseInt(String(window.audio_channels), 10);
   return (ch === 1 || ch === 2 || ch === 6 || ch === 8) ? ch : 2;
 }
 
@@ -10808,7 +10820,7 @@ function startWebcamCapture(askedByServer: boolean = false): void {
       return line.port1;
     });
   }
-  webcamCapture.start(preferredWebcamDeviceId!);
+  void webcamCapture.start(preferredWebcamDeviceId!);
 }
 
 /** Stops the webcam uplink. */
@@ -10834,7 +10846,7 @@ function cleanup(): void {
     backpressureIntervalId = null;
   }
   clearSharedStallWatchdog();
-  releaseWakeLock();
+  void releaseWakeLock();
   stopReconnecting();
   if (window.isCleaningUp) return;
   window.isCleaningUp = true;
@@ -10945,12 +10957,15 @@ let lastKeyframeRequestTime = 0;
  * (a recreated stripe decoder, a shared viewer joining). The GOP is
  * infinite, so this is the only recovery path and shared viewers request
  * too; debounced here, harder for shared viewers, and rate-limited server-side.
+ * @param [replaced] For a decoder just rebuilt in place of the stream's last
+ *     one, which goes out at once.
  */
-function requestKeyframe(): void {
-    // A stream this browser cannot decode, whose encoder it cannot change, is not helped by one.
-    if (codecRefusalUnanswerable) return;
+function requestKeyframe(replaced = false): void {
+    // A stream this browser cannot decode, whose encoder it cannot change, is not helped by one,
+    // short of a decoder that replaced the one refusing it.
+    if (codecRefusalUnanswerable && !replaced) return;
     const now = performance.now();
-    if (now - lastKeyframeRequestTime < (isSharedMode ? 1500 : 500)) return;
+    if (!replaced && now - lastKeyframeRequestTime < (isSharedMode ? 1500 : 500)) return;
     lastKeyframeRequestTime = now;
     if (websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.send("REQUEST_KEYFRAME");
@@ -10973,8 +10988,7 @@ function restartDecodersForAcceleration(): void {
         try { videoWorker.postMessage({ type: 'closeDecoder' }); } catch (_) {}
     }
     clearAllVncStripeDecoders();
-    lastKeyframeRequestTime = 0;
-    requestKeyframe();
+    requestKeyframe(true);
 }
 
 /**
@@ -11059,7 +11073,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
             statusDisplayElement.classList.remove('hidden');
         }
     } else {
-        let crashCount = parseInt(window.localStorage.getItem(CRASH_COUNT_KEY) || '0');
+        let crashCount = Number.parseInt(window.localStorage.getItem(CRASH_COUNT_KEY) || '0');
         crashCount++;
         safeSetItem(CRASH_COUNT_KEY, crashCount.toString());
         const why = `decoder crash ${crashCount} in this browser (${context}: ${(error && error.message) || error})`;

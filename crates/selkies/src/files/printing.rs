@@ -805,13 +805,15 @@ impl PrintQueue {
             self.root.join("cupsd")
         };
         let staged = self.root.join("cupsd.new");
-        let prepared = self.prepare(&server_bin, &data_dir).and_then(|_| {
-            if in_place {
-                return Ok(());
+        let prepared = async {
+            self.prepare(&server_bin, &data_dir)?;
+            if !in_place {
+                tokio::fs::copy(&cupsd, &staged).await?;
+                tokio::fs::rename(&staged, &program).await?;
             }
-            std::fs::copy(&cupsd, &staged)?;
-            std::fs::rename(&staged, &program)
-        });
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
         if let Err(e) = prepared {
             log::warn!(target: "printing", "No print queue: cannot set the scheduler up under {}: {e}", self.root.display());
             return false;

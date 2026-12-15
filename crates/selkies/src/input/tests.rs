@@ -1885,6 +1885,105 @@ async fn finger_scroll() {
     );
 }
 
+/// A click sent right behind a key waits for the keyboard worker, as a scroll does, so a
+/// Ctrl-click's press lands with its Control down and before Control's release.
+#[tokio::test]
+async fn a_click_waits_behind_queued_keys() {
+    let seat = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let (h, _) = wayland(seat.clone(), false);
+    for msg in [
+        format!("kd,{CONTROL_L}"),
+        "m,1,1,1,0,1".into(),
+        format!("ku,{CONTROL_L}"),
+        "m,1,1,0,0,2".into(),
+    ] {
+        h.on_message(&msg, "primary", A).await;
+    }
+    let queued: Vec<(&str, u32, u32)> = h
+        .state
+        .lock()
+        .wl_queue
+        .iter()
+        .map(|item| match item {
+            KeyItem::Kd(keysym) => ("kd", *keysym, 1),
+            KeyItem::Ku(keysym) => ("ku", *keysym, 0),
+            KeyItem::Button(_, button, state) => ("button", *button, *state),
+            _ => panic!("only the keys and the buttons are queued"),
+        })
+        .collect();
+    assert_eq!(
+        queued,
+        [
+            ("kd", CONTROL_L, 1),
+            ("button", 272, 1),
+            ("ku", CONTROL_L, 0),
+            ("button", 272, 0)
+        ],
+        "the buttons wait in order between the keys"
+    );
+    assert!(seat.buttons.lock().unwrap().is_empty());
+    h.start_tasks();
+    settle(&h).await;
+    assert_eq!(
+        *seat.buttons.lock().unwrap(),
+        [(272, 1), (272, 0)],
+        "and the worker gives them to the seat"
+    );
+    assert!(
+        seat.pressed().is_empty(),
+        "with Control released after them"
+    );
+    h.disconnect().await;
+}
+
+/// A drag begun behind a key the keyboard worker has yet to type still starts where it was
+/// pressed: its motion goes to the seat at once, so the held press goes back there.
+#[tokio::test]
+async fn a_drag_behind_queued_keys_keeps_its_press_position() {
+    let seat = Arc::new(FakeSeat::new(""));
+    let (h, _) = wayland(seat.clone(), false);
+    h.state.lock().keyboard_busy = true;
+    for msg in ["m,100,100,1,0,1", "m,400,400,1,0,2", "m,400,400,0,0,3"] {
+        h.on_message(msg, "primary", A).await;
+    }
+    assert!(seat.buttons.lock().unwrap().is_empty(), "both buttons wait");
+    h.state.lock().keyboard_busy = false;
+    h.start_tasks();
+    settle(&h).await;
+    assert_eq!(*seat.buttons.lock().unwrap(), [(272, 1), (272, 0)]);
+    let moves: Vec<(f64, f64)> = seat
+        .moves
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, x, y)| (*x, *y))
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            (100.0, 100.0),
+            (400.0, 400.0),
+            (400.0, 400.0),
+            (100.0, 100.0),
+            (400.0, 400.0)
+        ],
+        "the press goes back to 100,100 and returns; the release is where the pointer is"
+    );
+    h.disconnect().await;
+}
+
+/// A release still queued behind a key when the handler goes reaches the seat first.
+#[tokio::test]
+async fn disconnect_lets_a_queued_release_out() {
+    let seat = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    send(&h, &["m,1,1,1,0,1"], A).await;
+    h.state.lock().keyboard_busy = true;
+    h.disconnect().await;
+    assert_eq!(*seat.buttons.lock().unwrap(), [(272, 1), (272, 0)]);
+}
+
 /// Three unbound letters cost the runtime nothing but the binds.
 #[tokio::test]
 async fn ime_binds_keep_the_runtime_free() {
@@ -2254,10 +2353,12 @@ async fn back_button_is_one_chord_on_the_queue() {
     );
     assert_eq!(h.state.lock().wl_queue.len(), 2);
     h.on_message("m,1,1,32,0", "primary", A).await;
-    assert_eq!(
-        *seat.buttons.lock().unwrap(),
-        [(272, 1)],
-        "the eraser clicks like the pen tip"
+    assert!(
+        matches!(
+            h.state.lock().wl_queue.back(),
+            Some(KeyItem::Button(_, 272, 1))
+        ),
+        "the eraser clicks like the pen tip, behind the chord"
     );
 }
 
@@ -2346,9 +2447,10 @@ async fn real_x_server_round_trip() {
     h.release_conn(1);
 
     // A layout with a second group: the group is locked around the key and put back.
-    let set = std::process::Command::new("setxkbmap")
+    let set = tokio::process::Command::new("setxkbmap")
         .args(["us,ru"])
         .status()
+        .await
         .unwrap();
     assert!(set.success());
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2389,9 +2491,10 @@ async fn real_x_server_round_trip() {
         .await
         .unwrap();
     assert_eq!(locked, 0, "the lock goes back once its linger ends");
-    let set = std::process::Command::new("setxkbmap")
+    let set = tokio::process::Command::new("setxkbmap")
         .args(["us"])
         .status()
+        .await
         .unwrap();
     assert!(set.success());
 

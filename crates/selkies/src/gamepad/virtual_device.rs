@@ -366,13 +366,15 @@ impl VirtualInputDevice {
             &self.uniq,
             &self.caps,
         );
-        if let Err(e) = std::fs::create_dir_all(&self.sock_dir) {
+        if let Err(e) = tokio::fs::create_dir_all(&self.sock_dir).await {
             warn!(target: "gamepad", "{}: cannot create {}: {e}", self.name, self.sock_dir.display());
             return false;
         }
         for num in UDYN_EVENT_BASE..UDYN_EVENT_BASE + UDYN_MAX {
             let sock = self.sock_dir.join(format!("selkies_event{num}.sock"));
-            if sock.exists() && (!Self::stale(&sock) || std::fs::remove_file(&sock).is_err()) {
+            if sock.exists()
+                && (!Self::stale(&sock) || tokio::fs::remove_file(&sock).await.is_err())
+            {
                 continue;
             }
             let desc_path = self.sock_dir.join(format!("selkies_event{num}.desc"));
@@ -380,14 +382,17 @@ impl VirtualInputDevice {
                 "selkies_event{num}.desc.tmp.{}",
                 std::process::id()
             ));
-            let bound = std::fs::write(&tmp, &desc)
-                .and_then(|_| std::fs::rename(&tmp, &desc_path))
-                .and_then(|_| UnixListener::bind(&sock));
+            let bound = async {
+                tokio::fs::write(&tmp, &desc).await?;
+                tokio::fs::rename(&tmp, &desc_path).await?;
+                UnixListener::bind(&sock)
+            }
+            .await;
             let listener = match bound {
                 Ok(listener) => listener,
                 Err(e) => {
                     debug!(target: "gamepad", "{}: node {num} unavailable ({e}).", self.name);
-                    let _ = std::fs::remove_file(&tmp);
+                    let _ = tokio::fs::remove_file(&tmp).await;
                     continue;
                 }
             };
@@ -504,8 +509,10 @@ impl VirtualInputDevice {
                     clippy::disallowed_methods,
                     reason = "the node's socket and descriptor in the gamepad socket directory, numbered by the server"
                 )]
-                let _ =
-                    std::fs::remove_file(self.sock_dir.join(format!("selkies_event{num}{suffix}")));
+                let _ = tokio::fs::remove_file(
+                    self.sock_dir.join(format!("selkies_event{num}{suffix}")),
+                )
+                .await;
             }
         }
     }

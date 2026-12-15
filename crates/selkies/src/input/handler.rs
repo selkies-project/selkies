@@ -175,6 +175,9 @@ pub(crate) enum KeyItem {
     Ku(u32),
     Scroll(f64, f64),
     FingerScroll(Option<(f64, f64)>),
+    /// An evdev button code, pressed (1) or released (0), at the position its message put the
+    /// pointer (None for a delta).
+    Button(Option<(f64, f64)>, u32, u32),
     Chord(Vec<(u32, bool)>),
     /// A reset; the sender is a server-side reset awaiting it, None from a client.
     Kr(Option<oneshot::Sender<()>>),
@@ -695,8 +698,12 @@ impl Dispatcher {
         for conn in conns {
             self.drop_pointer_echo(conn);
         }
-        // Before the pointer backends go away, or a held button stays pressed for good.
+        // Before the pointer backends go away, or a held button stays pressed for good; the
+        // Wayland reset drains a release still queued behind keys in the worker.
         self.release_mouse_buttons().await;
+        if self.cfg.is_wayland {
+            self.reset_keyboard().await;
+        }
         if let Some(x) = self.x() {
             x.send(|s| s.keyboard.release_group_lock());
             x.drain().await;
@@ -736,7 +743,8 @@ impl Dispatcher {
     /// Enqueue input for the Wayland keyboard worker, evicting the oldest entry on overflow so
     /// a message flood cannot grow the queue without bound. A held key orphaned by an evicted
     /// release is recovered by the stale sweep, which only covers keysyms tracked in
-    /// `pressed_keys`; server-generated sequences go through `enqueue_chord` instead.
+    /// `pressed_keys`; server-generated sequences go through `enqueue_chord` instead. A button
+    /// whose release is evicted stays down until that button's next click.
     pub(crate) fn enqueue(&self, item: KeyItem) {
         {
             let mut st = self.state.lock();
@@ -926,6 +934,10 @@ impl Dispatcher {
                 self.flush_text_buffer(buffer).await;
                 self.inject_finger_scroll(delta);
             }
+            KeyItem::Button(at, button, state) => {
+                self.flush_text_buffer(buffer).await;
+                self.inject_held_button(at, button, state);
+            }
             KeyItem::Chord(keys) => {
                 // Back-to-back, so no other queued key lands inside the chord.
                 self.flush_text_buffer(buffer).await;
@@ -984,22 +996,69 @@ impl Dispatcher {
         }
     }
 
-    /// Scroll the Wayland seat, behind any key still waiting in the keyboard worker: keys
-    /// reach the seat through the worker and pointer events straight from the message, so a
-    /// modifier and a wheel click sent back to back (a pinch, which arrives as Ctrl+wheel) would
-    /// otherwise scroll before the modifier is down. With nothing queued the click goes out at
-    /// once.
+    /// Whether a key is still waiting in the Wayland keyboard worker. Keys reach the seat
+    /// through the worker and pointer events straight from the message, so a pointer event sent
+    /// right behind a key waits in the worker too while this holds: a modifier and a click or a
+    /// wheel click sent back to back (a Ctrl-click; a pinch, which arrives as Ctrl+wheel) would
+    /// otherwise land before the modifier is down, or after its release.
+    fn behind_keys(&self) -> bool {
+        let st = self.state.lock();
+        !st.wl_queue.is_empty() || st.keyboard_busy
+    }
+
+    /// Scroll the Wayland seat, behind any key still waiting in the keyboard worker
+    /// (`behind_keys`); with nothing queued the click goes out at once.
     pub(crate) fn wl_scroll(&self, dx: f64, dy: f64) {
-        let queued = {
-            let st = self.state.lock();
-            !st.wl_queue.is_empty() || st.keyboard_busy
-        };
-        if queued {
+        if self.behind_keys() {
             self.enqueue(KeyItem::Scroll(dx, dy));
         } else if let Some(seat) = &self.seat
             && let Err(e) = seat.inject_mouse_scroll(dx, dy)
         {
             debug!(target: "input", "scroll injection failed: {e}");
+        }
+    }
+
+    /// Press or release a button on the Wayland seat, behind any key still waiting in the
+    /// keyboard worker (`behind_keys`); `at` is where its message put the pointer, None for a
+    /// delta.
+    pub(crate) fn wl_button(&self, at: Option<(f64, f64)>, button: u32, state: u32) {
+        if self.behind_keys() {
+            self.enqueue(KeyItem::Button(at, button, state));
+        } else {
+            self.inject_button(button, state);
+        }
+    }
+
+    /// A button the keyboard worker held back. The motion behind it went to the seat at once,
+    /// so the pointer goes back where the button's own message put it, and returns to where
+    /// that motion left it: a drag begun behind a key still starts where it was pressed.
+    fn inject_held_button(&self, at: Option<(f64, f64)>, button: u32, state: u32) {
+        let Some(seat) = &self.seat else { return };
+        let latest = {
+            let st = self.state.lock();
+            (!st.pointer.stale)
+                .then(|| (f64::from(st.pointer.last_x), f64::from(st.pointer.last_y)))
+        };
+        let away = at.filter(|_| at != latest);
+        let warp = |(x, y): (f64, f64)| {
+            if let Ok(Some(n)) = seat.inject_mouse_move(x, y) {
+                self.state.lock().wl_motion = Some(n);
+            }
+        };
+        if let Some(at) = away {
+            warp(at);
+        }
+        self.inject_button(button, state);
+        if let (Some(_), Some(latest)) = (away, latest) {
+            warp(latest);
+        }
+    }
+
+    fn inject_button(&self, button: u32, state: u32) {
+        if let Some(seat) = &self.seat
+            && let Err(e) = seat.inject_mouse_button(button, state)
+        {
+            debug!(target: "input", "button injection failed: {e}");
         }
     }
 
@@ -1026,13 +1085,9 @@ impl Dispatcher {
     }
 
     /// A touchpad's scroll on the Wayland seat, or its end with None, behind any key still
-    /// waiting in the keyboard worker, as `wl_scroll` is.
+    /// waiting in the keyboard worker (`behind_keys`).
     pub(crate) fn wl_finger_scroll(&self, delta: Option<(f64, f64)>) {
-        let queued = {
-            let st = self.state.lock();
-            !st.wl_queue.is_empty() || st.keyboard_busy
-        };
-        if queued {
+        if self.behind_keys() {
             self.enqueue(KeyItem::FingerScroll(delta));
         } else {
             self.inject_finger_scroll(delta);

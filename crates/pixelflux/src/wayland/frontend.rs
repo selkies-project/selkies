@@ -1284,6 +1284,10 @@ pub struct AppState {
     /// When idle frame callbacks were last serviced, bounding the wake
     /// handler's servicing to frame pace under an input storm.
     pub last_idle_service_at: Option<Instant>,
+    /// A capture started in this dispatch, possibly inside the frame timer's own callback: the
+    /// event loop then fires the timer at once rather than at its pending (often idle) deadline,
+    /// for the capture's first frame and its clients' frame callbacks.
+    pub capture_started: bool,
     /// Deliver threads of stopped captures, joined without blocking the event
     /// loop: the timer tick reaps the finished ones, and the shutdown Barrier
     /// drains the rest so nothing that can attach to Python outlives it.

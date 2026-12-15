@@ -11,7 +11,8 @@
  * it lands, a tile every block of which a later clear reached is not decoded,
  * a reset drops a tile decoding across it, a server's that counts its stamps
  * from the beginning again included, and a tile of another frame size
- * starts the canvas over. The canvas sits at the shown sink's box above it,
+ * starts the canvas over. The canvas is sized, put in the page and given a
+ * context only by the first tile; it sits at the shown sink's box above it,
  * takes no pointer, and shows only while it holds a tile and a sink is shown. The canvas, its context,
  * the decoder, and the observers are stand-ins: the context keeps which tile
  * covers each pixel.
@@ -49,7 +50,8 @@ const context = {
         paint(x, y, bitmap.width, bitmap.height, bitmap.tag);
     },
 };
-Object.assign(canvas, { getContext: () => context });
+let contexts = 0;
+Object.assign(canvas, { getContext: () => { contexts++; return context; } });
 
 /** The decodes asked for, settled by hand. */
 const decodes: { tag: string; settle: () => void }[] = [];
@@ -101,17 +103,18 @@ async function land(): Promise<void> {
 }
 
 overlay.receive(message(2, 1, FRAME, []));
-check('a reset sizes the canvas for the frame and lays it at the sink\'s box', canvas.width === 64 && canvas.height === 32
+check('a reset leaves the canvas unsized, out of the page and without a context until a tile comes',
+    canvas.width === 0 && canvas.parentElement === null && contexts === 0, { width: canvas.width, contexts });
+
+overlay.receive(tile(2, 0, 0, 32, 16, 'a'));
+await land();
+check('a tile lands where it says', at(0, 0) === 'a' && at(31, 15) === 'a' && at(32, 0) === null, [at(0, 0), at(31, 15), at(32, 0)]);
+check('the first tile gives the canvas its context, sizes it for the frame and shows it at the sink\'s box', contexts === 1 && canvas.width === 64 && canvas.height === 32
+    && canvas.parentElement === container && canvas.style.cssText.includes('display:block')
     && canvas.style.cssText.includes('left:0px') && canvas.style.cssText.includes('top:40px')
     && canvas.style.cssText.includes('width:64px') && canvas.style.cssText.includes('object-fit:contain')
     && canvas.style.cssText.includes('image-rendering:pixelated') && canvas.style.cssText.includes('pointer-events:none')
     && canvas.style.cssText.includes('z-index:2'), canvas.style.cssText);
-
-const shownBefore = canvas.style.cssText.includes('display:block');
-overlay.receive(tile(2, 0, 0, 32, 16, 'a'));
-await land();
-check('a tile lands where it says, the canvas shown once it holds one', at(0, 0) === 'a' && at(31, 15) === 'a' && at(32, 0) === null
-    && !shownBefore && canvas.style.cssText.includes('display:block'), [at(0, 0), at(31, 15), at(32, 0), shownBefore]);
 
 overlay.receive(clear(3, [16, 0, 16, 16]));
 check('a clear takes the tile off the blocks it names', at(15, 0) === 'a' && at(16, 0) === null, [at(15, 0), at(16, 0)]);

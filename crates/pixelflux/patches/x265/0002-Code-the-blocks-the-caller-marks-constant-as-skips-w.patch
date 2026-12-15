@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: thelamer <ryankuba@gmail.com>
 Date: Sat, 7 Nov 2026 18:22:47 -0500
-Subject: [PATCH 2/4] Code the blocks the caller marks constant as skips
+Subject: [PATCH 2/5] Code the blocks the caller marks constant as skips
  without analysis
 
 A screen encoder knows which 16x16 blocks of a picture are the frame before's; the analysis of
@@ -29,10 +29,10 @@ for bit.
  5 files changed, 136 insertions(+), 1 deletion(-)
 
 diff --git a/source/common/frame.cpp b/source/common/frame.cpp
-index ac54c34..d462928 100644
+index 379a2df..ca3f97d 100644
 --- a/source/common/frame.cpp
 +++ b/source/common/frame.cpp
-@@ -41,6 +41,8 @@ Frame::Frame()
+@@ -40,6 +40,8 @@ Frame::Frame()
      for (int i = 0; i < NUM_RECON_VERSION; i++)
          m_reconPic[i] = NULL;
      m_quantOffsets = NULL;
@@ -41,15 +41,15 @@ index ac54c34..d462928 100644
      m_next = NULL;
      m_prev = NULL;
      m_param = NULL;
-@@ -190,6 +192,7 @@ bool Frame::create(x265_param *param, float* quantOffsets)
+@@ -191,6 +193,7 @@ bool Frame::create(x265_param *param, float* quantOffsets)
                                                          m_lowres.maxBlocksInRow * m_lowres.maxBlocksInCol;
              m_quantOffsets = new float[cuCount];
          }
 +        m_constantBlocksBuf = new uint8_t[((param->sourceWidth + 15) >> 4) * ((param->sourceHeight + 15) >> 4)];
-         return true;
-     }
-     return false;
-@@ -371,6 +374,13 @@ void Frame::destroy()
+ #ifdef ENABLE_MLCTUPRED
+         if (param->bEnableMLCTUPred && (param->maxCUSize == 64 || param->maxCUSize == 32))
+         {
+@@ -356,6 +359,13 @@ void Frame::destroy()
          delete[] m_quantOffsets;
      }
  
@@ -64,10 +64,10 @@ index ac54c34..d462928 100644
      {
          for (int i = 0; i < m_userSEI.numPayloads; i++)
 diff --git a/source/common/frame.h b/source/common/frame.h
-index 5b7b1e6..5c56c59 100644
+index f8ed3b7..dd20dbc 100644
 --- a/source/common/frame.h
 +++ b/source/common/frame.h
-@@ -106,6 +106,8 @@ public:
+@@ -105,6 +105,8 @@ public:
      bool                   m_reconfigureRc;
  
      float*                 m_quantOffsets;       // points to quantOffsets in x265_picture
@@ -77,10 +77,10 @@ index 5b7b1e6..5c56c59 100644
      uint32_t               m_picStruct;          // picture structure SEI message
      x265_dolby_vision_rpu  m_rpu;
 diff --git a/source/encoder/analysis.cpp b/source/encoder/analysis.cpp
-index 06f5385..60f985b 100644
+index c222ea7..a395c4d 100644
 --- a/source/encoder/analysis.cpp
 +++ b/source/encoder/analysis.cpp
-@@ -1547,6 +1547,18 @@ SplitData Analysis::compressInterCU_rd0_4(const CUData& parentCTU, const CUGeom&
+@@ -1604,6 +1604,18 @@ SplitData Analysis::compressInterCU_rd0_4(const CUData& parentCTU, const CUGeom&
              md.pred[PRED_2Nx2N].sa8dCost = 0;
          }
  
@@ -99,7 +99,7 @@ index 06f5385..60f985b 100644
          if (m_param->bCTUInfo && depth <= parentCTU.m_cuDepth[cuGeom.absPartIdx])
          {
              if (bDecidedDepth && m_additionalCtuInfo[cuGeom.absPartIdx])
-@@ -1740,7 +1752,7 @@ SplitData Analysis::compressInterCU_rd0_4(const CUData& parentCTU, const CUGeom&
+@@ -1797,7 +1809,7 @@ SplitData Analysis::compressInterCU_rd0_4(const CUData& parentCTU, const CUGeom&
           *   2  3 */
          uint32_t allSplitRefs = splitData[0].splitRefs | splitData[1].splitRefs | splitData[2].splitRefs | splitData[3].splitRefs;
          /* Step 3. Evaluate ME (2Nx2N, rect, amp) and intra modes at current depth */
@@ -108,7 +108,7 @@ index 06f5385..60f985b 100644
          {
              if (m_slice->m_pps->bUseDQP && depth <= m_slice->m_pps->maxCuDQPDepth && m_slice->m_pps->maxCuDQPDepth != 0)
                  setLambdaFromQP(parentCTU, qp);
-@@ -3435,6 +3447,82 @@ void Analysis::checkMerge2Nx2N_rd0_4(Mode& skip, Mode& merge, const CUGeom& cuGe
+@@ -3493,6 +3505,82 @@ void Analysis::checkMerge2Nx2N_rd0_4(Mode& skip, Mode& merge, const CUGeom& cuGe
      checkDQP(*md.bestMode, cuGeom);
  }
  
@@ -192,10 +192,10 @@ index 06f5385..60f985b 100644
  void Analysis::checkMerge2Nx2N_rd5_6(Mode& skip, Mode& merge, const CUGeom& cuGeom)
  {
 diff --git a/source/encoder/analysis.h b/source/encoder/analysis.h
-index 9dfb34d..a3b7ec8 100644
+index 14b1b9d..d6b7eb3 100644
 --- a/source/encoder/analysis.h
 +++ b/source/encoder/analysis.h
-@@ -209,6 +209,8 @@ protected:
+@@ -214,6 +214,8 @@ protected:
  
      /* measure merge and skip */
      void checkMerge2Nx2N_rd0_4(Mode& skip, Mode& merge, const CUGeom& cuGeom);
@@ -205,10 +205,10 @@ index 9dfb34d..a3b7ec8 100644
  
      /* measure inter options */
 diff --git a/source/encoder/encoder.cpp b/source/encoder/encoder.cpp
-index b20a0b1..4571310 100644
+index fbe2083..669224f 100644
 --- a/source/encoder/encoder.cpp
 +++ b/source/encoder/encoder.cpp
-@@ -1723,6 +1723,23 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
+@@ -1813,6 +1813,23 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
  #endif
              }
  
@@ -232,7 +232,7 @@ index b20a0b1..4571310 100644
              /* Copy input picture into a Frame and PicYuv, send to lookahead */
              inFrame[layer]->m_fencPic->copyFromPicture(*inputPic[!m_param->format ? (m_param->numScalableLayers > 1) ? 0 : layer : 0], *m_param, m_sps.conformanceWindow.rightOffset, m_sps.conformanceWindow.bottomOffset, !layer);
  
-@@ -1786,6 +1803,22 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
+@@ -1922,6 +1939,22 @@ int Encoder::encode(const x265_picture* pic_in, x265_picture* pic_out)
              memcpy(inFrame[0]->m_quantOffsets, inputPic[0]->quantOffsets, cuCount * sizeof(float));
          }
  

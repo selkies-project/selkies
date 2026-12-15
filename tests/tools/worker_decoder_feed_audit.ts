@@ -20,11 +20,17 @@
  * each case counts the configures and chunks it posts, the key frame
  * requests it sends, and the times it starts the stream.
  *
+ * The worker's decoder, fed so, tells the page every second how many frames
+ * it presented, as it does for the socket worker's feed: the page's no-output
+ * watchdog reads that, and without it trips on a decoder that is presenting.
+ * A decoder the fallback ladder rebuilds asks for its key frame even where the
+ * stream stands refused, which the requests of a decoder waiting on one do not.
+ *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 import vm from 'node:vm';
-import { CORE, declaration, readSource } from './core_source.ts';
+import { CORE, declaration, readSource, workerSource } from './core_source.ts';
 
 let failed = 0;
 
@@ -146,6 +152,80 @@ for (const framing of ['annexb', 'avcc'] as const) {
   const resized = f.take();
   check('avcc: a delta frame at a new size is dropped behind a request too, leaving the decoder as it is',
         same(resized, ['config', 'key', 'request']), resized);
+}
+
+{
+  const posted: Record<string, unknown>[] = [];
+  const ticks: Array<() => void> = [];
+  const scope: Record<string, unknown> = {
+    ArrayBuffer,
+    Uint8Array,
+    VideoDecoder: class {
+      static isConfigSupported(): Promise<{ supported: boolean }> { return Promise.resolve({ supported: true }); }
+      state = 'unconfigured';
+      decodeQueueSize = 0;
+      private readonly output: (frame: object) => void;
+      constructor(init: { output: (frame: object) => void }) { this.output = init.output; }
+      configure(): void { this.state = 'configured'; }
+      decode(chunk: { timestamp: number }): void {
+        this.output({ format: 'I420', timestamp: chunk.timestamp, displayWidth: 1280, displayHeight: 720, close: (): void => undefined });
+      }
+      reset(): void { this.state = 'unconfigured'; }
+      close(): void { this.state = 'closed'; }
+    },
+    EncodedVideoChunk: class {
+      readonly timestamp: number;
+      constructor(init: { timestamp: number }) { this.timestamp = init.timestamp; }
+    },
+    performance,
+    setInterval: (fn: () => void): number => ticks.push(fn),
+    clearInterval: (): void => undefined,
+    setTimeout,
+    clearTimeout,
+    console,
+    navigator: { userAgent: '', platform: '' },
+  };
+  const self: { postMessage: (m: Record<string, unknown>) => void; onmessage: ((e: { data: Record<string, unknown> }) => void) | null } = {
+    postMessage: (m: Record<string, unknown>): void => { posted.push(m); },
+    onmessage: null,
+  };
+  scope.self = self;
+  vm.createContext(scope);
+  new vm.Script(workerSource(readSource(CORE), 'VIDEO_WORKER_SRC'), { filename: 'video-worker.js' }).runInContext(scope);
+  self.onmessage?.({ data: { type: 'decoderConfig', codec: CODEC, codedWidth: 1280, codedHeight: 720, software: false, description: null } });
+  for (let id = 1; id <= 30; id++) {
+    self.onmessage?.({ data: { type: 'chunk', key: id === 1, data: new ArrayBuffer(8), timestamp: id, frameId: id, reference: id === 1 ? id : id - 1, at: NaN } });
+  }
+  for (const tick of ticks) tick();
+  const stats = posted.filter((m) => m.type === 'wireStats');
+  check('a decoder the page feeds reports the frames it presented each second, with no socket worker wired to it',
+        stats.length === 1 && stats[0].presents === 30, stats);
+}
+
+{
+  const sent: string[] = [];
+  const context: Record<string, unknown> = vm.createContext({
+    performance,
+    isSharedMode: false,
+    codecRefusalUnanswerable: true,
+    lastKeyframeRequestTime: 0,
+    WebSocket: { OPEN: 1 },
+    websocket: { readyState: 1, send: (m: string): void => { sent.push(m); } },
+    requests: { keyframes: 0 },
+    videoWorker: null,
+    clearAllVncStripeDecoders: (): void => undefined,
+  });
+  const core = readSource(CORE);
+  vm.runInContext(`${declaration(core, 'requestKeyframe')}\n${declaration(core, 'restartDecodersForAcceleration')}`, context,
+    { filename: 'selkies-ws-core.js' });
+  const run = (call: string): number => { const before = sent.length; vm.runInContext(call, context); return sent.length - before; };
+  check('a stream refused with no encoder to step to asks for no key frame for a decoder waiting on one',
+        run('requestKeyframe()') === 0, sent);
+  check('the decoder the fallback ladder rebuilt in its place asks for one at once',
+        run('restartDecodersForAcceleration()') === 1, sent);
+  context.codecRefusalUnanswerable = false;
+  check('where nothing is refused, a waiting decoder asking right after a rebuild is held to the debounce, and a rebuild is not',
+        run('requestKeyframe()') === 0 && run('restartDecodersForAcceleration()') === 1, sent);
 }
 
 console.log(`[worker-decoder-feed] ${failed ? 'FAILED' : 'OK'}`);

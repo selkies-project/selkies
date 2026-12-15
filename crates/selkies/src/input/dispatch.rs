@@ -905,54 +905,33 @@ impl Dispatcher {
                 }
             }
             let mag = f64::from(scroll_magnitude.max(1));
+            let at = (!mv.relative).then(|| (f64::from(mv.x), f64::from(mv.y)));
             for bit in changed_bits {
                 let pressed = button_mask & bit != 0;
-                let state = u32::from(pressed);
-                let result = match bit {
-                    1 => seat.inject_mouse_button(WL_BTN_LEFT, state),
-                    2 => seat.inject_mouse_button(WL_BTN_MIDDLE, state),
-                    4 => seat.inject_mouse_button(WL_BTN_RIGHT, state),
-                    8 | 16 if !pressed => Ok(()),
-                    8 if scroll_magnitude > 0 => {
-                        self.wl_scroll(0.0, 10.0 * mag);
-                        Ok(())
-                    }
-                    16 if scroll_magnitude > 0 => {
-                        self.wl_scroll(0.0, -10.0 * mag);
-                        Ok(())
-                    }
+                match bit {
+                    1 => self.wl_button(at, WL_BTN_LEFT, u32::from(pressed)),
+                    2 => self.wl_button(at, WL_BTN_MIDDLE, u32::from(pressed)),
+                    4 => self.wl_button(at, WL_BTN_RIGHT, u32::from(pressed)),
+                    8 | 16 if !pressed => {}
+                    8 if scroll_magnitude > 0 => self.wl_scroll(0.0, 10.0 * mag),
+                    16 if scroll_magnitude > 0 => self.wl_scroll(0.0, -10.0 * mag),
                     // Queued behind pending keys like any key event: direct injection could
                     // land between a kd and its ku.
-                    8 => {
-                        self.enqueue_chord(vec![
-                            (KEYSYM_ALT_L, true),
-                            (KEYSYM_LEFT_ARROW, true),
-                            (KEYSYM_LEFT_ARROW, false),
-                            (KEYSYM_ALT_L, false),
-                        ]);
-                        Ok(())
-                    }
-                    16 => {
-                        self.enqueue_chord(vec![
-                            (KEYSYM_ALT_L, true),
-                            (KEYSYM_RIGHT_ARROW, true),
-                            (KEYSYM_RIGHT_ARROW, false),
-                            (KEYSYM_ALT_L, false),
-                        ]);
-                        Ok(())
-                    }
-                    64 if scroll_magnitude > 0 && pressed => {
-                        self.wl_scroll(-10.0 * mag, 0.0);
-                        Ok(())
-                    }
-                    128 if scroll_magnitude > 0 && pressed => {
-                        self.wl_scroll(10.0 * mag, 0.0);
-                        Ok(())
-                    }
-                    _ => Ok(()),
-                };
-                if let Err(e) = result {
-                    debug!(target: "input", "button injection failed: {e}");
+                    8 => self.enqueue_chord(vec![
+                        (KEYSYM_ALT_L, true),
+                        (KEYSYM_LEFT_ARROW, true),
+                        (KEYSYM_LEFT_ARROW, false),
+                        (KEYSYM_ALT_L, false),
+                    ]),
+                    16 => self.enqueue_chord(vec![
+                        (KEYSYM_ALT_L, true),
+                        (KEYSYM_RIGHT_ARROW, true),
+                        (KEYSYM_RIGHT_ARROW, false),
+                        (KEYSYM_ALT_L, false),
+                    ]),
+                    64 if scroll_magnitude > 0 && pressed => self.wl_scroll(-10.0 * mag, 0.0),
+                    128 if scroll_magnitude > 0 && pressed => self.wl_scroll(10.0 * mag, 0.0),
+                    _ => {}
                 }
             }
             self.state.lock().pointer.button_mask = button_mask;

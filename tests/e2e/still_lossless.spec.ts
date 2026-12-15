@@ -15,13 +15,15 @@
 // does rather than the tiles laid over the old one, and on a second page
 // joining. With the setting off the same screenshot never matches, which is
 // what shows the check reads the overlay and not a video that happens to be
-// exact. A Wayland session encodes in software, since
-// a zero-copy session sends no tiles; an X11 one on the encode node, and on the
+// exact. WebKit's cells hold it to the 4:2:0 picture with no tiles, which its
+// Linux ports do not ask for. A Wayland session encodes in software, since a
+// zero-copy session sends no tiles; an X11 one on the encode node, and on the
 // software encoder with a -cpu suffix, where the capture converts the shared
 // framebuffer to planes and copies the pixels only for a refresh. A -dpr2
 // suffix shows the stream on a page of two device pixels to the CSS pixel, one
-// stream pixel to each, on X11, whose screen a page's scale leaves unscaled. The tiles' canvas is held to the box of the element
-// showing the video as well.
+// stream pixel to each, on X11, whose screen a page's scale leaves unscaled.
+// The tiles' canvas is held to the box of the element showing the video as
+// well.
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -167,7 +169,10 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
     const background = wayland ? WL_FILL : 0;
     // Firefox answers an H.264 m-line only from the profile carrying the OpenH264 plugin.
     const persistent = engine === 'firefox' && mode === 'webrtc';
-    const browser: Browser | null = persistent ? null : await launchBrowser(engine);
+    // A Firefox screenshot snapshots the worker's OffscreenCanvas from the page thread, and on the
+    // shared buffer provider page and worker can stall until the 10 s snapshot timeout.
+    const browser: Browser | null = persistent ? null
+        : await launchBrowser(engine, { 'gfx.offscreencanvas.shared-provider': false });
     const held: Held[] = [];
     let ctx: BrowserContext | null = null;
     const viewport = { width: FRAME.width / dpr, height: FRAME.height / dpr };
@@ -188,10 +193,16 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
 
         const first = pattern(false);
         held.push(await paint(host, wayland, first));
-        if (!on) {
+        if (!on || engine === 'webkit') {
             await sleep(3000);
             const seen = await compare(page, place, dpr, first, background);
-            res.check(`[${tag}] without the setting the 4:2:0 picture misses the exact colors`, seen.off > 0, seen);
+            if (on) {
+                // WebKit's Linux ports ask for no tiles: rendering in software, their video under the tiles showed changes late.
+                const canvas = await within(page.evaluate(() => document.getElementById('stillOverlay') !== null));
+                res.check(`[${tag}] WebKit is sent no tiles: no tile canvas, and the 4:2:0 picture misses the exact colors`, !canvas && seen.off > 0, { canvas, ...seen });
+            } else {
+                res.check(`[${tag}] without the setting the 4:2:0 picture misses the exact colors`, seen.off > 0, seen);
+            }
             return;
         }
         const [took, seen] = await waitExact(page, place, dpr, first, background, EXACT_S + SLACK_S + 5);
@@ -259,7 +270,7 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
 // -dpr2 one a page of two device pixels to the CSS pixel.
 const SELECTORS = ['x11-ws-chromium', 'x11-ws-firefox', 'x11-ws-webkit', 'x11-wr-chromium', 'x11-wr-firefox', 'x11-wr-webkit',
     'wl-ws-chromium', 'wl-ws-firefox', 'wl-ws-webkit', 'wl-wr-chromium', 'wl-wr-firefox', 'wl-wr-webkit',
-    'x11-ws-chromium-cpu', 'x11-wr-chromium-cpu', 'x11-ws-chromium-dpr2', 'x11-wr-firefox-dpr2', 'x11-ws-webkit-dpr2',
+    'x11-ws-chromium-cpu', 'x11-wr-chromium-cpu', 'x11-ws-chromium-dpr2', 'x11-wr-firefox-dpr2', 'x11-ws-firefox-dpr2',
     'x11-wr-chromium-dpr2', 'x11-ws-chromium-off', 'wl-wr-chromium-off'];
 
 for (const selector of SELECTORS) {

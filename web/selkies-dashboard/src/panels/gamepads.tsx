@@ -100,11 +100,11 @@ function GamepadPreview() {
   if (isMobileClient && touchGamepad) {
     return <p className="text-xs text-muted-foreground">{t('sections.gamepads.physicalHiddenForTouch')}</p>;
   }
-  const indexes = Object.keys(pads).sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+  const indexes = Object.keys(pads).sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
   if (indexes.length === 0) {
     return <p className="text-xs text-muted-foreground">{t(isMobileClient ? 'sections.gamepads.noActivityMobileOrEnableTouch' : 'sections.gamepads.noActivity')}</p>;
   }
-  return <div className="space-y-3">{indexes.map((index) => <GamepadVisualizer key={index} index={parseInt(index, 10)} state={pads[index]} />)}</div>;
+  return <div className="space-y-3">{indexes.map((index) => <GamepadVisualizer key={index} index={Number.parseInt(index, 10)} state={pads[index]} />)}</div>;
 }
 
 interface GamepadControlsProps {

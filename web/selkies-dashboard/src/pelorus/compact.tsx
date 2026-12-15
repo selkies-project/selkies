@@ -119,7 +119,7 @@ export function PelorusCompact({ base, popoutHref }: PelorusCompactProps) {
     const fit = () => {
       element.style.height = "auto";
       const style = getComputedStyle(element);
-      const limit = (parseFloat(style.lineHeight) || 18) * PROMPT_LINES + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+      const limit = (Number.parseFloat(style.lineHeight) || 18) * PROMPT_LINES + Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
       element.style.height = `${Math.min(element.scrollHeight, limit)}px`;
     };
     fit();

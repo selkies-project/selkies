@@ -35,17 +35,17 @@ SELKIES_CHROME_FLAGS=(--password-store=basic)
 if ! unshare --user --map-root-user --pid --net --fork true 2> /dev/null; then
     SELKIES_CHROME_FLAGS+=(--no-sandbox)
 fi
-if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
     case "${WAYLAND_DISPLAY}" in
         /*) selkies_wayland_socket="${WAYLAND_DISPLAY}" ;;
         *) selkies_wayland_socket="${XDG_RUNTIME_DIR:-/nonexistent}/${WAYLAND_DISPLAY}" ;;
     esac
-    if [ -S "${selkies_wayland_socket}" ]; then
+    if [[ -S "${selkies_wayland_socket}" ]]; then
         SELKIES_CHROME_FLAGS+=(--ozone-platform=wayland)
     fi
     unset selkies_wayland_socket
 fi
-if [ "${SELKIES_ACCESSIBILITY:-}" = 1 ]; then
+if [[ "${SELKIES_ACCESSIBILITY:-}" = 1 ]]; then
     SELKIES_CHROME_FLAGS+=(--force-renderer-accessibility)
 fi
 if ! pgrep -u "$(id -u)" -x chrome > /dev/null 2>&1; then

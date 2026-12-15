@@ -1099,7 +1099,7 @@ export class WebcamCapture {
         done();
         if (wasSource && !this._establishing && this._active && this._generation === generation) {
           this._source = null;
-          this._openSource(this._track!, generation).then((source: { close: () => void; } | null | undefined): void => {
+          void this._openSource(this._track!, generation).then((source: { close: () => void; } | null | undefined): void => {
             if (this._generation !== generation) {
               if (source) source.close();
               return;
@@ -1302,14 +1302,10 @@ export class WebcamCapture {
         if (frame) this._handleFrame(frame);
       }
     };
-    loop();
+    void loop();
     return {
       close: (): void => {
-        try {
-          reader.cancel();
-        } catch (e) {
-          /* ignore */
-        }
+        reader.cancel().catch((): void => {});
       },
     };
   }
@@ -1466,8 +1462,8 @@ export class WebcamCapture {
         handle = video.requestVideoFrameCallback(sample);
       }
     };
-    const playback = video.play();
-    if (playback && playback.catch) playback.catch((): void => {});
+    const playback: Promise<void> | undefined = video.play();
+    if (playback !== undefined) playback.catch((): void => {});
     if (video.requestVideoFrameCallback) {
       handle = video.requestVideoFrameCallback(sample);
     } else {
@@ -1539,7 +1535,7 @@ export class WebcamCapture {
         return;
       }
       this._configuring = true;
-      this._configureEncoder(w, h, latched.rotation, latched.flip)
+      void this._configureEncoder(w, h, latched.rotation, latched.flip)
         .then((): void => this._encodeWith(vf, w, h, now))
         .finally((): void => {
           this._configuring = false;

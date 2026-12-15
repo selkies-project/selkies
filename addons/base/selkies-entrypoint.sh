@@ -11,7 +11,7 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
 # Load the shared session environment computed by container-entrypoint.sh
 # (interposer LD_PRELOAD, display, audio, and TURN defaults)
 # shellcheck disable=SC1091  # written by container-entrypoint.sh at startup
-[ -f "${XDG_RUNTIME_DIR}/container-env" ] && . "${XDG_RUNTIME_DIR}/container-env"
+[[ -f "${XDG_RUNTIME_DIR}/container-env" ]] && . "${XDG_RUNTIME_DIR}/container-env"
 
 # The interposers belong to the session's applications, never to the backend
 # that serves them: they answer for /dev/video0 and /dev/input, which capture
@@ -20,10 +20,10 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
 # loop. SELKIES_INTERPOSER stays exported, telling the backend applications
 # reach gamepads through the preload. Dropped by value, so an operator-supplied
 # LD_PRELOAD survives.
-if [ -n "${LD_PRELOAD:-}" ]; then
+if [[ -n "${LD_PRELOAD:-}" ]]; then
   kept=""
   rest="${LD_PRELOAD}"
-  while [ -n "${rest}" ]; do
+  while [[ -n "${rest}" ]]; do
     entry="${rest%%:*}"
     case "${rest}" in *:*) rest="${rest#*:}" ;; *) rest="" ;; esac
     case "${entry}" in
@@ -50,11 +50,11 @@ wayland="${wayland,,}"
 # it has one, so a rebuilt client takes effect on a reload; else the server
 # serves the client compiled into it.
 selkies="selkies"
-if [ -n "${SELKIES_DEV_SOURCE:-}" ]; then
+if [[ -n "${SELKIES_DEV_SOURCE:-}" ]]; then
   built="${SELKIES_DEV_SOURCE}/target/release/selkies"
-  if [ -x "${built}" ]; then
+  if [[ -x "${built}" ]]; then
     selkies="${built}"
-    if [ -f "${SELKIES_DEV_SOURCE}/dist/web/index.html" ]; then
+    if [[ -f "${SELKIES_DEV_SOURCE}/dist/web/index.html" ]]; then
       export SELKIES_WEB_BUNDLE="${SELKIES_DEV_SOURCE}/dist/web"
     fi
     echo "Dev mode: serving ${built}"
@@ -65,10 +65,10 @@ fi
 
 # Wait for the X11 socket in the X11 backend; the Wayland backend owns its own
 # headless compositor and needs no display server to wait for.
-if [ "${wayland}" != "true" ] && [ "${wayland}" != "1" ]; then
+if [[ "${wayland}" != "true" ]] && [[ "${wayland}" != "1" ]]; then
   export DISPLAY="${DISPLAY:-:20}"
   echo 'Waiting for X Socket'
-  until [ -S "/tmp/.X11-unix/X${DISPLAY#*:}" ]; do sleep 0.5; done
+  until [[ -S "/tmp/.X11-unix/X${DISPLAY#*:}" ]]; do sleep 0.5; done
   echo 'X Server is ready'
   # Preset the resolution, which dynamic resizing (SELKIES_ENABLE_RESIZE, on by
   # default) replaces with the client window's as soon as a client connects: the
@@ -78,7 +78,7 @@ if [ "${wayland}" != "true" ] && [ "${wayland}" != "1" ]; then
   # up in.
   size="$("${selkies}" manual-size "$@" 2>/dev/null)" || size=""
   size="${size:-${DISPLAY_SIZEW:-1920}x${DISPLAY_SIZEH:-1080}}"
-  if [ "$(xdpyinfo 2>/dev/null | awk '/dimensions:/ {print $2; exit}')" != "${size}" ]; then
+  if [[ "$(xdpyinfo 2>/dev/null | awk '/dimensions:/ {print $2; exit}')" != "${size}" ]]; then
     "${selkies}" resize "${size}"
   fi
 fi

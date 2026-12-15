@@ -180,7 +180,7 @@ export class GamepadManager {
      * @param count
      */
     setSlotCount(count: number): void {
-        const n = Math.max(1, count | 0);
+        const n = Math.max(1, Math.trunc(count) || 0);
         while (this.drivers.length > n) {
             const position = this.drivers.length - 1;
             if (this.drivers[position] !== null) this._setDriver(position, null, null);
@@ -297,7 +297,7 @@ export class GamepadManager {
                             const vendor = match[1].toLowerCase();
                             const product = match[2].toLowerCase();
                             const gamepadId = `${vendor}-${product}`;
-                            this._loadRemapProfile(gamepadId, gpState);
+                            void this._loadRemapProfile(gamepadId, gpState);
                         }
                     }
                 }
@@ -624,19 +624,19 @@ export class GamepadManager {
             if (index !== null && pad.index !== index) continue;
             const actuator: GamepadHapticActuator | null | undefined = pad.vibrationActuator;
             if (actuator && typeof actuator.playEffect === 'function') {
-                const done = (off && typeof actuator.reset === 'function')
+                const done: Promise<GamepadHapticsResult> | undefined = (off && typeof actuator.reset === 'function')
                     ? actuator.reset()
                     : actuator.playEffect('dual-rumble', {
                         startDelay: 0, duration: off ? 0 : durationMs,
                         strongMagnitude: off ? 0 : strong, weakMagnitude: off ? 0 : weak,
                     });
-                if (done && typeof done.catch === 'function') done.catch(() => {});
+                if (done !== undefined) done.catch(() => {});
                 continue;
             }
             const haptic = (pad as Gamepad & { hapticActuators?: Array<{ pulse: (v: number, d: number) => Promise<void> }> }).hapticActuators?.[0];
             if (haptic && typeof haptic.pulse === 'function') {
-                const done = haptic.pulse(off ? 0 : Math.max(strong, weak), off ? 0 : durationMs);
-                if (done && typeof (done as Promise<void>).catch === 'function') (done as Promise<void>).catch(() => {});
+                const done: Promise<void> | undefined = haptic.pulse(off ? 0 : Math.max(strong, weak), off ? 0 : durationMs);
+                if (done !== undefined) done.catch(() => {});
             }
         }
     }

@@ -48,7 +48,7 @@ type Listings = Record<string, FileManagerItem[]>
 
 function normalizePath(path: string): string {
   if (!path || path === "/") return ""
-  return path.replace(/^\/+|\/+$/g, "")
+  return path.replace(/^\/+|(?<!\/)\/+$/g, "")
 }
 
 function getParentPath(path: string): string {
@@ -469,7 +469,7 @@ export function FileManager({
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault()
-                  handleCreateFolder()
+                  void handleCreateFolder()
                 }
               }}
               placeholder={t("files.folderNamePlaceholder")}

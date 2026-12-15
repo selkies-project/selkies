@@ -14,6 +14,7 @@ const PATCHED: &[&str] = &[
     "x265_input_layout",
     "x265_constant_blocks",
     "x265_qp_offsets",
+    "x265_reconfig_abr",
     "svtav1_constant_blocks",
     "svtav1_constant_blocks_skip",
     "svtav1_sequence_qp",

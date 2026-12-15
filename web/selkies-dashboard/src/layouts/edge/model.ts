@@ -164,7 +164,7 @@ export function nearestDock(point: Point, viewport: Size, size: Size): Dock {
   const x = point.x + size.width / 2;
   const y = point.y + size.height / 2;
   const gaps: Array<[Placement, number]> = [["top", y], ["bottom", viewport.height - y], ["left", x], ["right", viewport.width - x]];
-  const [placement] = gaps.reduce((best, gap) => (gap[1] < best[1] ? gap : best));
+  const [placement] = gaps.reduce((best, gap) => (gap[1] < best[1] ? gap : best), gaps[0]);
   const vertical = PLACEMENT_SPECS[placement].vertical;
   const along = vertical ? point.y : point.x;
   const room = vertical ? viewport.height - size.height : viewport.width - size.width;
@@ -542,7 +542,7 @@ export function useReveal(): Reveal {
 function readDock(): Dock {
   const placement = localStorage.getItem(getPrefixedKey("edge_placement"));
   const stored = localStorage.getItem(getPrefixedKey("edge_offset"));
-  const offset = stored === null ? NaN : Number(stored);
+  const offset = stored === null ? Number.NaN : Number(stored);
   return {
     placement: PLACEMENTS.find((candidate) => candidate === placement) ?? DEFAULT_DOCK.placement,
     offset: Number.isFinite(offset) && offset >= 0 && offset <= 1 ? offset : DEFAULT_DOCK.offset,

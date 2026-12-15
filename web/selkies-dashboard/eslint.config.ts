@@ -106,6 +106,9 @@ export default [
       '@typescript-eslint/no-unsafe-return': 'error',
       // Nor a type assertion that narrows: a check narrows, never `as`.
       '@typescript-eslint/no-unsafe-type-assertion': 'error',
+      // A promise is awaited, handled, or let go with `void`.
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-misused-promises': ['error', { checksVoidReturn: false }],
     },
   },
   {

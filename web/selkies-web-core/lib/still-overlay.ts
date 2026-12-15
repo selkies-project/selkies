@@ -27,7 +27,9 @@
  * own, so the browser places and scales it as it does the video. It is above
  * the sink and below the input layer, and takes no pointer events, so the
  * cursor stays above it. It is hidden while it holds no tile, so a moving
- * screen composites no empty canvas over the video.
+ * screen composites no empty canvas over the video, and the first tile sizes
+ * it, puts it in the page and gives it its context, so a page that is sent
+ * none carries no canvas.
  * @module
  */
 
@@ -57,7 +59,10 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[])
   canvas.width = 0;
   canvas.height = 0;
   canvas.style.display = 'none';
-  const ctx = canvas.getContext('2d');
+  let ctx: CanvasRenderingContext2D | null = null;
+  /** The frame's size, which the canvas takes once a tile is drawn. */
+  let frameWidth = 0;
+  let frameHeight = 0;
   let cols = 0;
   let clearedAt = new Uint32Array(0);
   /** Which blocks hold a tile's pixels, and how many. */
@@ -101,12 +106,15 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[])
     if (records.some((r: MutationRecord): boolean => r.target !== canvas)) place();
   });
 
-  /** Sizes the canvas for a `width` x `height` frame, empty, every block cleared at `stamp`. */
+  /** Starts over for a `width` x `height` frame, the canvas empty, every block cleared at `stamp`. */
   const resize = (width: number, height: number, stamp: number): void => {
     generation++;
-    canvas.width = width;
-    canvas.height = height;
-    ctx?.clearRect(0, 0, width, height);
+    frameWidth = width;
+    frameHeight = height;
+    if (canvas.width !== 0) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     cols = Math.ceil(width / BLOCK);
     clearedAt = new Uint32Array(cols * Math.ceil(height / BLOCK)).fill(stamp);
     held = new Uint8Array(clearedAt.length);
@@ -142,13 +150,23 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[])
     }
   };
 
+  /** The canvas at the frame's size, and its context. */
+  const surface = (): CanvasRenderingContext2D | null => {
+    if (canvas.width !== frameWidth || canvas.height !== frameHeight) {
+      canvas.width = frameWidth;
+      canvas.height = frameHeight;
+    }
+    ctx ??= canvas.getContext('2d');
+    return ctx;
+  };
+
   /** Draws a tile's PNG, `png` its bytes, once decoded, unless a resize came between. */
   const draw = (x: number, y: number, w: number, h: number, stamp: number, png: Uint8Array<ArrayBuffer>): void => {
     if (blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) return;
     const gen = generation;
     createImageBitmap(new Blob([png], { type: 'image/png' })).then((bitmap: ImageBitmap): void => {
       if (gen === generation) {
-        ctx?.drawImage(bitmap, x, y);
+        surface()?.drawImage(bitmap, x, y);
         settle(x, y, w, h, stamp);
       }
       bitmap.close();
@@ -167,7 +185,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[])
         resize(width, height, stamp);
         return;
       }
-      if (width !== canvas.width || height !== canvas.height) resize(width, height, 0);
+      if (width !== frameWidth || height !== frameHeight) resize(width, height, 0);
       if (kind === 0 && data.byteLength > HEADER + 8) {
         const [x, y, w, h] = [0, 2, 4, 6].map((o: number): number => v.getUint16(HEADER + o));
         draw(x, y, w, h, stamp, new Uint8Array(data, HEADER + 8));

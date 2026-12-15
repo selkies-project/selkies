@@ -88,7 +88,7 @@ const currentHash = urlFragmentKeyword();
 const noDashboardModes = ['#shared', '#player2', '#player3', '#player4'];
 const playerClientModes = ['#player2', '#player3', '#player4'];
 
-(async () => {
+void (async () => {
   await detectInitialMode();
   try {
     await waitForCore();

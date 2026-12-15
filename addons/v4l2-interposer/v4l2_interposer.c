@@ -227,17 +227,15 @@ static void interposer_log(const char *level, const char *func_name, int line_nu
 #define swc_log_warn(...)  interposer_log(SWC_LOG_WARN,  __func__, __LINE__, __VA_ARGS__)
 #define swc_log_error(...) interposer_log(SWC_LOG_ERROR, __func__, __LINE__, __VA_ARGS__)
 
-static int load_real_func(void (**target)(void), const char *name) {
-    if (*target != NULL) {
-        return 0;
-    }
-    *target = dlsym(RTLD_NEXT, name);
-    if (*target == NULL) {
-        swc_log_error("Failed to load real '%s': %s.", name, dlerror());
-        return -1;
-    }
-    return 0;
+static int real_func_missing(const char *name) {
+    swc_log_error("Failed to load real '%s': %s.", name, dlerror());
+    return -1;
 }
+
+/* Resolves `name` with dlsym(RTLD_NEXT) into the typed pointer *pp unless already
+ * set. Returns 0, or -1 when dlsym fails. */
+#define load_real_func(pp, name) \
+    ((*(pp) != NULL || (*(pp) = (__typeof__(*(pp)))dlsym(RTLD_NEXT, (name))) != NULL) ? 0 : real_func_missing(name))
 
 /* Wire configuration, identical layout in the pixelflux writer. Sent once by
  * the backend on accept, ahead of the doorbell stream, with the staging memfd
@@ -542,44 +540,44 @@ __attribute__((constructor)) static void swc_init_interposer(void) {
     snprintf(g_socket_path, sizeof(g_socket_path), "%s/%s", sock_dir, name);
 
     sysfs_view_init(device_basename());
-    if (load_real_func((void *)&real_open, "open") < 0) swc_log_error("CRITICAL: no real 'open'.");
-    if (load_real_func((void *)&real_ioctl, "ioctl") < 0) swc_log_error("CRITICAL: no real 'ioctl'.");
-    if (load_real_func((void *)&real_close, "close") < 0) swc_log_error("CRITICAL: no real 'close'.");
-    if (load_real_func((void *)&real_read, "read") < 0) swc_log_error("CRITICAL: no real 'read'.");
-    if (load_real_func((void *)&real_write, "write") < 0) swc_log_error("CRITICAL: no real 'write'.");
-    if (load_real_func((void *)&real_mmap, "mmap") < 0) swc_log_error("CRITICAL: no real 'mmap'.");
-    if (load_real_func((void *)&real_access, "access") < 0) swc_log_error("CRITICAL: no real 'access'.");
-    if (load_real_func((void *)&real_fstat, "fstat") < 0) swc_log_error("CRITICAL: no real 'fstat'.");
-    if (load_real_func((void *)&real_stat, "stat") < 0) swc_log_error("CRITICAL: no real 'stat'.");
-    if (load_real_func((void *)&real_lstat, "lstat") < 0) swc_log_error("CRITICAL: no real 'lstat'.");
-    load_real_func((void *)&real_openat, "openat");
-    load_real_func((void *)&real_dup, "dup");
-    load_real_func((void *)&real_dup2, "dup2");
-    load_real_func((void *)&real_dup3, "dup3");
-    load_real_func((void *)&real_fcntl, "fcntl");
+    if (load_real_func(&real_open, "open") < 0) swc_log_error("CRITICAL: no real 'open'.");
+    if (load_real_func(&real_ioctl, "ioctl") < 0) swc_log_error("CRITICAL: no real 'ioctl'.");
+    if (load_real_func(&real_close, "close") < 0) swc_log_error("CRITICAL: no real 'close'.");
+    if (load_real_func(&real_read, "read") < 0) swc_log_error("CRITICAL: no real 'read'.");
+    if (load_real_func(&real_write, "write") < 0) swc_log_error("CRITICAL: no real 'write'.");
+    if (load_real_func(&real_mmap, "mmap") < 0) swc_log_error("CRITICAL: no real 'mmap'.");
+    if (load_real_func(&real_access, "access") < 0) swc_log_error("CRITICAL: no real 'access'.");
+    if (load_real_func(&real_fstat, "fstat") < 0) swc_log_error("CRITICAL: no real 'fstat'.");
+    if (load_real_func(&real_stat, "stat") < 0) swc_log_error("CRITICAL: no real 'stat'.");
+    if (load_real_func(&real_lstat, "lstat") < 0) swc_log_error("CRITICAL: no real 'lstat'.");
+    load_real_func(&real_openat, "openat");
+    load_real_func(&real_dup, "dup");
+    load_real_func(&real_dup2, "dup2");
+    load_real_func(&real_dup3, "dup3");
+    load_real_func(&real_fcntl, "fcntl");
 #ifdef __GLIBC__
-    load_real_func((void *)&real_fcntl64, "fcntl64");
+    load_real_func(&real_fcntl64, "fcntl64");
 #endif
-    load_real_func((void *)&real_syscall, "syscall");
-    load_real_func((void *)&real_opendir, "opendir");
-    load_real_func((void *)&real_readdir, "readdir");
-    load_real_func((void *)&real_closedir, "closedir");
-    load_real_func((void *)&real_rewinddir, "rewinddir");
+    load_real_func(&real_syscall, "syscall");
+    load_real_func(&real_opendir, "opendir");
+    load_real_func(&real_readdir, "readdir");
+    load_real_func(&real_closedir, "closedir");
+    load_real_func(&real_rewinddir, "rewinddir");
 #ifdef __GLIBC__
-    load_real_func((void *)&real___open_2, "__open_2");
-    load_real_func((void *)&real___open64_2, "__open64_2");
-    load_real_func((void *)&real___openat_2, "__openat_2");
-    load_real_func((void *)&real___openat64_2, "__openat64_2");
-    load_real_func((void *)&real___read_chk, "__read_chk");
+    load_real_func(&real___open_2, "__open_2");
+    load_real_func(&real___open64_2, "__open64_2");
+    load_real_func(&real___openat_2, "__openat_2");
+    load_real_func(&real___openat64_2, "__openat64_2");
+    load_real_func(&real___read_chk, "__read_chk");
 #endif
 #ifdef SWC_LFS64
-    load_real_func((void *)&real_open64, "open64");
-    load_real_func((void *)&real_openat64, "openat64");
-    load_real_func((void *)&real_readdir64, "readdir64");
-    load_real_func((void *)&real_mmap64, "mmap64");
-    load_real_func((void *)&real_stat64, "stat64");
-    load_real_func((void *)&real_lstat64, "lstat64");
-    load_real_func((void *)&real_fstat64, "fstat64");
+    load_real_func(&real_open64, "open64");
+    load_real_func(&real_openat64, "openat64");
+    load_real_func(&real_readdir64, "readdir64");
+    load_real_func(&real_mmap64, "mmap64");
+    load_real_func(&real_stat64, "stat64");
+    load_real_func(&real_lstat64, "lstat64");
+    load_real_func(&real_fstat64, "fstat64");
 #endif
     swc_log_info("Selkies V4L2 Interposer initialized for %s -> %s. Logging %s.",
                  g_device_path, g_socket_path, g_swc_log_enabled ? "ENABLED" : "DISABLED");
@@ -598,7 +596,7 @@ __attribute__((constructor)) static void swc_init_interposer(void) {
 } while (0)
 
 int access(const char *pathname, int mode) {
-    if (!real_access && load_real_func((void *)&real_access, "access") < 0) {
+    if (load_real_func(&real_access, "access") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -617,7 +615,7 @@ int access(const char *pathname, int mode) {
 }
 
 int stat(const char *pathname, struct stat *buf) {
-    if (!real_stat && load_real_func((void *)&real_stat, "stat") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real_stat, "stat") < 0) { errno = EFAULT; return -1; }
     if (is_our_device_path(pathname)) {
         memset(buf, 0, sizeof(*buf));
         FILL_FAKE_STAT_FIELDS(buf);
@@ -630,7 +628,7 @@ int stat(const char *pathname, struct stat *buf) {
 }
 
 int lstat(const char *pathname, struct stat *buf) {
-    if (!real_lstat && load_real_func((void *)&real_lstat, "lstat") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real_lstat, "lstat") < 0) { errno = EFAULT; return -1; }
     if (is_our_device_path(pathname)) {
         memset(buf, 0, sizeof(*buf));
         FILL_FAKE_STAT_FIELDS(buf);
@@ -643,7 +641,7 @@ int lstat(const char *pathname, struct stat *buf) {
 }
 
 int fstat(int fd, struct stat *buf) {
-    if (!real_fstat && load_real_func((void *)&real_fstat, "fstat") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real_fstat, "fstat") < 0) { errno = EFAULT; return -1; }
     int ours = 0;
     if (fd_maybe_ours(fd)) {
         pthread_mutex_lock(&handles_mutex);
@@ -660,19 +658,19 @@ int fstat(int fd, struct stat *buf) {
 
 #ifdef SWC_LFS64
 int stat64(const char *pathname, struct stat64 *buf) {
-    if (!real_stat64 && load_real_func((void *)&real_stat64, "stat64") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real_stat64, "stat64") < 0) { errno = EFAULT; return -1; }
     if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
     if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
     return real_stat64(pathname, buf);
 }
 int lstat64(const char *pathname, struct stat64 *buf) {
-    if (!real_lstat64 && load_real_func((void *)&real_lstat64, "lstat64") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real_lstat64, "lstat64") < 0) { errno = EFAULT; return -1; }
     if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
     if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
     return real_lstat64(pathname, buf);
 }
 int fstat64(int fd, struct stat64 *buf) {
-    if (!real_fstat64 && load_real_func((void *)&real_fstat64, "fstat64") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real_fstat64, "fstat64") < 0) { errno = EFAULT; return -1; }
     int ours = 0;
     if (fd_maybe_ours(fd)) {
         pthread_mutex_lock(&handles_mutex);
@@ -686,19 +684,19 @@ int fstat64(int fd, struct stat64 *buf) {
 
 #ifdef __GLIBC__
 int __xstat(int ver, const char *pathname, struct stat *buf) {
-    if (!real___xstat && load_real_func((void *)&real___xstat, "__xstat") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___xstat, "__xstat") < 0) { errno = EFAULT; return -1; }
     if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
     if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
     return real___xstat(ver, pathname, buf);
 }
 int __lxstat(int ver, const char *pathname, struct stat *buf) {
-    if (!real___lxstat && load_real_func((void *)&real___lxstat, "__lxstat") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___lxstat, "__lxstat") < 0) { errno = EFAULT; return -1; }
     if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
     if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
     return real___lxstat(ver, pathname, buf);
 }
 int __fxstat(int ver, int fd, struct stat *buf) {
-    if (!real___fxstat && load_real_func((void *)&real___fxstat, "__fxstat") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___fxstat, "__fxstat") < 0) { errno = EFAULT; return -1; }
     int ours = 0;
     if (fd_maybe_ours(fd)) {
         pthread_mutex_lock(&handles_mutex);
@@ -709,19 +707,19 @@ int __fxstat(int ver, int fd, struct stat *buf) {
     return real___fxstat(ver, fd, buf);
 }
 int __xstat64(int ver, const char *pathname, struct stat64 *buf) {
-    if (!real___xstat64 && load_real_func((void *)&real___xstat64, "__xstat64") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___xstat64, "__xstat64") < 0) { errno = EFAULT; return -1; }
     if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
     if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
     return real___xstat64(ver, pathname, buf);
 }
 int __lxstat64(int ver, const char *pathname, struct stat64 *buf) {
-    if (!real___lxstat64 && load_real_func((void *)&real___lxstat64, "__lxstat64") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___lxstat64, "__lxstat64") < 0) { errno = EFAULT; return -1; }
     if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
     if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
     return real___lxstat64(ver, pathname, buf);
 }
 int __fxstat64(int ver, int fd, struct stat64 *buf) {
-    if (!real___fxstat64 && load_real_func((void *)&real___fxstat64, "__fxstat64") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___fxstat64, "__fxstat64") < 0) { errno = EFAULT; return -1; }
     int ours = 0;
     if (fd_maybe_ours(fd)) {
         pthread_mutex_lock(&handles_mutex);
@@ -749,7 +747,7 @@ static int at_path_is_virtual(int dirfd, const char *pathname, int flags) {
 
 static int (*real_fstatat)(int, const char *, struct stat *, int) = NULL;
 int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
-    if (!real_fstatat && load_real_func((void *)&real_fstatat, "fstatat") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real_fstatat, "fstatat") < 0) { errno = EFAULT; return -1; }
     if (at_path_is_virtual(dirfd, pathname, flags)) {
         if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
         if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
@@ -760,7 +758,7 @@ int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
 #ifdef SWC_LFS64
 static int (*real_fstatat64)(int, const char *, struct stat64 *, int) = NULL;
 int fstatat64(int dirfd, const char *pathname, struct stat64 *buf, int flags) {
-    if (!real_fstatat64 && load_real_func((void *)&real_fstatat64, "fstatat64") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real_fstatat64, "fstatat64") < 0) { errno = EFAULT; return -1; }
     if (at_path_is_virtual(dirfd, pathname, flags)) {
         if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
         if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
@@ -772,7 +770,7 @@ int fstatat64(int dirfd, const char *pathname, struct stat64 *buf, int flags) {
 #ifdef __GLIBC__
 static int (*real___fxstatat)(int, int, const char *, struct stat *, int) = NULL;
 int __fxstatat(int ver, int dirfd, const char *pathname, struct stat *buf, int flags) {
-    if (!real___fxstatat && load_real_func((void *)&real___fxstatat, "__fxstatat") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___fxstatat, "__fxstatat") < 0) { errno = EFAULT; return -1; }
     if (at_path_is_virtual(dirfd, pathname, flags)) {
         if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
         if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
@@ -781,7 +779,7 @@ int __fxstatat(int ver, int dirfd, const char *pathname, struct stat *buf, int f
 }
 static int (*real___fxstatat64)(int, int, const char *, struct stat64 *, int) = NULL;
 int __fxstatat64(int ver, int dirfd, const char *pathname, struct stat64 *buf, int flags) {
-    if (!real___fxstatat64 && load_real_func((void *)&real___fxstatat64, "__fxstatat64") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___fxstatat64, "__fxstatat64") < 0) { errno = EFAULT; return -1; }
     if (at_path_is_virtual(dirfd, pathname, flags)) {
         if (is_our_device_path(pathname)) { memset(buf, 0, sizeof(*buf)); FILL_FAKE_STAT_FIELDS(buf); return 0; }
         if (FILL_SYSFS_STAT(pathname, buf)) { return 0; }
@@ -795,7 +793,7 @@ static int (*real_statx)(int, const char *, int, unsigned int, struct statx *) =
 int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct statx *buf) {
     /* A C library without statx (glibc before 2.28) answers as a kernel without the call
      * would, so a caller that found this hook by name falls back to stat, hooked too */
-    if (!real_statx && load_real_func((void *)&real_statx, "statx") < 0) { errno = ENOSYS; return -1; }
+    if (load_real_func(&real_statx, "statx") < 0) { errno = ENOSYS; return -1; }
     if (at_path_is_virtual(dirfd, pathname, flags)) {
         struct stat st;
         if (is_our_device_path(pathname)) {
@@ -876,7 +874,7 @@ static wc_dir_t *find_tracked_dir_locked(DIR *dirp) {
 }
 
 DIR *opendir(const char *name) {
-    if (!real_opendir && load_real_func((void *)&real_opendir, "opendir") < 0) {
+    if (load_real_func(&real_opendir, "opendir") < 0) {
         errno = ENOENT;
         return NULL;
     }
@@ -913,7 +911,7 @@ DIR *opendir(const char *name) {
     if (slot == NULL) {
         pthread_mutex_unlock(&dirs_mutex);
         if (fake_only) {
-            if (real_closedir || load_real_func((void *)&real_closedir, "closedir") == 0) {
+            if (load_real_func(&real_closedir, "closedir") == 0) {
                 real_closedir(dir);
             }
             errno = ENOENT;
@@ -942,7 +940,7 @@ DIR *opendir(const char *name) {
 } while (0)
 
 struct dirent *readdir(DIR *dirp) {
-    if (!real_readdir && load_real_func((void *)&real_readdir, "readdir") < 0) {
+    if (load_real_func(&real_readdir, "readdir") < 0) {
         errno = EBADF;
         return NULL;
     }
@@ -992,7 +990,7 @@ struct dirent *readdir(DIR *dirp) {
 
 #ifdef SWC_LFS64
 struct dirent64 *readdir64(DIR *dirp) {
-    if (!real_readdir64 && load_real_func((void *)&real_readdir64, "readdir64") < 0) {
+    if (load_real_func(&real_readdir64, "readdir64") < 0) {
         errno = EBADF;
         return NULL;
     }
@@ -1042,7 +1040,7 @@ struct dirent64 *readdir64(DIR *dirp) {
 #endif
 
 void rewinddir(DIR *dirp) {
-    if (!real_rewinddir && load_real_func((void *)&real_rewinddir, "rewinddir") < 0) {
+    if (load_real_func(&real_rewinddir, "rewinddir") < 0) {
         return;
     }
     if (__atomic_load_n(&tracked_dir_count, __ATOMIC_ACQUIRE) != 0) {
@@ -1063,7 +1061,7 @@ void rewinddir(DIR *dirp) {
 }
 
 int closedir(DIR *dirp) {
-    if (!real_closedir && load_real_func((void *)&real_closedir, "closedir") < 0) {
+    if (load_real_func(&real_closedir, "closedir") < 0) {
         errno = EBADF;
         return -1;
     }
@@ -1769,7 +1767,7 @@ static int common_open_logic(const char *pathname, int flags) {
 }
 
 int open(const char *pathname, int flags, ...) {
-    if (!real_open && load_real_func((void *)&real_open, "open") < 0) {
+    if (load_real_func(&real_open, "open") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -1787,10 +1785,11 @@ int open(const char *pathname, int flags, ...) {
 
 #ifdef SWC_LFS64
 int open64(const char *pathname, int flags, ...) {
-    if (!real_open64 && load_real_func((void *)&real_open64, "open64") < 0 &&
-        !real_open && load_real_func((void *)&real_open, "open") < 0) {
-        errno = EFAULT;
-        return -1;
+    if (load_real_func(&real_open64, "open64") < 0) {
+        if (load_real_func(&real_open, "open") < 0) {
+            errno = EFAULT;
+            return -1;
+        }
     }
     int fd = common_open_logic(pathname, flags);
     if (fd != -2) {
@@ -1833,7 +1832,7 @@ static FILE *sysfs_virtual_fopen(const char *pathname, const char *mode) {
 }
 
 FILE *fopen(const char *pathname, const char *mode) {
-    if (!real_fopen && load_real_func((void *)&real_fopen, "fopen") < 0) {
+    if (load_real_func(&real_fopen, "fopen") < 0) {
         errno = EFAULT;
         return NULL;
     }
@@ -1845,7 +1844,7 @@ FILE *fopen(const char *pathname, const char *mode) {
 
 #ifdef SWC_LFS64
 FILE *fopen64(const char *pathname, const char *mode) {
-    if (!real_fopen64 && load_real_func((void *)&real_fopen64, "fopen64") < 0) {
+    if (load_real_func(&real_fopen64, "fopen64") < 0) {
         errno = EFAULT;
         return NULL;
     }
@@ -1874,7 +1873,7 @@ static const char *resolve_at(int dirfd, const char *pathname, char *full, size_
 }
 
 int openat(int dirfd, const char *pathname, int flags, ...) {
-    if (!real_openat && load_real_func((void *)&real_openat, "openat") < 0) {
+    if (load_real_func(&real_openat, "openat") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -1894,10 +1893,11 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
 
 #ifdef SWC_LFS64
 int openat64(int dirfd, const char *pathname, int flags, ...) {
-    if (!real_openat64 && load_real_func((void *)&real_openat64, "openat64") < 0 &&
-        !real_openat && load_real_func((void *)&real_openat, "openat") < 0) {
-        errno = EFAULT;
-        return -1;
+    if (load_real_func(&real_openat64, "openat64") < 0) {
+        if (load_real_func(&real_openat, "openat") < 0) {
+            errno = EFAULT;
+            return -1;
+        }
     }
     char full[4096];
     const char *check = resolve_at(dirfd, pathname, full, sizeof(full));
@@ -1916,19 +1916,19 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
 
 #ifdef __GLIBC__
 int __open_2(const char *file, int oflag) {
-    if (!real___open_2 && load_real_func((void *)&real___open_2, "__open_2") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___open_2, "__open_2") < 0) { errno = EFAULT; return -1; }
     int fd = common_open_logic(file, oflag);
     return fd != -2 ? fd : real___open_2(file, oflag);
 }
 
 int __open64_2(const char *file, int oflag) {
-    if (!real___open64_2 && load_real_func((void *)&real___open64_2, "__open64_2") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___open64_2, "__open64_2") < 0) { errno = EFAULT; return -1; }
     int fd = common_open_logic(file, oflag);
     return fd != -2 ? fd : real___open64_2(file, oflag);
 }
 
 int __openat_2(int dirfd, const char *file, int oflag) {
-    if (!real___openat_2 && load_real_func((void *)&real___openat_2, "__openat_2") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___openat_2, "__openat_2") < 0) { errno = EFAULT; return -1; }
     char full[4096];
     const char *check = resolve_at(dirfd, file, full, sizeof(full));
     int fd = common_open_logic(check, oflag);
@@ -1936,7 +1936,7 @@ int __openat_2(int dirfd, const char *file, int oflag) {
 }
 
 int __openat64_2(int dirfd, const char *file, int oflag) {
-    if (!real___openat64_2 && load_real_func((void *)&real___openat64_2, "__openat64_2") < 0) { errno = EFAULT; return -1; }
+    if (load_real_func(&real___openat64_2, "__openat64_2") < 0) { errno = EFAULT; return -1; }
     char full[4096];
     const char *check = resolve_at(dirfd, file, full, sizeof(full));
     int fd = common_open_logic(check, oflag);
@@ -2415,7 +2415,7 @@ int ioctl(int fd, ioctl_request_t request, ...) {
     void *arg = va_arg(args, void *);
     va_end(args);
 
-    if (!real_ioctl && load_real_func((void *)&real_ioctl, "ioctl") < 0) {
+    if (load_real_func(&real_ioctl, "ioctl") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2438,7 +2438,7 @@ static int wc_buf_fd_for_fd(int fd) {
 }
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-    if (!real_mmap && load_real_func((void *)&real_mmap, "mmap") < 0) {
+    if (load_real_func(&real_mmap, "mmap") < 0) {
         errno = ENOMEM;
         return MAP_FAILED;
     }
@@ -2451,7 +2451,7 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
 
 #ifdef SWC_LFS64
 void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t offset) {
-    if (!real_mmap64 && load_real_func((void *)&real_mmap64, "mmap64") < 0) {
+    if (load_real_func(&real_mmap64, "mmap64") < 0) {
         errno = ENOMEM;
         return MAP_FAILED;
     }
@@ -2527,7 +2527,7 @@ static ssize_t wc_read_common(int fd, void *buf, size_t count, int *handled) {
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
-    if (!real_read && load_real_func((void *)&real_read, "read") < 0) {
+    if (load_real_func(&real_read, "read") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2541,7 +2541,7 @@ ssize_t read(int fd, void *buf, size_t count) {
  * count it cannot prove fits), as the fortified opens above: the real entry
  * point keeps its overflow abort for every fd. */
 ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
-    if (!real___read_chk && load_real_func((void *)&real___read_chk, "__read_chk") < 0) {
+    if (load_real_func(&real___read_chk, "__read_chk") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2617,7 +2617,7 @@ static int wc_close_untrack(int fd) {
 }
 
 int close(int fd) {
-    if (!real_close && load_real_func((void *)&real_close, "close") < 0) {
+    if (load_real_func(&real_close, "close") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2649,7 +2649,7 @@ static void wc_register_dup(int oldfd, int newfd) {
 }
 
 int dup(int oldfd) {
-    if (!real_dup && load_real_func((void *)&real_dup, "dup") < 0) {
+    if (load_real_func(&real_dup, "dup") < 0) {
         errno = EBADF;
         return -1;
     }
@@ -2661,7 +2661,7 @@ int dup(int oldfd) {
 }
 
 int dup2(int oldfd, int newfd) {
-    if (!real_dup2 && load_real_func((void *)&real_dup2, "dup2") < 0) {
+    if (load_real_func(&real_dup2, "dup2") < 0) {
         errno = EBADF;
         return -1;
     }
@@ -2674,7 +2674,7 @@ int dup2(int oldfd, int newfd) {
 }
 
 int dup3(int oldfd, int newfd, int flags) {
-    if (!real_dup3 && load_real_func((void *)&real_dup3, "dup3") < 0) {
+    if (load_real_func(&real_dup3, "dup3") < 0) {
         errno = EBADF;
         return -1;
     }
@@ -2716,7 +2716,7 @@ int fcntl(int fd, int cmd, ...) {
     va_start(ap, cmd);
     long arg = va_arg(ap, long);
     va_end(ap);
-    if (!real_fcntl && load_real_func((void *)&real_fcntl, "fcntl") < 0) {
+    if (load_real_func(&real_fcntl, "fcntl") < 0) {
         errno = EBADF;
         return -1;
     }
@@ -2729,8 +2729,8 @@ int fcntl64(int fd, int cmd, ...) {
     va_start(ap, cmd);
     long arg = va_arg(ap, long);
     va_end(ap);
-    if (!real_fcntl64 && load_real_func((void *)&real_fcntl64, "fcntl64") < 0) {
-        if (!real_fcntl && load_real_func((void *)&real_fcntl, "fcntl") < 0) {
+    if (load_real_func(&real_fcntl64, "fcntl64") < 0) {
+        if (load_real_func(&real_fcntl, "fcntl") < 0) {
             errno = EBADF;
             return -1;
         }
@@ -2758,7 +2758,7 @@ long syscall(long number, ...) {
     }
     va_end(ap);
 
-    if (!real_syscall && load_real_func((void *)&real_syscall, "syscall") < 0) {
+    if (load_real_func(&real_syscall, "syscall") < 0) {
         errno = ENOSYS;
         return -1;
     }
@@ -2810,7 +2810,7 @@ long syscall(long number, ...) {
     case SYS_mmap: {
         int buf_fd = wc_buf_fd_for_fd((int)a[4]);
         if (buf_fd >= 0) {
-            if (!real_mmap && load_real_func((void *)&real_mmap, "mmap") < 0) {
+            if (load_real_func(&real_mmap, "mmap") < 0) {
                 errno = ENOMEM;
                 return -1;
             }
@@ -2824,7 +2824,7 @@ long syscall(long number, ...) {
     case SYS_mmap2: {
         int buf_fd = wc_buf_fd_for_fd((int)a[4]);
         if (buf_fd >= 0) {
-            if (!real_mmap && load_real_func((void *)&real_mmap, "mmap") < 0) {
+            if (load_real_func(&real_mmap, "mmap") < 0) {
                 errno = ENOMEM;
                 return -1;
             }

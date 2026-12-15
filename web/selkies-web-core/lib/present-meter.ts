@@ -69,7 +69,7 @@ export interface PresentMeter {
 export function createPresentMeter(nextFrame: ((cb: () => void) => void) | null): PresentMeter {
   const epoch = (): number => performance.timeOrigin + performance.now();
   let presented = 0, delaySum = 0, delays = 0, superseded = 0, refused = 0;
-  let drawn = 0, drawnArrival = NaN, waiting = false;
+  let drawn = 0, drawnArrival = Number.NaN, waiting = false;
   const hand = (count: number, delay: number): void => {
     presented += count;
     if (delay >= 0) { delaySum += delay; delays++; }

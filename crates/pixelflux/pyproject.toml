@@ -133,8 +133,8 @@ before-all = """
     # two parallel targets would otherwise run at once into the same files.
     build_x265() {
         (cd /tmp && \
-            clone_source e444744c03978c1fb4e037168967020cf2648427 4.2 x265 \
-                https://bitbucket.org/multicoreware/x265_git.git && \
+            clone_source 8a37c0476b0399002f45c371bfafaea1c3176838 4.4 x265 \
+                https://github.com/Multicorewareinc/x265.git && \
             cd x265 && \
             git apply {package}/patches/x265/*.patch && \
             cmake -S source -B build10 -DCMAKE_BUILD_TYPE=Release -DHIGH_BIT_DEPTH=ON \
