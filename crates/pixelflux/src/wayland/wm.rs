@@ -1337,9 +1337,10 @@ fn copy_shm(
         if width == 0 || height == 0 || offset + stride * height > len || width * bpp > stride {
             return None;
         }
-        // SAFETY: the pool is mapped for `len` bytes and the rows read stay within it, as
-        // checked above; with_buffer_contents holds the pool for the duration.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), stride * height) };
+        // SAFETY: the pool is mapped for `len` bytes, which with_buffer_contents holds for the
+        // duration; the rows read lie within them, as checked above.
+        let bytes =
+            &unsafe { std::slice::from_raw_parts(ptr, len) }[offset..offset + stride * height];
         let mut tight = Vec::with_capacity(width * bpp * height);
         for row in bytes.chunks_exact(stride) {
             tight.extend_from_slice(&row[..width * bpp]);

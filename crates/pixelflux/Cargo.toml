@@ -109,6 +109,8 @@ features = ["cuda"]
 # Criterion under `cargo bench`.
 criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
 tempfile = "3"
+# The equivalence properties of the conversion kernels (src/encoders/convert.rs).
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "encode"
@@ -157,6 +159,10 @@ windows = { version = '0.62', features = [
     'Win32_UI_Input_KeyboardAndMouse',
     'Win32_UI_WindowsAndMessaging',
 ] }
+
+[[bench]]
+name = "convert"
+harness = false
 
 [features]
 default = ["gpl"]

@@ -12,8 +12,9 @@
 
 use std::collections::VecDeque;
 
+use super::convert::{convert_to_yuv_mt, convert_to_yuv10_mt};
 use super::frame_rate::FrameRate;
-use super::software::{Nv12Planes, convert_to_yuv_mt, convert_to_yuv10_mt};
+use super::software::Nv12Planes;
 use super::{QP_HYSTERESIS_LIMIT, vbv_bits};
 use crate::CaptureSettings;
 
@@ -134,7 +135,7 @@ impl Planes {
         // plane may end short of a whole stride.
         let mut jobs = Vec::new();
         let (mut dst, mut src) = ([y, u, v], [&self.y[..], &self.u[..], &self.v[..]]);
-        for h in super::software::band_heights(self.height, bands) {
+        for h in super::convert::band_heights(self.height, bands) {
             let rows = [h, chroma_rows(h), chroma_rows(h)];
             let mut band: [(&mut [u8], &[u8]); 3] = Default::default();
             for p in 0..3 {
@@ -164,7 +165,7 @@ impl Planes {
         if jobs.len() == 1 {
             jobs.into_iter().for_each(copy_band);
         } else {
-            super::software::on_band_pool(bands, || jobs.into_par_iter().for_each(copy_band));
+            super::convert::on_band_pool(bands, || jobs.into_par_iter().for_each(copy_band));
         }
         Ok(())
     }
@@ -342,7 +343,7 @@ impl HostPlanes {
                 let (ys, uvs) = (planes.stride[0], planes.stride[1]);
                 let width = planes.width;
                 let (luma, chroma) = planes.planes_mut();
-                super::software::convert_to_nv12_mt(
+                super::convert::convert_to_nv12_mt(
                     src,
                     src_stride as u32,
                     width,

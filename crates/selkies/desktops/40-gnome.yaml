@@ -1,0 +1,4 @@
+# Wherever GNOME's XSETTINGS daemon serves the display, its cursor size follows the GNOME key.
+process: gsd-xsettings
+cursor:
+  - [gsettings, set, org.gnome.desktop.interface, cursor-size, "{size}"]

@@ -16,6 +16,23 @@ use crate::session_screens::testing::{
     Scratch, isolated, named_process, private_x_server, run_isolated, script,
 };
 
+/// Where xfconfd persists the channel the XFCE file reads back.
+const XFCONF_XSETTINGS_TEST: &str = "xfce4/xfconf/xfce-perchannel-xml/xsettings.xml";
+
+/// The settings file of that name.
+fn shipped(name: &str) -> Desktop {
+    desktops()
+        .into_iter()
+        .find(|d| d.name == name)
+        .expect("a shipped file")
+}
+
+/// The density commands of the file of that name, as `set_dpi` runs them.
+async fn run_dpi(name: &str, dpi: i32) -> bool {
+    let d = shipped(name);
+    run_commands(&d, &d.dpi, &dpi_values(dpi)).await
+}
+
 /// `sleep` children on each display form, each with the marker a read looks for.
 fn sleepers() -> Vec<(&'static str, std::process::Child)> {
     [":97", "localhost:98", ":98.0", "unix/:98"]
@@ -122,7 +139,7 @@ fn a_restart_reads_in_its_process() {
     }
     let declared = declared_desktop();
     if declared == "XFCE" {
-        let channel = in_home(".config").join(XFCONF_XSETTINGS);
+        let channel = in_home(".config").join(XFCONF_XSETTINGS_TEST);
         std::fs::create_dir_all(channel.parent().expect("a parent")).expect("channel directory");
         let db = || Some("Xft.dpi: 120\n".to_string());
         assert_eq!(
@@ -150,7 +167,7 @@ fn a_restart_reads_in_its_process() {
         return;
     }
     if declared == "Openbox" {
-        let channel = in_home(".config").join(XFCONF_XSETTINGS);
+        let channel = in_home(".config").join(XFCONF_XSETTINGS_TEST);
         std::fs::create_dir_all(channel.parent().expect("a parent")).expect("channel directory");
         std::fs::write(&channel, "name=\"DPI\" type=\"int\" value=\"192\"").expect("channel");
         assert_eq!(
@@ -265,7 +282,7 @@ async fn a_density_no_session_could_take_in_its_process() {
         return;
     }
     crate::settings::install(crate::settings::Settings::parse(&[], &|_| None));
-    let channel = in_home(".config").join(XFCONF_XSETTINGS);
+    let channel = in_home(".config").join(XFCONF_XSETTINGS_TEST);
     std::fs::create_dir_all(channel.parent().expect("a parent")).expect("channel directory");
     std::fs::write(
         &channel,
@@ -382,7 +399,8 @@ async fn a_write_the_session_refuses_is_made_again_in_its_process() {
     std::fs::write(&refused, "").expect("refusal");
 
     let xfce = session(&stand_ins, "xfce4-session", &display);
-    let task = tokio::spawn(apply_once_xfce_has_bus(
+    let task = tokio::spawn(apply_once_session_has_bus(
+        "xfce4-session".into(),
         144,
         std::time::Duration::from_secs(10),
     ));
@@ -444,7 +462,7 @@ async fn the_wait_for_a_session_bus_ends_at_its_limit_in_its_process() {
     let started = tokio::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        apply_once_xfce_has_bus(120, limit),
+        apply_once_session_has_bus("xfce4-session".into(), 120, limit),
     )
     .await
     .expect("the wait ends at its limit");
@@ -633,7 +651,7 @@ async fn the_ladder_reaches_in_its_process() {
         &[("HOME", &home_text), ("DISPLAY", &other)],
     )];
     assert!(
-        !run_lxqt_font(144).await
+        !run_qt_font(&shipped("50-lxqt.yaml"), 144).await
             && std::fs::read_to_string(&home_conf).expect("readable") == in_points,
         "a session of this home on another display keeps its font"
     );
@@ -647,7 +665,7 @@ async fn the_ladder_reaches_in_its_process() {
         ],
     ));
     assert!(
-        run_lxqt_font(144).await,
+        run_qt_font(&shipped("50-lxqt.yaml"), 144).await,
         "the session on this display has its font resolved"
     );
     let resolved = std::fs::read_to_string(&session_conf).expect("readable");
@@ -669,8 +687,8 @@ async fn the_ladder_reaches_in_its_process() {
         .map(|binary| session(&stand_ins, binary, &other))
         .collect();
     let applied = (
-        run_xfconf(144).await,
-        run_mate_gsettings(144).await,
+        run_dpi("20-xfce.yaml", 144).await,
+        run_dpi("30-mate.yaml", 144).await,
         set_cursor_size(48).await,
     );
     let recorded = runs(&written);
@@ -688,7 +706,7 @@ async fn the_ladder_reaches_in_its_process() {
         )],
         "a cursor size reaches the GNOME key through the bus of this display's session"
     );
-    assert!(run_mate_gsettings(144).await);
+    assert!(run_dpi("30-mate.yaml", 144).await);
     let recorded = runs(&written);
     assert!(
         recorded.len() == 2
@@ -698,7 +716,7 @@ async fn the_ladder_reaches_in_its_process() {
         "a MATE density is written through the bus of this display's session: {recorded:?}"
     );
     desktops.push(session(&stand_ins, "xfce4-session", &display));
-    assert!(run_xfconf(144).await);
+    assert!(run_dpi("20-xfce.yaml", 144).await);
     let recorded = runs(&written);
     assert!(
         recorded.len() == 2

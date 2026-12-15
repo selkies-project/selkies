@@ -1,0 +1,8 @@
+# MATE scales windows by whole factors and fonts by its own DPI, which mate-settings-daemon serves
+# over XSETTINGS; the X resources take the density as well. Either key may be missing from an
+# older MATE.
+desktop: [MATE]
+process: mate-session
+dpi:
+  - [-gsettings, set, org.mate.interface, window-scaling-factor, "{scale}"]
+  - [-gsettings, set, org.mate.font-rendering, dpi, "{dpi}"]

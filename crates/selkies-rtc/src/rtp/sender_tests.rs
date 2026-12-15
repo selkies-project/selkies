@@ -2434,7 +2434,7 @@ fn the_real_sender_protects_what_the_receiver_recovers() {
         s.start(&params).unwrap();
         s.set_ssrcs(0x1234, 2, 3);
         // Every group repaired, as a path losing packets with no queue has it.
-        s.fec_full = fec_enabled;
+        s.fec.full = fec_enabled;
         let mut tr = FakeTransport::new(1000.0);
         const MS: i64 = 1_000_000;
         let now_ns = (1000.0f64 * 1e9) as i64;
@@ -2493,8 +2493,8 @@ fn a_frame_is_interleaved_into_groups_and_its_repairs_reach_the_history() {
     let mut s = RtpSender::new(Kind::Video, Box::new(NoHooks));
     s.start(&params).unwrap();
     s.set_ssrcs(0x1234, 2, 3);
-    s.fec_full = true;
-    s.fec_repair_packets = 2;
+    s.fec.full = true;
+    s.fec.repair_packets = 2;
     let mut tr = FakeTransport::new(1000.0);
     s.push_frame(
         EncodedFrame {
@@ -2551,14 +2551,14 @@ fn a_full_paths_loss_adds_no_repairs() {
         s.steer_fec(0.3, true);
     }
     assert_eq!(
-        s.fec_repair_packets, 1,
+        s.fec.repair_packets, 1,
         "a queue's overflow raised the density"
     );
     for _ in 0..6 {
         s.steer_fec(0.3, false);
     }
     assert_eq!(
-        s.fec_repair_packets, 3,
+        s.fec.repair_packets, 3,
         "the same loss with no queue standing"
     );
 }
@@ -2572,7 +2572,7 @@ fn the_repair_density_follows_the_loss_and_the_queue() {
         0.0, 0.0, 0.0, 0.0, 0.0,
     ] {
         s.steer_fec(loss, false);
-        steps.push(s.fec_repair_packets);
+        steps.push(s.fec.repair_packets);
     }
     assert!(
         steps[..2] == [1, 1]
@@ -2584,9 +2584,9 @@ fn the_repair_density_follows_the_loss_and_the_queue() {
 
     let repairs = |density: usize, groups: &[usize], full: bool| -> Vec<usize> {
         let mut s = RtpSender::new(Kind::Video, Box::new(NoHooks));
-        s.fec_repair_packets = density;
-        s.fec_full = full;
-        groups.iter().map(|n| s.fec_repairs(*n)).collect()
+        s.fec.repair_packets = density;
+        s.fec.full = full;
+        groups.iter().map(|n| s.fec.repairs(*n)).collect()
     };
     for (density, total) in [(1, 10), (2, 20), (3, 30)] {
         assert_eq!(
@@ -2610,7 +2610,7 @@ fn the_repair_density_follows_the_loss_and_the_queue() {
             .iter()
             .map(|(l, q)| {
                 s.steer_fec(*l, *q);
-                s.fec_full
+                s.fec.full
             })
             .collect()
     };
@@ -3192,8 +3192,8 @@ fn bench_row(label: &str, density: usize, pacer: bool, sink: BenchSink) {
     params.codecs.truncate(if density > 0 { 4 } else { 3 });
     let mut s = RtpSender::new(Kind::Video, Box::new(NoHooks));
     s.start(&params).unwrap();
-    s.fec_full = density > 0;
-    s.fec_repair_packets = density.max(1);
+    s.fec.full = density > 0;
+    s.fec.repair_packets = density.max(1);
     let mut now = 1000.0;
     let bps = pacer.then_some(2_000_000_000);
     let mut tr = PacedTransport::new(sink, bps, now);
@@ -3336,7 +3336,7 @@ fn repairs_and_key_frame_requests_wait_on_a_full_path() {
     let now = h.clock;
 
     assert!(
-        h.s.repair_room(10_000_000, false, now),
+        h.s.fec.room(10_000_000, false, now),
         "unmeasured, a repair of any size fits"
     );
     for _ in 0..3 {
@@ -3351,27 +3351,27 @@ fn repairs_and_key_frame_requests_wait_on_a_full_path() {
     h.s.set_repair_budget(Some(800_000.0), Some(1_000_000.0));
     let room = 800_000.0 * REPAIR_SHARE / 8.0 * REPAIR_WINDOW_S;
     assert!(
-        h.s.repair_room(room as usize, false, now) && !h.s.repair_room(1, false, now),
+        h.s.fec.room(room as usize, false, now) && !h.s.fec.room(1, false, now),
         "measured, the budget holds REPAIR_WINDOW_S of REPAIR_SHARE of the steered rate"
     );
-    h.s.repair_at -= 0.1;
+    h.s.fec.repair_at -= 0.1;
     let tick = room * 0.1 / REPAIR_WINDOW_S;
     assert!(
-        h.s.repair_room((tick * 0.9) as usize, false, now)
-            && !h.s.repair_room((tick * 0.2) as usize, false, now),
+        h.s.fec.room((tick * 0.9) as usize, false, now)
+            && !h.s.fec.room((tick * 0.2) as usize, false, now),
         "and refills at that rate"
     );
 
     h.tr.rtp.clear();
-    h.s.repair_bytes = 4500.0;
-    h.s.repair_at = now;
+    h.s.fec.repair_bytes = 4500.0;
+    h.s.fec.repair_at = now;
     h.nack(&[1, 2, 3, 4]);
     assert_eq!(
         h.tr.seqs(),
         vec![1, 1, 2, 2],
         "a NACK's retransmissions stop at the budget, a first repair counting twice (it is sent twice)"
     );
-    h.s.repair_bytes = room;
+    h.s.fec.repair_bytes = room;
     h.nack(&[3, 4]);
     assert_eq!(
         h.tr.seqs()[4..],
@@ -3384,7 +3384,7 @@ fn repairs_and_key_frame_requests_wait_on_a_full_path() {
     );
 
     h.rec.clear();
-    h.s.repair_bytes = room;
+    h.s.fec.repair_bytes = room;
     h.s.key_requested = None;
     h.nack(&[GONE]);
     h.nack(&[GONE]);
@@ -3453,17 +3453,17 @@ fn repairs_and_key_frame_requests_wait_on_a_full_path() {
     );
 
     h.s.set_repair_budget(Some(800_000.0), Some(1_000_000.0));
-    h.s.repair_bytes = room * (FEC_RESERVE + 0.01);
-    h.s.repair_at = now;
+    h.s.fec.repair_bytes = room * (FEC_RESERVE + 0.01);
+    h.s.fec.repair_at = now;
     assert!(
-        !h.s.repair_room((room * 0.02) as usize, true, now)
-            && h.s.repair_room((room * 0.02) as usize, false, now),
+        !h.s.fec.room((room * 0.02) as usize, true, now)
+            && h.s.fec.room((room * 0.02) as usize, false, now),
         "FlexFEC leaves FEC_RESERVE of the budget to retransmissions"
     );
 
     h.s.set_repair_budget(None, None);
     assert!(
-        h.s.repair_room(10_000_000, false, now),
+        h.s.fec.room(10_000_000, false, now),
         "a budget lifted lets any repair through again"
     );
 }

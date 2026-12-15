@@ -1,0 +1,4 @@
+# LXQt's platform theme repolishes running Qt applications when the session font in this file
+# changes; the font is resolved to pixels at each density so the change lands.
+process: lxqt-session
+qt_font: lxqt/lxqt.conf

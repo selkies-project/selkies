@@ -2771,6 +2771,7 @@ impl AppState {
                 let Some(buffer) = buffer_found else { return };
 
                 let shm_result = with_buffer_contents(&buffer, |ptr, len, spec| {
+                    // SAFETY: smithay maps the pool for `len` bytes for the span of this closure.
                     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
                     let mut hasher = DefaultHasher::new();
                     spec.width.hash(&mut hasher);

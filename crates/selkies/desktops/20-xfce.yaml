@@ -1,0 +1,14 @@
+# XFCE keeps the density in its xsettings channel, which xfsettingsd serves over XSETTINGS. The X
+# resources are left alone so nothing scales twice.
+desktop: [XFCE]
+process: xfce4-session
+x_resources: false
+dpi:
+  - [xfconf-query, -c, xsettings, -p, /Xft/DPI, -s, "{dpi}", --create, -t, int]
+  - [xfconf-query, -c, xsettings, -p, /Gtk/CursorThemeSize, -s, "{cursor}", --create, -t, int]
+cursor:
+  - [xfconf-query, -c, xsettings, -p, /Gtk/CursorThemeSize, -s, "{size}", --create, -t, int]
+dpi_file:
+  path: xfce4/xfconf/xfce-perchannel-xml/xsettings.xml
+  pattern: 'name="DPI"[^>]*value="(-?\d+)"'
+restart_for_monitors: [xfwm4]

@@ -47,6 +47,12 @@
 //! the reply, and its pixels match what `GetImage` returns: that the extension is there is not
 //! proof the memory holds the screen.
 
+#![deny(
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    unsafe_op_in_unsafe_fn
+)]
+
 use std::io::IoSlice;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
@@ -124,19 +130,34 @@ impl Mapping {
         })
     }
 
+    /// The address `offset` bytes into the mapping, which holds `len` bytes past it.
+    fn at(&self, offset: usize, len: usize) -> *mut u8 {
+        assert!(offset.checked_add(len).is_some_and(|end| end <= self.len));
+        // SAFETY: within the mapping, as asserted.
+        unsafe { self.ptr.add(offset) }
+    }
+
     /// The 32-bit word at byte `offset`, which the server writes concurrently.
     fn word(&self, offset: usize) -> &AtomicU32 {
-        assert!(offset.is_multiple_of(4) && offset + 4 <= self.len);
+        assert!(offset.is_multiple_of(4));
         // SAFETY: in bounds and aligned (the mapping is page-aligned), and every access to the
         // shared word goes through the atomic.
-        unsafe { AtomicU32::from_ptr(self.ptr.add(offset).cast()) }
+        unsafe { AtomicU32::from_ptr(self.at(offset, 4).cast()) }
     }
 
     /// The 64-bit word at byte `offset`, which the server writes concurrently.
     fn word64(&self, offset: usize) -> &AtomicU64 {
-        assert!(offset.is_multiple_of(8) && offset + 8 <= self.len);
+        assert!(offset.is_multiple_of(8));
         // SAFETY: as `word`.
-        unsafe { AtomicU64::from_ptr(self.ptr.add(offset).cast()) }
+        unsafe { AtomicU64::from_ptr(self.at(offset, 8).cast()) }
+    }
+
+    /// The `len` bytes at `offset`, which the server may be writing as they are read: a reader
+    /// knows a read whole by the drawing count (module docblock), never by the bytes.
+    fn bytes(&self, offset: usize, len: usize) -> &[u8] {
+        // SAFETY: `at` holds the span within the mapping, which lives as long as `self` and
+        // which nothing in this process writes through a reference.
+        unsafe { std::slice::from_raw_parts(self.at(offset, len), len) }
     }
 }
 
@@ -436,6 +457,12 @@ impl SharedFramebuffer {
         }
     }
 
+    /// The screen's pixels, `stride` bytes a row: written by the server as they are read.
+    fn pixels(&self) -> &[u8] {
+        self.framebuffer
+            .bytes(self.pixel_offset, self.stride * self.height as usize)
+    }
+
     /// Copy the tiles `pending` marks within the region at (`x`, `y`) of `width` x `height`
     /// into `dst` (`dst_stride` bytes a row, the region's top-left at its start). Each row of
     /// tiles lands in rows of `dst` of its own, so a change past `PARALLEL_BYTES` copies its
@@ -460,14 +487,7 @@ impl SharedFramebuffer {
             let t = ty as usize * tiles_x + tx as usize;
             pending[t / 64] >> (t % 64) & 1 != 0
         };
-        // SAFETY: the pixels are `stride * height` bytes past `pixel_offset` of a mapping that
-        // long (`watch`); the server writes them concurrently, which the drawing count guards.
-        let src = unsafe {
-            std::slice::from_raw_parts(
-                self.framebuffer.ptr.add(self.pixel_offset),
-                self.stride * self.height as usize,
-            )
-        };
+        let src = self.pixels();
         let bottom_of = |ty: u32| ((ty + 1) * tile).min(y + height).min(self.height);
         let mut rows = Vec::with_capacity((ty1 - ty0) as usize);
         let mut rest = dst;
@@ -548,14 +568,7 @@ impl SharedFramebuffer {
                 pending[t / 64] >> (t % 64) & 1 != 0
             })
         };
-        // SAFETY: as `copy_tiles`: the pixels are `stride * height` bytes past `pixel_offset`
-        // of the mapping, written concurrently by the server, which the drawing count guards.
-        let src = unsafe {
-            std::slice::from_raw_parts(
-                self.framebuffer.ptr.add(self.pixel_offset),
-                self.stride * self.height as usize,
-            )
-        };
+        let src = self.pixels();
         let mut ty = ty0;
         while ty < ty1 {
             if !row_marked(ty) {
@@ -848,13 +861,12 @@ mod tests {
     /// the pixels each their own index.
     fn fake(width: u32, height: u32, tile: u32) -> SharedFramebuffer {
         let anon = |len: usize| {
-            // SAFETY: a memfd of this process, sized before it is mapped.
-            let fd = unsafe {
-                let fd = crate::memfd_create(c"test", 0);
-                assert!(fd >= 0);
-                assert_eq!(libc::ftruncate(fd, len as i64), 0);
-                <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd)
-            };
+            let fd = crate::memfd_create(c"test", 0);
+            assert!(fd >= 0);
+            // SAFETY: a memfd of this process, which nothing else owns.
+            let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+            // SAFETY: sizes the memfd before it is mapped.
+            assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), len as i64) }, 0);
             let map = Mapping::new(&fd, len, true).unwrap();
             (fd, map)
         };
@@ -1008,7 +1020,7 @@ mod tests {
         let mut planes = Nv12Planes::new(w, h);
         let strides = (planes.stride[0], planes.stride[1]);
         let (y, uv) = planes.planes_mut();
-        crate::encoders::software::convert_to_nv12_mt(
+        crate::encoders::convert::convert_to_nv12_mt(
             &dst,
             (w * 4) as u32,
             w,

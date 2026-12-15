@@ -227,11 +227,14 @@ impl ShmSurface {
 
     /// Borrow the mapped segment as a mutable byte slice for the capture blit and overlays.
     fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `addr` maps `size` bytes from `create` until `destroy`, the surface's last use;
+        // the server writes them only while the capture waits on its `GetImage` reply.
         unsafe { std::slice::from_raw_parts_mut(self.addr, self.size) }
     }
 
     /// Borrow the mapped segment read-only, for the stability comparison.
     fn as_slice(&self) -> &[u8] {
+        // SAFETY: as `as_mut_slice`.
         unsafe { std::slice::from_raw_parts(self.addr, self.size) }
     }
 
@@ -1206,6 +1209,8 @@ fn encode_loop<F>(
             pl.update_tunables(&t);
         }
 
+        // SAFETY: the frame's surface maps `len` bytes at `ptr`, held for this frame as its
+        // planes are below.
         let buf = unsafe { std::slice::from_raw_parts(frame.ptr, frame.len) };
         let encode_start_ns = crate::wayland::host::now_ns();
         pl.set_link_rate(controls.link_kbps.load(Ordering::Relaxed));

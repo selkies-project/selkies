@@ -506,6 +506,114 @@ impl<K: std::hash::Hash + Eq + Copy, V> Ordered<K, V> {
     }
 }
 
+/// The FlexFEC schedule and the repair budget of one stream: how many repairs each group gets
+/// from the loss its windows read, and how many bytes of repairs, FlexFEC and retransmissions
+/// alike, the rate congestion control steered the stream to leaves room for. Fed loss windows,
+/// group sizes and `now`, it keeps no clock and does no I/O.
+#[derive(Debug)]
+pub struct FecSchedule {
+    /// Repair packets per FlexFEC group, with interleaved masks.
+    repair_packets: usize,
+    loss: f64,
+    clear_loss: f64,
+    clear: u32,
+    full: bool,
+    credit: usize,
+    /// The repair budget (`set_budget`): its rate (None: unbounded), the bytes it holds and
+    /// when it was last filled.
+    repair_bps: Option<f64>,
+    repair_bytes: f64,
+    repair_at: f64,
+}
+
+impl Default for FecSchedule {
+    fn default() -> Self {
+        FecSchedule {
+            repair_packets: 1,
+            loss: 0.0,
+            clear_loss: 0.0,
+            clear: 0,
+            full: false,
+            credit: 0,
+            repair_bps: None,
+            repair_bytes: 0.0,
+            repair_at: 0.0,
+        }
+    }
+}
+
+impl FecSchedule {
+    /// Set the FlexFEC repair density from a measured loss fraction: one repair per group
+    /// under 2% loss, two under 8%, three above, read on a smoothed loss so a single small
+    /// window neither adds nor drops a repair on its own. The loss of a window a queue stood
+    /// in (`queued`) is left out: a full path dropped it, and repairs would only add to what it
+    /// cannot carry (a 4 Mbit/s path narrowed under an 8 Mbit/s stream ran its queue full
+    /// almost twice as long with them). Every group takes them while the
+    /// path loses packets with no queue standing (`queued`), a loss a repair recovers without
+    /// a retransmission's round trip: the loss read on windows `FEC_CLEAR_WINDOWS` past the
+    /// last queue, since a queue's overflow shows in the windows it stood in and the ones
+    /// just after. With nothing lost that way, or while a queue stands, the repairs follow the
+    /// media packets (`repairs`).
+    pub fn steer(&mut self, loss_fraction: f64, queued: bool) {
+        // A window a queue stood in lost what the full path dropped: repairs would only add to
+        // what it cannot carry, so that loss leaves the density where it was.
+        if !queued {
+            self.loss += (loss_fraction - self.loss) * 0.3;
+        }
+        self.clear = if queued { 0 } else { self.clear + 1 };
+        if self.clear > FEC_CLEAR_WINDOWS {
+            self.clear_loss += (loss_fraction - self.clear_loss) * 0.3;
+        }
+        self.repair_packets = 1 + usize::from(self.loss > 0.02) + usize::from(self.loss > 0.08);
+        self.full = self.clear_loss > FEC_FULL_LOSS && !queued;
+    }
+
+    /// How many repairs a FlexFEC group of `packets` media packets gets: `repair_packets`,
+    /// never more than it has packets, where `steer` wants every group repaired.
+    /// Otherwise `repair_packets` per `FEC_GROUP_PACKETS` media packets, what a group
+    /// falls short of carried to the next: a group closes at every frame, so a low-rate
+    /// stream's frames of one or two packets would each take a repair and double what the
+    /// path carries.
+    pub fn repairs(&mut self, packets: usize) -> usize {
+        if self.full {
+            self.credit = 0;
+            return self.repair_packets.min(packets);
+        }
+        self.credit += packets * self.repair_packets;
+        let repairs = packets.min(self.credit / FEC_GROUP_PACKETS);
+        self.credit -= repairs * FEC_GROUP_PACKETS;
+        repairs
+    }
+
+    /// Repair packets per FlexFEC group the loss read so far asks for.
+    pub fn repair_packets(&self) -> usize {
+        self.repair_packets
+    }
+
+    /// Bound repairs to `REPAIR_SHARE` of `bps` (None: no bound).
+    pub fn set_budget(&mut self, bps: Option<f64>) {
+        self.repair_bps = bps.map(|b| b * REPAIR_SHARE);
+    }
+
+    /// Whether a repair of `size` bytes fits the budget, which it then takes. A `proactive` one
+    /// (FlexFEC) leaves `FEC_RESERVE` of the budget to the retransmissions a NACK asks for, which
+    /// answer a loss that happened.
+    pub fn room(&mut self, size: usize, proactive: bool, now: f64) -> bool {
+        let Some(bps) = self.repair_bps.filter(|b| *b > 0.0) else {
+            return true;
+        };
+        let full = bps / 8.0 * REPAIR_WINDOW_S;
+        self.repair_bytes = full.min(self.repair_bytes + (now - self.repair_at) * bps / 8.0);
+        self.repair_at = now;
+        let reserve = if proactive { full * FEC_RESERVE } else { 0.0 };
+        if self.repair_bytes - reserve < size as f64 {
+            return false;
+        }
+        self.repair_bytes -= size as f64;
+        true
+    }
+}
+
 /// A described frame sent and not yet held.
 struct Unheld {
     frame_id: u16,
@@ -596,19 +704,9 @@ pub struct RtpSender {
     rtx_sequence_number: u16,
     fec_payload_type: Option<u8>,
     fec_sequence_number: u16,
-    /// Repair packets per FlexFEC group, with interleaved masks.
-    pub fec_repair_packets: usize,
-    fec_loss: f64,
-    fec_clear_loss: f64,
-    fec_clear: u32,
-    fec_full: bool,
-    fec_credit: usize,
-    /// The repair budget (`set_repair_budget`): its rate (None: unbounded), the bytes it holds
-    /// and when it was last filled; what the path delivers; the key frame last asked for and the
-    /// one last on the wire, as its last packet's transport-wide number, when it left, and its size.
-    repair_bps: Option<f64>,
-    repair_bytes: f64,
-    repair_at: f64,
+    fec: FecSchedule,
+    /// What the path delivers (`set_repair_budget`); the key frame last asked for and the one
+    /// last on the wire, as its last packet's transport-wide number, when it left, and its size.
     delivery_bps: Option<f64>,
     key_requested: Option<f64>,
     /// Request history must roll only once, the first actual H264 IDR that answers it.
@@ -692,15 +790,7 @@ impl RtpSender {
             rtx_sequence_number: random_sequence_number(),
             fec_payload_type: None,
             fec_sequence_number: random_sequence_number(),
-            fec_repair_packets: 1,
-            fec_loss: 0.0,
-            fec_clear_loss: 0.0,
-            fec_clear: 0,
-            fec_full: false,
-            fec_credit: 0,
-            repair_bps: None,
-            repair_bytes: 0.0,
-            repair_at: 0.0,
+            fec: FecSchedule::default(),
             delivery_bps: None,
             key_requested: None,
             response_history_pending: false,
@@ -921,47 +1011,9 @@ impl RtpSender {
         self.fec_payload_type.is_some()
     }
 
-    /// Set the FlexFEC repair density from a measured loss fraction: one repair per group
-    /// under 2% loss, two under 8%, three above, read on a smoothed loss so a single small
-    /// window neither adds nor drops a repair on its own. The loss of a window a queue stood
-    /// in (`queued`) is left out: a full path dropped it, and repairs would only add to what it
-    /// cannot carry (a 4 Mbit/s path narrowed under an 8 Mbit/s stream ran its queue full
-    /// almost twice as long with them). Every group takes them while the
-    /// path loses packets with no queue standing (`queued`), a loss a repair recovers without
-    /// a retransmission's round trip: the loss read on windows `FEC_CLEAR_WINDOWS` past the
-    /// last queue, since a queue's overflow shows in the windows it stood in and the ones
-    /// just after. With nothing lost that way, or while a queue stands, the repairs follow the
-    /// media packets (`fec_repairs`).
+    /// Set the FlexFEC repair density from a measured loss fraction ([`FecSchedule::steer`]).
     pub fn steer_fec(&mut self, loss_fraction: f64, queued: bool) {
-        // A window a queue stood in lost what the full path dropped: repairs would only add to
-        // what it cannot carry, so that loss leaves the density where it was.
-        if !queued {
-            self.fec_loss += (loss_fraction - self.fec_loss) * 0.3;
-        }
-        self.fec_clear = if queued { 0 } else { self.fec_clear + 1 };
-        if self.fec_clear > FEC_CLEAR_WINDOWS {
-            self.fec_clear_loss += (loss_fraction - self.fec_clear_loss) * 0.3;
-        }
-        self.fec_repair_packets =
-            1 + usize::from(self.fec_loss > 0.02) + usize::from(self.fec_loss > 0.08);
-        self.fec_full = self.fec_clear_loss > FEC_FULL_LOSS && !queued;
-    }
-
-    /// How many repairs a FlexFEC group of `packets` media packets gets: `fec_repair_packets`,
-    /// never more than it has packets, where `steer_fec` wants every group repaired.
-    /// Otherwise `fec_repair_packets` per `FEC_GROUP_PACKETS` media packets, what a group
-    /// falls short of carried to the next: a group closes at every frame, so a low-rate
-    /// stream's frames of one or two packets would each take a repair and double what the
-    /// path carries.
-    pub fn fec_repairs(&mut self, packets: usize) -> usize {
-        if self.fec_full {
-            self.fec_credit = 0;
-            return self.fec_repair_packets.min(packets);
-        }
-        self.fec_credit += packets * self.fec_repair_packets;
-        let repairs = packets.min(self.fec_credit / FEC_GROUP_PACKETS);
-        self.fec_credit -= repairs * FEC_GROUP_PACKETS;
-        repairs
+        self.fec.steer(loss_fraction, queued);
     }
 
     fn numbered(&self) -> bool {
@@ -1476,33 +1528,12 @@ impl RtpSender {
         dark || on_its_way
     }
 
-    /// A frame's last packet left for the wire at `at`: the pacer's `FrameLeft` for a tag
-    /// `frame_end` registered. One whose encode began after the peer last lost a frame
-    /// predicts past it, as a key frame predicts from nothing.
     /// Bound repairs to `REPAIR_SHARE` of `bps`, the rate congestion control steered the display
-    /// to (None: no bound), and time a key frame's way by `delivery_bps`, what the path delivers
-    /// (`key_on_its_way`).
+    /// to (None: no bound; [`FecSchedule::set_budget`]), and time a key frame's way by
+    /// `delivery_bps`, what the path delivers (`key_on_its_way`).
     pub fn set_repair_budget(&mut self, bps: Option<f64>, delivery_bps: Option<f64>) {
-        self.repair_bps = bps.map(|b| b * REPAIR_SHARE);
+        self.fec.set_budget(bps);
         self.delivery_bps = delivery_bps;
-    }
-
-    /// Whether a repair of `size` bytes fits the budget, which it then takes. A `proactive` one
-    /// (FlexFEC) leaves `FEC_RESERVE` of the budget to the retransmissions a NACK asks for, which
-    /// answer a loss that happened.
-    fn repair_room(&mut self, size: usize, proactive: bool, now: f64) -> bool {
-        let Some(bps) = self.repair_bps.filter(|b| *b > 0.0) else {
-            return true;
-        };
-        let full = bps / 8.0 * REPAIR_WINDOW_S;
-        self.repair_bytes = full.min(self.repair_bytes + (now - self.repair_at) * bps / 8.0);
-        self.repair_at = now;
-        let reserve = if proactive { full * FEC_RESERVE } else { 0.0 };
-        if self.repair_bytes - reserve < size as f64 {
-            return false;
-        }
-        self.repair_bytes -= size as f64;
-        true
     }
 
     /// Whether this selective peer's newest key frame is still due to reach it. Packetization
@@ -1561,6 +1592,9 @@ impl RtpSender {
         self.hooks.pli();
     }
 
+    /// A frame's last packet left for the wire at `at`: the pacer's `FrameLeft` for a tag
+    /// `frame_end` registered. One whose encode began after the peer last lost a frame
+    /// predicts past it, as a key frame predicts from nothing.
     pub fn frame_left(&mut self, tag: u16, at: f64) {
         let Some(end) = self.forget_frame_end(tag) else {
             return;
@@ -2093,7 +2127,7 @@ impl RtpSender {
         now: f64,
     ) -> Vec<Vec<u8>> {
         let count = self.fec_group.len();
-        let mut repairs = self.fec_repairs(count);
+        let mut repairs = self.fec.repairs(count);
         let largest = self
             .fec_group
             .iter()
@@ -2102,7 +2136,7 @@ impl RtpSender {
             .unwrap_or(0);
         let mut out = Vec::with_capacity(repairs);
         for repair in 0..repairs {
-            if !self.repair_room(largest, true, now) {
+            if !self.fec.room(largest, true, now) {
                 repairs = repair;
                 break;
             }
@@ -2188,7 +2222,7 @@ impl RtpSender {
                         continue;
                     };
                     let sent = sent.clone();
-                    if !self.repair_room(
+                    if !self.fec.room(
                         sent.payload.len() * if times == 1 { 2 } else { 1 },
                         false,
                         now,

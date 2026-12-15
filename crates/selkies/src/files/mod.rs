@@ -28,11 +28,13 @@
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+pub mod allowance;
 pub mod apps;
 pub mod archive;
 pub mod confine;
 #[cfg(target_os = "linux")]
 pub mod dialogs;
+pub mod gauge;
 /// No portal file dialogs off Linux: the routes answer unavailable and no dialog is ever
 /// waiting, so callers keep one interface on every platform.
 #[cfg(not(target_os = "linux"))]

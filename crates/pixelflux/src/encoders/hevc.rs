@@ -450,6 +450,8 @@ mod x265 {
 
     use codec_sys::x265::*;
 
+    use crate::encoders::convert::{samples_mut, word_bytes_mut};
+
     use super::*;
 
     /// HEVC's filler data NAL unit type (FD_NUT).
@@ -778,13 +780,11 @@ mod x265 {
                 .is_none_or(|before| self.rate_state() != before)
         }
 
-        /// The first pixel of plane `p` of picture `picture`, and the bytes from it to the
-        /// buffer's end.
-        fn plane(&mut self, picture: usize, p: usize) -> (*mut u8, usize) {
-            let offset = self.aligned[picture][p] + self.layout.offset[p].max(0) as usize;
-            let buf = &mut self.pictures[picture][p];
-            let len = buf.len() * 8 - offset;
-            (unsafe { buf.as_mut_ptr().cast::<u8>().add(offset) }, len)
+        /// The `len` bytes of a plane buffer from its first pixel at `at`, or those to its end.
+        fn plane(buf: &mut [u64], at: usize, len: usize) -> &mut [u8] {
+            let bytes = &mut word_bytes_mut(buf)[at..];
+            let len = len.min(bytes.len());
+            &mut bytes[..len]
         }
 
         /// Convert the host frame into the next in-place picture, or copy the planes its capture
@@ -811,25 +811,17 @@ mod x265 {
                 self.layout.stride[0] as usize,
                 self.layout.stride[1] as usize,
             );
-            let [(y, ylen), (u, ulen), (v, vlen)] = [
-                self.plane(picture, 0),
-                self.plane(picture, 1),
-                self.plane(picture, 2),
-            ];
-            // SAFETY: each plane buffer is x265's own layout for this picture, whose offset of the
-            // first pixel is a whole sample, and holds stride * h (luma) and stride * ch (chroma)
-            // bytes past it.
-            let bytes = || unsafe {
-                (
-                    std::slice::from_raw_parts_mut(y, (strides.0 * h).min(ylen)),
-                    std::slice::from_raw_parts_mut(u, (strides.1 * ch).min(ulen)),
-                    std::slice::from_raw_parts_mut(v, (strides.1 * ch).min(vlen)),
-                )
-            };
+            let at = |p: usize| self.aligned[picture][p] + self.layout.offset[p].max(0) as usize;
+            let (ya, ua, va) = (at(0), at(1), at(2));
+            let [y, u, v] = self.pictures[picture].each_mut();
+            let (y, u, v) = (
+                Self::plane(y, ya, strides.0 * h),
+                Self::plane(u, ua, strides.1 * ch),
+                Self::plane(v, va, strides.1 * ch),
+            );
             match frame {
                 HostFrame::Planes(src) if planes.same_layout(src) && planes.bit_depth == 8 => {
-                    let (y8, u8s, v8) = bytes();
-                    src.copy_into(y8, u8s, v8, strides, threads)?;
+                    src.copy_into(y, u, v, strides, threads)?;
                 }
                 HostFrame::Planes(_) => {
                     return Err("planes of another layout than the session's".into());
@@ -841,21 +833,7 @@ mod x265 {
                 } if planes.bit_depth > 8 => {
                     super::super::session::check_host_frame(pixels, stride, w, h)?;
                     let (ys, cs) = (strides.0 / 2, strides.1 / 2);
-                    // SAFETY: as above, in samples of two bytes.
-                    let (y16, u16, v16) = unsafe {
-                        (
-                            std::slice::from_raw_parts_mut(y.cast::<u16>(), (ys * h).min(ylen / 2)),
-                            std::slice::from_raw_parts_mut(
-                                u.cast::<u16>(),
-                                (cs * ch).min(ulen / 2),
-                            ),
-                            std::slice::from_raw_parts_mut(
-                                v.cast::<u16>(),
-                                (cs * ch).min(vlen / 2),
-                            ),
-                        )
-                    };
-                    crate::encoders::software::convert_to_yuv10_mt(
+                    crate::encoders::convert::convert_to_yuv10_mt(
                         pixels,
                         stride,
                         w,
@@ -863,9 +841,9 @@ mod x265 {
                         rgba,
                         planes.i444,
                         full_range,
-                        y16,
-                        u16,
-                        v16,
+                        samples_mut(y),
+                        samples_mut(u),
+                        samples_mut(v),
                         (ys, cs),
                         threads,
                     );
@@ -876,7 +854,6 @@ mod x265 {
                     rgba,
                 } => {
                     super::super::session::check_host_frame(pixels, stride, w, h)?;
-                    let (y8, u8s, v8) = bytes();
                     super::super::session::convert_into(
                         pixels,
                         stride,
@@ -887,9 +864,9 @@ mod x265 {
                         full_range,
                         false,
                         threads,
-                        y8,
-                        u8s,
-                        v8,
+                        y,
+                        u,
+                        v,
                         strides,
                     )?;
                 }
@@ -903,10 +880,11 @@ mod x265 {
                     (api.picture_init.unwrap())(self.params, o);
                 }
             }
-            // Written per index: x265 4 declares a fourth plane for alpha, x265 3 does not.
-            pic.planes[0] = y.cast();
-            pic.planes[1] = u.cast();
-            pic.planes[2] = v.cast();
+            // Written per index: x265 4 declares a fourth plane for alpha, x265 3 does not. Each
+            // points into the whole buffer, as x265 may pad the picture into the margins around it.
+            for (p, buf) in self.pictures[picture].iter_mut().enumerate() {
+                pic.planes[p] = buf.as_mut_ptr().cast::<u8>().wrapping_add(at(p)).cast();
+            }
             pic.stride[0] = self.layout.stride[0];
             pic.stride[1] = self.layout.stride[1];
             pic.stride[2] = self.layout.stride[2];
