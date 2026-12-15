@@ -163,8 +163,17 @@ check("every stats figure has a label to translate", !tiles.unlabeled.length,
   tiles.unlabeled.slice(0, 4).join(", ") || `${tiles.shown} figures`);
 check("a browser tag reads the dictionary written for it", !Object.keys(misrouted).length,
   first(misrouted, (tag, got) => `${tag} -> ${got}`) || `${Object.keys(ROUTES).length} tags`);
-check("the page language is the browser's", pageDoc.documentElement.lang === navigator.language,
-  `lang="${pageDoc.documentElement.lang}"`);
+// The page's language is the one on screen: the browser's tag where a dictionary is written for it, else English.
+const PAGE_LANGS: Record<string, string> = { "de-DE": "de-DE", "zh-Hant-TW": "zh-Hant-TW", "fil": "fil", "pl-PL": "en", "sv": "en" };
+const mislabeled: Record<string, string> = {};
+for (const [tag, want] of Object.entries(PAGE_LANGS)) {
+  Object.defineProperty(globalThis, "navigator", { value: { language: tag }, configurable: true });
+  freshModule<typeof import("../../web/selkies-dashboard/src/i18n.ts")>(
+    await import(`${pathToFileURL(resolve(`${DASHBOARD}/src/i18n.ts`)).href}?lang=${tag}`), ["t"]);
+  if (pageDoc.documentElement.lang !== want) mislabeled[tag] = pageDoc.documentElement.lang;
+}
+check("the page language is the one shown", !Object.keys(mislabeled).length,
+  first(mislabeled, (tag, got) => `${tag} -> lang="${got}"`) || `${Object.keys(PAGE_LANGS).length} tags`);
 
 console.log(`[i18n] ${passed}/${passed + failed} passed`);
 process.exit(failed ? 1 : 0);

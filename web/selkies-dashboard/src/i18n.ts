@@ -9,7 +9,10 @@
  * resolved once at module load from `navigator.language`, and English as the
  * fallback for a key the locale lacks. A key no dictionary has is returned as
  * written, or as the literal a caller passes in place of its variables, so a
- * misspelled key shows its English text rather than nothing.
+ * misspelled key shows its English text rather than nothing. Loading it also
+ * sets the page's language to the one it shows: the browser's tag where a
+ * dictionary is written for it, else English, so `hyphens: auto` and the
+ * stylesheets' `:lang()` rules read the language on screen.
  * @module
  */
 import { translations, type Dictionary } from "./translations.ts";
@@ -33,9 +36,8 @@ export function resolveLocale(langCode: string = "en"): string {
 
 const tag = (typeof navigator !== "undefined" && navigator.language) || "en";
 const locale = resolveLocale(tag);
-// The page language follows the dictionary, so `hyphens: auto` breaks long words by the right rules.
-if (typeof document !== "undefined") document.documentElement.lang = tag;
 const dict: Dictionary = translations[locale] || translations.en;
+if (typeof document !== "undefined") document.documentElement.lang = translations[locale] ? tag : "en";
 
 /** Resolves a dotted key against a dictionary, a string or nothing. */
 function lookup(table: Dictionary, key: string): string | undefined {
