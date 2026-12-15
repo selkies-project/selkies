@@ -46,6 +46,10 @@ function walk(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+// The dashboard sets the page language when its translator loads.
+const pageDoc = { documentElement: { lang: "" } };
+Object.defineProperty(globalThis, "document", { value: pageDoc, configurable: true });
+
 // The modules are those of the web directory named, so they are imported by its path.
 const statsView = freshModule<typeof import("../../web/selkies-web-core/lib/stream-stats-view.ts")>(
   await import(pathToFileURL(resolve(`${WEB}/selkies-web-core/lib/stream-stats-view.ts`)).href), ["streamTiles"]);
@@ -159,6 +163,8 @@ check("every stats figure has a label to translate", !tiles.unlabeled.length,
   tiles.unlabeled.slice(0, 4).join(", ") || `${tiles.shown} figures`);
 check("a browser tag reads the dictionary written for it", !Object.keys(misrouted).length,
   first(misrouted, (tag, got) => `${tag} -> ${got}`) || `${Object.keys(ROUTES).length} tags`);
+check("the page language is the browser's", pageDoc.documentElement.lang === navigator.language,
+  `lang="${pageDoc.documentElement.lang}"`);
 
 console.log(`[i18n] ${passed}/${passed + failed} passed`);
 process.exit(failed ? 1 : 0);

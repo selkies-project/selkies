@@ -31,7 +31,10 @@ export function resolveLocale(langCode: string = "en"): string {
     return parts[0];
 }
 
-const locale = resolveLocale((typeof navigator !== "undefined" && navigator.language) || "en");
+const tag = (typeof navigator !== "undefined" && navigator.language) || "en";
+const locale = resolveLocale(tag);
+// The page language follows the dictionary, so `hyphens: auto` breaks long words by the right rules.
+if (typeof document !== "undefined") document.documentElement.lang = tag;
 const dict: Dictionary = translations[locale] || translations.en;
 
 /** Resolves a dotted key against a dictionary, a string or nothing. */
