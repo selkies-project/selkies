@@ -11,8 +11,13 @@
 // they are packetized: no sequence number is spent, the receiver sees no loss
 // and asks for nothing, and every delta frame after the drop references a
 // picture it never received. The bridge has to close the reference chain
-// itself: hold delta frames back until a keyframe it asked for arrives, and
-// never let a later delta frame evict that keyframe.
+// itself: it tells the encoder which frames went, holds back the frames coded
+// before the encoder heard, and asks for a keyframe where nothing else closes
+// the chain. Each burst here lets a run of frames go that outlasts what an
+// encoder predicting from its last frames keeps (x264 codes a keyframe after
+// most bursts), while one that keeps a long-term anchor predicts past any run
+// (NVENC codes none), so a run is closed by a keyframe or by the encoder
+// predicting past the frames it was told of.
 //
 // The scene is the crate's motion-scene program, whose every frame spells its
 // own index, so a decoded picture can be compared with the frame it claims to
@@ -68,6 +73,7 @@ async function drive(res: Checks, host: Host, cell: string, display: string): Pr
         if (!first) return;
         const stats0 = await stats(page);
         const drops0 = await bridgeCounter(url, 'dropped');
+        const named0 = (await bridgeCounter(url, 'invalidated')) ?? 0;
         res.check(`${tag}: the bridge-drop counter is published`, drops0 !== null, drops0);
 
         load = await host.load(threads);
@@ -108,11 +114,12 @@ async function drive(res: Checks, host: Host, cell: string, display: string): Pr
         const stats1 = await stats(page);
         const drops1 = (await bridgeCounter(url, 'dropped')) ?? 0;
         const dropped = drops1 - (drops0 ?? 0);
+        const named = ((await bridgeCounter(url, 'invalidated')) ?? 0) - named0;
         const keyframes = stats1.keyframes - stats0.keyframes;
         const bad = samples.filter(corrupt);
         const badAfter = after.filter(corrupt);
         const worst = Math.max(...[...samples, ...after].map((s) => s.mismatch));
-        const detail = `drops +${dropped}, keyframes +${keyframes}, frames +${stats1.frames - stats0.frames}, `
+        const detail = `drops +${dropped}, named +${named}, keyframes +${keyframes}, frames +${stats1.frames - stats0.frames}, `
             + `lost ${stats1.lost - stats0.lost}, nacks +${stats1.nacks - stats0.nacks}, `
             + `plis +${stats1.plis - stats0.plis}, decoder drops +${stats1.dropped - stats0.dropped}, `
             + `corrupt ${bad.length}/${samples.length} under load, `
@@ -122,7 +129,7 @@ async function drive(res: Checks, host: Host, cell: string, display: string): Pr
             res.skip(`${tag}: recovery from bridge drops`, `the sender never fell behind: ${detail}`);
             return;
         }
-        res.check(`${tag}: every run of bridge drops is followed by a keyframe`, keyframes >= 1, detail);
+        res.check(`${tag}: every run of bridge drops ends at a keyframe or is predicted past`, keyframes >= 1 || named >= 1, detail);
         // Every decoded picture matches its own index: the encoder codes what
         // changed even when the rate budget cannot be met, and a broken
         // reference chain would corrupt every burst.

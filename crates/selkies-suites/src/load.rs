@@ -12,9 +12,13 @@
 //! server half of it however many there are, and a sender mostly keeps up on half a CPU. Sixteen
 //! leave the runtime about a seventeenth: 80 ms bursts let frames go in about half of them,
 //! against one in eight with three busy processes in one session and one in four with eight in
-//! sessions of their own. A stalling load also sets the threads to the lowest priority, which
-//! counts where the kernel groups no sessions. Raising a thread's niceness needs no privilege
-//! and lowering it back does, so stalled threads keep that priority to the end.
+//! sessions of their own. A stalling load also moves the threads to the idle scheduling class,
+//! which counts where the kernel groups no sessions (a container's CPU controller): there a
+//! thread's niceness is its share, and the busy processes inherit the caller's, so niceness 19
+//! alone stalls nothing under a caller already at 19, where the sender kept up with all but two
+//! to six frames a 400 ms burst against 21 to 23 at niceness 10. An idle-class thread runs only
+//! where no other wants the CPU. Lowering a thread's priority needs no privilege and raising it
+//! back does, so stalled threads keep it to the end.
 
 use std::process::{Child, Command, Stdio};
 
@@ -81,7 +85,7 @@ pub struct Load {
 
 impl Load {
     /// Start the busy processes on the threads' highest CPU and stop them until [`Load::resume`];
-    /// `stall` also sets the threads to the lowest priority.
+    /// `stall` also moves the threads to the lowest priority.
     pub fn start(threads: &[i32], stall: bool) -> Load {
         let mut original = Vec::new();
         for &tid in threads {
@@ -101,11 +105,15 @@ impl Load {
             .unwrap_or(0);
         let cpu = cpu_set(&[highest]);
         if stall {
+            let idle = libc::sched_param { sched_priority: 0 };
             for &(tid, _) in &original {
                 if let Ok(who) = libc::id_t::try_from(tid) {
                     // SAFETY: setpriority reads no memory; a thread gone since fails harmlessly.
                     unsafe { libc::setpriority(libc::PRIO_PROCESS, who, 19) };
                 }
+                // SAFETY: the kernel reads `idle`, which outlives the call; a thread gone since
+                // fails harmlessly.
+                unsafe { libc::sched_setscheduler(tid, libc::SCHED_IDLE, &idle) };
             }
         }
         let mut hogs = Vec::new();
