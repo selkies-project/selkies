@@ -3272,7 +3272,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				location.reload();
 			};
 			webrtc = new WebRTCClient(signaling, videoElement, 1);
-			// WebKit's Linux ports ask for no still tiles: rendering in software, their video could stop presenting once tiles arrived.
+			// WebKit's Linux ports ask for no still tiles over WebRTC: a refresh's draws there hold a change's clear back.
 			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
 			webrtc.ondatachannelclose = (): void => stillOverlay.reset();
 			pageVisibilityWanted = false;

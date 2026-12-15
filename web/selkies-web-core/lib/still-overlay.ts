@@ -30,6 +30,13 @@
  * screen composites no empty canvas over the video, and the first tile sizes
  * it, puts it in the page and gives it its context, so a page that is sent
  * none carries no canvas.
+ *
+ * The canvas is not touched while a `<video>` sink has presented no frame of
+ * its stream: in WebKit's Linux ports on a software GL, a canvas surface
+ * allocated or drawn while the video's player waits for its first frame can
+ * leave the player presenting nothing more while the stream keeps decoding.
+ * Tiles that come before that frame are drawn once it is presented; a sink
+ * that is not a `<video>` is presenting already.
  * @module
  */
 
@@ -71,11 +78,18 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[])
   /** Bumped by every resize, so a tile decoded across one is dropped. */
   let generation = 0;
   let container: HTMLElement | null = null;
+  /** Whether the shown sink presents: it is not a `<video>`, or one that presented a frame of its stream. */
+  let presented = false;
+  /** The draws of the tiles that came before that frame. */
+  let waiting: (() => void)[] = [];
+
+  /** The first of the sinks that is shown, or null. */
+  const shownSink = (): HTMLElement | null => sinks().find((el): el is HTMLElement =>
+    el !== null && el.isConnected && getComputedStyle(el).display !== 'none') ?? null;
 
   /** Puts the canvas at the shown sink's box, or hides it where no sink is shown. */
   const place = (): void => {
-    const sink = sinks().find((el): el is HTMLElement =>
-      el !== null && el.isConnected && getComputedStyle(el).display !== 'none') ?? null;
+    const sink = shownSink();
     const parent = sink?.parentElement ?? null;
     if (!sink || !parent || canvas.width === 0) {
       if (canvas.style.display !== 'none') canvas.style.display = 'none';
@@ -120,6 +134,21 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[])
     held = new Uint8Array(clearedAt.length);
     heldCount = 0;
     place();
+    awaitFrame();
+  };
+
+  /** Holds the canvas's draws, where the shown sink is a `<video>` that presented no frame yet, until it does. */
+  const awaitFrame = (): void => {
+    waiting = [];
+    const sink = shownSink();
+    presented = !(sink instanceof HTMLVideoElement) || sink.getVideoPlaybackQuality().totalVideoFrames > 0;
+    if (presented || !(sink instanceof HTMLVideoElement)) return;
+    const gen = generation;
+    sink.requestVideoFrameCallback((): void => {
+      if (gen !== generation) return;
+      presented = true;
+      for (const run of waiting.splice(0)) run();
+    });
   };
 
   /** Marks block `i` as holding a tile's pixels or not, showing or hiding the canvas as that changes. */
@@ -163,6 +192,10 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[])
   /** Draws a tile's PNG, `png` its bytes, once decoded, unless a resize came between. */
   const draw = (x: number, y: number, w: number, h: number, stamp: number, png: Uint8Array<ArrayBuffer>): void => {
     if (blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) return;
+    if (!presented) {
+      waiting.push((): void => draw(x, y, w, h, stamp, png));
+      return;
+    }
     const gen = generation;
     createImageBitmap(new Blob([png], { type: 'image/png' })).then((bitmap: ImageBitmap): void => {
       if (gen === generation) {
