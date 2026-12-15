@@ -1639,10 +1639,14 @@ pub fn stripes_hold_quantizer(settings: &CaptureSettings) -> bool {
     cfg!(feature = "gpl") || !settings.video_cbr_mode
 }
 
-/// Whether a constant-rate session has frames of a cleanup or a burst left to send
-/// (`StripeState::h264_burst_frames_remaining`).
+/// Whether a constant-rate x264 session has frames of a cleanup or a burst left to send
+/// (`StripeState::h264_burst_frames_remaining`), which code the blocks that held still as skips
+/// only on a frame hashed before it is encoded. OpenH264 takes no constant blocks, so its frames
+/// keep their hash beside the encode.
 pub fn stripes_in_burst(stripes: &[StripeState], settings: &CaptureSettings) -> bool {
-    settings.video_cbr_mode && stripes.iter().any(|st| st.h264_burst_frames_remaining > 0)
+    cfg!(feature = "gpl")
+        && settings.video_cbr_mode
+        && stripes.iter().any(|st| st.h264_burst_frames_remaining > 0)
 }
 
 /// Whether a frame that holds still codes the software H.264 session at the paint-over quality
