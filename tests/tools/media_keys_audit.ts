@@ -336,8 +336,9 @@ check('a track of unknown length is held there too, and told on', cleared && lat
 firefoxMedia.receive({ state: 'none' });
 
 // Safari, which shows the element's own place whenever that jumps, as at each turn of a loop.
+const SAFARI = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 Object.defineProperty(globalThis, 'navigator', {
-    value: { mediaSession: session, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15' },
+    value: { mediaSession: session, platform: 'MacIntel', userAgent: SAFARI },
     configurable: true,
 });
 firefoxMedia.receive({ state: 'playing', title: 'Song', player: 'spotify', length: 200 });
@@ -351,12 +352,12 @@ await pass(200);
 firefoxMedia.receive({ state: 'none' });
 check('and its sound engine, which would take the seek bar, never runs and is closed with it', engine.join() === 'suspend,close', engine);
 Object.defineProperty(globalThis, 'navigator', {
-    value: { mediaSession: session, userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15' },
+    value: { mediaSession: session, platform: 'Linux x86_64', userAgent: SAFARI },
     configurable: true,
 });
 firefoxMedia.receive({ state: 'playing', title: 'Song', player: 'spotify', length: 200 });
 await pass(200);
-check('in WebKit on Linux, which holds a silent stream back, it plays the file', latest()?.loop === true && !latest()?.srcObject && latest()?.src !== '');
+check('in WebKit on Linux, which holds a silent stream back and can carry the same user agent, it plays the file', latest()?.loop === true && !latest()?.srcObject && latest()?.src !== '');
 firefoxMedia.receive({ state: 'none' });
 
 const tone = new DataView(await anchorTone().arrayBuffer());
