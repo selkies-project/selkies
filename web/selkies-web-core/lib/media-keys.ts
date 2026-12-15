@@ -58,6 +58,7 @@ import { MEDIA_KEYS_SPEC } from './conditional-settings.ts';
 import { trackPosition, type PlayerState } from './media-player.ts';
 import { errorMessage, errorName } from './narrow.ts';
 import { createSettingToggle, type SettingToggle, type StoredPicks } from './setting-toggle.ts';
+import { isSkiaWebKit } from './util.ts';
 
 /** A key as the `media,` message names it. */
 type MediaKey = 'play' | 'pause' | 'stop' | 'next' | 'previous';
@@ -219,7 +220,8 @@ export function createMediaKeys(io: StoredPicks & {
       return null;
     }
     const anchor = inside.createElement('audio');
-    const safari = /(Macintosh|iPhone|iPad).*AppleWebKit\//.test(navigator.userAgent) && !/Chrom(e|ium)\//.test(navigator.userAgent);
+    const { userAgent, platform } = navigator;
+    const safari = /AppleWebKit\//.test(userAgent) && !/Chrom(e|ium)\//.test(userAgent) && !isSkiaWebKit(userAgent, platform);
     const free = safari && inside.defaultView ? endlessStream(anchor, inside.defaultView) : loopedTone(anchor);
     inside.body.append(anchor);
     hold = { frame, anchor, free, session, track };
