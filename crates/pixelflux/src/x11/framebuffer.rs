@@ -1008,7 +1008,7 @@ mod tests {
         let mut planes = Nv12Planes::new(w, h);
         let strides = (planes.stride[0], planes.stride[1]);
         let (y, uv) = planes.planes_mut();
-        crate::encoders::software::convert_to_nv12_mt(
+        crate::encoders::convert::convert_to_nv12_mt(
             &dst,
             (w * 4) as u32,
             w,

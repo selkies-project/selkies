@@ -507,7 +507,7 @@ impl Openh264Encoder {
             self.encoder.force_intra_frame();
         }
         let cw = self.width / 2;
-        crate::encoders::software::convert_to_yuv_mt(
+        crate::encoders::convert::convert_to_yuv_mt(
             argb,
             stride as u32,
             self.width,

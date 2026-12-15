@@ -93,12 +93,18 @@ features = ["cuda"]
 # Criterion under `cargo bench`.
 criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
 tempfile = "3"
+# The equivalence properties of the conversion kernels (src/encoders/convert.rs).
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "encode"
 harness = false
 # The encoders a release ships: libx264 is the software H.264 of a `gpl` build alone.
 required-features = ["gpl"]
+
+[[bench]]
+name = "convert"
+harness = false
 
 [features]
 default = ["gpl"]

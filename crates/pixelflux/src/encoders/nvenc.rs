@@ -9570,7 +9570,7 @@ pub(crate) mod gpu_tests {
     #[test]
     #[ignore]
     fn gpu_bench_chroma_convert() {
-        use crate::encoders::software::convert_to_yuv_mt;
+        use crate::encoders::convert::convert_to_yuv_mt;
         for (w, h) in [(1920usize, 1080usize), (3840, 2160)] {
             let st = settings(w as i32, h as i32, 60.0);
             let bgra = crate::encoders::chroma_siting::bgra(w, h);

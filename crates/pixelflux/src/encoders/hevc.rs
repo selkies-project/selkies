@@ -855,7 +855,7 @@ mod x265 {
                             ),
                         )
                     };
-                    crate::encoders::software::convert_to_yuv10_mt(
+                    crate::encoders::convert::convert_to_yuv10_mt(
                         pixels,
                         stride,
                         w,

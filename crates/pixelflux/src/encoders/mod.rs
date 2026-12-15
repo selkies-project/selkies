@@ -17,6 +17,9 @@ pub(crate) mod blit_semaphore;
 pub(crate) mod client_pins;
 /// Codec identities, wire framing, quantizer domains, level ladders, bitstream reads.
 pub mod codec;
+/// The color conversions of a frame into the planes the software sessions encode, banded over
+/// threads and vectorized for the CPU they run on.
+pub(crate) mod convert;
 /// The identity of a dmabuf behind an fd, for the sessions that keep an import of each buffer.
 pub(crate) mod dmabuf_identity;
 /// A frame rate as the fraction encoder parameters and bitstream timing take.
