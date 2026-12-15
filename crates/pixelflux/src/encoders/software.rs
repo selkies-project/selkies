@@ -2569,7 +2569,10 @@ pub fn encode_cpu_from(
                             wait,
                         );
                     }
-                    if (hash_damage && is_dirty) || !current {
+                    // A clean stripe the hash decided passes its still blocks at a constant
+                    // rate alone, whose cleanup ends only once its frames come out small; at a
+                    // constant quality x264 keeps refining them as without the hash.
+                    if (hash_damage && (is_dirty || !video_cbr)) || !current {
                         enc.constant_blocks(std::iter::empty());
                     } else {
                         enc.constant_blocks(stripe_state.ledger.unchanged());
