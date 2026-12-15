@@ -632,11 +632,13 @@ fn a_player_on_the_bus_is_told_and_takes_the_keys() {
     wait_for("but is not heard", || last("state") == Some(json!("none")));
     std::thread::sleep(LISTEN * 2);
     assert_eq!(asked.load(SeqCst), 0, "nobody is there to ask for");
+    let back = Instant::now();
     pages.store(1, SeqCst);
     wait_for("a page is back, which never left", || {
         asked.load(SeqCst) > 1
     });
-    assert!(asked.load(SeqCst) < 5, "at intervals");
+    let most = back.elapsed().as_millis() / LISTEN.as_millis() + 2;
+    assert!(asked.load(SeqCst) as u128 <= most, "at intervals");
     assert_eq!(last("state"), Some(json!("none")), "it is silent still");
     pages.store(0, SeqCst);
     std::thread::sleep(LISTEN * 2);

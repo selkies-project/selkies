@@ -63,7 +63,7 @@ export function createSettingToggle(spec: SettingSpec, message: string, io: Stor
     },
     push: (settings) => {
       const value = settings[spec.serverKey];
-      if (value !== undefined) turn(!!value);
+      if (typeof value === 'boolean') turn(value);
     },
     resolve: (serverSettings) => { turn(resolveBoolean(spec, serverSettings, {}, io.readStored)); },
   };

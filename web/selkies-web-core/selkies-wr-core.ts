@@ -4136,6 +4136,7 @@ perms = parsed;
 			videoConnected = "";
 			statWatchEnabled = false;
 			streamStats.disconnected();
+			mediaPlayer.disconnected();
 			statsBaseline = null;
 			statsTick = null;
 			if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }

@@ -8,7 +8,7 @@
 //!
 //! Every module logs through a short target that says which part of the server spoke
 //! (`main`, `server`, `ws`, `webrtc`, `signaling`, `display`, `input`, `gamepad`, `audio`,
-//! `printing`, `webcam`, `stats`, `audit`, `settings`), rendered as `LEVEL:name:message`
+//! `printing`, `media`, `webcam`, `stats`, `audit`, `settings`), rendered as `LEVEL:name:message`
 //! on stderr like pixelflux's own bracketed `[X11]`/`[Wayland]` lines beside them. INFO is
 //! the story of a session as an operator reads it back from a user: the settings the
 //! server came up with, what a client connected as, the capture and encoder path each
