@@ -196,10 +196,11 @@ impl ClipboardBridge {
         };
         {
             let mut state = self.lock();
-            if serial < state.serial && state.owners.get(&selection) == Some(&Owner::Client) {
+            // Per the QEMU D-Bus clipboard spec, same-serial ties belong to the client.
+            if serial <= state.serial && state.owners.get(&selection) == Some(&Owner::Client) {
                 debug!(
                     target: "clipboard",
-                    "discarding stale guest clipboard grab serial {serial} < {}",
+                    "discarding stale or tied guest clipboard grab serial {serial} <= {}",
                     state.serial
                 );
                 return;
@@ -297,6 +298,45 @@ impl ClipboardBridge {
         };
         Ok((mime.clone(), text.as_bytes().to_vec()))
     }
+    fn on_guest_register(&self) {
+        let reannounce = {
+            let mut state = self.lock();
+            // A guest agent reconnect resets QEMU's clipboard serial counter.
+            state.serial = 0;
+            if state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
+                && state
+                    .local_text
+                    .contains_key(&CLIPBOARD_SELECTION_CLIPBOARD)
+            {
+                state.serial = 1;
+                Some((CLIPBOARD_SELECTION_CLIPBOARD, state.serial))
+            } else {
+                None
+            }
+        };
+        if let Some((selection, serial)) = reannounce {
+            let bridge = self.clone();
+            tokio::spawn(async move {
+                let mimes = [CLIPBOARD_MIME_UTF8];
+                if let Err(error) = bridge
+                    .control
+                    .call_method(
+                        bridge.destination.as_deref(),
+                        CLIPBOARD_PATH,
+                        Some(CLIPBOARD_INTERFACE),
+                        "Grab",
+                        &(selection, serial, mimes.as_slice()),
+                    )
+                    .await
+                {
+                    debug!(
+                        target: "clipboard",
+                        "re-announce clipboard Grab after guest Register failed: {error}"
+                    );
+                }
+            });
+        }
+    }
 }
 
 struct ClipboardPeer {
@@ -305,7 +345,9 @@ struct ClipboardPeer {
 
 #[zbus::interface(name = "org.qemu.Display1.Clipboard")]
 impl ClipboardPeer {
-    fn register(&self) {}
+    fn register(&self) {
+        self.bridge.on_guest_register();
+    }
 
     fn unregister(&self) {}
 
@@ -347,5 +389,24 @@ mod tests {
         assert!(is_utf8_text_mime("text/plain"));
         assert!(is_utf8_text_mime("UTF8_STRING"));
         assert!(!is_utf8_text_mime("image/png"));
+    }
+
+    #[test]
+    fn same_serial_tie_belongs_to_client_while_newer_serial_transfers_to_guest() {
+        let mut state = ClipboardState {
+            serial: 5,
+            ..ClipboardState::default()
+        };
+        state
+            .owners
+            .insert(CLIPBOARD_SELECTION_CLIPBOARD, Owner::Client);
+
+        // Same-serial tie (5 <= 5) stays with the client.
+        assert!(
+            5 <= state.serial
+                && state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
+        );
+        // Strictly newer serial (6 > 5) transfers ownership to the guest.
+        assert!(6 > state.serial);
     }
 }

@@ -244,9 +244,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     offer.destroy();
                     return;
                 };
-                let Ok((read_end, write_end)) =
-                    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-                else {
+                let Ok((read_end, write_end)) = cloexec_pipe() else {
                     offer.destroy();
                     return;
                 };
@@ -301,4 +299,19 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
     wayland_client::event_created_child!(WaylandState, ExtDataControlDeviceV1, [
         ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, OfferMimes::default()),
     ]);
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn cloexec_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(std::io::Error::from)
+}
+
+#[cfg(target_vendor = "apple")]
+fn cloexec_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    let (read_end, write_end) = rustix::pipe::pipe().map_err(std::io::Error::from)?;
+    rustix::io::fcntl_setfd(&read_end, rustix::io::FdFlags::CLOEXEC)
+        .map_err(std::io::Error::from)?;
+    rustix::io::fcntl_setfd(&write_end, rustix::io::FdFlags::CLOEXEC)
+        .map_err(std::io::Error::from)?;
+    Ok((read_end, write_end))
 }

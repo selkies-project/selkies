@@ -455,6 +455,14 @@ fn apply_volume(format: PcmFormat, volume: &[u8], pcm: &mut [u8]) {
             .unwrap_or(u8::MAX)
     };
     match (format.bits, format.signed, format.float, format.big_endian) {
+        (8, false, false, _) => {
+            for (index, sample) in pcm.iter_mut().enumerate() {
+                let g = i32::from(gain(index % channels));
+                let centered = i32::from(*sample) - 128;
+                let scaled = 128 + (centered * g) / 255;
+                *sample = scaled.clamp(0, 255) as u8;
+            }
+        }
         (16, true, false, false) => {
             for (index, sample) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let g = i32::from(gain(index % channels));
@@ -463,11 +471,64 @@ fn apply_volume(format: PcmFormat, volume: &[u8], pcm: &mut [u8]) {
                 *sample = (scaled as i16).to_le_bytes();
             }
         }
+        (16, true, false, true) => {
+            for (index, sample) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let g = i32::from(gain(index % channels));
+                let raw = i32::from(i16::from_be_bytes(*sample));
+                let scaled = (raw * g) / 255;
+                *sample = (scaled as i16).to_be_bytes();
+            }
+        }
+        (24, true, false, false) => {
+            for (index, sample) in pcm.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let g = i64::from(gain(index % channels));
+                let sign = if sample[2] & 0x80 != 0 { 0xff } else { 0x00 };
+                let raw = i64::from(i32::from_le_bytes([sample[0], sample[1], sample[2], sign]));
+                let scaled = ((raw * g) / 255).clamp(-8_388_608, 8_388_607) as i32;
+                let bytes = scaled.to_le_bytes();
+                sample.copy_from_slice(&bytes[..3]);
+            }
+        }
+        (24, true, false, true) => {
+            for (index, sample) in pcm.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let g = i64::from(gain(index % channels));
+                let sign = if sample[0] & 0x80 != 0 { 0xff } else { 0x00 };
+                let raw = i64::from(i32::from_be_bytes([sign, sample[0], sample[1], sample[2]]));
+                let scaled = ((raw * g) / 255).clamp(-8_388_608, 8_388_607) as i32;
+                let bytes = scaled.to_be_bytes();
+                sample.copy_from_slice(&bytes[1..]);
+            }
+        }
+        (32, true, false, false) => {
+            for (index, sample) in pcm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let g = i64::from(gain(index % channels));
+                let raw = i64::from(i32::from_le_bytes(*sample));
+                let scaled =
+                    ((raw * g) / 255).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                *sample = scaled.to_le_bytes();
+            }
+        }
+        (32, true, false, true) => {
+            for (index, sample) in pcm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let g = i64::from(gain(index % channels));
+                let raw = i64::from(i32::from_be_bytes(*sample));
+                let scaled =
+                    ((raw * g) / 255).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                *sample = scaled.to_be_bytes();
+            }
+        }
         (32, _, true, false) => {
             for (index, sample) in pcm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let g = f32::from(gain(index % channels)) / 255.0;
                 let raw = f32::from_le_bytes(*sample);
                 *sample = (raw * g).to_le_bytes();
+            }
+        }
+        (32, _, true, true) => {
+            for (index, sample) in pcm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let g = f32::from(gain(index % channels)) / 255.0;
+                let raw = f32::from_be_bytes(*sample);
+                *sample = (raw * g).to_be_bytes();
             }
         }
         _ => {}
@@ -1093,5 +1154,54 @@ mod tests {
         mic.set_format(mono);
         assert!(mic.read(8).is_empty());
         assert_eq!(mic.format(), mono);
+    }
+
+    #[test]
+    fn apply_volume_scales_all_supported_pcm_layouts() {
+        // u8 unsigned (128-centered)
+        let u8_fmt = PcmFormat::new(8, false, false, 48_000, 1, 1, false).unwrap();
+        let mut buf = vec![228u8, 28u8];
+        apply_volume(u8_fmt, &[128], &mut buf);
+        assert!((176..=180).contains(&buf[0]));
+        assert!((76..=80).contains(&buf[1]));
+
+        // s16be
+        let s16be = PcmFormat::new(16, true, false, 48_000, 1, 2, true).unwrap();
+        let mut buf = 2000_i16.to_be_bytes().to_vec();
+        apply_volume(s16be, &[128], &mut buf);
+        assert!((995..=1010).contains(&i16::from_be_bytes([buf[0], buf[1]])));
+
+        // s24le & s24be (negative value tests sign extension)
+        let s24le = PcmFormat::new(24, true, false, 48_000, 1, 3, false).unwrap();
+        let mut buf = (-200_000_i32).to_le_bytes()[..3].to_vec();
+        apply_volume(s24le, &[128], &mut buf);
+        let sign = if buf[2] & 0x80 != 0 { 0xff } else { 0x00 };
+        let val = i32::from_le_bytes([buf[0], buf[1], buf[2], sign]);
+        assert!((-101_000..=-99_500).contains(&val));
+
+        let s24be = PcmFormat::new(24, true, false, 48_000, 1, 3, true).unwrap();
+        let mut buf = (-200_000_i32).to_be_bytes()[1..].to_vec();
+        apply_volume(s24be, &[128], &mut buf);
+        let sign = if buf[0] & 0x80 != 0 { 0xff } else { 0x00 };
+        let val = i32::from_be_bytes([sign, buf[0], buf[1], buf[2]]);
+        assert!((-101_000..=-99_500).contains(&val));
+
+        // s32le & s32be
+        let s32le = PcmFormat::new(32, true, false, 48_000, 1, 4, false).unwrap();
+        let mut buf = 20_000_000_i32.to_le_bytes().to_vec();
+        apply_volume(s32le, &[128], &mut buf);
+        assert!((9_950_000..=10_100_000).contains(&i32::from_le_bytes(buf.try_into().unwrap())));
+
+        let s32be = PcmFormat::new(32, true, false, 48_000, 1, 4, true).unwrap();
+        let mut buf = (-20_000_000_i32).to_be_bytes().to_vec();
+        apply_volume(s32be, &[128], &mut buf);
+        assert!((-10_100_000..=-9_950_000).contains(&i32::from_be_bytes(buf.try_into().unwrap())));
+
+        // f32be
+        let f32be = PcmFormat::new(32, true, true, 48_000, 1, 4, true).unwrap();
+        let mut buf = 1.0_f32.to_be_bytes().to_vec();
+        apply_volume(f32be, &[128], &mut buf);
+        let val = f32::from_be_bytes(buf.try_into().unwrap());
+        assert!((val - (128.0 / 255.0)).abs() < 1e-5);
     }
 }

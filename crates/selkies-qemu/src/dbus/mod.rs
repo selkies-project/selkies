@@ -17,10 +17,11 @@
 //! `zbus` P2P server connection exporting the client-side listener interfaces.
 
 pub mod audio;
+pub mod auth;
 pub mod clipboard;
 pub mod display;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -495,16 +496,35 @@ async fn open_control(transport: &Transport) -> Result<(Connection, Option<Strin
         }
         Transport::Qmp { socket } => {
             let stream = qmp::open_dbus_p2p(socket).await?;
-            let connection = Builder::unix_stream(stream)
+            let (stream, guid) = auth::authenticate_p2p_stream(stream)
+                .await
+                .map_err(|error| format!("D-Bus P2P handshake after QMP handover: {error}"))?;
+            let connection = Builder::authenticated_socket(stream, guid)
                 .p2p()
-                .auth_mechanism(AuthMechanism::External)
                 .method_timeout(Duration::from_secs(10))
                 .build()
                 .await
-                .map_err(|error| format!("D-Bus P2P handshake after QMP handover: {error}"))?;
+                .map_err(|error| {
+                    format!("build D-Bus P2P connection after QMP handover: {error}")
+                })?;
             Ok((connection, None))
         }
         Transport::P2p { addr } => {
+            if let Some(path) = unix_path_from_dbus_addr(addr) {
+                let stream = tokio::net::UnixStream::connect(&path)
+                    .await
+                    .map_err(|error| format!("connect QEMU P2P D-Bus {addr}: {error}"))?;
+                let (stream, guid) = auth::authenticate_tokio_stream(stream)
+                    .await
+                    .map_err(|error| format!("D-Bus P2P handshake {addr}: {error}"))?;
+                let connection = Builder::authenticated_socket(stream, guid)
+                    .p2p()
+                    .method_timeout(Duration::from_secs(10))
+                    .build()
+                    .await
+                    .map_err(|error| format!("build QEMU P2P D-Bus {addr}: {error}"))?;
+                return Ok((connection, None));
+            }
             let connection = Builder::address(addr.as_str())
                 .p2p()
                 .auth_mechanism(AuthMechanism::External)
@@ -516,16 +536,32 @@ async fn open_control(transport: &Transport) -> Result<(Connection, Option<Strin
         }
         Transport::Fd { fd } => {
             let stream = adopt_unix_stream_fd(*fd)?;
-            let connection = Builder::unix_stream(stream)
+            let (stream, guid) = auth::authenticate_p2p_stream(stream)
+                .await
+                .map_err(|error| format!("D-Bus P2P handshake on inherited fd {fd}: {error}"))?;
+            let connection = Builder::authenticated_socket(stream, guid)
                 .p2p()
-                .auth_mechanism(AuthMechanism::External)
                 .method_timeout(Duration::from_secs(10))
                 .build()
                 .await
-                .map_err(|error| format!("D-Bus P2P handshake on inherited fd {fd}: {error}"))?;
+                .map_err(|error| {
+                    format!("build D-Bus P2P connection on inherited fd {fd}: {error}")
+                })?;
             Ok((connection, None))
         }
     }
+}
+
+fn unix_path_from_dbus_addr(addr: &str) -> Option<String> {
+    let rest = addr.strip_prefix("unix:")?;
+    for part in rest.split(',') {
+        if let Some(path) = part.strip_prefix("path=")
+            && !path.is_empty()
+        {
+            return Some(path.to_owned());
+        }
+    }
+    None
 }
 
 fn adopt_unix_stream_fd(raw_fd: i32) -> Result<StdUnixStream, String> {
@@ -634,10 +670,11 @@ async fn register_display_listener(
 ) -> Result<Connection, String> {
     let (local, peer) = StdUnixStream::pair()
         .map_err(|error| format!("create display listener socket pair: {error}"))?;
-    let mut builder = Builder::unix_stream(local)
-        .p2p()
-        .auth_mechanism(AuthMechanism::External)
-        .serve_at(
+    let path = console_path(qemu_id);
+    let fd = zbus::Fd::from(&peer);
+    let server = async {
+        let (stream, guid) = auth::authenticate_p2p_stream(local).await?;
+        let mut builder = Builder::authenticated_socket(stream, guid).p2p().serve_at(
             LISTENER_PATH,
             DisplayListener::new(
                 slot,
@@ -647,18 +684,17 @@ async fn register_display_listener(
                 config.dmabuf,
             ),
         );
-    if config.shared_map {
-        builder = builder.serve_at(
-            LISTENER_PATH,
-            MapListener::new(slot, sender.clone(), Arc::clone(&state)),
-        );
-    }
-    if config.dmabuf {
-        builder = builder.serve_at(LISTENER_PATH, Dmabuf2Listener::new(slot, sender, state));
-    }
-    let path = console_path(qemu_id);
-    let fd = zbus::Fd::from(&peer);
-    let server = async { builder.build().await.map_err(|error| error.to_string()) };
+        if config.shared_map {
+            builder = builder.serve_at(
+                LISTENER_PATH,
+                MapListener::new(slot, sender.clone(), Arc::clone(&state)),
+            );
+        }
+        if config.dmabuf {
+            builder = builder.serve_at(LISTENER_PATH, Dmabuf2Listener::new(slot, sender, state));
+        }
+        builder.build().await.map_err(|error| error.to_string())
+    };
     let register = async {
         control
             .call_method(
@@ -685,12 +721,16 @@ async fn register_audio_output(
 ) -> Result<Connection, String> {
     let (local, peer) = StdUnixStream::pair()
         .map_err(|error| format!("create audio output socket pair: {error}"))?;
-    let builder = Builder::unix_stream(local)
-        .p2p()
-        .auth_mechanism(AuthMechanism::External)
-        .serve_at(AUDIO_OUT_PATH, AudioOutListener::new(output));
     let fd = zbus::Fd::from(&peer);
-    let server = async { builder.build().await.map_err(|error| error.to_string()) };
+    let server = async {
+        let (stream, guid) = auth::authenticate_p2p_stream(local).await?;
+        Builder::authenticated_socket(stream, guid)
+            .p2p()
+            .serve_at(AUDIO_OUT_PATH, AudioOutListener::new(output))
+            .build()
+            .await
+            .map_err(|error| error.to_string())
+    };
     let register = async {
         control
             .call_method(
@@ -717,12 +757,16 @@ async fn register_audio_input(
 ) -> Result<Connection, String> {
     let (local, peer) = StdUnixStream::pair()
         .map_err(|error| format!("create audio input socket pair: {error}"))?;
-    let builder = Builder::unix_stream(local)
-        .p2p()
-        .auth_mechanism(AuthMechanism::External)
-        .serve_at(AUDIO_IN_PATH, AudioInListener::new(microphone));
     let fd = zbus::Fd::from(&peer);
-    let server = async { builder.build().await.map_err(|error| error.to_string()) };
+    let server = async {
+        let (stream, guid) = auth::authenticate_p2p_stream(local).await?;
+        Builder::authenticated_socket(stream, guid)
+            .p2p()
+            .serve_at(AUDIO_IN_PATH, AudioInListener::new(microphone))
+            .build()
+            .await
+            .map_err(|error| error.to_string())
+    };
     let register = async {
         control
             .call_method(
@@ -815,7 +859,8 @@ struct InputDriver {
     state: Arc<ConsoleState>,
     /// QEMU key number and owning console slot by evdev code.
     keys: HashMap<u32, (u32, u32)>,
-    buttons: HashSet<(u32, u32)>,
+    /// Owning console slot by pressed QEMU mouse button index.
+    buttons: HashMap<u32, u32>,
     last_absolute: [(u32, u32); 2],
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
@@ -829,7 +874,7 @@ impl InputDriver {
             destination,
             state,
             keys: HashMap::new(),
-            buttons: HashSet::new(),
+            buttons: HashMap::new(),
             last_absolute: [(0, 0); 2],
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
@@ -906,23 +951,31 @@ impl InputDriver {
                 let Some(button) = linux_button_to_qemu(linux_button) else {
                     return Ok(());
                 };
-                if self.buttons.contains(&(console, button)) == pressed {
-                    return Ok(());
-                }
+                let target_console = if pressed {
+                    if self.buttons.contains_key(&button) {
+                        return Ok(());
+                    }
+                    console
+                } else {
+                    let Some(&owner) = self.buttons.get(&button) else {
+                        return Ok(());
+                    };
+                    owner
+                };
                 let method = if pressed { "Press" } else { "Release" };
                 call_noreply(
                     &self.control,
                     self.destination.as_deref(),
-                    &self.path_for(console),
+                    &self.path_for(target_console),
                     MOUSE_INTERFACE,
                     method,
                     &(button,),
                 )
                 .await?;
                 if pressed {
-                    self.buttons.insert((console, button));
+                    self.buttons.insert(button, target_console);
                 } else {
-                    self.buttons.remove(&(console, button));
+                    self.buttons.remove(&button);
                 }
             }
             InputEvent::PointerAxis {
@@ -1135,7 +1188,11 @@ impl InputDriver {
     async fn release_all(&mut self) {
         self.last_surface_pointer = [None, None];
         let keys: Vec<(u32, u32)> = self.keys.drain().map(|(_, held)| held).collect();
-        let buttons: Vec<(u32, u32)> = self.buttons.drain().collect();
+        let buttons: Vec<(u32, u32)> = self
+            .buttons
+            .drain()
+            .map(|(button, console)| (console, button))
+            .collect();
         for (console, key) in keys {
             let _ = call_noreply(
                 &self.control,
