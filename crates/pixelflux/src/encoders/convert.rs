@@ -401,6 +401,27 @@ pub(crate) fn sample_bytes(samples: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(samples.as_ptr().cast(), size_of_val(samples)) }
 }
 
+/// The bytes of a picture buffer kept in 64-bit words, so that its planes can start aligned,
+/// in memory order.
+#[cfg(feature = "gpl")]
+pub(crate) fn word_bytes_mut(words: &mut [u64]) -> &mut [u8] {
+    // SAFETY: as `sample_bytes`; and any bytes written to them leave valid `u64`s.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of_val(words)) }
+}
+
+/// `bytes` as the 16-bit samples they hold, a trailing odd byte left out. Panics where they do
+/// not start on a sample's alignment.
+#[cfg(feature = "gpl")]
+pub(crate) fn samples_mut(bytes: &mut [u8]) -> &mut [u16] {
+    assert!(
+        bytes.as_ptr().cast::<u16>().is_aligned(),
+        "samples start aligned"
+    );
+    // SAFETY: aligned as asserted, within `bytes`, whose borrow it takes over, and every pair
+    // of bytes is a valid `u16`.
+    unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / 2) }
+}
+
 /// The rows of each band a conversion of `height` rows splits into for up to `bands` threads:
 /// `height / bands` floored to an even number and at least 2 (a band under 2 rows is not worth
 /// a task), the last band taking the rest wherever fewer than a band and 2 rows would be left
@@ -877,13 +898,20 @@ mod tests {
         }
     }
 
-    /// The bytes of 16-bit samples are the samples in memory order.
+    /// The byte views of samples and of a picture's words are their memory, in order, and a
+    /// sample view of bytes takes their whole samples.
     #[cfg(feature = "gpl")]
     #[test]
-    fn sample_bytes_are_the_samples_in_memory_order() {
+    fn byte_views_are_the_values_in_memory_order() {
         let samples = [0x0102u16, 0x0304, 0xfffe];
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_ne_bytes()).collect();
         assert_eq!(sample_bytes(&samples), bytes.as_slice());
         assert!(sample_bytes(&[]).is_empty());
+        let mut words = [0u64; 2];
+        word_bytes_mut(&mut words)[2..8].copy_from_slice(&bytes);
+        let view = samples_mut(&mut word_bytes_mut(&mut words)[2..9]);
+        assert_eq!(view, &samples);
+        view[0] = 7;
+        assert_eq!(words[0].to_ne_bytes()[2..4], 7u16.to_ne_bytes());
     }
 }
