@@ -40,6 +40,7 @@ class FakeAudio implements StandIn<HTMLAudioElement> {
     loop = false;
     paused = true;
     src = '';
+    srcObject: MediaStream | null = null;
 
     constructor() { anchors.push(this); }
 
@@ -78,12 +79,35 @@ const session: { metadata: FakeMetadata | null; playbackState: MediaSessionPlayb
         else handlers.delete(action);
     },
 };
+/** What the sound engines of the anchors' frames did. */
+const engine: string[] = [];
+/** A sound engine, whose stream is named for what it is made of. */
+class FakeContext {
+    readonly #made: string[] = [];
+
+    createOscillator(): OscillatorNode {
+        return standIn<OscillatorNode>({ frequency: { value: 0 }, connect: () => { this.#made.push('tone'); }, start: () => { this.#made.push('starts'); } });
+    }
+
+    createGain(): GainNode {
+        return standIn<GainNode>({ gain: { value: 1 }, connect: () => { this.#made.push('level'); } });
+    }
+
+    createMediaStreamDestination(): MediaStreamAudioDestinationNode {
+        const made = this.#made;
+        return standIn<MediaStreamAudioDestinationNode>({ stream: { get id(): string { return made.join(); } } });
+    }
+
+    resume(): Promise<void> { engine.push('resume'); return Promise.resolve(); }
+
+    close(): Promise<void> { engine.push('close'); return Promise.resolve(); }
+}
 /** How many frames the page holds. */
 let frames = 0;
 /** A frame, whose document makes the anchor and whose navigator has the media session. */
 function frame(): StandIn<HTMLIFrameElement> {
     return {
-        contentDocument: { createElement: () => standIn<HTMLAudioElement>(new FakeAudio()), body: { append: (): void => { /* kept by the module */ } } },
+        contentDocument: { defaultView: standIn<Window & typeof globalThis>({ AudioContext: FakeContext }), createElement: () => standIn<HTMLAudioElement>(new FakeAudio()), body: { append: (): void => { /* kept by the module */ } } },
         contentWindow: { navigator: { mediaSession: session } },
         remove: (): void => {
             frames--;
@@ -319,6 +343,18 @@ firefoxMedia.receive({ state: 'playing', title: 'Live', player: 'radio' });
 await pass(200);
 check('a track of unknown length is held there too, and told on', cleared && latest()?.paused === false && posted.at(-1)?.title === 'Live', { cleared });
 firefoxMedia.receive({ state: 'none' });
+
+// WebKit, which shows the element's own place whenever that jumps, as at each turn of a loop.
+Object.defineProperty(globalThis, 'navigator', {
+    value: { mediaSession: session, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15' },
+    configurable: true,
+});
+firefoxMedia.receive({ state: 'playing', title: 'Song', player: 'spotify', length: 200 });
+await pass(200);
+check('in WebKit the anchor plays a stream, which never jumps',
+    latest()?.srcObject?.id === 'tone,level,starts' && !latest()?.loop && latest()?.src === '' && latest()?.paused === false, { id: latest()?.srcObject?.id, engine });
+firefoxMedia.receive({ state: 'none' });
+check('and its sound engine is closed with it', engine.join() === 'resume,close', engine);
 
 const tone = new DataView(await anchorTone().arrayBuffer());
 const samples = Array.from({ length: (tone.byteLength - 44) / 2 }, (_, i) => tone.getInt16(44 + i * 2, true));
