@@ -4,21 +4,21 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Per-desktop DPI and cursor-size application on X11.
+//! DPI and cursor-size application on X11.
 //!
-//! Only two desktops keep the density somewhere other than the X resource database, and
-//! everything else -- named or not -- reads it from there: XFCE takes xfconf-query alone so
-//! scaling is never applied twice, MATE takes gsettings plus xrdb for wider coverage, and
-//! every other session gets `Xft.dpi` merged into the resource database and written to
+//! A session gets the density as `Xft.dpi` merged into the resource database and written to
 //! `~/.Xresources` and `~/.xsettingsd` (under the quarantine's `home` in a quarantined session,
 //! `selkies_draw::dirs::dotfile_home`, so a density never reaches the user's own desktop's next
-//! login). Under a targeted quarantine the desktop's applications keep the user's own
-//! configuration, so `lxqt.conf`, a file every LXQt application reads there, is never written,
-//! and xfconf and GSettings only where the session's own settings daemons keep them in the
-//! quarantine; where they are the user's, every desktop takes that last branch (`ladder`). The LXQt font repolish runs whichever branch was
-//! taken: the session that owns the windows decides whether anything already drawn follows,
-//! and it is the only one that can repolish them. On success the root pane's physical size
-//! is stamped with the same density, because xdpyinfo/RandR consumers (Qt's fallback
+//! login), and a cursor size as `Xcursor.size`: the X resources and XSETTINGS are what every X11
+//! toolkit reads. What a desktop takes besides comes from its settings file (`desktops`): the
+//! first desktop the session runs that has one takes the density through its own commands, and
+//! the X resources as well unless the file says its store would scale twice (XFCE); every file
+//! whose session process runs on this display takes a cursor size, the first that takes it ending
+//! the search; and a file naming a Qt configuration has its font resolved at each density, which
+//! a file cannot compute. Under a targeted quarantine the desktop's applications keep the user's
+//! own configuration, so that Qt file is never written, and the commands run only where the
+//! session's own settings daemons keep their stores in the quarantine. On success the root pane's
+//! physical size is stamped with the same density, because xdpyinfo/RandR consumers (Qt's fallback
 //! included) read it and would otherwise render unscaled against the rest of the desktop.
 //!
 //! A density or cursor size reaches only the session on this display: the daemons told to
@@ -40,12 +40,10 @@ use std::time::Duration;
 use log::{debug, error, info, warn};
 use regex::Regex;
 
+use super::desktops::{Desktop, desktops, fill};
 pub use super::x11::applied_dpi;
 use super::x11::{on_x11, set_applied_dpi};
 use super::xrandr::{run_tool, which};
-
-/// Where xfconfd persists the channel `set_dpi` writes on XFCE.
-const XFCONF_XSETTINGS: &str = "xfce4/xfconf/xfce-perchannel-xml/xsettings.xml";
 
 /// Whether `path` is absolute and free of `..`: the XDG Base Directory specification has a
 /// relative path in its variables ignored, and no settings file this module edits is named
@@ -291,7 +289,7 @@ pub fn session_env(binary: &str) -> Option<BTreeMap<String, String>> {
         .find(|env| env.contains_key("DBUS_SESSION_BUS_ADDRESS"))
 }
 
-/// Hand the density to the Qt applications of the LXQt session on this display.
+/// Hand the density to the Qt applications of `desktop`'s session on this display.
 ///
 /// The X11 counterpart of the Wayland output scale: there the compositor tells clients their
 /// scale and they redraw, here the platform theme repolishes them from its own
@@ -299,8 +297,11 @@ pub fn session_env(binary: &str) -> Option<BTreeMap<String, String>> {
 /// density from the Xft resources instead. The file is rewritten only for a session on this
 /// display, and it is the one the session reads: under its own `XDG_CONFIG_HOME`, else its
 /// home.
-async fn run_lxqt_font(dpi: i32) -> bool {
-    let pids = tokio::task::spawn_blocking(|| pids_on_display("lxqt-session"))
+async fn run_qt_font(desktop: &Desktop, dpi: i32) -> bool {
+    let (Some(process), Some(file)) = (desktop.process.clone(), desktop.qt_font.clone()) else {
+        return false;
+    };
+    let pids = tokio::task::spawn_blocking(move || pids_on_display(&process))
         .await
         .unwrap_or_default();
     let Some(&pid) = pids.first() else {
@@ -318,7 +319,7 @@ async fn run_lxqt_font(dpi: i32) -> bool {
                 .unwrap_or_else(home)
                 .join(".config")
         });
-    let path = config.join("lxqt").join("lxqt.conf");
+    let path = config.join(file);
     let current = applied_dpi().or_else(desktop_dpi_from_files).unwrap_or(96);
     let resolved = tokio::task::spawn_blocking(move || rewrite_lxqt_font(&path, dpi, current))
         .await
@@ -328,7 +329,8 @@ async fn run_lxqt_font(dpi: i32) -> bool {
     };
     info!(
         target: "display",
-        "LXQt session font resolved to {pixels}px for DPI {dpi} ({}pt), repolishing running applications.",
+        "{} session font resolved to {pixels}px for DPI {dpi} ({}pt), repolishing running applications.",
+        desktop.name,
         trim_float(points)
     );
     true
@@ -419,132 +421,83 @@ async fn run_xrdb(dpi: i32) -> bool {
     out.success
 }
 
-/// Apply DPI and a DPI-scaled cursor size via xfconf-query for XFCE. Commands run in the
-/// environment of the XFCE session on this display (`session_env`), so they reach its own
-/// bus; without one nothing is written. Returns whether both settings were applied.
-async fn run_xfconf(dpi: i32) -> bool {
-    if !which("xfconf-query") {
-        debug!(target: "display", "xfconf-query not found. Skipping XFCE DPI setting via xfconf-query.");
-        return false;
-    }
-    let Some(env) = tokio::task::spawn_blocking(|| session_env("xfce4-session"))
-        .await
-        .unwrap_or(None)
-    else {
-        warn!(target: "display", "No XFCE session with a session bus runs on this display; xfconf is left as it is.");
+/// Run `commands`, with `values` in their placeholders, in the environment of `desktop`'s
+/// session on this display (`session_env`), so they reach its own bus; without one nothing runs.
+///
+/// They run in order without a shell. A command whose program is written with a leading `-` may
+/// fail; any other failing ends the run and fails it. Returns whether none that may not fail did
+/// and at least one succeeded.
+async fn run_commands(
+    desktop: &Desktop,
+    commands: &[Vec<String>],
+    values: &[(&str, String)],
+) -> bool {
+    let Some(process) = desktop.process.clone().filter(|_| !commands.is_empty()) else {
         return false;
     };
-    let dpi_text = dpi.to_string();
-    let out = run_tool(
-        "xfconf-query",
-        &[
-            "-c",
-            "xsettings",
-            "-p",
-            "/Xft/DPI",
-            "-s",
-            &dpi_text,
-            "--create",
-            "-t",
-            "int",
-        ],
-        Some(&env),
-        None,
-    )
-    .await;
-    if !out.success {
-        warn!(target: "display", "Failed to set XFCE DPI using xfconf-query. Error: {}", out.stderr.trim());
+    let Some(env) = tokio::task::spawn_blocking({
+        let process = process.clone();
+        move || session_env(&process)
+    })
+    .await
+    .unwrap_or(None) else {
+        debug!(target: "display", "No {process} with a session bus runs on this display; {} is left as it is.", desktop.name);
         return false;
+    };
+    let mut any = false;
+    for command in commands {
+        let (program, may_fail) = match command[0].strip_prefix('-') {
+            Some(program) => (program, true),
+            None => (command[0].as_str(), false),
+        };
+        let args: Vec<String> = command[1..].iter().map(|a| fill(a, values)).collect();
+        let shown = format!("{program} {}", args.join(" "));
+        let error = if which(program) {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = run_tool(program, &args, Some(&env), None).await;
+            if out.success {
+                debug!(target: "display", "{}: ran {shown}", desktop.name);
+                any = true;
+                continue;
+            }
+            out.stderr.trim().to_string()
+        } else {
+            format!("{program} not found")
+        };
+        if may_fail {
+            debug!(target: "display", "{}: {shown} failed: {error}", desktop.name);
+        } else {
+            warn!(target: "display", "{}: {shown} failed: {error}", desktop.name);
+            return false;
+        }
     }
-    debug!(target: "display", "Successfully set XFCE DPI to {dpi} using xfconf-query.");
-    let cursor = ((f64::from(dpi) / 96.0 * 32.0).round() as i32).to_string();
-    debug!(target: "display", "Attempting to set cursor size to: {cursor} (based on DPI {dpi})");
-    let out = run_tool(
-        "xfconf-query",
-        &[
-            "-c",
-            "xsettings",
-            "-p",
-            "/Gtk/CursorThemeSize",
-            "-s",
-            &cursor,
-            "--create",
-            "-t",
-            "int",
-        ],
-        Some(&env),
-        None,
-    )
-    .await;
-    if !out.success {
-        warn!(target: "display", "Failed to set cursor size using xfconf-query. Error: {}", out.stderr.trim());
-        return false;
-    }
-    debug!(target: "display", "Successfully set cursor size to {cursor}");
-    true
+    any
 }
 
-/// Apply DPI via MATE gsettings (window-scaling-factor and font DPI).
-///
-/// `window-scaling-factor` is integer-only, so it carries whole scales and stays 1
-/// otherwise, the fractional part riding on the font DPI. The commands run in the
-/// environment of the MATE session on this display; without one nothing is written. Returns
-/// whether at least one setting was applied.
-async fn run_mate_gsettings(dpi: i32) -> bool {
-    if !which("gsettings") {
-        debug!(target: "display", "gsettings not found. Skipping MATE gsettings.");
-        return false;
-    }
-    let Some(env) = tokio::task::spawn_blocking(|| session_env("mate-session"))
-        .await
-        .unwrap_or(None)
-    else {
-        debug!(target: "display", "No MATE session with a session bus runs on this display; gsettings left alone.");
-        return false;
-    };
-    let scale = f64::from(dpi) / 96.0;
-    let factor = if scale.fract() == 0.0 {
-        (scale as i32).max(1)
+/// The values a density fills a `dpi` command with: the density, its whole scale where it is
+/// one and else 1, its scale, and a cursor of 32 at 96 DPI scaled with it.
+fn dpi_values(dpi: i32) -> [(&'static str, String); 4] {
+    let ratio = f64::from(dpi) / 96.0;
+    let scale = if ratio.fract() == 0.0 {
+        (ratio as i32).max(1)
     } else {
         1
     };
-    let mut any = false;
-    let out = run_tool(
-        "gsettings",
-        &[
-            "set",
-            "org.mate.interface",
-            "window-scaling-factor",
-            &factor.to_string(),
-        ],
-        Some(&env),
-        None,
-    )
-    .await;
-    if out.success {
-        debug!(target: "display", "Successfully set MATE window-scaling-factor to {factor} (for DPI {dpi}) using gsettings.");
-        any = true;
-    } else if out.stderr.contains("No such schema") || out.stderr.contains("No such key") {
-        debug!(target: "display", "gsettings: Schema/key 'org.mate.interface window-scaling-factor' not found. Error: {}", out.stderr.trim());
-    } else {
-        warn!(target: "display", "Failed to set MATE window-scaling-factor using gsettings. Error: {}", out.stderr.trim());
-    }
-    let out = run_tool(
-        "gsettings",
-        &["set", "org.mate.font-rendering", "dpi", &dpi.to_string()],
-        Some(&env),
-        None,
-    )
-    .await;
-    if out.success {
-        debug!(target: "display", "Successfully set MATE font-rendering DPI to {dpi} using gsettings.");
-        any = true;
-    } else if out.stderr.contains("No such schema") || out.stderr.contains("No such key") {
-        debug!(target: "display", "gsettings: Schema/key 'org.mate.font-rendering dpi' not found. Error: {}", out.stderr.trim());
-    } else {
-        warn!(target: "display", "Failed to set MATE font-rendering DPI using gsettings. Error: {}", out.stderr.trim());
-    }
-    any
+    [
+        ("dpi", dpi.to_string()),
+        ("scale", scale.to_string()),
+        ("ratio", trim_float(ratio)),
+        ("cursor", ((ratio * 32.0).round() as i32).to_string()),
+    ]
+}
+
+/// The desktop the session runs that takes its density: the first whose file gives the density
+/// commands or keeps it from the X resources.
+fn session_desktop(desktops: &[Desktop]) -> Option<&Desktop> {
+    let declared = declared_desktop();
+    desktops
+        .iter()
+        .find(|d| d.is_session(&declared) && (!d.dpi.is_empty() || d.x_resources == Some(false)))
 }
 
 /// What the session calls itself, from the variables it sets for exactly this, or empty
@@ -556,17 +509,6 @@ pub fn declared_desktop() -> String {
         .map(|v| v.trim().to_string())
         .find(|v| !v.is_empty())
         .unwrap_or_default()
-}
-
-/// Whether the session runs the named desktop. A session that says what it is settles it;
-/// an installed binary is only a hint, and the wrong one wherever more than one desktop is
-/// installed, so it answers for a session that says nothing at all.
-pub fn running_desktop(name: &str, session_binary: &str) -> bool {
-    let declared = declared_desktop().to_lowercase();
-    if !declared.is_empty() {
-        return declared.contains(&name.to_lowercase());
-    }
-    which(session_binary)
 }
 
 /// The last positive match of `pattern`'s first group in `text`.
@@ -623,21 +565,28 @@ fn desktop_dpi_from_files() -> Option<i32> {
 fn desktop_dpi_from(resource_db: Option<String>) -> Option<i32> {
     let xft = Regex::new(r"(?m)^\s*Xft\.dpi\s*:\s*(\d+)").expect("regex");
     let xsettings = Regex::new(r"(?m)^\s*Xft/DPI\s+(\d+)").expect("regex");
-    let xfconf = Regex::new(r#"name="DPI"[^>]*value="(-?\d+)""#).expect("regex");
     let persisted = |path: PathBuf| {
         if !sound_path(&path) {
             return String::new();
         }
         std::fs::read_to_string(path).unwrap_or_default()
     };
-    if running_desktop("xfce", "xfce4-session") {
+    let declared = declared_desktop();
+    for file in desktops()
+        .into_iter()
+        .filter(|d| d.is_session(&declared))
+        .filter_map(|d| d.dpi_file)
+    {
         let config = selkies_draw::dirs::settings_home().unwrap_or_else(|| {
             std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .and_then(usable_dir)
                 .unwrap_or_else(|| home().join(".config"))
         });
-        if let Some(dpi) = last_dpi(&xfconf, &persisted(config.join(XFCONF_XSETTINGS))) {
+        let Ok(pattern) = Regex::new(&file.pattern) else {
+            continue;
+        };
+        if let Some(dpi) = last_dpi(&pattern, &persisted(config.join(&file.path))) {
             return Some(dpi);
         }
     }
@@ -655,9 +604,10 @@ fn desktop_dpi_from(resource_db: Option<String>) -> Option<i32> {
 
 /// The density the X11 desktop has before this process applies one.
 ///
-/// Read from where `set_dpi` puts it: an XFCE session's xfconf channel as xfconfd persists
-/// it, else the server's resource database and then the resources this home persists, which
-/// outlive a restart the session may not have merged yet. `None` when nothing names one.
+/// Read from where `set_dpi` puts it: the file the session's desktop persists it in (XFCE's
+/// xfconf channel), else the server's resource database and then the resources this home
+/// persists, which outlive a restart the session may not have merged yet. `None` when nothing
+/// names one.
 pub async fn desktop_dpi() -> Option<i32> {
     let db = on_x11(|x| x.resource_manager_text()).await.ok().flatten();
     tokio::task::spawn_blocking(move || desktop_dpi_from(db))
@@ -678,10 +628,11 @@ pub async fn desktop_dpi() -> Option<i32> {
 /// writes nothing, while the session then applies what xfconfd persisted. That density is
 /// recorded as the one applied all the same: a page at unity would otherwise be compared
 /// against the configured default and leave the desktop where it was. An operator-set value
-/// that could not be written is not the desktop's, and is not recorded. On XFCE with
-/// `xfconf-query` installed it is written once the session has a bus
-/// ([`apply_once_xfce_has_bus`]): nothing else would write it, since an operator-set density
-/// is applied only here and a page's density is not applied while it is operator-set.
+/// that could not be written is not the desktop's, and is not recorded. On a desktop that keeps
+/// the density from the X resources, with its tools installed, it is written once the session
+/// has a bus ([`apply_once_session_has_bus`]): nothing else would write it, since an
+/// operator-set density is applied only here and a page's density is not applied while it is
+/// operator-set.
 ///
 /// MATE is not waited for. Its density also goes to `xrdb`, which needs no session, so
 /// [`set_dpi`] succeeds ahead of `mate-session` and the gsettings half of the write, which
@@ -691,42 +642,51 @@ pub async fn restore_dpi(configured: i32, locked: bool) -> i32 {
     if apply && !set_dpi(target).await {
         if !locked {
             set_applied_dpi(target);
-        } else if running_desktop("xfce", "xfce4-session") && which("xfconf-query") {
+        } else if let Some(desktop) = session_desktop(&desktops()).filter(|d| {
+            d.x_resources == Some(false)
+                && d.dpi.iter().all(|c| which(c[0].trim_start_matches('-')))
+        }) && let Some(process) = desktop.process.clone()
+        {
             debug!(
                 target: "display",
-                "The operator-set density {target} is written once the XFCE session on this display takes it (waiting up to {} s).",
-                XFCE_BUS_WAIT.as_secs()
+                "The operator-set density {target} is written once the {process} session on this display takes it (waiting up to {} s).",
+                SESSION_BUS_WAIT.as_secs()
             );
-            tokio::spawn(apply_once_xfce_has_bus(target, XFCE_BUS_WAIT));
+            tokio::spawn(apply_once_session_has_bus(
+                process,
+                target,
+                SESSION_BUS_WAIT,
+            ));
         }
     }
     target
 }
 
-/// How long startup waits for an XFCE session with a session bus to write an operator-set
-/// density through.
-const XFCE_BUS_WAIT: Duration = Duration::from_secs(60);
+/// How long startup waits for a session with a session bus to write an operator-set density
+/// through.
+const SESSION_BUS_WAIT: Duration = Duration::from_secs(60);
 
 /// How often that wait looks for the session, and how long it pauses after the first write
 /// that failed through the session's bus; each further failure doubles the pause.
-const XFCE_BUS_POLL: Duration = Duration::from_millis(250);
+const SESSION_BUS_POLL: Duration = Duration::from_millis(250);
 
-/// Write the operator-set `dpi` once an XFCE session with a session bus runs on this display,
+/// Write the operator-set `dpi` once a `process` session with a session bus runs on this display,
 /// and then the cursor size a configured cursor takes at that density, as startup does after
 /// [`restore_dpi`].
 ///
 /// A server started ahead of the session, as `selkies session` starts the two, finds no bus
-/// to write through at startup. The session is looked for every [`XFCE_BUS_POLL`], and a write
+/// to write through at startup. The session is looked for every [`SESSION_BUS_POLL`], and a write
 /// that fails through its bus is made again after a pause that doubles with each further
 /// failure, so a session that never takes it logs the warnings of some eight attempts over the
 /// minute rather than a pair every poll. Both end at `wait`, with a warning saying whether no
 /// session ran or the one that ran took no write.
-async fn apply_once_xfce_has_bus(dpi: i32, wait: Duration) {
+async fn apply_once_session_has_bus(process: String, dpi: i32, wait: Duration) {
     let deadline = tokio::time::Instant::now() + wait;
-    let mut pause = XFCE_BUS_POLL;
+    let mut pause = SESSION_BUS_POLL;
     let mut refused = false;
     loop {
-        let found = tokio::task::spawn_blocking(|| session_env("xfce4-session").is_some())
+        let p = process.clone();
+        let found = tokio::task::spawn_blocking(move || session_env(&p).is_some())
             .await
             .unwrap_or(false);
         if found {
@@ -743,13 +703,13 @@ async fn apply_once_xfce_has_bus(dpi: i32, wait: Duration) {
             if refused {
                 warn!(
                     target: "display",
-                    "The XFCE session on this display took no write of the operator-set density {dpi} within {} s; it is not applied.",
+                    "The {process} session on this display took no write of the operator-set density {dpi} within {} s; it is not applied.",
                     wait.as_secs()
                 );
             } else {
                 warn!(
                     target: "display",
-                    "No XFCE session with a session bus ran within {} s; the operator-set density {dpi} is not applied.",
+                    "No {process} session with a session bus ran within {} s; the operator-set density {dpi} is not applied.",
                     wait.as_secs()
                 );
             }
@@ -757,7 +717,7 @@ async fn apply_once_xfce_has_bus(dpi: i32, wait: Duration) {
         }
         tokio::time::sleep(pause.min(deadline - now)).await;
     }
-    info!(target: "display", "The XFCE session has a bus now; applied the operator-set density {dpi}.");
+    info!(target: "display", "The {process} session has a bus now; applied the operator-set density {dpi}.");
     let base = i32::try_from(crate::settings::settings().cursor_size()).unwrap_or(0);
     if base > 0 {
         set_cursor_size(crate::display::cursor_size_for_dpi(f64::from(dpi), base)).await;
@@ -774,35 +734,8 @@ fn restore_plan(current: Option<i32>, configured: i32, locked: bool) -> (i32, bo
     (target, target != 96 || !matches!(current, None | Some(96)))
 }
 
-/// Which branch of the density ladder a session takes (see the module docblock).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ladder {
-    /// XFCE's xfconf channel alone.
-    Xfconf,
-    /// MATE's GSettings and the X resources.
-    MateAndXrdb,
-    /// The X resources alone.
-    Xrdb,
-}
-
-/// The branch for a session running XFCE or MATE, where `settings` says the desktop's own
-/// settings may be written: where they may not, every desktop takes the X resources alone.
-fn ladder(xfce: bool, mate: bool, settings: bool) -> Ladder {
-    match (settings, xfce, mate) {
-        (true, true, _) => Ladder::Xfconf,
-        (true, false, true) => Ladder::MateAndXrdb,
-        _ => Ladder::Xrdb,
-    }
-}
-
-/// Whether the desktop's settings daemons (xfconf, GSettings) may take a density: not under a
-/// targeted quarantine whose daemons are the user's own, where the density would reach the
-/// desktop the user logs into (`selkies_draw::dirs::settings_stores_writable`).
-fn desktop_settings_writable() -> bool {
-    selkies_draw::dirs::settings_stores_writable()
-}
-
-/// Set the X11 display DPI using DE-specific methods (see the module docblock). Returns
+/// Set the X11 display DPI through the X resources and the desktop's settings file (see the
+/// module docblock). Returns
 /// whether at least one method succeeded; false on the Wayland backend, where a DPI is an
 /// output scale.
 pub async fn set_dpi(dpi: i32) -> bool {
@@ -824,30 +757,24 @@ pub async fn set_dpi(dpi: i32) -> bool {
     } else {
         declared
     };
+    let desktops = desktops();
     let mut any = false;
-    let settings = desktop_settings_writable();
-    match ladder(
-        running_desktop("xfce", "xfce4-session"),
-        running_desktop("mate", "mate-session"),
-        settings,
-    ) {
-        Ladder::Xfconf => {
-            debug!(target: "display", "XFCE session ({desktop}): applying xfconf-query for DPI {dpi}.");
-            any |= run_xfconf(dpi).await;
-        }
-        Ladder::MateAndXrdb => {
-            debug!(target: "display", "MATE session ({desktop}): applying gsettings and xrdb for DPI {dpi}.");
-            let mate = run_mate_gsettings(dpi).await;
-            let xrdb = run_xrdb(dpi).await;
-            any |= mate || xrdb;
-        }
-        Ladder::Xrdb => {
-            debug!(target: "display", "{desktop} session: applying xrdb for DPI {dpi}.");
-            any |= run_xrdb(dpi).await;
-        }
+    let mut resources = true;
+    if selkies_draw::dirs::settings_stores_writable()
+        && let Some(d) = session_desktop(&desktops)
+    {
+        debug!(target: "display", "{} ({desktop}): applying its commands for DPI {dpi}.", d.name);
+        any |= run_commands(d, &d.dpi, &dpi_values(dpi)).await;
+        resources = d.x_resources.unwrap_or(true);
+    }
+    if resources {
+        debug!(target: "display", "{desktop} session: applying xrdb for DPI {dpi}.");
+        any |= run_xrdb(dpi).await;
     }
     if !selkies_draw::dirs::keeps_user_homes() {
-        any |= run_lxqt_font(dpi).await;
+        for d in desktops.iter().filter(|d| d.qt_font.is_some()) {
+            any |= run_qt_font(d, dpi).await;
+        }
     }
     if !any {
         warn!(target: "display", "No DPI setting method succeeded for DPI {dpi} ({desktop} session).");
@@ -879,71 +806,26 @@ async fn set_xcursor_resource(size: i32) -> bool {
 
 /// Set the X cursor size through every applicable settings channel.
 ///
-/// Merges `Xcursor.size` via xrdb, then tries the XFCE and GNOME settings daemons serving
-/// this display where their settings may be written (`desktop_settings_writable`), each through its session's own environment (`session_env`: the session
-/// manager for XFCE, the xsettings daemon that publishes the GNOME key); desktop-aware
-/// toolkits follow their daemon while plain X apps follow the Xcursor resource, so daemon
-/// success returns immediately and the xrdb merge alone still counts as success. Returns
-/// whether any channel applied the size.
+/// Merges `Xcursor.size` via xrdb, then gives it to each desktop whose file has cursor commands
+/// and whose session runs on this display, through that session's own environment, where the
+/// desktops' settings may be written (`settings_stores_writable`); desktop-aware toolkits follow
+/// their daemon while plain X apps follow the Xcursor resource, so the first desktop to take it
+/// returns and the xrdb merge alone still counts as success. Returns whether any channel applied
+/// the size.
 pub async fn set_cursor_size(size: i32) -> bool {
     if size <= 0 {
         error!(target: "display", "Invalid cursor size: {size}");
         return false;
     }
     let xrdb_ok = set_xcursor_resource(size).await;
-    let size_text = size.to_string();
-    let settings = desktop_settings_writable();
-    if settings
-        && which("xfconf-query")
-        && let Some(env) = tokio::task::spawn_blocking(|| session_env("xfce4-session"))
-            .await
-            .unwrap_or(None)
-    {
-        let out = run_tool(
-            "xfconf-query",
-            &[
-                "-c",
-                "xsettings",
-                "-p",
-                "/Gtk/CursorThemeSize",
-                "-s",
-                &size_text,
-                "--create",
-                "-t",
-                "int",
-            ],
-            Some(&env),
-            None,
-        )
-        .await;
-        if out.success {
-            return true;
+    if selkies_draw::dirs::settings_stores_writable() {
+        let values = [("size", size.to_string())];
+        for d in desktops().iter().filter(|d| !d.cursor.is_empty()) {
+            if run_commands(d, &d.cursor, &values).await {
+                debug!(target: "display", "{}: cursor size set to {size}", d.name);
+                return true;
+            }
         }
-        warn!(target: "display", "Failed to set XFCE cursor size.");
-    }
-    if settings
-        && which("gsettings")
-        && let Some(env) = tokio::task::spawn_blocking(|| session_env("gsd-xsettings"))
-            .await
-            .unwrap_or(None)
-    {
-        let out = run_tool(
-            "gsettings",
-            &[
-                "set",
-                "org.gnome.desktop.interface",
-                "cursor-size",
-                &size_text,
-            ],
-            Some(&env),
-            None,
-        )
-        .await;
-        if out.success {
-            debug!(target: "display", "Set GNOME cursor-size to {size}");
-            return true;
-        }
-        warn!(target: "display", "Failed to set GNOME cursor-size.");
     }
     if xrdb_ok {
         return true;
@@ -1057,12 +939,13 @@ mod tests {
     }
 
     #[test]
-    fn a_desktop_whose_settings_are_the_users_own_takes_the_x_resources_alone() {
-        assert_eq!(ladder(true, false, true), Ladder::Xfconf);
-        assert_eq!(ladder(false, true, true), Ladder::MateAndXrdb);
-        assert_eq!(ladder(false, false, true), Ladder::Xrdb);
-        assert_eq!(ladder(true, false, false), Ladder::Xrdb);
-        assert_eq!(ladder(false, true, false), Ladder::Xrdb);
+    fn a_density_fills_the_commands() {
+        let at = |dpi| dpi_values(dpi).map(|(_, v)| v);
+        assert_eq!(at(96), ["96", "1", "1", "32"]);
+        assert_eq!(at(144), ["144", "1", "1.5", "48"]);
+        assert_eq!(at(192), ["192", "2", "2", "64"]);
+        assert_eq!(at(120), ["120", "1", "1.25", "40"]);
+        assert_eq!(at(48), ["48", "1", "0.5", "16"]);
     }
 
     #[test]

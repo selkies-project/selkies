@@ -1,0 +1,2 @@
+# Openbox reads the RandR monitor set only as it starts.
+restart_for_monitors: [openbox]

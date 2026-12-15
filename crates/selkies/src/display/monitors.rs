@@ -937,13 +937,6 @@ pub fn restart_command(command: &[String]) -> Vec<String> {
     kept
 }
 
-/// Window managers measured to read the RandR monitor set only as they start, by the
-/// leading run of letters and digits of the name they advertise: a session extending onto a
-/// second display restarts one of these so it reads the set the layout published. Others
-/// follow monitor changes live, or never read the set at all (kwin_x11 builds its screens
-/// from CRTCs, of which a framebuffer server has one).
-pub const RESTART_TO_READ_MONITORS: [&str; 2] = ["openbox", "xfwm4"];
-
 /// Whether the window manager advertising `wm_name` is the one the command `command_name`
 /// starts. A window manager rarely advertises its binary's name: kwin_x11 answers "KWin",
 /// Openbox "Openbox". Both are reduced to their leading run of letters and digits, case
@@ -1065,8 +1058,9 @@ pub fn wait_for_wm(
 /// across the whole framebuffer rather than the per-display regions an extended layout
 /// defines; restarted, it reads the set the layout published. None of this applies where
 /// the displays are outputs of their own (`has_pluggable_outputs`): a second output arriving
-/// is a hotplug, which every manager follows. Which managers need that is measured
-/// (`RESTART_TO_READ_MONITORS`), not configured, and the one running is restarted with the
+/// is a hotplug, which every manager follows. Which managers need that the desktop settings
+/// files name (`restart_for_monitors`, by the leading run of letters and digits of the name a
+/// manager advertises; openbox and xfwm4 measured so), and the one running is restarted with the
 /// command line it was started with plus `--replace`, so it keeps the configuration chain
 /// its session gave it, less the options that would run the session's autostart again
 /// (`restart_command`). Both transports share this state: once per session, since a second
@@ -1104,8 +1098,9 @@ impl MultiMonitorWindowManager {
     /// without pluggable outputs. Blocking. Returns the command started, if any.
     pub fn restart_if_needed(host: &dyn WindowManagerHost) -> Option<Vec<String>> {
         let running = host.wm_name();
-        let Some(needing) = RESTART_TO_READ_MONITORS
-            .iter()
+        let Some(needing) = super::desktops::desktops()
+            .into_iter()
+            .flat_map(|d| d.restart_for_monitors)
             .find(|wm| wm_name_matches(wm, &running))
         else {
             let name = if running.is_empty() {
@@ -1119,7 +1114,7 @@ impl MultiMonitorWindowManager {
         let replacing = host.wm_pid();
         let mut command = restart_command(&host.wm_command(replacing));
         if command.is_empty() {
-            command.push(needing.to_string());
+            command.push(needing.clone());
         }
         if !command.iter().any(|a| a == "--replace") {
             command.push("--replace".into());
@@ -1131,7 +1126,7 @@ impl MultiMonitorWindowManager {
         }
         // Before the layout applies: a WM snapshotting the monitor set mid-swap re-tiles
         // maximized windows across the whole framebuffer.
-        if !host.wait_for_wm(needing, replacing) {
+        if !host.wait_for_wm(&needing, replacing) {
             warn!(target: "display", "{needing} restart not confirmed; applying layout anyway.");
         }
         Some(command)

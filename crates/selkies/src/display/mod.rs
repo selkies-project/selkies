@@ -62,6 +62,7 @@
 
 pub mod capture;
 pub mod control;
+pub mod desktops;
 pub mod dpi;
 pub mod geometry;
 pub mod modes;
