@@ -2382,6 +2382,15 @@ impl Dispatcher {
         }
     }
 
+    /// The session bus the session's applications are on, found as a command's is
+    /// ([`Self::session_launch_env`]).
+    pub(crate) async fn session_bus(&self) -> Option<String> {
+        self.session_launch_env()
+            .await?
+            .remove("DBUS_SESSION_BUS_ADDRESS")
+            .filter(|address| !address.is_empty())
+    }
+
     /// `apps,<json>`: the apps panel's request, `{"op": ..., "app"?: ..., "id"?: ...}`.
     ///
     /// `install`, `remove`, and `update` queue a job (`app_jobs`) and `cancel` and `clear` act

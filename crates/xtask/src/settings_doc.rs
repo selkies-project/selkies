@@ -193,6 +193,8 @@ const SECTIONS: &[Section] = &[
             "mac_ctrl_click_as_right_click",
             "keyboard_keys_only",
             "mac_option_as_alt",
+            "media_player",
+            "media_artwork",
             "atspi_caret",
         ],
     },

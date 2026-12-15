@@ -317,6 +317,7 @@ impl host::Supervisor for TransportSupervisor {
             })
             .collect();
         pending.extend(crate::files::dialogs::pending_announcements());
+        pending.extend(crate::media::pending_announcement());
         pending
     }
 }

@@ -33,7 +33,9 @@ use async_trait::async_trait;
 use libpulse_binding as pulse;
 use log::debug;
 use pulse::callbacks::ListResult;
-use pulse::context::introspect::{ServerInfo, SinkInfo, SourceInfo, SourceOutputInfo};
+use pulse::context::introspect::{
+    ServerInfo, SinkInfo, SinkInputInfo, SourceInfo, SourceOutputInfo,
+};
 use pulse::context::{Context, FlagSet as CtxFlags, State};
 use pulse::def::INVALID_INDEX;
 use pulse::mainloop::standard::Mainloop;
@@ -54,6 +56,7 @@ enum Op {
     SinkList,
     SourceList,
     SourceOutputList,
+    SinkInputList,
     ServerInfo,
     LoadModule(String, String),
     UnloadModule(u32),
@@ -68,6 +71,7 @@ impl Op {
             Op::SinkList => "sink list",
             Op::SourceList => "source list",
             Op::SourceOutputList => "source-output list",
+            Op::SinkInputList => "sink-input list",
             Op::ServerInfo => "server info",
             Op::LoadModule(..) => "load-module",
             Op::UnloadModule(_) => "unload-module",
@@ -188,6 +192,10 @@ impl ControlBackend for PulseBackend {
 
     async fn source_output_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError> {
         self.nodes(Op::SourceOutputList).await
+    }
+
+    async fn sink_input_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError> {
+        self.nodes(Op::SinkInputList).await
     }
 
     async fn server_defaults(
@@ -366,6 +374,17 @@ fn source_output_node(info: &SourceOutputInfo) -> PulseNode {
     }
 }
 
+fn sink_input_node(info: &SinkInputInfo) -> PulseNode {
+    PulseNode {
+        index: info.index,
+        name: info.name.as_deref().unwrap_or("").to_string(),
+        owner_module: info.owner_module,
+        proplist: proplist_map(&info.proplist),
+        source: None,
+        corked: info.corked,
+    }
+}
+
 /// A list callback accumulating nodes into the slot at `End`; a macro, since each info type
 /// carries its own lifetime the binding's callback bound ranges over.
 macro_rules! list_callback {
@@ -430,6 +449,11 @@ fn run_op(ml: &mut Mainloop, ctx: &mut Context, op: Op, deadline: Instant) -> An
                 source_output_node
             )))
         }
+        Op::SinkInputList => Box::new(ctx.introspect().get_sink_input_info_list(list_callback!(
+            slot,
+            what,
+            sink_input_node
+        ))),
         Op::ServerInfo => {
             let slot = slot.clone();
             Box::new(ctx.introspect().get_server_info(move |info: &ServerInfo| {

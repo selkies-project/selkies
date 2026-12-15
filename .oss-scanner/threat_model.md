@@ -260,6 +260,17 @@
   listed from is the operator's (`--apps-catalog`): a URL the page and, for Pelorus, the server fetch, or a file
   the server serves under `/api/apps/` behind the session's login, icons only from the `img/` directory beside it
   (`files/apps.rs` `icon_path`).
+- The media player (`media_player`, the `media,<action>` verb, controller-only and held to secure mode's input token
+  like `cmd`; `media/mod.rs`): a fixed set of actions with a checked value, called on a player found on the session
+  bus, never a bus name or a method the page gives; a pick is matched against the players there are. What plays reaches
+  the primary display's controllers alone, as bounded text; a viewer is not told. The artwork is the one address a
+  session application, or a web page through its browser's integration, has the server read (`media/artwork.rs`), once a
+  controller's page asks for it (`media,artwork`, `media_artwork`). It may name any host, the local network's included,
+  which the session's applications reach by themselves; the request is one GET with nothing of the session in it, only
+  http(s) is redirected to, and neither the address nor the outcome is told to whoever named it. A file is read only
+  where it is a regular one, all within a size and a time, and what `GET /api/media/artwork/{id}` (controller-only)
+  serves is a new image of the decoded pixels. Serving bytes it did not encode, or a file through a redirect, is a
+  defect.
 - With authentication turned off (no password, no tokens), any connector controls the desktop by design; operators
   front such deployments with their own proxy.
 - The documented placeholder container password (`mypasswd`), which the base image sets for its operator to

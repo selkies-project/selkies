@@ -40,7 +40,7 @@ use super::{
 const APPEAR_TIMEOUT: Duration = Duration::from_secs(2);
 const APPEAR_POLL: Duration = Duration::from_millis(100);
 
-/// One sink, source, or source-output as either backend reports it.
+/// One sink, source, source-output, or sink-input as either backend reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PulseNode {
     /// Server object index.
@@ -54,8 +54,8 @@ pub struct PulseNode {
     pub proplist: HashMap<String, String>,
     /// For a source-output, the index of the source it records from.
     pub source: Option<u32>,
-    /// For a source-output, whether the stream is suspended, as one an application opened but
-    /// is not recording from is.
+    /// For a source-output or a sink-input, whether the stream is suspended, as one an
+    /// application opened but is not recording from or playing into is.
     pub corked: bool,
 }
 
@@ -81,6 +81,7 @@ pub trait ControlBackend: Send {
     async fn sink_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError>;
     async fn source_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError>;
     async fn source_output_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError>;
+    async fn sink_input_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError>;
     /// `(default sink name, default source name)`.
     async fn server_defaults(
         &mut self,
@@ -259,6 +260,10 @@ impl ControlBackend for PactlBackend {
         Ok(parse_pactl_list(
             &self.run(&["list", "source-outputs"]).await?,
         ))
+    }
+
+    async fn sink_input_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError> {
+        Ok(parse_pactl_list(&self.run(&["list", "sink-inputs"]).await?))
     }
 
     async fn server_defaults(
@@ -765,6 +770,22 @@ impl AudioControl {
         .await
     }
 
+    /// The streams applications play right now, without the suspended ones a paused application
+    /// keeps; `None` when the server cannot say.
+    pub async fn playing(&mut self) -> Option<Vec<PulseNode>> {
+        self.op(
+            "playback streams",
+            |b| {
+                Box::pin(async move {
+                    let streams = b.sink_input_list().await?;
+                    Ok(Some(streams.into_iter().filter(|s| !s.corked).collect()))
+                })
+            },
+            None,
+        )
+        .await
+    }
+
     /// The applications recording from one of `source_names` right now, by name.
     ///
     /// Filtering by source index leaves out the virtual source's own bridge stream, which records
@@ -909,6 +930,7 @@ pub(super) mod tests {
         pub sinks: Vec<PulseNode>,
         pub sources: Vec<PulseNode>,
         pub source_outputs: Vec<PulseNode>,
+        pub sink_inputs: Vec<PulseNode>,
         pub default_sink: Option<String>,
         pub default_source: Option<String>,
         pub modules: HashMap<u32, String>,
@@ -1055,6 +1077,11 @@ pub(super) mod tests {
         async fn source_output_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError> {
             self.op("source_output_list").await?;
             Ok(self.scenario.server.lock().source_outputs.clone())
+        }
+
+        async fn sink_input_list(&mut self) -> Result<Vec<PulseNode>, AudioControlError> {
+            self.op("sink_input_list").await?;
+            Ok(self.scenario.server.lock().sink_inputs.clone())
         }
 
         async fn server_defaults(
