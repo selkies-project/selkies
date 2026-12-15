@@ -4597,6 +4597,57 @@ mod qp_bound_sweep {
         );
     }
 
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_refines_blocks_below_a_floor_it_opened_with() {
+        const KBPS: i32 = 100_000;
+        const FLOOR: i32 = 18;
+        const BELOW_FLOOR: f32 = -10.0;
+        let session_vbv =
+            (crate::encoders::vbv_bits(KBPS as u32 * 1000, 60.0, 0.0, 0.0) / 1000) as i32;
+        let mut enc = H264EncoderWrapper::new(
+            W as i32,
+            H as i32,
+            25,
+            false,
+            60.0,
+            4,
+            true,
+            KBPS,
+            session_vbv,
+            FLOOR,
+            0,
+        )
+        .expect("x264 init");
+        let (u, v) = (vec![128u8; W * H / 4], vec![128u8; W * H / 4]);
+        let mut ledger = crate::ledger::BlockLedger::new(W as i32, H as i32);
+        ledger.frame([]);
+        let plan = ledger.plan(0, usize::MAX, usize::MAX).expect("every block");
+        let mut dec = Decoder::new().expect("decoder");
+        for i in 0..FRAMES as u16 {
+            if i > 0 {
+                enc.refine_blocks(&plan, BELOW_FLOOR);
+            }
+            let mut out = Vec::new();
+            assert!(
+                enc.encode_with_headers(
+                    &text_luma(usize::from(i)),
+                    &u,
+                    &v,
+                    W as i32,
+                    (W / 2) as i32,
+                    (W / 2) as i32,
+                    i,
+                    i == 0,
+                    true,
+                    &mut out,
+                ),
+                "frame {i} coded nothing"
+            );
+            dec.decode(&out).expect("decode");
+        }
+    }
+
     /// A capped CRF session under a peak its picture never reaches codes every frame as the
     /// uncapped one does, byte for byte: the key frame that opens it and the frames after it, a
     /// scroll, the cleanup of the still screen after it at the paint-over quality, a key frame a
