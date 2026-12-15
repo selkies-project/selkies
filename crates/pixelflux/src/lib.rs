@@ -2996,7 +2996,7 @@ fn encode_shm_rows<T>(
         // rows lie within them. Its guard turns the SIGBUS of a CPU read from a pool shrunk
         // under it into the error mapped below. The mapping NVENC uploads a registered buffer
         // from lies outside that guard and is read by the device alone (`ClientPins::claim`).
-        let rows = unsafe { std::slice::from_raw_parts(ptr.add(offset), needed) };
+        let rows = &unsafe { std::slice::from_raw_parts(ptr, len) }[offset..offset + needed];
         encode(rows, owner)
     })
     .map_err(|_| SHM_GONE.to_string())?
@@ -4156,14 +4156,12 @@ fn copy_rows_into_shm(
         if dst_stride < src_stride || len < offset + dst_stride * (height as usize) {
             return Err("shm stride or length mismatch".to_string());
         }
+        // SAFETY: smithay maps the pool writable for `len` bytes for the span of this closure,
+        // and nothing else in this process holds it meanwhile.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
         for y in 0..height as usize {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(y * src_stride),
-                    ptr.add(offset + y * dst_stride),
-                    src_stride,
-                );
-            }
+            dst[offset + y * dst_stride..][..src_stride]
+                .copy_from_slice(&src[y * src_stride..][..src_stride]);
         }
         Ok(())
     })
