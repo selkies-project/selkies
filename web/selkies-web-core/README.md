@@ -115,7 +115,7 @@ All messages sent to the client must be JavaScript objects with a `type` propert
     *   **Description:** Whether the page shows the artwork of what plays, which the server reads once the page asks for it. Persisted as the user's `media_artwork` choice.
 *   **`mediaControl`**
     *   **Payload:** `{ type: 'mediaControl', action: <string>, value?: <string | number | boolean> }`
-    *   **Description:** Acts on the session's current media player: `play`, `pause`, `stop`, `next`, `previous`, `seek` (seconds), `shuffle` (a boolean), `repeat` (`none`, `track`, or `playlist`), `volume` (0 to 1), or `pick` (a player's id, or empty for the automatic choice). The core tells the player on the `mediaPlayer` message, `{ type: 'mediaPlayer', player: <PlayerState | null>, players: <PlayerChoice[]> }` (`lib/media-player.ts`).
+    *   **Description:** Acts on the session's current media player: `play`, `pause`, `stop`, `next`, `previous`, `seek` (seconds), `shuffle` (a boolean), `repeat` (`none`, `track`, or `playlist`), `volume` (0 to 1), or `pick` (a player's id, or empty for the automatic choice). The core tells the player on the `mediaPlayer` message, `{ type: 'mediaPlayer', player: <PlayerState | null>, players: <PlayerChoice[]> }` (`lib/media-player.ts`). Both are the primary display's controllers' alone: a viewer is told of no player, and its actions are refused.
 *   **`touchinput:trackpad` / `touchinput:touch`**
     *   **Payload:** `{ type: 'touchinput:trackpad' }` or `{ type: 'touchinput:touch' }`
     *   **Description:** Switches touch interaction between relative trackpad mode and absolute touch mode.

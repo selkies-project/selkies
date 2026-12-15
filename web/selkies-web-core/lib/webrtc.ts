@@ -1098,16 +1098,17 @@ export class WebRTCClient {
 
 	/**
 	 * Whether a message rides the ordered queue: multipart clipboard sequences
-	 * must reassemble in sequence, and `server_settings` and
-	 * `display_settings` snapshots are last-wins, so a slow-inflating one must
-	 * not be overtaken by a newer plain one. Everything else (cursor, ping, stats, system actions) routes
+	 * must reassemble in sequence, and `server_settings`,
+	 * `display_settings`, and `media_player` snapshots are last-wins, so a
+	 * slow-inflating one must not be overtaken by a newer plain one. Everything else (cursor, ping, stats, system actions) routes
 	 * on arrival so a long clipboard decode cannot delay it.
 	 * @param msg
 	 * @returns
 	 */
 	_requiresOrderedDelivery(msg: DataChannelMessage): boolean {
 		return typeof msg.type === 'string' &&
-			(msg.type.startsWith('clipboard-msg') || msg.type === 'server_settings' || msg.type === 'display_settings');
+			(msg.type.startsWith('clipboard-msg') || msg.type === 'server_settings' || msg.type === 'display_settings'
+				|| msg.type === 'media_player');
 	}
 
 	/**

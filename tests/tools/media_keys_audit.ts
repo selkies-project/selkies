@@ -309,6 +309,17 @@ firefoxMedia.receive({ state: 'none' });
 await pass(3000);
 check('a player that goes in between leaves none', frames === 0 && entry === '', frames);
 
+// It refuses a length without an end as well.
+let cleared = false;
+session.setPositionState = (state): void => {
+    if (state && !Number.isFinite(state.duration)) throw new TypeError("'duration' is not a finite floating-point value");
+    cleared = state === undefined;
+};
+firefoxMedia.receive({ state: 'playing', title: 'Live', player: 'radio' });
+await pass(200);
+check('a track of unknown length is held there too, and told on', cleared && latest()?.paused === false && posted.at(-1)?.title === 'Live', { cleared });
+firefoxMedia.receive({ state: 'none' });
+
 const tone = new DataView(await anchorTone().arrayBuffer());
 const samples = Array.from({ length: (tone.byteLength - 44) / 2 }, (_, i) => tone.getInt16(44 + i * 2, true));
 const peak = Math.max(...samples);

@@ -53,6 +53,7 @@ async function privateBus(): Promise<{ address: string; dir: string; stop: () =>
     const address = await new Promise<string>((resolve, reject) => {
         createInterface({ input: daemon.stdout }).once('line', (line) => resolve(line.trim()));
         daemon.once('error', reject);
+        daemon.once('exit', (code) => { reject(new Error(`dbus-daemon exited ${code}`)); });
     });
     return { address, dir, stop: () => { daemon.kill(); rmSync(dir, { recursive: true, force: true }); } };
 }

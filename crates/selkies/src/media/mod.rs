@@ -747,6 +747,7 @@ pub fn watch<F>(
                         Err(e) => debug!(target: "media", "The session bus failed: {e}"),
                     }
                     players.clear();
+                    SHARED.lock().picture = None;
                     tell(nothing());
                 }
                 std::thread::sleep(RETRY);

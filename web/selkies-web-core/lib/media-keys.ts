@@ -295,10 +295,15 @@ export function createMediaKeys(io: StoredPicks & {
 
   /**
    * Shows where the player is in its track, or a track without an end where
-   * the player does not say: left unset, a browser shows the anchor's own.
+   * the player does not say: left unset, a browser shows the anchor's own,
+   * which is all there is in Firefox, as it refuses a length without an end.
    */
   function showPosition(of: PlayerState): void {
-    hold?.session.setPositionState({ duration: of.length || Infinity, playbackRate: of.rate, position: trackPosition(of) });
+    try {
+      hold?.session.setPositionState({ duration: of.length || Infinity, playbackRate: of.rate, position: trackPosition(of) });
+    } catch {
+      hold?.session.setPositionState();
+    }
   }
 
   /** Brings the browser's media session in line with the setting and the player. */
