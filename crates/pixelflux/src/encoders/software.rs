@@ -1645,6 +1645,16 @@ pub fn stripes_hold_quantizer(settings: &CaptureSettings) -> bool {
     cfg!(feature = "gpl") || !settings.video_cbr_mode
 }
 
+/// Whether a constant-rate x264 session has frames of a cleanup or a burst left to send
+/// (`StripeState::h264_burst_frames_remaining`), which code the blocks that held still as skips
+/// only on a frame hashed before it is encoded. OpenH264 takes no constant blocks, so its frames
+/// keep their hash beside the encode.
+pub fn stripes_in_burst(stripes: &[StripeState], settings: &CaptureSettings) -> bool {
+    cfg!(feature = "gpl")
+        && settings.video_cbr_mode
+        && stripes.iter().any(|st| st.h264_burst_frames_remaining > 0)
+}
+
 /// Whether a frame that holds still codes the software H.264 session at the paint-over quality
 /// instead of its own (`encode_cpu`): at a constant quality, where its cleanup falls due, its
 /// burst is held, or it keeps the quality it was cleaned up at. A constant rate holds none there.
@@ -2565,7 +2575,10 @@ pub fn encode_cpu_from(
                             wait,
                         );
                     }
-                    if hash_damage || !current {
+                    // A clean stripe the hash decided passes its still blocks at a constant
+                    // rate alone, whose cleanup ends only once its frames come out small; at a
+                    // constant quality x264 keeps refining them as without the hash.
+                    if (hash_damage && (is_dirty || !video_cbr)) || !current {
                         enc.constant_blocks(std::iter::empty());
                     } else {
                         enc.constant_blocks(stripe_state.ledger.unchanged());
@@ -4601,6 +4614,57 @@ mod qp_bound_sweep {
             cleanup_vbv,
             "the cleanup's buffer reached the frame"
         );
+    }
+
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_refines_blocks_below_a_floor_it_opened_with() {
+        const KBPS: i32 = 100_000;
+        const FLOOR: i32 = 18;
+        const BELOW_FLOOR: f32 = -10.0;
+        let session_vbv =
+            (crate::encoders::vbv_bits(KBPS as u32 * 1000, 60.0, 0.0, 0.0) / 1000) as i32;
+        let mut enc = H264EncoderWrapper::new(
+            W as i32,
+            H as i32,
+            25,
+            false,
+            60.0,
+            4,
+            true,
+            KBPS,
+            session_vbv,
+            FLOOR,
+            0,
+        )
+        .expect("x264 init");
+        let (u, v) = (vec![128u8; W * H / 4], vec![128u8; W * H / 4]);
+        let mut ledger = crate::ledger::BlockLedger::new(W as i32, H as i32);
+        ledger.frame([]);
+        let plan = ledger.plan(0, usize::MAX, usize::MAX).expect("every block");
+        let mut dec = Decoder::new().expect("decoder");
+        for i in 0..FRAMES as u16 {
+            if i > 0 {
+                enc.refine_blocks(&plan, BELOW_FLOOR);
+            }
+            let mut out = Vec::new();
+            assert!(
+                enc.encode_with_headers(
+                    &text_luma(usize::from(i)),
+                    &u,
+                    &v,
+                    W as i32,
+                    (W / 2) as i32,
+                    (W / 2) as i32,
+                    i,
+                    i == 0,
+                    true,
+                    &mut out,
+                ),
+                "frame {i} coded nothing"
+            );
+            dec.decode(&out).expect("decode");
+        }
     }
 
     /// A capped CRF session under a peak its picture never reaches codes every frame as the

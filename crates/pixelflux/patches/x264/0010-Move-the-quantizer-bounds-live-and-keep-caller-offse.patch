@@ -12,11 +12,30 @@ rc.b_qp_offsets the frame's quantizer is clipped to the bounds before the offset
 added, the block then clipped between zero and the ceiling alone: a screen encoder can
 floor the quantizer its moving frames are coded at and still refine the blocks that
 held still as far below it as the picture they leave needs.
+
+A block can then be analysed at a quantizer outside the bounds the encoder opened
+with, and x264 built the motion vector costs only between those, leaving the motion
+search a null table. The costs are now built at open for every quantizer up to QP_MAX,
+as x264's default bounds build them.
 ---
+ encoder/analyse.c     |  2 +-
  encoder/encoder.c     |  7 +++++++
  encoder/ratecontrol.c | 13 +++++++++++++
- 2 files changed, 20 insertions(+)
+ 3 files changed, 21 insertions(+), 1 deletion(-)
 
+diff --git a/encoder/analyse.c b/encoder/analyse.c
+index adb63e1..96f0f35 100644
+--- a/encoder/analyse.c
++++ b/encoder/analyse.c
+@@ -187,7 +187,7 @@ int x264_analyse_init_costs( x264_t *h )
+     for( int i = 1; i <= 2*4*mv_range; i++ )
+         logs[i] = log2f( i+1 ) * 2.0f + 1.718f;
+ 
+-    for( int qp = X264_MIN( h->param.rc.i_qp_min, QP_MAX_SPEC ); qp <= h->param.rc.i_qp_max; qp++ )
++    for( int qp = 0; qp <= QP_MAX; qp++ )
+         if( init_costs( h, logs, qp ) )
+             goto fail;
+ 
 diff --git a/encoder/encoder.c b/encoder/encoder.c
 index 9ee10a6..19cfa20 100644
 --- a/encoder/encoder.c
