@@ -75,7 +75,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaArtwork`, `mediaControl` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -147,6 +147,7 @@ import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
+import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
@@ -2044,11 +2045,24 @@ const inputToggles = createInputToggles({
   store: setBoolParam,
 });
 
-/** The session's media player, for the dashboards (lib/media-player.ts). */
+/** The client's media keys, held for the session's player (lib/media-keys.ts). */
+const mediaKeys = createMediaKeys({
+  send: (message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); },
+  readStored: (key: string): string | null => getStringParam(key, null),
+  store: setBoolParam,
+  // Chromium keeps the page a media player while a context that played beside the anchor plays on.
+  released: (): void => {
+    const context = audioContext;
+    if (context?.state === 'running') void context.suspend().then(() => context.resume()).catch(() => { /* closed meanwhile */ });
+  },
+});
+
+/** The session's media player, for the dashboards and the media keys (lib/media-player.ts). */
 const mediaPlayer = createMediaPlayer({
   send: (message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); },
   readStored: (key: string): string | null => getStringParam(key, null),
   store: setBoolParam,
+  changed: mediaKeys.follow,
 });
 
 function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEntry>): Record<string, unknown> {
@@ -5759,7 +5773,8 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     console.warn('Received message without a type property:', message);
     return;
   }
-  if (inputToggles.pick(message.type, message.value) || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
+  if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
+    || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
   switch (message.type) {
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
@@ -6561,6 +6576,7 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   }
   // Only a dashboard pick persists a toggle.
   inputToggles.push(settings);
+  mediaKeys.push(settings);
   mediaPlayer.push(settings);
   if (settings.debug !== undefined) {
     debug = settings.debug === true;
@@ -9300,6 +9316,7 @@ class WorkerWebSocket {
                                      window.location.origin);
               }
               inputToggles.resolve(obj.settings);
+              mediaKeys.resolve(obj.settings);
               mediaPlayer.resolve(obj.settings);
               // After the gates above, so the one-time initial push honors them.
               void maybeSendInitialClipboard();
