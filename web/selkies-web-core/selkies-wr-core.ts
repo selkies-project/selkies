@@ -69,7 +69,7 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaArtwork`, `mediaControl` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), `pagePing`, answered with
  * `pagePong` (lib/page-ping.ts), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
@@ -103,6 +103,7 @@ import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
+import { createMediaPlayer } from './lib/media-player.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
@@ -891,6 +892,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	/** The input handler's on/off settings: raw pointer motion is seeded from its stored pick on connect. */
 	const inputToggles = createInputToggles({
 		handler: () => input,
+		readStored: (key: string): string | null => getStringParam(key, null),
+		store: setBoolParam,
+	});
+
+	/** The session's media player, for the dashboards (lib/media-player.ts). */
+	const mediaPlayer = createMediaPlayer({
+		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
 		readStored: (key: string): string | null => getStringParam(key, null),
 		store: setBoolParam,
 	});
@@ -2090,7 +2098,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			return;
 		}
 		let message = event.data;
-		if (inputToggles.pick(message.type, message.value)) return;
+		if (inputToggles.pick(message.type, message.value) || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
 		switch(message.type) {
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
@@ -2556,6 +2564,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		// Never persisted: only a dashboard pick persists a toggle.
 		inputToggles.push(settings);
+		mediaPlayer.push(settings);
 		if (settings.rate_control_mode !== undefined) {
 			rateControlMode = String(settings.rate_control_mode);
 			webrtc!.sendDataChannelMessage(`_rc,${rateControlMode}`);
@@ -3406,6 +3415,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				videoElement!.style.cursor = "auto";
 				incomingClipboard.reset();
 				void releaseWakeLock();
+				mediaPlayer.disconnected();
 				// No renewal will come; a rumble playing stops now rather than at its lease.
 				if (input) input.stopRumble();
 				if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
@@ -3685,6 +3695,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc.onfiledialog = (message: Record<string, unknown>): void => {
 				if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(message);
 			};
+			webrtc.onmediaplayer = (message: Record<string, unknown>): void => {
+				if (!urlFragmentKeyword().startsWith('#display2')) mediaPlayer.receive(message);
+			};
 			webrtc.onsystemaction = (action: string): void => {
 				if (action.startsWith('rumble,')) {
 					const [slot, strong, weak, ms] = action.split(',').slice(1).map(Number);
@@ -3930,6 +3943,7 @@ perms = parsed;
 					enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
 				}
 				inputToggles.resolve(obj.settings);
+				mediaPlayer.resolve(obj.settings);
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {
 					window.postMessage({ type: 'setUseCssScaling', value: cssScaling }, window.location.origin);

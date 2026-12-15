@@ -424,11 +424,20 @@ export const KEYBOARD_KEYS_ONLY_SPEC: SettingSpec = boolSpec("keyboard_keys_only
 export const MAC_OPTION_AS_ALT_SPEC: SettingSpec = boolSpec("mac_option_as_alt", false,
     (value, _ctx, io) => io.postToCore({ type: "setMacOptionAsAlt", value }));
 
+/**
+ * Whether the page shows the artwork of what plays in the session, which the
+ * server reads once such a page asks for it. The core owns it, applying and
+ * persisting it on the propagated message (lib/media-player.ts).
+ */
+export const MEDIA_ARTWORK_SPEC: SettingSpec = boolSpec("media_artwork", true,
+    (value, _ctx, io) => io.postToCore({ type: "setMediaArtwork", value }));
+
 const SETTING_SPECS: SettingSpec[] = [
     HIDPI_SPEC, RATE_CONTROL_SPEC, USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC,
     VIDEO_STREAMING_MODE_SPEC, USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, CPU_ENCODE_THREADING_SPEC,
     FORCE_ALIGNED_RESOLUTION_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC,
     MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
+    MEDIA_ARTWORK_SPEC,
 ];
 
 /**
