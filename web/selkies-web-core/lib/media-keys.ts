@@ -24,6 +24,11 @@
  * that, below what is heard by pitch and by level. The file is longer than the
  * few seconds under which browsers take a sound for a notification's.
  *
+ * WebKit sets the place in the track a page shows to the element's own whenever
+ * that jumps, so at each turn of the loop the system's controls would go back to
+ * 0:00. There the anchor plays the tone as a stream without an end (`endlessTone`),
+ * for which WebKit gives the keys as for a file.
+ *
  * Without a player to control, or with the setting off, the page is to be no
  * media player at all. Stopping the anchor is not enough: Firefox keeps a page
  * whose element stopped as a paused player, which goes on taking the keys. So
@@ -109,6 +114,47 @@ export function anchorTone(): Blob {
   return new Blob([view.buffer], { type: 'audio/wav' });
 }
 
+/** The sound of an anchor. */
+interface Tone {
+  /** Has it sound, where the browser held it back before the user acted on the page. */
+  wake(): void;
+  /** Frees it. */
+  end(): void;
+}
+
+/**
+ * Gives the anchor the tone as a file it loops.
+ * @param anchor The anchor.
+ * @returns The sound.
+ */
+function loopedTone(anchor: HTMLAudioElement): Tone {
+  const url = URL.createObjectURL(anchorTone());
+  anchor.src = url;
+  anchor.loop = true;
+  return { wake: () => { /* a file plays as its element does */ }, end: () => { URL.revokeObjectURL(url); } };
+}
+
+/**
+ * Gives the anchor the tone as a stream, whose place never jumps.
+ * @param anchor The anchor.
+ * @param view The anchor's window.
+ * @returns The sound.
+ */
+function endlessTone(anchor: HTMLAudioElement, view: Window & typeof globalThis): Tone {
+  const context = new view.AudioContext();
+  const tone = context.createOscillator();
+  const level = context.createGain();
+  const out = context.createMediaStreamDestination();
+  tone.frequency.value = TONE_HZ;
+  level.gain.value = TONE_PEAK / 32768;
+  tone.connect(level);
+  level.connect(out);
+  tone.start();
+  anchor.srcObject = out.stream;
+  const ignore = (): void => { /* refused before a gesture, or closed meanwhile */ };
+  return { wake: () => { context.resume().catch(ignore); }, end: () => { context.close().catch(ignore); } };
+}
+
 /**
  * What tells one track from another in the system's controls.
  * @param player The player.
@@ -140,7 +186,7 @@ export function createMediaKeys(io: StoredPicks & {
 }): MediaKeys {
   const setting = createSettingToggle(MEDIA_KEYS_SPEC, 'setMediaKeys', io, () => { apply(); });
   let player: PlayerState | null = null;
-  let hold: { frame: HTMLIFrameElement; anchor: HTMLAudioElement; url: string; session: MediaSession; track: string } | null = null;
+  let hold: { frame: HTMLIFrameElement; anchor: HTMLAudioElement; tone: Tone; session: MediaSession; track: string } | null = null;
   let primed = false;
   let primeTimer: ReturnType<typeof setTimeout> | undefined;
   let confirmTimer: ReturnType<typeof setTimeout> | undefined;
@@ -183,11 +229,10 @@ export function createMediaKeys(io: StoredPicks & {
       return null;
     }
     const anchor = inside.createElement('audio');
-    const url = URL.createObjectURL(anchorTone());
-    anchor.src = url;
-    anchor.loop = true;
+    const webkit = /AppleWebKit\//.test(navigator.userAgent) && !/Chrom(e|ium)\//.test(navigator.userAgent);
+    const tone = webkit && inside.defaultView ? endlessTone(anchor, inside.defaultView) : loopedTone(anchor);
     inside.body.append(anchor);
-    hold = { frame, anchor, url, session, track };
+    hold = { frame, anchor, tone, session, track };
     return hold;
   }
 
@@ -195,6 +240,7 @@ export function createMediaKeys(io: StoredPicks & {
   async function playAnchor(): Promise<void> {
     const held = hold;
     if (!held || !held.anchor.paused) return;
+    held.tone.wake();
     try {
       await held.anchor.play();
     } catch (err) {
@@ -234,7 +280,7 @@ export function createMediaKeys(io: StoredPicks & {
     if (!hold) return false;
     hold.anchor.pause();
     hold.frame.remove();
-    URL.revokeObjectURL(hold.url);
+    hold.tone.end();
     hold = null;
     return true;
   }
@@ -296,7 +342,8 @@ export function createMediaKeys(io: StoredPicks & {
   /**
    * Shows where the player is in its track, or a track without an end where
    * the player does not say: left unset, a browser shows the anchor's own,
-   * which is all there is in Firefox, as it refuses a length without an end.
+   * which is all there is in Firefox and WebKit, as they refuse a length
+   * without an end.
    */
   function showPosition(of: PlayerState): void {
     try {
