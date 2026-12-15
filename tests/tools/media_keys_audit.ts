@@ -81,22 +81,13 @@ const session: { metadata: FakeMetadata | null; playbackState: MediaSessionPlayb
 };
 /** What the sound engines of the anchors' frames did. */
 const engine: string[] = [];
-/** A sound engine, whose stream is named for what it is made of. */
+/** A sound engine, which gives a stream. */
 class FakeContext {
-    readonly #made: string[] = [];
-
-    createOscillator(): OscillatorNode {
-        return standIn<OscillatorNode>({ frequency: { value: 0 }, connect: () => { this.#made.push('tone'); }, start: () => { this.#made.push('starts'); } });
-    }
-
-    createGain(): GainNode {
-        return standIn<GainNode>({ gain: { value: 1 }, connect: () => { this.#made.push('level'); } });
-    }
-
     createMediaStreamDestination(): MediaStreamAudioDestinationNode {
-        const made = this.#made;
-        return standIn<MediaStreamAudioDestinationNode>({ stream: { get id(): string { return made.join(); } } });
+        return standIn<MediaStreamAudioDestinationNode>({ stream: { id: 'stream' } });
     }
+
+    suspend(): Promise<void> { engine.push('suspend'); return Promise.resolve(); }
 
     resume(): Promise<void> { engine.push('resume'); return Promise.resolve(); }
 
@@ -344,17 +335,29 @@ await pass(200);
 check('a track of unknown length is held there too, and told on', cleared && latest()?.paused === false && posted.at(-1)?.title === 'Live', { cleared });
 firefoxMedia.receive({ state: 'none' });
 
-// WebKit, which shows the element's own place whenever that jumps, as at each turn of a loop.
+// Safari, which shows the element's own place whenever that jumps, as at each turn of a loop.
 Object.defineProperty(globalThis, 'navigator', {
     value: { mediaSession: session, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15' },
     configurable: true,
 });
 firefoxMedia.receive({ state: 'playing', title: 'Song', player: 'spotify', length: 200 });
 await pass(200);
-check('in WebKit the anchor plays a stream, which never jumps',
-    latest()?.srcObject?.id === 'tone,level,starts' && !latest()?.loop && latest()?.src === '' && latest()?.paused === false, { id: latest()?.srcObject?.id, engine });
+check('in Safari the anchor plays a stream, which never jumps',
+    latest()?.srcObject?.id === 'stream' && !latest()?.loop && latest()?.src === '' && latest()?.paused === false, { id: latest()?.srcObject?.id, engine });
+await pass(1000);
+firefoxMedia.receive({ state: 'paused', title: 'Song', player: 'spotify', length: 200 });
+firefoxMedia.receive({ state: 'playing', title: 'Song', player: 'spotify', length: 200 });
+await pass(200);
 firefoxMedia.receive({ state: 'none' });
-check('and its sound engine is closed with it', engine.join() === 'resume,close', engine);
+check('and its sound engine, which would take the seek bar, never runs and is closed with it', engine.join() === 'suspend,close', engine);
+Object.defineProperty(globalThis, 'navigator', {
+    value: { mediaSession: session, userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15' },
+    configurable: true,
+});
+firefoxMedia.receive({ state: 'playing', title: 'Song', player: 'spotify', length: 200 });
+await pass(200);
+check('in WebKit on Linux, which holds a silent stream back, it plays the file', latest()?.loop === true && !latest()?.srcObject && latest()?.src !== '');
+firefoxMedia.receive({ state: 'none' });
 
 const tone = new DataView(await anchorTone().arrayBuffer());
 const samples = Array.from({ length: (tone.byteLength - 44) / 2 }, (_, i) => tone.getInt16(44 + i * 2, true));
