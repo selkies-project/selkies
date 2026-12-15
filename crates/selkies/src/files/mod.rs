@@ -28,10 +28,12 @@
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+pub mod allowance;
 pub mod apps;
 pub mod archive;
 pub mod confine;
 pub mod dialogs;
+pub mod gauge;
 pub mod index;
 pub mod index_html;
 pub mod manager;
