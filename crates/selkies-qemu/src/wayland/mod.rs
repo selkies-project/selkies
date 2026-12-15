@@ -111,7 +111,7 @@ async fn run_session(
         event_queue
             .dispatch_pending(&mut state)
             .map_err(|error| format!("dispatch Wayland events: {error}"))?;
-        if state.closed {
+        if state.closed || *shutdown.borrow() {
             return Ok(());
         }
         connection

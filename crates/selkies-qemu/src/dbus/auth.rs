@@ -185,17 +185,30 @@ pub async fn authenticate_p2p_stream(
 pub async fn authenticate_tokio_stream(
     stream: UnixStream,
 ) -> Result<(AuthenticatedUnixSocket, Guid<'static>), String> {
+    authenticate_tokio_stream_with_keyring(stream, None).await
+}
+
+async fn authenticate_tokio_stream_with_keyring(
+    stream: UnixStream,
+    keyring_override: Option<&Path>,
+) -> Result<(AuthenticatedUnixSocket, Guid<'static>), String> {
     let mut reader = BufReader::new(stream);
-    let guid = timeout(HANDSHAKE_TIMEOUT, sasl_exchange(&mut reader))
-        .await
-        .map_err(|_| "D-Bus SASL handshake timed out".to_owned())??;
+    let guid = timeout(
+        HANDSHAKE_TIMEOUT,
+        sasl_exchange(&mut reader, keyring_override),
+    )
+    .await
+    .map_err(|_| "D-Bus SASL handshake timed out".to_owned())??;
     if !reader.buffer().is_empty() {
         return Err("unexpected unread bytes buffered after D-Bus SASL BEGIN".to_owned());
     }
     Ok((AuthenticatedUnixSocket(reader.into_inner()), guid))
 }
 
-async fn sasl_exchange(reader: &mut BufReader<UnixStream>) -> Result<Guid<'static>, String> {
+async fn sasl_exchange(
+    reader: &mut BufReader<UnixStream>,
+    keyring_override: Option<&Path>,
+) -> Result<Guid<'static>, String> {
     let uid = rustix::process::getuid().as_raw();
     let uid_hex = hex_encode(uid.to_string().as_bytes());
     let external = format!("\0AUTH EXTERNAL {uid_hex}\r\n");
@@ -209,7 +222,7 @@ async fn sasl_exchange(reader: &mut BufReader<UnixStream>) -> Result<Guid<'stati
     let guid = if let Some(rest) = line.strip_prefix("OK ") {
         parse_guid(rest)?
     } else if line.starts_with("REJECTED") && line.contains("DBUS_COOKIE_SHA1") {
-        authenticate_cookie_sha1(reader, uid).await?
+        authenticate_cookie_sha1(reader, uid, keyring_override).await?
     } else {
         return Err(format!("D-Bus AUTH EXTERNAL rejected: {line}"));
     };
@@ -220,8 +233,10 @@ async fn sasl_exchange(reader: &mut BufReader<UnixStream>) -> Result<Guid<'stati
         .await
         .map_err(|error| format!("write NEGOTIATE_UNIX_FD: {error}"))?;
     let fd_reply = read_crlf_line(reader).await?;
-    if fd_reply != "AGREE_UNIX_FD" && !fd_reply.starts_with("ERROR") {
-        return Err(format!("unexpected NEGOTIATE_UNIX_FD reply: {fd_reply}"));
+    if fd_reply != "AGREE_UNIX_FD" {
+        return Err(format!(
+            "D-Bus peer rejected NEGOTIATE_UNIX_FD (required for QEMU fd passing): {fd_reply}"
+        ));
     }
 
     reader
@@ -235,6 +250,7 @@ async fn sasl_exchange(reader: &mut BufReader<UnixStream>) -> Result<Guid<'stati
 async fn authenticate_cookie_sha1(
     reader: &mut BufReader<UnixStream>,
     uid: u32,
+    keyring_override: Option<&Path>,
 ) -> Result<Guid<'static>, String> {
     // GLib's `gdbusauthmechanismsha1.c` expects the hex-encoded decimal UID string.
     let uid_hex = hex_encode(uid.to_string().as_bytes());
@@ -266,7 +282,7 @@ async fn authenticate_cookie_sha1(
         return Err(format!("unsafe DBUS_COOKIE_SHA1 context: {context:?}"));
     }
 
-    let cookie = read_keyring_cookie(context, cookie_id).await?;
+    let cookie = read_keyring_cookie(context, cookie_id, keyring_override).await?;
     let client_challenge = make_client_challenge(uid);
     let digest = sha1_hex(format!("{server_challenge}:{client_challenge}:{cookie}").as_bytes());
     let response_hex = hex_encode(format!("{client_challenge} {digest}").as_bytes());
@@ -298,8 +314,15 @@ fn keyring_dir() -> Result<PathBuf, String> {
     Err("neither G_DBUS_COOKIE_SHA1_KEYRING_DIR nor HOME is set for DBUS_COOKIE_SHA1".to_owned())
 }
 
-async fn read_keyring_cookie(context: &str, cookie_id: &str) -> Result<String, String> {
-    let dir = keyring_dir()?;
+async fn read_keyring_cookie(
+    context: &str,
+    cookie_id: &str,
+    keyring_override: Option<&Path>,
+) -> Result<String, String> {
+    let dir = match keyring_override {
+        Some(path) => path.to_path_buf(),
+        None => keyring_dir()?,
+    };
     let path = dir.join(context);
     let deadline = Instant::now() + COOKIE_RETRY_WINDOW;
     loop {
@@ -489,10 +512,6 @@ mod tests {
             format!("{cookie_id} 1700000000 {cookie_secret}\n"),
         )
         .unwrap();
-        // SAFETY: isolated unit test setting keyring dir before reading it on this task.
-        unsafe {
-            std::env::set_var("G_DBUS_COOKIE_SHA1_KEYRING_DIR", dir.path());
-        }
 
         let (client_std, server_std) = StdUnixStream::pair().unwrap();
         let expected_guid = "0123456789abcdef0123456789abcdef";
@@ -551,7 +570,12 @@ mod tests {
             assert_eq!(line.trim(), "BEGIN");
         });
 
-        let (_stream, guid) = authenticate_p2p_stream(client_std).await.unwrap();
+        client_std.set_nonblocking(true).unwrap();
+        let client_tokio = UnixStream::from_std(client_std).unwrap();
+        let (_stream, guid) =
+            authenticate_tokio_stream_with_keyring(client_tokio, Some(dir.path()))
+                .await
+                .unwrap();
         assert_eq!(guid.as_str(), expected_guid);
         server.join().unwrap();
     }

@@ -363,6 +363,7 @@ impl AudioOutListener {
             let mut stream = self.lock_stream();
             stream.active_id = Some(id);
             stream.format = format;
+            stream.aligner.clear();
             stream.aligner.set_frame_bytes(format.frame_bytes);
             stream.muted = false;
             stream.volume.clear();
@@ -707,8 +708,12 @@ impl AudioInListener {
         if !self.matches_stream(id) {
             return;
         }
-        self.enabled.store(enabled, Ordering::Release);
-        if !enabled {
+        if enabled {
+            // Drop any samples buffered while capture was disabled before resuming.
+            self.microphone.clear();
+            self.enabled.store(true, Ordering::Release);
+        } else {
+            self.enabled.store(false, Ordering::Release);
             self.microphone.clear();
         }
     }

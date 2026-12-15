@@ -42,6 +42,33 @@ struct ClipboardState {
     local_text: HashMap<u32, String>,
 }
 
+impl ClipboardState {
+    /// Applies an incoming guest `Grab`, returning `true` when ownership transfers to the guest.
+    /// Per the QEMU D-Bus clipboard spec, same-serial ties belong to the client.
+    fn accept_guest_grab(&mut self, selection: u32, serial: u32) -> bool {
+        if serial <= self.serial && self.owners.get(&selection) == Some(&Owner::Client) {
+            return false;
+        }
+        self.serial = serial;
+        self.owners.insert(selection, Owner::Guest);
+        true
+    }
+
+    /// Handles a guest `Register` (agent reconnect), returning a monotonic `(selection, serial)`
+    /// to re-announce when the client still owns the clipboard.
+    fn handle_guest_register(&mut self) -> Option<(u32, u32)> {
+        if self.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
+            && self.local_text.contains_key(&CLIPBOARD_SELECTION_CLIPBOARD)
+        {
+            self.serial = self.serial.wrapping_add(1);
+            Some((CLIPBOARD_SELECTION_CLIPBOARD, self.serial))
+        } else {
+            self.serial = 0;
+            None
+        }
+    }
+}
+
 /// Shared clipboard state bridging QEMU callbacks and outgoing Wayland updates.
 #[derive(Clone)]
 pub struct ClipboardBridge {
@@ -196,8 +223,7 @@ impl ClipboardBridge {
         };
         {
             let mut state = self.lock();
-            // Per the QEMU D-Bus clipboard spec, same-serial ties belong to the client.
-            if serial <= state.serial && state.owners.get(&selection) == Some(&Owner::Client) {
+            if !state.accept_guest_grab(selection, serial) {
                 debug!(
                     target: "clipboard",
                     "discarding stale or tied guest clipboard grab serial {serial} <= {}",
@@ -205,16 +231,14 @@ impl ClipboardBridge {
                 );
                 return;
             }
-            state.serial = serial;
-            state.owners.insert(selection, Owner::Guest);
         }
         let bridge = self.clone();
         tokio::spawn(async move {
-            bridge.fetch_guest_selection(selection, mime).await;
+            bridge.fetch_guest_selection(selection, serial, mime).await;
         });
     }
 
-    async fn fetch_guest_selection(&self, selection: u32, mime: String) {
+    async fn fetch_guest_selection(&self, selection: u32, serial: u32, mime: String) {
         let mimes = [mime.as_str()];
         let reply = match self
             .control
@@ -248,7 +272,7 @@ impl ClipboardBridge {
         };
         {
             let mut state = self.lock();
-            if state.owners.get(&selection) != Some(&Owner::Guest) {
+            if state.owners.get(&selection) != Some(&Owner::Guest) || state.serial != serial {
                 return;
             }
             state.local_text.insert(selection, text.clone());
@@ -299,21 +323,7 @@ impl ClipboardBridge {
         Ok((mime.clone(), text.as_bytes().to_vec()))
     }
     fn on_guest_register(&self) {
-        let reannounce = {
-            let mut state = self.lock();
-            // A guest agent reconnect resets QEMU's clipboard serial counter.
-            state.serial = 0;
-            if state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
-                && state
-                    .local_text
-                    .contains_key(&CLIPBOARD_SELECTION_CLIPBOARD)
-            {
-                state.serial = 1;
-                Some((CLIPBOARD_SELECTION_CLIPBOARD, state.serial))
-            } else {
-                None
-            }
-        };
+        let reannounce = self.lock().handle_guest_register();
         if let Some((selection, serial)) = reannounce {
             let bridge = self.clone();
             tokio::spawn(async move {
@@ -400,13 +410,32 @@ mod tests {
         state
             .owners
             .insert(CLIPBOARD_SELECTION_CLIPBOARD, Owner::Client);
+        state
+            .local_text
+            .insert(CLIPBOARD_SELECTION_CLIPBOARD, "hello".to_owned());
 
-        // Same-serial tie (5 <= 5) stays with the client.
-        assert!(
-            5 <= state.serial
-                && state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
+        // Older and same-serial ties stay with the client.
+        assert!(!state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 4));
+        assert!(!state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 5));
+        assert_eq!(
+            state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD),
+            Some(&Owner::Client)
         );
-        // Strictly newer serial (6 > 5) transfers ownership to the guest.
-        assert!(6 > state.serial);
+        assert_eq!(state.serial, 5);
+
+        // Reconnect re-announcement advances serial monotonically instead of regressing to 1.
+        assert_eq!(
+            state.handle_guest_register(),
+            Some((CLIPBOARD_SELECTION_CLIPBOARD, 6))
+        );
+        assert_eq!(state.serial, 6);
+
+        // Strictly newer serial transfers ownership to the guest.
+        assert!(state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 7));
+        assert_eq!(
+            state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD),
+            Some(&Owner::Guest)
+        );
+        assert_eq!(state.serial, 7);
     }
 }

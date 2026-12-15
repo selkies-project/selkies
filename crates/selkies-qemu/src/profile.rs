@@ -170,6 +170,7 @@ async fn pulse_server_reachable(pulse_server: Option<&str>) -> bool {
     let mut command = Command::new("pactl");
     command
         .arg("info")
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
