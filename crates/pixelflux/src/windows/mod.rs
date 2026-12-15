@@ -582,7 +582,7 @@ impl Drop for NvencDirectX {
     /// session closed.
     fn drop(&mut self) {
         unsafe {
-            for (_, (_, registered)) in self.registered.iter() {
+            for (_, registered) in self.registered.values() {
                 let _ = (self.funcs.nvEncUnregisterResource.unwrap())(self.session, *registered);
             }
             let _ = (self.funcs.nvEncDestroyBitstreamBuffer.unwrap())(self.session, self.bitstream);

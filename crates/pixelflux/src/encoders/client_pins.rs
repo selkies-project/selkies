@@ -143,6 +143,11 @@ pub(crate) struct ClientPins;
 
 #[cfg(not(target_os = "linux"))]
 impl ClientPins {
+    /// An empty pin table, as on Linux empty of rows and uploads.
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
     pub(crate) fn claim(
         &mut self,
         base: usize,
@@ -164,6 +169,11 @@ impl ClientPins {
 
 #[cfg(target_os = "linux")]
 impl ClientPins {
+    /// An empty pin table: no rows held, no uploads made.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
     /// The address to upload the `len` bytes smithay maps at `base`, read through `owner`, from:
     /// their page-locked mapping where the buffer was presented before, else `base` itself. The
     /// address stays valid until the next call on this table. A page-locked mapping lies outside

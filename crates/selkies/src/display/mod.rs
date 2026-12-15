@@ -76,6 +76,7 @@ pub mod capture;
 /// The display-control socket, gated with the compositor it reaches.
 #[cfg(target_os = "linux")]
 pub mod control;
+#[cfg(target_os = "linux")]
 pub mod desktops;
 /// The per-desktop density application, gated with the X resource database it writes.
 #[cfg(target_os = "linux")]

@@ -301,7 +301,7 @@ impl CuBackend for CuWindowsBackend {
                 };
                 if read != 0 {
                     for stripe in pixels.chunks_exact_mut(w * 4) {
-                        for px in stripe.chunks_exact_mut(4) {
+                        for px in stripe.as_chunks_mut::<4>().0 {
                             px.swap(0, 2);
                         }
                     }
