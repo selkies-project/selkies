@@ -18,11 +18,11 @@ use super::pipeline::MediaPipeline;
 use log::{debug, info, warn};
 use selkies_rtc::rtp::clock;
 use selkies_rtc::rtp::pacer::CLEANUP_PACE_SHARE;
-use selkies_rtc::rtp::twcc::TWCC_QUEUE_MS;
+use selkies_rtc::rtp::twcc::{TWCC_QUEUE_MS, Window};
 use serde_json::{Value as Json, json};
 
 use crate::settings::{effective_cpu_encode_threading, settings, settings_mut};
-use crate::webrtc::peer::Peer;
+use crate::webrtc::peer::{Peer, PeerTick};
 use crate::webrtc::service::{State, WebRtcService, bitrate_range};
 use crate::ws::state::{DisplayState, display_settings, json_f64};
 use crate::ws::steer::{
@@ -73,6 +73,173 @@ const FPS_MIN_FRAMES: u64 = 4;
 /// multiplies audio's rate, 128 kbit/s at a depth of two near 400, over a quarter of a
 /// 1.5 Mbit/s path, of which transport-cc reports only part as delivered.
 const AUDIO_SHARE: f64 = 0.25;
+
+/// What one peer's control tick tells its display's [`DisplayTick`], read off the tick's
+/// transport-wide feedback `window` with the peer's audio taken out of it.
+pub(crate) struct PeerReading<'a, H> {
+    peer_id: &'a str,
+    handle: &'a H,
+    tick: &'a PeerTick,
+    window: &'a Window,
+    audio_bps: f64,
+    /// What the path delivered to the video, in bit/s; 0 with no goodput read.
+    video_goodput: f64,
+    /// The queue standing or still building, in ms, where the window read one.
+    standing: Option<f64>,
+    /// How deep the queue is by the window's end, in ms.
+    depth_ms: f64,
+    /// Whether the peer's queue ran this tick early (`queues_crossed`).
+    ran_early: bool,
+}
+
+impl<'a, H> PeerReading<'a, H> {
+    /// The reading of a peer whose audio sent `audio_bps`, `early` the queue in s and what the
+    /// path delivered while it stood where its queue ran the tick early: such a tick reads the
+    /// window since the last, mostly from before the queue, so the path's rate is what it
+    /// delivered while the queue stood.
+    pub(crate) fn of(
+        peer_id: &'a str,
+        handle: &'a H,
+        tick: &'a PeerTick,
+        window: &'a Window,
+        audio_bps: f64,
+        early: Option<(f64, f64)>,
+    ) -> Self {
+        let video_goodput = if window.goodput_bps > 0 {
+            (window.goodput_bps as f64 - audio_bps * (1.0 - window.loss_fraction)).max(1.0)
+        } else {
+            0.0
+        };
+        let standing = window
+            .queue_ms
+            .map(|q| q.max(window.queue_rising_ms.unwrap_or(0.0)));
+        let mut depth_ms = window.queue_depth_ms.unwrap_or(0.0);
+        let (video_goodput, standing) = match early {
+            Some((queue_s, delivered)) => {
+                depth_ms = depth_ms.max(queue_s * 1000.0);
+                (
+                    (delivered - audio_bps).max(1.0),
+                    Some(standing.unwrap_or(0.0).max(queue_s * 1000.0)),
+                )
+            }
+            None => (video_goodput, standing),
+        };
+        PeerReading {
+            peer_id,
+            handle,
+            tick,
+            window,
+            audio_bps,
+            video_goodput,
+            standing,
+            depth_ms,
+            ran_early: early.is_some(),
+        }
+    }
+}
+
+/// A peer's audio rate, what its path delivered, and its RED depth and configured depth.
+pub(crate) struct AudioShare<H> {
+    peer_id: String,
+    peer: H,
+    audio_bps: f64,
+    goodput_bps: f64,
+    depth: Option<(usize, usize)>,
+}
+
+/// One display's peers over a congestion tick, read for its steer: the least video goodput,
+/// the worst loss, the deepest queue, the most sent, and the peers to act on (`H`, their
+/// handles).
+pub(crate) struct DisplayTick<H> {
+    goodputs: Vec<f64>,
+    worst_loss: f64,
+    queue_ms: Option<f64>,
+    depth_ms: f64,
+    sent_bps: f64,
+    padding_bps: f64,
+    pacer_dropped: bool,
+    /// Whether a peer's queue ran this tick early (`queues_crossed`).
+    early: bool,
+    rooms: Vec<f64>,
+    paces: Vec<f64>,
+    peers: Vec<H>,
+    audio: Vec<AudioShare<H>>,
+}
+
+impl<H> Default for DisplayTick<H> {
+    fn default() -> Self {
+        DisplayTick {
+            goodputs: Vec::new(),
+            worst_loss: 0.0,
+            queue_ms: None,
+            depth_ms: 0.0,
+            sent_bps: 0.0,
+            padding_bps: 0.0,
+            pacer_dropped: false,
+            early: false,
+            rooms: Vec::new(),
+            paces: Vec::new(),
+            peers: Vec::new(),
+            audio: Vec::new(),
+        }
+    }
+}
+
+impl<H: Clone> DisplayTick<H> {
+    /// Fold one peer's reading in.
+    pub(crate) fn note(&mut self, r: &PeerReading<'_, H>) {
+        if r.video_goodput > 0.0 {
+            self.goodputs.push(r.video_goodput);
+        }
+        if r.audio_bps > 0.0 && r.window.goodput_bps > 0 {
+            self.audio.push(AudioShare {
+                peer_id: r.peer_id.to_string(),
+                peer: r.handle.clone(),
+                audio_bps: r.audio_bps,
+                goodput_bps: r.window.goodput_bps as f64,
+                depth: r.tick.red_depth,
+            });
+        }
+        if let Some(room) = r.tick.room_bps {
+            self.rooms.push(room);
+        }
+        if let Some(pace) = r.tick.pace_bps {
+            self.paces.push(pace as f64);
+        }
+        self.peers.push(r.handle.clone());
+        self.sent_bps = self
+            .sent_bps
+            .max((r.window.sent_bps as f64 - r.audio_bps).max(0.0));
+        self.padding_bps = self.padding_bps.max(r.window.padding_bps as f64);
+        self.pacer_dropped |= r.tick.video_dropped > 0;
+        self.early |= r.ran_early;
+        self.worst_loss = self.worst_loss.max(r.window.loss_fraction);
+        if let Some(standing) = r.standing {
+            self.queue_ms = Some(self.queue_ms.unwrap_or(0.0).max(standing));
+            self.depth_ms = self.depth_ms.max(r.depth_ms);
+        }
+    }
+
+    /// The queue the steer reads, in s, with the stream at `current_kbps` and the path
+    /// delivering `goodput_bps`: the deepest where one stood past `TWCC_QUEUE_MS`, else 0, and
+    /// `None` where no peer read one. An early tick reads a queue a queue-depth old: meanwhile
+    /// the stream went on at the target, and the queue grew by what that sent past the
+    /// delivery for as long (`early_queue_s`).
+    pub(crate) fn queue_s(&self, current_kbps: f64, goodput_bps: f64) -> Option<f64> {
+        let queue_s = self.queue_ms.map(|q| {
+            if q > TWCC_QUEUE_MS {
+                q.max(self.depth_ms) / 1000.0
+            } else {
+                0.0
+            }
+        });
+        if self.early {
+            queue_s.map(|q| early_queue_s(q, current_kbps, goodput_bps))
+        } else {
+            queue_s
+        }
+    }
+}
 
 /// The payload bit/s a peer's audio sent since the last tick, from the octets it had sent then
 /// and when (`before`) and the octets it has sent `now`; 0 on its first tick.
@@ -804,30 +971,6 @@ impl WebRtcService {
         hi: f64,
         early: Option<&HashMap<String, (f64, f64)>>,
     ) {
-        #[derive(Default)]
-        struct Bucket {
-            goodputs: Vec<f64>,
-            worst_loss: f64,
-            queue_ms: Option<f64>,
-            depth_ms: f64,
-            sent_bps: f64,
-            padding_bps: f64,
-            pacer_dropped: bool,
-            /// Whether a peer's queue ran this tick early (`queues_crossed`).
-            early: bool,
-            rooms: Vec<f64>,
-            paces: Vec<f64>,
-            peers: Vec<Peer>,
-            audio: Vec<AudioShare>,
-        }
-        /// A peer's audio rate, what its path delivered, and its RED depth and configured depth.
-        struct AudioShare {
-            peer_id: String,
-            peer: Peer,
-            audio_bps: f64,
-            goodput_bps: f64,
-            depth: Option<(usize, usize)>,
-        }
         let cc_on = self.policy.lock().congestion_control;
         let ticks = self.engine.peer_ticks().await;
         if let Some(metrics) = &self.deps.rtc_metrics {
@@ -838,8 +981,8 @@ impl WebRtcService {
             }
             metrics.bridge_drops(&self.engine.bridge_drops());
         }
-        let mut per_display: HashMap<String, Bucket> = HashMap::new();
-        let mut by_owner: HashMap<String, Bucket> = HashMap::new();
+        let mut per_display: HashMap<String, DisplayTick<Peer>> = HashMap::new();
+        let mut by_owner: HashMap<String, DisplayTick<Peer>> = HashMap::new();
         // The peers a display's padding goes to: its owner where it has one.
         let mut padded: HashMap<String, Vec<(String, Peer)>> = HashMap::new();
         let mut padded_owner: HashMap<String, Vec<(String, Peer)>> = HashMap::new();
@@ -891,7 +1034,7 @@ impl WebRtcService {
                     }
                 }
             };
-            let Some(window) = tick.window.clone() else {
+            let Some(window) = tick.window.as_ref() else {
                 continue;
             };
             let video_on = self
@@ -903,64 +1046,20 @@ impl WebRtcService {
             if video_on {
                 *streaming.entry(display.clone()).or_default() += 1;
             }
-            let video_goodput = if window.goodput_bps > 0 {
-                (window.goodput_bps as f64 - audio_bps * (1.0 - window.loss_fraction)).max(1.0)
-            } else {
-                0.0
-            };
-            let standing = window
-                .queue_ms
-                .map(|q| q.max(window.queue_rising_ms.unwrap_or(0.0)));
-            let mut depth_ms = window.queue_depth_ms.unwrap_or(0.0);
-            let mut ran_early = false;
-            // A tick the queue ran early reads the window since the last, mostly from before the
-            // queue: the path's rate is what it delivered while the queue stood.
-            let (video_goodput, standing) = match early.and_then(|e| e.get(&peer_id)) {
-                Some(&(queue_s, delivered)) => {
-                    ran_early = true;
-                    depth_ms = depth_ms.max(queue_s * 1000.0);
-                    (
-                        (delivered - audio_bps).max(1.0),
-                        Some(standing.unwrap_or(0.0).max(queue_s * 1000.0)),
-                    )
-                }
-                None => (video_goodput, standing),
-            };
-            let note = |bucket: &mut Bucket| {
-                if video_goodput > 0.0 {
-                    bucket.goodputs.push(video_goodput);
-                }
-                if audio_bps > 0.0 && window.goodput_bps > 0 {
-                    bucket.audio.push(AudioShare {
-                        peer_id: peer_id.clone(),
-                        peer: handle.clone(),
-                        audio_bps,
-                        goodput_bps: window.goodput_bps as f64,
-                        depth: tick.red_depth,
-                    });
-                }
-                if let Some(room) = tick.room_bps {
-                    bucket.rooms.push(room);
-                }
-                if let Some(pace) = tick.pace_bps {
-                    bucket.paces.push(pace as f64);
-                }
-                bucket.peers.push(handle.clone());
-                bucket.sent_bps = bucket
-                    .sent_bps
-                    .max((window.sent_bps as f64 - audio_bps).max(0.0));
-                bucket.padding_bps = bucket.padding_bps.max(window.padding_bps as f64);
-                bucket.pacer_dropped |= tick.video_dropped > 0;
-                bucket.early |= ran_early;
-                bucket.worst_loss = bucket.worst_loss.max(window.loss_fraction);
-                if let Some(standing) = standing {
-                    bucket.queue_ms = Some(bucket.queue_ms.unwrap_or(0.0).max(standing));
-                    bucket.depth_ms = bucket.depth_ms.max(depth_ms);
-                }
-            };
-            note(per_display.entry(display.clone()).or_default());
+            let reading = PeerReading::of(
+                &peer_id,
+                &handle,
+                &tick,
+                window,
+                audio_bps,
+                early.and_then(|e| e.get(&peer_id)).copied(),
+            );
+            per_display
+                .entry(display.clone())
+                .or_default()
+                .note(&reading);
             if owns {
-                note(by_owner.entry(display.clone()).or_default());
+                by_owner.entry(display.clone()).or_default().note(&reading);
             }
         }
         per_display.extend(by_owner);
@@ -1005,20 +1104,7 @@ impl WebRtcService {
             } else {
                 ceiling
             };
-            let queue_s = bucket.queue_ms.map(|q| {
-                if q > TWCC_QUEUE_MS {
-                    q.max(bucket.depth_ms) / 1000.0
-                } else {
-                    0.0
-                }
-            });
-            // An early tick reads a queue a queue-depth old: meanwhile the stream went on at the
-            // target, and the queue grew by what that sent past the delivery for as long.
-            let queue_s = if bucket.early {
-                queue_s.map(|q| early_queue_s(q, current, goodput))
-            } else {
-                queue_s
-            };
+            let queue_s = bucket.queue_s(current, goodput);
             let now = clock::monotonic();
             // The least any of the display's peers paces at: under the target, that peer's wire
             // carries the pace at most.
