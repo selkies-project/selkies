@@ -4052,6 +4052,7 @@ fn declared_routes(config: &HttpConfig) -> Vec<super::access::Declared> {
         crate::pelorus::routes().declarations(),
         crate::ws::routes().declarations(),
         crate::webrtc::routes().declarations(),
+        crate::media::routes().declarations(),
         super::computer_use::api_routes().declarations(),
         super::computer_use::routes().declarations(),
     ]

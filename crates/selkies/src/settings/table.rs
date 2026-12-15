@@ -832,6 +832,34 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "media_player",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Follow the session's media players and offer a Media Player panel for them: what plays, with its artwork, and play, pause, next, previous, seeking, shuffle, repeat, and the player's own volume, as far as the player takes them. Players are read off the session bus (MPRIS), which Spotify, VLC, and the browsers among others take part in. Only a controller's page is told what plays. Off, the session bus is not followed, and media_artwork has nothing to act on.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "media_artwork",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Show the artwork of what plays, in the Media Player panel and in the client system's media controls. The server reads the picture the player names, from a file or over the web, once a page with this on asks for it, and serves the page a new image of it. Off, the page shows the Selkies logo and asks for none; locked off, the server reads none. Needs media_player. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "atspi_caret",
         kind: Kind::Bool,
         default: "False",
@@ -3127,6 +3155,14 @@ impl Settings {
 
     pub fn mac_option_as_alt(&self) -> BoolSetting {
         self.bool_setting("mac_option_as_alt")
+    }
+
+    pub fn media_player(&self) -> BoolSetting {
+        self.bool_setting("media_player")
+    }
+
+    pub fn media_artwork(&self) -> BoolSetting {
+        self.bool_setting("media_artwork")
     }
 
     pub fn atspi_caret(&self) -> BoolSetting {

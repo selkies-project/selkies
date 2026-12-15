@@ -187,6 +187,7 @@ const OWN_TARGETS: &[&str] = &[
     "gamepad",
     "audio",
     "printing",
+    "media",
     "webcam",
     "stats",
     "audit",
