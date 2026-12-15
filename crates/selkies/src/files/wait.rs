@@ -55,7 +55,7 @@ pub struct WaitParams {
     pub since: Option<u64>,
 }
 
-/// Parse a `x,y,w,h` rectangle, refusing zero-sized or unparseable regions.
+/// Parse a `x,y,w,h` rectangle, refusing zero-sized or unparsable regions.
 fn region_rect(text: &str) -> Option<(u32, u32, u32, u32)> {
     let parts: Vec<u32> = text
         .split(',')

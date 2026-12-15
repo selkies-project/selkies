@@ -41,7 +41,11 @@ use rayon::prelude::*;
 /// capture damage already is; elsewhere smithay and its native Wayland libraries do not
 /// build, so the slice of it this module uses is held locally (its sink is cross-platform).
 #[cfg(target_os = "linux")]
-pub use smithay::utils::Rectangle;
+pub use smithay::utils::{Physical, Rectangle as SmithayRectangle};
+
+/// One rectangle in frame pixels, on Linux smithay's physical-pixel rectangle.
+#[cfg(target_os = "linux")]
+pub type Rectangle = SmithayRectangle<i32, Physical>;
 
 #[cfg(not(target_os = "linux"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

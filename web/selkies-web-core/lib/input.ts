@@ -6835,7 +6835,7 @@ export class Input {
                         this.cursorDiv.style.display = 'block';
                         this._drawAndScaleCursor();
                     }
-                });
+                }, (): void => {});
             }
         }
         this.listeners_context.push(addListener(window, 'keydown', this._handleKeyDown, this, true));
