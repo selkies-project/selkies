@@ -40,10 +40,14 @@ client._send_channel = standIn<RTCDataChannel>({
 
 client._handleConnectionStateChange('connected');
 client._handleConnectionStateChange('disconnected');
-check('a disconnect leaves the input channel open', channel.closes === 0 && channel.readyState === 'open', channel);
+check('a disconnect leaves the input channel open',
+    channel.closes === 0 && channel.readyState === 'open' && client.dataChannelOpen(),
+    { ...channel, dataChannelOpen: client.dataChannelOpen() });
 check('a disconnect still unloads the element', loads === 1, { loads });
 client._handleConnectionStateChange('connected');
-check('the input channel is open once the same peer connection heals', channel.readyState === 'open', channel);
+check('the input channel is open once the same peer connection heals',
+    channel.readyState === 'open' && client.dataChannelOpen(),
+    { ...channel, dataChannelOpen: client.dataChannelOpen() });
 
 process.stdout.write(`[webrtc-disconnect] ${passed}/${passed + failed} passed\n`);
 process.exitCode = failed ? 1 : 0;
