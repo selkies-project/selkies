@@ -183,11 +183,12 @@ export type DataChannelMessage =
 	| { type: 'display_config_update'; data: DisplayConfig }
 	| { type: 'print_document'; data: PrintDocument }
 	| { type: 'file_dialog'; data: Record<string, unknown> }
+	| { type: 'media_player'; data: Record<string, unknown> }
 	| { type: 'cc_rate'; data?: { kbps: number } | null };
 
 /** The messages the server sends whose `data` is an object. */
 const DATA_MESSAGES: readonly string[] = ['pipeline', 'stream_info', 'stream_stats', 'latency_measurement', 'server_settings',
-	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'cursor'];
+	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'media_player', 'cursor'];
 /** The messages whose `data` is an object, null, or left out. */
 const OPTIONAL_DATA_MESSAGES: readonly string[] = ['connection', 'system', 'cc_rate', 'ping', 'display_owner', 'page_visibility'];
 /** The clipboard's messages. */
@@ -456,6 +457,7 @@ export class WebRTCClient {
     ondisplayconfig!: ((config: DisplayConfig) => void) | null;
     onprintdocument!: ((doc: PrintDocument) => void) | null;
     onfiledialog!: ((message: Record<string, unknown>) => void) | null;
+    onmediaplayer!: ((message: Record<string, unknown>) => void) | null;
     onccrate!: ((...args: [number]) => void) | null;
     streams!: [kind: string, streams: readonly MediaStream[]][];
 	/**
@@ -593,6 +595,7 @@ export class WebRTCClient {
 		
 		this.onprintdocument = null;
 		this.onfiledialog = null;
+		this.onmediaplayer = null;
 
 		
 		this.onccrate = null;
@@ -1217,6 +1220,10 @@ export class WebRTCClient {
 		} else if (msg.type === 'file_dialog') {
 			if (this.onfiledialog !== null) {
 				this.onfiledialog(msg.data);
+			}
+		} else if (msg.type === 'media_player') {
+			if (this.onmediaplayer !== null) {
+				this.onmediaplayer(msg.data);
 			}
 		} else if (msg.type === 'cc_rate') {
 			if (this.onccrate !== null && msg.data) {
