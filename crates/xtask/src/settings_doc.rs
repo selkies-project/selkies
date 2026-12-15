@@ -195,6 +195,7 @@ const SECTIONS: &[Section] = &[
             "mac_option_as_alt",
             "media_player",
             "media_artwork",
+            "media_keys",
             "atspi_caret",
         ],
     },

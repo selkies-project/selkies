@@ -9,7 +9,8 @@
  *
  * The server tells a controller's page of the current player on the
  * `media_player` message, the same over both transports. It is read here once
- * and handed on to the dashboards as a `mediaPlayer` window message, whose `player` is a
+ * and handed on twice: to the client's media keys (lib/media-keys.ts), and to
+ * the dashboards as a `mediaPlayer` window message, whose `player` is a
  * `PlayerState`, or null without one, and whose `players` are those there are to
  * pick from, which there may be without a current one: the server goes to none
  * on its own that does not play. What a dashboard does to the player
@@ -144,10 +145,12 @@ export interface MediaPlayer extends Omit<SettingToggle, 'on'> {
  * @param io.send Sends one input message to the server.
  * @param io.readStored Reads a stored setting.
  * @param io.store Persists a pick.
+ * @param io.changed Takes each change of the player, null for none.
  * @returns The player.
  */
 export function createMediaPlayer(io: StoredPicks & {
   send: (message: string) => void;
+  changed: (player: PlayerState | null) => void;
 }): MediaPlayer {
   /** The player as the server told it, its picture with it whatever the setting. */
   let told: PlayerState | null = null;
@@ -162,6 +165,7 @@ export function createMediaPlayer(io: StoredPicks & {
   /** Hands the player on. */
   function show(): void {
     const player = told && { ...told, artwork: setting.on() ? told.artwork : '' };
+    io.changed(player);
     window.postMessage({ type: 'mediaPlayer', player, players }, window.location.origin);
   }
   /** Has the server read the picture, where this page is to show it. */

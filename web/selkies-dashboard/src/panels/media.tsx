@@ -7,11 +7,11 @@
 /**
  * The media player panel: the session's current media player
  * (`state/media-player.ts`), with its track and artwork, its position, its
- * controls, its own volume, the choice of player, and the switch that has its
- * artwork fetched. A control the player
+ * controls, its own volume, the choice of player, and the switches that hand it
+ * the client's media keys and have its artwork fetched. A control the player
  * does not take is disabled where every player has one, and left out where only
  * some do (shuffle, repeat, volume). Without a current player, the choice and
- * the switch are all there is: none runs, or none plays, and the server goes
+ * the switches are all there is: none runs, or none plays, and the server goes
  * to no such player on its own.
  * @module
  */
@@ -24,7 +24,7 @@ import { useSettings } from "@/state/settings-context";
 import { t } from "@/i18n";
 import { trackPosition, type PlayerState, type Repeat } from "../../../selkies-web-core/lib/media-player.ts";
 
-/** The picture of a track without its own. */
+/** The picture of a track without its own, which the media keys show as well. */
 const LOGO_URL = "media-artwork.png";
 /** How often a playing track's position is drawn anew. */
 const TICK_MS = 500;
@@ -165,6 +165,16 @@ function PlayerPicker({ player }: { player: PlayerState | null }) {
   );
 }
 
+/** The switch that hands the player the client's media keys, where the server leaves it to the user. */
+function MediaKeys() {
+  const s = useSettings();
+  if (!s.show.mediaKeys) return null;
+  return (
+    <SwitchRow id="mediaKeysToggle" label={t("sections.media.keysLabel")} title={t("sections.media.keysTitle")}
+      checked={s.mediaKeys} onToggle={s.toggleMediaKeys} />
+  );
+}
+
 /** The switch that has the server read the track's picture for this page, where it is left to the user. */
 function FetchArtwork() {
   const s = useSettings();
@@ -183,6 +193,7 @@ export function MediaPlayer() {
       <div className="media-player flex w-full flex-col gap-3 p-2">
         <p id="mediaNothing" className="text-center text-sm text-muted-foreground">{t("sections.media.nothing")}</p>
         <PlayerPicker player={null} />
+        <MediaKeys />
         <FetchArtwork />
       </div>
     );
@@ -217,6 +228,7 @@ export function MediaPlayer() {
       </div>
       {player.volume !== null && <Volume volume={player.volume} />}
       <PlayerPicker player={player} />
+      <MediaKeys />
       <FetchArtwork />
     </div>
   );

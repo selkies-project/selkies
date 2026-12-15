@@ -4,8 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The session's media players: what the dashboards' media controls show and
-//! drive (`media_player`).
+//! The session's media players: what the dashboards' media controls show and drive, and what a
+//! page that takes the client machine's media keys (`media_keys`) stands in for (`media_player`).
 //!
 //! Players are read off MPRIS, the interface desktop players (Spotify, VLC, the browsers) put on
 //! the session bus: every `org.mpris.MediaPlayer2.*` name is followed. One that takes no control,
@@ -23,7 +23,7 @@
 //! without sound, as a page's silent animation makes a browser claim to play. Whether a player is
 //! heard is the sound server's to say ([`Stream`]): it has a stream that is not suspended. Where the
 //! sound server cannot be asked, one that plays counts as heard. With no player to go to there is
-//! no current one, though a page may still pick one.
+//! no current one, and a page stands in for nothing, though it may still pick one.
 //!
 //! The controller pages of the primary display are told of each change as a `media_player`
 //! announcement, the same over both transports, and a page that joins is told the latest

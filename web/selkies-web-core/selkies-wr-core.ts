@@ -69,7 +69,7 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaArtwork`, `mediaControl` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), `pagePing`, answered with
  * `pagePong` (lib/page-ping.ts), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
@@ -103,6 +103,7 @@ import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
+import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
@@ -896,11 +897,19 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		store: setBoolParam,
 	});
 
-	/** The session's media player, for the dashboards (lib/media-player.ts). */
+	/** The client's media keys, held for the session's player (`lib/media-keys.ts`). */
+	const mediaKeys = createMediaKeys({
+		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
+		readStored: (key: string): string | null => getStringParam(key, null),
+		store: setBoolParam,
+	});
+
+	/** The session's media player, for the dashboards and the media keys (lib/media-player.ts). */
 	const mediaPlayer = createMediaPlayer({
 		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
 		readStored: (key: string): string | null => getStringParam(key, null),
 		store: setBoolParam,
+		changed: mediaKeys.follow,
 	});
 
 	/**
@@ -2098,7 +2107,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			return;
 		}
 		let message = event.data;
-		if (inputToggles.pick(message.type, message.value) || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
+		if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
+			|| mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
 		switch(message.type) {
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
@@ -2565,6 +2575,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		// Never persisted: only a dashboard pick persists a toggle.
 		inputToggles.push(settings);
+		mediaKeys.push(settings);
 		mediaPlayer.push(settings);
 		if (settings.rate_control_mode !== undefined) {
 			rateControlMode = String(settings.rate_control_mode);
@@ -3944,6 +3955,7 @@ perms = parsed;
 					enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
 				}
 				inputToggles.resolve(obj.settings);
+				mediaKeys.resolve(obj.settings);
 				mediaPlayer.resolve(obj.settings);
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {

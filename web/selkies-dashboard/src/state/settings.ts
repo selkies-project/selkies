@@ -45,7 +45,7 @@ import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettin
     USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC, VIDEO_STREAMING_MODE_SPEC,
     USE_PAINT_OVER_QUALITY_SPEC, VIDEO_LOSSLESS_STILL_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
     tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
-    MEDIA_ARTWORK_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
+    MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
     KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
 import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
@@ -433,6 +433,7 @@ export function useStreamSettings() {
     const [macCtrlClickAsRightClick, setMacCtrlClickAsRightClick] = useConditionalSetting(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [keyboardKeysOnly, setKeyboardKeysOnly] = useConditionalSetting(KEYBOARD_KEYS_ONLY_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [mediaArtwork, setMediaArtwork] = useConditionalSetting(MEDIA_ARTWORK_SPEC, serverSettings, conditionalCtx, resolveBoolean);
+    const [mediaKeys, setMediaKeys] = useConditionalSetting(MEDIA_KEYS_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [macOptionAsAlt, setMacOptionAsAlt] = useConditionalSetting(MAC_OPTION_AS_ALT_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     /**
      * The cursor mode the core reports as actually in effect (multi-monitor
@@ -808,6 +809,7 @@ export function useStreamSettings() {
         keyboardKeysOnly: renderable.keyboardKeysOnly,
         macOptionAsAlt: renderable.macOptionAsAlt,
         mediaArtwork: renderable.mediaArtwork,
+        mediaKeys: renderable.mediaKeys,
         resolutionControls: !serverSettings?.manual_resolution?.locked && (isSecondaryDisplay || serverSettings?.enable_resize?.value !== false),
         videoPanel: renderable.videoSettings,
         audioPanel: renderable.audioSettings,
@@ -874,6 +876,7 @@ export function useStreamSettings() {
         macCtrlClickAsRightClick, toggleMacCtrlClickAsRightClick: () => writeConditional(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, !macCtrlClickAsRightClick, setMacCtrlClickAsRightClick, { persist: false }),
         keyboardKeysOnly, toggleKeyboardKeysOnly: () => writeConditional(KEYBOARD_KEYS_ONLY_SPEC, !keyboardKeysOnly, setKeyboardKeysOnly, { persist: false }),
         mediaArtwork, toggleMediaArtwork: () => writeConditional(MEDIA_ARTWORK_SPEC, !mediaArtwork, setMediaArtwork, { persist: false }),
+        mediaKeys, toggleMediaKeys: () => writeConditional(MEDIA_KEYS_SPEC, !mediaKeys, setMediaKeys, { persist: false }),
         macOptionAsAlt, toggleMacOptionAsAlt: () => writeConditional(MAC_OPTION_AS_ALT_SPEC, !macOptionAsAlt, setMacOptionAsAlt, { persist: false }),
         hidpiEnabled, toggleHidpi,
         hidpiDisabledReason: serverSettings?.enable_resize?.value === false ? 'sections.screen.hidpiDisabledNoResizeTitle'

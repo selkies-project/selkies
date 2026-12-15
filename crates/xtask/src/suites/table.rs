@@ -106,6 +106,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/mac_ctrl_click_audit.ts", "unit", 120),
     suite("tools/diagnostics_audit.ts", "unit", 120),
     suite("tools/mac_option_as_alt_audit.ts", "unit", 120),
+    suite("tools/media_keys_audit.ts", "unit", 120),
     suite("tools/gamepad_poll_audit.ts", "unit", 120),
     suite("tools/gamepad_slots_audit.ts", "unit", 120),
     suite("tools/gamepad_motion_audit.ts", "unit", 120),

@@ -107,6 +107,9 @@ All messages sent to the client must be JavaScript objects with a `type` propert
 *   **`setMacOptionAsAlt`**
     *   **Payload:** `{ type: 'setMacOptionAsAlt', value: <boolean> }`
     *   **Description:** Whether a macOS Option key is sent as `Alt_L`/`Alt_R` so Option chords reach the session as Alt shortcuts instead of level-3 composition. Persisted as the user's `mac_option_as_alt` choice.
+*   **`setMediaKeys`**
+    *   **Payload:** `{ type: 'setMediaKeys', value: <boolean> }`
+    *   **Description:** Whether the page holds the client's media keys for the session's current media player, through the browser's Media Session. Persisted as the user's `media_keys` choice.
 *   **`setMediaArtwork`**
     *   **Payload:** `{ type: 'setMediaArtwork', value: <boolean> }`
     *   **Description:** Whether the page shows the artwork of what plays, which the server reads once the page asks for it. Persisted as the user's `media_artwork` choice.
