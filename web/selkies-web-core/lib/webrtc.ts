@@ -407,7 +407,9 @@ function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: st
  * page's connection, true while it is poor, `onpagevisibility` the
  * server's ask for this page's visibility (`page_visibility`), and `onstill`
  * each of the still screen's updates (lib/still-overlay.ts), which the page
- * asks for with `_still,1` as the channel opens where it is set.
+ * asks for with `_still,1` as the channel opens where it is set, and
+ * `onsentecho` the number of each `_sent,<n>` the server echoed
+ * (lib/page-ping.ts).
  */
 export class WebRTCClient {
     signaling!: WebRTCSignaling;
@@ -447,6 +449,7 @@ export class WebRTCClient {
     input!: Input | null;
     clipboardcontent!: string[];
     onserversettings!: ((payload: SettingsPayload) => void) | null;
+    onsentecho!: ((key: number) => void) | null;
     ondisplaysettings!: ((payload: DisplaySettingsPayload) => void) | null;
     ondisplayowner!: (() => void) | null;
     onpagevisibility!: (() => void) | null;
@@ -573,6 +576,7 @@ export class WebRTCClient {
 
 		
 		this.onserversettings = null;
+		this.onsentecho = null;
 
 		
 		this.ondisplaysettings = null;
@@ -1067,6 +1071,10 @@ export class WebRTCClient {
 		}
 		if (event.data === '_gz,1') {
 			this._gzTx = true;
+			return;
+		}
+		if (event.data.startsWith('_sent,')) {
+			if (this.onsentecho !== null) this.onsentecho(Number(event.data.slice(6)));
 			return;
 		}
 		const msg = this._parseDataChannelMessage(event.data);

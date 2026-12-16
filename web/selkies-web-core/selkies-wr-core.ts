@@ -70,7 +70,8 @@
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
  * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
- * `setColorScheme` (lib/color-scheme.ts, which takes it itself), plus the `requestFileUpload` DOM
+ * `setColorScheme` (lib/color-scheme.ts, which takes it itself), `pagePing`, answered with
+ * `pagePong` (lib/page-ping.ts), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
  * `pipelineStatusUpdate`, `effectiveCursorState`, `scalingDpiFollowed`,
  * `screenScalingChanged` (lib/screen-scaling.ts),
@@ -106,6 +107,7 @@ import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit,
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
+import { createPagePings } from './lib/page-ping.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
@@ -452,6 +454,19 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	var videoConnected = "";
 	var statWatchEnabled = false;
 	var webrtc: WebRTCClient | null = null;
+	const pagePings = createPagePings();
+	/**
+	 * Sends a page's ping on the input channel. A connection that `failed` does
+	 * not come back, though its channel can still read open; one that is
+	 * `disconnected` can, and its channel then carries the ping.
+	 * @param key The ping's number.
+	 * @returns Whether there was a connection to send it on.
+	 */
+	const sendPagePing = (key: number): boolean => {
+		if (!webrtc?.dataChannelOpen() || videoConnected === 'failed') return false;
+		webrtc.sendDataChannelMessage(`_sent,${key}`);
+		return true;
+	};
 	/** The cumulative counters of the last stats tick, null until one ran with the stats open. */
 	let statsBaseline: ({ pc: RTCPeerConnection; counts: Record<string, number>; opened: Record<string, number> } & Record<'at' | 'bytes' | 'framesDecoded' | 'totalDecodeTime' | 'jitterBufferDelay' | 'jitterBufferEmittedCount' | 'audioJitterBufferDelay' | 'audioJitterBufferEmittedCount' | 'micBytes' | 'webcamBytes', number>) | null = null;
 	/** `MediaCapabilities` on the stream's configuration, asked once per configuration. */
@@ -2069,7 +2084,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * manual resolution, which the server would refuse.
 	 * @param event
 	 */
-	function handleMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'>): void {
+	function handleMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'> & Partial<Pick<MessageEvent, 'source'>>): void {
 		if (event.origin !== window.location.origin) {
 			console.warn("Received message from unexpected origin");
 			return;
@@ -2079,6 +2094,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		switch(message.type) {
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
+				break;
+			case "pagePing":
+				pagePings.ask(message.id, event.source, sendPagePing);
 				break;
 			case "setScaleLocally":
 				if (isSharedMode) { break; }
@@ -3296,7 +3314,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc = new WebRTCClient(signaling, videoElement, 1);
 			// WebKit's Linux ports ask for no still tiles over WebRTC: a refresh's draws there hold a change's clear back.
 			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
-			webrtc.ondatachannelclose = (): void => stillOverlay.reset();
+			webrtc.ondatachannelclose = (): void => {
+				stillOverlay.reset();
+				pagePings.closed();
+			};
+			webrtc.onsentecho = (key: number): void => pagePings.answered(key);
 			pageVisibilityWanted = false;
 			activeWebrtcClient = webrtc;
 			/** Strict viewers send nothing until collaboration is granted. */
@@ -3396,6 +3418,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					isVideoPipelineActive = true;
 					isAudioPipelineActive = true;
 					videoElement!.muted = false;
+					pagePings.closed();
 					webrtc!.reset();
 				} else {
 					status = 'disconnected';
@@ -3482,6 +3505,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					void applyOutputDevice();
 					armResumeWatchdog();
 				} else if (state === "failed" || state === "disconnected") {
+					if (state === "failed") pagePings.closed();
 					if (input) input.stopRumble();
 					if (state === "failed" && !fatalConnectionHalt && signaling.state === 'connected'
 							&& !window.__selkiesModeSwitching) {
@@ -4091,6 +4115,7 @@ perms = parsed;
 			if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
 			if (metricsLoopId !== null) { clearInterval(metricsLoopId); metricsLoopId = null; }
 			clearResumeWatchdog();
+			pagePings.closed();
 			webrtc = null;
 			activeWebrtcClient = null;
 			input = null;

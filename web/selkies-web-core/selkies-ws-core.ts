@@ -80,7 +80,8 @@
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
  * `gamepadControl`, `requestFullscreen`, `command`, `touchinput:trackpad`,
- * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, and
+ * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, `pagePing`,
+ * answered with `pagePong` (lib/page-ping.ts), and
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), and posts
  * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`,
  * `systemApps`, `stats` (to the parent window), `clientRoleUpdate`,
@@ -185,6 +186,7 @@ import type { PrintDocument } from './lib/webrtc.ts';
 import { isCursorData, isDisplayConfig } from './lib/webrtc.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
+import { createPagePings } from './lib/page-ping.ts';
 import { asError, elementByTag, errorName, fields, isRecord, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 
 installAuthGuard();
@@ -399,6 +401,7 @@ type SocketWorkerMessage =
   | { type: 'message'; data: string | ArrayBuffer; at?: number }
   | { type: 'buffered'; amount: number }
   | { type: 'audioTick' | 'open' | 'error' }
+  | { type: 'pagePong'; key: number }
   | ({ type: 'close' } & SocketClose);
 
 /** A decoded JPEG stripe: a frame or a bitmap, closed once drawn, or an image, which has nothing to close. */
@@ -438,8 +441,23 @@ interface SessionSocket {
   connectWebcam?(port: MessagePort): void;
   /** Starts the worker's frame acknowledgements over. */
   resetVideoAck?(): void;
+  /** Has the worker send a page's ping, numbered on its own counter. */
+  ping?(key: number): void;
 }
 let websocket: SessionSocket | null;
+const pagePings = createPagePings();
+/**
+ * Sends a page's ping on the session socket: through its worker, which numbers
+ * it apart from its own probe, or as it is on a socket read on the page.
+ * @param key The ping's number.
+ * @returns Whether there was a connection to send it on.
+ */
+function sendPagePing(key: number): boolean {
+  if (websocket?.readyState !== WebSocket.OPEN) return false;
+  if (websocket.ping) websocket.ping(key);
+  else websocket.send(`_sent,${key}`);
+  return true;
+}
 let clientMode: string | null = null;
 let clientRole: string | null = null;
 let clientSlot: number | number[] | null | undefined = null;
@@ -5014,6 +5032,7 @@ function onStartVideoWatchdogTimeout(): void {
     console.warn('START_VIDEO watchdog exhausted; forcing websocket reconnect.');
     startVideoWatchdogAttempts = 0;
     try { websocket.close(); } catch (_) {}
+    pagePings.closed();
   }
 }
 
@@ -5716,7 +5735,7 @@ function postSidebarButtonUpdate(): void {
  * bug.
  * @param event
  */
-function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'>): void {
+function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'> & Partial<Pick<MessageEvent, 'source'>>): void {
   if (event.origin !== window.location.origin) {
     console.warn(`Received message from unexpected origin: ${event.origin}. Expected ${window.location.origin}. Ignoring.`);
     return;
@@ -5949,6 +5968,9 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     case 'getStats':
       console.log('Received getStats message.');
       sendStatsMessage();
+      break;
+    case 'pagePing':
+      pagePings.ask(message.id, event.source, sendPagePing);
       break;
     case 'clipboardUpdateFromUI':
       console.log('Received clipboardUpdateFromUI message.');
@@ -7188,13 +7210,16 @@ let statsOn = false;
 // '_sent,<n>' probe the server echoes: by the echo everything sent before the
 // probe has gone out, and what the count holds beyond the bytes sent since is
 // 'gone', taken off every report until the count falls below it.
+// A page's ping rides the same echo: one counter numbers both, and 'pings'
+// holds the page's number for each ping, so neither is taken for the other.
 let sentBytes = 0, gone = 0;
 let busySince = -1;
 // The bytes of the binary messages the socket has handed over. Every ack says
 // the count as it leaves, off which the server reads what its path still holds
 // of the stream, with nothing more sent either way.
 let receivedBytes = 0;
-let probeSeq = 0, probeMark = -1, probeAt = 0;
+let sentSeq = 0, probeSeq = 0, probeMark = -1, probeAt = 0;
+const pings = new Map();
 function send(data) {
   // An ack leaves with the count, whoever wrote it: the socket is read here.
   // It leaves stamped by this clock too: the page's starts at an origin of
@@ -7223,7 +7248,7 @@ function buffered() {
   else if (busySince < 0) busySince = now;
   else if (ws.readyState === 1 && now - busySince >= ${SENT_PROBE_BUSY_MS}
       && (probeMark < 0 || now - probeAt >= ${SENT_PROBE_RETRY_MS})) {
-    probeSeq += 1;
+    probeSeq = ++sentSeq;
     probeAt = now;
     try { send('_sent,' + probeSeq); probeMark = sentBytes; } catch (err) {}
   }
@@ -7342,6 +7367,7 @@ self.onmessage = (e) => {
     }
     ws.binaryType = 'arraybuffer';
     sentBytes = 0; gone = 0; busySince = -1; probeMark = -1; receivedBytes = 0;
+    pings.clear();
     ws.onopen = () => self.postMessage({ type: 'open' });
     ws.onerror = () => self.postMessage({ type: 'error' });
     ws.onclose = (ev) => {
@@ -7374,7 +7400,13 @@ self.onmessage = (e) => {
           return;
         }
       }
-      if (typeof d === 'string' && d.startsWith('_sent,')) { probeAnswered(d); return; }
+      if (typeof d === 'string' && d.startsWith('_sent,')) {
+        const n = Number(d.slice(6));
+        if (!pings.has(n)) { probeAnswered(d); return; }
+        self.postMessage({ type: 'pagePong', key: pings.get(n) });
+        pings.delete(n);
+        return;
+      }
       if (d instanceof ArrayBuffer) {
         // Padding (0x07) is dropped here rather than handed to the page.
         if (d.byteLength >= 1 && new Uint8Array(d, 0, 1)[0] === 0x07) return;
@@ -7386,6 +7418,12 @@ self.onmessage = (e) => {
   if (!ws) return;
   if (m.type === 'send') {
     try { send(m.data); } catch (err) { /* a closing socket reports through onclose */ }
+    reportBuffered();
+    return;
+  }
+  if (m.type === 'pagePing') {
+    pings.set(++sentSeq, m.key);
+    try { send('_sent,' + sentSeq); } catch (err) { /* a closing socket reports through onclose */ }
     reportBuffered();
     return;
   }
@@ -7446,6 +7484,7 @@ class WorkerWebSocket {
         return;
       }
       if (m.type === 'buffered') { this._buffered = m.amount; return; }
+      if (m.type === 'pagePong') { pagePings.answered(m.key); return; }
       if (m.type === 'audioTick') {
         if (audioContext && audioContext.state !== 'running') {
           audioContext.resume().catch((): void => {});
@@ -7602,6 +7641,12 @@ class WorkerWebSocket {
   resetVideoAck(): void {
     try { this._worker.postMessage({ type: 'videoAckReset' }); } catch (e) { /* closing */ }
   }
+
+  /**
+   * Sends a page's ping; its echo comes back as `pagePong`.
+   * @param key The ping's number on the page.
+   */
+  ping(key: number): void { this._worker.postMessage({ type: 'pagePing', key }); }
 
   /**
    * Queues one message on the socket. An ArrayBuffer is transferred rather
@@ -8891,6 +8936,7 @@ class WorkerWebSocket {
         if (websocket) {
             websocket.onclose = (): void => {};
             websocket.close();
+            pagePings.closed();
         }
         if (statusDisplayElement) {
             statusDisplayElement.textContent = `Connection Terminated: ${reason}`;
@@ -9156,6 +9202,7 @@ class WorkerWebSocket {
                   if (websocket) {
                       websocket.onclose = (): void => {};
                       websocket.close();
+                      pagePings.closed();
                   }
                   stopReconnecting();
                   return;
@@ -9623,6 +9670,11 @@ class WorkerWebSocket {
       if (typeof CompressionStream !== 'undefined') wsGzTx = true;
       return;
     }
+    // Only a socket read on the page brings one here: the worker keeps its own.
+    if (d.startsWith('_sent,')) {
+      pagePings.answered(Number(d.slice(6)));
+      return;
+    }
     if (__wsGzPending > 0) {
       __wsCtrlChain = __wsCtrlChain.then((): void => __rawWsMessage({ data: d }));
     } else {
@@ -9665,6 +9717,7 @@ class WorkerWebSocket {
     console.log('[websockets] Connection closed', event);
     pageVisibilityWanted = false;
     stillOverlay.reset();
+    pagePings.closed();
     streamStats.disconnected();
     // No renewal will come; a rumble playing stops now rather than at its lease.
     if (window.webrtcInput && typeof window.webrtcInput.stopRumble === 'function') window.webrtcInput.stopRumble();
@@ -10901,6 +10954,7 @@ function cleanup(): void {
     websocket.onclose = null;
     if (websocket.readyState === WebSocket.OPEN || websocket.readyState === WebSocket.CONNECTING) websocket.close();
     websocket = null;
+    pagePings.closed();
     window.selkiesTransport = null;
     videoDivertOn = false;
   }
@@ -11100,6 +11154,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
     if (websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.onclose = null;
         websocket.close();
+        pagePings.closed();
     }
     if (metricsIntervalId) {
       clearInterval(metricsIntervalId);
