@@ -7063,10 +7063,13 @@ export class Input {
             go();
             return;
         }
+        // Older engines return nothing, or throw, where newer ones reject.
+        const lock = (raw: boolean): Promise<void> | undefined =>
+            raw ? el.requestPointerLock({ unadjustedMovement: true }) : el.requestPointerLock();
         const ask = (raw: boolean): void => {
             let request: Promise<void> | undefined;
             try {
-                request = raw ? el.requestPointerLock({ unadjustedMovement: true }) : el.requestPointerLock();
+                request = lock(raw);
             } catch (e) {
                 go();
                 return;
