@@ -925,6 +925,11 @@ pub enum ThreadCommand {
     GetKeyboardState {
         reply: std::sync::mpsc::Sender<(Vec<u32>, u32)>,
     },
+    /// Ack once the events of every previously queued command went out on the clients'
+    /// sockets, for a caller that next reaches a client by another path (KWin's fake input).
+    SyncSeat {
+        reply: std::sync::mpsc::Sender<()>,
+    },
     /// Reply with the smithay keyboard's keymap as an XKB_KEYMAP_FORMAT_TEXT_V1 string so a
     /// consumer (selkies) can build its reverse keysym map from the IDENTICAL keymap.
     GetXkbKeymap {
@@ -8200,6 +8205,10 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     .unwrap_or_default();
                 let _ = reply.send((pressed, mods));
             }
+            ThreadCommand::SyncSeat { reply } => {
+                let _ = state.dh.flush_clients();
+                let _ = reply.send(());
+            }
             ThreadCommand::Barrier { reply } => {
                 // The shutdown path fences on this after its StopCaptures:
                 // joining the reaped threads before acknowledging means
@@ -9664,6 +9673,17 @@ impl Compositor {
             .unwrap_or(false))
     }
 
+    /// Wait until the events of the input injected before this went out on the clients'
+    /// sockets, at most 2 s.
+    pub fn sync_seat(&self) -> Result<(), Error> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<()>();
+        self.send(ThreadCommand::SyncSeat { reply: reply_tx })
+            .map_err(|e| Error::Compositor(format!("Failed to sync the seat: {e}")))?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|e| Error::Compositor(format!("Seat sync not answered: {e}")))
+    }
+
     /// Debug/verification readback of the seat keyboard: `(pressed_keycodes, modifier_mask)`
     /// with mask bits 1 ctrl, 2 shift, 4 alt, 8 logo, 16 caps, 32 num, 64 altgr, 128 level5.
     pub fn get_keyboard_state(&self) -> Result<(Vec<u32>, u32), Error> {
@@ -10765,10 +10785,18 @@ impl ScreenCapture {
     /// Tap `keysyms` in order through the app compositor's `org_kde_kwin_fake_input`
     /// (`keyboard_keysym`), the device KWin's relative motion rides: KWin presses each on
     /// its own keymap's key, with the modifiers its level needs, or on a temporary keymap.
-    /// Blocking. [`Error::Unavailable`] when no device at that version serves the app
-    /// compositor set by [`Self::set_app_wayland_display`].
+    /// A `Caps_Lock` among them is tapped as the Caps Lock key, which toggles KWin's lock for
+    /// the keysyms behind it. Where a device takes them, the seat's keys injected before go
+    /// out to KWin first ([`Self::sync_seat`]), so they stay ahead of these; where none does,
+    /// nothing waits on the seat. Blocking. [`Error::Unavailable`]
+    /// when no device at that version serves the app compositor set by
+    /// [`Self::set_app_wayland_display`].
     pub fn type_keysyms_fake_input(&self, keysyms: &[u32]) -> Result<(), Error> {
-        match crate::wayland::ficlient::type_keysyms(keysyms) {
+        // Unanswered, the compositor thread is gone and the keys behind go nowhere either.
+        let synced = || {
+            let _ = self.sync_seat();
+        };
+        match crate::wayland::ficlient::type_keysyms(keysyms, synced) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::Unavailable(
                 "app compositor offers no org_kde_kwin_fake_input keyboard_keysym".into(),
@@ -11064,6 +11092,12 @@ impl ScreenCapture {
     /// Seat keyboard readback: `(pressed_keycodes, modifier_mask)`; empty when no backend runs.
     pub fn get_keyboard_state(&self) -> Result<(Vec<u32>, u32), Error> {
         running_compositor().map_or(Ok((Vec::new(), 0)), |be| be.get_keyboard_state())
+    }
+
+    /// Wait until the events of the input injected before this went out to the compositor's
+    /// clients, so what reaches one by another path (KWin's fake input) lands behind them.
+    pub fn sync_seat(&self) -> Result<(), Error> {
+        running_compositor().map_or(Ok(()), |be| be.sync_seat())
     }
 
     /// The capture geometry actually live on the given display `(width, height, scale)`;

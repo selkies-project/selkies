@@ -27,9 +27,12 @@
 //! KWin has no `zwp_virtual_keyboard_manager_v1` either, so text the seat's
 //! keymap cannot spell has no key path into it but this device's
 //! `keyboard_keysym` (version 6): KWin presses the keysym's key in its own
-//! keymap with the modifiers its level needs, or on a key of a temporary keymap
-//! for a keysym that keymap lacks, so every toolkit sees a real key
-//! ([`type_keysyms`]). An older KWin leaves the caller its next rung.
+//! keymap with the modifiers its level needs, so every toolkit sees a real key
+//! ([`type_keysyms`]). A keysym that keymap lacks goes out on a key of a
+//! temporary keymap KWin puts back right after the press, which only a toolkit
+//! reading each key against the keymap it came with sees (Qt; not Chromium,
+//! nor Xwayland's X clients). A `Caps_Lock` the caller asks for is tapped as
+//! the Caps Lock key itself. An older KWin leaves the caller its next rung.
 //!
 //! KWin restricts the global to trusted clients unless
 //! `KWIN_WAYLAND_NO_PERMISSION_CHECKS` is set in its environment; a session that
@@ -59,6 +62,9 @@ const KEYSYM_VERSION: u32 = 6;
 /// `wl_keyboard`'s key states, which `keyboard_keysym` takes.
 const RELEASED: u32 = 0;
 const PRESSED: u32 = 1;
+/// The keysym a caller asks the Caps Lock key with, and that key's evdev code.
+const CAPS_LOCK_KEYSYM: u32 = 0xFFE5;
+const KEY_CAPSLOCK: u32 = 58;
 /// A connection that failed (socket not there yet, KWin restarting) is tried again
 /// on a relative move this long after the last attempt.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -150,14 +156,29 @@ impl Device {
             .map_err(|e| format!("dispatch: {e}"))
     }
 
+    /// Wait for the compositor to have handled everything sent to it before,
+    /// on this connection and, as it serves each client in turn, what reached
+    /// its other connections before this one: the seat's keys among them.
+    fn sync(&mut self) -> Result<(), String> {
+        bounded_roundtrip(&self.conn, &mut self.queue, &mut self.state)
+    }
+
     /// Press and release each keysym in order, then wait for the compositor to
-    /// have handled them, so keys the seat injects next land after them.
+    /// have handled them, so keys the seat injects next land after them. A
+    /// `Caps_Lock` is tapped as the Caps Lock key itself (`keyboard_key`):
+    /// `keyboard_keysym` puts KWin's modifier state back after each key, a
+    /// lock it toggled included.
     fn keysyms(&mut self, keysyms: &[u32]) -> Result<(), String> {
         for &keysym in keysyms {
-            self.device.keyboard_keysym(keysym, PRESSED);
-            self.device.keyboard_keysym(keysym, RELEASED);
+            if keysym == CAPS_LOCK_KEYSYM {
+                self.device.keyboard_key(KEY_CAPSLOCK, PRESSED);
+                self.device.keyboard_key(KEY_CAPSLOCK, RELEASED);
+            } else {
+                self.device.keyboard_keysym(keysym, PRESSED);
+                self.device.keyboard_keysym(keysym, RELEASED);
+            }
         }
-        bounded_roundtrip(&self.conn, &mut self.queue, &mut self.state)
+        self.sync()
     }
 
     /// One delta as a non-blocking write, after a [`Self::drain`].
@@ -296,8 +317,9 @@ pub fn pointer_motion_rel(dx: f64, dy: f64) -> bool {
 /// device serves them — nothing armed, a compositor without the global or
 /// older than `keyboard_keysym`, or KWin not reachable right now — and nothing
 /// was typed, so the caller takes its next rung; `Err` when the device failed
-/// once the keysyms were sent, some of which KWin may have typed.
-pub fn type_keysyms(keysyms: &[u32]) -> Result<bool, String> {
+/// once the keysyms were sent, some of which KWin may have typed. `first` runs
+/// once a device is there to type them, before anything is sent on it.
+pub fn type_keysyms(keysyms: &[u32], first: impl FnOnce()) -> Result<bool, String> {
     let (mut device, generation) = {
         let mut s = lock_slot();
         let Some(device) = s.device.take_if(|d| d.device.version() >= KEYSYM_VERSION) else {
@@ -309,8 +331,9 @@ pub fn type_keysyms(keysyms: &[u32]) -> Result<bool, String> {
         s.lent = true;
         (device, s.generation)
     };
+    first();
     let typed = device
-        .drain()
+        .sync()
         .map_err(|e| (false, e))
         .and_then(|()| device.keysyms(keysyms).map_err(|e| (true, e)));
     let mut s = lock_slot();
