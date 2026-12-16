@@ -384,6 +384,16 @@ export function takeMultiopus(offer: string, answer: string): string {
 }
 
 /**
+ * Sends a message on a data channel, whose overloads each take one of the
+ * message's types but not their union.
+ * @param channel The open channel.
+ * @param message The message.
+ */
+function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: string | ArrayBuffer): void {
+	channel.send(message);
+}
+
+/**
  * WebRTC client: one peer connection plus its data channel.
  *
  * Callbacks are assigned as properties: `onstatus`, `ondebug`, and `onerror`
@@ -1321,8 +1331,7 @@ export class WebRTCClient {
 			return;
 		}
 		if (!this._gzTx) {
-			if (typeof message === 'string') this._send_channel.send(message);
-			else this._send_channel.send(message);
+			sendOn(this._send_channel, message);
 			return;
 		}
 		if (typeof message === 'string' && message.length >= 512) {
@@ -1336,8 +1345,7 @@ export class WebRTCClient {
 		} else {
 			this._sendQueue = this._sendQueue.then((): void => {
 				if (this._send_channel && this._send_channel.readyState === 'open') {
-					if (typeof message === 'string') this._send_channel.send(message);
-					else this._send_channel.send(message);
+					sendOn(this._send_channel, message);
 				}
 			}).catch((): void => {});
 		}
