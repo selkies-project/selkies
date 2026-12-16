@@ -44,6 +44,9 @@ pub trait WaylandSeat: Send + Sync {
     /// Tap keysyms through `display`'s virtual keyboard; `Error::Unavailable` when the
     /// compositor lacks the protocol.
     fn type_keysyms_wayland(&self, display: String, keysyms: Vec<u32>) -> Result<(), Error>;
+    /// Tap keysyms through the app compositor's `org_kde_kwin_fake_input`; `Error::Unavailable`
+    /// when none at `keyboard_keysym`'s version serves it.
+    fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error>;
     /// Warp the pointer; the move's number, None without a running compositor.
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error>;
     /// Move the pointer by a delta; the move's number, None without a running compositor.
@@ -102,6 +105,10 @@ impl WaylandSeat for ScreenCapture {
 
     fn type_keysyms_wayland(&self, display: String, keysyms: Vec<u32>) -> Result<(), Error> {
         ScreenCapture::type_keysyms_wayland(self, &display, &keysyms)
+    }
+
+    fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error> {
+        ScreenCapture::type_keysyms_fake_input(self, &keysyms)
     }
 
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error> {

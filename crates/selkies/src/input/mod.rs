@@ -6,7 +6,7 @@
 
 //! Server-side keyboard, mouse, touch, and IME injection with the input authority both
 //! transports enforce, and the fallback ladders for X11 (XTEST) and Wayland (the compositor's
-//! seat, the virtual keyboard, a clipboard paste).
+//! seat, the virtual keyboard, KWin's fake input, a clipboard paste).
 //!
 //! Both transports feed every input-channel text message into one [`Dispatcher`], so input
 //! authority ([`authority`]) and fallback behavior stay identical across modes. Injection
@@ -14,8 +14,10 @@
 //! cooldowns that re-probe the top rung rather than latching into a fallback:
 //!
 //! - Wayland keyboard: the compositor seat keymap ([`wayland_keymap::WaylandKeymapOwner`]),
-//!   then the in-process `zwp_virtual_keyboard` client pixelflux runs, then a data-control
-//!   clipboard paste. The Wayland path is subprocess-free by design; never reintroduce wtype,
+//!   then the in-process `zwp_virtual_keyboard` client pixelflux runs, then the keysyms of
+//!   KWin's `org_kde_kwin_fake_input` (version 6), which KWin presses on its own keymap's keys
+//!   or a temporary one's, then a data-control clipboard paste, which only a toolkit honoring
+//!   the paste chord takes. The Wayland path is subprocess-free by design; never reintroduce wtype,
 //!   wl-copy, or similar forks where the in-process pixelflux harness exists.
 //! - X11 keyboard: in-process XTEST ([`x11_keyboard::XTestKeyboard`], with a dynamic
 //!   spare-keycode overlay for unmapped keysyms and an XKB group lock for keysyms a later

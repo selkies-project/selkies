@@ -643,6 +643,8 @@ pub(crate) mod testing {
         pub moves: Mutex<Vec<(&'static str, f64, f64)>>,
         pub buttons: Mutex<Vec<(u32, u32)>>,
         pub typer_unavailable: Mutex<bool>,
+        /// What KWin's fake input typed; `None` for a compositor without it.
+        pub fake_input: Mutex<Option<Vec<Vec<u32>>>>,
         pub location: Mutex<Option<(f64, f64, f64, u64)>>,
     }
 
@@ -772,6 +774,16 @@ pub(crate) mod testing {
             }
             self.typed.lock().unwrap().push(keysyms);
             Ok(())
+        }
+
+        fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error> {
+            match self.fake_input.lock().unwrap().as_mut() {
+                Some(typed) => {
+                    typed.push(keysyms);
+                    Ok(())
+                }
+                None => Err(Error::Unavailable("no org_kde_kwin_fake_input".into())),
+            }
         }
 
         fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error> {

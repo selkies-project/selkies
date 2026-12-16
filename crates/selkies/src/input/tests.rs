@@ -1381,6 +1381,9 @@ impl WaylandSeat for Compositor {
     fn type_keysyms_wayland(&self, _display: String, _keysyms: Vec<u32>) -> Result<(), Error> {
         Ok(())
     }
+    fn type_keysyms_fake_input(&self, _keysyms: Vec<u32>) -> Result<(), Error> {
+        Err(Error::Unavailable("no org_kde_kwin_fake_input".into()))
+    }
     fn inject_pen(&self, _sample: pixelflux::PenSample) -> Result<(), Error> {
         Ok(())
     }
@@ -2268,6 +2271,61 @@ async fn nested_compositor_routes_text_to_the_virtual_keyboard() {
     assert!(
         h.state.lock().wl_typer_retry_at.is_some(),
         "a compositor without the protocol is re-probed on a cooldown"
+    );
+    h.disconnect().await;
+}
+
+/// Without the virtual keyboard, text the seat cannot place rides KWin's fake-input keysyms
+/// where the compositor offers them, and the clipboard paste only where it does not.
+#[tokio::test]
+async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
+    struct PasteSink(Arc<std::sync::Mutex<Vec<String>>>);
+    #[async_trait::async_trait]
+    impl super::ClipboardSink for PasteSink {
+        async fn handle(&self, _conn: ConnId, _msg: &str) {}
+        async fn paste_hold(&self, _keysym: u32) {}
+        async fn paste_text(&self, text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> bool {
+            self.0.lock().unwrap().push(text.to_string());
+            true
+        }
+        fn notify_app_compositor(&self) {}
+    }
+
+    let ch = keymap_text("ch");
+    assert!(!ch.is_empty(), "the xkb data files are in the sandbox");
+    let seat = Arc::new(FakeSeat::new(&ch));
+    *seat.typer_unavailable.lock().unwrap() = true;
+    *seat.fake_input.lock().unwrap() = Some(Vec::new());
+    let (h, _) = wayland(seat.clone(), true);
+    let pasted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.set_clipboard(Arc::new(PasteSink(pasted.clone())));
+    h.start_tasks();
+    send(&h, &["co,end,äé"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send(&h, &["co,end,ł"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        *seat.fake_input.lock().unwrap(),
+        Some(vec![vec![0xE4, 0xE9], vec![0x0100_0142]]),
+        "keysyms the keymap carries, and a lone one it lacks, each batch in order"
+    );
+    assert!(pasted.lock().unwrap().is_empty(), "and nothing pasted");
+
+    send(&h, &["co,end,äł"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        *pasted.lock().unwrap(),
+        ["äł"],
+        "several keysyms with one the keymap lacks are pasted whole"
+    );
+
+    *seat.fake_input.lock().unwrap() = None;
+    send(&h, &["co,end,ö"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        *pasted.lock().unwrap(),
+        ["äł", "ö"],
+        "a compositor without it gets the paste"
     );
     h.disconnect().await;
 }
