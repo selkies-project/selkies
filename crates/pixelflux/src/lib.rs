@@ -226,6 +226,7 @@ fn get_shm_usage_bytes() -> u64 {
 
 use encoders::overlay::OverlayState;
 use encoders::software::MAX_STRIPE_CAPACITY;
+use encoders::vaapi::DmabufReader;
 use encoders::{Codec, FrameEncoder, FrameSource};
 
 use smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
@@ -1465,6 +1466,10 @@ pub struct WlEncodeControls {
     /// (`FrameEncoder::imports_modifiers`), published by the encode thread; a tiled buffer it
     /// would not is composited.
     scanout_modifiers: AtomicBool,
+    /// The layouts the session's encoder reads as laid out (`FrameEncoder::dmabuf_reader`, as
+    /// its byte), published by the encode thread; a client buffer or host frame of another is
+    /// composited.
+    scanout_reader: AtomicU8,
     reference_reports: Mutex<Vec<encoders::reference::ReferenceReport>>,
     /// Pending per-frame tunables for the encode thread (mutex, not atomics: one struct, set
     /// rarely, read only when the dirty flag says so).
@@ -1486,6 +1491,7 @@ impl WlEncodeControls {
             scanout_refused: AtomicBool::new(false),
             scanout_planes: AtomicU32::new(1),
             scanout_modifiers: AtomicBool::new(false),
+            scanout_reader: AtomicU8::new(DmabufReader::Any as u8),
             reference_reports: Mutex::new(Vec::new()),
             tunables_dirty: AtomicBool::new(false),
             tunables: Mutex::new(None),
@@ -1495,8 +1501,8 @@ impl WlEncodeControls {
     }
 
     /// Publish what a client buffer handed to `encoder` as it stands has to be
-    /// (`scanout_planes`, `scanout_modifiers`). No encoder takes none with a modifier, which
-    /// is the side a capture without a zero-copy session errs on.
+    /// (`scanout_planes`, `scanout_modifiers`, `scanout_reader`). No encoder takes none with a
+    /// modifier, which is the side a capture without a zero-copy session errs on.
     fn publish_scanout(&self, encoder: Option<&FrameEncoder>) {
         let planes = encoder.map_or(1, FrameEncoder::dmabuf_planes);
         self.scanout_planes.store(planes as u32, Ordering::Relaxed);
@@ -1504,6 +1510,13 @@ impl WlEncodeControls {
             encoder.is_some_and(FrameEncoder::imports_modifiers),
             Ordering::Relaxed,
         );
+        let reader = encoder.map_or(DmabufReader::Any, FrameEncoder::dmabuf_reader);
+        self.scanout_reader.store(reader as u8, Ordering::Relaxed);
+    }
+
+    /// The layouts the session's encoder reads as laid out (`scanout_reader`).
+    fn reader(&self) -> DmabufReader {
+        DmabufReader::from_byte(self.scanout_reader.load(Ordering::Relaxed))
     }
 }
 
@@ -2912,14 +2925,16 @@ where
 /// buffer of the capture's size qualifies, and of no more planes than the session's encoder
 /// imports (`planes`: VA-API maps a compressed layout's metadata plane, NVENC one plane), and
 /// laid out linearly where the encoder takes no modifier with it (`modifiers`, false for i965,
-/// whose import reads a client's Y-tiled buffer as rows, a checkerboard). What the driver then
-/// makes of its modifier and pitch only the import says, and a refusal there ends the direct
-/// path for the capture (`WlEncodeControls::scanout_refused`).
+/// whose import reads a client's Y-tiled buffer as rows, a checkerboard), and of a layout the
+/// encoder's driver reads (`reader`: radeonsi misreads DCC). What the driver then makes of its
+/// modifier and pitch only the import says, and a refusal there ends the direct path for the
+/// capture (`WlEncodeControls::scanout_refused`).
 fn scanout_dmabuf<R: smithay::backend::renderer::Renderer + ImportAll>(
     surface: &WaylandSurfaceRenderElement<R>,
     size: (i32, i32),
     planes: usize,
     modifiers: bool,
+    reader: DmabufReader,
 ) -> Result<(Dmabuf, SurfaceBuffer, String), &'static str> {
     let buffer = surface.buffer();
     let dmabuf = get_dmabuf(buffer).map_err(|_| "the window's buffer is in system memory")?;
@@ -2938,6 +2953,9 @@ fn scanout_dmabuf<R: smithay::backend::renderer::Renderer + ImportAll>(
     }
     if !modifiers && !matches!(format.modifier, Modifier::Linear | Modifier::Invalid) {
         return Err("the encoder takes no tiled buffer without its modifier");
+    }
+    if !reader.reads(u64::from(format.modifier)) {
+        return Err("the encoder's driver misreads the buffer's layout");
     }
     let what = format!(
         "{:?} dmabuf (modifier {:#x})",
@@ -3814,7 +3832,7 @@ fn start_capture_on_display(
             display_id,
             settings.width,
             settings.height,
-            video_encoder.is_some(),
+            video_encoder.as_ref().map(FrameEncoder::dmabuf_reader),
             settings.capture_cursor,
             settings.target_fps,
         );
@@ -3975,7 +3993,7 @@ fn start_capture_on_display(
                 report::capture("readback", false);
                 report::capture_reason(why);
                 if host_capture && let Some(h) = state.host.as_ref() {
-                    h.set_buffer_type(display_id, false);
+                    h.set_buffer_type(display_id, None);
                 }
             }
         }
@@ -4129,6 +4147,24 @@ fn warn_once_host_cursor(e: &str) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
         eprintln!("[HostCapture] painting the host's cursor into the frames failed: {e}");
+    }
+}
+
+/// Say once that host buffers of a layout the encoder misreads are composed on the GPU before
+/// the encode, the path their frames take from then on.
+fn note_host_layout_composed(modifier: u64) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        println!(
+            "[HostCapture] the encoder's driver misreads the host's buffers (modifier {modifier:#x}); composing them on the GPU for the encode."
+        );
+    }
+}
+
+fn warn_once_host_layout(e: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("[HostCapture] composing a host buffer the encoder misreads failed: {e}");
     }
 }
 
@@ -5133,7 +5169,7 @@ fn render_node_tick(
             release_host_inflight(state.host.as_ref(), cap, node.id, true);
             // The host has to switch to buffers the readback path can read back on the CPU.
             if host_owned && let Some(h) = state.host.as_ref() {
-                h.set_buffer_type(node.id, false);
+                h.set_buffer_type(node.id, None);
             }
         } else {
             eprintln!("[Wayland] encode thread died; rebuilding the readback path.");
@@ -5448,9 +5484,14 @@ fn render_node_tick(
         }
         // GPU path: composite the watermark and the host's cursor, and serve screenshot
         // readbacks with the renderer. Anchored watermarks are stamped once onto each fresh
-        // blit and ride along with retained re-encodes. A bouncing watermark, or a cursor this
-        // display paints, re-composes retained content into this display's offscreen target
-        // every tick (drawing in place would trail).
+        // blit and ride along with retained re-encodes. A bouncing watermark, a cursor this
+        // display paints, or a host buffer of a layout the encoder's driver misreads
+        // re-composes retained content into this display's offscreen target every tick
+        // (drawing in place would trail).
+        let reader = node
+            .capture
+            .as_ref()
+            .map_or(DmabufReader::Any, |c| c.encode_controls.reader());
         if let Some(src) = source_dmabuf.clone() {
             if take_screenshot && matches!(src.format().code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888) {
                 screenshot_format = computer_use::ScreenshotPixelFormat::Rgbx;
@@ -5472,7 +5513,8 @@ fn render_node_tick(
                     }
                 }
                 let cursor = host_cursor.sprite();
-                if (wm_active && wm_animated) || cursor.is_some() {
+                let misread = !reader.reads(u64::from(src.format().modifier));
+                if (wm_active && wm_animated) || cursor.is_some() || misread {
                     let target = match gpu_slot.as_mut() {
                         Some((_, target)) => Some(target),
                         None => node.offscreen_buffer.as_mut().map(|(_, target)| target),
@@ -5492,6 +5534,9 @@ fn render_node_tick(
                             .map(|sync| (sync, target.clone()))
                         }) {
                         Ok((sync, target)) => {
+                            if misread {
+                                note_host_layout_composed(u64::from(src.format().modifier));
+                            }
                             render_sync = Some(sync);
                             source_dmabuf = Some(target);
                             host_enc_retained = false;
@@ -5499,7 +5544,8 @@ fn render_node_tick(
                             cursor_painted = true;
                         }
                         Err(e) if cursor.is_some() => warn_once_host_cursor(&e),
-                        Err(e) => warn_once_host_watermark(&e),
+                        Err(e) if overlay.is_some() => warn_once_host_watermark(&e),
+                        Err(e) => warn_once_host_layout(&e),
                     }
                 }
             }
@@ -5543,7 +5589,7 @@ fn render_node_tick(
                 // for shm frames. Frames resume once the capture thread reallocates,
                 // and the request is idempotent, so repeating it per tick costs nothing.
                 if let Some(h) = state.host.as_ref() {
-                    h.set_buffer_type(node.id, false);
+                    h.set_buffer_type(node.id, None);
                 }
             } else if outcome == RETAINED_CPU_FRAME
                 && let Some(cap) = node.capture.as_mut()
@@ -5567,7 +5613,7 @@ fn render_node_tick(
                 cap.request_idr();
                 // The consumer is now a CPU one, so the host stops preferring GPU slots.
                 if let Some(h) = state.host.as_ref() {
-                    h.set_buffer_type(node.id, false);
+                    h.set_buffer_type(node.id, None);
                 }
             }
             return false;
@@ -5606,6 +5652,10 @@ fn render_node_tick(
         .capture
         .as_ref()
         .is_some_and(|c| c.encode_controls.scanout_modifiers.load(Ordering::Relaxed));
+    let scanout_reader = node
+        .capture
+        .as_ref()
+        .map_or(DmabufReader::Any, |c| c.encode_controls.reader());
     // The hold on a client buffer encoded as it stands this tick, kept until the encode is
     // done with it: a dmabuf a zero-copy session imports, or an shm buffer whose rows the
     // readback encode reads in place.
@@ -5658,7 +5708,13 @@ fn render_node_tick(
             let direct = match (direct_wanted, slot_id) {
                 (Ok(()), Some(_)) => {
                     scanout_candidate(&elements, (width, height), output_scale_val).and_then(|s| {
-                        scanout_dmabuf(s, (width, height), scanout_planes, scanout_modifiers)
+                        scanout_dmabuf(
+                            s,
+                            (width, height),
+                            scanout_planes,
+                            scanout_modifiers,
+                            scanout_reader,
+                        )
                     })
                 }
                 (Err(why), _) => Err(why),
@@ -9762,7 +9818,7 @@ impl Compositor {
     }
 }
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::encoders::software::{EncodedStripe, FrameTiming};

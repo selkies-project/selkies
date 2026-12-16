@@ -385,6 +385,11 @@ fn enum_format_pods(cfg: &StreamConfig) -> Vec<Vec<u8>> {
 /// Buffers and metadata asked for once the format is fixated: dmabuf or memfd blocks per the
 /// modifier's presence, three to eight buffers so one can be held retained while another is
 /// in flight and the compositor still has one to fill, plus header, damage, and cursor metas.
+///
+/// A dmabuf takes one block a plane of its modifier, one to the four a DRM buffer carries:
+/// KWin asks for exactly its buffer's plane count, two or three for AMD's DCC layouts and
+/// Intel's CCS ones, and PipeWire fails the stream's buffer allocation when the two sides name
+/// no count in common. A memfd frame is one block.
 fn negotiated_params(n: &Negotiated, dmabuf: bool) -> Vec<Vec<u8>> {
     let data_type = 1i32
         << if dmabuf {
@@ -396,7 +401,13 @@ fn negotiated_params(n: &Negotiated, dmabuf: bool) -> Vec<Vec<u8>> {
         prop(p, SPA_PARAM_BUFFERS_BUFFERS, |v| {
             pod_choice_int(v, SPA_CHOICE_RANGE, &[4, 3, 8])
         });
-        prop(p, SPA_PARAM_BUFFERS_BLOCKS, |v| pod_int(v, 1));
+        prop(p, SPA_PARAM_BUFFERS_BLOCKS, |v| {
+            if dmabuf {
+                pod_choice_int(v, SPA_CHOICE_RANGE, &[1, 1, 4])
+            } else {
+                pod_int(v, 1)
+            }
+        });
         prop(p, SPA_PARAM_BUFFERS_SIZE, |v| {
             pod_int(v, n.width * n.height * 4)
         });
@@ -1501,6 +1512,12 @@ mod tests {
                 .as_u32(),
             Some(4)
         );
+        let blocks = find_prop(&buffers, SPA_PARAM_BUFFERS_BLOCKS).unwrap();
+        let at = |off: usize| u32::from_ne_bytes(blocks.payload[off..off + 4].try_into().unwrap());
+        // A choice of one to four blocks, past the choice and child headers: a multi-plane
+        // layout's buffers are taken whole.
+        assert_eq!((blocks.ty, at(0)), (SPA_TYPE_CHOICE, SPA_CHOICE_RANGE));
+        assert_eq!((at(20), at(24)), (1, 4));
         let memfd = object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT, |p| {
             prop(p, SPA_FORMAT_VIDEO_FORMAT, |v| {
                 pod_id(v, SPA_VIDEO_FORMAT_RGBX)
@@ -1516,6 +1533,12 @@ mod tests {
                 .unwrap()
                 .as_u32(),
             Some(1 << SPA_DATA_MEMFD)
+        );
+        assert_eq!(
+            find_prop(&buffers, SPA_PARAM_BUFFERS_BLOCKS)
+                .unwrap()
+                .as_u32(),
+            Some(1)
         );
         assert_eq!(shm_code(FOURCC_XR24), 1);
         assert_eq!(shm_code(FOURCC_AR24), 0);

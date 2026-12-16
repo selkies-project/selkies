@@ -2455,10 +2455,15 @@ impl VaapiEncoder {
         self.imports_prime2
     }
 
+    /// The layouts the session's driver reads as laid out.
+    pub fn dmabuf_reader(&self) -> DmabufReader {
+        DmabufReader::of_vaapi(&self.device.vendor)
+    }
+
     /// A VA surface over a dmabuf: through the PRIME 2 descriptor, which carries the format
     /// modifier, else the older external-buffer one where it reads the buffer as laid out
     /// (`legacy_descriptor_reads`). Modifiers the active driver accepts yet misreads are refused
-    /// ahead of `vaCreateSurfaces` (`driver_reads_modifier`). The PRIME 2 descriptor is tried
+    /// ahead of `vaCreateSurfaces` ([`DmabufReader`]). The PRIME 2 descriptor is tried
     /// only where the driver lists it (`imports_prime2`): Intel's i965 lists it for no
     /// configuration, yet answers an import through it with a new blank surface rather than an
     /// error, which a Haswell session encodes as black frames; the older descriptor reads the
@@ -2503,7 +2508,7 @@ impl VaapiEncoder {
         };
         let planes: Vec<(u32, u32)> = dmabuf.strides().zip(dmabuf.offsets()).collect();
         let modifier = u64::from(dmabuf.format().modifier);
-        if !driver_reads_modifier(&self.device.vendor, modifier) {
+        if !self.dmabuf_reader().reads(modifier) {
             return Err(format!(
                 "this VA-API driver does not read a dmabuf of modifier {modifier:#x} as laid out"
             ));
@@ -3182,8 +3187,21 @@ const I915_FORMAT_MOD_4_TILED_MTL_MC_CCS: u64 = 0x0100_0000_0000_000e;
 /// (3 planes, software aux table).
 const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = 0x0100_0000_0000_000f;
 
-/// Whether the VA-API driver named by `vendor` reads a DRM PRIME 2 dmabuf of `modifier` as it is
-/// laid out, rather than accepting `vaCreateSurfaces` and misreading the pixels.
+/// `DRM_FORMAT_MOD_VENDOR_AMD`, the top byte of every AMD modifier.
+const DRM_FORMAT_MOD_VENDOR_AMD: u64 = 0x02;
+/// `AMD_FMT_MOD_DCC_SHIFT`: the bit of an AMD modifier that says its layout is DCC-compressed,
+/// the same bit on every generation from GFX8 on.
+const AMD_FMT_MOD_DCC_SHIFT: u32 = 13;
+
+/// Whether `modifier` is one of AMD's with Delta Color Compression, its fields read as
+/// `drm_fourcc.h` lays them out: AMD's vendor byte in bits 63:56 and the DCC bit set.
+fn amd_dcc(modifier: u64) -> bool {
+    modifier >> 56 == DRM_FORMAT_MOD_VENDOR_AMD && (modifier >> AMD_FMT_MOD_DCC_SHIFT) & 1 == 1
+}
+
+/// Which dmabuf layouts a hardware session reads as they are laid out, by the driver behind
+/// it: the modifiers a host compositor is offered for the session's frames, and those its
+/// import refuses ahead of `vaCreateSurfaces` rather than accept and misread.
 ///
 /// Intel's iHD refuses Gen 9's CCS modifiers (`I915_FORMAT_MOD_Y_TILED_CCS`,
 /// `I915_FORMAT_MOD_Yf_TILED_CCS`), Gen 12's clear-color modifier
@@ -3197,22 +3215,66 @@ const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = 0x0100_0000_0000_000f;
 /// `Surf.MmcMode` disabled (`GMM_MMC_DISABLED`), and leaves `BaseHeight` unaligned, so VPP
 /// converts the buffer into striped corruption (or hangs on 10-bit surfaces). The same switch
 /// also collapses `I915_FORMAT_MOD_Yf_TILED` onto plain `TILING_Y` without setting
-/// `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle. Refusing these modifiers ahead
-/// of `vaCreateSurfaces` sends direct scanout to the GLES compositor, whose Mesa `iris` importer
-/// reads all planes natively into the compositor's uncompressed target.
-fn driver_reads_modifier(vendor: &str, modifier: u64) -> bool {
-    if !vendor.contains("iHD") {
-        return true;
+/// `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle.
+///
+/// Mesa's radeonsi imports AMD's DCC modifiers, then reads the compressed bytes as plain pixels
+/// where it converts the frame off the shader cores: on VCN's own converter (EFC, VCN 2 and
+/// later but Renoir's) from Mesa 22.1 through 24.2.0, and on the VPE block of the APUs that have
+/// one from 24.0 through 24.3. Later Mesa tells DCC by its metadata plane (`meta_offset`) and
+/// converts on the shader cores instead, but a GFX12 buffer compresses without one, which no
+/// check of Mesa's sees.
+///
+/// A buffer of a refused layout reaches the encoder through the GLES renderer, whose Mesa
+/// importers (`iris`, `radeonsi`) read every plane into an uncompressed target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DmabufReader {
+    /// Every layout the import takes is read as laid out (NVENC, and other VA-API drivers).
+    #[default]
+    Any,
+    /// Intel's iHD: no Yf tiling and no multi-plane software-aux-table CCS.
+    IntelIhd,
+    /// Mesa's radeonsi: no DCC.
+    Radeonsi,
+}
+
+impl DmabufReader {
+    /// The reader of the VA-API driver libva names `vendor`.
+    pub fn of_vaapi(vendor: &str) -> Self {
+        if vendor.contains("iHD") {
+            Self::IntelIhd
+        } else if vendor.contains("radeonsi") {
+            Self::Radeonsi
+        } else {
+            Self::Any
+        }
     }
-    !matches!(
-        modifier,
-        I915_FORMAT_MOD_YF_TILED
-            | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
-            | I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
-            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS
-            | I915_FORMAT_MOD_4_TILED_MTL_MC_CCS
-            | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC
-    )
+
+    /// The reader `byte` carries, as `self as u8` gives it to an atomic.
+    pub fn from_byte(byte: u8) -> Self {
+        match byte {
+            1 => Self::IntelIhd,
+            2 => Self::Radeonsi,
+            _ => Self::Any,
+        }
+    }
+
+    /// Whether the driver reads a DRM PRIME 2 dmabuf of `modifier` as it is laid out.
+    pub fn reads(self, modifier: u64) -> bool {
+        match self {
+            Self::Any => true,
+            Self::IntelIhd => !matches!(
+                modifier,
+                I915_FORMAT_MOD_YF_TILED
+                    | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
+                    | I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
+                    | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS
+                    | I915_FORMAT_MOD_4_TILED_MTL_MC_CCS
+                    | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC
+            ),
+            Self::Radeonsi => !amd_dcc(modifier),
+        }
+    }
 }
 
 /// Whether the external-buffer descriptor reads a dmabuf of `modifier` as it is laid out, once
@@ -3262,14 +3324,69 @@ mod tests {
         assert!(legacy_descriptor_reads(dg2_rc_ccs_cc, unknown));
     }
 
+    /// The VA-API vendor strings of the drivers whose readers differ.
+    const IHD: &str = "Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()";
+    const RADEONSI: &str = "Mesa Gallium driver 26.0.8-1ubuntu0.3 for AMD Radeon Pro VII (radeonsi, vega20, ACO, DRM 3.57, 6.8.0-142-generic)";
+
+    /// AMD modifiers as `drm_fourcc.h` composes them: GFX9 64K_S_X, alone and with DCC, retile and
+    /// independent 64-byte blocks; GFX10.3 64K_R_X with pipe-aligned DCC of 128-byte blocks; GFX12
+    /// 256K_2D, alone and with DCC of 256-byte blocks.
+    const GFX9: u64 = 0x0200_0000_0000_1901;
+    const GFX9_DCC_RETILE: u64 = 0x0200_0000_0001_7901;
+    const GFX10_3_DCC: u64 = 0x0200_0000_0006_bb03;
+    const GFX12: u64 = 0x0200_0000_0000_0405;
+    const GFX12_DCC: u64 = 0x0200_0000_0008_2405;
+    /// NVIDIA's block-linear layout of page kind 0xfe, whose kind sets bit 13 too.
+    const NVIDIA_BLOCK_LINEAR: u64 = 0x0300_0000_006f_e014;
+
+    /// DCC is AMD's vendor byte with bit 13 set, on every tile version; bit 13 of another vendor's
+    /// modifier, linear and the unnamed layout are not DCC.
+    #[test]
+    fn amd_dcc_is_the_dcc_bit_of_an_amd_modifier() {
+        for dcc in [GFX9_DCC_RETILE, GFX10_3_DCC, GFX12_DCC] {
+            assert!(amd_dcc(dcc), "{dcc:#x}");
+        }
+        for plain in [
+            GFX9,
+            GFX12,
+            NVIDIA_BLOCK_LINEAR,
+            DRM_FORMAT_MOD_LINEAR,
+            DRM_FORMAT_MOD_INVALID,
+        ] {
+            assert!(!amd_dcc(plain), "{plain:#x}");
+        }
+    }
+
+    /// radeonsi refuses AMD's DCC layouts and reads its uncompressed tiled ones, linear and the
+    /// unnamed layout; NVENC and iHD keep every AMD layout they are handed.
+    #[test]
+    fn radeonsi_refuses_dcc_and_reads_every_uncompressed_layout() {
+        let radeonsi = DmabufReader::of_vaapi(RADEONSI);
+        assert_eq!(radeonsi, DmabufReader::Radeonsi);
+        for dcc in [GFX9_DCC_RETILE, GFX10_3_DCC, GFX12_DCC] {
+            assert!(!radeonsi.reads(dcc), "{dcc:#x} on radeonsi");
+            assert!(DmabufReader::Any.reads(dcc), "{dcc:#x} on NVENC");
+            assert!(DmabufReader::IntelIhd.reads(dcc), "{dcc:#x} on iHD");
+        }
+        for plain in [
+            GFX9,
+            GFX12,
+            NVIDIA_BLOCK_LINEAR,
+            DRM_FORMAT_MOD_LINEAR,
+            DRM_FORMAT_MOD_INVALID,
+        ] {
+            assert!(radeonsi.reads(plain), "{plain:#x} on radeonsi");
+        }
+    }
+
     /// iHD refuses Intel's Yf-tiled and multi-plane software-aux-table CCS modifiers (including
     /// Arrow Lake / Meteor Lake's `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC`) ahead of
     /// `vaCreateSurfaces`, while keeping linear, uncompressed X/Y/Tile-4, and Xe2 single-plane
     /// FlatCCS layouts, and leaving other drivers untouched.
     #[test]
     fn ihd_refuses_modifiers_that_it_misimports() {
-        let ihd = "Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()";
-        let radeonsi = "Mesa Gallium driver 25.0.7 for AMD Radeon Graphics";
+        let ihd = DmabufReader::of_vaapi(IHD);
+        let radeonsi = DmabufReader::of_vaapi(RADEONSI);
         for broken in [
             I915_FORMAT_MOD_YF_TILED,
             I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
@@ -3278,11 +3395,8 @@ mod tests {
             I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
             I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
         ] {
-            assert!(!driver_reads_modifier(ihd, broken), "{broken:#x} on iHD");
-            assert!(
-                driver_reads_modifier(radeonsi, broken),
-                "{broken:#x} on non-iHD"
-            );
+            assert!(!ihd.reads(broken), "{broken:#x} on iHD");
+            assert!(radeonsi.reads(broken), "{broken:#x} on non-iHD");
         }
         let x_tiled = 0x0100_0000_0000_0001;
         let y_tiled = 0x0100_0000_0000_0002;
@@ -3298,7 +3412,7 @@ mod tests {
             lnl_ccs,
             bmg_ccs,
         ] {
-            assert!(driver_reads_modifier(ihd, allowed), "{allowed:#x} on iHD");
+            assert!(ihd.reads(allowed), "{allowed:#x} on iHD");
         }
     }
 

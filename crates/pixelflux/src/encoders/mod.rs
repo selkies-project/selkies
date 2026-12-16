@@ -1188,6 +1188,15 @@ impl FrameEncoder {
         }
     }
 
+    /// The dmabuf layouts the session reads as laid out ([`vaapi::DmabufReader`]): every one
+    /// but on a VA-API driver that misreads some.
+    pub fn dmabuf_reader(&self) -> vaapi::DmabufReader {
+        match self {
+            FrameEncoder::Vaapi(enc) => enc.dmabuf_reader(),
+            _ => vaapi::DmabufReader::Any,
+        }
+    }
+
     /// Whether the session negotiated 4:4:4 chroma.
     pub fn is_fullcolor(&self) -> bool {
         each!(self, enc => enc.is_fullcolor())
