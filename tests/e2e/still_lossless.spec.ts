@@ -15,15 +15,15 @@
 // does rather than the tiles laid over the old one, and on a second page
 // joining. With the setting off the same screenshot never matches, which is
 // what shows the check reads the overlay and not a video that happens to be
-// exact. WebKit's cells hold it to the 4:2:0 picture with no tiles, which its
-// Linux ports do not ask for. A Wayland session encodes in software, since a
-// zero-copy session sends no tiles; an X11 one on the encode node, and on the
-// software encoder with a -cpu suffix, where the capture converts the shared
-// framebuffer to planes and copies the pixels only for a refresh. A -dpr2
-// suffix shows the stream on a page of two device pixels to the CSS pixel, one
-// stream pixel to each, on X11, whose screen a page's scale leaves unscaled.
-// The tiles' canvas is held to the box of the element showing the video as
-// well.
+// exact. WebKit's WebRTC cells hold it to the 4:2:0 picture with no tiles,
+// which its Linux ports do not ask for there. A Wayland session encodes in
+// software, since a zero-copy session sends no tiles; an X11 one on the encode
+// node, and on the software encoder with a -cpu suffix, where the capture
+// converts the shared framebuffer to planes and copies the pixels only for a
+// refresh. A -dpr2 suffix shows the stream on a page of two device pixels to
+// the CSS pixel, one stream pixel to each, on X11, whose screen a page's scale
+// leaves unscaled. The tiles' canvas is held to the box of the element showing
+// the video as well.
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -193,11 +193,11 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
 
         const first = pattern(false);
         held.push(await paint(host, wayland, first));
-        if (!on || engine === 'webkit') {
+        if (!on || (engine === 'webkit' && mode === 'webrtc')) {
             await sleep(3000);
             const seen = await compare(page, place, dpr, first, background);
             if (on) {
-                // WebKit's Linux ports ask for no tiles: rendering in software, their video under the tiles showed changes late.
+                // WebKit's Linux ports ask for no tiles over WebRTC: a refresh's draws held a change's clear back.
                 const canvas = await within(page.evaluate(() => document.getElementById('stillOverlay') !== null));
                 res.check(`[${tag}] WebKit is sent no tiles: no tile canvas, and the 4:2:0 picture misses the exact colors`, !canvas && seen.off > 0, { canvas, ...seen });
             } else {
@@ -271,7 +271,7 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
 const SELECTORS = ['x11-ws-chromium', 'x11-ws-firefox', 'x11-ws-webkit', 'x11-wr-chromium', 'x11-wr-firefox', 'x11-wr-webkit',
     'wl-ws-chromium', 'wl-ws-firefox', 'wl-ws-webkit', 'wl-wr-chromium', 'wl-wr-firefox', 'wl-wr-webkit',
     'x11-ws-chromium-cpu', 'x11-wr-chromium-cpu', 'x11-ws-chromium-dpr2', 'x11-wr-firefox-dpr2', 'x11-ws-firefox-dpr2',
-    'x11-wr-chromium-dpr2', 'x11-ws-chromium-off', 'wl-wr-chromium-off'];
+    'x11-ws-webkit-dpr2', 'x11-wr-chromium-dpr2', 'x11-ws-chromium-off', 'wl-wr-chromium-off'];
 
 for (const selector of SELECTORS) {
     test(selector, async () => {

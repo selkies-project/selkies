@@ -512,6 +512,7 @@ pub static SUITES: &[Suite] = &[
             "x11-ws-chromium-dpr2",
             "x11-wr-firefox-dpr2",
             "x11-ws-firefox-dpr2",
+            "x11-ws-webkit-dpr2",
             "x11-wr-chromium-dpr2",
             "x11-ws-chromium-off",
             "wl-wr-chromium-off",

@@ -21,6 +21,14 @@
 //! `bufferedAmount` still counts of it (Firefox keeps a message counted after it went out when
 //! a pong left during it).
 //!
+//! The loop never waits on its own page reading a reply: a reply is queued and watched off
+//! the loop (`Client::reply`), so input, the heartbeat and the abort keep running while a frame
+//! ahead of it stands in a stalled path. Only the handshake waits on its own sends, watched,
+//! and a `KILL` ahead of a close waits `BOUNDED_SEND_SECONDS` at most. A broadcast a message
+//! causes (the stream resolution, a display's settings) is still awaited, watched, across every
+//! page it goes to, so a page that stops reading holds another page's loop until the stall
+//! bound drops it.
+//!
 //! Dispatch order: `_gz,1`, `_pad,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
 //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;
 //! `LOST_FRAME `; `REQUEST_KEYFRAME`; `START_AUDIO`; `STOP_AUDIO`;
@@ -317,9 +325,13 @@ async fn run_socket(
     service.report_presence();
 }
 
-/// One text to one socket, unbounded; whether it went.
-async fn say(client: &Client, text: impl Into<String>) -> bool {
-    client.send(Frame::text(text)).await.is_ok()
+/// One text the handshake goes on from only once it went, watched as `send_live` watches: a
+/// peer that takes nothing ends the handshake rather than holding it.
+async fn handshake_says(client: &Client, text: impl Into<String>) -> bool {
+    client
+        .send_live(Frame::text(text), "Handshake")
+        .await
+        .is_ok()
 }
 
 /// What a message handler tells the read loop.
@@ -388,7 +400,7 @@ impl Connection {
             perms.slot = entry.slot;
             self.client.set_perms(perms.clone());
             let payload = json!({"role": perms.role, "slot": perms.slot});
-            if !say(&self.client, format!("AUTH_SUCCESS,{payload}")).await {
+            if !handshake_says(&self.client, format!("AUTH_SUCCESS,{payload}")).await {
                 return false;
             }
         } else {
@@ -417,7 +429,12 @@ impl Connection {
             };
             if let Some(refusal) = refusal {
                 warn!(target: "ws", "Refusing legacy client {}: {refusal}", self.client.remote);
-                if say(&self.client, format!("KILL {refusal}")).await {
+                if self
+                    .client
+                    .send_bounded(Frame::text(format!("KILL {refusal}")), BOUNDED_SEND_SECONDS)
+                    .await
+                    .is_ok()
+                {
                     self.client.close(1008, &refusal).await;
                 }
                 return false;
@@ -476,35 +493,30 @@ impl Connection {
         service.deps.audio.client_joined(self.client.id);
         service.start_singletons();
 
-        if !say(&self.client, "MODE websockets").await {
+        if !handshake_says(&self.client, "MODE websockets").await {
             return self.handshake_failed();
         }
         if secure {
             // After MODE, which makes the page build the input context this verdict applies to.
             let granted = service.mk_access_verdict(&perms.role, perms.token.as_deref());
-            say(
-                &self.client,
-                if granted {
-                    "MK_ACCESS,1"
-                } else {
-                    "MK_ACCESS,0"
-                },
-            )
-            .await;
+            self.client.reply(Frame::text(if granted {
+                "MK_ACCESS,1"
+            } else {
+                "MK_ACCESS,0"
+            }));
         }
         // A page joining after a secondary attached must learn the roster now.
-        say(
-            &self.client,
-            format!("DISPLAY_CONFIG_UPDATE,{}", service.display_config_payload()),
-        )
-        .await;
+        self.client.reply(Frame::text(format!(
+            "DISPLAY_CONFIG_UPDATE,{}",
+            service.display_config_payload()
+        )));
         service.send_current_cursor(&self.client).await;
-        service.send_current_caret(&self.client).await;
+        service.send_current_caret(&self.client);
         // Which display this socket renders is only known from its first SETTINGS; the primary's
         // live encoder is what a viewer renders and a later display seeds from.
         service.refresh_second_screen_capacity().await;
         let settings_message = json!({"type": "server_settings", "settings": service.settings_payload_for_display(PRIMARY_DISPLAY)});
-        if !say(&self.client, settings_message.to_string()).await {
+        if !handshake_says(&self.client, settings_message.to_string()).await {
             return self.handshake_failed();
         }
         if !perms.is_viewer() {
@@ -566,7 +578,7 @@ impl Connection {
             if !self.mic_disabled_sent {
                 self.mic_disabled_sent = true;
                 info!(target: "ws", "Dropping microphone data from view-only client {}.", self.client.remote);
-                say(&self.client, "MICROPHONE_DISABLED").await;
+                self.client.reply(Frame::text("MICROPHONE_DISABLED"));
             }
             return;
         }
@@ -576,7 +588,7 @@ impl Connection {
         if mic.write(payload).await == MicWrite::Refused && !self.mic_disabled_sent {
             self.mic_disabled_sent = true;
             info!(target: "ws", "Microphone is disabled/errored. Sending MICROPHONE_DISABLED to client.");
-            say(&self.client, "MICROPHONE_DISABLED").await;
+            self.client.reply(Frame::text("MICROPHONE_DISABLED"));
         }
     }
 
@@ -593,7 +605,7 @@ impl Connection {
         {
             if !self.webcam_disabled_sent {
                 self.webcam_disabled_sent = true;
-                say(&self.client, "WEBCAM_DISABLED").await;
+                self.client.reply(Frame::text("WEBCAM_DISABLED"));
             }
             return;
         }
@@ -601,7 +613,7 @@ impl Connection {
             return;
         }
         if self.service.deps.webcam.push(data).await == Some(true) {
-            say(&self.client, "WEBCAM_KEYFRAME").await;
+            self.client.reply(Frame::text("WEBCAM_KEYFRAME"));
         }
     }
 
@@ -613,7 +625,7 @@ impl Connection {
         if message == "_gz,1" {
             // Echoed so the client gzips its own large sends too.
             self.client.set_gz();
-            say(&self.client, "_gz,1").await;
+            self.client.reply(Frame::text("_gz,1"));
             return Flow::Continue(());
         }
         if message == "_pad,1" {
@@ -630,7 +642,7 @@ impl Connection {
         }
         if let Some(n) = message.strip_prefix("_sent,") {
             if let Ok(n) = n.parse::<u64>() {
-                say(&self.client, &format!("_sent,{n}")).await;
+                self.client.reply(Frame::text(format!("_sent,{n}")));
             }
             return Flow::Continue(());
         }
@@ -822,7 +834,7 @@ impl Connection {
             service.broadcast_stream_resolution().await;
             // Only the joining viewer is reset; the IDR opens its key frame gate now, since an
             // infinite GOP schedules none.
-            say(&self.client, "PIPELINE_RESETTING primary").await;
+            self.client.reply(Frame::text("PIPELINE_RESETTING primary"));
             service.schedule_idr_for_page(self.client.id, PRIMARY_DISPLAY);
             return Flow::Continue(());
         }
@@ -833,7 +845,12 @@ impl Connection {
             let (available, reason) = service.second_screen_availability();
             if !available {
                 warn!(target: "ws", "Client from {} attempted to connect as secondary display ('{display_id}'), but it is unavailable: {reason} Rejecting connection.", self.client.remote);
-                if say(&self.client, format!("KILL {reason}")).await {
+                if self
+                    .client
+                    .send_bounded(Frame::text(format!("KILL {reason}")), BOUNDED_SEND_SECONDS)
+                    .await
+                    .is_ok()
+                {
                     self.client
                         .close(1008, crate::ws::server::SECOND_SCREEN_UNAVAILABLE)
                         .await;
@@ -846,7 +863,7 @@ impl Connection {
         if display_id == PRIMARY_DISPLAY && !self.visibility_asked {
             // Its tab hidden may hand the display to a page beside it; an older page ignores it.
             self.visibility_asked = true;
-            say(&self.client, "PAGE_VISIBILITY").await;
+            self.client.reply(Frame::text("PAGE_VISIBILITY"));
         }
         if display_id == PRIMARY_DISPLAY && service.joins_beside_owner(id, self.tab_id.as_deref()) {
             self.join_beside_owner(&parsed).await;
@@ -939,7 +956,7 @@ impl Connection {
             service.capture_for_page_beside(self.client.clone());
         }
         service.broadcast_stream_resolution().await;
-        say(&self.client, "PIPELINE_RESETTING primary").await;
+        self.client.reply(Frame::text("PIPELINE_RESETTING primary"));
         service.schedule_idr_for_page(id, PRIMARY_DISPLAY);
         service.tell_display_settings(PRIMARY_DISPLAY, &[id]).await;
     }
@@ -1048,7 +1065,8 @@ impl Connection {
                     link.lock().forget_path();
                 }
             }
-            say(&self.client, format!("PIPELINE_RESETTING {display_id}")).await;
+            self.client
+                .reply(Frame::text(format!("PIPELINE_RESETTING {display_id}")));
             service.schedule_idr_for_page(id, display_id);
             return;
         }
@@ -1216,9 +1234,10 @@ impl Connection {
             }
             service.start_backpressure_task(&display_id);
             if resumed {
-                say(&self.client, format!("PIPELINE_RESETTING {display_id}")).await;
+                self.client
+                    .reply(Frame::text(format!("PIPELINE_RESETTING {display_id}")));
             }
-            say(&self.client, "VIDEO_STARTED").await;
+            self.client.reply(Frame::text("VIDEO_STARTED"));
             // The client clears its cursor canvas on tab hide.
             service.send_current_cursor(&self.client).await;
             return;
@@ -1230,7 +1249,7 @@ impl Connection {
                 .capture_of(&display_id)
                 .is_some_and(|c| c.is_capturing());
         if live {
-            say(&self.client, "VIDEO_STARTED").await;
+            self.client.reply(Frame::text("VIDEO_STARTED"));
             service.send_current_cursor(&self.client).await;
         } else {
             warn!(target: "ws", "Reconfigure did not start a live capture for '{display_id}'; not acking VIDEO_STARTED.");
@@ -1249,7 +1268,7 @@ impl Connection {
                 return;
             }
         }
-        say(&self.client, "PIPELINE_RESETTING primary").await;
+        self.client.reply(Frame::text("PIPELINE_RESETTING primary"));
         service.schedule_idr_for_page(self.client.id, PRIMARY_DISPLAY);
         service.send_current_cursor(&self.client).await;
     }
@@ -1296,7 +1315,7 @@ impl Connection {
                     .await;
             }
         }
-        say(&self.client, "VIDEO_STOPPED").await;
+        self.client.reply(Frame::text("VIDEO_STOPPED"));
     }
 
     /// `START_AUDIO`, its own task after the first controller's settings: a start the sound
@@ -1312,7 +1331,7 @@ impl Connection {
             service.wait_settings_received().await;
             if !settings().audio_enabled().on {
                 debug!(target: "ws", "START_AUDIO: Audio is disabled by server settings. Sending AUDIO_DISABLED.");
-                let _ = client.send(Frame::text("AUDIO_DISABLED")).await;
+                client.reply(Frame::text("AUDIO_DISABLED"));
                 return;
             }
             if !service.deps.audio.is_capturing() && !service.deps.audio.start().await {

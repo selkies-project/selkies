@@ -11415,6 +11415,21 @@ impl ScreenCapture {
         })
     }
 
+    /// Tap `keysyms` in order through the app compositor's `org_kde_kwin_fake_input`
+    /// (`keyboard_keysym`), the device KWin's relative motion rides: KWin presses each on
+    /// its own keymap's key, with the modifiers its level needs, or on a temporary keymap.
+    /// Blocking. [`Error::Unavailable`] when no device at that version serves the app
+    /// compositor set by [`Self::set_app_wayland_display`].
+    pub fn type_keysyms_fake_input(&self, keysyms: &[u32]) -> Result<(), Error> {
+        match crate::wayland::ficlient::type_keysyms(keysyms) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::Unavailable(
+                "app compositor offers no org_kde_kwin_fake_input keyboard_keysym".into(),
+            )),
+            Err(e) => Err(Error::Capture(e)),
+        }
+    }
+
     /// Scale the app compositor's `index`-th screen, so its applications draw
     /// larger while the capture keeps its full resolution. False when that
     /// compositor manages no outputs for clients (KWin), whose scale follows

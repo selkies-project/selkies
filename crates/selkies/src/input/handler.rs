@@ -11,8 +11,8 @@
 //!
 //! Keyboard injection follows the module-level ladders. On Wayland all key work is serialized
 //! through one queue and a single worker task so key ordering holds across the seat,
-//! virtual-keyboard, and clipboard rungs; on X11 injection goes straight to the X thread
-//! (XTEST first, xdotool fallback) with stale-key sweeping and server-side auto-repeat
+//! virtual-keyboard, fake-input, and clipboard rungs; on X11 injection goes straight to the X
+//! thread (XTEST first, xdotool fallback) with stale-key sweeping and server-side auto-repeat
 //! emulation, since XTEST presses do not trigger the server's native repeat. Clients heartbeat
 //! held keys every 100 ms (`kh`) but hidden tabs throttle to a second or more, so the stale
 //! window is two seconds; the repeat loop lets a key go once its heartbeats are 0.3 s stale,
@@ -787,14 +787,15 @@ impl Dispatcher {
 
     /// One step of Wayland's single serialized key-injection loop.
     ///
-    /// Drains the queue so every rung (seat keymap, virtual-keyboard batch, clipboard paste)
-    /// sees keys in client order. Character-bearing keysyms the seat cannot deliver, Unicode
-    /// plane keysyms off the seat, and legacy-plane keysyms the base layout lacks when a nested
-    /// app compositor would re-translate a seat overlay bind, accumulate in a text buffer that
-    /// flushes as one batch to the app compositor; the flush happens before any directly
-    /// injected key so ordering still holds. Chord-translated Cyrillic stays on the seat, where
-    /// its QWERTY keysym resolves under any latin-based keymap; control and navigation keysyms
-    /// spell no character, so the owner is never consulted for them. A modifier-held Unicode
+    /// Drains the queue so every rung (seat keymap, virtual-keyboard batch, fake-input
+    /// keysyms, clipboard paste) sees keys in client order. Character-bearing keysyms the seat
+    /// cannot deliver, Unicode plane keysyms off the seat, and legacy-plane keysyms the base
+    /// layout lacks when a nested app compositor would re-translate a seat overlay bind,
+    /// accumulate in a text buffer that flushes as one batch to the app compositor; the flush
+    /// happens before any directly injected key so ordering still holds. Chord-translated
+    /// Cyrillic stays on the seat, where its QWERTY keysym resolves under any latin-based
+    /// keymap; control and navigation keysyms spell no character, so the owner is never
+    /// consulted for them. A modifier-held Unicode
     /// keysym normally goes through the seat so the app sees the chord, but under a nested app
     /// compositor, which never resolves seat-overlay keysyms, the text is typed plain rather
     /// than vanishing.
@@ -831,8 +832,10 @@ impl Dispatcher {
     }
 
     /// Type the buffered text (non-layout keysyms and IME strings) through
-    /// `zwp_virtual_keyboard`, or paste it via the clipboard on a compositor without that
-    /// protocol (KWin); never through the keymap overlay.
+    /// `zwp_virtual_keyboard`; on a compositor without that protocol (KWin), as keysyms
+    /// through its `org_kde_kwin_fake_input`, which every toolkit reads as keys, where the
+    /// batch suits it ([`Self::fake_input_takes`]); else paste it via the clipboard, which only
+    /// a toolkit honoring the paste chord takes. Never through the keymap overlay.
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;
@@ -840,8 +843,25 @@ impl Dispatcher {
         let text = std::mem::take(buffer);
         match self.wl_type_text(&text).await {
             Ok(()) => return,
+            Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
+        }
+        let keysyms = text_to_wayland_keysyms(&text);
+        let typed = if self.fake_input_takes(&keysyms).await {
+            self.fake_input_type(keysyms).await
+        } else {
+            Err(pixelflux::Error::Unavailable(
+                "a batch of several keysyms, one outside the base keymap".into(),
+            ))
+        };
+        match typed {
+            Ok(()) => return,
+            Err(pixelflux::Error::Unavailable(e)) => {
+                debug!(target: "input", "fake-input keysyms unavailable ({e}); pasting via clipboard")
+            }
             Err(e) => {
-                debug!(target: "input", "virtual-keyboard batch failed ({e}); pasting via clipboard")
+                // KWin may have typed some of it: a paste would type that twice.
+                warn!(target: "input", "Fake-input keysyms failed once sent ({e}); {} chars may be lost.", text.chars().count());
+                return;
             }
         }
         if !self.inject_text_via_clipboard(&text).await {
@@ -1645,8 +1665,36 @@ impl Dispatcher {
         }
     }
 
-    /// The paste rung, through the clipboard: the route for compositors with no
-    /// `zwp_virtual_keyboard` (KWin), whose chord rides this handler's own keys.
+    /// Whether the fake-input rung takes a batch: one keysym, or several that all sit on the
+    /// base keymap's keys. KWin types a keysym its keymap lacks on a temporary keymap it swaps
+    /// in, and Chromium reads the keys that follow such a swap closely against the wrong
+    /// keymap, so a batch with one beside others (an IME commit) is pasted whole instead.
+    async fn fake_input_takes(&self, keysyms: &[u32]) -> bool {
+        keysyms.len() <= 1
+            || (self.ensure_wayland_keymap_owner().await
+                && self
+                    .state
+                    .lock()
+                    .wl_keymap_owner
+                    .as_ref()
+                    .is_some_and(|o| keysyms.iter().all(|&k| o.resolves(k))))
+    }
+
+    /// The fake-input rung: `keysyms` through the app compositor's `org_kde_kwin_fake_input`
+    /// (KWin from version 6). `Error::Unavailable` when nothing was typed and the next rung
+    /// should run.
+    async fn fake_input_type(&self, keysyms: Vec<u32>) -> Result<(), pixelflux::Error> {
+        let Some(seat) = self.seat.clone() else {
+            return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
+        };
+        tokio::task::spawn_blocking(move || seat.type_keysyms_fake_input(keysyms))
+            .await
+            .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())))
+    }
+
+    /// The paste rung, through the clipboard: the last resort on a compositor with neither
+    /// `zwp_virtual_keyboard` nor KWin's keysym fake input, whose chord rides this handler's
+    /// own keys.
     async fn inject_text_via_clipboard(self: &Arc<Self>, text: &str) -> bool {
         let keys = PasteChord(self.clone());
         self.clipboard().paste_text(text, &keys).await

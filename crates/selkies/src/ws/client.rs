@@ -77,6 +77,9 @@ const FLIGHT_WRITE_WAIT_S: f64 = 0.005;
 pub const SEND_PROBE_SECONDS: f64 = 0.5;
 /// How long a bounded control send (a kill, a `VIDEO_STOPPED` to a superseded page) waits.
 pub const BOUNDED_SEND_SECONDS: f64 = 2.0;
+/// The replies a socket may leave unwritten (`Client::reply`): a page that keeps asking while
+/// its path takes them slower than it asks is dropped rather than buffered for.
+pub const MAX_UNWRITTEN_REPLIES: usize = 512;
 
 /// UTF-8 text that many frames share without copying.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,6 +288,8 @@ pub struct Outgoing {
     /// A ping that reads the path for a sender off this socket (a transfer's gauge): it goes
     /// ahead of a bulk frame held back, whose wait in the writer is not the path's.
     pub path_ping: bool,
+    /// A reply of the reader's (`Client::reply`), counted until it leaves the outbox.
+    pub reply: bool,
 }
 
 /// Whether more bulk frames wait with a sender behind the one it handed the writer, asked
@@ -385,6 +390,10 @@ pub struct Client {
     /// an ack that says more of it arrived.
     flight: Mutex<Flight>,
     flight_wake: Notify,
+    /// The replies queued and not yet taken by the writer (`Client::reply`).
+    replies: AtomicUsize,
+    /// The watch on the oldest reply still unwritten (`Client::reply`).
+    reply_watch: Mutex<Option<tokio::task::JoinHandle<()>>>,
     me: Weak<Client>,
 }
 
@@ -454,6 +463,8 @@ impl Client {
             heard_at: AtomicU64::new(now().to_bits()),
             liveness,
             transfer_clock: OnceLock::new(),
+            replies: AtomicUsize::new(0),
+            reply_watch: Mutex::new(None),
             me: me.clone(),
         });
         (client, rx, abort_rx)
@@ -601,6 +612,7 @@ impl Client {
                 stale_at,
                 bulk,
                 path_ping: false,
+                reply: false,
             })
             .map_err(|_| {
                 self.queued.fetch_sub(len, Ordering::Relaxed);
@@ -628,6 +640,7 @@ impl Client {
             stale_at: None,
             bulk: None,
             path_ping: true,
+            reply: false,
         });
         if queued.is_err() {
             self.queued.fetch_sub(len, Ordering::Relaxed);
@@ -760,6 +773,56 @@ impl Client {
         }
     }
 
+    /// Queue a reply to what the peer sent, without waiting for it: the reader that runs
+    /// the peer's messages never waits on its own peer reading, so its input and the heartbeat
+    /// go on while a frame ahead of the reply stands in the path. The writer takes a reply past
+    /// a bulk frame it holds, as it takes a frame a sender awaits. One reply at a time is
+    /// watched as `send_live` watches, which aborts a socket the peer stopped reading; a reply
+    /// queued while another is watched is covered by that watch, since the stall it detects is
+    /// the socket's, not the frame's. A peer that reads, but slower than it asks, would grow the
+    /// outbox without end where the awaited reply held its reading back: past
+    /// `MAX_UNWRITTEN_REPLIES` the socket is aborted.
+    pub fn reply(&self, frame: Frame) {
+        if self.closed() {
+            return;
+        }
+        if self.replies.fetch_add(1, Ordering::Relaxed) >= MAX_UNWRITTEN_REPLIES {
+            warn!(target: "ws", "Client {} left {MAX_UNWRITTEN_REPLIES} replies unread; dropping it.", self.remote);
+            self.abort();
+            return;
+        }
+        let mut watch = self.reply_watch.lock();
+        let watched = watch
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished);
+        let (done, done_rx) = if watched {
+            let (done_tx, done_rx) = oneshot::channel();
+            (Some(done_tx), Some(done_rx))
+        } else {
+            (None, None)
+        };
+        let len = frame.len();
+        self.queued.fetch_add(len, Ordering::Relaxed);
+        let queued = self.tx.send(Outgoing {
+            frame,
+            done,
+            stale_at: None,
+            bulk: None,
+            path_ping: false,
+            reply: true,
+        });
+        if queued.is_err() {
+            self.queued.fetch_sub(len, Ordering::Relaxed);
+            self.replies.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        if let (Some(done_rx), Some(me)) = (done_rx, self.me.upgrade()) {
+            *watch = Some(tokio::spawn(async move {
+                let _ = me.watch_send(done_rx, "Reply").await;
+            }));
+        }
+    }
+
     /// Send one frame, waiting unbounded for the socket to take it.
     pub async fn send(&self, frame: Frame) -> Result<(), SendError> {
         let (done_tx, done_rx) = oneshot::channel();
@@ -825,6 +888,7 @@ impl Client {
                 stale_at: None,
                 bulk: None,
                 path_ping: false,
+                reply: false,
             })
             .is_err()
         {
@@ -974,11 +1038,15 @@ impl Client {
     }
 
     /// The writer's bookkeeping: a frame left the outbox.
-    pub(crate) fn dequeued(&self, len: usize) {
+    pub(crate) fn dequeued(&self, out: &Outgoing) {
+        let len = out.frame.len();
         self.queued.fetch_sub(
             len.min(self.queued.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
+        if out.reply {
+            self.replies.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     /// Whether `_gz,1` sockets and a text of this size take a `0x05` frame.
@@ -994,9 +1062,9 @@ impl Client {
 /// A frame already being written stays whole. A bulk frame (video, padding) waits while a late
 /// path delivers what it was handed (`ws::flight`), and what is queued behind it waits with
 /// it, as behind a frame the kernel is slow to take; audio goes on meanwhile, and so does a
-/// transfer's ping. The wait ends as well with a frame a sender awaits queued behind it, and
-/// after `FLIGHT_HOLD_MAX_S`. Ends when the connection is aborted, the sink fails, or the
-/// client is dropped.
+/// transfer's ping. The wait ends as well with a frame a sender awaits or a reply
+/// (`Client::reply`) queued behind it, and after `FLIGHT_HOLD_MAX_S`. Ends when the connection
+/// is aborted, the sink fails, or the client is dropped.
 pub async fn run_writer<S>(
     client: Arc<Client>,
     mut rx: mpsc::UnboundedReceiver<Outgoing>,
@@ -1022,9 +1090,9 @@ pub async fn run_writer<S>(
             lane(out, &mut audio, &mut rest);
         }
         // A bulk frame at the head of the rest waits for a late path, and what is queued
-        // behind it with it, but never a frame a sender awaits (a reply the reader's own
-        // handler waits on would keep it from the acks that end the wait, and a bounded
-        // send would run out of time), and never longer than `FLIGHT_HOLD_MAX_S`.
+        // behind it with it, but never a frame a sender awaits or a reply (a bounded send
+        // would run out of time, and a reply answers what the page waits on), and never
+        // longer than `FLIGHT_HOLD_MAX_S`.
         let held = rest
             .front()
             .and_then(|out| out.bulk.as_ref())
@@ -1032,7 +1100,7 @@ pub async fn run_writer<S>(
             && !rest
                 .iter()
                 .skip(1)
-                .any(|out| out.bulk.is_none() && out.done.is_some())
+                .any(|out| out.bulk.is_none() && (out.done.is_some() || out.reply))
             && now() - *held_since.get_or_insert_with(now) < FLIGHT_HOLD_MAX_S;
         let next = audio.pop_front().or_else(|| {
             if held {
@@ -1063,7 +1131,7 @@ pub async fn run_writer<S>(
             }
             continue;
         };
-        client.dequeued(out.frame.len());
+        client.dequeued(&out);
         if out.stale_at.is_some_and(|stale_at| now() > stale_at) {
             let dropped = client.stale_audio.fetch_add(1, Ordering::Relaxed) + 1;
             if dropped.is_power_of_two() {
@@ -1115,7 +1183,7 @@ pub async fn run_writer<S>(
     let mut left = audio;
     left.extend(rest);
     while let Some(out) = left.pop_front().or_else(|| rx.try_recv().ok()) {
-        client.dequeued(out.frame.len());
+        client.dequeued(&out);
         if let Some(done) = out.done {
             let _ = done.send(Err(SendError::Closed));
         }
@@ -1289,7 +1357,7 @@ pub(crate) mod testing {
                         out = rx.recv() => match out { Some(out) => out, None => break },
                         _ = abort.changed() => break,
                     };
-                    task_client.dequeued(out.frame.len());
+                    task_client.dequeued(&out);
                     let len = out.frame.len();
                     let head: Vec<u8> = match &out.frame {
                         Frame::Text(t) => t.as_bytes().iter().take(4).copied().collect(),
@@ -1401,7 +1469,7 @@ pub(crate) mod testing {
             let task_client = client.clone();
             let task = tokio::spawn(async move {
                 while let Some(out) = rx.recv().await {
-                    task_client.dequeued(out.frame.len());
+                    task_client.dequeued(&out);
                     task_sent.lock().push(out.frame);
                     if let Some(done) = out.done {
                         let _ = done.send(Ok(()));

@@ -4,8 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Client bindings for the KDE output protocols, generated from the XMLs
-//! vendored under `protocols/`.
+//! Client bindings for the KDE output and fake-input protocols, generated from
+//! the XMLs vendored under `protocols/`.
 //!
 //! Vendored rather than taken from `wayland-protocols-plasma` because that
 //! crate's bundled copies lag KDE, and the lag is fatal: KWin sends the mode
@@ -15,7 +15,8 @@
 //! spec does not know as a malformed message, killing the connection mid-read.
 //! The vendored XMLs know every event current KWin can leak; events KDE adds
 //! later stay unsent behind the low versions `kdeclient` binds, unless they
-//! too leak unguarded, which re-vendoring the XMLs cures.
+//! too leak unguarded, which re-vendoring the XMLs cures. The crate's
+//! `fake-input.xml` stops at version 5, before `keyboard_keysym`.
 
 /// `kde-output-device-v2.xml`: the per-output `kde_output_device_v2` globals
 /// and their `kde_output_device_mode_v2` children.
@@ -50,4 +51,20 @@ pub mod output_management {
     use self::__interfaces::*;
 
     wayland_scanner::generate_client_code!("./protocols/kde-output-management-v2.xml");
+}
+
+/// `fake-input.xml`: `org_kde_kwin_fake_input`, at the version that types
+/// keysyms (`keyboard_keysym`, version 6).
+#[allow(missing_docs, non_upper_case_globals, unused_imports, clippy::all)]
+pub mod fake_input {
+    use wayland_client;
+    use wayland_client::protocol::*;
+
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("./protocols/fake-input.xml");
+    }
+    use self::__interfaces::*;
+
+    wayland_scanner::generate_client_code!("./protocols/fake-input.xml");
 }

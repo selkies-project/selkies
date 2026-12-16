@@ -15,8 +15,10 @@
  * decodes -- full frames through one decoder, JPEG's stripes decoded and
  * composited there, acked from the socket worker (received id for full
  * frames, presented id for stripes) -- and carries the microphone and
- * webcam encoders' frames out over their own ports: nothing occupying the
- * page's thread can interrupt any of them.
+ * webcam encoders' frames out over their own ports: in Chromium nothing
+ * occupying the page's thread can interrupt any of them, while Gecko and
+ * WebKit's Linux ports hold what the worker sends with that thread
+ * (`SOCKET_WORKER_SRC`).
  * Binary messages are typed by their first byte. From the server: `0x01`
  * audio (Opus, with the RED redundancy layout documented on
  * extractOpusFrames), `0x03` a JPEG stripe (`u8 reserved`, `u16 frame id`,
@@ -7123,8 +7125,8 @@ function initWebsockets(): void {
  * Sends arrive from the page and keep their order, since one port delivers in
  * sequence. Gecko still routes a worker's WebSocket delivery through the
  * page's main thread, so there a stall costs what the playback worklet's
- * jitter depth cannot cover; Chromium and WebKit deliver to the worker
- * directly.
+ * jitter depth cannot cover, and WebKit's Linux ports hold what the worker
+ * sends with that thread too; Chromium delivers to the worker directly.
  */
 const SOCKET_WORKER_SRC = `
 let ws = null, audioPort = null, audioOn = true, primary = true;
@@ -8150,7 +8152,8 @@ class WorkerWebSocket {
    * in-place reconnect. The socket is read in a worker unless
    * `socket_worker=false` or the page's policy refuses workers
    * (`workersBlocked`): then on the page, where a busy thread costs audio its
-   * cadence, which is still better than no session. Engines report that
+   * cadence, as it does in Gecko with the worker too (`SOCKET_WORKER_SRC`),
+   * which is still better than no session. Engines report that
    * refusal after the worker was handed back, so a worker socket the policy
    * refused is replaced by a page socket in place.
    */
@@ -8187,7 +8190,8 @@ class WorkerWebSocket {
    */
   const sendBackpressureAck = (): void => {
     // While the divert runs, the socket worker acks the newest id itself, on
-    // this same cadence but immune to a stalled page.
+    // this same cadence, through a stalled page in Chromium; Gecko and
+    // WebKit's Linux ports hold its acks with the page (SOCKET_WORKER_SRC).
     if (videoDivertOn) return;
     if (websocket && websocket.readyState === WebSocket.OPEN) {
       try {
@@ -8317,10 +8321,7 @@ class WorkerWebSocket {
     }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
-    // WebKit's Linux ports ask for no still tiles: rendering in software, their video could stop presenting once tiles arrived.
-    if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) {
-      try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
-    }
+    try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
     window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
     if (!isSharedMode) {
       const settingsPrefix = `${storageAppName}_`;

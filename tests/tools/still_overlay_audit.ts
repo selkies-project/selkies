@@ -13,7 +13,9 @@
  * from the beginning again included, and a tile of another frame size
  * starts the canvas over. The canvas is sized, put in the page and given a
  * context only by the first tile; it sits at the shown sink's box above it,
- * takes no pointer, and shows only while it holds a tile and a sink is shown. The canvas, its context,
+ * takes no pointer, and shows only while it holds a tile and a sink is shown. Over a `<video>` sink
+ * that has presented no frame of its stream, tiles are drawn only once it presents one, and a
+ * reset before that frame drops them. The canvas, its context,
  * the decoder, and the observers are stand-ins: the context keeps which tile
  * covers each pixel.
  *
@@ -66,7 +68,10 @@ const sink = {
     getBoundingClientRect: () => ({ left: 10, top: 60, width: 64, height: 32 }),
 };
 let sinkShown = true;
+/** The stand-in for the `<video>` class, which the overlay tells its sinks apart by. */
+class VideoStandIn {}
 Object.assign(globalThis, {
+    HTMLVideoElement: VideoStandIn,
     document: { createElement: () => canvas },
     getComputedStyle: () => ({ display: sinkShown ? 'block' : 'none', objectFit: 'contain', imageRendering: 'pixelated' }),
     ResizeObserver: class { observe(): void {} disconnect(): void {} },
@@ -148,5 +153,40 @@ check('the canvas hides once a clear took its last tile off', canvas.style.cssTe
 sinkShown = false;
 overlay.reset();
 check('with no sink shown the canvas hides', canvas.style.display === 'none' || canvas.style.cssText.includes('display:none'), canvas.style);
+
+sinkShown = true;
+/** The video's frame callbacks asked for, called by hand as it presents, and the frames it presented. */
+const frames: (() => void)[] = [];
+let presentedFrames = 0;
+const video = Object.assign(new VideoStandIn(), {
+    isConnected: true, parentElement: container,
+    getBoundingClientRect: () => ({ left: 10, top: 60, width: 64, height: 32 }),
+    requestVideoFrameCallback: (callback: () => void): number => frames.push(callback),
+    getVideoPlaybackQuality: () => ({ totalVideoFrames: presentedFrames }),
+});
+const overVideo = createStillOverlay(() => [standIn<HTMLElement>(video)]);
+overVideo.receive(message(2, 1, FRAME, []));
+const asked = decoded;
+overVideo.receive(tile(2, 0, 0, 16, 16, 'v'));
+await land();
+check('over a <video> that presented no frame yet, a tile waits for its first', decoded === asked && at(0, 0) === null, decoded - asked);
+presentedFrames++;
+for (const presented of frames.splice(0)) presented();
+await land();
+check('and is drawn once the video presents it', at(0, 0) === 'v', at(0, 0));
+
+overVideo.receive(message(2, 3, FRAME, []));
+overVideo.receive(tile(4, 16, 0, 16, 16, 'w'));
+await land();
+check('once the video presents, a tile after a reset is drawn at once', at(16, 0) === 'w' && frames.length === 0, [at(16, 0), frames.length]);
+
+presentedFrames = 0;
+overVideo.receive(message(2, 5, FRAME, []));
+overVideo.receive(tile(6, 32, 0, 16, 16, 'x'));
+overVideo.receive(message(2, 7, FRAME, []));
+presentedFrames++;
+for (const presented of frames.splice(0)) presented();
+await land();
+check('a reset before that first frame drops the tiles waiting for it', at(32, 0) === null, at(32, 0));
 
 process.exit(failed ? 1 : 0);
