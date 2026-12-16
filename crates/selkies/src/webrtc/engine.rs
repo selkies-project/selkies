@@ -34,9 +34,11 @@
 //! Every channel message is dispatched in arrival order by one consumer per channel through a
 //! bounded queue (`spawn_consumer`): running one handler at a time is what guarantees ordering, as
 //! a key-up finishing before its key-down would stick the key. Compression is negotiated per channel
-//! by the `_gz,1` handshake; every display page and viewer handshakes independently. The input
-//! gates share their prefix lists with the WebSockets gate (`input::authority`), and secure-mode
-//! checks read the live token table per message, so a re-provisioning is honored at once.
+//! by the `_gz,1` handshake; every display page and viewer handshakes independently. `_sent,<n>`
+//! is echoed with its counter, to any role, as on the WebSockets plane: a page's round trip. The
+//! input gates share their prefix lists with the WebSockets gate (`input::authority`), and
+//! secure-mode checks read the live token table per message, so a re-provisioning is honored at
+//! once.
 //!
 //! Lock order: `peers` and `displays` are taken for short sections and never across an await, and
 //! neither is held while taking the other's writers.
@@ -1484,8 +1486,9 @@ impl RtcEngine {
     /// Pre-filter one channel message before the input dialect, in order: a gzip'd payload is
     /// inflated under a bound (the negotiated size caps only the compressed form), any other binary
     /// frame dropped, said once per peer, since every verb is text; `_gz,1` marks the channel and is
-    /// echoed; a controller's `_stats` says whether its stats are open, a viewer's is dropped; a
-    /// viewer's `SETTINGS` is connection sync only; a viewer sends only the allow-listed messages,
+    /// echoed; `_sent,<n>` is echoed with its counter; a controller's `_stats` says whether its
+    /// stats are open, a viewer's is dropped; a viewer's `SETTINGS` is connection sync only; a
+    /// viewer sends only the allow-listed messages,
     /// a read-write collaborator also the keyboard, mouse, and clipboard set, with blur and
     /// visibility noise dropped silently; the secure-mode and gamepad gates apply; `STOP_VIDEO`,
     /// `START_VIDEO`, `STOP_AUDIO`, and `START_AUDIO` pause this peer alone (audio ahead of the viewer
@@ -1555,6 +1558,12 @@ impl RtcEngine {
         if msg == "_still,1" {
             if let Some(channel) = channel {
                 channel.start_still();
+            }
+            return;
+        }
+        if let Some(n) = msg.strip_prefix("_sent,") {
+            if let (Ok(n), Some(channel)) = (n.parse::<u64>(), channel) {
+                channel.send_text(format!("_sent,{n}"));
             }
             return;
         }

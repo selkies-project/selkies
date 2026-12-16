@@ -41,7 +41,8 @@
   `protocol.rs`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),
   `input` (`Dispatcher::on_message`, the input authority in `authority.rs`: one table of every verb and the least
-  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused),
+  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused;
+  ahead of it each transport echoes `_sent,<n>` to any role),
   `core` (`Role`), and on a Wayland session the display control socket (`display/control.rs`,
   `$XDG_RUNTIME_DIR/selkies-display-<the compositor's socket name>`, mode 0600, a peer of another uid closed
   unanswered), which takes one `resize WxH` line from `selkies resize` and sizes the primary's screen, fitted

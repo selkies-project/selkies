@@ -19,7 +19,7 @@
 //! `_sent,<n>` is echoed as it is: when the echo reaches the page, everything the page sent
 //! before it has left the browser, which lets the page discount what the browser's
 //! `bufferedAmount` still counts of it (Firefox keeps a message counted after it went out when
-//! a pong left during it).
+//! a pong left during it). It is also a page's round trip (the web core's `lib/page-ping.ts`).
 //!
 //! The loop never waits on its own page reading a reply: a reply is queued and watched off
 //! the loop (`Client::reply`), so input, the heartbeat and the abort keep running while a frame
