@@ -25,9 +25,9 @@
 //! the loop (`Client::reply`), so input, the heartbeat and the abort keep running while a frame
 //! ahead of it stands in a stalled path. Only the handshake waits on its own sends, watched,
 //! and a `KILL` ahead of a close waits `BOUNDED_SEND_SECONDS` at most. A broadcast a message
-//! causes (the stream resolution, a display's settings) is still awaited, watched, across every
-//! page it goes to, so a page that stops reading holds another page's loop until the stall
-//! bound drops it.
+//! causes (the stream resolution, a display's settings) is queued to every page it goes to
+//! and watched off the loop (`WsService::tell`), so a page that stops reading holds up no
+//! other page's loop and is still dropped at its own stall bound.
 //!
 //! Dispatch order: `_gz,1`, `_pad,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
 //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;

@@ -3789,3 +3789,82 @@ async fn a_page_asking_faster_than_it_reads_is_dropped() {
     let _ = conn.handle_text("_sent,1").await;
     assert!(socket.client.aborted(), "past it the page is dropped");
 }
+
+/// A broadcast a page's message causes holds up neither that page's read loop nor its input
+/// behind another page that stopped reading; the triggering page is told in order, and the
+/// page that takes nothing is still dropped at its own stall bound.
+#[tokio::test]
+async fn a_broadcast_to_a_page_that_stopped_reading_holds_up_no_other_page() {
+    let liveness = crate::ws::client::Liveness {
+        stall_s: 1.0,
+        probe_s: 0.05,
+    };
+    let rig = Rig::with_timings(crate::ws::server::Timings {
+        reconnect_grace_s: 0.05,
+        hidden_owner_handoff_s: 0.05,
+        idle_owner_handoff_s: 3.0,
+        backpressure_check_s: 3600.0,
+        liveness,
+    });
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let dead = FakeSocket::new(rig.service.next_client_id(), 0.0, 0, liveness);
+    let mut dead_conn =
+        crate::ws::handler::Connection::new(rig.service.clone(), dead.client.clone());
+    rig.service.st.lock().last_connections.clear();
+    assert!(dead_conn.handshake("", "", None).await);
+    // A key frame the far side never takes, ahead of everything queued after it.
+    dead.client
+        .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![
+            0u8;
+            100_000
+        ])));
+    let mut beside = rig.controller().await;
+    beside.clear().await;
+    let joined = tokio::time::timeout(
+        Duration::from_millis(300),
+        beside.say(r#"SETTINGS,{"tabId":"b","initialClientWidth":640,"initialClientHeight":480}"#),
+    )
+    .await;
+    assert!(
+        joined.is_ok(),
+        "the join's stream-resolution broadcast holds the joining page's loop"
+    );
+    let typed = tokio::time::timeout(Duration::from_millis(300), beside.say("kd,65")).await;
+    assert!(
+        typed.is_ok() && rig.input.messages.lock().iter().any(|m| m.0 == "kd,65"),
+        "the key typed after the join is dispatched"
+    );
+    let order: Vec<String> = beside
+        .texts()
+        .await
+        .into_iter()
+        .filter(|t| {
+            t.contains("\"stream_resolution\"")
+                || t == "PIPELINE_RESETTING primary"
+                || t.contains("\"display_settings\"")
+        })
+        .collect();
+    assert!(
+        order.len() == 3
+            && order[0].contains("\"stream_resolution\"")
+            && order[1] == "PIPELINE_RESETTING primary"
+            && order[2].contains("\"display_settings\""),
+        "the joining page is told its resolution, the reset and its settings, in order: {order:?}"
+    );
+    assert!(
+        !dead.client.aborted(),
+        "the page that stopped reading is kept until its stall bound"
+    );
+    for _ in 0..300 {
+        if dead.client.aborted() && !rig.service.reg.lock().clients.contains_key(&dead.client.id) {
+            break;
+        }
+        settle().await;
+    }
+    assert!(
+        dead.client.aborted() && !rig.service.reg.lock().clients.contains_key(&dead.client.id),
+        "and then dropped and taken out of the registry"
+    );
+    dead.stop();
+}

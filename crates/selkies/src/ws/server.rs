@@ -1813,10 +1813,14 @@ impl WsService {
 
     // ---- what the pages are told -------------------------------------------------------------
 
-    /// One text to `clients`, watched: the dead leave the registry.
+    /// One text to `clients`, queued on each before this returns and watched off the caller:
+    /// a page that stopped reading holds up neither the caller (a page's read loop among
+    /// them) nor the other pages, and leaves the registry once its watch drops it.
     pub(crate) async fn tell(&self, clients: &[Arc<Client>], text: &str) {
-        let dropped = broadcast_text(clients, text, true).await;
-        self.discard(&dropped);
+        let delivered = broadcast_text(clients, text).await;
+        let service = self.arc();
+        self.runtime
+            .spawn(async move { service.discard(&delivered.await) });
     }
 
     pub(crate) async fn tell_everyone(&self, text: &str) {
