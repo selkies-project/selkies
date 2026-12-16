@@ -11,6 +11,12 @@ Over WebSockets a browser short of WebCodecs still gets the whole session. Where
 
 The core is embeddable in any HTML5 page and is what a custom interface builds on, through `window` messaging; [Session Sharing](../usage.md#session-sharing) and [Secure Mode](../secure-mode.md) describe the URLs a page is opened with.
 
+### Page ping
+
+A still screen sends nothing, so a page that embeds the core can ask for a round trip. It posts `{type: 'pagePing', id}` to the core's window, from the same origin, and the core answers the window that posted it: `{type: 'pagePong', id, rtt_ms}` when the server's echo arrives, however late, or `{type: 'pagePong', id, error: 'closed'}` when there is no connection or it drops first. After a `closed`, ask again once the stream is back. With 64 pings unanswered, further ones are ignored.
+
+The core sets no deadline; the asking page does. A busy page or a hidden tab can delay both that timer and the answer, so a page whose timer ran late should wait once more before it treats the connection as lost. An answer shows that the connection works and the server reads it, not that the desktop is being captured or drawn. A shared WebRTC viewer (`#shared`, `#player2` to `#player4`) handles no window messages, this one included.
+
 ## Dashboard
 
 One dashboard ships with the client, [`selkies-dashboard`](https://github.com/selkies-project/selkies/tree/main/web/selkies-dashboard): React and TypeScript over the core's `window` messaging, with one set of panels (the video, screen, and audio settings, stats, shortcuts, clipboard, files, printing, apps, sharing, and gamepads) and the stream toggles for the display, audio, microphone, webcam, and gamepad, painted by one of three layouts:

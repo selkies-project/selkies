@@ -147,6 +147,8 @@ declare global {
     video?: boolean;
     microphone?: boolean;
     gamepad?: boolean;
+    /** A `pagePing`'s own name, posted back on its `pagePong` (`lib/page-ping.ts`). */
+    id?: unknown;
   }
 
   interface Navigator {
