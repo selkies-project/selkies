@@ -2432,6 +2432,28 @@ async fn gates_hold_a_viewer_to_its_list() {
 }
 
 #[tokio::test]
+async fn a_sent_probe_is_echoed_on_its_channel_to_any_role() {
+    let (engine, host) = engine_rig();
+    for (id, role) in [("v1", ClientType::Viewer), ("c1", ClientType::Controller)] {
+        start(&engine, id, role, "primary").await;
+        let (channel, mut rx) = ChannelTx::recording();
+        engine.peers.lock().get_mut(id).unwrap().channel = Some(channel);
+        for msg in ["_sent,x", "_sent,-1", "_sent,7"] {
+            engine
+                .on_input_channel_message(Message::Text(msg.into()), ChannelKind::Input, id)
+                .await;
+        }
+        assert_eq!(rx.try_recv().ok(), Some(ChannelOut::Text("_sent,7".into())));
+        assert!(rx.try_recv().is_err(), "only a counter is echoed");
+    }
+    assert!(
+        host.messages.lock().is_empty(),
+        "nothing reaches the input stack"
+    );
+    engine.stop_all_rtc_connections().await;
+}
+
+#[tokio::test]
 async fn gates_secure_mode_reads_the_live_table() {
     settings_installed();
     let host = Arc::new(RecordingHost::default());
