@@ -1275,6 +1275,36 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
     );
 }
 
+/// What changed under a page's tiles while its path was cut reaches it once the path heals, or the
+/// tiles would stay over the video: the capture says it once.
+#[tokio::test]
+async fn a_peer_whose_path_is_cut_is_sent_the_still_updates() {
+    use crate::webrtc::peer::PeerState;
+    use crate::ws::protocol::still_message;
+    use pixelflux::sink::StillUpdate;
+    let (engine, _host) = engine_rig();
+    start(&engine, "cut", ClientType::Controller, "primary").await;
+    let (channel, mut rx) = ChannelTx::recording();
+    channel.start_still();
+    engine.peers.lock().get_mut("cut").unwrap().channel = Some(channel);
+    let clear = |stamp| StillUpdate::Clear {
+        stamp,
+        width: 64,
+        height: 32,
+        rects: vec![[0, 0, 16, 16]],
+    };
+    for (stamp, state) in [(1, PeerState::Connected), (2, PeerState::Disconnected)] {
+        engine.peers.lock().get_mut("cut").unwrap().state = state;
+        engine.consume_still("primary", &[clear(stamp)]);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ChannelOut::Binary(still_message(&clear(stamp)))),
+            "{state:?}"
+        );
+    }
+    engine.stop_all_rtc_connections().await;
+}
+
 #[tokio::test]
 async fn video_declined_is_said_once_the_channel_is_open() {
     let (engine, _host) = engine_rig();

@@ -600,13 +600,14 @@ impl RtcEngine {
     }
 
     /// A display's still screen updates, toward every page of the display whose input channel
-    /// takes them (`ChannelTx::send_still`).
+    /// takes them (`ChannelTx::send_still`). A page whose path is cut is among them: an update is
+    /// said once, and the reliable channel carries it when the path heals.
     pub fn consume_still(&self, display_id: &str, updates: &[StillUpdate]) {
         let channels: Vec<ChannelTx> = self
             .peers
             .lock()
             .iter()
-            .filter(|(_, p)| p.display_id == display_id && p.state == PeerState::Connected)
+            .filter(|(_, p)| p.display_id == display_id)
             .filter_map(|(_, p)| p.channel.clone().filter(ChannelTx::is_open))
             .collect();
         if channels.is_empty() {
