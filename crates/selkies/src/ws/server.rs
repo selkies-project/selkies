@@ -2064,22 +2064,17 @@ impl WsService {
     pub(crate) async fn send_current_cursor(&self, client: &Client) {
         if let Some(cursor) = self.refresh_cursor_cache().await {
             debug!(target: "ws", "Sending current cursor to client {}", client.remote);
-            if let Err(e) = client.send(Frame::text(format!("cursor,{cursor}"))).await {
-                warn!(target: "ws", "Failed to send current cursor to client {}: {e}", client.remote);
-            }
+            client.reply(Frame::text(format!("cursor,{cursor}")));
         }
     }
 
     /// Tell one client where the focused text field's caret is, at connect, where the session
     /// reports a caret.
-    pub(crate) async fn send_current_caret(&self, client: &Client) {
+    pub(crate) fn send_current_caret(&self, client: &Client) {
         let Some(caret) = self.input().and_then(|input| input.current_caret()) else {
             return;
         };
-        let message = format!("system,{}", json!({"action": caret}));
-        if let Err(e) = client.send(Frame::text(message)).await {
-            warn!(target: "ws", "Failed to send the text caret to client {}: {e}", client.remote);
-        }
+        client.reply(Frame::text(format!("system,{}", json!({"action": caret}))));
     }
 
     /// Broadcast a cursor change from pixelflux's cursor thread, cached for late joiners.

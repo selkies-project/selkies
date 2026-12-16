@@ -3713,3 +3713,79 @@ fn an_operators_color_scheme_is_locked() {
         &[],
     );
 }
+
+/// A reply the socket cannot take holds up nothing the page sends after it, and the socket,
+/// whose far side takes nothing, is dropped.
+#[tokio::test]
+async fn a_reply_the_socket_cannot_take_holds_up_no_input() {
+    let liveness = crate::ws::client::Liveness {
+        stall_s: 0.5,
+        probe_s: 0.05,
+    };
+    let rig = Rig::with_timings(crate::ws::server::Timings {
+        reconnect_grace_s: 0.05,
+        hidden_owner_handoff_s: 0.05,
+        idle_owner_handoff_s: 3.0,
+        backpressure_check_s: 3600.0,
+        liveness,
+    });
+    let socket = FakeSocket::new(rig.service.next_client_id(), 0.0, 0, liveness);
+    let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
+    assert!(conn.handshake("", "", None).await);
+    let _ = conn
+        .handle_text(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc"}"#)
+        .await;
+    // A key frame the far side never takes, ahead of everything queued after it.
+    socket
+        .client
+        .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![
+            0u8;
+            100_000
+        ])));
+    let echo = tokio::time::timeout(Duration::from_secs(1), conn.handle_text("_sent,1")).await;
+    assert!(echo.is_ok(), "the echo of _sent holds the read loop");
+    let typed = tokio::time::timeout(Duration::from_secs(1), conn.handle_text("kd,65")).await;
+    assert!(
+        typed.is_ok() && rig.input.messages.lock().iter().any(|m| m.0 == "kd,65"),
+        "the key typed after the echo is dispatched"
+    );
+    for _ in 0..100 {
+        if socket.client.aborted() {
+            break;
+        }
+        settle().await;
+    }
+    assert!(
+        socket.client.aborted(),
+        "the socket that takes nothing is dropped"
+    );
+}
+
+/// A page that reads, but slower than it asks for replies, is dropped once its unwritten
+/// replies pass the bound rather than growing the outbox.
+#[tokio::test]
+async fn a_page_asking_faster_than_it_reads_is_dropped() {
+    let rig = Rig::new();
+    let socket = FakeSocket::new(
+        rig.service.next_client_id(),
+        1024.0,
+        0,
+        crate::ws::client::Liveness::default(),
+    );
+    let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
+    assert!(conn.handshake("", "", None).await);
+    settle().await;
+    // A key frame the far side takes a kilobyte a second of.
+    socket
+        .client
+        .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![
+            0u8;
+            100_000
+        ])));
+    for _ in 0..crate::ws::client::MAX_UNWRITTEN_REPLIES {
+        let _ = conn.handle_text("_sent,1").await;
+    }
+    assert!(!socket.client.aborted(), "up to the bound the page is kept");
+    let _ = conn.handle_text("_sent,1").await;
+    assert!(socket.client.aborted(), "past it the page is dropped");
+}

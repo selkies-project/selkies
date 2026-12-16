@@ -115,7 +115,10 @@ impl Socket {
 }
 
 async fn request(addr: std::net::SocketAddr, headers: &str) -> (String, TcpStream, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
+    request_on(TcpStream::connect(addr).await.unwrap(), headers).await
+}
+
+async fn request_on(mut stream: TcpStream, headers: &str) -> (String, TcpStream, Vec<u8>) {
     stream
         .write_all(format!("GET /api/websockets HTTP/1.1\r\nHost: x\r\n{headers}\r\n").as_bytes())
         .await
@@ -265,4 +268,64 @@ async fn a_socket_speaks_the_wire_end_to_end() {
         rig.service.reg.lock().owners.contains_key("primary"),
         "its display waits out the grace"
     );
+}
+
+/// A page that stops reading while the server's socket to it is full still has what it sends
+/// read and dispatched, and the socket is dropped once it takes nothing.
+#[tokio::test]
+async fn a_page_that_stops_reading_still_has_its_input_read() {
+    let rig = Rig::with_timings(crate::ws::Timings {
+        reconnect_grace_s: 60.0,
+        backpressure_check_s: 3600.0,
+        liveness: crate::ws::client::Liveness {
+            stall_s: 1.0,
+            probe_s: 0.1,
+        },
+        ..Default::default()
+    });
+    let addr = serve(&rig).await;
+    let narrow = tokio::net::TcpSocket::new_v4().unwrap();
+    narrow.set_recv_buffer_size(4096).unwrap();
+    let (head, stream, rest) = request_on(narrow.connect(addr).await.unwrap(), UPGRADE).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let mut socket = Socket {
+        stream,
+        buffer: rest,
+    };
+    socket
+        .send(1, br#"SETTINGS,{"initialClientWidth":640,"initialClientHeight":480,"tabId":"t","encoder":"h264enc"}"#)
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let client = rig
+        .service
+        .reg
+        .lock()
+        .snapshot()
+        .pop()
+        .expect("the page joined");
+    // More than the kernel holds for a page that reads nothing more.
+    client.fire(crate::ws::client::Frame::Binary(bytes::Bytes::from(
+        vec![0u8; 32 << 20],
+    )));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    socket.send(1, b"_sent,1").await;
+    socket.send(1, b"kd,65").await;
+    let mut typed = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if rig.input.messages.lock().iter().any(|m| m.0 == "kd,65") {
+            typed = true;
+            break;
+        }
+    }
+    assert!(typed, "the key sent after the echo's request is dispatched");
+    let mut dropped = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if rig.service.reg.lock().clients.is_empty() {
+            dropped = true;
+            break;
+        }
+    }
+    assert!(dropped, "the socket that takes nothing leaves the registry");
 }
