@@ -132,7 +132,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, streamFillsBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import {
   createFileUploader
 } from './lib/file-upload.ts';
@@ -802,6 +802,13 @@ let appliedStreamDensity = 0;
 let reportedStreamDensity = 0;
 /** The last automatic request, as stream pixels and the CSS size it was built from. */
 let lastRequestedStreamRes: number[] | null = null;
+/**
+ * The operator's floor on the shorter side of an automatic request
+ * (`resize_min_short_side`); 0 for none. Stored as it arrives and read back on
+ * load, so a reload's first request is already floored rather than shrinking
+ * the live desktop until the settings come.
+ */
+let resizeMinShortSide = 0;
 /**
  * Hands the density to the input layer and, on a secondary whose density
  * moved (a HiDPI or UI-scaling change, or on X11 the primary's scale),
@@ -2114,6 +2121,7 @@ inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input
 trackpadSpeed = getFloatParam('trackpad_speed', 1);
 gamepadRumble = getBoolParam('gamepad_rumble', true);
 touchScroll = getBoolParam(TOUCH_SCROLL_KEY, false);
+resizeMinShortSide = getIntParam('resize_min_short_side', 0);
 enable_binary_clipboard = getBoolParam('enable_binary_clipboard', enable_binary_clipboard);
 clipboard_in_enabled = getBoolParam('clipboard_in_enabled', true);
 clipboard_seamless = getBoolParam('clipboard_seamless', true);
@@ -2204,6 +2212,15 @@ const alignResolution = (num: number): number => {
   const alignment = force_aligned_resolution ? 16 : 2;
   return Math.floor(num / alignment) * alignment;
 };
+
+/**
+ * An automatic request in stream pixels raised to the operator's floor
+ * (`floorStreamSize`), aligned.
+ * @param size Width and height.
+ * @returns
+ */
+const floorRequest = (size: number[]): number[] =>
+  floorStreamSize(size[0], size[1], resizeMinShortSide, force_aligned_resolution ? 16 : 2);
 
 
 /**
@@ -4181,8 +4198,8 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
         const rect = videoContainer ? videoContainer.getBoundingClientRect() : { width: window.innerWidth, height: window.innerHeight };
         settingsToSend['manual_resolution'] = false;
         
-        const [initW, initH] = capStreamSize(alignResolution(rect.width * dpr), alignResolution(rect.height * dpr))
-          .map(alignResolution);
+        const [initW, initH] = floorRequest(capStreamSize(alignResolution(rect.width * dpr), alignResolution(rect.height * dpr))
+          .map(alignResolution));
 
         settingsToSend['initialClientWidth'] = initW;
         settingsToSend['initialClientHeight'] = initH;
@@ -4202,7 +4219,9 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
 
 /**
  * Sends `r,WxH,displayId` with the aligned, DPR-scaled stream resolution,
- * scaled down on both sides together where one exceeds the 4080 cap; blocked in shared mode, where the viewer follows the controller.
+ * scaled down on both sides together where one exceeds the 4080 cap, or in
+ * auto mode up to the operator's floor on the shorter side (`floorRequest`);
+ * blocked in shared mode, where the viewer follows the controller.
  * @param width CSS pixels, or the exact size in manual mode.
  * @param height
  */
@@ -4238,6 +4257,8 @@ function sendResolutionToServer(width: number, height: number): void {
   const capped = realWidth > STREAM_SIDE_CAP || realHeight > STREAM_SIDE_CAP;
   if (capped) {
     [realWidth, realHeight] = capStreamSize(realWidth, realHeight).map(alignResolution);
+  } else if (!window.manual_resolution) {
+    [realWidth, realHeight] = floorRequest([realWidth, realHeight]);
   }
   lastRequestedStreamRes = (window.manual_resolution || capped) ? null : [realWidth, realHeight, width, height];
 
@@ -4389,9 +4410,10 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
 
 /**
  * Sizes the canvas for the stream's own resolution: the backing buffer at the
- * DPR-scaled size and the CSS box at the stream size, centered in the
+ * DPR-scaled size, raised to the operator's floor as the request is
+ * (`floorRequest`), and the CSS box at the stream size, centered in the
  * container, with the overlay input following. Where the buffer's alignment
- * leaves it short of the box, input maps through the box
+ * leaves it short of the box, or the floor past it, input maps through the box
  * (`streamResolutionDiverged`). The per-row JPEG stripe ids are reset as in
  * applyManualCanvasStyle.
  * @param streamWidth
@@ -4407,8 +4429,8 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
   canvasGeomDirty = true;
 
   const dpr = streamDensity();
-  const internalBufferWidth = alignResolution(streamWidth * dpr);
-  const internalBufferHeight = alignResolution(streamHeight * dpr);
+  const [internalBufferWidth, internalBufferHeight] =
+    floorRequest([alignResolution(streamWidth * dpr), alignResolution(streamHeight * dpr)]);
 
   if (canvas.width !== internalBufferWidth || canvas.height !== internalBufferHeight) {
     canvas.width = internalBufferWidth;
@@ -8398,8 +8420,8 @@ class WorkerWebSocket {
           height: window.innerHeight
         };
         settingsToSend['manual_resolution'] = false;
-        settingsToSend['initialClientWidth'] = alignResolution(rect.width * dpr);
-        settingsToSend['initialClientHeight'] = alignResolution(rect.height * dpr);
+        [settingsToSend['initialClientWidth'], settingsToSend['initialClientHeight']] =
+          floorRequest([alignResolution(rect.width * dpr), alignResolution(rect.height * dpr)]);
       }
 
       settingsToSend['scaling_dpi'] = effectiveScalingDpi();
@@ -9195,6 +9217,10 @@ class WorkerWebSocket {
               // Deployment policy the resize paths read; absent keeps resizing enabled.
               const er = obj.settings && obj.settings.enable_resize;
               if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+              const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
+              const floorMoved = floor !== resizeMinShortSide;
+              resizeMinShortSide = floor;
+              setIntParam('resize_min_short_side', floor);
               clipboard_in_enabled = clipboardDirectionOpen(obj.settings, 'in', getStringParam('clipboard_in_enabled', null));
               clipboard_out_enabled = clipboardDirectionOpen(obj.settings, 'out', getStringParam('clipboard_out_enabled', null));
               const ebc = obj.settings && obj.settings.enable_binary_clipboard;
@@ -9264,6 +9290,8 @@ class WorkerWebSocket {
               } else {
                   console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
                   enableAutoResize();
+                  // The connect's request went out before the floor was known.
+                  if (floorMoved) handleResizeUI_globalRef?.();
               }
               syncDecodePaceForStream(currentDecodePaceStream());
           }

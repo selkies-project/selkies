@@ -107,6 +107,7 @@ const SECTIONS: &[Section] = &[
             "manual_resolution",
             "manual_width",
             "manual_height",
+            "resize_min_short_side",
             "force_aligned_resolution",
             "scaling_dpi",
             "color_scheme",

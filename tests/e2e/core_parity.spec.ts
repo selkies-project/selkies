@@ -25,7 +25,11 @@
 // changing anti-aliasing applies to the visible sink immediately, including a
 // static desktop that sends no new video frames. Title: without ui_title the
 // browser tab takes the web root manifest's name, and an explicit ui_title
-// names it instead.
+// names it instead. Resolution floor: under `resize_min_short_side` a
+// phone-sized page asks for a desktop scaled up until its shorter side
+// reaches the floor, keeping the page's aspect ratio, and a click lands on the
+// desktop pixel under it, the desktop never shrinking under the floor over a
+// reload; without the floor it asks for its own size.
 //
 // The checks read the wire: r,WxH / js,* / cw,cb messages are tapped at
 // WebSocket.send and RTCDataChannel.send inside the page, clipboard reads at
@@ -69,6 +73,12 @@ const RESIZED_H = 680;
 const MANUAL_W = 2560;
 const MANUAL_H = 1440;
 const MANUAL_DPI = 120;
+// A landscape tablet's page, 1480x600 at the dpr, and a floor over its height:
+// one factor of 1.2 raises it to 1776x720.
+const PHONE_W = 740;
+const PHONE_H = 300;
+const FLOOR = 720;
+const FLOORED = [1776, 720] as const;
 
 declare global {
     interface Window {
@@ -99,8 +109,8 @@ interface Run {
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
 
 /** A dpr-2 page on the test server with the wire taps installed, loaded. */
-async function newPage(browser: Browser, { url, mode }: Run, extraInit: string[] = []): Promise<Page> {
-    const ctx = await browser.newContext({ viewport: { width: VIEW_W, height: VIEW_H }, deviceScaleFactor: DPR, permissions: [] });
+async function newPage(browser: Browser, { url, mode }: Run, extraInit: string[] = [], viewport = { width: VIEW_W, height: VIEW_H }): Promise<Page> {
+    const ctx = await browser.newContext({ viewport, deviceScaleFactor: DPR, permissions: [] });
     await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: url }).catch(() => undefined);
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
     await ctx.addInitScript({ content: WIRE_TAP });
@@ -589,6 +599,56 @@ function manifestWebRoot(): string {
     return root;
 }
 
+/**
+ * A landscape tablet's page under a resolution floor, or none: the desktop it
+ * gets, the request on the wire, and where three clicks land on the desktop.
+ */
+async function floorBlock(browser: Browser, run: Run, floor: number): Promise<void> {
+    const { res, host, mode } = run;
+    const want = floor ? FLOORED : [PHONE_W * DPR, PHONE_H * DPR] as const;
+    const label = floor ? `floor ${floor}` : 'no floor';
+    const page = await newPage(browser, run, [], { width: PHONE_W, height: PHONE_H });
+    try {
+        res.check(`${label}: video flowing`, Boolean(await waitVideo(page, mode)));
+        const realized = await waitRoot(host, want[0], want[1], 30);
+        res.check(`${label}: a ${PHONE_W}x${PHONE_H} page at dpr ${DPR} gets a ${want[0]}x${want[1]} desktop`,
+            rootMatches(realized, want[0], want[1]), `root=${JSON.stringify(realized)}`);
+        const sent = await resSent(page);
+        res.check(`${label}: and asks for it`, sent.at(-1) === `${want[0]}x${want[1]}`, sent);
+        // Input maps through the box once a frame at the new size is drawn.
+        await sleep(1500);
+        const [rw, rh] = realized ?? want;
+        const misses: unknown[] = [];
+        for (const [x, y] of [[150, 80], [370, 150], [600, 240]]) {
+            await page.mouse.click(x, y);
+            await sleep(300);
+            const at = await host.pointer();
+            const aim = [x * rw / PHONE_W, y * rh / PHONE_H];
+            if (!at || Math.abs(at[0] - aim[0]) > 3 || Math.abs(at[1] - aim[1]) > 3) misses.push({ css: [x, y], aim, at });
+        }
+        res.check(`${label}: clicks land on the desktop pixel under them`, misses.length === 0, JSON.stringify(misses));
+        if (floor) {
+            // The first request after a reload is already floored: the live desktop never shrinks to the page.
+            await page.reload({ waitUntil: 'load' });
+            const roots = new Set<string>();
+            let least = Infinity;
+            for (const until = Date.now() + 10000; Date.now() < until;) {
+                const root = await host.rootSize();
+                if (root) {
+                    least = Math.min(least, root[0], root[1]);
+                    roots.add(root.join('x'));
+                }
+                await sleep(100);
+            }
+            const again = await resSent(page);
+            res.check(`${label}: over a reload the desktop stays floored`, least >= floor && again.every((r) => r === `${want[0]}x${want[1]}`),
+                `roots ${[...roots].join(' ')}, requests ${JSON.stringify(again)}`);
+        }
+    } finally {
+        await page.context().close();
+    }
+}
+
 /** ui_title set: the tab takes it over the manifest's name. */
 async function titleBlock(browser: Browser, run: Run): Promise<void> {
     const { res, mode } = run;
@@ -625,6 +685,7 @@ for (const mode of ['webrtc', 'websockets']) {
                 await softKeyboardBlock(page, run);
                 await page.context().close();
                 await gamepadBlock(browser, run);
+                await floorBlock(browser, run, 0);
             } finally {
                 await browser.close();
             }
@@ -636,6 +697,15 @@ for (const mode of ['webrtc', 'websockets']) {
                 await clipboardDisabledBlock(browser, run);
                 await pinnedBlock(browser, run);
                 await titleBlock(browser, run);
+            } finally {
+                await browser.close();
+            }
+            await host.stop();
+            const third = await host.start({ label: `${mode}-floor`, mode, env: { SELKIES_WEB_ROOT: webRoot, SELKIES_RESIZE_MIN_SHORT_SIDE: String(FLOOR) } });
+            run = { res, host, url: third.url, mode };
+            browser = await launchChromium();
+            try {
+                await floorBlock(browser, run, FLOOR);
             } finally {
                 await browser.close();
             }

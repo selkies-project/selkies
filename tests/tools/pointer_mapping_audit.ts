@@ -8,7 +8,8 @@
  * The pointer lands on the stream pixel shown under it when the stream is
  * stretched over its box: a request is floored to the encoder's alignment
  * after the density multiplies it, so at a fractional density (a browser zoom,
- * a display scaling) the stream is smaller than the box's device pixels. Each
+ * a display scaling) the stream is smaller than the box's device pixels, and
+ * an operator's floor makes it larger. Each
  * core's own sizing function decides how the shared Input maps, over stand-in
  * elements.
  *
@@ -18,7 +19,7 @@
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { Input } from '../../web/selkies-web-core/lib/input.ts';
-import { streamFillsBox } from '../../web/selkies-web-core/lib/stream-density.ts';
+import { floorStreamSize, streamFillsBox } from '../../web/selkies-web-core/lib/stream-density.ts';
 import { CORE, WEB, declaration, readSource } from './core_source.ts';
 import { type StandIn, bare } from './stand_in.ts';
 
@@ -48,17 +49,20 @@ interface Page {
     css: [width: number, height: number];
     /** The size the server realized, the request's where absent. */
     realized?: [width: number, height: number];
+    /** The operator's floor on the shorter side (`resize_min_short_side`); none where absent. */
+    floor?: number;
 }
 
 /**
  * Lays the page out through its core and maps positions over it.
  * @returns The stream's size, whether it maps through the box, and the mapping.
  */
-function layOut({ transport, density, alignment, css, realized }: Page):
+function layOut({ transport, density, alignment, css, realized, floor = 0 }: Page):
         { stream: number[]; diverged: unknown; map: (x: number, y: number) => number[] } {
     const align = (size: number): number => Math.floor(size / alignment) * alignment;
+    const floorRequest = (size: number[]): number[] => floorStreamSize(size[0], size[1], floor, alignment);
     const [width, height] = css;
-    const stream = realized ?? [align(width * density), align(height * density)];
+    const stream = realized ?? floorRequest([align(width * density), align(height * density)]);
     const rect = { left: 5, top: 6, width, height };
     const webSocket = transport === 'WebSocket';
     const sink = {
@@ -82,7 +86,7 @@ function layOut({ transport, density, alignment, css, realized }: Page):
         const nothing = (): void => {};
         coreFunction(CORE, 'resetCanvasStyle', {
             canvas: sink, lastDrawnJpegStripeFrameId: {}, canvasGeomDirty: false, streamDensity: () => density,
-            alignResolution: align, syncWireGeom: nothing, streamFillsBox,
+            alignResolution: align, floorRequest, syncWireGeom: nothing, streamFillsBox,
             updateCanvasImageRendering: nothing, syncSinkToCanvasStyle: nothing,
         })(width, height);
     } else {
@@ -126,6 +130,20 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
     const { map } = layOut({ transport: 'WebRTC', density: 1, alignment: 2, css: [1920, 1080], realized: [1280, 720] });
     const at = map(960, 540);
     check('WebRTC: a resolution the server chose instead maps through the box', at.join() === '640,360', at);
+}
+
+for (const transport of ['WebSocket', 'WebRTC'] as const) {
+    for (const density of [1, 2]) {
+        const css: [number, number] = [740, 300];
+        const { stream, diverged, map } = layOut({ transport, density, alignment: 2, css, floor: 720 });
+        const off = [[0, 0], [0.25, 0.75], [0.5, 0.5], [1, 1]].map(([u, v]) => {
+            const [x, y] = map(css[0] * u, css[1] * v);
+            return Math.max(Math.abs(x - stream[0] * u), Math.abs(y - stream[1] * v));
+        });
+        check(`${transport} density ${density}: a stream raised to a 720 floor maps through its box to the pixel under the pointer`,
+            stream.join('x') === '1776x720' && diverged === true && Math.max(...off) <= 0.5,
+            `${stream.join('x')}, diverged ${String(diverged)}, off by ${Math.max(...off)}`);
+    }
 }
 
 console.log(`\n[pointer-mapping] ${failed ? 'FAILED' : 'OK'}`);

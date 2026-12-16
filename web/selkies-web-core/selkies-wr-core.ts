@@ -89,7 +89,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -129,7 +129,7 @@ import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
-import { errorName, messageOf, stringOr } from './lib/narrow.ts';
+import { errorName, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
 installAuthGuard();
@@ -714,6 +714,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let appliedStreamDensity = 0;
 	/** The density the last SETTINGS reported as the display scale. */
 	let reportedStreamDensity = 0;
+	/**
+	 * The operator's floor on the shorter side of an automatic request
+	 * (`resize_min_short_side`); 0 for none. Stored as it arrives and read back on
+	 * load, so a reload's first request is already floored rather than shrinking
+	 * the live desktop until the settings come.
+	 */
+	let resizeMinShortSide = 0;
 	/** The scale the last SETTINGS published, reconciled when the realized buffer settles. */
 	let reportedDisplayScale = 0;
 	/**
@@ -1754,15 +1761,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/**
 	 * The stream resolution `sendResolutionToServer` asks for `width` x `height`,
-	 * with the density it multiplied them by.
+	 * with the density it multiplied them by; an automatic one is raised to the
+	 * operator's floor (`floorStreamSize`).
 	 * @param width
 	 * @param height
 	 * @returns The width, the height, and the density.
 	 */
 	function streamResolution(width: number, height: number): number[] {
 		const dpr = window.manualResolution ? 1 : streamDensity();
-		const [w, h] = capStreamSize(alignResolution(width * dpr), alignResolution(height * dpr));
-		return [alignResolution(w), alignResolution(h), dpr];
+		let [w, h] = capStreamSize(alignResolution(width * dpr), alignResolution(height * dpr)).map(alignResolution);
+		if (!window.manualResolution) [w, h] = floorStreamSize(w, h, resizeMinShortSide, force_aligned_resolution ? 16 : 2);
+		return [w, h, dpr];
 	}
 
 	/**
@@ -1773,7 +1782,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * an auto resolution is CSS pixels times dpr unless CSS scaling is on. Both
 	 * scaled down, both sides together, until neither exceeds STREAM_SIDE_CAP
 	 * (4080), so a dpr-2 4K fullscreen never asks for a 7680-wide framebuffer
-	 * and keeps its aspect ratio.
+	 * and keeps its aspect ratio; an auto resolution whose shorter side is under
+	 * the operator's floor is scaled up to it the same way.
 	 * @param width
 	 * @param height
 	 */
@@ -3203,6 +3213,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			trackpadSpeed = getFloatParam('trackpad_speed', 1);
 			gamepadRumble = getBoolParam('gamepad_rumble', true);
 			touchScroll = getBoolParam(TOUCH_SCROLL_KEY, false);
+			resizeMinShortSide = getIntParam('resize_min_short_side', 0);
 			force_aligned_resolution = getBoolParam('force_aligned_resolution', false);
 
 			if (!isSharedMode) {
@@ -3884,6 +3895,10 @@ perms = parsed;
 				}
 				const er = obj.settings && obj.settings.enable_resize;
 				if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+				const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
+				const floorMoved = floor !== resizeMinShortSide;
+				resizeMinShortSide = floor;
+				setIntParam('resize_min_short_side', floor);
 				clipboard_in_enabled = clipboardDirectionOpen(obj.settings, 'in', getStringParam('clipboard_in_enabled', null));
 				clipboard_out_enabled = clipboardDirectionOpen(obj.settings, 'out', getStringParam('clipboard_out_enabled', null));
 				const ebc = obj.settings && obj.settings.enable_binary_clipboard;
@@ -3926,6 +3941,8 @@ perms = parsed;
 					}
 					console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
 					enableAutoResize();
+					// The connect's request went out before the floor was known.
+					if (floorMoved && input) handleResizeUI();
 				}
 
 				if (obj.settings.enable_webrtc_statistics && obj.settings.enable_webrtc_statistics.value === true) {

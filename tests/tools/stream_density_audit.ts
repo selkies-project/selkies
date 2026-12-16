@@ -21,7 +21,7 @@ const page = { devicePixelRatio: 2 } satisfies StandIn<Window>;
 Object.assign(globalThis, { window: page });
 
 const { streamDensity, publishedScale, autoScalingDpi, resolutionScalingDpi,
-        DPI_STOPS, capStreamSize, STREAM_SIDE_CAP } = await import(
+        DPI_STOPS, capStreamSize, floorStreamSize, STREAM_SIDE_CAP } = await import(
     '../../web/selkies-web-core/lib/stream-density.ts');
 
 let failed = 0;
@@ -228,6 +228,49 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
     const css = capStreamSize(2560, 1316, STREAM_SIDE_CAP / 2);
     check('the CSS size scales to the cap over the density, both sides together',
         css[0] === 2040 && css[1] === 1048, css);
+}
+
+{
+    const landscape = floorStreamSize(740, 300, 720, 2);
+    check('a landscape phone under the floor scales up to it, keeping its aspect ratio',
+        landscape[0] === 1776 && landscape[1] === 720, landscape);
+    const portrait = floorStreamSize(392, 694, 720, 2);
+    check('a portrait phone floors its shorter side, the width',
+        portrait[0] === 720 && portrait[1] === 1276, portrait);
+    const aligned = floorStreamSize(392, 694, 1080, 16);
+    check('each side rounds up to the alignment, so aligning cannot undercut the floor',
+        aligned[0] === 1088 && aligned[1] === 1920, aligned);
+    const above = floorStreamSize(1920, 1080, 720, 2);
+    check('a size whose shorter side reaches the floor is kept', above[0] === 1920 && above[1] === 1080, above);
+    const off = floorStreamSize(740, 300, 0, 2);
+    check('a floor of 0 changes nothing', off[0] === 740 && off[1] === 300, off);
+    const wide = floorStreamSize(4000, 100, 720, 2);
+    check('an extreme landscape stops at the cap, its height short of the floor',
+        wide[0] === STREAM_SIDE_CAP && wide[1] === 102, wide);
+    const tall = floorStreamSize(100, 3000, 720, 16);
+    check('an extreme portrait stops at the cap too',
+        tall[0] === 144 && tall[1] === STREAM_SIDE_CAP, tall);
+    const drawn = publishedScale({ stream: landscape, css: [740, 300], realized: landscape, density: 1 });
+    check('a floored stream publishes the scale its box draws it at', drawn === 2.4, drawn);
+    const empty = floorStreamSize(0, 0, 720, 2);
+    check('an empty size is left alone', empty[0] === 0 && empty[1] === 0, empty);
+    let worst = '';
+    for (const align of [1, 2, 16]) {
+        for (let w = 40; w <= 4080; w += 37) {
+            for (let h = 40; h <= 4080; h += 53) {
+                const floor = 720;
+                const [fw, fh] = floorStreamSize(w, h, floor, align);
+                const kept = Math.min(w, h) >= floor;
+                const capped = Math.max(fw, fh) === STREAM_SIDE_CAP;
+                const ok = kept ? (fw === w && fh === h)
+                    : (fw <= STREAM_SIDE_CAP && fh <= STREAM_SIDE_CAP && fw % align === 0 && fh % align === 0 &&
+                       (Math.min(fw, fh) >= floor || capped) &&
+                       Math.abs(fw / fh - w / h) <= (w / h) * 2 * align / Math.min(fw, fh));
+                if (!ok && !worst) worst = `${w}x${h} align ${align} -> ${fw}x${fh}`;
+            }
+        }
+    }
+    check('across sizes: the floor reached or the cap met, within the cap, aligned, the aspect ratio kept to a step a side', worst === '', worst);
 }
 
 console.log(`\n[stream-density] ${failed ? 'FAILED' : 'OK'}`);
