@@ -75,7 +75,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -145,6 +145,7 @@ import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
+import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
@@ -955,6 +956,8 @@ function applyTrackpadSpeed(): void {
         window.webrtcInput.setTrackpadSpeed(trackpadSpeed);
     }
 }
+/** Whether a one-finger drag in direct touch scrolls: the dashboards' toggle, persisted here. */
+let touchScroll = false;
 /** Whether pads play a game's rumble: the dashboards' toggle, persisted here. */
 let gamepadRumble = true;
 /** Applies the rumble toggle to the input handler. */
@@ -2110,6 +2113,7 @@ use_browser_cursors = getBoolParam('use_browser_cursors', true);
 inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input.rawPointerMotion));
 trackpadSpeed = getFloatParam('trackpad_speed', 1);
 gamepadRumble = getBoolParam('gamepad_rumble', true);
+touchScroll = getBoolParam(TOUCH_SCROLL_KEY, false);
 enable_binary_clipboard = getBoolParam('enable_binary_clipboard', enable_binary_clipboard);
 clipboard_in_enabled = getBoolParam('clipboard_in_enabled', true);
 clipboard_seamless = getBoolParam('clipboard_seamless', true);
@@ -5351,6 +5355,7 @@ const initializeInput = (): void => {
   applyEffectiveCursorSetting();
   inputToggles.applyAll();
   applyTrackpadSpeed();
+  inputInstance.setTouchScrollMode(touchScroll);
   applyGamepadRumble();
 
   if (overlayInput) {
@@ -5826,6 +5831,13 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         applyTrackpadSpeed();
       } else {
         console.warn("Invalid value received for setTrackpadSpeed:", message.value);
+      }
+      break;
+    case 'setTouchScroll':
+      if (typeof message.value === 'boolean') {
+        touchScroll = message.value;
+        setBoolParam(TOUCH_SCROLL_KEY, touchScroll);
+        window.webrtcInput?.setTouchScrollMode(touchScroll);
       }
       break;
     case 'setGamepadRumble':

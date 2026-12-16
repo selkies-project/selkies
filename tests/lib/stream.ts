@@ -56,19 +56,20 @@ export interface VideoSize {
  * a received chunk is required as well.
  * @param page The client.
  * @param timeoutS How long to wait.
+ * @param minWidth The narrowest canvas that counts as the stream's, under a phone's page width for one.
  * @returns The canvas size, or null on a timeout or a page that stopped answering.
  */
-export async function waitWsVideo(page: Page, timeoutS = 15): Promise<VideoSize | null> {
+export async function waitWsVideo(page: Page, timeoutS = 15, minWidth = 640): Promise<VideoSize | null> {
     const deadline = Date.now() + timeoutS * 1000;
     while (Date.now() < deadline) {
         try {
-            const info = await within(page.evaluate((): VideoSize | null => {
+            const info = await within(page.evaluate((least: number): VideoSize | null => {
                 if (!(Number(Reflect.get(window, 'videoChunksReceived')) > 0)) return null;
                 for (const c of document.querySelectorAll('canvas')) {
-                    if (c.width >= 640) return { w: c.width, h: c.height };
+                    if (c.width >= least) return { w: c.width, h: c.height };
                 }
                 return null;
-            }));
+            }, minWidth));
             if (info) return info;
         } catch (e) {
             if (!(e instanceof PageStalled)) throw e;

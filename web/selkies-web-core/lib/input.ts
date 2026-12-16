@@ -2015,6 +2015,7 @@ export class Input {
     _twoFinger!: TwoFingerGesture | null;
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
     _TAP_MAX_DURATION!: number;
+    _touchScrollMode!: boolean;
     _trackpadMode!: boolean;
     _trackpadTouches!: Map<number, TrackpadTouch>;
     _trackpadGestureMode!: string | null;
@@ -2245,11 +2246,13 @@ export class Input {
         this._activeTouches = new Map();
         this._activeTouchIdentifier = null;
         this._isTwoFingerGesture = false;
-        /** The two-finger gesture in progress in either touch mode (`_twoFingerStart`), or null. */
+        /** The scroll or pinch in progress (`_twoFingerStart`): two fingers in either touch mode, or one under `setTouchScrollMode`; else null. */
         this._twoFinger = null;
         this._TAP_THRESHOLD_DISTANCE_SQ = 10*10;
         /** How long a finger that shared the screen with another may stay down and still tap, in milliseconds. */
         this._TAP_MAX_DURATION = 250;
+        /** Whether a one-finger drag in direct touch scrolls rather than drags (`setTouchScrollMode`). */
+        this._touchScrollMode = false;
         this._trackpadMode = false;
         this._trackpadTouches = new Map();
         this._trackpadGestureMode = null;
@@ -5100,6 +5103,19 @@ export class Input {
     }
 
     /**
+     * Switches one-finger scrolling in direct touch: a drag scrolls as two
+     * fingers do (`_handleTouchEvent`) instead of holding the left button.
+     * Trackpad mode is left as it is. Clears touch state and any held button.
+     * @param enabled
+     */
+    setTouchScrollMode(enabled: boolean): void {
+        const newMode = !!enabled;
+        if (this._touchScrollMode === newMode) return;
+        this._touchScrollMode = newMode;
+        this._resetPointerState();
+    }
+
+    /**
      * The transport connected again: a trackpad page asks the new connection
      * for the pointer echo, since the last one's ended with it.
      */
@@ -5388,10 +5404,18 @@ export class Input {
      * Direct touch: a tap clicks at the touch point, a drag beyond the tap
      * threshold holds the left button, a long press right-clicks, two fingers
      * scroll or pinch (`_twoFingerMove`), and a third finger releases
-     * everything. A stylus is left to the pen pointer path, which presses at
-     * contact and carries the barrel button: iPadOS reports an Apple Pencil
-     * as pen pointer events and as touches whose `touchType` is `stylus`,
-     * and taking both would click twice. In trackpad mode the pen pointer
+     * everything. Under `setTouchScrollMode` a drag scrolls instead: the
+     * pointer goes once to where the finger landed, for the scroll to reach
+     * the window there, and the finger's travel runs through the two-finger
+     * scroll with both points on it, which can never read as a pinch. A finger
+     * a two-finger gesture left on the glass scrolls from where it is rather
+     * than from where it landed. The finger that scrolls owns the gesture
+     * (`_activeTouchIdentifier`) as a dragging one does, `_twoFinger` set
+     * telling the two apart, so its lift clicks nothing. A stylus is left to
+     * the pen pointer path, which presses at contact and carries the barrel
+     * button: iPadOS reports an Apple Pencil as pen pointer events and as
+     * touches whose `touchType` is `stylus`, and taking both would click
+     * twice. In trackpad mode the pen pointer
      * path sends nothing, so there the stylus is a finger on the trackpad.
      */
     _handleTouchEvent(event: TouchEvent): void {
@@ -5489,7 +5513,11 @@ export class Input {
             const [singleTouchID] = this._activeTouches.keys();
             const touchData = this._activeTouches.get(singleTouchID)!;
             if (this._activeTouchIdentifier === singleTouchID) {
-                this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY }); this._sendMouseState();
+                if (this._twoFinger) {
+                    this._twoFingerMove(touchData.currentX, touchData.currentY, touchData.currentX, touchData.currentY);
+                } else {
+                    this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY }); this._sendMouseState();
+                }
                 activeTouchMoved = true; preventDefault = true;
             } else if (this._activeTouchIdentifier === null && !touchData.longPressCompleted) {
                 const dx = touchData.currentX - touchData.startX;
@@ -5498,8 +5526,17 @@ export class Input {
                 if (distSq >= TAP_THRESHOLD_DISTANCE_SQ_LOGICAL) {
                     if (this._longPressTimer && singleTouchID === this._longPressTouchIdentifier) { clearTimeout(this._longPressTimer); this._longPressTimer = null; }
                     this._activeTouchIdentifier = singleTouchID;
-                    this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY });
-                    this.buttonMask |= 1; this._sendMouseState();
+                    if (this._touchScrollMode) {
+                        const x = touchData.shared ? touchData.currentX : touchData.startX;
+                        const y = touchData.shared ? touchData.currentY : touchData.startY;
+                        this._calculateTouchCoordinates({ clientX: x, clientY: y }); this._sendMouseState();
+                        this._twoFingerStart(x, y, x, y);
+                        this._twoFingerMove(touchData.currentX, touchData.currentY, touchData.currentX, touchData.currentY);
+                    } else {
+                        this._twoFinger = null;
+                        this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY });
+                        this.buttonMask |= 1; this._sendMouseState();
+                    }
                     activeTouchMoved = true; preventDefault = true;
                 } else { preventDefault = true; }
             }
@@ -5542,7 +5579,11 @@ export class Input {
                         this._calculateTouchCoordinates(endedTouch); this._longPressClick(); preventDefault = true;
                     }
                 } else if (!swipeDetected && identifier === this._activeTouchIdentifier) {
-                    this._calculateTouchCoordinates(endedTouch); this.buttonMask &= ~1; this._sendMouseState();
+                    if (this._twoFinger) {
+                        this._twoFinger = null;
+                    } else {
+                        this._calculateTouchCoordinates(endedTouch); this.buttonMask &= ~1; this._sendMouseState();
+                    }
                     this._activeTouchIdentifier = null; preventDefault = true;
                 }
                 this._activeTouches.delete(identifier);

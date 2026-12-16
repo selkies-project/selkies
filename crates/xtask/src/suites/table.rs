@@ -569,7 +569,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/touch.spec.ts",
         tier: "e2e",
         timeout: 1200,
-        selectors: &["x11", "wl"],
+        selectors: &["x11", "wl", "scroll"],
         name: None,
     },
     Suite {

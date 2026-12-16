@@ -9,10 +9,10 @@
  * handle there or by Ctrl+Shift+M. Its header carries the wordmark and one
  * menu button, so a long title keeps the row: the menu holds what changes how
  * the session is shown and taken (fullscreen, gaming mode, and a touch
- * client's keyboard button and trackpad switches), and under them the
- * appearance controls (the layout toggle, the translucency knob, the theme
- * pill) in the row the toolbar's menu ends with; a row of tiles under the
- * header toggles the streams; a
+ * client's keyboard button, trackpad and one-finger scroll switches), and
+ * under them the appearance controls (the layout toggle, the translucency
+ * knob, the theme pill) in the row the toolbar's menu ends with; a row of
+ * tiles under the header toggles the streams; a
  * touch client gets the soft keys under the tiles; every panel is a section
  * below, each folding on its own, but one that is only a dialog (the apps),
  * whose row opens it, and the footer carries the citation. The sections hold the
@@ -182,7 +182,7 @@ export default function SidebarLayout() {
   // The touch gamepad's switch is in the gamepads section.
   const present = (list: (Action | null)[]) => list.filter((action): action is Action => action !== null);
   const modes = present([actions.fullscreen, actions.gamingMode]);
-  const touchModes = present([actions.keyboardButton, actions.trackpad]);
+  const touchModes = present([actions.keyboardButton, actions.trackpad, actions.touchScroll]);
   const handleLabel = t(shown ? "topMenu.hideToolbar" : "topMenu.showToolbar");
 
   return (

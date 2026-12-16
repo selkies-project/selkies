@@ -20,7 +20,8 @@
 //
 // Trackpad travel is accelerated by the finger's speed: a slow drag moves the
 // pointer as far as the finger went, a fast one further, and the speed picked
-// in the dashboard scales it and is kept. Every block runs in Chromium,
+// in the dashboard scales it and is kept. The one-finger scroll switch beside
+// the trackpad's turns the mode on and is kept too. Every block runs in Chromium,
 // Firefox, and WebKit on both transports: Chromium driven through CDP touch,
 // Firefox and WebKit through synthetic touches.
 import type { BrowserContext, Locator, Page } from '@playwright/test';
@@ -136,12 +137,12 @@ async function openClient(engine: Engine, url: string, mode: string, initJs = ''
     const page = await ctx.newPage();
     await page.goto(`${url}/`, { waitUntil: 'load' });
     if (engine === 'firefox') {
-        // Firefox runs on one persistent profile, so the touch mode, the
+        // Firefox runs on one persistent profile, so the touch modes, the
         // trackpad speed, and the chords an earlier block left would carry
         // into this one: each block starts from none of them.
         await js(page, `(() => {
           for (const k of Object.keys(localStorage)) {
-            if (/_(trackpadMode|trackpad_speed|user_chords)$/.test(k)) localStorage.removeItem(k);
+            if (/_(trackpadMode|touch_scroll|trackpad_speed|user_chords)$/.test(k)) localStorage.removeItem(k);
           }
         })()`);
         await page.goto(`${url}/`, { waitUntil: 'load' });
@@ -527,21 +528,22 @@ async function travel(host: Host, f: Fingers, px: number, steps: number, pauseMs
 }
 
 /**
- * Turns trackpad mode on with the dashboard's own button, as a user does: a
- * dashboard learns of the mode from its button, not from the core. The button
- * shows once the dashboard has seen a touch; with a client, one more touch is
- * made if it has not.
+ * Turns trackpad mode on with the dashboard's own button, as a user does, or
+ * the touch switch `selector` names: a dashboard learns of the mode from its
+ * button, not from the core. The button shows once the dashboard has seen a
+ * touch; with a client, one more touch is made if it has not.
  */
-async function trackpadButton(client: { client: Client; engine: Engine } | null, page: Page, dashboard: string): Promise<boolean> {
+async function trackpadButton(client: { client: Client; engine: Engine } | null, page: Page, dashboard: string,
+                              selector = '.trackpad-mode-button'): Promise<boolean> {
     if (dashboard === 'default') await openSidebar(page);
     let button: Locator | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
         if (dashboard === 'default') {
-            button = await sidebarMenuItem(page, '.trackpad-mode-button');
+            button = await sidebarMenuItem(page, selector);
             if (button !== null) break;
             await sleep(3000);
         } else {
-            button = await barTool(page, '.trackpad-mode-button');
+            button = await barTool(page, selector);
             if (button !== null) break;
             await sleep(3000);
         }
@@ -567,6 +569,9 @@ async function speedBlock(host: Host, res: Checks, dashboard: string, mode: stri
         res.check(`${tag}: video up`, video !== null, video);
         if (video === null) return;
         await touchOnce(client, engine);
+        const offersScroll = await trackpadButton({ client, engine }, page, dashboard, '.touch-scroll-button');
+        const scrolling = await js(page, 'window.webrtcInput ? window.webrtcInput._touchScrollMode : null');
+        res.check(`${tag}: the switch beside trackpad mode turns one-finger scrolling on`, offersScroll && scrolling === true, `offered ${offersScroll}, on ${r(scrolling)}`);
         if (!(await trackpadButton({ client, engine }, page, dashboard))) {
             res.check(`${tag}: the dashboard offers trackpad mode`, false);
             return;
@@ -592,6 +597,8 @@ async function speedBlock(host: Host, res: Checks, dashboard: string, mode: stri
         await waitVideo(page, mode);
         const kept = await js(page, 'window.webrtcInput ? window.webrtcInput.trackpadSpeed : null');
         res.check(`${tag}: the pick is kept over a reload`, kept === 2, kept);
+        const keptScroll = await js(page, 'window.webrtcInput ? window.webrtcInput._touchScrollMode : null');
+        res.check(`${tag}: and so is one-finger scrolling`, keptScroll === true, keptScroll);
     } finally {
         await client?.close();
         await host.stop();

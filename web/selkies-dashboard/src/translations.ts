@@ -21,6 +21,7 @@ const en: Dictionary = {
     gamingModeTitle: "Gaming Mode",
     gamingModeHint: "Fullscreen with the pointer and keyboard locked",
     trackpadModeTitle: "Trackpad Mode",
+    touchScrollTitle: "One-Finger Scroll",
     trackpadSpeedLabel: "Trackpad speed",
     keyPalette: {
         title: "Soft keys",
@@ -478,6 +479,7 @@ const es: Dictionary = {
     gamingModeTitle: "Modo Juego",
     gamingModeHint: "Pantalla completa con el puntero y el teclado bloqueados",
     trackpadModeTitle: "Modo Trackpad",
+    touchScrollTitle: "Desplazamiento con un dedo",
     trackpadSpeedLabel: "Velocidad del trackpad",
     keyPalette: {
         title: "Teclas en pantalla",
@@ -935,6 +937,7 @@ const zh_cn: Dictionary = {
     gamingModeTitle: "游戏模式",
     gamingModeHint: "全屏并锁定指针和键盘",
     trackpadModeTitle: "触控板模式",
+    touchScrollTitle: "单指滚动",
     trackpadSpeedLabel: "触控板速度",
     keyPalette: {
         title: "屏幕按键",
@@ -1392,6 +1395,7 @@ const zh_tw: Dictionary = {
     gamingModeTitle: "遊戲模式",
     gamingModeHint: "全螢幕且鎖定滑鼠指標與鍵盤",
     trackpadModeTitle: "觸控板模式",
+    touchScrollTitle: "單指捲動",
     trackpadSpeedLabel: "觸控板速度",
     keyPalette: {
         title: "螢幕按鍵",
@@ -1849,6 +1853,7 @@ const hi: Dictionary = {
     gamingModeTitle: "गेमिंग मोड",
     gamingModeHint: "पॉइंटर और कीबोर्ड लॉक के साथ फुलस्क्रीन",
     trackpadModeTitle: "ट्रैकपैड मोड",
+    touchScrollTitle: "एक उंगली से स्क्रॉल",
     trackpadSpeedLabel: "ट्रैकपैड गति",
     keyPalette: {
         title: "स्क्रीन कुंजियाँ",
@@ -2306,6 +2311,7 @@ const pt: Dictionary = {
     gamingModeTitle: "Modo de Jogo",
     gamingModeHint: "Tela cheia com o ponteiro e o teclado bloqueados",
     trackpadModeTitle: "Modo Trackpad",
+    touchScrollTitle: "Rolagem com um dedo",
     trackpadSpeedLabel: "Velocidade do trackpad",
     keyPalette: {
         title: "Teclas na tela",
@@ -2763,6 +2769,7 @@ const fr: Dictionary = {
     gamingModeTitle: "Mode Jeu",
     gamingModeHint: "Plein écran avec le pointeur et le clavier verrouillés",
     trackpadModeTitle: "Mode Trackpad",
+    touchScrollTitle: "Défilement à un doigt",
     trackpadSpeedLabel: "Vitesse du pavé tactile",
     keyPalette: {
         title: "Touches à l’écran",
@@ -3220,6 +3227,7 @@ const ru: Dictionary = {
     gamingModeTitle: "Игровой режим",
     gamingModeHint: "Полноэкранный режим с блокировкой указателя и клавиатуры",
     trackpadModeTitle: "Режим трекпада",
+    touchScrollTitle: "Прокрутка одним пальцем",
     trackpadSpeedLabel: "Скорость трекпада",
     keyPalette: {
         title: "Экранные клавиши",
@@ -3677,6 +3685,7 @@ const de: Dictionary = {
     gamingModeTitle: "Gaming-Modus",
     gamingModeHint: "Vollbild mit gesperrtem Zeiger und gesperrter Tastatur",
     trackpadModeTitle: "Trackpad-Modus",
+    touchScrollTitle: "Ein-Finger-Scrollen",
     trackpadSpeedLabel: "Trackpad-Geschwindigkeit",
     keyPalette: {
         title: "Bildschirmtasten",
@@ -4134,6 +4143,7 @@ const tr: Dictionary = {
     gamingModeTitle: "Oyun Modu",
     gamingModeHint: "İşaretçi ve klavye kilitliyken tam ekran",
     trackpadModeTitle: "Dokunmatik Yüzey Modu",
+    touchScrollTitle: "Tek Parmakla Kaydırma",
     trackpadSpeedLabel: "Dokunmatik yüzey hızı",
     keyPalette: {
         title: "Ekran tuşları",
@@ -4591,6 +4601,7 @@ const it: Dictionary = {
     gamingModeTitle: "Modalità Gioco",
     gamingModeHint: "Schermo intero con puntatore e tastiera bloccati",
     trackpadModeTitle: "Modalità Trackpad",
+    touchScrollTitle: "Scorrimento con un dito",
     trackpadSpeedLabel: "Velocità del trackpad",
     keyPalette: {
         title: "Tasti a schermo",
@@ -5048,6 +5059,7 @@ const nl: Dictionary = {
     gamingModeTitle: "Gaming Modus",
     gamingModeHint: "Volledig scherm met vergrendelde aanwijzer en toetsenbord",
     trackpadModeTitle: "Trackpad-modus",
+    touchScrollTitle: "Scrollen met één vinger",
     trackpadSpeedLabel: "Trackpadsnelheid",
     keyPalette: {
         title: "Schermtoetsen",
@@ -5505,6 +5517,7 @@ const ar: Dictionary = {
     gamingModeTitle: "وضع الألعاب",
     gamingModeHint: "ملء الشاشة مع قفل المؤشر ولوحة المفاتيح",
     trackpadModeTitle: "وضع لوحة اللمس",
+    touchScrollTitle: "التمرير بإصبع واحد",
     trackpadSpeedLabel: "سرعة لوحة اللمس",
     keyPalette: {
         title: "مفاتيح الشاشة",
@@ -5962,6 +5975,7 @@ const ko: Dictionary = {
     gamingModeTitle: "게임 모드",
     gamingModeHint: "포인터와 키보드를 고정한 전체 화면",
     trackpadModeTitle: "트랙패드 모드",
+    touchScrollTitle: "한 손가락 스크롤",
     trackpadSpeedLabel: "트랙패드 속도",
     keyPalette: {
         title: "화면 키",
@@ -6419,6 +6433,7 @@ const ja: Dictionary = {
     gamingModeTitle: "ゲームモード",
     gamingModeHint: "ポインターとキーボードをロックした全画面",
     trackpadModeTitle: "トラックパッドモード",
+    touchScrollTitle: "1本指スクロール",
     trackpadSpeedLabel: "トラックパッドの速度",
     keyPalette: {
         title: "画面キー",
@@ -6876,6 +6891,7 @@ const vi: Dictionary = {
     gamingModeTitle: "Chế độ Chơi game",
     gamingModeHint: "Toàn màn hình với con trỏ và bàn phím bị khóa",
     trackpadModeTitle: "Chế độ Bàn di chuột",
+    touchScrollTitle: "Cuộn bằng một ngón tay",
     trackpadSpeedLabel: "Tốc độ bàn di chuột",
     keyPalette: {
         title: "Phím trên màn hình",
@@ -7333,6 +7349,7 @@ const th: Dictionary = {
     gamingModeTitle: "โหมดเกมมิ่ง",
     gamingModeHint: "เต็มหน้าจอโดยล็อกตัวชี้และแป้นพิมพ์",
     trackpadModeTitle: "โหมดแทร็คแพด",
+    touchScrollTitle: "เลื่อนด้วยนิ้วเดียว",
     trackpadSpeedLabel: "ความเร็วแทร็คแพด",
     keyPalette: {
         title: "ปุ่มบนหน้าจอ",
@@ -7790,6 +7807,7 @@ const fil: Dictionary = {
     gamingModeTitle: "Modo ng Paglalaro",
     gamingModeHint: "Fullscreen na naka-lock ang pointer at keyboard",
     trackpadModeTitle: "Modo ng Trackpad",
+    touchScrollTitle: "Pag-scroll gamit ang Isang Daliri",
     trackpadSpeedLabel: "Bilis ng trackpad",
     keyPalette: {
         title: "Mga key sa screen",
@@ -8247,6 +8265,7 @@ const da: Dictionary = {
     gamingModeTitle: "Spiltilstand",
     gamingModeHint: "Fuldskærm med markør og tastatur låst",
     trackpadModeTitle: "Trackpad-tilstand",
+    touchScrollTitle: "Rul med én finger",
     trackpadSpeedLabel: "Trackpad-hastighed",
     keyPalette: {
         title: "Skærmtaster",
