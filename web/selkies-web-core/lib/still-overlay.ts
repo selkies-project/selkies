@@ -37,6 +37,15 @@
  * leave the player presenting nothing more while the stream keeps decoding.
  * Tiles that come before that frame are drawn once it is presented; a sink
  * that is not a `<video>` is presenting already.
+ *
+ * A tile is decoded off the page's thread before it is drawn, so a refresh's
+ * tiles never hold back the clear of a change behind them. Chromium decodes
+ * an `ImageBitmap` of a PNG at once, off the thread. WebKit decodes one only
+ * when it is drawn, on the thread (about 11 ms a tile in its Linux ports on a
+ * software GL), so elsewhere a tile is an `<img>` whose `decode()` has
+ * settled, which Firefox also decodes sooner; Chromium settles `decode()`
+ * only about a frame later. A page whose policy refuses `blob:` images still
+ * draws the bitmap.
  * @module
  */
 
@@ -55,12 +64,29 @@ export interface StillOverlay {
 }
 
 /**
+ * Decodes a tile's PNG for drawing.
+ * @param png Its bytes.
+ * @param bitmap Whether to decode it as an `ImageBitmap` rather than an `<img>`.
+ * @returns The decoded image, which the drawing closes if it is a bitmap.
+ */
+function decodeTile(png: Uint8Array<ArrayBuffer>, bitmap: boolean): Promise<ImageBitmap | HTMLImageElement> {
+  const blob = new Blob([png], { type: 'image/png' });
+  if (bitmap) return createImageBitmap(blob);
+  const img = new Image();
+  const url = URL.createObjectURL(blob);
+  img.src = url;
+  return img.decode().then((): HTMLImageElement => img, (): Promise<ImageBitmap> => createImageBitmap(blob))
+    .finally((): void => URL.revokeObjectURL(url));
+}
+
+/**
  * Creates the overlay over whichever of `sinks` is shown first: the elements a
  * core may present the stream on, topmost first.
  * @param sinks The sinks, read again at every placement.
+ * @param bitmaps Whether tiles decode as `ImageBitmap`s, which Chromium decodes at once; elsewhere as `<img>`s.
  * @returns The overlay.
  */
-export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[]): StillOverlay {
+export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean): StillOverlay {
   const canvas = document.createElement('canvas');
   canvas.id = 'stillOverlay';
   canvas.width = 0;
@@ -197,12 +223,12 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[])
       return;
     }
     const gen = generation;
-    createImageBitmap(new Blob([png], { type: 'image/png' })).then((bitmap: ImageBitmap): void => {
+    decodeTile(png, bitmaps).then((image: ImageBitmap | HTMLImageElement): void => {
       if (gen === generation) {
-        surface()?.drawImage(bitmap, x, y);
+        surface()?.drawImage(image, x, y);
         settle(x, y, w, h, stamp);
       }
-      bitmap.close();
+      if ('close' in image) image.close();
     }).catch((): void => { /* an undecodable tile leaves the video showing */ });
   };
 

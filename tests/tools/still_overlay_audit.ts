@@ -15,7 +15,8 @@
  * context only by the first tile; it sits at the shown sink's box above it,
  * takes no pointer, and shows only while it holds a tile and a sink is shown. Over a `<video>` sink
  * that has presented no frame of its stream, tiles are drawn only once it presents one, and a
- * reset before that frame drops them. The canvas, its context,
+ * reset before that frame drops them. A tile decodes as an `ImageBitmap`, or as an `<img>` whose URL
+ * is let go once decoded, or as a bitmap where the page refuses `blob:` images. The canvas, its context,
  * the decoder, and the observers are stand-ins: the context keeps which tile
  * covers each pixel.
  *
@@ -85,7 +86,7 @@ Object.assign(globalThis, {
     }),
 });
 
-const overlay = createStillOverlay(() => [standIn<HTMLElement>(sink)]);
+const overlay = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
 
 /** A `0x08` message: kind, stamp, the frame's size, then rectangles, then a tile's stand-in PNG. */
 function message(kind: number, stamp: number, frame: [number, number], rects: number[][], png = ''): ArrayBuffer {
@@ -164,7 +165,7 @@ const video = Object.assign(new VideoStandIn(), {
     requestVideoFrameCallback: (callback: () => void): number => frames.push(callback),
     getVideoPlaybackQuality: () => ({ totalVideoFrames: presentedFrames }),
 });
-const overVideo = createStillOverlay(() => [standIn<HTMLElement>(video)]);
+const overVideo = createStillOverlay(() => [standIn<HTMLElement>(video)], true);
 overVideo.receive(message(2, 1, FRAME, []));
 const asked = decoded;
 overVideo.receive(tile(2, 0, 0, 16, 16, 'v'));
@@ -188,5 +189,46 @@ presentedFrames++;
 for (const presented of frames.splice(0)) presented();
 await land();
 check('a reset before that first frame drops the tiles waiting for it', at(32, 0) === null, at(32, 0));
+
+/** The blobs behind the object URLs given out, until revoked. */
+const urls = new Map<string, Blob>();
+/** Whether the page's policy refuses `blob:` images, failing every `<img>` decode. */
+let refuseBlobImages = false;
+/** The stand-in `<img>`: its decode reads the tile's stand-in PNG, settled by hand. */
+class ImageStandIn {
+    src = '';
+    tag = '';
+    width = 0;
+    height = 0;
+    decode(): Promise<void> {
+        const blob = refuseBlobImages ? undefined : urls.get(this.src);
+        return new Promise((resolve, reject) => {
+            if (!blob) { reject(new Error('no such URL')); return; }
+            void blob.arrayBuffer().then((bytes) => {
+                const [w, h, tag] = new TextDecoder().decode(bytes).split(',');
+                decodes.push({ tag, settle: () => { Object.assign(this, { tag, width: Number(w), height: Number(h) }); resolve(); } });
+            });
+        });
+    }
+}
+Object.assign(globalThis, { Image: ImageStandIn });
+Object.assign(URL, {
+    createObjectURL: (blob: Blob): string => { const url = `blob:${urls.size + 1}`; urls.set(url, blob); return url; },
+    revokeObjectURL: (url: string): void => { urls.delete(url); },
+});
+const overImages = createStillOverlay(() => [standIn<HTMLElement>(sink)], false);
+overImages.receive(message(2, 1, FRAME, []));
+const bitmapsBefore = decoded;
+overImages.receive(tile(2, 0, 16, 16, 16, 'i'));
+await land();
+check('without bitmaps a tile is drawn as an <img> once decoded, and its URL let go', at(0, 16) === 'i' && decoded === bitmapsBefore && urls.size === 0,
+    [at(0, 16), decoded - bitmapsBefore, urls.size]);
+
+refuseBlobImages = true;
+overImages.receive(tile(3, 16, 16, 16, 16, 'j'));
+await land();
+await land();
+check('where the page refuses blob: images, the tile is drawn as a bitmap instead', at(16, 16) === 'j' && decoded === bitmapsBefore + 1 && urls.size === 0,
+    [at(16, 16), decoded - bitmapsBefore, urls.size]);
 
 process.exit(failed ? 1 : 0);

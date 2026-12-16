@@ -465,8 +465,6 @@ window.currentAudioDropped = 0;
  * canvas path.
  */
 let videoElement: HTMLVideoElement | null = null;
-/** The still screen's exact pixels over whichever sink shows the stream (lib/still-overlay.ts). */
-const stillOverlay = createStillOverlay(() => [canvas, videoWorkerCanvas, videoElement]);
 let videoFrameWriter: WritableStreamDefaultWriter<VideoFrame> | null = null;
 let videoTrack: MediaStreamTrack | null = null;
 let mstgActive = false;
@@ -1011,6 +1009,8 @@ const isChromium = ((): boolean => {
   const hasChromeObj = typeof window.chrome !== 'undefined';
   return (isChromiumBrand || hasChromeObj) && !isIOS && !isFirefox && !isCriOS;
 })();
+/** The still screen's exact pixels over whichever sink shows the stream (lib/still-overlay.ts). */
+const stillOverlay = createStillOverlay(() => [canvas, videoWorkerCanvas, videoElement], isChromium);
 
 const clipboardSync = createClipboardSync({
     isChromium,

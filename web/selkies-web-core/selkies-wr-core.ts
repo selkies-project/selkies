@@ -399,8 +399,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	};
 
 	var videoElement: HTMLVideoElement | null = null;
-	/** The still screen's exact pixels over the stream's `<video>` (lib/still-overlay.ts). */
-	const stillOverlay = createStillOverlay(() => [videoElement]);
 	/**
 	 * Set on a fatal server verdict (close 4000/4001): blocks every recovery
 	 * reload, the peer connection's and the resume watchdog's, so a superseded
@@ -610,6 +608,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const isChromiumBrand = brands.some((b: { brand: string; version: string; }): boolean => /Chromium|Google Chrome/.test(b.brand));
 		return (isChromiumBrand || typeof window.chrome !== 'undefined') && !isIOS && !isFirefox && !isCriOS;
 	})();
+	/** The still screen's exact pixels over the stream's `<video>` (lib/still-overlay.ts). */
+	const stillOverlay = createStillOverlay(() => [videoElement], isChromium);
 
 	const clipboardSync = createClipboardSync({
 		isChromium,
