@@ -223,6 +223,23 @@ pub static SUITES: &[Suite] = &[
     },
     suite("e2e/cc_start_rate.spec.ts", "e2e", 600),
     Suite {
+        path: "e2e/page_ping.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &[
+            "ws-x11-chromium",
+            "ws-x11-firefox",
+            "ws-x11-webkit",
+            "wr-x11-chromium",
+            "wr-x11-firefox",
+            "wr-x11-webkit",
+            "ws-wl-chromium",
+            "reconnect-ws",
+            "reconnect-wr",
+        ],
+        name: None,
+    },
+    Suite {
         path: "e2e/decode_pace.spec.ts",
         tier: "e2e",
         timeout: 300,
