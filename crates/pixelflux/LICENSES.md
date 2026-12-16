@@ -64,7 +64,7 @@ contains it.
 | NVIDIA NVENC (`libnvidia-encode.so.1`) and CUDA driver API (`libcuda.so.1`) | proprietary (NVIDIA driver) | - | both | `dlopen` at run time, never linked, never shipped; only present on hosts with the NVIDIA driver | NVENC encoder |
 | NVIDIA Jetson Linux encoder and surface libraries (`libnvv4l2.so`, and `libnvbuf_utils.so` on JetPack 4 or `libnvbufsurface.so` with `libnvbufsurftransform.so` on JetPack 5 and 6) | proprietary (NVIDIA Jetson Linux components) | - | both | `dlopen` at run time on `aarch64` alone, never linked, never shipped; only present on a board carrying JetPack | the Tegra H.264 encoder. No header is vendored: the interface is declared in `encoders/tegra.rs` and `abi_matches()` refuses a node if this build lays any of it out differently |
 | NVIDIA SDK headers (`nvcodec-sys/headers/nvEncodeAPI.h`, NVENCAPI 13.0 from FFmpeg's nv-codec-headers) | MIT | permissive | both | vendored header; the committed `src/bindgen/nvenc.rs` is generated from it | the crate `nvcodec-sys` is MIT OR Apache-2.0 |
-| KDE plasma-wayland-protocols XMLs (`protocols/kde-output-device-v2.xml`, `kde-output-management-v2.xml`) | MIT-CMU | permissive | both | vendored protocol descriptions compiled to Rust by `wayland-scanner` at build time; nothing is linked | newer than the copies `wayland-protocols-plasma` bundles, which KWin outgrew (`src/wayland/kdeproto.rs`) |
+| KDE plasma-wayland-protocols XMLs (`protocols/kde-output-device-v2.xml`, `kde-output-management-v2.xml`) | MIT-CMU | permissive | both | vendored protocol descriptions compiled to Rust by `wayland-scanner` at build time; nothing is linked | newer than the copies the `wayland-protocols-plasma` crate bundles, which KWin outgrew (`src/wayland/kdeproto.rs`); KWin's fake input and screencast interfaces are pixelflux's own MPL-2.0 descriptions (`protocols/fake-input.xml`, `protocols/screencast.xml`), as KDE's XMLs for them are LGPL-2.1-or-later |
 | CUDA driver API declarations (`nvcodec-sys/src/bindgen/cuda.rs`) | bindgen output of the CUDA toolkit `cuda.h` declarations (the 31 functions pixelflux calls); the toolkit header is under the NVIDIA CUDA Toolkit EULA | - | both | committed FFI declarations only, as cudarc/cuda-sys ship; the toolkit is not needed to build and nothing from it is redistributed | regenerated only with the `regen` feature |
 | Linux kernel ABI (`linux-raw-sys`) | Linux-syscall-note (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT for the crate) | permissive | both | syscall numbers and structs as Rust constants | rustix backend |
 | CPython (`libpython`) | PSF-2.0 | permissive | both | extension module: symbols come from the hosting interpreter, nothing is linked | `pyo3` with `extension-module` |
@@ -75,19 +75,19 @@ contains it.
 ## Rust crates
 
 The crate graph was resolved with `cargo metadata` (normal dependencies only,
-Linux targets) for both configurations: the same 203 crates in the default (GPL)
+Linux targets) for both configurations: the same 202 crates in the default (GPL)
 build and the non-GPL build. Every one of them has a permissive license (MPL-2.0
 for `pixelflux` itself); no crate is GPL, LGPL, AGPL, or unlicensed. The two
 builds differ in `codec-sys`'s features alone: `x264` and `x265` in the GPL
 build, `kvazaar` in the non-GPL one. The OpenH264 crates stay in both, since
 their decoder is the virtual camera's H.264 decoder.
 
-License expressions as published by the crates (count of the 203):
-MIT OR Apache-2.0 (and spellings of it) 96, MIT 63, MIT OR Apache-2.0 OR Zlib (and spellings of it) 11, Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT 6, BSD-2-Clause 5, BSD-3-Clause 4, Unlicense OR MIT 4, BSD-3-Clause OR Apache-2.0 3, BSD-2-Clause OR Apache-2.0 OR MIT 2, ISC 2, and one each of (MIT OR Apache-2.0) AND Unicode-3.0 (`unicode-ident`), 0BSD OR MIT OR Apache-2.0 (`adler2`), Apache-2.0 (`gethostname`), BSL-1.0 (`xxhash-rust`), CC0-1.0 OR Apache-2.0 (`imgref`), MPL-2.0 (`pixelflux`), Zlib (`zlib-rs`). `cargo xtask licenses --crate . --markdown`, run from this directory in Selkies'
+License expressions as published by the crates (count of the 202):
+MIT OR Apache-2.0 (and spellings of it) 96, MIT 62, MIT OR Apache-2.0 OR Zlib (and spellings of it) 11, Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT 6, BSD-2-Clause 5, BSD-3-Clause 4, Unlicense OR MIT 4, BSD-3-Clause OR Apache-2.0 3, BSD-2-Clause OR Apache-2.0 OR MIT 2, ISC 2, and one each of (MIT OR Apache-2.0) AND Unicode-3.0 (`unicode-ident`), 0BSD OR MIT OR Apache-2.0 (`adler2`), Apache-2.0 (`gethostname`), BSL-1.0 (`xxhash-rust`), CC0-1.0 OR Apache-2.0 (`imgref`), MPL-2.0 (`pixelflux`), Zlib (`zlib-rs`). `cargo xtask licenses --crate . --markdown`, run from this directory in Selkies'
 tree, prints the full table of each configuration; the table below merges the two.
 
 <details>
-<summary>All 203 crates (Build: both, GPL only, non-GPL only)</summary>
+<summary>All 202 crates (Build: both, GPL only, non-GPL only)</summary>
 
 | Crate | Version | License (SPDX) | Category | Build | Native library / note |
 | --- | --- | --- | --- | --- | --- |
@@ -266,7 +266,6 @@ tree, prints the full table of each configuration; the table below merges the tw
 | wayland-client | 0.31.15 | MIT | permissive | both |  |
 | wayland-protocols | 0.32.13 | MIT | permissive | both |  |
 | wayland-protocols-misc | 0.3.12 | MIT | permissive | both |  |
-| wayland-protocols-plasma | 0.3.12 | MIT | permissive | both |  |
 | wayland-protocols-wlr | 0.3.12 | MIT | permissive | both |  |
 | wayland-scanner | 0.31.11 | MIT | permissive | both |  |
 | wayland-server | 0.31.14 | MIT | permissive | both |  |

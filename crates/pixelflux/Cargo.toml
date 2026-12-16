@@ -40,7 +40,6 @@ wayland-scanner = "0.31"
 wayland-backend = "0.3"
 bitflags = "2"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
-wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
 memmap2 = "0.9"
 turbojpeg = "1.3" 

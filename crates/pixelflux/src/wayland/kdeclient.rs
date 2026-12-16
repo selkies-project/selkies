@@ -51,12 +51,12 @@ use crate::wayland::kdeproto::output_management::{
     kde_output_configuration_v2::{self, KdeOutputConfigurationV2},
     kde_output_management_v2::KdeOutputManagementV2,
 };
-use wayland_client::protocol::wl_registry;
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
-use wayland_protocols_plasma::screencast::v1::client::{
+use crate::wayland::kdeproto::screencast::{
     zkde_screencast_stream_unstable_v1::{self, ZkdeScreencastStreamUnstableV1},
     zkde_screencast_unstable_v1::ZkdeScreencastUnstableV1,
 };
+use wayland_client::protocol::wl_registry;
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 
 use crate::wayland::outclient::trailing_number;
 use crate::wayland::wlclient::{IO_TIMEOUT, SyncState, bounded_roundtrip, impl_sync_callback};
