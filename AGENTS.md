@@ -16,8 +16,13 @@ tools and tests reach the libraries through the Rust API, the server, or its com
 `selkies-dashboard` (the dashboard built on it), and `universal-touch-gamepad`; `addons/` holds what runs beside
 Selkies rather than in it: the interposers, `fake-udev`, the images, and the integrations.
 
-One crate serves each capability: where the tree already depends on a crate for something, a second one for the same
-thing is not added beside it.
+Dependencies follow one rule in every language and form the project takes them in (a crate, an npm or PyPI package, a
+conda or system library, a GitHub Action, a container image): only one in common use and maintained is taken, widely
+depended on in its own ecosystem (downloads and dependents), with a release or steady commit activity in the last
+twelve months, and neither archived nor deprecated. A niche or stale one is not taken even where it would fit, and
+the change that adds a dependency gives those figures. One dependency serves each capability: where the tree already
+depends on one for something, a second one for the same thing is not added beside it. Where nothing qualifies, the
+capability is written here, on dependencies that do.
 
 This file holds working conventions and the cross-cutting invariants no single module reveals. Mechanism and
 rationale live in the docblock of the module that implements them, never here.
