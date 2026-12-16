@@ -5,7 +5,8 @@
  */
 
 //! Client bindings for the KDE output and fake-input protocols, generated from
-//! the XMLs vendored under `protocols/`.
+//! the XMLs under `protocols/`: KDE's output XMLs, vendored, and pixelflux's own
+//! description of the fake-input interface.
 //!
 //! Vendored rather than taken from `wayland-protocols-plasma` because that
 //! crate's bundled copies lag KDE, and the lag is fatal: KWin sends the mode
@@ -16,7 +17,10 @@
 //! The vendored XMLs know every event current KWin can leak; events KDE adds
 //! later stay unsent behind the low versions `kdeclient` binds, unless they
 //! too leak unguarded, which re-vendoring the XMLs cures. The crate's
-//! `fake-input.xml` stops at version 5, before `keyboard_keysym`.
+//! `fake-input.xml` stops at version 5, before `keyboard_keysym`, and KDE's is
+//! LGPL-2.1-or-later, which a static link cannot keep replaceable, so the
+//! interface is described here in pixelflux's own words from its wire facts
+//! (names, opcode order, since-versions, argument types).
 
 /// `kde-output-device-v2.xml`: the per-output `kde_output_device_v2` globals
 /// and their `kde_output_device_mode_v2` children.
@@ -53,8 +57,8 @@ pub mod output_management {
     wayland_scanner::generate_client_code!("./protocols/kde-output-management-v2.xml");
 }
 
-/// `fake-input.xml`: `org_kde_kwin_fake_input`, at the version that types
-/// keysyms (`keyboard_keysym`, version 6).
+/// `fake-input.xml`, pixelflux's own: `org_kde_kwin_fake_input`, at the
+/// version that types keysyms (`keyboard_keysym`, version 6).
 #[allow(missing_docs, non_upper_case_globals, unused_imports, clippy::all)]
 pub mod fake_input {
     use wayland_client;
