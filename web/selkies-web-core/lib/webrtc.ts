@@ -1211,8 +1211,10 @@ export class WebRTCClient {
 
 	/**
 	 * Reacts to the peer connection state: `connected` marks the client up,
-	 * `disconnected` closes the data channel and unloads the element, `failed`
-	 * unloads it.
+	 * `disconnected` and `failed` unload the element. The data channels are
+	 * left to the SCTP association: the server opens them once per
+	 * association, so one closed here while the same connection heals from
+	 * `disconnected` would stay closed for the rest of the session.
 	 * @param state
 	 */
 	_handleConnectionStateChange(state: string): void {
@@ -1224,9 +1226,6 @@ export class WebRTCClient {
 
 			case "disconnected":
 				this._setError("Peer connection disconnected");
-				if (this._send_channel !== null && this._send_channel.readyState === 'open') {
-						this._send_channel.close();
-				}
 				this.element.load();
 				break;
 
