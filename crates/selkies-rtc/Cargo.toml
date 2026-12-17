@@ -37,7 +37,7 @@ percent-encoding = "2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "0.8"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
-aws-lc-sys = "0.47"
+aws-lc-sys = "0.48"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 socket2 = "0.6"
 log = { version = "0.4", features = ["std"] }
