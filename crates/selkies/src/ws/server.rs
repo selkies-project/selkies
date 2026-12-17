@@ -3825,6 +3825,31 @@ impl WsService {
             let kbps = kbps as i32;
             self.track_capture(display_id, |cs| cs.video_bitrate_kbps = kbps);
         }
+        if display_id == PRIMARY_DISPLAY
+            && let Some(client) = &client
+        {
+            let steer = {
+                let link = link.lock();
+                let queued = link
+                    .link_steer
+                    .as_ref()
+                    .is_some_and(|s| s.clean_since().is_none());
+                let congested = queued || !link.backpressure_enabled;
+                link.link_kbps
+                    .filter(|_| steered)
+                    .map(|kbps| (kbps, congested))
+            };
+            let configured = self.deps.audio.red_distance();
+            let step =
+                client
+                    .red
+                    .lock()
+                    .tick(configured, client.audio_written(), steer, ceiling, at);
+            if let Some((depth, audio_bps, budget_bps)) = step {
+                info!(target: "ws", "Congestion control[{display_id}]: audio redundancy at depth {depth} for {} ({:.0} kbit/s of {:.0})",
+                    client.remote, audio_bps / 1000.0, budget_bps / 1000.0);
+            }
+        }
         if let Some(client) = &client {
             // A capped CRF display is held below what its frames have asked for of late, within
             // its ceiling: the largest frame its peak reads stays a minute past a burst.

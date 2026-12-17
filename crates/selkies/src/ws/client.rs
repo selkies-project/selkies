@@ -37,6 +37,7 @@ use tokio_websockets::{CloseCode, Message};
 use crate::capture::StillTiles;
 use crate::files::pacing::{SessionPing, UplinkClock};
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
+use crate::ws::audio::RedShed;
 use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame};
 use crate::ws::now;
 use crate::ws::protocol::{WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES, gzip_frame};
@@ -377,6 +378,10 @@ pub struct Client {
     transfer_clock: OnceLock<Arc<UplinkClock>>,
     /// Audio frames let go because they went stale in the outbox.
     stale_audio: AtomicU64,
+    /// The audio bytes the writer has handed the socket.
+    audio_written: AtomicU64,
+    /// The RED depth this socket's path takes (`ws::audio`).
+    pub red: Mutex<RedShed>,
     /// What the path still holds of what the writer handed it, and the writer's wake for
     /// an ack that says more of it arrived.
     flight: Mutex<Flight>,
@@ -441,6 +446,8 @@ impl Client {
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
             stale_audio: AtomicU64::new(0),
+            audio_written: AtomicU64::new(0),
+            red: Mutex::new(RedShed::default()),
             flight: Mutex::new(Flight::default()),
             flight_wake: Notify::new(),
             tx,
@@ -701,6 +708,16 @@ impl Client {
     /// Audio frames this socket let go because they went stale in its outbox.
     pub fn stale_audio(&self) -> u64 {
         self.stale_audio.load(Ordering::Relaxed)
+    }
+
+    /// The audio bytes the writer has handed this socket.
+    pub fn audio_written(&self) -> u64 {
+        self.audio_written.load(Ordering::Relaxed)
+    }
+
+    /// The RED depth this socket's audio is re-framed to now, `None` for the capture's own.
+    pub fn red_depth(&self) -> Option<usize> {
+        self.red.lock().depth_at(now())
     }
 
     /// Whether the writer paces this socket's bulk frames to what its late path delivers, a
@@ -1154,6 +1171,11 @@ pub async fn run_writer<S>(
             _ = abort.changed() => Err(SendError::Closed),
         };
         if result.is_ok() {
+            if out.stale_at.is_some() {
+                client
+                    .audio_written
+                    .fetch_add(counted as u64, Ordering::Relaxed);
+            }
             let at = now();
             let waited = at - began > FLIGHT_WRITE_WAIT_S;
             client

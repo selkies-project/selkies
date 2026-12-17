@@ -302,6 +302,8 @@ pub trait Audio: Send + Sync {
     fn is_capturing(&self) -> bool;
     /// Retarget the Opus bitrate, live on a running capture and kept for the next start.
     fn set_bitrate(&self, bps: i32);
+    /// The RED depth the running capture frames with (0 when stopped).
+    fn red_distance(&self) -> usize;
     /// Every encoded frame from now on, pcmflux's native header included.
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket>;
     /// A page connected; it joins the RED gate.

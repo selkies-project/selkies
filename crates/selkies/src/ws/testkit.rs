@@ -453,6 +453,9 @@ impl Audio for FakeAudio {
     fn set_bitrate(&self, bps: i32) {
         self.bitrates.lock().push(bps);
     }
+    fn red_distance(&self) -> usize {
+        0
+    }
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket> {
         self.tx.subscribe()
     }
