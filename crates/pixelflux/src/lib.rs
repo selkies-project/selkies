@@ -3175,6 +3175,11 @@ fn reconcile_host_layouts(state: &mut AppState) {
                 // Unanswered: the host has not ruled, so its announced mode may still be
                 // the one from before the request.
                 None => continue,
+                Some(_) if host.output_size_pending(id) => {
+                    // The portal stream feeding this output has not negotiated its size yet:
+                    // keep the request pending rather than settling on another mode.
+                    continue;
+                }
                 Some(_) => host_layout_resolution(pending.want, host.current_output_size(id)),
             },
             None => None,
