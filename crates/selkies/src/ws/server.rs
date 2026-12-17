@@ -3834,17 +3834,25 @@ impl WsService {
                     .link_steer
                     .as_ref()
                     .is_some_and(|s| s.clean_since().is_none());
-                let congested = queued || !link.backpressure_enabled;
+                // The relay leaving frames out, or the writer pacing them, is a path full too:
+                // one paced to its rate reads no queue.
+                let congested = queued
+                    || !link.backpressure_enabled
+                    || left_out > 0
+                    || client.paced_within(2.0 * self.timings.backpressure_check_s);
                 link.link_kbps
                     .filter(|_| steered)
                     .map(|kbps| (kbps, congested))
             };
             let configured = self.deps.audio.red_distance();
-            let step =
-                client
-                    .red
-                    .lock()
-                    .tick(configured, client.audio_written(), steer, ceiling, at);
+            let step = client.red.lock().tick(
+                configured,
+                client.audio_written(),
+                steer,
+                client.narrow_bps().map(|bps| bps / 1000.0),
+                ceiling,
+                at,
+            );
             if let Some((depth, audio_bps, budget_bps)) = step {
                 info!(target: "ws", "Congestion control[{display_id}]: audio redundancy at depth {depth} for {} ({:.0} kbit/s of {:.0})",
                     client.remote, audio_bps / 1000.0, budget_bps / 1000.0);

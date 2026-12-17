@@ -109,18 +109,22 @@ impl RedShed {
 
     /// One tick of the owner's congestion steer at `at`: `written` audio bytes so far, the
     /// capture framing `configured` blocks, and the steer's video target in kbit/s with whether
-    /// the path shows congestion now, its last tick reading a queue or its gate shut (`None`
-    /// where the display is not steered), under `ceiling_kbps`. The budget the audio's share is
-    /// read against is that target and the audio together, what the path carries by the steer's
-    /// reading, whatever the screen sends under it; the target counts as cut while under its
-    /// ceiling and within `RED_CALM_S` of congestion or of a tick that lowered it, and the rule is
-    /// WebRTC's ([`red_step`]). Returns the depth changed to, with the audio's bit/s and that
-    /// budget.
+    /// the path shows congestion now: its last tick reading a queue, its gate shut, its relay
+    /// leaving frames out or its writer pacing them (`None` where the display is not steered),
+    /// under `ceiling_kbps`, and what the socket's writer reads its paced path delivering in
+    /// all, in kbit/s (`None` while it does not pace). The budget the audio's share is read
+    /// against is that target and the audio together, what the path carries by the steer's
+    /// reading, whatever the screen sends under it, and no more than the paced path delivers:
+    /// a steer that hears no round trip holds its target, which says nothing of the path then.
+    /// The target counts as cut while under its ceiling and within `RED_CALM_S` of congestion
+    /// or of a tick that lowered it, and the rule is WebRTC's ([`red_step`]). Returns the
+    /// depth changed to, with the audio's bit/s and that budget.
     pub fn tick(
         &mut self,
         configured: usize,
         written: u64,
         link: Option<(f64, bool)>,
+        paced_kbps: Option<f64>,
         ceiling_kbps: f64,
         at: f64,
     ) -> Option<(usize, f64, f64)> {
@@ -140,7 +144,9 @@ impl RedShed {
             }
             _ => return None,
         };
-        let budget_bps = kbps * 1000.0 + audio_bps;
+        let budget_bps = paced_kbps.map_or(kbps * 1000.0 + audio_bps, |paced| {
+            (kbps * 1000.0 + audio_bps).min(paced * 1000.0)
+        });
         let depth = self.depth.unwrap_or(configured).min(configured);
         let cut = kbps < ceiling_kbps.round() && at - last < RED_CALM_S;
         let shed = red_step(depth, configured, audio_bps, budget_bps, cut)?;
@@ -397,12 +403,12 @@ mod tests {
         let mut shed = RedShed::default();
         let (mut written, mut at) = (0u64, 0.0);
         let mut depths = Vec::new();
-        shed.tick(2, written, Some((16_000.0, false)), 16_000.0, at);
+        shed.tick(2, written, Some((16_000.0, false)), None, 16_000.0, at);
         for tick in ticks {
             let depth = shed.depth().unwrap_or(2);
             written += (audio_bps(depth) / 8.0 * 0.5) as u64;
             at += 0.5;
-            shed.tick(2, written, *tick, 16_000.0, at);
+            shed.tick(2, written, *tick, None, 16_000.0, at);
             depths.push(shed.depth().unwrap_or(2));
         }
         depths
@@ -469,10 +475,37 @@ mod tests {
     }
 
     #[test]
+    fn a_paced_path_sheds_redundancy_under_a_steer_that_holds_its_target() {
+        // The steer heard no round trip past a cut to 1.9 Mbit/s and holds it; the writer
+        // reads its paced path delivering 460 kbit/s in all, of which the audio at depth 2
+        // takes 400.
+        let mut shed = RedShed::default();
+        let steer = Some((1_883.0, true));
+        let mut written = 0u64;
+        shed.tick(2, written, steer, Some(460.0), 16_000.0, 0.0);
+        let mut depths = Vec::new();
+        for k in 1..=4 {
+            let depth = shed.depth().unwrap_or(2);
+            written += ((140_000.0 + 130_000.0 * depth as f64) / 8.0 * 0.5) as u64;
+            shed.tick(2, written, steer, Some(460.0), 16_000.0, f64::from(k) * 0.5);
+            depths.push(shed.depth().unwrap_or(2));
+        }
+        assert_eq!(depths[1..], [0, 0, 0], "{depths:?}");
+        let mut held = RedShed::default();
+        held.tick(2, 0, steer, None, 16_000.0, 0.0);
+        held.tick(2, 25_000, steer, None, 16_000.0, 0.5);
+        assert_eq!(
+            held.depth(),
+            None,
+            "the steer's target alone leaves room for depth 2"
+        );
+    }
+
+    #[test]
     fn a_shed_depth_lapses_once_no_tick_steps_it() {
         let mut shed = RedShed::default();
-        shed.tick(2, 0, Some((16_000.0, false)), 16_000.0, 0.0);
-        shed.tick(2, 25_000, Some((100.0, true)), 16_000.0, 0.5);
+        shed.tick(2, 0, Some((16_000.0, false)), None, 16_000.0, 0.0);
+        shed.tick(2, 25_000, Some((100.0, true)), None, 16_000.0, 0.5);
         assert_eq!(shed.depth_at(1.0), Some(1));
         assert_eq!(
             shed.depth_at(0.5 + RED_TICKED_S),
@@ -505,8 +538,8 @@ mod tests {
         {
             let mut red = narrow.client.red.lock();
             let at = now();
-            red.tick(2, 0, Some((16_000.0, false)), 16_000.0, at - 0.5);
-            red.tick(2, 25_000, Some((100.0, true)), 16_000.0, at);
+            red.tick(2, 0, Some((16_000.0, false)), None, 16_000.0, at - 0.5);
+            red.tick(2, 25_000, Some((100.0, true)), None, 16_000.0, at);
             assert_eq!(red.depth(), Some(1), "400 kbit/s of a 500 kbit/s path");
         }
         let host = Arc::new(Host {
