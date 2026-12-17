@@ -18,8 +18,10 @@
 //! another scheme. Any host will do, a media server on the local network as well: the session's
 //! applications reach the same ones by themselves, and whoever named the address is not told what
 //! came of it. A file is read only where it is a regular one. Either is cut off at [`MAX_BYTES`]
-//! and [`TIMEOUT`], and a picture is decoded only within [`MAX_DIMENSION`]. Whatever fails leaves
-//! the track without artwork.
+//! and [`TIMEOUT`], and a picture is decoded only within [`MAX_DIMENSION`] and [`MAX_DECODED`].
+//! One file is read at a time and one picture decoded: either runs on once begun, though its
+//! track is gone, so the ones that came meanwhile wait, and those given up never begin. Whatever
+//! fails leaves the track without artwork.
 
 use std::io::{Cursor, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -28,26 +30,30 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::Connect;
-use hyper_util::rt::TokioExecutor;
+use http_body_util::{BodyExt, Limited};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use tokio::sync::Semaphore;
 use url::Url;
 
 /// The longest side of the picture served: what the system's media controls ask for.
 const SIDE: u32 = 512;
 /// The most bytes read of a picture.
 const MAX_BYTES: usize = 10 * 1024 * 1024;
-/// The longest side of a picture that is decoded, and the most memory that may take.
-const MAX_DIMENSION: u32 = 8192;
-const MAX_DECODED: u64 = 256 * 1024 * 1024;
+/// The longest side of a picture that is decoded, and the most memory that may take: a square of
+/// that side with transparency.
+const MAX_DIMENSION: u32 = 4096;
+const MAX_DECODED: u64 = 64 * 1024 * 1024;
 /// How long reading one may take in all.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The redirects followed; cover archives answer with one or two.
 const REDIRECTS: usize = 3;
 const JPEG_QUALITY: u8 = 88;
+
+/// The one file read and the one picture decoded at a time, apart, so a file system that hangs
+/// keeps no picture from the web from being shown.
+static READING: Semaphore = Semaphore::const_new(1);
+static DECODING: Semaphore = Semaphore::const_new(1);
 
 /// A picture as it is served.
 #[derive(Debug)]
@@ -62,13 +68,28 @@ pub struct Picture {
 pub async fn load(address: &str) -> Result<Picture, String> {
     tokio::time::timeout(TIMEOUT, async {
         let data = read(address).await?;
-        tokio::task::spawn_blocking(move || render(&data))
-            .await
-            .map_err(|e| e.to_string())?
+        one_at_a_time(&DECODING, move || render(&data))
+            .await?
             .map_err(|e| e.to_string())
     })
     .await
     .map_err(|_| "it took too long".to_string())?
+}
+
+/// Run `work` on a blocking thread once the one before it, under the same `turn`, has ended. It
+/// holds its turn itself: given up on, it still ends on its own, while one that waits never
+/// begins.
+async fn one_at_a_time<T: Send + 'static>(
+    turn: &'static Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let held = turn.acquire().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _held = held;
+        work()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// The bytes at `address`, by its scheme.
@@ -78,9 +99,8 @@ async fn read(address: &str) -> Result<Bytes, String> {
         "http" | "https" => fetch(url).await,
         "file" => {
             let path = url.to_file_path().map_err(|()| "no local path")?;
-            tokio::task::spawn_blocking(move || read_file(path))
-                .await
-                .map_err(|e| e.to_string())?
+            one_at_a_time(&READING, move || read_file(path))
+                .await?
                 .map_err(|e| e.to_string())
         }
         "data" => inline(url.path()),
@@ -122,23 +142,11 @@ fn read_file(path: PathBuf) -> std::io::Result<Bytes> {
     Ok(data.into())
 }
 
-/// An HTTP client; building one reads the system's root certificates from their files.
-fn client() -> std::io::Result<Client<impl Connect + Clone, Empty<Bytes>>> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_provider_and_native_roots(provider)?
-        .https_or_http()
-        .enable_http1()
-        .build();
-    Ok(Client::builder(TokioExecutor::new()).build(https))
-}
-
 /// Fetch a picture, following [`REDIRECTS`] redirects at most.
 async fn fetch(mut url: Url) -> Result<Bytes, String> {
-    let client = tokio::task::spawn_blocking(client)
+    let client = tokio::task::spawn_blocking(crate::http::client::shared)
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())??;
     for _ in 0..=REDIRECTS {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(format!("a redirect to {}", url.scheme()));
@@ -214,6 +222,8 @@ fn render(data: &[u8]) -> Result<Picture, image::ImageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn png(width: u32, height: u32, alpha: u8) -> Vec<u8> {
@@ -245,6 +255,34 @@ mod tests {
     fn what_is_no_picture_or_too_large_a_one_is_refused() {
         assert!(render(b"<svg onload='x'/>").is_err());
         assert!(render(&png(MAX_DIMENSION + 1, 1, 255)).is_err());
+        assert!(render(&png(MAX_DIMENSION, MAX_DIMENSION, 100)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn work_given_up_while_it_waits_never_begins() {
+        static TURN: Semaphore = Semaphore::const_new(1);
+        let begun = Arc::new(AtomicUsize::new(0));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let counted = begun.clone();
+        let first = tokio::spawn(one_at_a_time(&TURN, move || {
+            counted.fetch_add(1, SeqCst);
+            let _ = held.recv();
+        }));
+        while begun.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        for _ in 0..5 {
+            let counted = begun.clone();
+            let next = one_at_a_time(&TURN, move || counted.fetch_add(1, SeqCst));
+            let waited = tokio::time::timeout(Duration::from_millis(20), next).await;
+            assert!(waited.is_err(), "the one given up runs on");
+        }
+        release.send(()).unwrap();
+        let last = one_at_a_time(&TURN, || "done").await;
+        assert_eq!(last, Ok("done"));
+        assert_eq!(begun.load(SeqCst), 1, "none of those given up began");
     }
 
     /// A web server on the loopback that gives each path its answer, one a connection.
@@ -258,7 +296,8 @@ mod tests {
                 let request = String::from_utf8_lossy(&request[..read]);
                 let path = request.split(' ').nth(1).unwrap();
                 let (_, answer) = answers.iter().find(|(at, _)| *at == path).unwrap();
-                stream.write_all(answer).await.unwrap();
+                // Whoever reads no more of it hangs up.
+                let _ = stream.write_all(answer).await;
             }
         });
         address
@@ -284,8 +323,12 @@ mod tests {
         let path = dir.path().join("cover.png");
         std::fs::write(&path, &cover).unwrap();
         let file = Url::from_file_path(&path).unwrap();
+        // The body goes on past what is read of it, and says no length.
+        let mut endless = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        endless.resize(endless.len() + MAX_BYTES + 1, 0);
         let host = serve(vec![
             ("/cover", found),
+            ("/endless", endless),
             ("/moved", redirect("/cover")),
             ("/round", redirect("/round")),
             ("/file", redirect(file.as_str())),
@@ -297,6 +340,8 @@ mod tests {
         assert_eq!(round, "too many redirects");
         let file = load(&format!("{host}/file")).await.unwrap_err();
         assert_eq!(file, "a redirect to file");
+        let endless = load(&format!("{host}/endless")).await.unwrap_err();
+        assert_eq!(endless, "length limit exceeded");
     }
 
     #[tokio::test]
@@ -328,5 +373,46 @@ mod tests {
             load(address.as_str()).await.is_err(),
             "a pipe is not waited on"
         );
+    }
+
+    #[tokio::test]
+    async fn a_link_is_followed_to_a_picture_and_to_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cover, notes) = (dir.path().join("cover.png"), dir.path().join("notes.txt"));
+        std::fs::write(&cover, png(8, 8, 255)).unwrap();
+        std::fs::write(&notes, "no picture").unwrap();
+        let link = async |to: &std::path::Path| {
+            let link = dir.path().join("link.png");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            load(Url::from_file_path(&link).unwrap().as_str()).await
+        };
+        let picture = link(&cover).await.unwrap();
+        assert_eq!(picture.id, render(&png(8, 8, 255)).unwrap().id);
+        assert!(link(std::path::Path::new("/dev/zero")).await.is_err());
+        assert!(link(&notes).await.is_err());
+        let notes = Url::from_file_path(&notes).unwrap();
+        assert!(load(notes.as_str()).await.is_err(), "nor without a link");
+    }
+
+    #[tokio::test]
+    async fn a_picture_past_the_size_read_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.png");
+        // A picture all the same, were the rest read.
+        let mut large = png(8, 8, 255);
+        large.resize(MAX_BYTES + 1, 0);
+        std::fs::write(&path, &large).unwrap();
+        let address = Url::from_file_path(&path).unwrap();
+        let refused = load(address.as_str()).await.unwrap_err();
+        assert_eq!(refused, "it is too large");
+        let data = base64::engine::general_purpose::STANDARD.encode(&large);
+        let address = format!("data:image/png;base64,{data}");
+        assert_eq!(load(&address).await.unwrap_err(), "it is too large");
+
+        large.truncate(MAX_BYTES);
+        std::fs::write(&path, &large).unwrap();
+        let address = Url::from_file_path(&path).unwrap();
+        assert!(load(address.as_str()).await.is_ok(), "and up to it is not");
     }
 }

@@ -42,6 +42,7 @@
 pub mod access;
 pub mod audit;
 pub mod auth;
+pub mod client;
 pub mod computer_use;
 pub mod embedded;
 pub mod listen;
