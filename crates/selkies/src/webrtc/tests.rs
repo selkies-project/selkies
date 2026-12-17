@@ -3162,6 +3162,16 @@ async fn announcements_reach_the_primary_displays_controllers_alone() {
         "nor a second display's page"
     );
 
+    let heals = |state| rig.engine.peers.lock().get_mut("c").unwrap().state = state;
+    heals(crate::webrtc::peer::PeerState::Disconnected);
+    rig.engine.send_announcement("file_dialog", &payload, None);
+    assert_eq!(
+        typed(&mut controller).len(),
+        1,
+        "a connection that drops for a moment misses nothing"
+    );
+    heals(crate::webrtc::peer::PeerState::Connected);
+
     let (only, mut only_rx) = ChannelTx::recording();
     assert_eq!(
         rig.engine
