@@ -218,6 +218,7 @@ impl ClipboardHost for FakeHost {
 /// The session's topology.
 struct FakeSession {
     wayland: bool,
+    host_capture: bool,
     separate: AtomicBool,
     app_display: String,
     x11_display: Option<String>,
@@ -231,6 +232,7 @@ impl FakeSession {
     fn x11(display: Option<&str>) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             wayland: false,
+            host_capture: false,
             separate: AtomicBool::new(false),
             app_display: String::new(),
             x11_display: display.map(str::to_string),
@@ -241,8 +243,17 @@ impl FakeSession {
     }
 
     fn wayland(separate: bool, app_display: &str) -> Arc<FakeSession> {
+        Self::wayland_session(separate, app_display, false)
+    }
+
+    fn host_wayland(separate: bool, app_display: &str) -> Arc<FakeSession> {
+        Self::wayland_session(separate, app_display, true)
+    }
+
+    fn wayland_session(separate: bool, app_display: &str, host_capture: bool) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             wayland: true,
+            host_capture,
             separate: AtomicBool::new(separate),
             app_display: app_display.into(),
             x11_display: None,
@@ -256,6 +267,10 @@ impl FakeSession {
 impl Session for FakeSession {
     fn is_wayland(&self) -> bool {
         self.wayland
+    }
+
+    fn is_host_capture(&self) -> bool {
+        self.host_capture
     }
 
     fn app_display(&self) -> String {
@@ -2671,6 +2686,32 @@ async fn the_x11_session_moves_copies_both_ways_without_an_echo() {
     );
     h.stop();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+/// A separate app compositor that reaches its clipboard through the host compositor's
+/// Xwayland selection bridge is the host-capture bridge; a plain session's unbridged
+/// Xwayland is not.
+#[test]
+fn host_capture_app_compositor_uses_the_xwayland_bridge() {
+    let nested = FakeSession::wayland(true, "wayland-0");
+    *nested.x11_session_display.lock() = Some(":0".into());
+    assert!(
+        !Session::uses_host_xwayland_bridge(&*nested),
+        "a nested compositor stays on data-control even with an Xwayland display"
+    );
+    let host = FakeSession::host_wayland(true, "wayland-0");
+    assert!(!Session::uses_host_xwayland_bridge(&*host));
+    *host.x11_session_display.lock() = Some(":0".into());
+    assert!(
+        Session::uses_host_xwayland_bridge(&*host),
+        "host capture on a separate compositor with a live Xwayland is bridged"
+    );
+    let direct = FakeSession::wayland(false, "wayland-1");
+    *direct.x11_session_display.lock() = Some(":0".into());
+    assert!(
+        !Session::uses_host_xwayland_bridge(&*direct),
+        "a plain session with an unbridged Xwayland is not the host bridge"
+    );
 }
 
 // --- a real compositor ----------------------------------------------------------------------

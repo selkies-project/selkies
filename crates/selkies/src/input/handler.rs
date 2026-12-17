@@ -82,6 +82,8 @@ const LAUNCH_FAILURE_WINDOW: Duration = Duration::from_secs(15);
 pub struct InputConfig {
     /// Whether the session is the pixelflux Wayland compositor rather than an X server.
     pub is_wayland: bool,
+    /// Whether the session captures an external compositor (`wayland_host_display`).
+    pub host_capture: bool,
     /// Whether a pen has a tablet to reach: the capture compositor's own, or, where it captures
     /// a host session (`Settings::wayland_host_display`), a uinput tablet `/dev/uinput` serves.
     pub pen_tablet: bool,
@@ -116,6 +118,7 @@ impl Default for InputConfig {
     fn default() -> Self {
         Self {
             is_wayland: false,
+            host_capture: false,
             pen_tablet: true,
             x_display: None,
             enable_cursors: true,
@@ -140,6 +143,7 @@ impl InputConfig {
         let s = crate::settings::settings();
         Self {
             is_wayland: s.wayland().on,
+            host_capture: !s.wayland_host_display().trim().is_empty(),
             pen_tablet: s.wayland_host_display().trim().is_empty()
                 || pixelflux::uinput::available(),
             x_display: None,
@@ -2531,6 +2535,10 @@ impl AppCompositor for Dispatcher {
 impl Session for Dispatcher {
     fn is_wayland(&self) -> bool {
         self.cfg.is_wayland
+    }
+
+    fn is_host_capture(&self) -> bool {
+        self.cfg.host_capture
     }
 
     fn app_display(&self) -> String {
