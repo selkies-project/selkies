@@ -117,15 +117,15 @@ async function waitUntil<T>(fn: () => Promise<T>, timeoutS: number, stepS = 0.25
 /**
  * The session's clipboard owner: an X client, or a data-control source on the
  * capture compositor (crates/selkies-suites' wl-clipboard-owner), offering the
- * text and the hint beside it.
+ * text and the hint beside it, with the value given or none where it is null.
  */
 class Owner {
     private held: Held | null = null;
     private app: ChildProcessWithoutNullStreams | null = null;
 
-    static async take(host: Host, wayland: boolean, runtime: string, text: string, hint = HINTS[0], secret = true): Promise<Owner> {
+    static async take(host: Host, wayland: boolean, runtime: string, text: string, hint = HINTS[0], value: string | null = 'secret'): Promise<Owner> {
         const owner = new Owner();
-        const entries: Record<string, string> = secret ? { [hint]: 'secret' } : {};
+        const entries: Record<string, string> = value === null ? {} : { [hint]: value };
         if (wayland) {
             const offers: [string, string][] = [['text/plain;charset=utf-8', text], ['text/plain', text], ...Object.entries(entries)];
             const app = spawn(suitesBin('wl-clipboard-owner'), [WL_SOCKET, ...offers.flatMap(([mime, value]) => ['--offer', mime, value])],
@@ -263,12 +263,26 @@ async function maskedChecks(res: Checks, tag: string, page: Page, s: Session, da
     }
     await sleep(1500);
     const ordinary = `ordinary-${tag}-${n}`;
-    owner = await Owner.take(s.host, s.wayland, s.runtime, ordinary, HINTS[0], false);
+    owner = await Owner.take(s.host, s.wayland, s.runtime, ordinary, HINTS[0], null);
     try {
         const got = await waitUntil(async () => (await lastPreview(page)).text === ordinary, 10);
         const shown = await pane(page, dashboard);
         res.check(`${tag} ordinary text is shown as it is`, got && shown === ordinary && (await lastPreview(page)).secret === false, masked(shown, secret).slice(0, 40));
         await closePanel(page, dashboard);
+    } finally {
+        await owner.release();
+    }
+    await sleep(1000);
+}
+
+/** A hint that is offered and reads as nothing, as one a GTK 4 program sets does, marks the copy all the same. */
+async function unreadableHintCheck(res: Checks, tag: string, page: Page, s: Session): Promise<void> {
+    const secret = `pw-${tag}-unreadable-Zq8!`;
+    const owner = await Owner.take(s.host, s.wayland, s.runtime, secret, HINTS[0], '');
+    try {
+        const arrived = await waitUntil(async () => (await lastPreview(page)).secret === true, 10);
+        const preview = await lastPreview(page);
+        res.check(`${tag} a copy whose hint reads as nothing reaches the page as the flag alone`, arrived && preview.secret === true && preview.text === '', masked(r(preview), secret));
     } finally {
         await owner.release();
     }
@@ -337,7 +351,7 @@ async function viewerChecks(res: Checks, tag: string, browser: Browser, url: str
         await sleep(10_000);
         const seen = Number(await js(viewer, 'window.__clipMsgs.length'));
         for (const [n, secret] of [true, false].entries()) {
-            const owner = await Owner.take(s.host, s.wayland, s.runtime, `${secret ? 'pw' : 'text'}-${tag}-viewer-${n}-Zq8!`, HINTS[0], secret);
+            const owner = await Owner.take(s.host, s.wayland, s.runtime, `${secret ? 'pw' : 'text'}-${tag}-viewer-${n}-Zq8!`, HINTS[0], secret ? 'secret' : null);
             await sleep(3000);
             await owner.release();
             await sleep(1500);
@@ -361,6 +375,7 @@ async function block(host: Host, res: Checks, mode: string, wayland: boolean): P
             res.check(`${tag} the session's clipboard policy arrived`, connected);
             await maskedChecks(res, tag, page, s, dashboard, 'chromium', i + 1);
             if (dashboard === 'default') {
+                await unreadableHintCheck(res, tag, page, s);
                 await takeBackChecks(res, tag, page, s);
                 if (browser !== null) await viewerChecks(res, tag, browser, url, mode, s);
             }

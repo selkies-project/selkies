@@ -189,7 +189,7 @@ impl Xclip {
         if let Some(hint) = SECRET_HINTS.iter().find(|h| has(h)) {
             secret = fetch(hint, 1, "xclip password-manager hint".into())
                 .await?
-                .is_some_and(|v| secret_hint(&v));
+                .is_none_or(|v| secret_hint(&v));
         }
         let mut text_copy = false;
         if use_binary
