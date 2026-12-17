@@ -22,16 +22,12 @@
 //! call rather than ending the run. A request is retried on the statuses that mean "later"
 //! (429 and the 5xx range), twice, and fails with the provider's own message otherwise.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use ::pelorus::tools::Definition;
 use base64::Engine as _;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use serde_json::{Value as Json, json};
 
 /// Anthropic's API version, and the beta under which a declined request falls back.
@@ -237,28 +233,6 @@ pub enum Turn {
     Returns(Vec<Return>),
 }
 
-type Https = hyper_rustls::HttpsConnector<HttpConnector>;
-
-/// The client every request goes out on, or why none could be made.
-fn client() -> Result<&'static Client<Https, Full<Bytes>>, String> {
-    static CLIENT: OnceLock<Result<Client<Https, Full<Bytes>>, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let connector = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_provider_and_native_roots(provider)
-                .map_err(|e| format!("no root certificates for the model API: {e}"))?
-                .https_or_http()
-                .enable_http1()
-                .build();
-            Ok(Client::builder(TokioExecutor::new())
-                .pool_max_idle_per_host(1)
-                .build(connector))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
 /// Send a request, `body` as JSON where there is one (a POST, else a GET), and read the answer
 /// as JSON, with its status.
 async fn send(
@@ -266,7 +240,7 @@ async fn send(
     headers: &[(&str, String)],
     body: Option<&Json>,
 ) -> Result<(u16, Json), String> {
-    let client = client()?;
+    let client = crate::http::client::shared()?;
     let mut request = match body {
         Some(_) => hyper::Request::post(url).header("content-type", "application/json"),
         None => hyper::Request::get(url),
@@ -310,7 +284,7 @@ const FETCH_REDIRECTS: usize = 5;
 /// past `limit` bytes, is the error. The error leaves the address out, since it may carry a
 /// credential in its query, and a caller names what was being read.
 pub(super) async fn get_text(url: &str, limit: usize) -> Result<String, String> {
-    let client = client()?;
+    let client = crate::http::client::shared()?;
     let answer = async {
         let mut current = url::Url::parse(url).map_err(|e| format!("not a usable address: {e}"))?;
         for _ in 0..=FETCH_REDIRECTS {

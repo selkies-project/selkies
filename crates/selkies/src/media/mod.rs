@@ -83,8 +83,9 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 /// The announcement's kind.
 const KIND: &str = "media_player";
 
-/// How long one call to a player may take; one that hangs costs its own state, never the
-/// listener.
+/// How long one call to a player may take. The listener waits for it, so a player that hangs
+/// holds the others back by as much for each call, and is forgotten until it signals again where
+/// it does not say what it plays.
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How long after a bus that was not there, or went away, it is looked for again.
@@ -239,14 +240,14 @@ struct Playback {
     track: String,
     /// Seconds; 0 where the player does not say.
     length: f64,
-    /// Seconds into the track, as it was read.
+    /// Seconds into the track, as it was read ([`Player::position`]).
     position: f64,
     rate: f64,
     shuffle: Option<bool>,
     repeat: Option<Repeat>,
     volume: Option<f64>,
-    /// Where its picture is, or empty.
-    artwork: String,
+    /// Where its picture is, or empty; shared, since it may be the picture itself.
+    artwork: Arc<str>,
     /// The process it tells of in that one's place (`kde:pid`).
     stands_for: Option<u32>,
 }
@@ -263,6 +264,8 @@ struct Player {
     /// The process that holds the name, where the bus says.
     pid: Option<u32>,
     playback: Playback,
+    /// When its position was `playback`'s.
+    placed: Instant,
     /// When it was last first heard playing, as a count of such starts; 0 where it never was.
     started: u64,
     /// Since when it plays; None where it does not.
@@ -271,6 +274,32 @@ struct Player {
     heard: bool,
     /// Whether the sound server was asked for long enough since, and it was not heard.
     silent: bool,
+}
+
+impl Player {
+    /// Seconds into the track now: a playing one has run on since it was read, to its end.
+    fn position(&self) -> f64 {
+        let playback = &self.playback;
+        if playback.status != Status::Playing {
+            return playback.position;
+        }
+        let position = playback.position + self.placed.elapsed().as_secs_f64() * playback.rate;
+        if playback.length > 0.0 {
+            position.min(playback.length)
+        } else {
+            position
+        }
+    }
+
+    /// Whether `other` is this very player under a longer name: one process that gave the same
+    /// application's name twice, as VLC does where its control module is loaded twice, with a
+    /// connection for each.
+    fn is_also(&self, other: &Self) -> bool {
+        self.pid.is_some()
+            && self.pid == other.pid
+            && application(&self.name) == application(&other.name)
+            && (self.name.len(), &self.name) < (other.name.len(), &other.name)
+    }
 }
 
 /// The players on the bus and which of them is current.
@@ -303,14 +332,14 @@ impl Players {
         }
     }
 
-    /// The players there are to control, without one another tells of in its place.
+    /// The players there are to control, each once and without one another tells of in its place.
     fn offered(&self) -> impl Iterator<Item = &Player> {
         let told = |player: &Player| {
             player.pid.is_some()
                 && self.players.iter().any(|other| {
                     other.name != player.name
                         && other.playback.controllable
-                        && other.playback.stands_for == player.pid
+                        && (other.playback.stands_for == player.pid || other.is_also(player))
                 })
         };
         self.players
@@ -330,6 +359,7 @@ impl Players {
                     entry: String::new(),
                     pid: None,
                     playback: Playback::default(),
+                    placed: Instant::now(),
                     started: 0,
                     playing: None,
                     heard: false,
@@ -346,9 +376,27 @@ impl Players {
         } else if player.playing.is_none() {
             player.playing = Some(Instant::now());
         }
+        // A player that does not keep its position up to date says the same one all along, which
+        // runs on from where it was first read.
+        let kept = playback.status == Status::Playing
+            && player.playback.status == Status::Playing
+            && playback.position == player.playback.position
+            && playback.rate == player.playback.rate
+            && playback.track == player.playback.track
+            && playback.title == player.playback.title;
+        if !kept {
+            player.placed = Instant::now();
+        }
         player.playback = playback;
         self.choose();
         self.players.len() > known
+    }
+
+    /// A player says its position jumped, so the one it says next is where it is, be it the same.
+    fn jumped(&mut self, name: &str) {
+        if let Some(player) = self.players.iter_mut().find(|p| p.name == name) {
+            player.placed = Instant::now();
+        }
     }
 
     fn remove(&mut self, name: &str) {
@@ -464,7 +512,7 @@ impl Players {
             "can_previous": playback.can_previous,
             "can_seek": playback.can_seek && !playback.track.is_empty(),
             "length": playback.length,
-            "position": playback.position,
+            "position": player.position(),
             "rate": playback.rate,
             "shuffle": playback.shuffle,
             "repeat": playback.repeat.map(Repeat::name),
@@ -629,8 +677,7 @@ fn run_on(mut payload: Json, elapsed: Duration) -> Json {
 }
 
 /// Whether a page told `told` a while ago, `elapsed`, has nothing to learn from `payload`: all
-/// but the position is the same, and the position is where the last one told runs on to, or the
-/// same as told, as a player that does not keep its position up to date says it is.
+/// but the position is the same, and the position is where the last one told runs on to.
 fn known(told: &Json, elapsed: Duration, payload: &Json) -> bool {
     let position = |json: &Json| json["position"].as_f64().unwrap_or(0.0);
     let mut rest = told.clone();
@@ -638,8 +685,7 @@ fn known(told: &Json, elapsed: Duration, payload: &Json) -> bool {
         rest["position"] = now.clone();
     }
     let expected = position(&run_on(told.clone(), elapsed));
-    rest == *payload
-        && ((expected - position(payload)).abs() < DRIFT || position(told) == position(payload))
+    rest == *payload && (expected - position(payload)).abs() < DRIFT
 }
 
 /// Have an action done, on the current player where it is one for a player. Returns at once;
@@ -647,8 +693,8 @@ fn known(told: &Json, elapsed: Duration, payload: &Json) -> bool {
 /// operator locked `media_artwork` off.
 pub fn press(action: Action) {
     if action == Action::Artwork {
-        let allowed = crate::settings::settings().media_artwork();
-        if !allowed.on && allowed.locked {
+        let setting = crate::settings::settings().media_artwork();
+        if !artwork_read(setting.on, setting.locked) {
             return;
         }
     }
@@ -657,6 +703,12 @@ pub fn press(action: Action) {
     {
         debug!(target: "media", "Dropped a media action: the player has yet to take the ones before it");
     }
+}
+
+/// Whether a picture is read for a page that asks, as `media_artwork` stands: off, it is each
+/// page's to turn on, unless the operator locked it.
+fn artwork_read(on: bool, locked: bool) -> bool {
+    on || !locked
 }
 
 /// The route the current player's picture is served on.
@@ -796,7 +848,7 @@ enum Wake {
 /// next track's over it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Source {
-    address: String,
+    address: Arc<str>,
     track: String,
 }
 
@@ -1028,7 +1080,7 @@ async fn listen(
                     };
                     debug!(target: "media", "{action:?} for {}", player.name);
                     if let Err(e) = call(&conn, player, &action).await {
-                        warn!(target: "media", "{} did not take {action:?}: {e}", player.name);
+                        debug!(target: "media", "{} did not take {action:?}: {e}", player.name);
                     }
                 }
             }
@@ -1078,12 +1130,12 @@ async fn call(conn: &Connection, player: &Player, action: &Action) -> zbus::Resu
         Action::Seek(place) => {
             let playback = &player.playback;
             let track = zbus::ObjectPath::try_from(playback.track.as_str())?;
-            let seconds = if playback.length > 0.0 {
-                place.as_secs_f64().min(playback.length)
+            let place = if playback.length > 0.0 {
+                (*place).min(Duration::from_secs_f64(playback.length))
             } else {
-                place.as_secs_f64()
+                *place
             };
-            let micros = (seconds * 1e6) as i64;
+            let micros = i64::try_from(place.as_micros()).unwrap_or(i64::MAX);
             conn.call_method(name, PATH, Some(PLAYER), "SetPosition", &(track, micros))
                 .await?
         }
@@ -1145,12 +1197,13 @@ fn take(
             stale.insert(name);
         }
     } else if let Some(sender) = header.sender() {
-        stale.extend(
-            owners
-                .iter()
-                .filter(|(_, owner)| *owner == sender.as_str())
-                .map(|(name, _)| name.clone()),
-        );
+        let jumped = header.member().is_some_and(|m| m == "Seeked");
+        for (name, _) in owners.iter().filter(|(_, owner)| *owner == sender.as_str()) {
+            if jumped {
+                players.jumped(name);
+            }
+            stale.insert(name.clone());
+        }
     }
 }
 
@@ -1218,8 +1271,10 @@ fn read(properties: &HashMap<String, OwnedVariant>) -> Playback {
             _ => None,
         },
         artwork: match metadata.get("mpris:artUrl").map(|v| &**v) {
-            Some(Variant::Str(address)) if address.len() <= ADDRESS_BYTES => address.to_string(),
-            _ => String::new(),
+            Some(Variant::Str(address)) if address.len() <= ADDRESS_BYTES => {
+                Arc::from(address.as_str())
+            }
+            _ => Arc::default(),
         },
         stands_for: match metadata.get("kde:pid").map(|v| &**v) {
             Some(Variant::U32(pid)) => Some(*pid),

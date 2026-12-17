@@ -350,6 +350,90 @@ fn a_picked_player_is_current_whenever_it_is_there() {
 }
 
 #[test]
+fn a_playing_tracks_position_runs_on_from_where_it_was_read() {
+    let at = |position: f64| Playback {
+        position,
+        length: 100.0,
+        rate: 2.0,
+        ..plays(Status::Playing, "one")
+    };
+    let mut players = Players::default();
+    let told = |players: &Players| {
+        players.payload(&Artwork::None)["position"]
+            .as_f64()
+            .unwrap()
+    };
+    let pass = |players: &mut Players, seconds: u64| {
+        let passed = Duration::from_secs(seconds);
+        players.players[0].placed = Instant::now().checked_sub(passed).unwrap();
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+    players.update("a", at(10.0));
+    players.pick(Some("a"));
+    pass(&mut players, 5);
+    assert!(near(told(&players), 20.0), "whatever has it told again");
+    players.update("a", at(10.0));
+    assert!(
+        near(told(&players), 20.0),
+        "a player that does not keep its position says the same"
+    );
+    players.jumped("a");
+    players.update("a", at(10.0));
+    assert!(near(told(&players), 10.0), "unless it went back there");
+    players.update("a", at(30.0));
+    assert!(near(told(&players), 30.0));
+    pass(&mut players, 60);
+    assert!(near(told(&players), 100.0), "to its end");
+    players.update("a", plays(Status::Paused, "one"));
+    pass(&mut players, 60);
+    assert!(near(told(&players), 0.0), "a paused one stays");
+}
+
+#[test]
+fn a_player_under_two_names_is_one_player() {
+    let (own, instance) = (
+        "org.mpris.MediaPlayer2.vlc",
+        "org.mpris.MediaPlayer2.vlc.instance12",
+    );
+    let mut players = Players::default();
+    for name in [instance, own] {
+        players.update(name, plays(Status::Playing, "one"));
+        players.introduce(name, Some("VLC media player".into()), None, Some(12));
+    }
+    players.hear(None);
+    assert_eq!(current(&players), Some(own));
+    assert_eq!(players.offered().count(), 1);
+    players.pick(Some("vlc.instance12"));
+    assert_eq!(current(&players), Some(own), "by its other name too");
+    players.pick(None);
+    let beside = "org.mpris.MediaPlayer2.vlc.instance34";
+    players.update(beside, plays(Status::Paused, "two"));
+    players.introduce(beside, Some("VLC media player".into()), None, Some(34));
+    assert_eq!(players.offered().count(), 2, "another process is another");
+    players.remove(own);
+    assert_eq!(
+        current(&players),
+        Some(instance),
+        "with the one it has left"
+    );
+
+    // One process may have players of its own for several devices.
+    let mut players = Players::default();
+    for name in ["kdeconnect.mpris_1", "kdeconnect.mpris_2"] {
+        players.update(name, plays(Status::Paused, "one"));
+        players.introduce(name, None, None, Some(7));
+    }
+    assert_eq!(players.offered().count(), 2);
+}
+
+#[test]
+fn a_picture_is_read_unless_the_operator_locked_it_off() {
+    assert!(artwork_read(true, false) && artwork_read(true, true));
+    assert!(artwork_read(false, false), "off, a page may turn it on");
+    assert!(!artwork_read(false, true));
+}
+
+#[test]
 fn a_dragged_volume_is_set_once_where_it_ends() {
     assert_eq!(
         without_overtaken(vec![
@@ -371,8 +455,8 @@ fn a_position_is_told_again_only_where_it_jumped() {
     assert!(known(&at(10.0), five, &at(15.3)));
     assert!(!known(&at(10.0), five, &at(40.0)));
     assert!(
-        known(&at(10.0), five, &at(10.0)),
-        "a player that does not keep its position says the same"
+        !known(&at(10.0), five, &at(10.0)),
+        "it went back to where it was"
     );
     assert_eq!(
         run_on(at(98.0), Duration::from_secs(5))["position"],
@@ -506,20 +590,20 @@ struct Bus {
 }
 
 impl Bus {
-    fn start() -> Option<Bus> {
+    fn start() -> Bus {
         let mut daemon = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
             .stdout(std::process::Stdio::piped())
             .spawn()
-            .ok()?;
+            .expect("dbus-daemon runs");
         let mut address = String::new();
-        std::io::BufReader::new(daemon.stdout.take()?)
+        std::io::BufReader::new(daemon.stdout.take().unwrap())
             .read_line(&mut address)
-            .ok()?;
-        Some(Bus {
+            .expect("it says its address");
+        Bus {
             daemon,
             address: address.trim().to_string(),
-        })
+        }
     }
 }
 
@@ -540,10 +624,7 @@ fn wait_for(what: &str, holds: impl Fn() -> bool) {
 
 #[test]
 fn a_player_on_the_bus_is_told_and_takes_the_keys() {
-    let Some(bus) = Bus::start() else {
-        eprintln!("skipped: no dbus-daemon");
-        return;
-    };
+    let bus = Bus::start();
     let told: Arc<Mutex<Vec<Json>>> = Arc::default();
     let (mut presses, mut pressed) = mpsc::channel(PRESSES);
     let (address, sink) = (bus.address.clone(), told.clone());
@@ -638,7 +719,10 @@ fn a_player_on_the_bus_is_told_and_takes_the_keys() {
         asked.load(SeqCst) > 1
     });
     let most = back.elapsed().as_millis() / LISTEN.as_millis() + 2;
-    assert!(asked.load(SeqCst) as u128 <= most, "at intervals");
+    assert!(
+        u128::try_from(asked.load(SeqCst)).unwrap() <= most,
+        "at intervals"
+    );
     assert_eq!(last("state"), Some(json!("none")), "it is silent still");
     pages.store(0, SeqCst);
     std::thread::sleep(LISTEN * 2);
@@ -649,6 +733,14 @@ fn a_player_on_the_bus_is_told_and_takes_the_keys() {
     wait_for("another joins", || asked.load(SeqCst) > before);
     sounding.store(true, SeqCst);
     wait_for("it is heard", || last("state") == Some(json!("playing")));
+    let place = || last("position").unwrap().as_f64().unwrap();
+    let (before, at) = (place(), Instant::now());
+    std::thread::sleep(Duration::from_millis(1500));
+    presses.try_send(Action::Volume(0.5)).unwrap();
+    wait_for("it is told again", || last("volume") == Some(json!(0.5)));
+    let passed = place() - before;
+    let off = passed - at.elapsed().as_secs_f64();
+    assert!(off.abs() < 0.5, "its position ran on, by {passed} s");
     presses.try_send(Action::Next).unwrap();
     presses.try_send(Action::Pause).unwrap();
     wait_for("it pauses", || last("state") == Some(json!("paused")));
