@@ -840,6 +840,15 @@ impl Flight {
         Some(rates[(rates.len() - 1) / 2])
     }
 
+    /// The newest rate a paced path delivered at, as of `now` (`narrow_rate`'s window): a path
+    /// that widens shows it here first, the median lagging by half the window.
+    pub fn newest_paced_rate(&self, now: f64) -> Option<f64> {
+        self.paced_rates
+            .back()
+            .filter(|(at, _)| self.paced && now - at <= PACED_RATES_S)
+            .map(|(_, rate)| *rate)
+    }
+
     fn note_paced_rate(&mut self, rate: f64, now: f64) {
         if self.paced_rates.len() >= PACED_RATES {
             self.paced_rates.pop_front();

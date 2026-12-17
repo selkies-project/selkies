@@ -44,6 +44,7 @@ use crate::ws::protocol::{
     OPCODE_PIECE, OPCODE_VIDEO, PIECE_FIRST, PIECE_LAST, WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES,
     gzip_frame,
 };
+use crate::ws::steer::CongestionSteer;
 use crate::ws::uplink::{Gauge, Uplink};
 
 /// A connection's identity for the server's lifetime, never reused.
@@ -72,12 +73,28 @@ const FLIGHT_HELD_TICK: Duration = Duration::from_millis(10);
 /// The longest a video frame may hold a narrowed path's socket in one piece: a quarter of the
 /// 80 ms of audio the player keeps at the most, since the audio queued behind a piece arrives
 /// in a burst after it, onto what the player holds, and a burst past its ceiling is dropped. A
-/// frame that would take longer at the rate a paced path delivers (`Flight::narrow_rate`) goes
-/// out in `0x09` pieces to a page that joins them (`_frag,1`), each due once what was written
-/// before it, the audio between included, has crossed at that rate.
+/// frame that would take longer at the rate a narrowed path delivers (`Client::narrowed_path`)
+/// goes out in `0x09` pieces to a page that joins them (`_frag,1`), each due once what was
+/// written before it, the audio between included, has crossed at their pace (`Pieces::pace`).
 pub const PIECE_S: f64 = 0.02;
 /// The least piece worth its two bytes of header and its write.
 const PIECE_MIN_BYTES: usize = 1200;
+/// The longest a frame's pieces take, whatever the path read: a pace read off a path that
+/// delivered little while it was paced would otherwise hold the frame, and the picture,
+/// behind it for as long as no frame completes to read a new one.
+const PIECE_TRAIN_S: f64 = 1.0;
+/// How long a steered rate stands with no tick of the steer's to renew it.
+const PIECE_STEERED_S: f64 = 2.0;
+
+/// The steer's last word to a socket's writer (`Client::set_steered`).
+#[derive(Clone, Copy, Debug)]
+struct Steered {
+    kbps: Option<f64>,
+    at: f64,
+    audio: u64,
+    audio_rate: f64,
+}
+
 /// The longest one bulk frame is held back from a late path: past it the frame goes as the
 /// kernel takes it, whatever the path still holds.
 pub const FLIGHT_HOLD_MAX_S: f64 = 2.0;
@@ -373,6 +390,10 @@ pub struct Client {
     still: AtomicBool,
     /// Whether the page sent `_frag,1` and joins `0x09` pieces back together.
     frag: AtomicBool,
+    /// The display's steered video rate in kbit/s, `None` at its ceiling, when the steer said,
+    /// and the audio written by then with its rate since the tick before, in bytes a second
+    /// (`Client::narrowed_path`).
+    steered: Mutex<Option<Steered>>,
     /// The still screen's tiles waiting for room on the path (`WsService::run_still_tiles`).
     pub still_tiles: StillTiles,
     /// The answers of the pings written by `ping_behind_answered`, by counter.
@@ -458,6 +479,7 @@ impl Client {
             pad: AtomicBool::new(false),
             still: AtomicBool::new(false),
             frag: AtomicBool::new(false),
+            steered: Mutex::new(None),
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
             stale_audio: AtomicU64::new(0),
@@ -759,6 +781,68 @@ impl Client {
     /// (`Flight::paced_rate`); `None` on a path that is not paced.
     pub fn paced_bps(&self) -> Option<f64> {
         self.flight.lock().paced_rate(now()).map(|rate| rate * 8.0)
+    }
+
+    /// The steer of the display this page owns holds its video at `kbps`, or at its ceiling
+    /// (`None`), as of its tick at `at`.
+    pub fn set_steered(&self, kbps: Option<f64>, at: f64) {
+        let audio = self.audio_written();
+        let mut steered = self.steered.lock();
+        let audio_rate = steered
+            .filter(|before| at > before.at)
+            .map_or(0.0, |before| {
+                audio.saturating_sub(before.audio) as f64 / (at - before.at)
+            });
+        *steered = Some(Steered {
+            kbps,
+            at,
+            audio,
+            audio_rate,
+        });
+    }
+
+    /// The display this page owns is not steered: the gauge's pacing alone narrows its path.
+    pub fn clear_steered(&self) {
+        *self.steered.lock() = None;
+    }
+
+    /// What a narrowed path delivers a second at `now`, in bytes: what the writer's gauge read
+    /// it delivering while paced (`Flight::narrow_rate`), else of late (`Flight::rate`), and
+    /// no less than the rate the steer holds the video at with the audio written beside it,
+    /// which climbs on the steer's own probes as the path widens again where the gauge's
+    /// reading of the narrow path lags. `None` once the steer holds the video at its ceiling
+    /// (`set_steered`, within `PIECE_STEERED_S`): a path that is not narrowed, whatever the
+    /// gauge still paces. With no steer to say, the gauge's pacing alone.
+    fn narrowed_path(&self, now: f64) -> Option<f64> {
+        let told = self
+            .steered
+            .lock()
+            .filter(|told| now - told.at <= PIECE_STEERED_S);
+        let flight = self.flight.lock();
+        match told {
+            None => flight.narrow_rate(now),
+            Some(Steered { kbps: None, .. }) => None,
+            Some(Steered {
+                kbps: Some(kbps),
+                audio_rate,
+                ..
+            }) => {
+                let steered = kbps.max(0.0) * 1000.0 / 8.0 + audio_rate;
+                let read = flight.narrow_rate(now).or_else(|| flight.rate(now));
+                Some(read.map_or(steered, |read| read.max(steered))).filter(|rate| *rate > 0.0)
+            }
+        }
+    }
+
+    /// What the pieces toward a narrowed path are paced from, in bytes a second: its reading
+    /// (`narrowed_path`), or the newest rate the paced path delivered at where higher
+    /// (`Flight::newest_paced_rate`), so pieces that crossed as fast as they went raise the
+    /// next pace by the probe step at once (`Pieces::pace`), with every stamp, and a path that
+    /// widens again is found within a few of them.
+    fn probed_path(&self, now: f64) -> Option<f64> {
+        let narrow = self.narrowed_path(now)?;
+        let newest = self.flight.lock().newest_paced_rate(now);
+        Some(newest.map_or(narrow, |newest| newest.max(narrow)))
     }
 
     /// What the writer's gauge reads a path it paces delivering in all, in bits a second
@@ -1104,11 +1188,12 @@ struct Pieces {
     piece: usize,
     rate: f64,
     due: f64,
+    began: f64,
 }
 
 impl Pieces {
     /// `out` cut into pieces, where it is a video frame toward a page that joins them and would
-    /// hold a paced path past `PIECE_S` in one write; `None` to write it whole.
+    /// hold a narrowed path past `PIECE_S` in one write; `None` to write it whole.
     fn cut(client: &Client, out: &Outgoing) -> Option<Pieces> {
         if out.bulk.is_none() || !client.frag() {
             return None;
@@ -1119,16 +1204,43 @@ impl Pieces {
         if data.first() != Some(&OPCODE_VIDEO) {
             return None;
         }
-        let rate = client.flight.lock().narrow_rate(now())?;
-        let piece = ((rate * PIECE_S) as usize).max(PIECE_MIN_BYTES);
-        (data.len() > piece).then(|| Pieces {
-            data: data.clone(),
-            frame: frame_id(data),
-            sent: 0,
-            piece,
-            rate,
-            due: 0.0,
+        let narrow = client.narrowed_path(now())?;
+        let probed = client.probed_path(now()).unwrap_or(narrow);
+        let piece = ((narrow * PIECE_S) as usize).max(PIECE_MIN_BYTES);
+        // A frame the path, as it showed last, takes within a piece's time goes whole.
+        (data.len() > piece && data.len() as f64 > probed * PIECE_S).then(|| {
+            let rate = Pieces::pace(Some(probed), data.len());
+            debug!(target: "ws", "Pieces to {}: frame {:?} of {} B in {} at {:.0} kB/s (the path {:.0} kB/s)",
+                client.remote, frame_id(data), data.len(), data.len().div_ceil(piece), rate / 1000.0, narrow / 1000.0);
+            Pieces {
+                data: data.clone(),
+                frame: frame_id(data),
+                sent: 0,
+                piece,
+                rate,
+                due: 0.0,
+                began: now(),
+            }
         })
+    }
+
+    /// What the pieces of a frame of `len` bytes go at, the narrowed path delivering `narrow`:
+    /// that and the steer's probe step over it (`CongestionSteer::PROBE_STEP`), so a path
+    /// that widens shows it delivers more and the reading climbs with it, and never so slow
+    /// that the frame takes past `PIECE_TRAIN_S`. A path no longer narrowed takes the rest at
+    /// once.
+    fn pace(narrow: Option<f64>, len: usize) -> f64 {
+        narrow.map_or(f64::INFINITY, |narrow| {
+            (narrow * CongestionSteer::PROBE_STEP).max(len as f64 / PIECE_TRAIN_S)
+        })
+    }
+
+    /// When the next piece is due at the latest: its share of `PIECE_TRAIN_S` from the first,
+    /// however much audio went between them, so a frame's pieces end within it when the audio
+    /// alone fills the pace.
+    fn deadline(&self) -> f64 {
+        let next = (self.sent + self.piece).min(self.data.len());
+        self.began + PIECE_TRAIN_S * next as f64 / self.data.len() as f64
     }
 
     /// The bytes the page counts of the frame in pieces: its own and two of header each.
@@ -1179,11 +1291,10 @@ where
 /// path delivers what it was handed (`ws::flight`), and what is queued behind it waits with
 /// it, as behind a frame the kernel is slow to take; audio goes on meanwhile, and so does a
 /// transfer's ping. The wait ends as well with a frame a sender awaits or a reply
-/// (`Client::reply`) queued behind it, and after `FLIGHT_HOLD_MAX_S`. On a paced path a video
-/// frame toward a page that joins pieces goes out in `0x09` pieces of `PIECE_S` at the rate
-/// the path delivers (`Pieces`), what is not a bulk frame written between them, and the
-/// frames behind it waiting for its last. Ends when the connection
-/// is aborted, the sink fails, or the client is dropped.
+/// (`Client::reply`) queued behind it, and after `FLIGHT_HOLD_MAX_S`. On a narrowed path a
+/// video frame toward a page that joins pieces goes out in `0x09` pieces of `PIECE_S` (`Pieces`),
+/// what is not a bulk frame written between them, and the frames behind it waiting for its
+/// last. Ends when the connection is aborted, the sink fails, or the client is dropped.
 pub async fn run_writer<S>(
     client: Arc<Client>,
     mut rx: mpsc::UnboundedReceiver<Outgoing>,
@@ -1239,8 +1350,11 @@ pub async fn run_writer<S>(
             {
                 break;
             }
-            cut.due = now() + len as f64 / cut.rate;
+            cut.rate = Pieces::pace(client.probed_path(now()), cut.data.len());
+            cut.due = (now() + len as f64 / cut.rate).min(cut.deadline());
             if last {
+                debug!(target: "ws", "Pieces to {}: frame {:?} written in {:.2} s, at {:.0} kB/s last",
+                    client.remote, cut.frame, now() - cut.began, cut.rate / 1000.0);
                 pieces = None;
             }
             continue;
@@ -1338,7 +1452,9 @@ pub async fn run_writer<S>(
             let at = now();
             // What goes between two pieces crosses the path ahead of the next.
             if let Some(cut) = pieces.as_mut() {
-                cut.due = (cut.due + counted as f64 / cut.rate).min(at + PIECE_S);
+                cut.due = (cut.due + counted as f64 / cut.rate)
+                    .min(at + PIECE_S)
+                    .min(cut.deadline());
             }
             let waited = at - began > FLIGHT_WRITE_WAIT_S;
             client
@@ -2022,6 +2138,22 @@ mod tests {
         writer.abort();
     }
 
+    /// Pieces go a probe step over what the paced path delivers, so a path that widens reads
+    /// wider, never so slow that a frame takes past `PIECE_TRAIN_S`, and all at once once the
+    /// path is no longer narrowed.
+    #[test]
+    fn pieces_probe_over_the_path_and_never_hold_a_frame_long() {
+        assert_eq!(
+            Pieces::pace(Some(100_000.0), 5_000),
+            100_000.0 * CongestionSteer::PROBE_STEP
+        );
+        assert_eq!(
+            Pieces::pace(Some(2_000.0), 20_000),
+            20_000.0 / PIECE_TRAIN_S
+        );
+        assert_eq!(Pieces::pace(None, 20_000), f64::INFINITY);
+    }
+
     /// A page that never sent `_frag,1` gets the frame whole.
     #[tokio::test]
     async fn a_page_that_joins_no_pieces_gets_the_frame_whole() {
@@ -2033,6 +2165,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*written.lock(), vec![5000]);
+        writer.abort();
+    }
+
+    /// A path whose steer holds the video under its ceiling is narrowed though the gauge paces
+    /// nothing (a floor the settle raised ends the pacing): its frames go in pieces at the
+    /// steered rate's pace. Once the steer holds the video at its ceiling, they go whole.
+    #[tokio::test]
+    async fn a_steered_path_has_its_frames_cut_without_pacing() {
+        let (client, written, _pings, writer) = logged_socket(14);
+        client.set_frag();
+        client.set_steered(Some(400.0), now());
+        let alone: Waiting = Arc::new(|| false);
+        client
+            .send_bulk(video(1, 5000), "Video", false, &alone)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(*written.lock(), vec![1202, 1202, 1202, 1202, 202]);
+        client.flight.lock().pace_at(15_000.0, now());
+        client.set_steered(None, now());
+        client
+            .send_bulk(video(2, 5000), "Video", false, &alone)
+            .await
+            .unwrap();
+        assert_eq!(written.lock().last(), Some(&5000));
+        writer.abort();
+    }
+
+    /// Audio that alone fills the pace (here 30 kB/s of it against 12.5 kB/s steered) still
+    /// leaves the frame's pieces their share of `PIECE_TRAIN_S` each: the frame ends within it
+    /// rather than waiting behind the audio for as long as the audio flows.
+    #[tokio::test]
+    async fn audio_that_fills_the_pace_never_holds_a_frame_past_its_train() {
+        let (client, written, _pings, writer) = logged_socket(15);
+        client.set_frag();
+        client.set_steered(Some(100.0), now());
+        let alone: Waiting = Arc::new(|| false);
+        let audio = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                for _ in 0..150 {
+                    let _ = client.send_audio_later(Frame::Binary(Bytes::from(vec![1u8; 300])));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        client
+            .send_bulk(video(1, 12_000), "Video", false, &alone)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs_f64(PIECE_TRAIN_S + 0.3)).await;
+        let pieces: usize = written
+            .lock()
+            .iter()
+            .filter(|len| **len != 300)
+            .map(|len| len - 2)
+            .sum();
+        assert_eq!(pieces, 12_000);
+        audio.abort();
+        writer.abort();
+    }
+
+    /// A paced path whose newest rate climbs over its median is paced from the newest, by
+    /// the probe step over it, while its pieces keep the median's size; a frame it carries
+    /// within a piece's time goes whole.
+    #[tokio::test]
+    async fn pieces_pace_from_the_newest_rate_of_a_widening_path() {
+        let (client, _, _, writer) = logged_socket(16);
+        let at = now();
+        for _ in 0..5 {
+            client.flight.lock().pace_at(100_000.0, at);
+        }
+        client.flight.lock().pace_at(300_000.0, at);
+        assert_eq!(client.narrowed_path(at), Some(100_000.0));
+        assert_eq!(client.probed_path(at), Some(300_000.0));
+        client.set_frag();
+        let alone: Waiting = Arc::new(|| false);
+        let cut = |len: usize| {
+            let out = Outgoing {
+                frame: video(1, len),
+                done: None,
+                stale_at: None,
+                bulk: Some(alone.clone()),
+                path_ping: false,
+                reply: false,
+            };
+            Pieces::cut(&client, &out)
+        };
+        assert!(
+            cut(5_000).is_none(),
+            "crosses within a piece's time at the newest rate"
+        );
+        let pieces = cut(20_000).unwrap();
+        assert_eq!(pieces.piece, 2_000);
+        assert_eq!(pieces.rate, 300_000.0 * CongestionSteer::PROBE_STEP);
         writer.abort();
     }
 

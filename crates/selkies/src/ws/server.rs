@@ -3844,6 +3844,10 @@ impl WsService {
                     .filter(|_| steered)
                     .map(|kbps| (kbps, congested))
             };
+            match steer {
+                Some((kbps, _)) => client.set_steered((kbps < ceiling.round()).then_some(kbps), at),
+                None => client.clear_steered(),
+            }
             let configured = self.deps.audio.red_distance();
             let step = client.red.lock().tick(
                 configured,
