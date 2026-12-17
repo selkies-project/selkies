@@ -156,7 +156,7 @@ function trackOf({ title, artist, album, artwork }: PlayerState): string {
 }
 
 /** A core's hold on the media keys, with the `media_keys` setting. */
-export interface MediaKeys extends Omit<SettingToggle, 'on'> {
+export interface MediaKeys extends SettingToggle {
   /** Takes the session's player, or null for none, with which the keys go. */
   follow: (player: PlayerState | null) => void;
 }
@@ -168,14 +168,19 @@ export interface MediaKeys extends Omit<SettingToggle, 'on'> {
  * @param io.send Sends one input message to the server.
  * @param io.readStored Reads a stored setting.
  * @param io.store Persists a pick.
+ * @param io.turned Called as the setting turns on or off.
  * @param io.released Called once the anchor is gone, for what else of the page's a browser takes for media.
  * @returns The hold.
  */
 export function createMediaKeys(io: StoredPicks & {
   send: (message: string) => void;
+  turned?: () => void;
   released?: () => void;
 }): MediaKeys {
-  const setting = createSettingToggle(MEDIA_KEYS_SPEC, 'setMediaKeys', io, () => { apply(); });
+  const setting = createSettingToggle(MEDIA_KEYS_SPEC, 'setMediaKeys', io, () => {
+    apply();
+    io.turned?.();
+  });
   let player: PlayerState | null = null;
   let hold: { frame: HTMLIFrameElement; anchor: HTMLAudioElement; free: () => void; session: MediaSession; track: string } | null = null;
   let primed = false;
@@ -371,6 +376,7 @@ export function createMediaKeys(io: StoredPicks & {
   }
 
   return {
+    on: setting.on,
     pick: setting.pick,
     push: setting.push,
     resolve: setting.resolve,

@@ -85,7 +85,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -2088,6 +2088,7 @@ const mediaKeys = createMediaKeys({
   send: (message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); },
   readStored: (key: string): string | null => getStringParam(key, null),
   store: setBoolParam,
+  turned: (): void => { mediaPlayer.ask(); },
   // Chromium keeps the page a media player while a context that played beside the anchor plays on.
   released: (): void => {
     const context = audioContext;
@@ -2101,6 +2102,7 @@ const mediaPlayer = createMediaPlayer({
   readStored: (key: string): string | null => getStringParam(key, null),
   store: setBoolParam,
   changed: mediaKeys.follow,
+  keysOn: mediaKeys.on,
 });
 
 function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEntry>): Record<string, unknown> {

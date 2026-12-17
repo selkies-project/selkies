@@ -25,7 +25,7 @@ export interface StoredPicks {
 /** The setting as its module and the core use it. */
 export interface SettingToggle {
   /** Whether it is on. */
-  on(): boolean;
+  on: () => boolean;
   /** Takes and persists a dashboard's pick; false for a message that is not this setting's. */
   pick(type: string | undefined, value: unknown): boolean;
   /** Takes the setting where a settings message carries it, persisting nothing. */

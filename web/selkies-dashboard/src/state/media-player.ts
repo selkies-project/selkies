@@ -6,8 +6,8 @@
 
 /**
  * The session's media player as the core posts it (`mediaPlayer`), kept from
- * the page's load on so a panel that opens later finds it, and what a panel
- * does to it (`mediaControl`).
+ * the page's load on so a panel that opens later finds it, what a panel does to
+ * it (`mediaControl`), and whether one is on screen (`mediaPanelOpen`).
  * @module
  */
 import * as React from "react";
@@ -40,6 +40,22 @@ export function useMediaPlayer(): PlayerState | null {
 /** The players there are to pick from, which may be without a current one. */
 export function usePlayerChoices(): PlayerChoice[] {
   return React.useSyncExternalStore(subscribe, () => players);
+}
+
+/**
+ * Tells the core a panel is on screen, for which it has the track's artwork
+ * read. It is told again with each change of the player, since a core that
+ * started after the panel opened has not heard of it.
+ * @param active Whether the panel is on screen.
+ */
+export function useMediaPanelOpen(active: boolean): void {
+  const shown = useMediaPlayer();
+  React.useEffect(() => { if (active) postPanelOpen(true); }, [active, shown]);
+  React.useEffect(() => (active ? () => postPanelOpen(false) : undefined), [active]);
+}
+
+function postPanelOpen(open: boolean): void {
+  window.postMessage({ type: "mediaPanelOpen", open }, window.location.origin);
 }
 
 /** Has the core do `action` on the player, with the value it takes, if any. */

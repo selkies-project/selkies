@@ -19,7 +19,7 @@ import * as React from "react";
 import { Pause, Play, Repeat as RepeatIcon, Repeat1, Shuffle, SkipBack, SkipForward, Square, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, NativeSelect, RangeSlider, SwitchRow } from "@/panels/controls";
-import { controlMedia, useMediaPlayer, usePlayerChoices } from "@/state/media-player";
+import { controlMedia, useMediaPanelOpen, useMediaPlayer, usePlayerChoices } from "@/state/media-player";
 import { useSettings } from "@/state/settings-context";
 import { t } from "@/i18n";
 import { trackPosition, type PlayerState, type Repeat } from "../../../selkies-web-core/lib/media-player.ts";
@@ -68,16 +68,17 @@ function useHeld(): [number | null, (value: number) => void, () => void] {
 }
 
 /** Where the track is: a slider that seeks once it is let go, between the time passed and the length. */
-function Position({ player }: { player: PlayerState }) {
+function Position({ player, active }: { player: PlayerState; active: boolean }) {
   const [now, setNow] = React.useState(() => trackPosition(player));
   const [held, hold, letGo] = useHeld();
   React.useEffect(() => {
+    if (!active) return;
     const draw = () => setNow(trackPosition(player));
     draw();
     if (player.state !== "playing") return;
     const timer = window.setInterval(draw, TICK_MS);
     return () => window.clearInterval(timer);
-  }, [player]);
+  }, [player, active]);
   const shown = Math.min(held ?? now, player.length);
   const moved = React.useRef(false);
   const commit = () => {
@@ -185,9 +186,10 @@ function FetchArtwork() {
   );
 }
 
-/** The media player panel's body. */
-export function MediaPlayer() {
+/** The media player panel's body, `active` while it is on screen. */
+export function MediaPlayer({ active }: { active: boolean }) {
   const player = useMediaPlayer();
+  useMediaPanelOpen(active);
   if (!player) {
     return (
       <div className="media-player flex w-full flex-col gap-3 p-2">
@@ -209,7 +211,7 @@ export function MediaPlayer() {
         <p id="mediaTitle" className="line-clamp-2 text-sm font-medium" title={title}>{title}</p>
         {detail.map((line, index) => <p key={index} className="truncate text-xs text-muted-foreground" title={line}>{line}</p>)}
       </div>
-      {player.length > 0 && <Position key={`${player.id} ${player.title}`} player={player} />}
+      {player.length > 0 && <Position key={`${player.id} ${player.title}`} player={player} active={active} />}
       <div className="flex items-center justify-center gap-1">
         {shuffle !== null && (
           <Control id="mediaShuffle" title={t("sections.media.shuffle")} pressed={shuffle} onClick={() => controlMedia("shuffle", !shuffle)}><Shuffle className="size-4" /></Control>
