@@ -38,12 +38,13 @@ use super::cursor::{CursorEncoder, CursorMessage, DEFAULT_MAX_CURSOR_SIZE};
 use super::keysyms::{
     self, KEYSYM_CAPS_LOCK, cyrillic_to_qwerty, is_action_modifier, is_function_keysym,
     is_level_modifier, is_modifier, is_printable, is_unicode_plane, keysym_to_character,
-    printable_codepoint, text_to_wayland_keysyms, xkey_name,
+    lower_case_keysym, printable_codepoint, text_to_layout_keysyms, text_to_wayland_keysyms,
+    xkey_name,
 };
 #[cfg(target_os = "linux")]
 use super::pointer::caret_message;
 use super::pointer::{PointerEcho, PointerTracker};
-use super::seat::WaylandSeat;
+use super::seat::{CAPS_LOCKED, WaylandSeat};
 use super::wayland_keymap::WaylandKeymapOwner;
 use super::x11_link::X11Link;
 use super::x11_worker::XWorker;
@@ -833,9 +834,9 @@ impl Dispatcher {
 
     /// Type the buffered text (non-layout keysyms and IME strings) through
     /// `zwp_virtual_keyboard`; on a compositor without that protocol (KWin), as keysyms
-    /// through its `org_kde_kwin_fake_input`, which every toolkit reads as keys, where the
-    /// batch suits it ([`Self::fake_input_takes`]); else paste it via the clipboard, which only
-    /// a toolkit honoring the paste chord takes. Never through the keymap overlay.
+    /// through its `org_kde_kwin_fake_input`, which every toolkit reads as keys
+    /// ([`Self::fake_input_type`]); else paste it via the clipboard, which only a toolkit
+    /// honoring the paste chord takes. Never through the keymap overlay.
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;
@@ -845,13 +846,11 @@ impl Dispatcher {
             Ok(()) => return,
             Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
         }
-        let keysyms = text_to_wayland_keysyms(&text);
-        let typed = if self.fake_input_takes(&keysyms).await {
-            self.fake_input_type(keysyms).await
-        } else {
-            Err(pixelflux::Error::Unavailable(
+        let typed = match self.fake_input_keysyms(&text).await {
+            Some(keysyms) => self.fake_input_type(keysyms).await,
+            None => Err(pixelflux::Error::Unavailable(
                 "a batch of several keysyms, one outside the base keymap".into(),
-            ))
+            )),
         };
         match typed {
             Ok(()) => return,
@@ -1665,31 +1664,79 @@ impl Dispatcher {
         }
     }
 
-    /// Whether the fake-input rung takes a batch: one keysym, or several that all sit on the
-    /// base keymap's keys. KWin types a keysym its keymap lacks on a temporary keymap it swaps
-    /// in, and Chromium reads the keys that follow such a swap closely against the wrong
-    /// keymap, so a batch with one beside others (an IME commit) is pasted whole instead.
-    async fn fake_input_takes(&self, keysyms: &[u32]) -> bool {
-        keysyms.len() <= 1
-            || (self.ensure_wayland_keymap_owner().await
-                && self
-                    .state
-                    .lock()
-                    .wl_keymap_owner
-                    .as_ref()
-                    .is_some_and(|o| keysyms.iter().all(|&k| o.resolves(k))))
+    /// The keysyms the fake-input rung types `text` as, or None where it leaves the batch to the
+    /// paste. KWin looks each up in its own keymap, which is `text`'s layout's, so a character
+    /// is its legacy keysym where one names it (`lstroke` for ł, `EuroSign` for €). A keysym
+    /// KWin's keymap lacks rides a temporary keymap that Chromium, on Wayland and on X11, and
+    /// Xwayland's X clients read only after KWin put its own back, so they never see it: a
+    /// letter the base keymap carries in lower case alone (Ä on `ch`) is that lower case
+    /// between two Caps Lock taps, as a keyboard of that layout types it. One keysym the base
+    /// keymap cannot spell at all still rides the fake input, for the toolkits that read it
+    /// (Qt); several with one such among them (an IME commit) are pasted whole, which at least
+    /// those take and Chromium sometimes does.
+    async fn fake_input_keysyms(&self, text: &str) -> Option<Vec<u32>> {
+        let keysyms = text_to_layout_keysyms(text);
+        let owned = self.ensure_wayland_keymap_owner().await;
+        let st = self.state.lock();
+        let owner = st.wl_keymap_owner.as_ref().filter(|_| owned);
+        let mut typed = Vec::with_capacity(keysyms.len());
+        let mut unspelled = 0;
+        for &keysym in &keysyms {
+            let resolves = |k: u32| owner.is_some_and(|o| o.resolves(k));
+            if resolves(keysym) {
+                typed.push(keysym);
+            } else if let Some(lower) = lower_case_keysym(keysym).filter(|l| resolves(*l)) {
+                typed.extend([KEYSYM_CAPS_LOCK, lower, KEYSYM_CAPS_LOCK]);
+            } else {
+                unspelled += 1;
+                typed.push(keysym);
+            }
+        }
+        (keysyms.len() <= 1 || unspelled == 0).then_some(typed)
     }
 
     /// The fake-input rung: `keysyms` through the app compositor's `org_kde_kwin_fake_input`
-    /// (KWin from version 6). `Error::Unavailable` when nothing was typed and the next rung
-    /// should run.
-    async fn fake_input_type(&self, keysyms: Vec<u32>) -> Result<(), pixelflux::Error> {
+    /// (KWin from version 6), with the Shift and AltGr the client holds released around them,
+    /// since KWin gives each keysym the level it needs and a held Shift would move the lower
+    /// case of a Caps Lock letter onto another level. A Caps Lock the seat holds locked already
+    /// gives that lower case its capital alone. `Error::Unavailable` when nothing was typed
+    /// and the next rung should run.
+    async fn fake_input_type(&self, mut keysyms: Vec<u32>) -> Result<(), pixelflux::Error> {
         let Some(seat) = self.seat.clone() else {
             return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
         };
-        tokio::task::spawn_blocking(move || seat.type_keysyms_fake_input(keysyms))
-            .await
-            .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())))
+        let lifted = if self.ensure_wayland_keymap_owner().await {
+            let mut st = self.state.lock();
+            st.wl_keymap_owner
+                .as_mut()
+                .and_then(|o| o.lift_level_mods().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let typed = tokio::task::spawn_blocking(move || {
+            if keysyms.contains(&KEYSYM_CAPS_LOCK)
+                && seat
+                    .get_keyboard_state()
+                    .is_ok_and(|(_, mods)| mods & CAPS_LOCKED != 0)
+            {
+                keysyms.retain(|k| *k != KEYSYM_CAPS_LOCK);
+            }
+            seat.type_keysyms_fake_input(keysyms)
+        })
+        .await
+        .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())));
+        if !lifted.is_empty()
+            && let Some(Err(e)) = self
+                .state
+                .lock()
+                .wl_keymap_owner
+                .as_mut()
+                .map(|o| o.restore_level_mods(&lifted))
+        {
+            debug!(target: "input", "held modifiers not restored after fake-input keysyms: {e}");
+        }
+        typed
     }
 
     /// The paste rung, through the clipboard: the last resort on a compositor with neither
@@ -1992,8 +2039,7 @@ impl Dispatcher {
         if let Some(seat) = self.seat.clone() {
             let state = tokio::task::spawn_blocking(move || seat.get_keyboard_state()).await;
             match state {
-                // Modifier mask bit 16 is Caps Lock.
-                Ok(Ok((_, mods))) if mods & 0x10 != 0 => {
+                Ok(Ok((_, mods))) if mods & CAPS_LOCKED != 0 => {
                     if self.ensure_wayland_keymap_owner().await {
                         if let Some(owner) = self.state.lock().wl_keymap_owner.as_mut() {
                             let _ = owner.press(KEYSYM_CAPS_LOCK, false);

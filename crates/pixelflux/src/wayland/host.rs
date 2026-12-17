@@ -99,6 +99,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
+use crate::encoders::vaapi::DmabufReader;
 use crate::wayland::cursor::CursorJob;
 use crate::wayland::eiclient::EiInjector;
 use crate::wayland::portal::{self, PortalSession, PortalStream};
@@ -282,9 +283,10 @@ struct LayoutSlot {
     want: (i32, i32),
     pos: (i32, i32),
     active: bool,
-    /// The consumer imports dmabufs directly, so the compositor blits into GPU
-    /// buffers. A CPU encode path clears this and takes shm frames instead.
-    zero_copy: bool,
+    /// The consumer imports dmabufs directly, of the layouts it reads, so the compositor
+    /// blits into GPU buffers of one of them. A CPU encode path clears this and takes shm
+    /// frames instead.
+    zero_copy: Option<DmabufReader>,
     /// The host paints its cursor into the frames (the consumer's native cursor
     /// rendering); off, the consumer draws the cursor itself from the sprite callback.
     paint_cursor: bool,
@@ -299,7 +301,7 @@ struct LayoutSlot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Want {
     size: (i32, i32),
-    zero_copy: bool,
+    zero_copy: Option<DmabufReader>,
     paint_cursor: bool,
     fps_milli: u32,
 }
@@ -310,7 +312,7 @@ enum ToHost {
         height: i32,
         /// The display's origin in the union layout, where its cursor metas are placed.
         origin: (i32, i32),
-        zero_copy: bool,
+        zero_copy: Option<DmabufReader>,
         paint_cursor: bool,
         fps_milli: u32,
     },
@@ -1620,16 +1622,17 @@ impl HostSession {
     /// Aim `display_id` at `width`x`height`: assigns every active display its
     /// host output (by rank), asks the host for all modes and positions in one
     /// atomic configuration, and points the capture threads at their sizes and
-    /// buffer types; frames gate until the host applies them. `zero_copy` states
-    /// whether this display's encoder imports dmabufs — a CPU consumer needs shm
-    /// frames it can read, and gets them even on a GPU-capable host. Returns the
-    /// layout request's epoch for [`layout_outcome`]; nothing here waits on the host.
+    /// buffer types; frames gate until the host applies them. `zero_copy` names the
+    /// layouts this display's encoder reads where it imports dmabufs, and the host is
+    /// offered only those; `None`, a CPU consumer, needs shm frames it can read, and gets
+    /// them even on a GPU-capable host. Returns the layout request's epoch for
+    /// [`layout_outcome`]; nothing here waits on the host.
     pub fn start_capture(
         &self,
         display_id: u32,
         width: i32,
         height: i32,
-        zero_copy: bool,
+        zero_copy: Option<DmabufReader>,
         paint_cursor: bool,
         fps: f64,
     ) -> u64 {
@@ -1682,7 +1685,7 @@ impl HostSession {
     /// layout is already what the host applied, and re-running it would mode-set the host
     /// display again. Idempotent, so a consumer that keeps seeing the wrong buffer type until
     /// the capture thread reallocates can call this on every frame.
-    pub fn set_buffer_type(&self, display_id: u32, zero_copy: bool) {
+    pub fn set_buffer_type(&self, display_id: u32, zero_copy: Option<DmabufReader>) {
         let target = {
             let mut layout = self.layout.lock().unwrap();
             let slot = layout.entry(display_id).or_default();
@@ -2921,6 +2924,21 @@ fn open_eis(session: &PortalSession) -> Option<EiInjector> {
     }
 }
 
+/// The dmabuf formats a portal stream offers the host for a consumer that reads `reader`'s
+/// layouts: each of `formats` with the modifiers it would misread left out, so the host
+/// allocates buffers the encoder imports as laid out rather than ones it cannot read.
+fn offered(formats: &[(u32, Vec<u64>)], reader: DmabufReader) -> Vec<(u32, Vec<u64>)> {
+    formats
+        .iter()
+        .map(|(code, mods)| {
+            (
+                *code,
+                mods.iter().copied().filter(|&m| reader.reads(m)).collect(),
+            )
+        })
+        .collect()
+}
+
 /// The capture thread of a portal-fed output: it holds the PipeWire stream of the output's
 /// portal stream for as long as a Start aims at it, re-offering the stream's configuration
 /// on every change, returning released buffers, and following the portal session across
@@ -3013,9 +3031,12 @@ fn portal_capture_loop(
             == Some(crate::wayland::portal::SOURCE_VIRTUAL);
         let (expect, exact_size) =
             consume_size(grown, host_virtual, w.size, geoms.get(rank).map(|g| g.mode));
+        let offer = w
+            .zero_copy
+            .map_or_else(Vec::new, |reader| offered(&dma_formats, reader));
         let cfg = StreamConfig {
-            zero_copy: w.zero_copy && !dma_formats.is_empty(),
-            dma_formats: dma_formats.clone(),
+            zero_copy: offer.iter().any(|(_, mods)| !mods.is_empty()),
+            dma_formats: offer,
             fps_milli: w.fps_milli,
             expect,
             place: crate::wayland::pwcapture::CursorPlace {
@@ -3613,7 +3634,7 @@ fn capture_loop(
     let mut warned_mismatch = false;
     let mut consecutive_failures = 0u32;
     // Buffer type the currently allocated slots hold; None while none exist.
-    let mut slot_zero_copy: Option<bool> = None;
+    let mut slot_zero_copy: Option<Option<DmabufReader>> = None;
     let mut gpu_refused = false;
 
     'main: loop {
@@ -3772,7 +3793,7 @@ fn capture_loop(
             // pixels on the CPU takes the shm path even where the host offers dmabuf.
             slot_zero_copy = Some(want_zero_copy);
             let mut built: Option<SlotBuffer> = None;
-            if want_zero_copy && !gpu_refused {
+            if want_zero_copy.is_some() && !gpu_refused {
                 let dmabuf_global = state.dmabuf.clone();
                 if let (Some(dev), Some(dmabuf_global), Some((fourcc, w, h))) =
                     (gbm.as_ref(), dmabuf_global.as_ref(), state.announce_dmabuf)
@@ -3932,7 +3953,7 @@ fn capture_loop_ext(
     let mut slots: Vec<Option<SlotBuffer>> = (0..SLOTS).map(|_| None).collect();
     let mut free: Vec<usize> = (0..SLOTS).collect();
     let mut generation: u64 = 0;
-    let mut slot_zero_copy: Option<bool> = None;
+    let mut slot_zero_copy: Option<Option<DmabufReader>> = None;
     let mut gpu_refused = false;
     let mut seen_serial: u64 = 0;
     let mut warned_mismatch = false;
@@ -4089,11 +4110,15 @@ fn capture_loop_ext(
                 .cloned();
             slot_zero_copy = Some(want_zero_copy);
             let mut slot: Option<SlotBuffer> = None;
-            if want_zero_copy && !gpu_refused {
+            if let Some(reader) = want_zero_copy
+                && !gpu_refused
+            {
                 let dmabuf_global = state.dmabuf.clone();
                 if let (Some(dev), Some(dmabuf_global), Some((fourcc, modifiers))) =
                     (gbm, dmabuf_global.as_ref(), dma_choice)
                 {
+                    let modifiers: Vec<u64> =
+                        modifiers.into_iter().filter(|&m| reader.reads(m)).collect();
                     match alloc_gpu_slot(
                         conn,
                         queue,
@@ -4402,6 +4427,27 @@ fn drain_ctl(
 
 #[cfg(test)]
 mod tests {
+    /// A portal stream for radeonsi's frames offers the host every modifier but AMD's DCC
+    /// ones, leaving a format whose every modifier is DCC with none; one for NVENC's or iHD's
+    /// frames offers what the display imports.
+    #[test]
+    fn a_portal_offer_leaves_out_the_layouts_the_encoder_misreads() {
+        use super::{DmabufReader, offered};
+        let gfx9 = 0x0200_0000_0000_1901;
+        let gfx9_dcc = 0x0200_0000_0001_7901;
+        let gfx12_dcc = 0x0200_0000_0008_2405;
+        let formats = vec![
+            (0x3432_5258, vec![gfx9_dcc, gfx9, 0, gfx12_dcc]),
+            (0x3432_5241, vec![gfx9_dcc]),
+        ];
+        assert_eq!(
+            offered(&formats, DmabufReader::Radeonsi),
+            vec![(0x3432_5258, vec![gfx9, 0]), (0x3432_5241, vec![])]
+        );
+        assert_eq!(offered(&formats, DmabufReader::Any), formats);
+        assert_eq!(offered(&formats, DmabufReader::IntelIhd), formats);
+    }
+
     /// A host's own virtual monitor is sized by its owner: a stream of it is read at exactly
     /// the output's current mode, never at the display's wish, which would resize the host's
     /// monitor. A grown display's stream follows the display; any other stream offers the
@@ -4982,7 +5028,7 @@ mod tests {
             want: (1280, 720),
             pos: (100, 50),
             active: true,
-            zero_copy: false,
+            zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
         };
@@ -5007,7 +5053,7 @@ mod tests {
             want: (4080, 2304),
             pos: (1920, 0),
             active: true,
-            zero_copy: false,
+            zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
         };
@@ -5030,7 +5076,7 @@ mod tests {
             want: (4080, 2304),
             pos: (1920, 0),
             active: true,
-            zero_copy: false,
+            zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
         };

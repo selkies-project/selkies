@@ -541,6 +541,20 @@ impl WaylandKeymapOwner {
         Ok(())
     }
 
+    /// Release the Shift and AltGr keycodes held down, for keys typed past this keymap that
+    /// pick their own level (KWin's fake input); the keycodes [`Self::restore_level_mods`]
+    /// presses again after them.
+    pub fn lift_level_mods(&mut self) -> Result<Vec<u32>, String> {
+        let lifted = self.held_conflicts(&[]);
+        self.inject_run(lifted.iter().map(|kc| (*kc, 0)).collect())?;
+        Ok(lifted)
+    }
+
+    /// Press again the keycodes [`Self::lift_level_mods`] released.
+    pub fn restore_level_mods(&mut self, lifted: &[u32]) -> Result<(), String> {
+        self.inject_run(lifted.iter().rev().map(|kc| (*kc, 1)).collect())
+    }
+
     /// Release a pressed keysym and un-refcount the modifiers its press synthesized.
     pub fn release(&mut self, keysym: u32) -> Result<(), String> {
         let Some((kc, mods)) = self.pressed.remove(&keysym) else {
@@ -645,6 +659,8 @@ pub(crate) mod testing {
         pub typer_unavailable: Mutex<bool>,
         /// What KWin's fake input typed; `None` for a compositor without it.
         pub fake_input: Mutex<Option<Vec<Vec<u32>>>>,
+        /// The keycodes the seat held down as each of those batches was typed.
+        pub fake_input_held: Mutex<Vec<Vec<u32>>>,
         pub location: Mutex<Option<(f64, f64, f64, u64)>>,
     }
 
@@ -780,6 +796,7 @@ pub(crate) mod testing {
             match self.fake_input.lock().unwrap().as_mut() {
                 Some(typed) => {
                     typed.push(keysyms);
+                    self.fake_input_held.lock().unwrap().push(self.pressed());
                     Ok(())
                 }
                 None => Err(Error::Unavailable("no org_kde_kwin_fake_input".into())),

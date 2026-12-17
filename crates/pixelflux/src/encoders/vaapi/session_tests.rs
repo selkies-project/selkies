@@ -2785,6 +2785,38 @@ fn ihd_refuses_mtl_rc_ccs_cc_dmabuf_before_va_create_surfaces() {
     );
 }
 
+/// On radeonsi, a dmabuf of a DCC modifier (GFX9 64K_S_X with DCC and retile) is refused before
+/// `vaCreateSurfaces`, so a client's buffer is composited and a host frame composed rather than
+/// converted from its compressed bytes, while the same layout without DCC imports through
+/// PRIME 2.
+#[test]
+fn radeonsi_refuses_a_dcc_dmabuf_before_va_create_surfaces() {
+    const GFX9: u64 = 0x0200_0000_0000_1901;
+    const GFX9_DCC_RETILE: u64 = 0x0200_0000_0001_7901;
+    mock::reset(Driver::generous());
+    mock::with(|d| {
+        d.vendor = Some(c"Mesa Gallium driver 26.0.8-1ubuntu0.3 for AMD Radeon Pro VII (radeonsi, vega20, ACO, DRM 3.57, 6.8.0-142-generic)");
+    });
+    let mut enc = VaapiEncoder::on_device(
+        device(),
+        &settings(Codec::H264, false),
+        Codec::H264,
+        Input::Dmabuf,
+    )
+    .unwrap();
+    let err = enc
+        .encode_dmabuf(&tiled_dmabuf(GFX9_DCC_RETILE), 0, 25, true)
+        .expect_err("a DCC modifier must be refused on radeonsi");
+    assert!(err.contains("0x200000000017901"), "{err}");
+    assert!(mock::with(|d| d.imported.is_empty()));
+    enc.encode_dmabuf(&tiled_dmabuf(GFX9), 0, 25, true)
+        .expect("the uncompressed layout imports");
+    assert_eq!(
+        mock::with(|d| d.imported.clone()),
+        vec![VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2]
+    );
+}
+
 /// A constant-rate H.264 session on i965's own rate control, the parts before Skylake, hands
 /// the driver a buffer of no size with every sequence, so it codes each frame once rather than
 /// again until the frame fits, and the driver's own buffer, which it gives a sequence that

@@ -1228,47 +1228,48 @@ async fn gzip_text(text: &str) -> Bytes {
     }
 }
 
-/// Broadcast one text to `clients` concurrently; the clients dropped for a dead or closed
-/// socket, which the caller takes out of its registry. A watched send drops a client whose
-/// socket stopped taking bytes; an unwatched one waits unbounded. The gzip frame for the
-/// gzip-capable sockets is computed at most once and shared.
-pub async fn broadcast(clients: &[Arc<Client>], text: &str, watched: bool) -> Vec<ClientId> {
-    if clients.is_empty() {
-        return Vec::new();
-    }
+/// Queue one text to each of `clients` now, in its place among what each is sent next, and
+/// return the watch on them, which yields the clients dropped for a dead or closed socket for
+/// the caller to take out of its registry. Each send is watched as `send_live` watches, so a
+/// socket that stopped taking bytes is dropped at its own stall bound while the others go on;
+/// nothing waits on a socket before the watch is awaited. The gzip frame for the gzip-capable
+/// sockets is computed at most once and shared.
+pub async fn broadcast(
+    clients: &[Arc<Client>],
+    text: &str,
+) -> impl std::future::Future<Output = Vec<ClientId>> + Send + 'static {
+    let mut sends = Vec::new();
     if text.len() > WS_MESSAGE_SIZE_HARD_CAP {
         error!(target: "ws", "Refusing to broadcast a {}-byte WebSocket message (hard cap {} bytes); message dropped.",
             text.len(), WS_MESSAGE_SIZE_HARD_CAP);
-        return Vec::new();
-    }
-    let gz = if clients.iter().any(|c| c.takes_gzip(text.len())) {
-        Some(gzip_text(text).await)
-    } else {
-        None
-    };
-    let plain = Utf8Bytes::from(text.to_string());
-    let sends = clients.iter().map(|client| {
-        let frame = match &gz {
-            Some(bytes) if client.takes_gzip(text.len()) => Frame::Binary(bytes.clone()),
-            _ => Frame::Text(plain.clone()),
+    } else if !clients.is_empty() {
+        let gz = if clients.iter().any(|c| c.takes_gzip(text.len())) {
+            Some(gzip_text(text).await)
+        } else {
+            None
         };
-        async move {
-            if client.closed() {
-                return Some(client.id);
-            }
-            let result = if watched {
-                client.send_live(frame, "Control message").await
-            } else {
-                client.send(frame).await
+        let plain = Utf8Bytes::from(text.to_string());
+        for client in clients {
+            let frame = match &gz {
+                Some(bytes) if client.takes_gzip(text.len()) => Frame::Binary(bytes.clone()),
+                _ => Frame::Text(plain.clone()),
             };
-            result.err().map(|_| client.id)
+            sends.push((client.id, client.send_live_later(frame, "Control message")));
         }
-    });
-    futures::future::join_all(sends)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    }
+    async move {
+        let waits = sends.into_iter().map(|(id, queued)| async move {
+            match queued {
+                Ok(wait) => wait.await.err().map(|_| id),
+                Err(_) => Some(id),
+            }
+        });
+        futures::future::join_all(waits)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -2076,8 +2077,8 @@ mod tests {
         let dropped = broadcast(
             std::slice::from_ref(&socket.client),
             &format!("cursor,{}", "x".repeat(200)),
-            true,
         )
+        .await
         .await;
         assert!(dropped.is_empty());
         assert!(!socket.client.aborted());
@@ -2100,8 +2101,8 @@ mod tests {
         let dropped = broadcast(
             &[dead.client.clone(), fast.client.clone()],
             &format!("cursor,{}", "x".repeat(200)),
-            true,
         )
+        .await
         .await;
         assert_eq!(dropped, vec![1]);
         assert!(dead.client.aborted() && !fast.client.aborted());

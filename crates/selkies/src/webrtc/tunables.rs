@@ -1059,7 +1059,7 @@ impl WebRtcService {
                 .or_default()
                 .note(&reading);
             if owns {
-                by_owner.entry(display.clone()).or_default().note(&reading);
+                by_owner.entry(display).or_default().note(&reading);
             }
         }
         per_display.extend(by_owner);

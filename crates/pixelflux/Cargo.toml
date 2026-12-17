@@ -74,7 +74,6 @@ wayland-scanner = "0.31"
 wayland-backend = "0.3"
 bitflags = "2"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
-wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
 calloop = "0.14"
 gbm = "0.18"

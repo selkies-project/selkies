@@ -27,6 +27,13 @@
 // pointer, with nothing composited into the video: the drawn cursor has to
 // sit where the session's pointer is after the finger moves it, and follow a
 // warp no page sent.
+//
+// One-finger scrolling, on a phone-sized page in direct touch: a drag scrolls
+// the window under the finger by a wheel notch per 50 px it travels, on the
+// rail it moves along, with the pointer put once where the finger landed and
+// no button held; a tap still clicks there, a long press still right-clicks,
+// two fingers still scroll and pinch, and with the switch off the same drag
+// holds the left button as before.
 import type { BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -86,8 +93,7 @@ async function twoFingerSwipe(f: Fingers, dy: number, steps: number, x = 600, y 
     await f.up(1, 2);
 }
 
-async function pinch(f: Fingers, start: number, end: number, steps = 20): Promise<void> {
-    const [cx, cy] = [640, 400];
+async function pinch(f: Fingers, start: number, end: number, steps = 20, cx = 640, cy = 400): Promise<void> {
     await f.down([1, cx - start / 2, cy]);
     await f.down([2, cx + start / 2, cy]);
     for (let i = 1; i <= steps; i++) {
@@ -103,8 +109,7 @@ const waitVideo = (page: Page, mode: string): Promise<unknown> => (mode === 'web
 const round = (v: number | null, digits = 0): number | null => (v === null ? null : Number(v.toFixed(digits)));
 const r = (v: unknown): string => JSON.stringify(v);
 
-async function open(engine: Engine, url: string, mode: string): Promise<{ ctx: BrowserContext; page: Page; close: () => Promise<void> }> {
-    const viewport = { width: 1280, height: 720 };
+async function open(engine: Engine, url: string, mode: string, viewport = { width: 1280, height: 720 }): Promise<{ ctx: BrowserContext; page: Page; close: () => Promise<void> }> {
     let ctx: BrowserContext;
     let close: () => Promise<void>;
     if (engine === 'firefox') {
@@ -275,6 +280,118 @@ async function x11Block(host: Host, res: Checks, engine: Engine, mode: string): 
     }
 }
 
+/** One finger, from (x, y) by (dx, dy) in `steps` moves 16 ms apart. */
+async function oneFingerDrag(f: Fingers, x: number, y: number, dx: number, dy: number, steps = 25): Promise<void> {
+    await f.down([1, x, y]);
+    for (let i = 1; i <= steps; i++) {
+        await sleep(16);
+        await f.move([1, x + dx * i / steps, y + dy * i / steps]);
+    }
+    await sleep(16);
+    await f.up(1);
+}
+
+/** One-finger scrolling on a portrait phone's page, in direct touch. */
+async function scrollBlock(host: Host, res: Checks, engine: Engine, mode: string): Promise<void> {
+    const tag = `${engine} ${mode}`;
+    const { url } = await host.start({ label: `scroll-${engine}-${mode}`, mode });
+    let watcher: XWatcher | null = null;
+    let opened: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+        opened = await open(engine, url, mode, { width: 392, height: 694 });
+        const { page, ctx } = opened;
+        const video = await (mode === 'websockets' ? waitWsVideo(page, 40, 392) : waitWrVideo(page, 60));
+        res.check(`${tag}: video up`, video !== null, video);
+        if (video === null) return;
+        const hasTouch = await within(page.evaluate("'ontouchstart' in window && typeof TouchEvent === 'function'"));
+        if (hasTouch !== true) {
+            res.check(`${tag}: the engine has touch events`, false, 'no ontouchstart/TouchEvent');
+            return;
+        }
+        await sleep(1500);
+        const root = await host.rootSize();
+        res.check(`${tag}: the desktop is the phone's page`, root !== null && Math.abs(root[0] - 392) <= 8 && Math.abs(root[1] - 694) <= 8, root);
+        watcher = await XWatcher.start(host);
+        const f = await Fingers.on(page, ctx, engine);
+        const setScroll = async (on: boolean): Promise<void> => {
+            await within(page.evaluate(`window.postMessage({type: 'setTouchScroll', value: ${on}}, window.location.origin)`));
+            await sleep(400);
+        };
+        const wheel = async (t: number): Promise<number[]> => {
+            const out: number[] = [];
+            for (const b of [4, 5, 6, 7]) out.push((await watcher?.since(t, 'ButtonPress', b))?.length ?? 0);
+            return out;
+        };
+        await setScroll(true);
+
+        let t0 = monotonic();
+        await oneFingerDrag(f, 196, 550, 0, -250);
+        await sleep(600);
+        let w = await wheel(t0);
+        let left = await watcher.since(t0, 'ButtonPress', 1);
+        const motion = await watcher.since(t0, 'MotionNotify');
+        res.check(`${tag}: a 250 px one-finger drag up scrolls five notches down, and only down`, r(w) === r([0, 5, 0, 0]), `buttons 4-7 ${r(w)}`);
+        res.check(`${tag}: holding no button`, left.length === 0, `${left.length} left presses`);
+        const p = await host.pointer();
+        const still = motion.every((m) => Math.abs(m.rootX - motion[0].rootX) <= 1 && Math.abs(m.rootY - motion[0].rootY) <= 1);
+        const placed = p !== null && Math.abs(p[0] - 196) <= 3 && Math.abs(p[1] - 550) <= 3;
+        res.check(`${tag}: with the pointer put once where the finger landed`, placed && still,
+            `pointer ${r(p)}, ${motion.length} motions, still ${still}`);
+
+        t0 = monotonic();
+        await oneFingerDrag(f, 330, 300, -250, 15);
+        await sleep(600);
+        w = await wheel(t0);
+        res.check(`${tag}: a 250 px drag left scrolls five notches right, its drift no vertical scroll`, r(w) === r([0, 0, 0, 5]), `buttons 4-7 ${r(w)}`);
+
+        t0 = monotonic();
+        await f.down([1, 120, 200]);
+        await sleep(60);
+        await f.up(1);
+        await sleep(600);
+        left = await watcher.since(t0, 'ButtonPress', 1);
+        const at = left.length ? [left[0].rootX, left[0].rootY] : null;
+        res.check(`${tag}: a tap still clicks where it lands`, left.length === 1 && at !== null && Math.abs(at[0] - 120) <= 3 && Math.abs(at[1] - 200) <= 3,
+            `${left.length} presses at ${r(at)}`);
+
+        t0 = monotonic();
+        await f.down([1, 200, 400]);
+        await sleep(1000);
+        await f.up(1);
+        await sleep(500);
+        const right = await watcher.since(t0, 'ButtonPress', 3);
+        left = await watcher.since(t0, 'ButtonPress', 1);
+        res.check(`${tag}: a long press still right-clicks`, right.length === 1 && left.length === 0, `${right.length} right, ${left.length} left presses`);
+
+        t0 = monotonic();
+        await twoFingerSwipe(f, -200, 20, 120, 550);
+        await sleep(600);
+        w = await wheel(t0);
+        res.check(`${tag}: two fingers still scroll`, w[1] >= 3 && w[0] === 0, `buttons 4-7 ${r(w)}`);
+        t0 = monotonic();
+        await pinch(f, 100, 200, 20, 196, 400);
+        await sleep(600);
+        const ev = (await watcher.since(t0)).filter((e) => e.kind !== 'MotionNotify');
+        const zoom = ev.filter((e) => e.kind === 'ButtonPress' && e.detail === 4);
+        const inside = zoom.every((z) => ev.some((k) => k.kind === 'KeyPress' && k.detail === watcher?.control && k.at <= z.at));
+        res.check(`${tag}: and pinch, as Ctrl+wheel`, zoom.length >= 4 && zoom.length <= 6 && inside, `${zoom.length} notches, control held ${inside}`);
+
+        await setScroll(false);
+        t0 = monotonic();
+        await oneFingerDrag(f, 196, 550, 0, -250);
+        await sleep(600);
+        w = await wheel(t0);
+        left = await watcher.since(t0, 'ButtonPress', 1);
+        const released = await watcher.since(t0, 'ButtonRelease', 1);
+        res.check(`${tag}: switched off, the same drag holds the left button and scrolls nothing`,
+            left.length === 1 && released.length === 1 && r(w) === r([0, 0, 0, 0]), `${left.length} presses, ${released.length} releases, buttons 4-7 ${r(w)}`);
+    } finally {
+        await watcher?.close();
+        await opened?.close();
+        await host.stop();
+    }
+}
+
 /** The pinch's Control is down on the Wayland seat before its wheel click. */
 async function waylandBlock(host: Host, res: Checks, mode: string): Promise<void> {
     const tag = `wayland ${mode}`;
@@ -340,7 +457,7 @@ async function waylandBlock(host: Host, res: Checks, mode: string): Promise<void
     }
 }
 
-for (const which of ['x11', 'wl']) {
+for (const which of ['x11', 'wl', 'scroll']) {
     test(which, async () => {
         const res = new Checks(`touch-${which}`);
         const host = new Host(suiteOf(import.meta.filename));
@@ -348,6 +465,8 @@ for (const which of ['x11', 'wl']) {
             for (const mode of ['websockets', 'webrtc']) {
                 if (which === 'x11') {
                     for (const engine of ['chromium', 'firefox', 'webkit'] as const) await x11Block(host, res, engine, mode);
+                } else if (which === 'scroll') {
+                    for (const engine of ['chromium', 'firefox', 'webkit'] as const) await scrollBlock(host, res, engine, mode);
                 } else {
                     await waylandBlock(host, res, mode);
                 }

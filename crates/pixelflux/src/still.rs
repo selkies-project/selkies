@@ -37,13 +37,13 @@ use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use rayon::prelude::*;
 
-/// One rectangle in frame pixels. On Linux this is smithay's `Rectangle`, the type the
-/// capture damage already is; elsewhere smithay and its native Wayland libraries do not
-/// build, so the slice of it this module uses is held locally (its sink is cross-platform).
 #[cfg(target_os = "linux")]
-pub use smithay::utils::{Physical, Rectangle as SmithayRectangle};
+use smithay::utils::{Physical, Rectangle as SmithayRectangle};
 
-/// One rectangle in frame pixels, on Linux smithay's physical-pixel rectangle.
+/// One rectangle in frame pixels. On Linux this is smithay's physical-pixel `Rectangle`,
+/// the type the capture damage already is; elsewhere smithay and its native Wayland
+/// libraries do not build, so the slice of it this module uses is held locally below
+/// (its sink is cross-platform).
 #[cfg(target_os = "linux")]
 pub type Rectangle = SmithayRectangle<i32, Physical>;
 

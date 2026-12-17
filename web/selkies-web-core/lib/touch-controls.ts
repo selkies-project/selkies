@@ -14,7 +14,8 @@
  * input handler forwards like real ones (`chordEvents`).
  *
  * The trackpad speeds the dashboards offer, as factors on the input handler's
- * accelerated trackpad travel (`Input.setTrackpadSpeed`).
+ * accelerated trackpad travel (`Input.setTrackpadSpeed`), and the switch that
+ * makes a one-finger drag in direct touch scroll.
  * @module
  */
 
@@ -23,6 +24,9 @@ export const TRACKPAD_SPEEDS: number[] = [0.5, 0.75, 1, 1.5, 2, 3];
 
 /** The storage key, under the dashboards' prefix, of the trackpad speed (the cores keep it). */
 export const TRACKPAD_SPEED_KEY = 'trackpad_speed';
+
+/** The storage key, under the dashboards' prefix, of one-finger scrolling (`Input.setTouchScrollMode`; the cores keep it). */
+export const TOUCH_SCROLL_KEY = 'touch_scroll';
 
 /** The palette's one-shot keys, as [label, `key`, `code`]. */
 export const PALETTE_KEYS: Array<[string, string, string]> = [

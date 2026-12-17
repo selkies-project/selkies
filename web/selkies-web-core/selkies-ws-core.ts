@@ -75,12 +75,13 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
  * `gamepadControl`, `requestFullscreen`, `command`, `touchinput:trackpad`,
- * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, and
+ * `touchinput:touch`, `sidebarVisibilityChanged`, `statsOpen`, `pagePing`,
+ * answered with `pagePong` (lib/page-ping.ts), and
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), and posts
  * `pipelineStatusUpdate`, `sidebarButtonStatusUpdate`, `serverSettings`,
  * `systemApps`, `stats` (to the parent window), `clientRoleUpdate`,
@@ -132,7 +133,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, streamFillsBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import {
   createFileUploader
 } from './lib/file-upload.ts';
@@ -145,6 +146,7 @@ import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
+import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
@@ -184,6 +186,7 @@ import type { PrintDocument } from './lib/webrtc.ts';
 import { isCursorData, isDisplayConfig } from './lib/webrtc.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
+import { createPagePings } from './lib/page-ping.ts';
 import { asError, elementByTag, errorName, fields, isRecord, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 
 installAuthGuard();
@@ -398,6 +401,7 @@ type SocketWorkerMessage =
   | { type: 'message'; data: string | ArrayBuffer; at?: number }
   | { type: 'buffered'; amount: number }
   | { type: 'audioTick' | 'open' | 'error' }
+  | { type: 'pagePong'; key: number }
   | ({ type: 'close' } & SocketClose);
 
 /** A decoded JPEG stripe: a frame or a bitmap, closed once drawn, or an image, which has nothing to close. */
@@ -437,8 +441,23 @@ interface SessionSocket {
   connectWebcam?(port: MessagePort): void;
   /** Starts the worker's frame acknowledgements over. */
   resetVideoAck?(): void;
+  /** Has the worker send a page's ping, numbered on its own counter. */
+  ping?(key: number): void;
 }
 let websocket: SessionSocket | null;
+const pagePings = createPagePings();
+/**
+ * Sends a page's ping on the session socket: through its worker, which numbers
+ * it apart from its own probe, or as it is on a socket read on the page.
+ * @param key The ping's number.
+ * @returns Whether there was a connection to send it on.
+ */
+function sendPagePing(key: number): boolean {
+  if (websocket?.readyState !== WebSocket.OPEN) return false;
+  if (websocket.ping) websocket.ping(key);
+  else websocket.send(`_sent,${key}`);
+  return true;
+}
 let clientMode: string | null = null;
 let clientRole: string | null = null;
 let clientSlot: number | number[] | null | undefined = null;
@@ -465,8 +484,6 @@ window.currentAudioDropped = 0;
  * canvas path.
  */
 let videoElement: HTMLVideoElement | null = null;
-/** The still screen's exact pixels over whichever sink shows the stream (lib/still-overlay.ts). */
-const stillOverlay = createStillOverlay(() => [canvas, videoWorkerCanvas, videoElement]);
 let videoFrameWriter: WritableStreamDefaultWriter<VideoFrame> | null = null;
 let videoTrack: MediaStreamTrack | null = null;
 let mstgActive = false;
@@ -804,6 +821,13 @@ let reportedStreamDensity = 0;
 /** The last automatic request, as stream pixels and the CSS size it was built from. */
 let lastRequestedStreamRes: number[] | null = null;
 /**
+ * The operator's floor on the shorter side of an automatic request
+ * (`resize_min_short_side`); 0 for none. Stored as it arrives and read back on
+ * load, so a reload's first request is already floored rather than shrinking
+ * the live desktop until the settings come.
+ */
+let resizeMinShortSide = 0;
+/**
  * Hands the density to the input layer and, on a secondary whose density
  * moved (a HiDPI or UI-scaling change, or on X11 the primary's scale),
  * requests the stream at it again.
@@ -957,6 +981,8 @@ function applyTrackpadSpeed(): void {
         window.webrtcInput.setTrackpadSpeed(trackpadSpeed);
     }
 }
+/** Whether a one-finger drag in direct touch scrolls: the dashboards' toggle, persisted here. */
+let touchScroll = false;
 /** Whether pads play a game's rumble: the dashboards' toggle, persisted here. */
 let gamepadRumble = true;
 /** Applies the rumble toggle to the input handler. */
@@ -1011,6 +1037,8 @@ const isChromium = ((): boolean => {
   const hasChromeObj = typeof window.chrome !== 'undefined';
   return (isChromiumBrand || hasChromeObj) && !isIOS && !isFirefox && !isCriOS;
 })();
+/** The still screen's exact pixels over whichever sink shows the stream (lib/still-overlay.ts). */
+const stillOverlay = createStillOverlay(() => [canvas, videoWorkerCanvas, videoElement], isChromium);
 
 const clipboardSync = createClipboardSync({
     isChromium,
@@ -2110,6 +2138,8 @@ use_browser_cursors = getBoolParam('use_browser_cursors', true);
 inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input.rawPointerMotion));
 trackpadSpeed = getFloatParam('trackpad_speed', 1);
 gamepadRumble = getBoolParam('gamepad_rumble', true);
+touchScroll = getBoolParam(TOUCH_SCROLL_KEY, false);
+resizeMinShortSide = getIntParam('resize_min_short_side', 0);
 enable_binary_clipboard = getBoolParam('enable_binary_clipboard', enable_binary_clipboard);
 clipboard_in_enabled = getBoolParam('clipboard_in_enabled', true);
 clipboard_seamless = getBoolParam('clipboard_seamless', true);
@@ -2200,6 +2230,15 @@ const alignResolution = (num: number): number => {
   const alignment = force_aligned_resolution ? 16 : 2;
   return Math.floor(num / alignment) * alignment;
 };
+
+/**
+ * An automatic request in stream pixels raised to the operator's floor
+ * (`floorStreamSize`), aligned.
+ * @param size Width and height.
+ * @returns
+ */
+const floorRequest = (size: number[]): number[] =>
+  floorStreamSize(size[0], size[1], resizeMinShortSide, force_aligned_resolution ? 16 : 2);
 
 
 /**
@@ -4177,8 +4216,8 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
         const rect = videoContainer ? videoContainer.getBoundingClientRect() : { width: window.innerWidth, height: window.innerHeight };
         settingsToSend['manual_resolution'] = false;
         
-        const [initW, initH] = capStreamSize(alignResolution(rect.width * dpr), alignResolution(rect.height * dpr))
-          .map(alignResolution);
+        const [initW, initH] = floorRequest(capStreamSize(alignResolution(rect.width * dpr), alignResolution(rect.height * dpr))
+          .map(alignResolution));
 
         settingsToSend['initialClientWidth'] = initW;
         settingsToSend['initialClientHeight'] = initH;
@@ -4198,7 +4237,9 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
 
 /**
  * Sends `r,WxH,displayId` with the aligned, DPR-scaled stream resolution,
- * scaled down on both sides together where one exceeds the 4080 cap; blocked in shared mode, where the viewer follows the controller.
+ * scaled down on both sides together where one exceeds the 4080 cap, or in
+ * auto mode up to the operator's floor on the shorter side (`floorRequest`);
+ * blocked in shared mode, where the viewer follows the controller.
  * @param width CSS pixels, or the exact size in manual mode.
  * @param height
  */
@@ -4234,6 +4275,8 @@ function sendResolutionToServer(width: number, height: number): void {
   const capped = realWidth > STREAM_SIDE_CAP || realHeight > STREAM_SIDE_CAP;
   if (capped) {
     [realWidth, realHeight] = capStreamSize(realWidth, realHeight).map(alignResolution);
+  } else if (!window.manual_resolution) {
+    [realWidth, realHeight] = floorRequest([realWidth, realHeight]);
   }
   lastRequestedStreamRes = (window.manual_resolution || capped) ? null : [realWidth, realHeight, width, height];
 
@@ -4385,9 +4428,10 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
 
 /**
  * Sizes the canvas for the stream's own resolution: the backing buffer at the
- * DPR-scaled size and the CSS box at the stream size, centered in the
+ * DPR-scaled size, raised to the operator's floor as the request is
+ * (`floorRequest`), and the CSS box at the stream size, centered in the
  * container, with the overlay input following. Where the buffer's alignment
- * leaves it short of the box, input maps through the box
+ * leaves it short of the box, or the floor past it, input maps through the box
  * (`streamResolutionDiverged`). The per-row JPEG stripe ids are reset as in
  * applyManualCanvasStyle.
  * @param streamWidth
@@ -4403,8 +4447,8 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
   canvasGeomDirty = true;
 
   const dpr = streamDensity();
-  const internalBufferWidth = alignResolution(streamWidth * dpr);
-  const internalBufferHeight = alignResolution(streamHeight * dpr);
+  const [internalBufferWidth, internalBufferHeight] =
+    floorRequest([alignResolution(streamWidth * dpr), alignResolution(streamHeight * dpr)]);
 
   if (canvas.width !== internalBufferWidth || canvas.height !== internalBufferHeight) {
     canvas.width = internalBufferWidth;
@@ -4988,6 +5032,7 @@ function onStartVideoWatchdogTimeout(): void {
     console.warn('START_VIDEO watchdog exhausted; forcing websocket reconnect.');
     startVideoWatchdogAttempts = 0;
     try { websocket.close(); } catch (_) {}
+    pagePings.closed();
   }
 }
 
@@ -5351,6 +5396,7 @@ const initializeInput = (): void => {
   applyEffectiveCursorSetting();
   inputToggles.applyAll();
   applyTrackpadSpeed();
+  inputInstance.setTouchScrollMode(touchScroll);
   applyGamepadRumble();
 
   if (overlayInput) {
@@ -5689,7 +5735,7 @@ function postSidebarButtonUpdate(): void {
  * bug.
  * @param event
  */
-function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'>): void {
+function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'> & Partial<Pick<MessageEvent, 'source'>>): void {
   if (event.origin !== window.location.origin) {
     console.warn(`Received message from unexpected origin: ${event.origin}. Expected ${window.location.origin}. Ignoring.`);
     return;
@@ -5828,6 +5874,13 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         console.warn("Invalid value received for setTrackpadSpeed:", message.value);
       }
       break;
+    case 'setTouchScroll':
+      if (typeof message.value === 'boolean') {
+        touchScroll = message.value;
+        setBoolParam(TOUCH_SCROLL_KEY, touchScroll);
+        window.webrtcInput?.setTouchScrollMode(touchScroll);
+      }
+      break;
     case 'setGamepadRumble':
       if (typeof message.value === 'boolean') {
         gamepadRumble = message.value;
@@ -5915,6 +5968,9 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     case 'getStats':
       console.log('Received getStats message.');
       sendStatsMessage();
+      break;
+    case 'pagePing':
+      pagePings.ask(message.id, event.source, sendPagePing);
       break;
     case 'clipboardUpdateFromUI':
       console.log('Received clipboardUpdateFromUI message.');
@@ -7154,13 +7210,16 @@ let statsOn = false;
 // '_sent,<n>' probe the server echoes: by the echo everything sent before the
 // probe has gone out, and what the count holds beyond the bytes sent since is
 // 'gone', taken off every report until the count falls below it.
+// A page's ping rides the same echo: one counter numbers both, and 'pings'
+// holds the page's number for each ping, so neither is taken for the other.
 let sentBytes = 0, gone = 0;
 let busySince = -1;
 // The bytes of the binary messages the socket has handed over. Every ack says
 // the count as it leaves, off which the server reads what its path still holds
 // of the stream, with nothing more sent either way.
 let receivedBytes = 0;
-let probeSeq = 0, probeMark = -1, probeAt = 0;
+let sentSeq = 0, probeSeq = 0, probeMark = -1, probeAt = 0;
+const pings = new Map();
 function send(data) {
   // An ack leaves with the count, whoever wrote it: the socket is read here.
   // It leaves stamped by this clock too: the page's starts at an origin of
@@ -7189,7 +7248,7 @@ function buffered() {
   else if (busySince < 0) busySince = now;
   else if (ws.readyState === 1 && now - busySince >= ${SENT_PROBE_BUSY_MS}
       && (probeMark < 0 || now - probeAt >= ${SENT_PROBE_RETRY_MS})) {
-    probeSeq += 1;
+    probeSeq = ++sentSeq;
     probeAt = now;
     try { send('_sent,' + probeSeq); probeMark = sentBytes; } catch (err) {}
   }
@@ -7308,6 +7367,7 @@ self.onmessage = (e) => {
     }
     ws.binaryType = 'arraybuffer';
     sentBytes = 0; gone = 0; busySince = -1; probeMark = -1; receivedBytes = 0;
+    pings.clear();
     ws.onopen = () => self.postMessage({ type: 'open' });
     ws.onerror = () => self.postMessage({ type: 'error' });
     ws.onclose = (ev) => {
@@ -7340,7 +7400,13 @@ self.onmessage = (e) => {
           return;
         }
       }
-      if (typeof d === 'string' && d.startsWith('_sent,')) { probeAnswered(d); return; }
+      if (typeof d === 'string' && d.startsWith('_sent,')) {
+        const n = Number(d.slice(6));
+        if (!pings.has(n)) { probeAnswered(d); return; }
+        self.postMessage({ type: 'pagePong', key: pings.get(n) });
+        pings.delete(n);
+        return;
+      }
       if (d instanceof ArrayBuffer) {
         // Padding (0x07) is dropped here rather than handed to the page.
         if (d.byteLength >= 1 && new Uint8Array(d, 0, 1)[0] === 0x07) return;
@@ -7352,6 +7418,12 @@ self.onmessage = (e) => {
   if (!ws) return;
   if (m.type === 'send') {
     try { send(m.data); } catch (err) { /* a closing socket reports through onclose */ }
+    reportBuffered();
+    return;
+  }
+  if (m.type === 'pagePing') {
+    pings.set(++sentSeq, m.key);
+    try { send('_sent,' + sentSeq); } catch (err) { /* a closing socket reports through onclose */ }
     reportBuffered();
     return;
   }
@@ -7412,6 +7484,7 @@ class WorkerWebSocket {
         return;
       }
       if (m.type === 'buffered') { this._buffered = m.amount; return; }
+      if (m.type === 'pagePong') { pagePings.answered(m.key); return; }
       if (m.type === 'audioTick') {
         if (audioContext && audioContext.state !== 'running') {
           audioContext.resume().catch((): void => {});
@@ -7568,6 +7641,12 @@ class WorkerWebSocket {
   resetVideoAck(): void {
     try { this._worker.postMessage({ type: 'videoAckReset' }); } catch (e) { /* closing */ }
   }
+
+  /**
+   * Sends a page's ping; its echo comes back as `pagePong`.
+   * @param key The ping's number on the page.
+   */
+  ping(key: number): void { this._worker.postMessage({ type: 'pagePing', key }); }
 
   /**
    * Queues one message on the socket. An ArrayBuffer is transferred rather
@@ -8386,8 +8465,8 @@ class WorkerWebSocket {
           height: window.innerHeight
         };
         settingsToSend['manual_resolution'] = false;
-        settingsToSend['initialClientWidth'] = alignResolution(rect.width * dpr);
-        settingsToSend['initialClientHeight'] = alignResolution(rect.height * dpr);
+        [settingsToSend['initialClientWidth'], settingsToSend['initialClientHeight']] =
+          floorRequest([alignResolution(rect.width * dpr), alignResolution(rect.height * dpr)]);
       }
 
       settingsToSend['scaling_dpi'] = effectiveScalingDpi();
@@ -8857,6 +8936,7 @@ class WorkerWebSocket {
         if (websocket) {
             websocket.onclose = (): void => {};
             websocket.close();
+            pagePings.closed();
         }
         if (statusDisplayElement) {
             statusDisplayElement.textContent = `Connection Terminated: ${reason}`;
@@ -9122,6 +9202,7 @@ class WorkerWebSocket {
                   if (websocket) {
                       websocket.onclose = (): void => {};
                       websocket.close();
+                      pagePings.closed();
                   }
                   stopReconnecting();
                   return;
@@ -9185,6 +9266,10 @@ class WorkerWebSocket {
               // Deployment policy the resize paths read; absent keeps resizing enabled.
               const er = obj.settings && obj.settings.enable_resize;
               if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+              const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
+              const floorMoved = floor !== resizeMinShortSide;
+              resizeMinShortSide = floor;
+              setIntParam('resize_min_short_side', floor);
               clipboard_in_enabled = clipboardDirectionOpen(obj.settings, 'in', getStringParam('clipboard_in_enabled', null));
               clipboard_out_enabled = clipboardDirectionOpen(obj.settings, 'out', getStringParam('clipboard_out_enabled', null));
               const ebc = obj.settings && obj.settings.enable_binary_clipboard;
@@ -9254,6 +9339,8 @@ class WorkerWebSocket {
               } else {
                   console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
                   enableAutoResize();
+                  // The connect's request went out before the floor was known.
+                  if (floorMoved) handleResizeUI_globalRef?.();
               }
               syncDecodePaceForStream(currentDecodePaceStream());
           }
@@ -9585,6 +9672,11 @@ class WorkerWebSocket {
       if (typeof CompressionStream !== 'undefined') wsGzTx = true;
       return;
     }
+    // Only a socket read on the page brings one here: the worker keeps its own.
+    if (d.startsWith('_sent,')) {
+      pagePings.answered(Number(d.slice(6)));
+      return;
+    }
     if (__wsGzPending > 0) {
       __wsCtrlChain = __wsCtrlChain.then((): void => __rawWsMessage({ data: d }));
     } else {
@@ -9627,6 +9719,7 @@ class WorkerWebSocket {
     console.log('[websockets] Connection closed', event);
     pageVisibilityWanted = false;
     stillOverlay.reset();
+    pagePings.closed();
     streamStats.disconnected();
     // No renewal will come; a rumble playing stops now rather than at its lease.
     if (window.webrtcInput && typeof window.webrtcInput.stopRumble === 'function') window.webrtcInput.stopRumble();
@@ -10863,6 +10956,7 @@ function cleanup(): void {
     websocket.onclose = null;
     if (websocket.readyState === WebSocket.OPEN || websocket.readyState === WebSocket.CONNECTING) websocket.close();
     websocket = null;
+    pagePings.closed();
     window.selkiesTransport = null;
     videoDivertOn = false;
   }
@@ -11062,6 +11156,7 @@ function initiateFallback(error: Error | DOMException, context: string): void {
     if (websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.onclose = null;
         websocket.close();
+        pagePings.closed();
     }
     if (metricsIntervalId) {
       clearInterval(metricsIntervalId);

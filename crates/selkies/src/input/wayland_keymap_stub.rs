@@ -79,6 +79,16 @@ impl WaylandKeymapOwner {
         Err("no compositor keymap runs on this OS".to_string())
     }
 
+    /// No keymap was built, so no level modifier was lifted.
+    pub fn lift_level_mods(&mut self) -> Result<Vec<u32>, String> {
+        Ok(Vec::new())
+    }
+
+    /// No keymap was built, so nothing is pressed again.
+    pub fn restore_level_mods(&mut self, _lifted: &[u32]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// No keymap was built, so no key is released.
     pub fn release(&mut self, _keysym: u32) -> Result<(), String> {
         Err("no compositor keymap runs on this OS".to_string())

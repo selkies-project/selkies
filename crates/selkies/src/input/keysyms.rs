@@ -287,6 +287,36 @@ pub fn text_to_wayland_keysyms(text: &str) -> Vec<u32> {
     text.chars().filter_map(universal_text_keysym).collect()
 }
 
+/// `text`'s keysyms for a compositor that looks each up in its own keymap (KWin's fake input):
+/// a character's legacy keysym where one names it (`lstroke` for ł, `EuroSign` for €), which
+/// a keymap carries where it may lack the Unicode one, else as [`text_to_wayland_keysyms`].
+pub fn text_to_layout_keysyms(text: &str) -> Vec<u32> {
+    text.chars()
+        .filter_map(|ch| {
+            universal_text_keysym(ch).map(|keysym| {
+                if is_unicode_plane(keysym) {
+                    character_to_layout_keysym(ch)
+                } else {
+                    keysym
+                }
+            })
+        })
+        .collect()
+}
+
+/// The keysym of a letter keysym's lower case, where that is one other character.
+pub fn lower_case_keysym(keysym: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    let ch = char::from_u32(xkb::keysym_to_utf32(xkb::Keysym::new(keysym)))?;
+    #[cfg(not(target_os = "linux"))]
+    let ch = keysym_to_character(keysym)?;
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(l), None) if l != ch => Some(character_to_layout_keysym(l)),
+        _ => None,
+    }
+}
+
 /// The X key name of a keysym the server-side table names (`KEYSYM_NAMES`): the spelling
 /// `xdotool key` accepts, and the set of keysyms the X11 injector treats as named keys.
 pub fn xkey_name(keysym: u32) -> Option<&'static str> {

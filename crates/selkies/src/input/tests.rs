@@ -2293,7 +2293,8 @@ async fn nested_compositor_routes_text_to_the_virtual_keyboard() {
 }
 
 /// Without the virtual keyboard, text the seat cannot place rides KWin's fake-input keysyms
-/// where the compositor offers them, and the clipboard paste only where it does not.
+/// where the compositor offers them, spelled from its keymap where it can be, with the held
+/// Shift released around them, and the clipboard paste only where it does not.
 #[tokio::test]
 async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
     struct PasteSink(Arc<std::sync::Mutex<Vec<String>>>);
@@ -2319,29 +2320,60 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
     h.start_tasks();
     send(&h, &["co,end,äé"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
-    send(&h, &["co,end,ł"], A).await;
+    send(&h, &["co,end,ł€"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send(&h, &["co,end,漢"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         *seat.fake_input.lock().unwrap(),
-        Some(vec![vec![0xE4, 0xE9], vec![0x0100_0142]]),
-        "keysyms the keymap carries, and a lone one it lacks, each batch in order"
+        Some(vec![
+            vec![0xE4, 0xE9],
+            vec![0x01B3, 0x20AC],
+            vec![0x0100_6F22]
+        ]),
+        "keysyms the keymap carries, as their legacy keysyms where one names them, and a lone \
+         one it lacks, each batch in order"
     );
     assert!(pasted.lock().unwrap().is_empty(), "and nothing pasted");
 
-    send(&h, &["co,end,äł"], A).await;
+    send(&h, &["co,end,ä漢"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         *pasted.lock().unwrap(),
-        ["äł"],
-        "several keysyms with one the keymap lacks are pasted whole"
+        ["ä漢"],
+        "several keysyms with one the keymap cannot spell are pasted whole"
     );
+
+    let shift = seat.pressed();
+    send(&h, &["kd,65505"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let held = seat.pressed();
+    assert!(held.len() > shift.len(), "Shift is held on the seat");
+    send(&h, &["co,end,Äö"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|t| t.last().cloned()),
+        Some(vec![0xFFE5, 0xE4, 0xFFE5, 0xF6]),
+        "a capital the keymap carries in lower case alone is its lower case under Caps Lock"
+    );
+    assert_eq!(
+        seat.fake_input_held.lock().unwrap().last(),
+        Some(&shift),
+        "with the held Shift released while KWin types it"
+    );
+    assert_eq!(seat.pressed(), held, "and pressed again after");
+    send(&h, &["ku,65505"], A).await;
 
     *seat.fake_input.lock().unwrap() = None;
     send(&h, &["co,end,ö"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         *pasted.lock().unwrap(),
-        ["äł", "ö"],
+        ["ä漢", "ö"],
         "a compositor without it gets the paste"
     );
     h.disconnect().await;

@@ -2920,7 +2920,7 @@ impl NvencEncoder {
                 dmabuf_cache: HashMap::new(),
                 external_inputs: Vec::new(),
                 pinned_hosts: HashMap::new(),
-                client_pins: ClientPins::default(),
+                client_pins: ClientPins::new(),
                 cuda,
                 egl,
                 _nvenc_lib: nvenc_lib,

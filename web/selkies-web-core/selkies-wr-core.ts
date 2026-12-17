@@ -69,8 +69,9 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
- * `setColorScheme` (lib/color-scheme.ts, which takes it itself), plus the `requestFileUpload` DOM
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setColorScheme` (lib/color-scheme.ts, which takes it itself), `pagePing`, answered with
+ * `pagePong` (lib/page-ping.ts), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
  * `pipelineStatusUpdate`, `effectiveCursorState`, `scalingDpiFollowed`,
  * `screenScalingChanged` (lib/screen-scaling.ts),
@@ -89,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -101,10 +102,12 @@ import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
+import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
+import { createPagePings } from './lib/page-ping.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
@@ -128,7 +131,7 @@ import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
-import { errorName, messageOf, stringOr } from './lib/narrow.ts';
+import { errorName, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
 installAuthGuard();
@@ -399,8 +402,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	};
 
 	var videoElement: HTMLVideoElement | null = null;
-	/** The still screen's exact pixels over the stream's `<video>` (lib/still-overlay.ts). */
-	const stillOverlay = createStillOverlay(() => [videoElement]);
 	/**
 	 * Set on a fatal server verdict (close 4000/4001): blocks every recovery
 	 * reload, the peer connection's and the resume watchdog's, so a superseded
@@ -459,6 +460,19 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	var videoConnected = "";
 	var statWatchEnabled = false;
 	var webrtc: WebRTCClient | null = null;
+	const pagePings = createPagePings();
+	/**
+	 * Sends a page's ping on the input channel. A connection that `failed` does
+	 * not come back, though its channel can still read open; one that is
+	 * `disconnected` can, and its channel then carries the ping.
+	 * @param key The ping's number.
+	 * @returns Whether there was a connection to send it on.
+	 */
+	const sendPagePing = (key: number): boolean => {
+		if (!webrtc?.dataChannelOpen() || videoConnected === 'failed') return false;
+		webrtc.sendDataChannelMessage(`_sent,${key}`);
+		return true;
+	};
 	/** The cumulative counters of the last stats tick, null until one ran with the stats open. */
 	let statsBaseline: ({ pc: RTCPeerConnection; counts: Record<string, number>; opened: Record<string, number> } & Record<'at' | 'bytes' | 'framesDecoded' | 'totalDecodeTime' | 'jitterBufferDelay' | 'jitterBufferEmittedCount' | 'audioJitterBufferDelay' | 'audioJitterBufferEmittedCount' | 'micBytes' | 'webcamBytes', number>) | null = null;
 	/** `MediaCapabilities` on the stream's configuration, asked once per configuration. */
@@ -616,6 +630,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const isChromiumBrand = brands.some((b: { brand: string; version: string; }): boolean => /Chromium|Google Chrome/.test(b.brand));
 		return (isChromiumBrand || typeof window.chrome !== 'undefined') && !isIOS && !isFirefox && !isCriOS;
 	})();
+	/** The still screen's exact pixels over the stream's `<video>` (lib/still-overlay.ts). */
+	const stillOverlay = createStillOverlay(() => [videoElement], isChromium);
 
 	const clipboardSync = createClipboardSync({
 		isChromium,
@@ -719,6 +735,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let appliedStreamDensity = 0;
 	/** The density the last SETTINGS reported as the display scale. */
 	let reportedStreamDensity = 0;
+	/**
+	 * The operator's floor on the shorter side of an automatic request
+	 * (`resize_min_short_side`); 0 for none. Stored as it arrives and read back on
+	 * load, so a reload's first request is already floored rather than shrinking
+	 * the live desktop until the settings come.
+	 */
+	let resizeMinShortSide = 0;
 	/** The scale the last SETTINGS published, reconciled when the realized buffer settles. */
 	let reportedDisplayScale = 0;
 	/**
@@ -850,6 +873,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
+	/** Whether a one-finger drag in direct touch scrolls: the dashboards' toggle, persisted here. */
+	let touchScroll = false;
 	/** Whether pads play a game's rumble: the dashboards' toggle, persisted here. */
 	let gamepadRumble = true;
 	/** Applies the rumble toggle to the input handler. */
@@ -1782,15 +1807,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/**
 	 * The stream resolution `sendResolutionToServer` asks for `width` x `height`,
-	 * with the density it multiplied them by.
+	 * with the density it multiplied them by; an automatic one is raised to the
+	 * operator's floor (`floorStreamSize`).
 	 * @param width
 	 * @param height
 	 * @returns The width, the height, and the density.
 	 */
 	function streamResolution(width: number, height: number): number[] {
 		const dpr = window.manualResolution ? 1 : streamDensity();
-		const [w, h] = capStreamSize(alignResolution(width * dpr), alignResolution(height * dpr));
-		return [alignResolution(w), alignResolution(h), dpr];
+		let [w, h] = capStreamSize(alignResolution(width * dpr), alignResolution(height * dpr)).map(alignResolution);
+		if (!window.manualResolution) [w, h] = floorStreamSize(w, h, resizeMinShortSide, force_aligned_resolution ? 16 : 2);
+		return [w, h, dpr];
 	}
 
 	/**
@@ -1801,7 +1828,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * an auto resolution is CSS pixels times dpr unless CSS scaling is on. Both
 	 * scaled down, both sides together, until neither exceeds STREAM_SIDE_CAP
 	 * (4080), so a dpr-2 4K fullscreen never asks for a 7680-wide framebuffer
-	 * and keeps its aspect ratio.
+	 * and keeps its aspect ratio; an auto resolution whose shorter side is under
+	 * the operator's floor is scaled up to it the same way.
 	 * @param width
 	 * @param height
 	 */
@@ -2095,7 +2123,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * manual resolution, which the server would refuse.
 	 * @param event
 	 */
-	function handleMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'>): void {
+	function handleMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'> & Partial<Pick<MessageEvent, 'source'>>): void {
 		if (event.origin !== window.location.origin) {
 			console.warn("Received message from unexpected origin");
 			return;
@@ -2105,6 +2133,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		switch(message.type) {
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
+				break;
+			case "pagePing":
+				pagePings.ask(message.id, event.source, sendPagePing);
 				break;
 			case "setScaleLocally":
 				if (isSharedMode) { break; }
@@ -2402,6 +2433,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					applyTrackpadSpeed();
 				} else {
 					console.warn("Invalid value received for setTrackpadSpeed:", message.value);
+				}
+				break;
+			case 'setTouchScroll':
+				if (typeof message.value === 'boolean') {
+					touchScroll = message.value;
+					setBoolParam(TOUCH_SCROLL_KEY, touchScroll);
+					input?.setTouchScrollMode(touchScroll);
 				}
 				break;
 			case 'setGamepadRumble':
@@ -3240,6 +3278,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input.rawPointerMotion));
 			trackpadSpeed = getFloatParam('trackpad_speed', 1);
 			gamepadRumble = getBoolParam('gamepad_rumble', true);
+			touchScroll = getBoolParam(TOUCH_SCROLL_KEY, false);
+			resizeMinShortSide = getIntParam('resize_min_short_side', 0);
 			force_aligned_resolution = getBoolParam('force_aligned_resolution', false);
 
 			if (!isSharedMode) {
@@ -3322,7 +3362,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc = new WebRTCClient(signaling, videoElement, 1);
 			// WebKit's Linux ports ask for no still tiles over WebRTC: a refresh's draws there hold a change's clear back.
 			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
-			webrtc.ondatachannelclose = (): void => stillOverlay.reset();
+			webrtc.ondatachannelclose = (): void => {
+				stillOverlay.reset();
+				pagePings.closed();
+			};
+			webrtc.onsentecho = (key: number): void => pagePings.answered(key);
 			pageVisibilityWanted = false;
 			activeWebrtcClient = webrtc;
 			/** Strict viewers send nothing until collaboration is granted. */
@@ -3388,6 +3432,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			applyEffectiveCursorSetting();
 			inputToggles.applyAll();
 			applyTrackpadSpeed();
+			input.setTouchScrollMode(touchScroll);
 			applyGamepadRumble();
 			window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
 			window.postMessage({ type: 'clientRoleUpdate', role: clientRole }, window.location.origin);
@@ -3423,6 +3468,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					isVideoPipelineActive = true;
 					isAudioPipelineActive = true;
 					videoElement!.muted = false;
+					pagePings.closed();
 					webrtc!.reset();
 				} else {
 					status = 'disconnected';
@@ -3509,6 +3555,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					void applyOutputDevice();
 					armResumeWatchdog();
 				} else if (state === "failed" || state === "disconnected") {
+					if (state === "failed") pagePings.closed();
 					if (input) input.stopRumble();
 					if (state === "failed" && !fatalConnectionHalt && signaling.state === 'connected'
 							&& !window.__selkiesModeSwitching) {
@@ -3929,6 +3976,10 @@ perms = parsed;
 				}
 				const er = obj.settings && obj.settings.enable_resize;
 				if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+				const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
+				const floorMoved = floor !== resizeMinShortSide;
+				resizeMinShortSide = floor;
+				setIntParam('resize_min_short_side', floor);
 				clipboard_in_enabled = clipboardDirectionOpen(obj.settings, 'in', getStringParam('clipboard_in_enabled', null));
 				clipboard_out_enabled = clipboardDirectionOpen(obj.settings, 'out', getStringParam('clipboard_out_enabled', null));
 				const ebc = obj.settings && obj.settings.enable_binary_clipboard;
@@ -3971,6 +4022,8 @@ perms = parsed;
 					}
 					console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
 					enableAutoResize();
+					// The connect's request went out before the floor was known.
+					if (floorMoved && input) handleResizeUI();
 				}
 
 				if (obj.settings.enable_webrtc_statistics && obj.settings.enable_webrtc_statistics.value === true) {
@@ -4119,6 +4172,7 @@ perms = parsed;
 			if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
 			if (metricsLoopId !== null) { clearInterval(metricsLoopId); metricsLoopId = null; }
 			clearResumeWatchdog();
+			pagePings.closed();
 			webrtc = null;
 			activeWebrtcClient = null;
 			input = null;

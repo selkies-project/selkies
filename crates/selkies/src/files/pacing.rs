@@ -106,10 +106,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 pub use super::allowance::{Allowance, TRANSFER_CHUNK_DELAY_BUDGET, Verdict};
+#[cfg(target_os = "linux")]
+use super::gauge::window_step;
 pub use super::gauge::{BESIDE_SHARE, BESIDE_WINDOW, upload_window};
-use super::gauge::{
-    BesideShare, PingCadence, Reading, SmallHold, follow_round_trip, verdict_of, window_step,
-};
+use super::gauge::{BesideShare, PingCadence, Reading, SmallHold, follow_round_trip, verdict_of};
 
 /// The smallest chunk a gauged transfer moves.
 pub const TRANSFER_CHUNK_MIN_BYTES: usize = 8 * 1024;

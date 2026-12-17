@@ -622,6 +622,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "resize_min_short_side",
+        kind: Kind::Int,
+        default: "0",
+        help: "Smallest shorter side, in pixels, that dynamic resizing asks for, in portrait and landscape alike. A browser window whose resolution would fall under it, such as a phone's, is given a larger desktop scaled up on both sides by one factor, so the aspect ratio holds, and the browser draws it down to the window; the longer side still stops at 4080. 0 turns it off. A manual resolution is left as it is.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(0.0),
+        max: Some(4080.0),
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "scaling_dpi",
         kind: Kind::Enum,
         default: "96",
@@ -3079,6 +3093,10 @@ impl Settings {
 
     pub fn manual_height(&self) -> i64 {
         self.int_value("manual_height")
+    }
+
+    pub fn resize_min_short_side(&self) -> i64 {
+        self.int_value("resize_min_short_side")
     }
 
     pub fn scaling_dpi(&self) -> &str {

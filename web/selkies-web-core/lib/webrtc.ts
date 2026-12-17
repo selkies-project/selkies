@@ -384,6 +384,16 @@ export function takeMultiopus(offer: string, answer: string): string {
 }
 
 /**
+ * Sends a message on a data channel, whose overloads each take one of the
+ * message's types but not their union.
+ * @param channel The open channel.
+ * @param message The message.
+ */
+function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: string | ArrayBuffer): void {
+	channel.send(message);
+}
+
+/**
  * WebRTC client: one peer connection plus its data channel.
  *
  * Callbacks are assigned as properties: `onstatus`, `ondebug`, and `onerror`
@@ -397,7 +407,9 @@ export function takeMultiopus(offer: string, answer: string): string {
  * page's connection, true while it is poor, `onpagevisibility` the
  * server's ask for this page's visibility (`page_visibility`), and `onstill`
  * each of the still screen's updates (lib/still-overlay.ts), which the page
- * asks for with `_still,1` as the channel opens where it is set.
+ * asks for with `_still,1` as the channel opens where it is set, and
+ * `onsentecho` the number of each `_sent,<n>` the server echoed
+ * (lib/page-ping.ts).
  */
 export class WebRTCClient {
     signaling!: WebRTCSignaling;
@@ -437,6 +449,7 @@ export class WebRTCClient {
     input!: Input | null;
     clipboardcontent!: string[];
     onserversettings!: ((payload: SettingsPayload) => void) | null;
+    onsentecho!: ((key: number) => void) | null;
     ondisplaysettings!: ((payload: DisplaySettingsPayload) => void) | null;
     ondisplayowner!: (() => void) | null;
     onpagevisibility!: (() => void) | null;
@@ -563,6 +576,7 @@ export class WebRTCClient {
 
 		
 		this.onserversettings = null;
+		this.onsentecho = null;
 
 		
 		this.ondisplaysettings = null;
@@ -1059,6 +1073,10 @@ export class WebRTCClient {
 			this._gzTx = true;
 			return;
 		}
+		if (event.data.startsWith('_sent,')) {
+			if (this.onsentecho !== null) this.onsentecho(Number(event.data.slice(6)));
+			return;
+		}
 		const msg = this._parseDataChannelMessage(event.data);
 		if (msg === null) {
 			return;
@@ -1321,8 +1339,7 @@ export class WebRTCClient {
 			return;
 		}
 		if (!this._gzTx) {
-			if (typeof message === 'string') this._send_channel.send(message);
-			else this._send_channel.send(message);
+			sendOn(this._send_channel, message);
 			return;
 		}
 		if (typeof message === 'string' && message.length >= 512) {
@@ -1336,8 +1353,7 @@ export class WebRTCClient {
 		} else {
 			this._sendQueue = this._sendQueue.then((): void => {
 				if (this._send_channel && this._send_channel.readyState === 'open') {
-					if (typeof message === 'string') this._send_channel.send(message);
-					else this._send_channel.send(message);
+					sendOn(this._send_channel, message);
 				}
 			}).catch((): void => {});
 		}

@@ -17,7 +17,7 @@
  * @module
  */
 import * as React from "react";
-import { Crosshair, Gamepad2, Gauge, Keyboard, Maximize, Touchpad } from "lucide-react";
+import { Crosshair, Gamepad2, Gauge, Hand, Keyboard, Maximize, Touchpad } from "lucide-react";
 import { STREAMS, type StreamSpec } from "@/panels/catalog";
 import { useDashboard } from "@/state/dashboard";
 import { getPrefixedKey, onCoreMessage } from "@/utils";
@@ -53,6 +53,8 @@ export interface Actions {
   touchGamepad: Action | null;
   /** Trackpad mode on a touch client. */
   trackpad: Action | null;
+  /** One-finger scrolling on a touch client, offered while trackpad mode is off. */
+  touchScroll: Action | null;
   /** The floating button that pops the system's on-screen keyboard, on a touch client. */
   keyboardButton: Action | null;
   /** Whether a touch client gets the soft keys: the keys, or with only the trackpad allowed its speed while it is on. */
@@ -81,6 +83,10 @@ export function useActions(): Actions {
     trackpad: touch && r.trackpad ? {
       className: "trackpad-mode-button", label: t("trackpadModeTitle"), title: t("trackpadModeTitle"),
       icon: Touchpad, active: d.trackpad, run: d.toggleTrackpad,
+    } : null,
+    touchScroll: touch && r.trackpad && !d.trackpad ? {
+      className: "touch-scroll-button", label: t("touchScrollTitle"), title: t("touchScrollTitle"),
+      icon: Hand, active: d.touchScroll, run: d.toggleTouchScroll,
     } : null,
     keyboardButton: touch && r.keyboardButton ? {
       className: "keyboard-toggle-button", label: t("keyboardButtonToggleTitle"), title: t("keyboardButtonToggleTitle"),

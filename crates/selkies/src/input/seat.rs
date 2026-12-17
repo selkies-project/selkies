@@ -25,6 +25,9 @@ use std::sync::Arc;
 use pixelflux::sink::TextCaretSink;
 use pixelflux::{Error, ScreenCapture};
 
+/// The bit of [`WaylandSeat::get_keyboard_state`]'s modifier mask that says Caps Lock is locked.
+pub const CAPS_LOCKED: u32 = 0x10;
+
 /// What the handler needs from the compositor seat, in pixelflux's own terms.
 pub trait WaylandSeat: Send + Sync {
     /// Press (`state` 1) or release (0) an XKB keycode on the seat.
@@ -45,7 +48,7 @@ pub trait WaylandSeat: Send + Sync {
         model: String,
         rules: String,
     ) -> Result<bool, Error>;
-    /// `(pressed keycodes, modifier mask)` with mask bit 16 Caps Lock.
+    /// `(pressed keycodes, modifier mask)` with [`CAPS_LOCKED`] in the mask.
     fn get_keyboard_state(&self) -> Result<(Vec<u32>, u32), Error>;
     /// Tap keysyms through `display`'s virtual keyboard; `Error::Unavailable` when the
     /// compositor lacks the protocol.

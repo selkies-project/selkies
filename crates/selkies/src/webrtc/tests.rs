@@ -1051,6 +1051,8 @@ struct RecordingHost {
     video: Mutex<Vec<(String, bool)>>,
     messages: Mutex<Vec<(String, String)>>,
     policy_off: Mutex<HashSet<String>>,
+    key_frames: Mutex<Vec<String>>,
+    healed: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -1075,6 +1077,12 @@ impl EngineHost for RecordingHost {
     }
     async fn data_message(&self, msg: String, _display: &str, peer: &str) {
         self.messages.lock().push((peer.to_string(), msg));
+    }
+    async fn request_idr(&self, display: &str) {
+        self.key_frames.lock().push(display.to_string());
+    }
+    fn data_healed(&self, peer: &str, _channel: &ChannelTx) {
+        self.healed.lock().push(peer.to_string());
     }
     fn starts_on(&self, pipeline: &str, display: &str, viewer: bool) -> bool {
         // The rule of `settings::pipeline_starts_on`: the policy binds the primary's owner alone.
@@ -1322,6 +1330,65 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
         ChannelOut::Binary(still_message(&tile)),
         "the tile once the channel drained"
     );
+}
+
+/// What a display sent while a page's path was cut never reaches it, and on a still screen nothing
+/// follows: a path that heals on the same connection asks for a key frame, which brings the video
+/// up to date and resets the still screen's tiles, where the display sent anything through the cut;
+/// a first connection, a repeated one, and a heal through which nothing was sent do not.
+#[tokio::test]
+async fn a_peer_whose_path_heals_asks_its_display_for_a_key_frame() {
+    use crate::webrtc::peer::PeerState;
+    let (engine, host) = engine_rig();
+    start(&engine, "p", ClientType::Controller, "primary").await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert!(
+        host.key_frames.lock().is_empty(),
+        "{:?}",
+        host.key_frames.lock()
+    );
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.consume_still(
+        "primary",
+        &[pixelflux::sink::StillUpdate::Reset {
+            stamp: 1,
+            width: 64,
+            height: 32,
+        }],
+    );
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert_eq!(*host.key_frames.lock(), ["primary"]);
+    engine.stop_all_rtc_connections().await;
+}
+
+/// A peer whose path healed on the same connection is told its state again, which may have changed
+/// while every message to it was skipped; a connection made or one that was never cut is not.
+#[tokio::test]
+async fn a_peer_whose_path_heals_is_told_its_state_again() {
+    use crate::webrtc::peer::PeerState;
+    let (engine, host) = engine_rig();
+    start(&engine, "p", ClientType::Controller, "primary").await;
+    let (channel, _rx) = ChannelTx::recording();
+    engine.peers.lock().get_mut("p").unwrap().channel = Some(channel);
+    engine.on_connection_state("p", PeerState::Connected).await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert!(host.healed.lock().is_empty());
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert_eq!(*host.healed.lock(), ["p"]);
+    engine.stop_all_rtc_connections().await;
 }
 
 #[tokio::test]
@@ -2478,6 +2545,28 @@ async fn gates_hold_a_viewer_to_its_list() {
     assert!(
         !engine.peers.lock().get("v1").unwrap().stats,
         "a viewer's is dropped"
+    );
+    engine.stop_all_rtc_connections().await;
+}
+
+#[tokio::test]
+async fn a_sent_probe_is_echoed_on_its_channel_to_any_role() {
+    let (engine, host) = engine_rig();
+    for (id, role) in [("v1", ClientType::Viewer), ("c1", ClientType::Controller)] {
+        start(&engine, id, role, "primary").await;
+        let (channel, mut rx) = ChannelTx::recording();
+        engine.peers.lock().get_mut(id).unwrap().channel = Some(channel);
+        for msg in ["_sent,x", "_sent,-1", "_sent,7"] {
+            engine
+                .on_input_channel_message(Message::Text(msg.into()), ChannelKind::Input, id)
+                .await;
+        }
+        assert_eq!(rx.try_recv().ok(), Some(ChannelOut::Text("_sent,7".into())));
+        assert!(rx.try_recv().is_err(), "only a counter is echoed");
+    }
+    assert!(
+        host.messages.lock().is_empty(),
+        "nothing reaches the input stack"
     );
     engine.stop_all_rtc_connections().await;
 }

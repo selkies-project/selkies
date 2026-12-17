@@ -175,8 +175,10 @@ fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
 /// UTF-16LE text to a `Payload`, dropping the terminating NUL.
 fn text_payload(bytes: &[u8]) -> Payload {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     let text = String::from_utf16_lossy(&units);
     Payload::text(text.trim_end_matches('\0').to_string())

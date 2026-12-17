@@ -136,14 +136,14 @@ export function useLayoutTool(): ToolSpec | null {
 }
 
 /**
- * A touch client's buttons: the touch gamepad, the trackpad, the system
- * keyboard, and the soft keys' panel.
+ * A touch client's buttons: the touch gamepad, the trackpad, one-finger
+ * scrolling, the system keyboard, and the soft keys' panel.
  * @param bar The bar's state.
  * @returns The buttons, none on a client without touch.
  */
 export function useTouchTools(bar: BarState): ToolSpec[] {
   const actions = useActions();
-  const specs = [actions.touchGamepad, actions.trackpad, actions.keyboardButton]
+  const specs = [actions.touchGamepad, actions.trackpad, actions.touchScroll, actions.keyboardButton]
     .filter((action): action is Action => action !== null)
     .map(actionSpec);
   if (actions.softKeys) {
