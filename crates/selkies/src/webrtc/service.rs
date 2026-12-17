@@ -197,6 +197,67 @@ pub struct WebRtcService {
 }
 
 impl WebRtcService {
+    /// Say to a peer on its channel the state of its display and session: the settings, the
+    /// display layout, a controller's stream and the display settings of a page beside the owner,
+    /// the cursor, the text caret, and to a controller of the primary the announcements still
+    /// pending (a print job not yet taken, a file dialog not yet answered). A peer `joining` is
+    /// also asked for its visibility. A peer whose path healed is told the same, so what changed
+    /// while every message to it was skipped reaches it: a second telling of the state leaves it
+    /// as it was, a print job already taken is no longer pending, and a page asks each file dialog
+    /// once by its id.
+    fn greet(&self, peer: &str, channel: &ChannelTx, joining: bool) {
+        let details = self
+            .engine
+            .peers
+            .lock()
+            .get(peer)
+            .map(|p| (p.display_id.clone(), p.client_type));
+        let Some((display, client_type)) = details else {
+            return;
+        };
+        let is_beside = self.peers_beside_owner(&display).iter().any(|p| p == peer);
+        channel.send_typed("server_settings", &self.server_settings_payload(&display));
+        channel.send_typed("display_config_update", &self.display_config_payload());
+        if client_type == ClientType::Controller {
+            if display == "primary" {
+                for (kind, payload) in self.deps.supervisor.pending_announcements() {
+                    self.engine
+                        .send_announcement(&kind, &payload, Some(channel));
+                }
+            }
+            if let Some(info) = self
+                .pipeline(&display)
+                .and_then(|p| p.stream_watch())
+                .and_then(|w| w.info())
+            {
+                self.engine
+                    .send_stream_info(&display, &Json::Object(info), Some(channel));
+            }
+            if is_beside {
+                self.tell_display_settings(&display, &[peer.to_string()]);
+            }
+            // Its tab hidden may hand the display to a page beside it; an older page ignores it.
+            if joining {
+                channel.send_typed("page_visibility", &json!({}));
+            }
+        }
+        // The cursor the input stack holds, read off this task, else the last one sent, and the
+        // text caret where a field reports one.
+        let (service, channel) = (self.arc(), channel.clone());
+        tokio::spawn(async move {
+            let input = service.input();
+            if let Some(input) = &input
+                && let Some(cursor) = input.current_cursor().await
+            {
+                *service.engine.last_cursor.lock() = Some(cursor);
+            }
+            service.send_current_cursor(Some(&channel));
+            if let Some(caret) = input.and_then(|input| input.current_caret()) {
+                channel.send_system(&caret);
+            }
+        });
+    }
+
     /// The service over its dependencies, not yet started. `topology` is the ICE topology, decided
     /// once; the configured STUN and TURN servers come in through `set_rtc_config`.
     pub fn new(deps: WebRtcDeps, topology: IceTopology) -> Result<Arc<WebRtcService>, String> {
@@ -1787,60 +1848,16 @@ impl EngineHost for WebRtcService {
 
     fn data_open(&self, peer: &str, channel: &ChannelTx) {
         info!(target: "webrtc", "Peer {peer} data channel open for input.");
-        let details = self
-            .engine
-            .peers
-            .lock()
-            .get(peer)
-            .map(|p| (p.display_id.clone(), p.client_type));
-        let Some((display, client_type)) = details else {
-            return;
-        };
-        let is_beside = self.peers_beside_owner(&display).iter().any(|p| p == peer);
-        channel.send_typed("server_settings", &self.server_settings_payload(&display));
-        channel.send_typed("display_config_update", &self.display_config_payload());
-        if client_type == ClientType::Controller {
-            if display == "primary" {
-                for (kind, payload) in self.deps.supervisor.pending_announcements() {
-                    self.engine
-                        .send_announcement(&kind, &payload, Some(channel));
-                }
-            }
-            if let Some(info) = self
-                .pipeline(&display)
-                .and_then(|p| p.stream_watch())
-                .and_then(|w| w.info())
-            {
-                self.engine
-                    .send_stream_info(&display, &Json::Object(info), Some(channel));
-            }
-            if is_beside {
-                self.tell_display_settings(&display, &[peer.to_string()]);
-            }
-            // Its tab hidden may hand the display to a page beside it; an older page ignores it.
-            channel.send_typed("page_visibility", &json!({}));
-        }
-        // The cursor the input stack holds, read off this task, else the last one sent, and the
-        // text caret where a field reports one.
-        let (service, channel) = (self.arc(), channel.clone());
-        tokio::spawn(async move {
-            let input = service.input();
-            if let Some(input) = &input
-                && let Some(cursor) = input.current_cursor().await
-            {
-                *service.engine.last_cursor.lock() = Some(cursor);
-            }
-            service.send_current_cursor(Some(&channel));
-            if let Some(caret) = input.and_then(|input| input.current_caret()) {
-                channel.send_system(&caret);
-            }
-        });
+        self.greet(peer, channel, true);
+    }
+
+    fn data_healed(&self, peer: &str, channel: &ChannelTx) {
+        self.greet(peer, channel, false);
     }
 
     async fn data_message(&self, msg: String, display: &str, peer: &str) {
         self.on_peer_data_message(msg, display, peer).await;
     }
-
     async fn peer_gone(&self, peer: &str, entry: &PeerSnapshot) {
         let tab = {
             let mut st = self.st.lock();

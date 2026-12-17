@@ -130,6 +130,9 @@ pub trait EngineHost: Send + Sync + 'static {
     }
     /// A peer's input channel opened: greet it on its channel.
     fn data_open(&self, _peer: &str, _channel: &ChannelTx) {}
+    /// A peer's path healed from `Disconnected` on the same connection: say again on its channel
+    /// the state it was greeted with, which may have changed while every message to it was skipped.
+    fn data_healed(&self, _peer: &str, _channel: &ChannelTx) {}
     /// A message past the channel's gates, for the input dialect.
     async fn data_message(&self, _msg: String, _display: &str, _peer: &str) {}
     /// A peer deregistered: what it held is released.
@@ -1177,7 +1180,7 @@ impl RtcEngine {
                 .get(d)
                 .map_or(0, |g| g.sent.load(Ordering::Relaxed))
         });
-        let (client_type, display, handle, missed) = {
+        let (client_type, display, handle, healed, missed, channel) = {
             let mut peers = self.peers.lock();
             let Some(entry) = peers.get_mut(peer_id) else {
                 debug!(target: "webrtc", "No peer connection found for state {state:?} of {peer_id}");
@@ -1196,7 +1199,9 @@ impl RtcEngine {
                 entry.client_type,
                 entry.display_id.clone(),
                 entry.peer.clone(),
+                was == PeerState::Disconnected && state == PeerState::Connected,
                 missed,
+                entry.channel.clone().filter(ChannelTx::is_open),
             )
         };
         match state {
@@ -1207,6 +1212,9 @@ impl RtcEngine {
             PeerState::Connected => {
                 if missed {
                     self.host().request_idr(&display).await;
+                }
+                if healed && let Some(channel) = &channel {
+                    self.host().data_healed(peer_id, channel);
                 }
                 self.host().start_display_media(&display).await;
                 info!(target: "webrtc", "Peer connection established for {peer_id} ({}).", client_type.as_str());

@@ -1003,6 +1003,7 @@ struct RecordingHost {
     messages: Mutex<Vec<(String, String)>>,
     policy_off: Mutex<HashSet<String>>,
     key_frames: Mutex<Vec<String>>,
+    healed: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -1030,6 +1031,9 @@ impl EngineHost for RecordingHost {
     }
     async fn request_idr(&self, display: &str) {
         self.key_frames.lock().push(display.to_string());
+    }
+    fn data_healed(&self, peer: &str, _channel: &ChannelTx) {
+        self.healed.lock().push(peer.to_string());
     }
     fn starts_on(&self, pipeline: &str, display: &str, viewer: bool) -> bool {
         // The rule of `settings::pipeline_starts_on`: the policy binds the primary's owner alone.
@@ -1315,6 +1319,26 @@ async fn a_peer_whose_path_heals_asks_its_display_for_a_key_frame() {
         .await;
     engine.on_connection_state("p", PeerState::Connected).await;
     assert_eq!(*host.key_frames.lock(), ["primary"]);
+    engine.stop_all_rtc_connections().await;
+}
+
+/// A peer whose path healed on the same connection is told its state again, which may have changed
+/// while every message to it was skipped; a connection made or one that was never cut is not.
+#[tokio::test]
+async fn a_peer_whose_path_heals_is_told_its_state_again() {
+    use crate::webrtc::peer::PeerState;
+    let (engine, host) = engine_rig();
+    start(&engine, "p", ClientType::Controller, "primary").await;
+    let (channel, _rx) = ChannelTx::recording();
+    engine.peers.lock().get_mut("p").unwrap().channel = Some(channel);
+    engine.on_connection_state("p", PeerState::Connected).await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert!(host.healed.lock().is_empty());
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert_eq!(*host.healed.lock(), ["p"]);
     engine.stop_all_rtc_connections().await;
 }
 
