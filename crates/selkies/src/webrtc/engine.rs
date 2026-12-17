@@ -45,6 +45,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -252,6 +253,8 @@ pub struct PeerEntry {
     /// When its tab hid: absent until a page reports its visibility.
     pub page_hidden_at: Option<Option<f64>>,
     pub page_shown_at: f64,
+    /// What its display had sent (`DisplayGraph::sent`) when its path was cut, while it is.
+    pub cut_at: Option<u64>,
     pub consumers: Vec<JoinHandle<()>>,
     pub queues: HashMap<ChannelKind, mpsc::Sender<Message>>,
     pub mic: Option<MicState>,
@@ -320,6 +323,9 @@ impl PeerTable {
 
 /// A display's media graph.
 pub struct DisplayGraph {
+    /// How many frames and still updates the display has sent, which a peer whose path was cut
+    /// compares across the cut (`PeerEntry::cut_at`).
+    pub sent: AtomicU64,
     pub video_bridge: Arc<PipelineBridge<Arc<EncodedFrame>>>,
     pub video_relay: Arc<MediaRelay<Arc<EncodedFrame>>>,
     pub audio_bridge: Option<Arc<PipelineBridge<AudioItem>>>,
@@ -576,6 +582,7 @@ impl RtcEngine {
         let (audio_bridge, audio_relay) = audio.unzip();
         let (stereo_bridge, stereo_relay) = stereo.unzip();
         let graph = Arc::new(DisplayGraph {
+            sent: AtomicU64::new(0),
             video_bridge,
             video_relay,
             audio_bridge,
@@ -590,11 +597,10 @@ impl RtcEngine {
 
     /// A display's frame, on the capture's fan-out task.
     pub fn consume_video(&self, display_id: &str, frame: Arc<EncodedFrame>) {
-        let bridge = self
-            .displays
-            .lock()
-            .get(display_id)
-            .map(|g| g.video_bridge.clone());
+        let bridge = self.displays.lock().get(display_id).map(|g| {
+            g.sent.fetch_add(1, Ordering::Relaxed);
+            g.video_bridge.clone()
+        });
         if let Some(bridge) = bridge {
             let keyframe = frame.keyframe;
             bridge.set_data(frame, keyframe);
@@ -604,6 +610,9 @@ impl RtcEngine {
     /// A display's still screen updates, toward every page of the display whose input channel
     /// takes them (`ChannelTx::send_still`).
     pub fn consume_still(&self, display_id: &str, updates: &[StillUpdate]) {
+        if let Some(graph) = self.displays.lock().get(display_id) {
+            graph.sent.fetch_add(1, Ordering::Relaxed);
+        }
         let channels: Vec<ChannelTx> = self
             .peers
             .lock()
@@ -953,6 +962,7 @@ impl RtcEngine {
                 held_owner_messages: HashMap::new(),
                 page_hidden_at: None,
                 page_shown_at: 0.0,
+                cut_at: None,
                 consumers,
                 queues,
                 mic: mic_wanted.then(MicState::default),
@@ -1149,18 +1159,44 @@ impl RtcEngine {
 
     /// React to a peer's connection state: the closed branch is the teardown point of a peer whose
     /// client vanished without a session end.
-    async fn on_connection_state(self: &Arc<Self>, peer_id: &str, state: PeerState) {
-        let (client_type, display, handle) = {
+    ///
+    /// A path that heals from `Disconnected` on the same connection asks its display for a key
+    /// frame where the display sent anything while the path was cut. What it sent then is lost,
+    /// and on a still screen nothing follows to show it: neither the frames of a change, which the
+    /// page can learn of only from a later packet, nor the still screen's clears and tiles, which
+    /// are said once. The key frame brings the video up to date and restarts the still screen
+    /// (`pixelflux::still`), whose reset drops every tile the page holds before the tiles of the
+    /// screen as it stands are sent again. A cut path is sent nothing meanwhile, so it holds
+    /// nothing for the heal to drain, and a cut through which the display sent nothing costs no
+    /// key frame.
+    pub(crate) async fn on_connection_state(self: &Arc<Self>, peer_id: &str, state: PeerState) {
+        let display = self.peers.lock().get(peer_id).map(|e| e.display_id.clone());
+        let sent = display.as_deref().map_or(0, |d| {
+            self.displays
+                .lock()
+                .get(d)
+                .map_or(0, |g| g.sent.load(Ordering::Relaxed))
+        });
+        let (client_type, display, handle, missed) = {
             let mut peers = self.peers.lock();
             let Some(entry) = peers.get_mut(peer_id) else {
                 debug!(target: "webrtc", "No peer connection found for state {state:?} of {peer_id}");
                 return;
             };
-            entry.state = state;
+            let was = std::mem::replace(&mut entry.state, state);
+            let missed = match state {
+                PeerState::Disconnected if was != PeerState::Disconnected => {
+                    entry.cut_at = Some(sent);
+                    false
+                }
+                PeerState::Connected => entry.cut_at.take().is_some_and(|at| at != sent),
+                _ => false,
+            };
             (
                 entry.client_type,
                 entry.display_id.clone(),
                 entry.peer.clone(),
+                missed,
             )
         };
         match state {
@@ -1169,6 +1205,9 @@ impl RtcEngine {
                 warn!(target: "webrtc", "Peer connection disconnected: {peer_id} ({})", client_type.as_str());
             }
             PeerState::Connected => {
+                if missed {
+                    self.host().request_idr(&display).await;
+                }
                 self.host().start_display_media(&display).await;
                 info!(target: "webrtc", "Peer connection established for {peer_id} ({}).", client_type.as_str());
             }
