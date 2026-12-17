@@ -2110,13 +2110,14 @@ impl WsService {
         });
     }
 
-    /// The primary display's controller pages.
+    /// The primary display's controller pages. One that has yet to say its display is told what
+    /// waits as it does (`Connection::handle_settings`).
     pub fn controller_targets(&self) -> Vec<Arc<Client>> {
         let reg = self.reg.lock();
         let secondary = reg.secondary_owners();
         reg.clients
             .values()
-            .filter(|c| !secondary.contains(&c.id) && !c.is_viewer())
+            .filter(|c| c.renders_primary() && !secondary.contains(&c.id) && !c.is_viewer())
             .cloned()
             .collect()
     }

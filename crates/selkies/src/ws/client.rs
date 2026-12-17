@@ -358,6 +358,8 @@ pub struct Client {
     pad: AtomicBool,
     /// The page lays the still screen's exact pixels over its video (`_still,1`).
     still: AtomicBool,
+    /// The page said it renders the primary display ([`Client::renders_primary`]).
+    primary: AtomicBool,
     /// The still screen's tiles waiting for room on the path (`WsService::run_still_tiles`).
     pub still_tiles: StillTiles,
     /// The answers of the pings written by `ping_behind_answered`, by counter.
@@ -438,6 +440,7 @@ impl Client {
             gz: AtomicBool::new(false),
             pad: AtomicBool::new(false),
             still: AtomicBool::new(false),
+            primary: AtomicBool::new(false),
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
             stale_audio: AtomicU64::new(0),
@@ -475,6 +478,15 @@ impl Client {
 
     pub fn is_viewer(&self) -> bool {
         self.perms.read().is_viewer()
+    }
+
+    /// Whether the page said it renders the primary display, as its first `SETTINGS` for it does.
+    pub fn renders_primary(&self) -> bool {
+        self.primary.load(Ordering::Relaxed)
+    }
+
+    pub fn set_renders_primary(&self) {
+        self.primary.store(true, Ordering::Relaxed);
     }
 
     pub fn token(&self) -> Option<String> {
