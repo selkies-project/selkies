@@ -76,8 +76,9 @@ impl<F: Fn(CursorImage) + Send + Sync + 'static> CursorSink for F {
 /// A consumer of what client applications copy to the compositor's clipboard.
 pub trait ClipboardSink: Send + Sync + 'static {
     /// The flavors of one copy as `(mime, bytes)` entries: the picture, or the markup and
-    /// the text beneath it, and a password manager's hint beside a secret. A client
-    /// clearing the clipboard hands over no entries.
+    /// the text beneath it, and a password manager's hint beside a secret. The hint comes
+    /// empty where its owner served no value. A client clearing the clipboard hands over no
+    /// entries.
     fn selection(&self, entries: Vec<(String, Vec<u8>)>);
 }
 

@@ -2699,7 +2699,7 @@ impl AppState {
         std::thread::spawn(move || {
             let entries: Vec<(String, Vec<u8>)> = pipes
                 .into_iter()
-                .filter_map(|(mime, reader)| read_selection(reader).map(|bytes| (mime, bytes)))
+                .filter_map(|(mime, reader)| staged_flavor(mime, read_selection(reader)))
                 .collect();
             if (entries.is_empty() && !cleared) || crate::SHUTDOWN.load(Ordering::Relaxed) {
                 return;
@@ -3039,6 +3039,14 @@ pub(crate) fn clipboard_flavors(offered: &[String]) -> Vec<String> {
     .chain(CLIPBOARD_SECRET_HINTS.iter().copied().filter(|m| has(m)))
     .map(str::to_string)
     .collect()
+}
+
+/// A staged flavor as the sink gets it: left out where nothing was read, except a password
+/// manager's hint, whose offer alone marks the copy secret.
+fn staged_flavor(mime: String, read: Option<Vec<u8>>) -> Option<(String, Vec<u8>)> {
+    let hint = CLIPBOARD_SECRET_HINTS.contains(&mime.as_str());
+    let bytes = read.or_else(|| hint.then(Vec::new))?;
+    Some((mime, bytes))
 }
 
 /// One staged clipboard flavor read to its end: the source's bytes, or nothing for a source
@@ -5161,7 +5169,7 @@ mod stride_tests {
 
 #[cfg(test)]
 mod clipboard_flavor_tests {
-    use super::{CLIPBOARD_SECRET_HINTS, clipboard_flavors};
+    use super::{CLIPBOARD_SECRET_HINTS, clipboard_flavors, staged_flavor};
 
     fn offer(mimes: &[&str]) -> Vec<String> {
         clipboard_flavors(&mimes.iter().map(|m| m.to_string()).collect::<Vec<_>>())
@@ -5176,6 +5184,18 @@ mod clipboard_flavor_tests {
                 vec!["text/plain;charset=utf-8".to_string(), hint.to_string()]
             );
         }
+    }
+
+    /// A hint that reads as nothing is still handed on; any other flavor is left out.
+    #[test]
+    fn a_hint_that_reads_as_nothing_is_handed_on() {
+        for hint in CLIPBOARD_SECRET_HINTS {
+            assert_eq!(
+                staged_flavor(hint.to_string(), None),
+                Some((hint.to_string(), Vec::new()))
+            );
+        }
+        assert_eq!(staged_flavor("text/plain".to_string(), None), None);
     }
 
     /// An ordinary copy reads as before: the picture alone, or the markup and the text.

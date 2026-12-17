@@ -607,7 +607,7 @@ pub fn read_selection(
         _ => None,
     };
     if let Some(hint) = atoms.secret_hints.iter().find(|a| has(**a))
-        && bytes(convert(*hint)).is_some_and(|v| secret_hint(&v))
+        && bytes(convert(*hint)).is_none_or(|v| secret_hint(&v))
     {
         let Some((atom, _)) = atoms.texts.iter().find(|(a, _)| has(*a)) else {
             return Some(Payload::concealed(""));
