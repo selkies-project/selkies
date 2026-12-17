@@ -144,6 +144,11 @@ pub const FLIGHT_SETTLE_FRAMES: usize = 3;
 pub const FLIGHT_SETTLE_GAP_S: f64 = 1.5;
 /// How long a path is paced on end before the least round trip of the stretch is the floor.
 pub const FLIGHT_PACED_MAX_S: f64 = 30.0;
+/// The most rates a paced path delivered at that its narrow rate is read off, and the oldest:
+/// a stream of many frames reads the path as it is now within a fraction of a second, one of a
+/// few frames a second within `PACED_RATES_S`.
+const PACED_RATES: usize = 8;
+const PACED_RATES_S: f64 = 2.0;
 /// The share of each new distance between two round trips taken into the smoothed one.
 pub const FLIGHT_JITTER_GAIN: f64 = 0.125;
 /// How many times the smoothed distance between round trips a round trip may run past the
@@ -264,6 +269,9 @@ pub struct Flight {
     /// it carries when it is given more than it takes, until it shows it carries more.
     paced_rate: f64,
     carried: Option<f64>,
+    /// The rates the path delivered at while it is paced, and when: the last `PACED_RATES` of
+    /// them.
+    paced_rates: VecDeque<(f64, f64)>,
     /// Since when no round trip came within the late line while those of frames that found
     /// none in flight stood past it, the least of those, how many, and when the last one
     /// came.
@@ -476,6 +484,7 @@ impl Flight {
             self.rates.push_back((now, rate));
             if self.paced {
                 self.paced_rate = self.paced_rate.max(rate);
+                self.note_paced_rate(rate, now);
             } else if self
                 .carried
                 .is_some_and(|carried| rate * FLIGHT_KEEPS_UP > carried)
@@ -689,6 +698,7 @@ impl Flight {
             self.paced_at = now;
             self.paced_mark = mark;
             self.paced_rate = 0.0;
+            self.paced_rates.clear();
             self.paced_floor = f64::INFINITY;
             self.last_round_trip = 0.0;
         }
@@ -809,6 +819,39 @@ impl Flight {
                 self.carried = Some(self.paced_rate);
             }
         }
+    }
+
+    /// What a path paced now delivers a second, in bytes: the lower median of the last rates it
+    /// delivered at since the pacing began, within `PACED_RATES_S` of `now`, which a burst the
+    /// path let through or a stamp read late moves no further than one rate among them, and a
+    /// path that narrowed again within the pacing leaves behind as it reads new ones; `None`
+    /// while it is not paced, or none was read.
+    pub fn narrow_rate(&self, now: f64) -> Option<f64> {
+        let mut rates: Vec<f64> = self
+            .paced_rates
+            .iter()
+            .filter(|(at, _)| self.paced && now - at <= PACED_RATES_S)
+            .map(|(_, rate)| *rate)
+            .collect();
+        if rates.is_empty() {
+            return None;
+        }
+        rates.sort_by(f64::total_cmp);
+        Some(rates[(rates.len() - 1) / 2])
+    }
+
+    fn note_paced_rate(&mut self, rate: f64, now: f64) {
+        if self.paced_rates.len() >= PACED_RATES {
+            self.paced_rates.pop_front();
+        }
+        self.paced_rates.push_back((now, rate));
+    }
+
+    /// A path paced at `rate` bytes a second, as read at `now`.
+    #[cfg(test)]
+    pub fn pace_at(&mut self, rate: f64, now: f64) {
+        self.paced = true;
+        self.note_paced_rate(rate, now);
     }
 
     /// The most the path delivered a second over the rate window before `now`, in bytes,
@@ -950,6 +993,26 @@ mod tests {
         /// `write` of a video key frame.
         fn write_key(&mut self, flight: &mut Flight, len: usize, now: f64) {
             self.write_as(flight, len, now, true, true);
+        }
+
+        /// A key frame of `len` bytes taken to be written in pieces, told whole as the
+        /// writer tells it (`Client`'s `Pieces`): its id, its pieces to go onto the path as
+        /// they are due (`write_piece`).
+        fn write_cut(&mut self, flight: &mut Flight, len: usize, now: f64) -> u16 {
+            self.frame = self.frame.wrapping_add(1);
+            flight.wrote(len, now, true, Some(self.frame), true, false);
+            self.frame
+        }
+
+        /// A piece of `len` bytes onto the path, the one that completes `frame` with it.
+        fn write_piece(&mut self, len: usize, now: f64, frame: Option<u16>) {
+            let start = self.free_at.max(now);
+            self.free_at = start + len as f64 / self.rate;
+            self.worst = self.worst.max(self.free_at - now);
+            self.sent += len as u64;
+            let at = (self.free_at + self.down + self.held()).max(self.last_out);
+            self.last_out = at;
+            self.out.push_back((at, len, frame));
         }
 
         fn write_as(&mut self, flight: &mut Flight, len: usize, now: f64, bulk: bool, key: bool) {
@@ -2229,6 +2292,81 @@ mod tests {
             flight.floor()
         );
         assert!(waited_at < 12.0 + FLIGHT_SETTLE_S + 1.5, "{waited_at}");
+    }
+
+    /// The narrow rate is the median of the last rates the paced path delivered at: an outlier
+    /// moves it no further than one rate, and a step down within the pacing leaves the rates
+    /// before it behind once the new ones are most of the last `PACED_RATES`, or past
+    /// `PACED_RATES_S`.
+    #[test]
+    fn the_narrow_rate_follows_the_last_rates_a_paced_path_delivered() {
+        let mut flight = Flight::default();
+        assert_eq!(
+            flight.narrow_rate(10.0),
+            None,
+            "a path never paced has none"
+        );
+        for k in 0..6 {
+            flight.pace_at(600_000.0, 10.0 + f64::from(k) * 0.1);
+        }
+        for (k, rate) in [57_000.0, 123_000.0, 58_000.0, 57_500.0, 56_000.0]
+            .iter()
+            .enumerate()
+        {
+            flight.pace_at(*rate, 11.0 + k as f64 * 0.1);
+        }
+        assert_eq!(
+            flight.narrow_rate(11.5),
+            Some(58_000.0),
+            "eight rates, five after the step"
+        );
+        assert_eq!(
+            flight.narrow_rate(12.9),
+            Some(57_500.0),
+            "only the step's within 2 s"
+        );
+        assert_eq!(flight.narrow_rate(14.0), None, "none read for 2 s");
+    }
+
+    /// Key frames of 17 KB every 0.4 s over a path of 57.5 kB a second, 30 ms round: each
+    /// is written alone and takes 0.3 s to cross, and its crossing reads as a way round 0.3 s
+    /// longer, on which the floor settles: the reading that ends a cascade of key frames on a
+    /// path that narrow (`ws::relay`). Written as pieces the path carries in 20 ms each, the
+    /// audio between them, as the writer cuts a frame for a page that joins them (`Client`'s
+    /// `Pieces`), the frame is told whole as it is cut and reads the same.
+    #[test]
+    fn a_frame_cut_to_the_narrow_paths_pace_reads_as_one_written_whole() {
+        for cut in [false, true] {
+            let mut flight = Flight::default();
+            let mut path = Path::new(57_500.0, 0.03);
+            let (mut now, mut due) = (10.0, 10.0);
+            let mut pieces: Vec<(f64, usize, Option<u16>)> = Vec::new();
+            while now < 24.0 {
+                path.deliver(&mut flight, now);
+                if now >= due {
+                    due += 0.4;
+                    if cut {
+                        let piece = 1_200;
+                        let count = 17_000usize.div_ceil(piece);
+                        let frame = path.write_cut(&mut flight, 17_000 + 2 * count, now);
+                        for k in 0..count {
+                            let len = 2 + piece.min(17_000 - k * piece);
+                            let at = now + (k * (piece + 2)) as f64 / path.rate;
+                            pieces.push((at, len, (k + 1 == count).then_some(frame)));
+                        }
+                    } else {
+                        path.write_key(&mut flight, 17_000, now);
+                    }
+                }
+                while pieces.first().is_some_and(|(at, _, _)| *at <= now) {
+                    let (_, len, frame) = pieces.remove(0);
+                    path.write_piece(len, now, frame);
+                }
+                now += 0.001;
+            }
+            let floor = flight.floor().unwrap();
+            assert!((0.3..0.4).contains(&floor), "cut {cut}: floor {floor}");
+        }
     }
 
     #[test]

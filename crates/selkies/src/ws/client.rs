@@ -40,7 +40,10 @@ use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
 use crate::ws::audio::RedShed;
 use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame};
 use crate::ws::now;
-use crate::ws::protocol::{WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES, gzip_frame};
+use crate::ws::protocol::{
+    OPCODE_PIECE, OPCODE_VIDEO, PIECE_FIRST, PIECE_LAST, WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES,
+    gzip_frame,
+};
 use crate::ws::uplink::{Gauge, Uplink};
 
 /// A connection's identity for the server's lifetime, never reused.
@@ -66,6 +69,15 @@ pub const NOTSENT_LOWAT_BYTES: libc::c_int = 64 * 1024;
 /// How often the writer looks again at a late path that holds a bulk frame back, between
 /// the acks that wake it.
 const FLIGHT_HELD_TICK: Duration = Duration::from_millis(10);
+/// The longest a video frame may hold a narrowed path's socket in one piece: a quarter of the
+/// 80 ms of audio the player keeps at the most, since the audio queued behind a piece arrives
+/// in a burst after it, onto what the player holds, and a burst past its ceiling is dropped. A
+/// frame that would take longer at the rate a paced path delivers (`Flight::narrow_rate`) goes
+/// out in `0x09` pieces to a page that joins them (`_frag,1`), each due once what was written
+/// before it, the audio between included, has crossed at that rate.
+pub const PIECE_S: f64 = 0.02;
+/// The least piece worth its two bytes of header and its write.
+const PIECE_MIN_BYTES: usize = 1200;
 /// The longest one bulk frame is held back from a late path: past it the frame goes as the
 /// kernel takes it, whatever the path still holds.
 pub const FLIGHT_HOLD_MAX_S: f64 = 2.0;
@@ -359,6 +371,8 @@ pub struct Client {
     pad: AtomicBool,
     /// The page lays the still screen's exact pixels over its video (`_still,1`).
     still: AtomicBool,
+    /// Whether the page sent `_frag,1` and joins `0x09` pieces back together.
+    frag: AtomicBool,
     /// The still screen's tiles waiting for room on the path (`WsService::run_still_tiles`).
     pub still_tiles: StillTiles,
     /// The answers of the pings written by `ping_behind_answered`, by counter.
@@ -443,6 +457,7 @@ impl Client {
             gz: AtomicBool::new(false),
             pad: AtomicBool::new(false),
             still: AtomicBool::new(false),
+            frag: AtomicBool::new(false),
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
             stale_audio: AtomicU64::new(0),
@@ -504,6 +519,15 @@ impl Client {
 
     pub fn set_pad(&self) {
         self.pad.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the page sent `_frag,1` and joins `0x09` pieces back into their message.
+    pub fn frag(&self) -> bool {
+        self.frag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_frag(&self) {
+        self.frag.store(true, Ordering::Relaxed);
     }
 
     pub fn still(&self) -> bool {
@@ -735,6 +759,12 @@ impl Client {
     /// (`Flight::paced_rate`); `None` on a path that is not paced.
     pub fn paced_bps(&self) -> Option<f64> {
         self.flight.lock().paced_rate(now()).map(|rate| rate * 8.0)
+    }
+
+    /// What the writer's gauge reads a path it paces delivering in all, in bits a second
+    /// (`Flight::narrow_rate`); `None` while it does not pace.
+    pub fn narrow_bps(&self) -> Option<f64> {
+        self.flight.lock().narrow_rate(now()).map(|rate| rate * 8.0)
     }
 
     /// What the sender of this socket's video asks before it hands a frame of `len` bytes
@@ -1063,6 +1093,84 @@ impl Client {
     }
 }
 
+/// A video frame going out in `0x09` pieces (`PIECE_S`): what is left of it, the piece size and
+/// the rate they are due at. The flight is told of the frame whole as it is cut, its header
+/// bytes included, and its sender let go: the gauge, the relay and the steer read it as they
+/// would a frame the socket took whole, its crossing included.
+struct Pieces {
+    data: Bytes,
+    frame: Option<u16>,
+    sent: usize,
+    piece: usize,
+    rate: f64,
+    due: f64,
+}
+
+impl Pieces {
+    /// `out` cut into pieces, where it is a video frame toward a page that joins them and would
+    /// hold a paced path past `PIECE_S` in one write; `None` to write it whole.
+    fn cut(client: &Client, out: &Outgoing) -> Option<Pieces> {
+        if out.bulk.is_none() || !client.frag() {
+            return None;
+        }
+        let Frame::Binary(data) = &out.frame else {
+            return None;
+        };
+        if data.first() != Some(&OPCODE_VIDEO) {
+            return None;
+        }
+        let rate = client.flight.lock().narrow_rate(now())?;
+        let piece = ((rate * PIECE_S) as usize).max(PIECE_MIN_BYTES);
+        (data.len() > piece).then(|| Pieces {
+            data: data.clone(),
+            frame: frame_id(data),
+            sent: 0,
+            piece,
+            rate,
+            due: 0.0,
+        })
+    }
+
+    /// The bytes the page counts of the frame in pieces: its own and two of header each.
+    fn counted(&self) -> usize {
+        self.data.len() + 2 * self.data.len().div_ceil(self.piece)
+    }
+
+    /// The next piece's message, its length, and whether it completes the frame.
+    fn next(&mut self) -> (Message, usize, bool) {
+        let end = (self.sent + self.piece).min(self.data.len());
+        let last = end == self.data.len();
+        let mut piece = Vec::with_capacity(2 + end - self.sent);
+        piece.push(OPCODE_PIECE);
+        piece
+            .push(if self.sent == 0 { PIECE_FIRST } else { 0 } | if last { PIECE_LAST } else { 0 });
+        piece.extend_from_slice(&self.data[self.sent..end]);
+        self.sent = end;
+        let len = piece.len();
+        (Message::binary(Bytes::from(piece)), len, last)
+    }
+}
+
+/// Write one message, or fail with the socket's end or the abort.
+async fn write_message<S>(
+    sink: &mut S,
+    abort: &mut watch::Receiver<bool>,
+    client: &Client,
+    message: Message,
+) -> Result<(), SendError>
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    tokio::select! {
+        sent = sink.send(message) => sent.map_err(|e| {
+            debug!(target: "ws", "Socket write to {} failed: {e}", client.remote);
+            SendError::Closed
+        }),
+        _ = abort.changed() => Err(SendError::Closed),
+    }
+}
+
 /// The writer task of one socket: frames leave in outbox order, each sender told when its
 /// frame was handed to the kernel, but for audio (the frames that go stale), which leaves
 /// ahead of whatever else is waiting, in its own order: a key frame queued behind the path
@@ -1071,7 +1179,10 @@ impl Client {
 /// path delivers what it was handed (`ws::flight`), and what is queued behind it waits with
 /// it, as behind a frame the kernel is slow to take; audio goes on meanwhile, and so does a
 /// transfer's ping. The wait ends as well with a frame a sender awaits or a reply
-/// (`Client::reply`) queued behind it, and after `FLIGHT_HOLD_MAX_S`. Ends when the connection
+/// (`Client::reply`) queued behind it, and after `FLIGHT_HOLD_MAX_S`. On a paced path a video
+/// frame toward a page that joins pieces goes out in `0x09` pieces of `PIECE_S` at the rate
+/// the path delivers (`Pieces`), what is not a bulk frame written between them, and the
+/// frames behind it waiting for its last. Ends when the connection
 /// is aborted, the sink fails, or the client is dropped.
 pub async fn run_writer<S>(
     client: Arc<Client>,
@@ -1093,9 +1204,46 @@ pub async fn run_writer<S>(
             rest.push_back(out);
         }
     };
+    // The video frame going out in pieces, whose rest waits behind its last.
+    let mut pieces: Option<Pieces> = None;
     loop {
         while let Ok(out) = rx.try_recv() {
             lane(out, &mut audio, &mut rest);
+        }
+        // Audio goes between pieces, and so does what is neither audio nor a bulk frame: a
+        // reply, a control message, a send that is waited on.
+        if let Some(cut) = pieces.as_mut()
+            && audio.is_empty()
+            && rest.front().is_none_or(|out| out.bulk.is_some())
+        {
+            let wait = cut.due - now();
+            if wait > 0.0 {
+                tokio::select! {
+                    out = rx.recv() => match out {
+                        Some(out) => lane(out, &mut audio, &mut rest),
+                        None => break,
+                    },
+                    changed = abort.changed() => {
+                        if changed.is_err() || *abort.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                }
+                continue;
+            }
+            let (message, len, last) = cut.next();
+            if write_message(&mut sink, &mut abort, &client, message)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            cut.due = now() + len as f64 / cut.rate;
+            if last {
+                pieces = None;
+            }
+            continue;
         }
         // A bulk frame at the head of the rest waits for a late path, and what is queued
         // behind it with it, but never a frame a sender awaits or a reply (a bounded send
@@ -1150,6 +1298,23 @@ pub async fn run_writer<S>(
             }
             continue;
         }
+        if pieces.is_none()
+            && let Some(cut) = Pieces::cut(&client, &out)
+        {
+            client.flight.lock().wrote(
+                cut.counted(),
+                now(),
+                true,
+                cut.frame,
+                key_frame(&cut.data),
+                false,
+            );
+            if let Some(done) = out.done {
+                let _ = done.send(Ok(()));
+            }
+            pieces = Some(cut);
+            continue;
+        }
         let bulk = out.bulk.is_some();
         // What the page counts of it: the bytes of a binary message, and the frame it will
         // name once it has it.
@@ -1163,13 +1328,7 @@ pub async fn run_writer<S>(
         };
         let began = now();
         let message = out.frame.into_message();
-        let result = tokio::select! {
-            sent = sink.send(message) => sent.map_err(|e| {
-                debug!(target: "ws", "Socket write to {} failed: {e}", client.remote);
-                SendError::Closed
-            }),
-            _ = abort.changed() => Err(SendError::Closed),
-        };
+        let result = write_message(&mut sink, &mut abort, &client, message).await;
         if result.is_ok() {
             if out.stale_at.is_some() {
                 client
@@ -1177,6 +1336,10 @@ pub async fn run_writer<S>(
                     .fetch_add(counted as u64, Ordering::Relaxed);
             }
             let at = now();
+            // What goes between two pieces crosses the path ahead of the next.
+            if let Some(cut) = pieces.as_mut() {
+                cut.due = (cut.due + counted as f64 / cut.rate).min(at + PIECE_S);
+            }
             let waited = at - began > FLIGHT_WRITE_WAIT_S;
             client
                 .flight
@@ -1815,6 +1978,61 @@ mod tests {
         held.await.unwrap().unwrap();
         assert_eq!(*written.lock(), vec![1000, 2000, 100, 3000]);
         assert!(client.paced(), "more waits behind it: the pacing goes on");
+        writer.abort();
+    }
+
+    /// A video frame that would hold a paced path past `PIECE_S` goes to a page that joins
+    /// pieces as `0x09` pieces at the rate the path delivers, its sender let go at once, and
+    /// the audio and the replies queued meanwhile go between them; the pieces' bytes are the
+    /// frame's, and the flight counts them with their headers.
+    #[tokio::test]
+    async fn a_frame_too_long_for_a_paced_path_goes_in_pieces_with_audio_between() {
+        let (client, written, _pings, writer) = logged_socket(12);
+        client.set_frag();
+        client.flight.lock().pace_at(100_000.0, now());
+        let alone: Waiting = Arc::new(|| false);
+        client
+            .send_bulk(video(1, 5000), "Video", false, &alone)
+            .await
+            .unwrap();
+        let piece = ((100_000.0 * PIECE_S) as usize).max(PIECE_MIN_BYTES);
+        let count = 5000_usize.div_ceil(piece);
+        assert_eq!(client.flight.lock().in_flight(), (5000 + 2 * count) as u64);
+        client
+            .send_audio_later(Frame::Binary(Bytes::from(vec![1u8; 100])))
+            .unwrap()
+            .await
+            .unwrap();
+        client.reply(Frame::text("1234567"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let lens = written.lock().clone();
+        assert_eq!(lens[0], 2 + piece, "{lens:?}");
+        assert_eq!(
+            &lens[1..3],
+            &[100, 7],
+            "audio and a reply go after the first piece: {lens:?}"
+        );
+        let pieces: usize = lens
+            .iter()
+            .filter(|len| **len > 100)
+            .map(|len| len - 2)
+            .sum();
+        assert_eq!(pieces, 5000, "{lens:?}");
+        assert_eq!(lens.len(), 2 + count, "{lens:?}");
+        writer.abort();
+    }
+
+    /// A page that never sent `_frag,1` gets the frame whole.
+    #[tokio::test]
+    async fn a_page_that_joins_no_pieces_gets_the_frame_whole() {
+        let (client, written, _pings, writer) = logged_socket(13);
+        client.flight.lock().pace_at(15_000.0, now());
+        let alone: Waiting = Arc::new(|| false);
+        client
+            .send_bulk(video(1, 5000), "Video", false, &alone)
+            .await
+            .unwrap();
+        assert_eq!(*written.lock(), vec![5000]);
         writer.abort();
     }
 

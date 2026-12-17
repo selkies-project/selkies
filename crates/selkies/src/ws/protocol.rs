@@ -14,7 +14,11 @@
 //! webcam frame for the virtual camera, `0x05` gzip-wrapped control text, `0x07` padding
 //! toward a page that sent `_pad,1`, which drops it unread (`PathProbe`), and `0x08` the still
 //! screen's exact pixels toward a page that sent `_still,1` (`still_message`, which the WebRTC
-//! input channel carries too). A client that sends `_gz,1` can inflate gzip: control text at
+//! input channel carries too), and `0x09` a piece of a larger message toward a page that sent
+//! `_frag,1`: `[0x09, flags]` and the next bytes of that message, `PIECE_FIRST` on the first
+//! piece and `PIECE_LAST` on the one that completes it, which the page joins back into the
+//! message before reading it (`client::run_writer` cuts a video frame that would hold a narrow
+//! path past `PIECE_S`, so the audio goes between its pieces). A client that sends `_gz,1` can inflate gzip: control text at
 //! or above `WS_GZIP_MIN_BYTES` then goes out as `0x05` frames, small latency-critical messages
 //! stay raw, and the server echoes the verb so the client gzips its own large sends, which the
 //! handler inflates back into text before dispatch, bounded by the per-message ceiling.
@@ -39,6 +43,10 @@ pub const OPCODE_GZIP: u8 = 0x05;
 pub const OPCODE_WEBCAM: u8 = 0x06;
 pub const OPCODE_PADDING: u8 = 0x07;
 pub const OPCODE_STILL: u8 = 0x08;
+pub const OPCODE_PIECE: u8 = 0x09;
+/// A `0x09` piece's flags: the first of its message, and the one that completes it.
+pub const PIECE_FIRST: u8 = 0x02;
+pub const PIECE_LAST: u8 = 0x01;
 
 /// Bytes of a `0x06` webcam frame ahead of its payload: opcode, codec, flags.
 pub const WEBCAM_HEADER_LEN: usize = 3;

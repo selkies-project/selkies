@@ -29,7 +29,7 @@
 //! and watched off the loop (`WsService::tell`), so a page that stops reading holds up no
 //! other page's loop and is still dropped at its own stall bound.
 //!
-//! Dispatch order: `_gz,1`, `_pad,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
+//! Dispatch order: `_gz,1`, `_pad,1`, `_frag,1`, `_still,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
 //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;
 //! `LOST_FRAME `; `REQUEST_KEYFRAME`; `START_AUDIO`; `STOP_AUDIO`;
 //! `SET_NATIVE_CURSOR_RENDERING,`; then the gamepad slot gate, the secure-input gate, the
@@ -617,6 +617,11 @@ impl Connection {
         if message == "_pad,1" {
             // The page drops `0x07` padding unread: its stream may be padded.
             self.client.set_pad();
+            return Flow::Continue(());
+        }
+        if message == "_frag,1" {
+            // The page joins `0x09` pieces back into the message they cut.
+            self.client.set_frag();
             return Flow::Continue(());
         }
         if message == "_still,1" {

@@ -28,8 +28,14 @@
  * predicts from nothing or the encoder does not say -- then the coded data),
  * `0x05` a gzip-wrapped control text once the client
  * advertised `_gz,1`, `0x07` padding, dropped unread, once it advertised
- * `_pad,1` (the server probing a cut stream's path), and `0x08` the still
- * screen's exact pixels once it advertised `_still,1` (lib/still-overlay.ts).
+ * `_pad,1` (the server probing a cut stream's path), `0x08` the still
+ * screen's exact pixels once it advertised `_still,1` (lib/still-overlay.ts),
+ * and `0x09` a piece of a larger message once it advertised `_frag,1`
+ * (`u8` flags: `0x02` its first piece, `0x01` the one that completes it;
+ * then the next bytes of that message), which the reader joins back into the
+ * message before anything else reads it (`joinPiece`): the server cuts a
+ * video frame that would hold a narrowed path longer than the audio player
+ * holds, and writes the audio between its pieces.
  * From the client: `0x02` microphone Opus, `0x06` webcam frames
  * (startWebcamCapture), and `0x05` gzipped large text once the server echoed
  * `_gz,1`. Text messages are control. The client sends `SETTINGS,{json}`,
@@ -7220,6 +7226,8 @@ let busySince = -1;
 // the count as it leaves, off which the server reads what its path still holds
 // of the stream, with nothing more sent either way.
 let receivedBytes = 0;
+// The pieces (0x09) of the message being joined.
+let pieces = [];
 let sentSeq = 0, probeSeq = 0, probeMark = -1, probeAt = 0;
 const pings = new Map();
 function send(data) {
@@ -7368,7 +7376,7 @@ self.onmessage = (e) => {
       return;
     }
     ws.binaryType = 'arraybuffer';
-    sentBytes = 0; gone = 0; busySince = -1; probeMark = -1; receivedBytes = 0;
+    sentBytes = 0; gone = 0; busySince = -1; probeMark = -1; receivedBytes = 0; pieces = [];
     pings.clear();
     ws.onopen = () => self.postMessage({ type: 'open' });
     ws.onerror = () => self.postMessage({ type: 'error' });
@@ -7377,8 +7385,24 @@ self.onmessage = (e) => {
       ws = null;
     };
     ws.onmessage = (ev) => {
-      const d = ev.data;
-      if (d instanceof ArrayBuffer) receivedBytes += d.byteLength;
+      let d = ev.data;
+      if (d instanceof ArrayBuffer) {
+        receivedBytes += d.byteLength;
+        // A 0x09 piece: joined back into the message it cut (joinPiece).
+        if (d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x09) {
+          const flags = new Uint8Array(d, 1, 1)[0];
+          if (flags & 0x02) pieces = [];
+          pieces.push(new Uint8Array(d, 2));
+          if (!(flags & 0x01)) return;
+          let len = 0;
+          for (const p of pieces) len += p.byteLength;
+          const whole = new Uint8Array(len);
+          let off = 0;
+          for (const p of pieces) { whole.set(p, off); off += p.byteLength; }
+          pieces = [];
+          d = whole.buffer;
+        }
+      }
       const at = statsOn ? performance.timeOrigin + performance.now() : 0;
       if (audioPort && audioOn && primary && d instanceof ArrayBuffer &&
           d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x01) {
@@ -8402,6 +8426,8 @@ class WorkerWebSocket {
     }
     // Padding frames (0x07) are dropped unread, so the server may probe this path with them.
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
+    // Pieces (0x09) of a large message are joined back before anything reads them.
+    try { websocket!.send('_frag,1'); } catch (e) { /* handshake is best-effort */ }
     try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
     window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
     if (!isSharedMode) {
@@ -9651,10 +9677,35 @@ class WorkerWebSocket {
     }
   };
 
+  /** The pieces (0x09) of the message being joined on this page's reader. */
+  let pagePieces: Uint8Array[] = [];
+  /**
+   * Takes one `0x09` piece read on the page (the socket worker joins its own):
+   * its first resets the message, and its last completes it.
+   * @param piece The whole piece message, opcode and flags included.
+   * @returns The joined message once its last piece came, else null.
+   */
+  const joinPiece = (piece: ArrayBuffer): ArrayBuffer | null => {
+    const flags = new Uint8Array(piece, 1, 1)[0];
+    if (flags & 0x02) pagePieces = [];
+    pagePieces.push(new Uint8Array(piece, 2));
+    if (!(flags & 0x01)) return null;
+    const whole = new Uint8Array(pagePieces.reduce((n, p) => n + p.byteLength, 0));
+    let off = 0;
+    for (const p of pagePieces) { whole.set(p, off); off += p.byteLength; }
+    pagePieces = [];
+    return whole.buffer;
+  };
+
   /** Inflates 0x05 frames and routes everything through `__rawWsMessage` in order (see `__wsCtrlChain`). */
   const onSocketMessage = (event: SocketMessage): void => {
     const d = event.data;
     if (d instanceof ArrayBuffer) {
+      if (d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x09) {
+        const whole = joinPiece(d);
+        if (whole) onSocketMessage({ data: whole, at: event.at });
+        return;
+      }
       if (d.byteLength >= 1 && new Uint8Array(d, 0, 1)[0] === 0x05) {
         __wsGzPending++;
         const gz = d.slice(1);
