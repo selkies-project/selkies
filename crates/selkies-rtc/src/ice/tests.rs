@@ -62,6 +62,8 @@ struct Harness {
     data: Vec<BytesMut>,
     requests_seen: usize,
     events: Vec<ConnectionEvent>,
+    /// Drop what arrives, as a cut path does.
+    deaf: bool,
 }
 
 impl Harness {
@@ -79,6 +81,7 @@ impl Harness {
             data: Vec::new(),
             requests_seen: 0,
             events: Vec::new(),
+            deaf: false,
         }
     }
 
@@ -107,7 +110,7 @@ impl Harness {
             .min(until);
         tokio::select! {
             message = self.rx.recv() => {
-                if let Some(message) = message {
+                if let Some(message) = message.filter(|_| !self.deaf) {
                     if let Inbound::Packet(p) = &message
                         && stun::is_stun(&p.data)
                         && stun::parse(&p.data).map(|m| stun::class(&m) == Class::Request).unwrap_or(false)
@@ -543,6 +546,46 @@ async fn consent_lapses_without_answers() {
     assert!(
         lost && elapsed >= CONSENT_TIMEOUT.as_secs_f64() && elapsed <= bound,
         "lost within the timeout and one check: {elapsed:.1}s"
+    );
+}
+
+/// A full agent whose path is cut both ways reads it `Disconnected`, and once the path heals reads
+/// it `Connected` within a few checks, not a consent interval later: a peer that heals in place is
+/// sent to again at once.
+#[tokio::test]
+async fn a_disconnected_path_reads_connected_within_checks_of_healing() {
+    let mut a = Harness::new(loopback_config(true, false)).await;
+    let mut b = Harness::new(loopback_config(false, false)).await;
+    pair_up(&mut a, &mut b);
+    a.start();
+    b.start();
+    assert!(both_complete(&mut a, &mut b, Duration::from_secs(10)).await);
+    (a.deaf, b.deaf) = (true, true);
+    // Past the disconnected timeout and the keepalive tick that reads it.
+    tokio::join!(
+        a.run_for(Duration::from_secs(11)),
+        b.run_for(Duration::from_secs(11))
+    );
+    assert_eq!(
+        a.conn.state(),
+        IceState::Disconnected,
+        "the path reads disconnected while it is cut"
+    );
+    (a.deaf, b.deaf) = (false, false);
+    let healed = Instant::now();
+    let (back, _) = tokio::join!(
+        async {
+            let back = a
+                .run_until(Harness::completed, Duration::from_secs(6))
+                .await;
+            back.then(|| healed.elapsed())
+        },
+        b.run_for(Duration::from_secs(6))
+    );
+    let back = back.expect("the path reads connected again");
+    assert!(
+        back < Duration::from_millis(1000),
+        "within checks of healing: {back:?}"
     );
 }
 

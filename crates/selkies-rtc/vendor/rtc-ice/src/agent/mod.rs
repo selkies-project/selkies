@@ -674,8 +674,13 @@ impl Agent {
                 // While connecting, check candidates more frequently
                 update_interval(check_interval);
             }
-            ConnectionState::Connected | ConnectionState::Disconnected => {
+            ConnectionState::Connected => {
                 update_interval(keepalive_interval);
+            }
+            // Selkies: a disconnected path is checked as often as a connecting one, so it reads
+            // connected again within a check of healing rather than a consent interval later.
+            ConnectionState::Disconnected => {
+                update_interval(check_interval);
             }
             _ => {}
         };
@@ -1049,7 +1054,12 @@ impl Agent {
         if let (Some(local_index), Some(remote_index), Some(pair_index)) =
             (local_index, remote_index, pair_index)
             && self.keepalive_interval != Duration::from_secs(0)
-            && now.saturating_duration_since(self.last_consent_sent) >= self.keepalive_interval
+            && now.saturating_duration_since(self.last_consent_sent)
+                >= if self.connection_state == ConnectionState::Disconnected {
+                    self.check_interval
+                } else {
+                    self.keepalive_interval
+                }
         {
             self.last_consent_sent = now;
             self.candidate_pairs[pair_index].on_consent_request_sent();
