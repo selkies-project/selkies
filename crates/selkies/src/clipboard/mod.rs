@@ -138,7 +138,8 @@ pub const PASTE_CHORDS: [(u32, [u32; 2]); 3] = [
 /// Backoff after a failed XFixes monitor build, so pollers do not hammer a dead display.
 const X11_MONITOR_RETRY: Duration = Duration::from_secs(10);
 
-/// Whether a hint target's value marks its copy secret.
+/// Whether a hint target's value marks its copy secret: `secret`, or nothing, since GTK 4 offers
+/// a hint its program sets but serves no value for it.
 pub fn secret_hint(value: &[u8]) -> bool {
     let trimmed: &[u8] = {
         let is_pad = |b: &u8| matches!(*b, 0 | b' ' | b'\t' | b'\r' | b'\n');
@@ -149,7 +150,7 @@ pub fn secret_hint(value: &[u8]) -> bool {
             .map_or(start, |i| i + 1);
         &value[start..end]
     };
-    trimmed == b"secret"
+    trimmed.is_empty() || trimmed == b"secret"
 }
 
 /// Text with LF line ends and no trailing line end: the form two clipboards holding the same
@@ -764,7 +765,7 @@ impl Clipboard {
             if let Some(hint) = SECRET_HINTS.iter().find(|h| has(h))
                 && comp
                     .clipboard_read_app(display, hint)?
-                    .is_some_and(|v| secret_hint(&v))
+                    .is_none_or(|v| secret_hint(&v))
             {
                 let Some(source) = APP_TEXT_MIMES.iter().find(|m| has(m)) else {
                     return Ok(Some(Payload::concealed("")));
