@@ -505,15 +505,6 @@ impl Connection {
         if !handshake_says(&self.client, settings_message.to_string()).await {
             return self.handshake_failed();
         }
-        if !perms.is_viewer() {
-            for (kind, payload) in service.deps.supervisor.pending_announcements() {
-                let message = super::server::announcement(&kind, payload);
-                self.client
-                    .send_live(Frame::text(message), "Control message")
-                    .await
-                    .ok();
-            }
-        }
         service.deps.webcam.demand_sync(service.clone()).await;
 
         // The bounded connect keeps a missing sound server from stalling the handshake before
@@ -855,6 +846,13 @@ impl Connection {
             // Its tab hidden may hand the display to a page beside it; an older page ignores it.
             self.visibility_asked = true;
             self.client.reply(Frame::text("PAGE_VISIBILITY"));
+            // Its display was not known until now, and what waits is the primary's alone, as what
+            // is announced from here on is (`WsService::controller_targets`).
+            self.client.set_renders_primary();
+            for (kind, payload) in service.deps.supervisor.pending_announcements() {
+                let message = super::server::announcement(&kind, payload);
+                self.client.reply(Frame::text(message));
+            }
         }
         if display_id == PRIMARY_DISPLAY && service.joins_beside_owner(id, self.tab_id.as_deref()) {
             self.join_beside_owner(&parsed).await;
