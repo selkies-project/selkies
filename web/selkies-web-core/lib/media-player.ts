@@ -19,10 +19,12 @@
  *
  * A track's artwork is an address on this server, named by its content, so the
  * browser asks for it as it does for the page's own images. The server reads it
- * only for a page that wants it: where a message says there is one not read yet,
- * the page answers `media,artwork` with `media_artwork` on, and with it off asks
- * for none and shows none. Until a new track's is there the last one stays, so a
- * change of track does not flash the logo in between.
+ * only for a page that shows it: where a message says there is one not read yet,
+ * the page answers `media,artwork` with `media_artwork` on, while a dashboard has
+ * its panel open (`mediaPanelOpen`) or the page holds the client's media keys.
+ * With the setting off it asks for none and shows none. Until a new track's is
+ * there the last one stays, so a change of track does not flash the logo in
+ * between.
  * @module
  */
 import { MEDIA_ARTWORK_SPEC } from './conditional-settings.ts';
@@ -81,7 +83,7 @@ export function trackPosition(player: PlayerState): number {
 /**
  * Reads a `media_player` message.
  * @param message The message's payload.
- * @param previous The player before it, whose artwork stays while the new one's is read.
+ * @param previous The player before it, whose artwork stays while the new one's is read; null where it is not to be.
  * @returns The player, or null where the message names no state this page knows.
  */
 function readPlayer(message: unknown, previous: PlayerState | null): PlayerState | null {
@@ -133,8 +135,10 @@ function readChoices(message: unknown): PlayerChoice[] {
 export interface MediaPlayer extends Omit<SettingToggle, 'on'> {
   /** Takes one `media_player` message's payload. */
   receive(message: unknown): void;
-  /** Takes a dashboard's `mediaControl`; false for any other message. */
-  control(message: { type?: string; action?: unknown; value?: unknown }): boolean;
+  /** Takes a dashboard's `mediaControl` or `mediaPanelOpen`; false for any other message. */
+  control(message: { type?: string; action?: unknown; value?: unknown; open?: unknown }): boolean;
+  /** Asks for the track's picture where it is to be shown now, the media keys having come on. */
+  ask(): void;
   /** Forgets the player, the session being out of reach; it names its player again once it is back. */
   disconnected(): void;
 }
@@ -146,17 +150,23 @@ export interface MediaPlayer extends Omit<SettingToggle, 'on'> {
  * @param io.readStored Reads a stored setting.
  * @param io.store Persists a pick.
  * @param io.changed Takes each change of the player, null for none.
+ * @param io.keysOn Whether the page holds the media keys, whose system controls show the picture.
  * @returns The player.
  */
 export function createMediaPlayer(io: StoredPicks & {
   send: (message: string) => void;
   changed: (player: PlayerState | null) => void;
+  keysOn: () => boolean;
 }): MediaPlayer {
   /** The player as the server told it, its picture with it whatever the setting. */
   let told: PlayerState | null = null;
   let players: PlayerChoice[] = [];
   /** Whether the track has a picture the server has yet to read. */
   let unread = false;
+  /** Whether a dashboard has its panel on screen. */
+  let panelOpen = false;
+  /** Whether anything here shows the picture. */
+  const shows = (): boolean => setting.on() && (panelOpen || io.keysOn());
   const setting = createSettingToggle(MEDIA_ARTWORK_SPEC, 'setMediaArtwork', io, () => {
     if (!told) return;
     show();
@@ -170,7 +180,7 @@ export function createMediaPlayer(io: StoredPicks & {
   }
   /** Has the server read the picture, where this page is to show it. */
   function ask(): void {
-    if (unread && setting.on()) io.send('media,artwork');
+    if (unread && shows()) io.send('media,artwork');
   }
   const take = (next: PlayerState | null, offered: PlayerChoice[]): void => {
     if (!next && !told && players.length === 0 && offered.length === 0) return;
@@ -183,11 +193,17 @@ export function createMediaPlayer(io: StoredPicks & {
     push: setting.push,
     resolve: setting.resolve,
     receive: (message) => {
-      take(readPlayer(message, told), readChoices(message));
+      take(readPlayer(message, shows() ? told : null), readChoices(message));
       unread = told !== null && isRecord(message) && message.artwork === null;
       ask();
     },
-    control: ({ type, action, value }) => {
+    ask,
+    control: ({ type, action, value, open }) => {
+      if (type === 'mediaPanelOpen') {
+        panelOpen = open === true;
+        ask();
+        return true;
+      }
       if (type !== 'mediaControl') return false;
       if (typeof action !== 'string' || !ACTIONS.includes(action)) {
         console.warn('Unknown media action:', action);

@@ -140,6 +140,7 @@ const keys = createMediaKeys({
     send: (message) => { sent.push(message); },
     readStored: () => null,
     store: (key, on) => { stored.push([key, on]); },
+    turned: () => { media.ask(); },
     released: () => { released++; },
 });
 
@@ -148,6 +149,7 @@ const media = createMediaPlayer({
     readStored: () => null,
     store: (key, on) => { stored.push([key, on]); },
     changed: keys.follow,
+    keysOn: keys.on,
 });
 
 /** Lets the promises a play settles run. */
@@ -259,6 +261,23 @@ player('playing', 'Four', { player: 'vlc', artwork: '../../secret' });
 check('an artwork that is no id is none', posted.at(-1)?.artwork === '', posted.at(-1)?.artwork);
 check('what a player lacks is told as lacking', posted.at(-1)?.shuffle === null && posted.at(-1)?.volume === null && posted.at(-1)?.repeat === null);
 
+keys.pick('setMediaKeys', false);
+sent.length = 0;
+player('playing', 'Five', { player: 'vlc', artwork: art });
+player('playing', 'Six', { player: 'vlc', artwork: null });
+check('with the media keys off and no panel open, no artwork is asked for, nor the last one kept',
+    sent.length === 0 && posted.at(-1)?.artwork === '', sent);
+check('a panel that opens is told of', media.control({ type: 'mediaPanelOpen', open: true }));
+check('and has it read', sent.join() === 'media,artwork', sent);
+player('playing', 'Six', { player: 'vlc', artwork: art });
+media.control({ type: 'mediaPanelOpen', open: true });
+check('once', sent.length === 1 && posted.at(-1)?.artwork === artwork, sent);
+media.control({ type: 'mediaPanelOpen', open: false });
+player('playing', 'Seven', { player: 'vlc', artwork: null });
+check('closed, it asks for no more', sent.length === 1, sent);
+keys.pick('setMediaKeys', true);
+check('the media keys do, as they come on', sent.length === 2 && sent[1] === 'media,artwork', sent);
+
 sent.length = 0;
 for (const [action, value] of [['play'], ['shuffle', true], ['repeat', 'track'], ['volume', 0.5], ['pick', ''], ['pick', 'a,b'], ['quit']] as const) {
     media.control({ type: 'mediaControl', action, value });
@@ -288,7 +307,7 @@ Object.defineProperty(session, 'metadata', {
 let gaveUp = 0;
 const inFirefox = createMediaKeys({ send: () => { /* not looked at */ }, readStored: () => null, store: () => { /* kept nowhere */ }, released: () => { gaveUp++; } });
 const firefoxMedia = createMediaPlayer({
-    send: () => { /* not looked at */ }, readStored: () => null, store: () => { /* kept nowhere */ }, changed: inFirefox.follow,
+    send: () => { /* not looked at */ }, readStored: () => null, store: () => { /* kept nowhere */ }, changed: inFirefox.follow, keysOn: inFirefox.on,
 });
 firefoxMedia.resolve({ media_artwork: { value: true, locked: false } });
 inFirefox.pick('setMediaKeys', true);

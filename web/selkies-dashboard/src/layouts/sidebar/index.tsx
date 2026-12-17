@@ -175,7 +175,7 @@ export default function SidebarLayout() {
       );
     }
     const Body = panel.Body;
-    return Body ? <Body place="section" /> : null;
+    return Body ? <Body place="section" active={shown} /> : null;
   };
 
   const actions = useActions();

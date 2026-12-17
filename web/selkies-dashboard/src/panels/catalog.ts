@@ -69,7 +69,8 @@ export interface PanelSpec {
   kind: "settings" | "stats" | "panel";
   shown: (ctx: PanelContext, place: PanelPlace) => boolean;
   cards?: PanelCard[];
-  Body?: React.ComponentType<{ place: PanelPlace }>;
+  /** `active` is whether the panel is on screen: a section stays mounted in a closed sidebar. */
+  Body?: React.ComponentType<{ place: PanelPlace; active: boolean }>;
   /**
    * A menu opens this dialog rather than drawing the body; a panel with the
    * dialog and no body is opened from its section's row as well.
