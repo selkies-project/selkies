@@ -10,16 +10,19 @@
 // Opus frames) and over WebRTC (the audio track on the reserved sendonly
 // transceiver) -- through the shared in-process sound-server control plane:
 // no `pactl` process is forked on either transport. Chromium's fake audio
-// device stands in for a microphone.
+// device stands in for a microphone. The dashboard's audio settings ask the
+// browser for a microphone to name the devices, and for none where the server
+// has it locked off.
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
-import { suiteOf } from '../lib/env.ts';
+import { sidebarSection } from '../lib/dashboard.ts';
+import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import {
     defaultSource, launchMic as launch, pcmfluxPlaybackSink, sinkIndex, statuses, toggle, unloadLeftoverVirtualMic, VIRTUAL_MIC, virtualMicSources, waitFor, waitStatus,
 } from '../lib/microphone.ts';
-import { waitWrVideo, waitWsVideo } from '../lib/stream.ts';
+import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 async function transportBlock(host: Host, res: Checks, mode: string): Promise<void> {
     unloadLeftoverVirtualMic();
@@ -68,12 +71,64 @@ async function transportBlock(host: Host, res: Checks, mode: string): Promise<vo
     unloadLeftoverVirtualMic();
 }
 
+/**
+ * Opening the audio settings asks the browser for a microphone, unless the
+ * server has it locked off; there a button asks when the user wants the
+ * speakers named. There the page has no microphone permission yet, and
+ * the user's yes to the prompt is a grant made as the button is clicked.
+ */
+async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promise<void> {
+    for (const [enabled, asks] of [['false|locked', 0], ['false', 1]] as const) {
+        if (asks && mode !== 'websockets') continue;
+        const { url } = await host.start({ label: `${mode}-settings-${asks}`, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: 'default', SELKIES_MICROPHONE_ENABLED: enabled } });
+        const [browser, page] = await launch(url, mode, asks === 1);
+        try {
+            await (mode === 'websockets' ? waitWsVideo(page) : waitWrVideo(page));
+            await within(page.evaluate(() => {
+                const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                navigator.mediaDevices.getUserMedia = (want) => {
+                    document.documentElement.dataset.asked = `${document.documentElement.dataset.asked ?? ''}x`;
+                    return ask(want);
+                };
+            }));
+            const shown = (await sidebarSection(page, 'Audio')) && (await page.locator('#audioOutputSelect').count()) > 0;
+            const askCount = async (): Promise<number> => (await page.locator('html').getAttribute('data-asked') ?? '').length;
+            // A request is waited for; its absence can only be watched for a while.
+            if (asks) await waitFor(async () => (await askCount()) >= asks, 10);
+            else await sleep(2000);
+            const asked = await askCount();
+            res.check(`microphone_enabled=${enabled}: the audio settings ask for a microphone ${asks ? 'once' : 'never, watched for 2 s'}`, shown && asked === asks, `shown=${shown} asked=${asked}`);
+            const speakers = (): Promise<number> => page.locator('#audioOutputSelect option').count();
+            const button = page.locator('#audioOutputsAsk');
+            if (asks) {
+                res.check(`microphone_enabled=${enabled}: no button is needed to name the speakers`, (await button.count()) === 0 && (await speakers()) > 1, `speakers=${await speakers()}`);
+                continue;
+            }
+            const offered = (await button.count()) > 0;
+            const before = await speakers();
+            if (offered) {
+                await page.context().grantPermissions(['microphone']);
+                await button.click();
+            }
+            await waitFor(async () => (await speakers()) > before, 10);
+            const askedThen = await askCount();
+            const after = await speakers();
+            res.check(`microphone_enabled=${enabled}: a button there asks once and names the speakers`, offered && askedThen === 1 && after > before && (await button.count()) === 0,
+                `offered=${offered} asked=${askedThen} speakers ${before} -> ${after}`);
+        } finally {
+            await browser.close();
+            await host.stop();
+        }
+    }
+}
+
 for (const mode of ['websockets', 'webrtc']) {
     test(mode, async () => {
         const res = new Checks(`microphone-${mode}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
             await transportBlock(host, res, mode);
+            await audioSettingsBlock(host, res, mode);
         } finally {
             await host.close();
         }

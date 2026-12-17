@@ -187,6 +187,9 @@ export function AudioDeviceSettings() {
         <Field htmlFor="audioOutputSelect" label={tl('sections.audio.outputLabel')}>
           <NativeSelect id="audioOutputSelect" value={s.selectedOutputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
             onValueChange={(id) => s.selectAudioDevice("output", id)} options={deviceOptions(s.audioOutputDevices, s.selectedOutputDeviceId)} />
+          {s.audioOutputsUnnamed && (
+            <ActionButton id="audioOutputsAsk" className="w-full" onClick={s.askForAudioOutputs}><Clip>{t('sections.audio.showOutputs')}</Clip></ActionButton>
+          )}
         </Field>
       ) : (!s.isLoadingAudioDevices && !s.audioDeviceError && (
         <p className="text-xs text-muted-foreground">{t('sections.audio.outputNotSupported')}</p>
