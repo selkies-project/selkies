@@ -2365,6 +2365,28 @@ async fn a_copy_in_one_message_ends_the_transfer_in_progress() {
     );
 }
 
+/// A copy in one message the clipboard cannot take leaves the transfer to land.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_copy_in_one_message_leaves_the_transfer_in_progress() {
+    let comp = FakeCompositor::new();
+    let h = wayland_handler(controller(), comp.clone(), true);
+    h.on_message(1, "cws,t1,3").await;
+    h.on_message(1, &format!("cwd,t1,{}", BASE64.encode(b"old")))
+        .await;
+    h.on_message(1, &format!("cb,{FLAVORS_MIME},{}", BASE64.encode(b"{}")))
+        .await;
+    h.on_message(1, "cwe,t1").await;
+    assert_eq!(
+        comp.offers
+            .lock()
+            .iter()
+            .map(|(e, _)| e.clone())
+            .collect::<Vec<_>>(),
+        vec![text_entries(&[("text/plain", b"old")])],
+        "the transfer lands"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_verbs_can_run_on_a_task_of_their_own() {
     let comp = FakeCompositor::new();
