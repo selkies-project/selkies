@@ -76,6 +76,7 @@ Object.defineProperty(globalThis, 'navigator', {
 
 const { createClipboardGestures } = await import(
     '../../web/selkies-web-core/lib/clipboard-sync.ts');
+const { WebRTCClient } = await import('../../web/selkies-web-core/lib/webrtc.ts');
 
 let failed = 0;
 
@@ -293,6 +294,25 @@ for (const permission of ['granted', 'prompt'] as const) {
     check(`... and its paste event sends nothing (${permission})`, sent.length === 0 && !pastePrevented,
           `sent=${JSON.stringify(sent)} prevented=${pastePrevented}`);
     unwire();
+}
+
+// A data channel that closes with a full buffer never drains, and a send must not wait on it for good.
+{
+    const heard = new Map<string, () => void>();
+    const channel = {
+        readyState: 'open' as RTCDataChannelState, bufferedAmount: 10, bufferedAmountLowThreshold: 0,
+        addEventListener: (type: string, fn: () => void) => { heard.set(type, fn); },
+        removeEventListener: (type: string) => { heard.delete(type); },
+    };
+    const client = { _sendQueue: Promise.resolve(), _send_channel: standIn<RTCDataChannel>(channel) };
+    let ended = false;
+    void WebRTCClient.prototype.waitForDataChannelDrain.call(standIn<InstanceType<typeof WebRTCClient>>(client), 1).then(() => { ended = true; });
+    await settle();
+    const waited = !ended;
+    channel.readyState = 'closed';
+    heard.get('close')?.();
+    await settle();
+    check('a wait for the data channel to drain ends with the channel', waited && ended, `waited=${waited} ended=${ended}`);
 }
 
 process.exit(failed ? 1 : 0);
