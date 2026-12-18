@@ -3077,22 +3077,23 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			skip('already the current clipboard', 'clipboardSkipUnchanged');
 			return;
 		}
+		const onSameChannel = webrtc.holdDataChannel();
 		try {
 			await sendClipboardChunked(dataBytes, mimeType, {
 				worker: clipboardWorker!,
 				send: (m: string): void => webrtc!.sendDataChannelMessage(m),
-				waitDrain: async (): Promise<true> => {
+				waitDrain: async (): Promise<boolean> => {
 					if (typeof webrtc!.waitForDataChannelDrain === 'function') {
 						await webrtc!.waitForDataChannelDrain(CLIPBOARD_BACKLOG_BYTES);
 					}
-					return true;
+					return onSameChannel();
 				},
 				chunkRawBytes: Math.min(CLIPBOARD_CHUNK_SIZE,
 					Math.max(1, Math.floor(dcMessageBudget() * 3 / 4))),
 				nextTid: (): number => ++__clipboardTransferCounter,
 			});
 			// A closed channel drops sends quietly, so a mid-transfer death throws nothing.
-			if (!webrtc.dataChannelOpen()) {
+			if (!onSameChannel()) {
 				skip('connection lost during send', 'clipboardSkipSendFailed');
 				return;
 			}
