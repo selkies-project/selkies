@@ -26,13 +26,13 @@
 //!
 //! The readable targets are one set in one precedence order on every rung, since a target
 //! offered on one path must be readable on all of them: a password manager's hint first
-//! (`SECRET_HINTS`, a copy marked `secret` reads as its text alone), then the markup
-//! (`text/html`), the pictures (`image/png` first), a file manager's `text/uri-list` resolved
-//! to the picture it names, and the plain text. A copy whose markup carries text is text, and
-//! its picture is left out; one whose markup is only an `img` tag is the picture
-//! ([`flavors::markup_has_text`]). Markup travels with the plain text beneath it as one
-//! envelope under [`flavors::FLAVORS_MIME`], so a paste into a rich editor takes the markup
-//! and one into a plain field the text the source wrote.
+//! (`SECRET_HINTS`, a copy marked `secret`, or offering the hint with no value, reads as its
+//! text alone), then the markup (`text/html`), the pictures (`image/png` first), a file
+//! manager's `text/uri-list` resolved to the picture it names, and the plain text. A copy
+//! whose markup carries text is text, and its picture is left out; one whose markup is only
+//! an `img` tag is the picture ([`flavors::markup_has_text`]). Markup travels with the plain
+//! text beneath it as one envelope under [`flavors::FLAVORS_MIME`], so a paste into a rich
+//! editor takes the markup and one into a plain field the text the source wrote.
 //!
 //! Writes offer every flavor a copy carried. A client's picture in another format is offered
 //! as PNG as well, first, since that is what most applications paste ([`png::png_beside`]);
@@ -96,8 +96,8 @@ pub use paste::PasteKeys;
 pub use x11::X11Monitor;
 
 /// The target a password manager offers beside a secret it copies, valued `secret`
-/// (KeePassXC, KDE), in KDE's spelling and the prefixed ones a toolkit that validates mime
-/// types can see.
+/// (KeePassXC, KDE) or served as nothing (a GTK 4 program, `secret_hint`), in KDE's spelling
+/// and the prefixed ones a toolkit that validates mime types can see.
 pub const SECRET_HINTS: [&str; 3] = [
     "x-kde-passwordManagerHint",
     "text/x-kde-passwordManagerHint",
