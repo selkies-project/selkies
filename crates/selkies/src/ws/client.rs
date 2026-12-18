@@ -73,9 +73,10 @@ const FLIGHT_HELD_TICK: Duration = Duration::from_millis(10);
 /// The longest a video frame may hold a narrowed path's socket in one piece: a quarter of the
 /// 80 ms of audio the player keeps at the most, since the audio queued behind a piece arrives
 /// in a burst after it, onto what the player holds, and a burst past its ceiling is dropped. A
-/// frame that would take longer at the rate a narrowed path delivers (`Client::narrowed_path`)
-/// goes out in `0x09` pieces to a page that joins them (`_frag,1`), each due once what was
-/// written before it, the audio between included, has crossed at their pace (`Pieces::pace`).
+/// frame that would take longer at the rate a narrowed path delivers (`Client::narrowed_path`),
+/// short of the path showing its queue drained (`Client::path_drained`), goes out in `0x09`
+/// pieces to a page that joins them (`_frag,1`), each due once what was written before it, the
+/// audio between included, has crossed at their pace (`Pieces::pace`).
 pub const PIECE_S: f64 = 0.02;
 /// The least piece worth its two bytes of header and its write.
 const PIECE_MIN_BYTES: usize = 1200;
@@ -834,6 +835,15 @@ impl Client {
         }
     }
 
+    /// Whether a path the gauge paces shows its queue drained (`Flight::queue_standing`): a
+    /// narrowed link that widened again, within a round trip of its widening. Its frames go
+    /// whole for the gauge and the steer to read what it carries, where pieces at the pace
+    /// they were cut for would only show that pace again.
+    fn path_drained(&self) -> bool {
+        let flight = self.flight.lock();
+        flight.paced() && !flight.queue_standing(now())
+    }
+
     /// What the pieces toward a narrowed path are paced from, in bytes a second: its reading
     /// (`narrowed_path`), or the newest rate the paced path delivered at where higher
     /// (`Flight::newest_paced_rate`), so pieces that crossed as fast as they went raise the
@@ -1204,6 +1214,9 @@ impl Pieces {
         if data.first() != Some(&OPCODE_VIDEO) {
             return None;
         }
+        if client.path_drained() {
+            return None;
+        }
         let narrow = client.narrowed_path(now())?;
         let probed = client.probed_path(now()).unwrap_or(narrow);
         let piece = ((narrow * PIECE_S) as usize).max(PIECE_MIN_BYTES);
@@ -1350,9 +1363,15 @@ pub async fn run_writer<S>(
             {
                 break;
             }
-            cut.rate = Pieces::pace(client.probed_path(now()), cut.data.len());
+            // A path that drained takes the rest at once.
+            cut.rate = if client.path_drained() {
+                f64::INFINITY
+            } else {
+                Pieces::pace(client.probed_path(now()), cut.data.len())
+            };
             cut.due = (now() + len as f64 / cut.rate).min(cut.deadline());
             if last {
+                client.flight.lock().piece_done(now());
                 debug!(target: "ws", "Pieces to {}: frame {:?} written in {:.2} s, at {:.0} kB/s last",
                     client.remote, cut.frame, now() - cut.began, cut.rate / 1000.0);
                 pieces = None;
@@ -1415,14 +1434,18 @@ pub async fn run_writer<S>(
         if pieces.is_none()
             && let Some(cut) = Pieces::cut(&client, &out)
         {
-            client.flight.lock().wrote(
-                cut.counted(),
-                now(),
-                true,
-                cut.frame,
-                key_frame(&cut.data),
-                false,
-            );
+            {
+                let mut flight = client.flight.lock();
+                flight.wrote(
+                    cut.counted(),
+                    now(),
+                    true,
+                    cut.frame,
+                    key_frame(&cut.data),
+                    false,
+                );
+                flight.pieces_begun();
+            }
             if let Some(done) = out.done {
                 let _ = done.send(Ok(()));
             }
@@ -2260,6 +2283,46 @@ mod tests {
         let pieces = cut(20_000).unwrap();
         assert_eq!(pieces.piece, 2_000);
         assert_eq!(pieces.rate, 300_000.0 * CongestionSteer::PROBE_STEP);
+        writer.abort();
+    }
+
+    /// A frame on a path the gauge paces goes whole once its queue drained, the newest two
+    /// frames the page named having reached it within `FLIGHT_STANDING_S` of the least any
+    /// took. Short of that, or on a path not paced, it goes in pieces as the steer narrowed it.
+    #[tokio::test]
+    async fn a_frame_goes_whole_once_a_paced_paths_queue_drained() {
+        let (client, _, _, writer) = logged_socket(17);
+        let at = now();
+        for _ in 0..5 {
+            client.flight.lock().pace_at(100_000.0, at);
+        }
+        client.set_frag();
+        let alone: Waiting = Arc::new(|| false);
+        let cut = || {
+            let out = Outgoing {
+                frame: video(1, 20_000),
+                done: None,
+                stale_at: None,
+                bulk: Some(alone.clone()),
+                path_ping: false,
+                reply: false,
+            };
+            Pieces::cut(&client, &out).is_some()
+        };
+        assert!(cut(), "none named: a queue is taken to stand");
+        client.flight.lock().named_at(now(), 0.03, 0.03);
+        client.flight.lock().named_at(now(), 0.3, 0.03);
+        assert!(cut(), "the newest named behind a queue");
+        client.flight.lock().named_at(now(), 0.03, 0.03);
+        assert!(
+            cut(),
+            "one named on time behind one that stood behind a queue"
+        );
+        client.flight.lock().named_at(now(), 0.03, 0.03);
+        assert!(!cut(), "the newest two on time");
+        client.set_steered(Some(1_000.0), now());
+        client.flight.lock().unpace_at(now());
+        assert!(cut(), "a path not paced, the steer under its ceiling");
         writer.abort();
     }
 

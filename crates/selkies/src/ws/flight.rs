@@ -142,6 +142,12 @@ pub const FLIGHT_UNANSWERED_S: f64 = 10.0;
 pub const FLIGHT_SETTLE_S: f64 = 3.0;
 pub const FLIGHT_SETTLE_FRAMES: usize = 3;
 pub const FLIGHT_SETTLE_GAP_S: f64 = 1.5;
+/// How far past the least any took a frame's last byte may take to reach the page before a
+/// queue is read standing on the path (`Flight::queue_standing`), the newest
+/// `FLIGHT_STANDING_FRAMES` named within `FLIGHT_STANDING_FOR_S` saying.
+pub const FLIGHT_STANDING_S: f64 = 0.05;
+pub const FLIGHT_STANDING_FRAMES: usize = 2;
+pub const FLIGHT_STANDING_FOR_S: f64 = 1.0;
 /// How long a path is paced on end before the least round trip of the stretch is the floor.
 pub const FLIGHT_PACED_MAX_S: f64 = 30.0;
 /// The most rates a paced path delivered at that its narrow rate is read off, and the oldest:
@@ -216,6 +222,9 @@ struct Sent {
     /// Whether it found no bulk frame in flight: its round trip is the path's and its own
     /// crossing, with no queue of the stream's in it.
     alone: bool,
+    /// When its last byte went onto the socket: `at`, or a frame's last piece (`piece_done`);
+    /// `None` while its pieces go (`pieces_begun`).
+    done: Option<f64>,
 }
 
 /// A frame's arrival: when it reached the page, on this clock, to the moment where the ack
@@ -296,6 +305,11 @@ pub struct Flight {
     /// The second less the first is where the lags' least stands with no hold in it.
     outs: FloorHistory,
     round: Option<f64>,
+    /// The newest frames the page named: when it had each, and how long after its last byte
+    /// went onto the socket that was (`queue_standing`).
+    took: VecDeque<(f64, f64)>,
+    /// The least any took.
+    least_took: Option<f64>,
     /// What the way back held the last few stamps: the least of it stands on that way
     /// whatever one piece is held more than the next.
     backs: VecDeque<f64>,
@@ -364,6 +378,7 @@ impl Flight {
             key,
             clocked,
             alone,
+            done: Some(now),
         });
     }
 
@@ -452,6 +467,12 @@ impl Flight {
             self.outs.observe(stamp - held - sent.at, now);
             let round = (now - sent.at - held).max(0.0);
             self.round = Some(self.round.map_or(round, |least| least.min(round)));
+            let took = (now - sent.done.unwrap_or(sent.at) - held).max(0.0);
+            if self.took.len() >= FLIGHT_STANDING_FRAMES {
+                self.took.pop_front();
+            }
+            self.took.push_back((now, took));
+            self.least_took = Some(self.least_took.map_or(took, |least| least.min(took)));
         }
         let arrived = (left - held).max(sent.at);
         let round_trip = arrived - sent.at;
@@ -840,6 +861,49 @@ impl Flight {
         Some(rates[(rates.len() - 1) / 2])
     }
 
+    /// The newest bulk frame, told whole, goes out in pieces (`Client`'s `Pieces`).
+    pub fn pieces_begun(&mut self) {
+        if let Some(sent) = self.out.back_mut() {
+            sent.done = None;
+        }
+    }
+
+    /// The last piece of the newest bulk frame went onto the socket at `now`.
+    pub fn piece_done(&mut self, now: f64) {
+        if let Some(sent) = self.out.back_mut() {
+            sent.done = Some(now);
+        }
+    }
+
+    /// Whether a queue stands on the path at `now`: one of the newest frames the page named
+    /// (`FLIGHT_STANDING_FRAMES`, within `FLIGHT_STANDING_FOR_S`) took more than
+    /// `FLIGHT_STANDING_S` past the least any took to reach it after its last byte went onto
+    /// the socket. The least is the path's own round trip, which the floor the gauge settles
+    /// on over a stretch of key frames is not, and a whole frame's crossing counts in it as a
+    /// queue would. One frame that found a narrow path's queue drained says nothing of the
+    /// next. Where no frame says, as on a path not yet read or one that holds every frame
+    /// past the window, a queue is taken to stand; and so it does where the oldest frame out,
+    /// written in full, had not reached the page by its last stamp that long past it: a path
+    /// that narrowed holds the frames written since, before any is named.
+    pub fn queue_standing(&self, now: f64) -> bool {
+        let Some(least) = self.least_took else {
+            return true;
+        };
+        let held = self
+            .mark(now)
+            .zip(self.out.front().and_then(|sent| sent.done))
+            .is_some_and(|(mark, done)| mark - done > least + FLIGHT_STANDING_S);
+        if held {
+            return true;
+        }
+        let mut recent = self
+            .took
+            .iter()
+            .filter(|(at, _)| now - at <= FLIGHT_STANDING_FOR_S)
+            .peekable();
+        recent.peek().is_none() || recent.any(|(_, took)| *took > least + FLIGHT_STANDING_S)
+    }
+
     /// The newest rate a paced path delivered at, as of `now` (`narrow_rate`'s window): a path
     /// that widens shows it here first, the median lagging by half the window.
     pub fn newest_paced_rate(&self, now: f64) -> Option<f64> {
@@ -861,6 +925,23 @@ impl Flight {
     pub fn pace_at(&mut self, rate: f64, now: f64) {
         self.paced = true;
         self.note_paced_rate(rate, now);
+    }
+
+    /// The path no longer paced, as of `now`.
+    #[cfg(test)]
+    pub fn unpace_at(&mut self, now: f64) {
+        self.unpace(now);
+    }
+
+    /// The page named a frame at `now` that took `took` seconds to reach it after its last
+    /// byte went onto the socket, the least any took being `least`.
+    #[cfg(test)]
+    pub fn named_at(&mut self, now: f64, took: f64, least: f64) {
+        if self.took.len() >= FLIGHT_STANDING_FRAMES {
+            self.took.pop_front();
+        }
+        self.took.push_back((now, took));
+        self.least_took = Some(least);
     }
 
     /// The most the path delivered a second over the rate window before `now`, in bytes,
@@ -2375,6 +2456,105 @@ mod tests {
             }
             let floor = flight.floor().unwrap();
             assert!((0.3..0.4).contains(&floor), "cut {cut}: floor {floor}");
+        }
+    }
+
+    /// A path that takes the stream as it comes shows no queue standing (frames reach the page
+    /// a round trip after their last byte); one the stream overfills shows one. Before any
+    /// frame says, a queue is taken to stand.
+    #[test]
+    fn a_queue_stands_where_frames_reach_the_page_late_and_not_where_they_come_on_time() {
+        assert!(Flight::default().queue_standing(10.0), "nothing read yet");
+        for (rate, len, every, standing) in [
+            (2_500_000.0, 10_000, 1.0 / 30.0, false),
+            (57_500.0, 17_000, 0.2, true),
+        ] {
+            let mut flight = Flight::default();
+            let mut path = Path::new(rate, 0.03);
+            let (mut now, mut due) = (10.0, 10.0);
+            while now < 14.0 {
+                path.deliver(&mut flight, now);
+                if now >= due {
+                    due += every;
+                    path.write(&mut flight, len, now, true);
+                }
+                now += 0.001;
+            }
+            assert_eq!(flight.queue_standing(now), standing, "{rate} B/s");
+        }
+    }
+
+    /// A path that narrows holds the frames written since: the oldest out, past the least any
+    /// took by the page's last stamp, stands as a queue before any of them is named.
+    #[test]
+    fn frames_a_narrowed_path_holds_stand_as_a_queue_before_one_is_named() {
+        let mut flight = Flight::default();
+        let mut path = Path::new(2_500_000.0, 0.03);
+        let (mut now, mut due) = (10.0, 10.0);
+        let mut narrowed = None;
+        let mut stood = None;
+        while now < 13.0 {
+            path.deliver(&mut flight, now);
+            if now >= due {
+                due += 1.0 / 30.0;
+                path.write(&mut flight, 10_000, now, true);
+            }
+            if now >= 12.0 && narrowed.is_none() {
+                assert!(!flight.queue_standing(now), "no queue on the wide path");
+                path.rate = 57_500.0;
+                narrowed = Some(now);
+            }
+            if narrowed.is_some() && stood.is_none() && flight.queue_standing(now) {
+                stood = Some(now);
+            }
+            now += 0.001;
+        }
+        let after = stood.unwrap() - narrowed.unwrap();
+        assert!(after < 0.2, "stood {after:.3} s after the path narrowed");
+    }
+
+    /// A frame told whole as its pieces begin reads its way to the page from its last piece
+    /// (`piece_done`): pieces that went out over most of a second, on a path that took each
+    /// at once, stand no queue behind frames written whole.
+    #[test]
+    fn a_frame_in_pieces_reads_its_queue_from_its_last_piece() {
+        for done in [false, true] {
+            let mut flight = Flight::default();
+            let mut path = Path::new(2_500_000.0, 0.03);
+            let (mut now, mut due) = (10.0, 10.0);
+            while now < 12.0 {
+                path.deliver(&mut flight, now);
+                if now >= due {
+                    due += 1.0 / 30.0;
+                    path.write(&mut flight, 10_000, now, true);
+                }
+                now += 0.001;
+            }
+            while now < 16.0 {
+                path.deliver(&mut flight, now);
+                if now >= due {
+                    due += 1.0;
+                    let piece = 1_000;
+                    let frame = path.write_cut(&mut flight, 10 * (piece + 2), now);
+                    if done {
+                        flight.pieces_begun();
+                    }
+                    let start = now;
+                    for k in 0..10 {
+                        let at = start + 0.1 * f64::from(k);
+                        while now < at {
+                            path.deliver(&mut flight, now);
+                            now += 0.001;
+                        }
+                        path.write_piece(piece + 2, now, (k == 9).then_some(frame));
+                    }
+                    if done {
+                        flight.piece_done(now);
+                    }
+                }
+                now += 0.001;
+            }
+            assert_eq!(flight.queue_standing(now), !done, "told when done: {done}");
         }
     }
 
