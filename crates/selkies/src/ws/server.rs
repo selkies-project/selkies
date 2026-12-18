@@ -1018,25 +1018,27 @@ impl WsService {
 
     // ---- decode pace and live verbs ----------------------------------------------------------
 
-    /// Hold a display's capture to `pace`, the rate its client's decoder keeps up with, or lift
+    /// Hold a display's stream to `pace`, the rate its client's decoder keeps up with, or lift
     /// the hold (`None`), live where the capture runs. A new connection taking the entry over
-    /// starts without it, and the rate the client chose stays stored.
+    /// starts without it, and the rate the client chose stays stored and stays the display's
+    /// own refresh (`CaptureSettings::display_fps`): the stream is thinned, and the applications
+    /// on the display keep drawing at the chosen rate rather than slowing to the client's.
     pub(crate) fn apply_decode_pace(&self, display_id: &str, pace: Option<f64>) {
-        let (before, after) = {
+        let (before, after, chosen) = {
             let mut st = self.st.lock();
             let Some(d) = st.displays.get_mut(display_id) else {
                 return;
             };
             let before = d.capture_fps();
             d.decode_pace = pace;
-            (before, d.capture_fps())
+            (before, d.capture_fps(), d.framerate)
         };
         if after == before {
             return;
         }
         match pace {
             Some(p) => {
-                info!(target: "ws", "Display '{display_id}': its client's decoder keeps up with {} fps; capturing at that.", fps_label(p))
+                info!(target: "ws", "Display '{display_id}': its client's decoder keeps up with {} fps; streaming that while the display keeps {} fps.", fps_label(p), fps_label(chosen))
             }
             None => {
                 info!(target: "ws", "Display '{display_id}': capturing at the chosen {} fps again.", fps_label(after))
@@ -1142,9 +1144,15 @@ impl WsService {
             }
         };
         if let Some(capture) = self.capture_of(display_id) {
-            match capture.update_framerate(live) {
+            match capture
+                .update_framerate(live)
+                .and_then(|()| capture.update_display_rate(sanitized))
+            {
                 Ok(()) => {
-                    self.track_capture(display_id, |cs| cs.target_fps = live);
+                    self.track_capture(display_id, |cs| {
+                        cs.target_fps = live;
+                        cs.display_fps = sanitized;
+                    });
                     info!(target: "ws", "Applied framerate live via '_arg_fps': {} fps for '{display_id}'", fps_label(sanitized));
                 }
                 Err(e) => {
@@ -2700,6 +2708,7 @@ impl WsService {
                 .ok_or_else(|| "no display".to_string())
                 .and_then(|fresh| {
                     capture.update_framerate(fps)?;
+                    capture.update_display_rate(fresh.display_fps)?;
                     capture.update_video_bitrate(rate)?;
                     capture.update_tunables(&fresh)?;
                     Ok(fresh)
@@ -2861,6 +2870,7 @@ impl WsService {
             is_wayland: Self::is_wayland(),
             scale: d.scale,
             framerate: d.capture_fps(),
+            display_fps: d.framerate,
             encoder: d.encoder.clone(),
             use_cpu: d.use_cpu,
             cbr: d.rate_control_mode == "cbr",
@@ -4825,6 +4835,7 @@ impl WsService {
         } else {
             capture
                 .update_framerate(fresh.target_fps)
+                .and_then(|()| capture.update_display_rate(fresh.display_fps))
                 .and_then(|()| capture.update_video_bitrate(fresh.video_bitrate_kbps))
                 .and_then(|()| capture.update_tunables(&fresh))
         };

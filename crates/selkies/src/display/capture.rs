@@ -144,7 +144,12 @@ pub struct DisplayCapture {
     pub display_id: String,
     pub is_wayland: bool,
     pub scale: f64,
+    /// The rate frames are captured and encoded at.
     pub framerate: f64,
+    /// The display's own refresh where it is faster than `framerate`, 0 otherwise: a client
+    /// that decodes fewer frames than the display shows thins its stream without slowing the
+    /// applications on the display (`CaptureSettings::display_fps`).
+    pub display_fps: f64,
     pub encoder: String,
     /// The caller's resolved choice (`settings::effective_use_cpu`).
     pub use_cpu: bool,
@@ -190,6 +195,7 @@ pub struct DisplayCapture {
 /// under Turbo whatever the page asked (`Settings::cbr_streams`).
 pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p: &DisplayCapture) {
     cs.target_fps = p.framerate;
+    cs.display_fps = p.display_fps;
     cs.capture_cursor = p.capture_cursor;
     cs.debug_logging = server.debug().on;
 
@@ -391,6 +397,7 @@ mod tests {
             is_wayland: true,
             scale: 1.5,
             framerate: 72.0,
+            display_fps: 0.0,
             encoder: "vp9enc".into(),
             use_cpu: false,
             cbr: true,
@@ -455,6 +462,7 @@ mod tests {
             is_wayland: false,
             scale: 1.0,
             framerate: 60.0,
+            display_fps: 0.0,
             encoder: "h264enc".into(),
             use_cpu: true,
             cbr: false,

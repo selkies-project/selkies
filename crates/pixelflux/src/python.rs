@@ -114,6 +114,12 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
         capture_x: settings.getattr("capture_x")?.extract()?,
         capture_y: settings.getattr("capture_y")?.extract()?,
         target_fps: sanitize_fps(settings.getattr("target_fps")?.extract()?),
+        display_fps: settings
+            .getattr("display_fps")
+            .ok()
+            .and_then(|v| v.extract::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.0, sanitize_fps),
         jpeg_quality: settings
             .getattr("jpeg_quality")?
             .extract::<i32>()?
@@ -988,6 +994,9 @@ struct PyCaptureSettings {
     capture_y: i32,
     #[pyo3(get, set)]
     target_fps: f64,
+    /// The display's own refresh where it is faster than the stream, 0 for the stream's rate.
+    #[pyo3(get, set)]
+    display_fps: f64,
     #[pyo3(get, set)]
     jpeg_quality: i32,
     #[pyo3(get, set)]
@@ -1109,6 +1118,7 @@ impl PyCaptureSettings {
             capture_x: 0,
             capture_y: 0,
             target_fps: 60.0,
+            display_fps: 0.0,
             jpeg_quality: 85,
             paint_over_jpeg_quality: 95,
             use_paint_over_quality: false,
@@ -1336,6 +1346,13 @@ impl PyScreenCapture {
     fn update_framerate(&self, py: Python<'_>, fps: f64) -> PyResult<()> {
         let c = self.0.clone();
         py.detach(move || c.update_framerate(fps))
+            .map_err(PyErr::from)
+    }
+
+    /// Set the display's own refresh live, 0 for the stream's rate.
+    fn update_display_rate(&self, py: Python<'_>, fps: f64) -> PyResult<()> {
+        let c = self.0.clone();
+        py.detach(move || c.update_display_rate(fps))
             .map_err(PyErr::from)
     }
 

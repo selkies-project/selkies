@@ -102,6 +102,9 @@ pub struct Controls {
     pub bitrate_kbps: AtomicI32,
     pub vbv_mult_milli: AtomicI32,
     pub fps_bits: AtomicU64,
+    /// The display's own refresh as `f64` bits (`CaptureSettings::display_fps`), 0 for the
+    /// capture's rate: what the fake vblank runs at where it is faster ([`VblankRate`]).
+    pub display_bits: AtomicU64,
     pub link_kbps: AtomicI32,
     pub tunables_dirty: AtomicBool,
     pub tunables: Mutex<Option<crate::LiveTunables>>,
@@ -138,6 +141,7 @@ impl Controls {
             bitrate_kbps: AtomicI32::new(s.video_bitrate_kbps),
             vbv_mult_milli: AtomicI32::new((s.video_vbv_multiplier * 1000.0).round() as i32),
             fps_bits: AtomicU64::new(s.target_fps.max(1.0).to_bits()),
+            display_bits: AtomicU64::new(s.display_fps.max(0.0).to_bits()),
             link_kbps: AtomicI32::new(s.video_link_kbps),
             tunables_dirty: AtomicBool::new(false),
             tunables: Mutex::new(None),
@@ -1290,7 +1294,8 @@ fn encode_loop<F>(
 }
 
 /// The rate the X server's fake vblank runs at while this process captures it: the fastest live
-/// capture's frame rate, published on the root window as `_FAKE_SCREEN_MILLIHZ` (CARDINAL,
+/// capture's display refresh (`CaptureSettings::display_rate`), its frame rate unless a stream
+/// thinner than its display names the display's own, published on the root window as `_FAKE_SCREEN_MILLIHZ` (CARDINAL,
 /// millihertz, 1000 to 1000000) and, rounded to whole frames for servers that read only that,
 /// `_FAKE_SCREEN_FPS` (1 to 1000), both deleted when the last capture ends. The Selkies Xvfb paces
 /// the clients that wait on Present by it, keeping the rate it started at as a floor unless the
@@ -1316,7 +1321,9 @@ impl VblankRate {
             .captures
             .iter()
             .map(|c| {
-                (f64::from_bits(c.fps_bits.load(Ordering::Relaxed)) * 1000.0)
+                let fps = f64::from_bits(c.fps_bits.load(Ordering::Relaxed));
+                let display = f64::from_bits(c.display_bits.load(Ordering::Relaxed));
+                (fps.max(display) * 1000.0)
                     .round()
                     .clamp(1000.0, 1_000_000.0) as u32
             })

@@ -219,6 +219,10 @@ impl DisplayCapture {
         self.capture.update_framerate(fps)
     }
 
+    pub fn update_display_rate(&self, fps: f64) -> Result<(), Error> {
+        self.capture.update_display_rate(fps)
+    }
+
     pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
         self.capture.update_vbv_multiplier(multiplier)
     }

@@ -492,7 +492,13 @@ pub struct CaptureSettings {
     pub scale: f64,
     pub capture_x: i32,
     pub capture_y: i32,
+    /// The rate frames are captured and encoded at.
     pub target_fps: f64,
+    /// The display's own refresh where it is faster than the stream (`target_fps`), 0 for the
+    /// stream's own rate ([`Self::display_rate`]): a consumer that decodes fewer frames than the
+    /// display shows thins the stream, and the applications on the display keep drawing at its
+    /// refresh rather than slowing to the stream's.
+    pub display_fps: f64,
     pub jpeg_quality: i32,
     pub paint_over_jpeg_quality: i32,
     pub use_paint_over_quality: bool,
@@ -655,6 +661,7 @@ impl Default for CaptureSettings {
             capture_x: 0,
             capture_y: 0,
             target_fps: 60.0,
+            display_fps: 0.0,
             jpeg_quality: 75,
             paint_over_jpeg_quality: 95,
             use_paint_over_quality: true,
@@ -698,6 +705,18 @@ impl Default for CaptureSettings {
 const TRIGGER_FPS: f64 = 60.0;
 
 impl CaptureSettings {
+    /// The display's refresh: the rate a Wayland output's mode advertises and its clients'
+    /// frame callbacks keep, and the X server's fake vblank. `display_fps` where it is faster
+    /// than the stream, else the stream's own rate.
+    pub fn display_rate(&self) -> f64 {
+        self.target_fps.max(self.display_fps)
+    }
+
+    /// Whether this capture is told to send fewer frames than its display draws.
+    pub fn thins_stream(&self) -> bool {
+        self.display_fps > self.target_fps
+    }
+
     /// Whether this capture goes through the Wayland backend: an explicit `use_wayland` wins
     /// (selkies forwards --wayland / SELKIES_WAYLAND there); left unset, capture goes through
     /// Wayland exactly when the session exposes a `WAYLAND_DISPLAY`.
@@ -725,6 +744,30 @@ impl CaptureSettings {
         let frames = self.paint_over_trigger_frames.max(1);
         let scaled = (f64::from(frames) * self.target_fps / TRIGGER_FPS).ceil();
         (scaled as u32).clamp(1, frames)
+    }
+}
+
+#[cfg(test)]
+mod display_rate_tests {
+    use super::*;
+
+    /// The display runs at its own rate only where it is faster than the stream; a display rate
+    /// that is unset, equal, or slower leaves the stream's rate as the display's and thins
+    /// nothing.
+    #[test]
+    fn a_display_is_faster_than_its_stream_or_runs_at_its_rate() {
+        let at = |target_fps, display_fps| CaptureSettings {
+            target_fps,
+            display_fps,
+            ..CaptureSettings::default()
+        };
+        let thinned = at(20.0, 60.0);
+        assert_eq!(thinned.display_rate(), 60.0);
+        assert!(thinned.thins_stream());
+        for settings in [at(60.0, 0.0), at(60.0, 60.0), at(60.0, 30.0)] {
+            assert_eq!(settings.display_rate(), 60.0);
+            assert!(!settings.thins_stream());
+        }
     }
 }
 
@@ -1006,6 +1049,12 @@ pub enum ThreadCommand {
         display_id: u32,
         frame_id: u16,
         held: bool,
+    },
+    /// The display refresh of one display's capture (`CaptureSettings::display_fps`), 0 for
+    /// the stream's own rate.
+    UpdateDisplayRate {
+        display_id: u32,
+        fps: f64,
     },
     /// Live rate-control change for one display's capture (parity with the X11 `rate_dirty`
     /// path). Each field is `None` when that dimension is unchanged.
@@ -1556,9 +1605,11 @@ fn frame_period(fps: f64) -> Duration {
     Duration::from_secs_f64(1.0 / fps)
 }
 
-/// The frame period a capture renders at.
+/// The period of a capture's display: the windows its frames are paced in and the boundaries
+/// its clients' frame callbacks go out on. A stream thinner than its display renders on some of
+/// them alone (`WlCapture::stream_hold`).
 fn capture_period(cap: &wayland::frontend::WlCapture) -> Duration {
-    frame_period(cap.settings.target_fps)
+    frame_period(cap.settings.display_rate())
 }
 const MAX_SCALE: f64 = 8.0;
 /// Wheel v120 units per unit of injected scroll value: selkies sends 10 per notch, and one
@@ -3568,7 +3619,7 @@ fn start_capture_on_display(
         // Never panic the compositor thread: an output momentarily without a current
         // mode falls back to the requested geometry so the reconfigure below is a
         // no-op for size/refresh instead of unwrap-panicking.
-        let target_refresh = (settings.target_fps * 1000.0).round() as i32;
+        let target_refresh = (settings.display_rate() * 1000.0).round() as i32;
         let (current_w, current_h, current_refresh) = match node.output.current_mode() {
             Some(m) => (m.size.w, m.size.h, m.refresh),
             None => (settings.width, settings.height, target_refresh),
@@ -3623,7 +3674,8 @@ fn start_capture_on_display(
                 settings.width = current_w;
                 settings.height = current_h;
                 settings.scale = current_scale;
-                settings.target_fps = f64::from(current_refresh) / 1000.0;
+                settings.display_fps = f64::from(current_refresh) / 1000.0;
+                settings.target_fps = settings.target_fps.min(settings.display_fps);
             } else {
                 println!(
                     "[Wayland] Configuring Output {} ({}): {}x{} @ {:.2} FPS (Scale {:.2})",
@@ -3631,7 +3683,7 @@ fn start_capture_on_display(
                     node.output.name(),
                     settings.width,
                     settings.height,
-                    settings.target_fps,
+                    settings.display_rate(),
                     settings.scale
                 );
                 let new_mode = OutputMode {
@@ -4900,7 +4952,7 @@ fn serve_changes(state: &mut AppState) {
         .filter_map(|n| {
             let cap = n.capture.as_mut()?;
             let period = capture_period(cap);
-            if !cap.change_pending {
+            if !cap.change_pending || cap.stream_hold(now).is_some() {
                 return None;
             }
             if let Some(go) = cap.follows_source(TickTrigger::Damage, period, now) {
@@ -4952,12 +5004,15 @@ fn answer_frame_callbacks(state: &mut AppState) {
         }
         // A client whose last commit is not rendered yet is answered once it is: asked to draw
         // again meanwhile, it would draw frames a busy capture never shows. The others keep
-        // the boundary as their vblank.
+        // the boundary as their vblank, and so does every client of a stream thinner than its
+        // display, which is not to slow the applications to the stream's rate.
         let output = node.output.clone();
         let mut owed = Vec::new();
+        let owes = !cap.settings.thins_stream();
         if drives_screen(&state.output_nodes, node) {
             for window in state.space.elements_for_output(&output) {
                 if let Some(surface) = window.wl_surface()
+                    && owes
                     && cap.pending_commits.contains(&surface.id())
                 {
                     owed.push(surface.id());
@@ -4968,7 +5023,7 @@ fn answer_frame_callbacks(state: &mut AppState) {
                 });
             }
             for layer in layer_map_for_output(&output).layers() {
-                if cap.pending_commits.contains(&layer.wl_surface().id()) {
+                if owes && cap.pending_commits.contains(&layer.wl_surface().id()) {
                     owed.push(layer.wl_surface().id());
                     continue;
                 }
@@ -5011,7 +5066,7 @@ fn drives_screen(
     let fps = |n: &wayland::frontend::OutputNode| {
         n.capture
             .as_ref()
-            .map(|c| c.settings.target_fps)
+            .map(|c| c.settings.display_rate())
             .unwrap_or(0.0)
     };
     let own_fps = fps(node);
@@ -5061,7 +5116,7 @@ fn render_node_tick(
             Some(go) => go,
             None => cap.pace.due(trigger, period, now),
         };
-        if !due {
+        if !due || cap.stream_hold(now).is_some() {
             return false;
         }
     }
@@ -6171,7 +6226,7 @@ fn render_node_tick(
         send_cursor_frame(state, &output, time);
         let refresh = match node.capture.as_ref() {
             Some(c) => Refresh::Fixed(Duration::from_secs_f64(
-                1.0 / c.settings.target_fps.max(1.0),
+                1.0 / c.settings.display_rate().max(1.0),
             )),
             None => Refresh::Unknown,
         };
@@ -6194,6 +6249,12 @@ fn render_node_tick(
             &damage_rects,
         );
     }
+    let carries = !damage_rects.is_empty()
+        || want_idr_for_host
+        || node
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.settings.video_streaming_mode);
     if render_success
         && !hold_frame
         && let Some(cap) = node.capture.as_mut()
@@ -6201,6 +6262,9 @@ fn render_node_tick(
         if let Some(pool) = cap.encode_pool.as_ref() {
             if let Some((id, buf)) = pool_slot.take() {
                 cap.published += 1;
+                if carries {
+                    cap.pace.carried(tick_at);
+                }
                 if let Some(hold) = shm_hold.as_ref() {
                     cap.scanout_inflight.push((cap.published, hold.clone()));
                 }
@@ -6228,6 +6292,9 @@ fn render_node_tick(
                 pool.cancel(id, dmabuf);
             } else {
                 cap.published += 1;
+                if carries {
+                    cap.pace.carried(tick_at);
+                }
                 if host_enc_retained {
                     cap.host_retained_use = cap.published;
                 }
@@ -7591,7 +7658,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
     fn note_pointer_motion(state: &mut AppState) {
         let now = Instant::now();
         if let Some(prev) = state.pointer_motion_at {
-            let cap = frame_period(state.settings.target_fps) * 4;
+            let cap = frame_period(state.settings.display_rate()) * 4;
             let dt = now.saturating_duration_since(prev).min(cap);
             state.input_interval = Some(match state.input_interval {
                 None => dt,
@@ -8672,6 +8739,16 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     }
                 }
             }
+            ThreadCommand::UpdateDisplayRate { display_id, fps } => {
+                if let Some(idx) = state.node_idx_for_id(display_id)
+                    && let Some(cap) = state.output_nodes[idx].capture.as_mut()
+                {
+                    cap.settings.display_fps = fps;
+                    if display_id == 0 {
+                        state.settings.display_fps = fps;
+                    }
+                }
+            }
             ThreadCommand::UpdateRate {
                 display_id,
                 bitrate_kbps,
@@ -9055,7 +9132,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 .filter_map(|n| n.capture.as_ref())
                 .map(|cap| cap.next_wake(capture_period(cap), now))
                 .min()
-                .unwrap_or(loop_start_time + frame_period(state.settings.target_fps));
+                .unwrap_or(loop_start_time + frame_period(state.settings.display_rate()));
             let next_due = match wayland::wm::next_wake(state) {
                 Some(at) => next_due.min(at),
                 None => next_due,
@@ -9701,6 +9778,13 @@ impl Compositor {
         })
         .map_err(|e| Error::Compositor(format!("Failed to update rate: {e}")))?;
         Ok(())
+    }
+
+    /// Apply a live display refresh (`CaptureSettings::display_fps`, 0 for the stream's own rate)
+    /// to the given display's running capture.
+    pub fn update_display_rate(&self, fps: f64, display_id: u32) -> Result<(), Error> {
+        self.send(ThreadCommand::UpdateDisplayRate { display_id, fps })
+            .map_err(|e| Error::Compositor(format!("Failed to update display rate: {e}")))
     }
 
     /// Set the seat's BASE xkb layout from RMLVO names at runtime (empty strings select the
@@ -10701,6 +10785,38 @@ impl ScreenCapture {
                 }
             }
             2 => wayland_update_rate(did, None, None, Some(fps)),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Set the display's own refresh (`CaptureSettings::display_fps`) live, 0 for the stream's
+    /// rate: the X server's fake vblank on X11, the frame callbacks' period on Wayland. A
+    /// consumer lowering only the stream (`update_framerate`) leaves it where it was.
+    pub fn update_display_rate(&self, fps: f64) -> Result<(), Error> {
+        let fps = if fps.is_finite() && fps > 0.0 {
+            fps.min(MAX_FPS)
+        } else {
+            0.0
+        };
+        let (backend, controls, did) = {
+            let st = self.inner.lock().unwrap();
+            (st.backend, st.x11_controls(), st.wl_display)
+        };
+        match backend {
+            0 | 1 => {
+                if let Some(c) = &controls {
+                    c.display_bits.store(fps.to_bits(), Ordering::Relaxed);
+                    crate::x11::follow_frame_rate();
+                }
+            }
+            2 => {
+                if let Some(slot) = WAYLAND_BACKEND.get()
+                    && let Some(be) = slot.lock().unwrap().as_ref()
+                {
+                    let _ = be.update_display_rate(fps, did);
+                }
+            }
             _ => {}
         }
         Ok(())

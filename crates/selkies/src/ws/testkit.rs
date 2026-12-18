@@ -219,6 +219,11 @@ impl CaptureHandle for FakeCapture {
         Ok(())
     }
 
+    fn update_display_rate(&self, fps: f64) -> Result<(), String> {
+        self.note(format!("display rate {fps}"));
+        Ok(())
+    }
+
     fn update_tunables(&self, _settings: &CaptureSettings) -> Result<(), String> {
         self.note("tunables".into());
         Ok(())

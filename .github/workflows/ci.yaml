@@ -249,6 +249,8 @@ jobs:
         run: cargo test --locked -p pixelflux --test wayland_seam -- --include-ignored
       - name: A malformed client request ends that client, not the compositor
         run: cargo test --locked -p pixelflux --test wayland_shm_pool -- --include-ignored
+      - name: A display keeps its refresh under a thinner stream, on X11 and the compositor
+        run: cargo test --locked -p pixelflux --test display_rate -- --include-ignored
       - name: Test the non-GPL pixelflux configuration
         run: cargo test --locked -p pixelflux --lib --no-default-features --features openh264
 

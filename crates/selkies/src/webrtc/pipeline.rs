@@ -107,8 +107,10 @@ pub trait MediaPipeline: Send + Sync {
     /// Store a size and region for the next start.
     fn set_geometry(&self, w: i32, h: i32, region: Option<(i32, i32)>);
     fn framerate(&self) -> f64;
-    /// Run the capture at `fps` under the configured rate, or back at the configured rate
-    /// (None), leaving the configured rate itself, which the display's modes follow, as it is.
+    /// Run the stream at `fps` under the configured rate, or back at the configured rate
+    /// (None), leaving the configured rate itself as it is: the display's modes and its own
+    /// refresh (`CaptureSettings::display_fps`) follow it, so the applications on the display
+    /// keep drawing at it while the stream is thinned.
     fn shed_framerate(&self, fps: Option<f64>);
     /// The rate the encoder is held to, in kbps: a CBR target, or a capped CRF peak.
     fn video_bitrate(&self) -> f64;
@@ -303,6 +305,7 @@ impl PixelPipeline {
             is_wayland: s.wayland().on,
             scale: c.scale,
             framerate: c.framerate,
+            display_fps: c.framerate,
             encoder: c.encoder.clone(),
             use_cpu: c.use_cpu,
             cbr: c.rc_mode == "cbr",
@@ -842,7 +845,11 @@ impl MediaPipeline for Handle {
                     changed
                 });
                 if changed && p.live.lock().capturing {
-                    if let Err(e) = p.capture.update_framerate(as_f64) {
+                    if let Err(e) = p
+                        .capture
+                        .update_framerate(as_f64)
+                        .and_then(|()| p.capture.update_display_rate(as_f64))
+                    {
                         info!(target: "webrtc", "Error updating framerate: {e}");
                     } else {
                         info!(target: "webrtc", "Updated framerate to {} fps", fps_label(as_f64));
