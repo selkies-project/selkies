@@ -15,12 +15,12 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::candidate::{Candidate, CandidateType, TcpType, candidate_priority};
 use super::config::{IceConfig, IceMuxes, IceServer, IceTopology, open_muxes};
-use super::connection::{ConnectionEvent, IceConnection, IceParameters};
+use super::connection::{ConnectionEvent, IceConnection, IceParameters, MAX_AUTHENTICATED};
 use super::gather::{bind_udp, host_addresses};
 use super::lite::LiteTimings;
 use super::mux::{TcpMux, UdpMux, inbound_channel};
 use super::stun::{self, Class, Role};
-use super::{IceState, Inbound, Protocol};
+use super::{IceState, Inbound, Packet, Protocol};
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -499,6 +499,147 @@ async fn authenticated_sources_are_bounded_and_keep_the_selected_path() {
         server.conn.authenticated_sources(newest).1,
         "the newest source is held"
     );
+}
+
+/// Distinct source addresses a flood sends signed checks from: many times what a connection
+/// holds as authenticated.
+const FLOOD: usize = 8 * MAX_AUTHENTICATED;
+
+/// The `i`th source address of a flood, on a loopback address nothing listens on.
+fn flood_source(i: usize) -> SocketAddr {
+    let [high, low] = u16::try_from(i).unwrap().to_be_bytes();
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 77, high, low)), 9)
+}
+
+/// Signed checks handed straight to `conn` as if from `sources`, on its point at `local`;
+/// `to` is the credentials of the connection checked and `from` those of the peer checking.
+fn flood(
+    conn: &mut IceConnection,
+    local: SocketAddr,
+    to: &IceParameters,
+    from: &IceParameters,
+    sources: std::ops::Range<usize>,
+    nominate: bool,
+) {
+    for i in sources {
+        let request = stun::binding_request(
+            &to.username_fragment,
+            &from.username_fragment,
+            candidate_priority(1, CandidateType::Prflx, 65535),
+            Role::Controlling(12345),
+            nominate,
+            &to.password,
+        )
+        .unwrap();
+        conn.handle_inbound(Inbound::Packet(Packet {
+            now: Instant::now(),
+            local,
+            peer: flood_source(i),
+            protocol: Protocol::Udp,
+            data: BytesMut::from(&request.raw[..]),
+        }));
+    }
+}
+
+fn selected_remote(h: &Harness) -> Option<SocketAddr> {
+    h.conn.selected_pair().and_then(|(_, remote)| remote.addr())
+}
+
+/// Signed checks from many more source addresses than a connection holds, plain or
+/// nominating, leave the ICE-lite agent holding a bounded number of candidates and pairs; the
+/// selected pair, learned among them, keeps its consent, and a source forgotten is learned
+/// again and followed when it nominates.
+#[tokio::test]
+async fn checks_from_many_sources_leave_the_lite_agent_bounded() {
+    let (mut server, peer) = lite_with_fake_peer(consent_timings()).await;
+    let addr = server_addr(&server);
+    let (to, from) = (server.conn.local_parameters(), peer.parameters());
+    let bound = 2 * (MAX_AUTHENTICATED + 1);
+
+    flood(&mut server.conn, addr, &to, &from, 0..8, false);
+    let moved = FakePeer::new(&server.conn).await;
+    let (answer, _) = tokio::join!(
+        moved.check(addr, true, true),
+        server.run_for(Duration::from_millis(300))
+    );
+    assert_eq!(stun::class(&answer.expect("answered")), Class::Success);
+    let moved_addr = moved.socket.local_addr().unwrap();
+    assert_eq!(selected_remote(&server), Some(moved_addr), "the peer moved");
+
+    flood(&mut server.conn, addr, &to, &from, 8..FLOOD, false);
+    let held = server.conn.agent_peer_state();
+    assert!(
+        held <= bound,
+        "{held} entries past {FLOOD} sources, bound {bound}"
+    );
+    assert_eq!(
+        selected_remote(&server),
+        Some(moved_addr),
+        "the selected pair is kept"
+    );
+    let seen = moved.requests_seen.load(Ordering::SeqCst);
+    server.run_for(3 * CONSENT_INTERVAL).await;
+    assert!(
+        moved.requests_seen.load(Ordering::SeqCst) > seen,
+        "consent checks still go to the selected pair"
+    );
+    assert_eq!(server.conn.state(), IceState::Completed);
+
+    flood(&mut server.conn, addr, &to, &from, 0..1, true);
+    assert_eq!(
+        selected_remote(&server),
+        Some(flood_source(0)),
+        "a forgotten source is learned again and followed"
+    );
+
+    flood(&mut server.conn, addr, &to, &from, FLOOD..2 * FLOOD, true);
+    let held = server.conn.agent_peer_state();
+    assert!(
+        held <= bound,
+        "{held} entries past nominating sources, bound {bound}"
+    );
+    assert_eq!(selected_remote(&server), Some(flood_source(2 * FLOOD - 1)));
+}
+
+/// Signed checks from many more source addresses than a connection holds leave the full
+/// agent's arrival map bounded, the controlling and the controlled agent alike, and the
+/// connected pair keeps carrying data.
+#[tokio::test]
+async fn checks_from_many_sources_leave_the_full_agent_bounded() {
+    let mut a = Harness::new(loopback_config(true, false)).await;
+    let mut b = Harness::new(loopback_config(false, false)).await;
+    pair_up(&mut a, &mut b);
+    a.start();
+    b.start();
+    assert!(both_complete(&mut a, &mut b, Duration::from_secs(10)).await);
+    let (pa, pb) = (a.conn.local_parameters(), b.conn.local_parameters());
+    let (addr_a, addr_b) = (server_addr(&a), server_addr(&b));
+    let selected = selected_remote(&a);
+
+    flood(&mut a.conn, addr_a, &pa, &pb, 0..FLOOD, false);
+    flood(&mut b.conn, addr_b, &pb, &pa, 0..FLOOD, true);
+    for (h, name) in [(&a, "controlling"), (&b, "controlled")] {
+        let held = h.conn.agent_peer_state();
+        assert!(
+            held <= MAX_AUTHENTICATED + 1,
+            "{name}: {held} entries past {FLOOD} sources"
+        );
+    }
+    assert_eq!(selected_remote(&a), selected, "the selected pair is kept");
+    tokio::join!(
+        a.run_for(Duration::from_secs(1)),
+        b.run_for(Duration::from_secs(1))
+    );
+    assert!(
+        a.completed() && b.completed(),
+        "the pair still reads connected"
+    );
+    a.conn.send(b"after-flood").unwrap();
+    let (got, _) = tokio::join!(
+        b.recv(Duration::from_secs(2)),
+        a.run_for(Duration::from_millis(500))
+    );
+    assert_eq!(got.as_deref(), Some(&b"after-flood"[..]));
 }
 
 const CONSENT_INTERVAL: Duration = Duration::from_millis(200);

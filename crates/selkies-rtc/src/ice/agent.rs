@@ -441,6 +441,24 @@ impl IceAgent {
         }
     }
 
+    /// Forget what the agent holds for `peer`, a source the driver no longer holds as
+    /// authenticated; the selected pair's is kept.
+    pub fn forget_peer(&mut self, peer: SocketAddr) {
+        match self {
+            IceAgent::Lite(a) => a.forget_peer(peer),
+            IceAgent::Full(a) => a.arrived_on.retain(|&(_, p), _| p != peer),
+        }
+    }
+
+    /// How many per-source entries the agent holds.
+    #[cfg(test)]
+    pub(crate) fn peer_state(&self) -> usize {
+        match self {
+            IceAgent::Lite(a) => a.peer_state(),
+            IceAgent::Full(a) => a.arrived_on.len(),
+        }
+    }
+
     /// A non-STUN datagram from an authenticated `peer` arrived: the pair is alive.
     pub fn note_received(
         &mut self,
@@ -583,6 +601,14 @@ impl IceAgent {
                 let (l, r) = a.agent.get_selected_candidate_pair()?;
                 Some((from_rtc(l), from_rtc(r)))
             }
+        }
+    }
+
+    /// The peer's address on the selected pair, read without building its candidates.
+    pub fn selected_peer(&self) -> Option<SocketAddr> {
+        match self {
+            IceAgent::Lite(a) => a.selected_peer(),
+            IceAgent::Full(a) => a.agent.get_selected_candidate_pair().map(|(_, r)| r.addr()),
         }
     }
 
