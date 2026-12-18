@@ -45,7 +45,7 @@ The services under `/etc/service` are, each a `run` script and a `finish` script
 | `xvfb` | The framebuffer X server on the X11 backend; parked on Wayland |
 | `wayland` | The nested session compositor on the Wayland backend, unless an operator's compositor is captured (`SELKIES_WAYLAND_HOST_DISPLAY`) or none is wanted |
 | `xsettingsd` | The XSETTINGS manager, so a DPI change from the dashboard reaches running X11 applications live |
-| `coturn` | The embedded TURN server, listening on `SELKIES_TURN_PORT` with the `TURN_MIN_PORT`-`TURN_MAX_PORT` relay range |
+| `coturn` | The embedded TURN server, listening on `SELKIES_TURN_PORT` with the `TURN_MIN_PORT`-`TURN_MAX_PORT` relay range; it refuses loopback peers, so the TURN credential every viewer receives cannot reach services on the container's loopback, and `TURN_EXTRA_ARGS` passes it further coTURN options |
 | `selkies` | `/etc/selkies-entrypoint.sh`, once the environment file exists |
 
 `s6-svc` and `s6-svstat` control and inspect them, the `supervisorctl` equivalents (`s6-svc -r /etc/service/selkies` restarts Selkies). `s6-overlay` is deliberately not used: it insists on being PID 1, while plain `s6-svscan` works both as PID 1 and below any foreign init.

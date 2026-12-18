@@ -24,5 +24,4 @@ exec turnserver \
     --userdb="${XDG_RUNTIME_DIR}/turnserver-turndb" \
     --pidfile="${XDG_RUNTIME_DIR}/turnserver.pid" \
     --log-file="stdout" \
-    --allow-loopback-peers \
     ${TURN_EXTRA_ARGS}

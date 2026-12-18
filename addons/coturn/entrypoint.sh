@@ -54,6 +54,5 @@ turnserver \
     --userdb="/tmp/turnserver-turndb" \
     --pidfile="/tmp/turnserver.pid" \
     --log-file="stdout" \
-    --allow-loopback-peers \
     --prometheus \
     ${TURN_EXTRA_ARGS} "$@"
