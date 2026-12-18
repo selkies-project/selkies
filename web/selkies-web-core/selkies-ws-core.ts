@@ -6324,7 +6324,8 @@ function notifyClipboardImageWriteFailed(error: Error): void {
  * as the WebRTC core), gated on the clipboard-in setting and the change-only
  * sync. A bufferedAmount backpressure gate keeps a burst from starving the
  * microphone and input on the same socket; only a completed transfer marks
- * the content synced, so an aborted one stays re-sendable.
+ * the content synced, so an aborted one stays re-sendable. A newer send ends
+ * one still under way (`startSend`).
  * @param data Text, or image bytes.
  * @param [mimeType] Forced to `text/plain` for text.
  * @param [onSkip] Called with reason and code when nothing was sent.
@@ -6369,6 +6370,7 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
         skip('already the current clipboard', 'clipboardSkipUnchanged');
         return;
     }
+    const isNewest = clipboardSync.startSend();
     let transferAborted = false;
     await sendClipboardChunked(dataBytes, mimeType, {
         worker: clipboardWorker,
@@ -6381,12 +6383,14 @@ async function sendClipboardData(data: string | ArrayBuffer | Uint8Array, mimeTy
                     return false;
                 }
             }
-            return true;
+            return isNewest();
         },
         chunkRawBytes: CLIPBOARD_CHUNK_SIZE,
         nextTid: (): number => ++clipboardTransferCounter,
     });
-    if (!transferAborted && websocket.readyState === WebSocket.OPEN) {
+    if (!isNewest()) {
+        skip('replaced by a newer copy', 'clipboardSkipSendFailed');
+    } else if (!transferAborted && websocket.readyState === WebSocket.OPEN) {
         clipboardSync.markSynced(subject, mimeType);
     } else {
         skip('connection lost during send', 'clipboardSkipSendFailed');

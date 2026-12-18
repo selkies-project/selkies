@@ -268,6 +268,7 @@ impl Clipboard {
                 }
                 match BASE64.decode(toks[2]) {
                     Ok(data) => {
+                        self.supersede_transfer();
                         self.on_incoming(toks[1], Bytes::from(data), false).await;
                     }
                     Err(e) => error!(target: "input", "Binary clipboard write error: {e}"),
@@ -280,6 +281,7 @@ impl Clipboard {
                 }
                 match toks.get(1).map(|t| BASE64.decode(t)) {
                     Some(Ok(data)) => {
+                        self.supersede_transfer();
                         // Invalid sequences are dropped, as the browser's own decoder would.
                         let text: String = data.utf8_chunks().map(|c| c.valid()).collect();
                         self.on_incoming("text/plain", Bytes::from(text), false)
@@ -292,6 +294,14 @@ impl Clipboard {
             _ => return false,
         }
         true
+    }
+
+    /// Abandon the multipart transfer in progress for a copy that came in one message: the
+    /// copy is newer, and the transfer's end would otherwise put the older content back.
+    fn supersede_transfer(&self) {
+        if let Some(previous) = self.inbound.lock().transfer.take() {
+            debug!(target: "input", "Dropping clipboard transfer {} for a newer copy.", previous.id);
+        }
     }
 
     /// Abandon the multipart transfer in progress, so nothing of it bleeds into the next one:

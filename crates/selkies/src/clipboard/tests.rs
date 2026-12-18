@@ -2332,6 +2332,40 @@ async fn a_reset_abandons_the_transfer_in_progress() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_copy_in_one_message_ends_the_transfer_in_progress() {
+    let comp = FakeCompositor::new();
+    let h = wayland_handler(controller(), comp.clone(), true);
+    h.on_message(1, "cws,t1,5").await;
+    h.on_message(1, &format!("cwd,t1,{}", BASE64.encode(b"old")))
+        .await;
+    h.on_message(1, &format!("cw,{}", BASE64.encode(b"newer")))
+        .await;
+    h.on_message(1, &format!("cwd,t1,{}", BASE64.encode(b"er")))
+        .await;
+    h.on_message(1, "cwe,t1").await;
+    assert_eq!(
+        comp.offers
+            .lock()
+            .iter()
+            .map(|(e, _)| e.clone())
+            .collect::<Vec<_>>(),
+        vec![text_entries(&[("text/plain", b"newer")])],
+        "the older transfer's end lands nothing"
+    );
+    h.on_message(1, "cbs,t2,image/png,3").await;
+    assert!(
+        h.inbound.lock().in_progress(),
+        "a picture's transfer is open"
+    );
+    h.on_message(1, &format!("cb,image/png,{}", BASE64.encode(b"png")))
+        .await;
+    assert!(
+        !h.inbound.lock().in_progress(),
+        "a picture in one message ends it too"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_verbs_can_run_on_a_task_of_their_own() {
     let comp = FakeCompositor::new();
     let h = wayland_handler(controller(), comp.clone(), true);

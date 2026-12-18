@@ -49,6 +49,7 @@ const isKeyboardEvent = (ev: Event): ev is KeyboardEvent => 'code' in ev && 'key
 const page: { activeElement: Pick<Element, 'id' | 'tagName'> | null } = { activeElement: null };
 Object.assign(globalThis, {
     window: {
+        isSecureContext: true,
         addEventListener: (type: string, fn: KeyListener) => listeners.push({ type, fn }),
         removeEventListener: (type: string, fn: KeyListener) => {
             const i = listeners.findIndex((l) => l.type === type && l.fn === fn);
@@ -65,16 +66,18 @@ Object.assign(globalThis, {
 
 /** The clipboard-read state the stand-in permission reports; `null` leaves the Permissions API out. */
 let readPermission: PermissionState | null = null;
+/** What the local clipboard holds. */
+const COPIED = 'a large copy';
 Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    get: () => (readPermission === null ? {} : {
+    get: () => (readPermission === null ? { clipboard: { readText: () => Promise.resolve(COPIED) } } : {
         permissions: {
             query: () => Promise.resolve({ state: readPermission, addEventListener: () => {} }),
         },
     }),
 });
 
-const { createClipboardGestures } = await import(
+const { createClipboardGestures, createClipboardSync, createLocalClipboardSender } = await import(
     '../../web/selkies-web-core/lib/clipboard-sync.ts');
 const { WebRTCClient } = await import('../../web/selkies-web-core/lib/webrtc.ts');
 
@@ -123,6 +126,7 @@ function wire({ isChromium = true, hold = null, permission = null }: { isChromiu
             localSig: (data: string | ArrayBuffer) => Promise.resolve(typeof data === 'string' ? data : `bytes:${data.byteLength}`),
             noteLocal: () => true,
             echoes: () => false,
+            startSend: () => () => true,
         }),
         sendClipboardData: (data: string | ArrayBuffer) => { sent.push(data); return Promise.resolve(); },
         canSync: () => true,
@@ -293,6 +297,42 @@ for (const permission of ['granted', 'prompt'] as const) {
     await new Promise((r) => setTimeout(r, 150));
     check(`... and its paste event sends nothing (${permission})`, sent.length === 0 && !pastePrevented,
           `sent=${JSON.stringify(sent)} prevented=${pastePrevented}`);
+    unwire();
+}
+
+/** Gestures on the real sender and clipboard state, over a line on which each send takes until its gate is released. */
+function session(isChromium: boolean): { line: ReturnType<typeof gate>[]; clipboardSync: ClipboardSync; focus: () => void; unwire: () => void } {
+    listeners.length = 0;
+    replayed.length = 0;
+    readPermission = null;
+    const line: ReturnType<typeof gate>[] = [];
+    const clipboardSync = createClipboardSync({ sendRequest: () => {} });
+    const sendClipboardData = async (): Promise<void> => {
+        line.push(gate());
+        await line[line.length - 1].promise;
+    };
+    const shared = { isChromium, clipboardSync, sendClipboardData, canSync: () => true, canRead: () => true, binaryEnabled: () => false };
+    const sender = createLocalClipboardSender({ ...shared, isSharedMode: () => false });
+    const g = createClipboardGestures({ ...shared, canWrite: () => true, getSendInFlight: sender.getSendInFlight, readLocalClipboard: sender.readAndSend });
+    g.wire();
+    return { line, clipboardSync, focus: () => { void sender.readAndSend(); }, unwire: () => g.unwire() };
+}
+
+// What the session holds is copied again while something else is being sent: nothing is sent, and the other send is out of date.
+for (const isChromium of [true, false]) {
+    const { line, clipboardSync, focus, unwire } = session(isChromium);
+    clipboardSync.markSynced(COPIED);
+    clipboardSync.noteLocal('another copy');
+    // A page without `startSend` lets every send go on.
+    const other = typeof clipboardSync.startSend === 'function' ? clipboardSync.startSend() : (): boolean => true;
+    if (isChromium) focus();
+    else {
+        const paste = { type: 'paste', clipboardData: { items: [], getData: () => COPIED }, preventDefault() {} };
+        for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(paste));
+    }
+    await settle();
+    check(`copying again what the session holds ends a send under way (Chromium: ${isChromium})`, !other() && line.length === 0,
+          `goes on=${other()} sends=${line.length}`);
     unwire();
 }
 
