@@ -75,7 +75,8 @@ async function transportBlock(host: Host, res: Checks, mode: string): Promise<vo
  * Opening the audio settings asks the browser for a microphone, unless the
  * server has it locked off; there a button asks when the user wants the
  * speakers named. There the page has no microphone permission yet, and
- * the user's yes to the prompt is a grant made as the button is clicked.
+ * the user's yes to the prompt is a grant made as the button is clicked; the
+ * no that comes first is a request failing as a refused one does.
  */
 async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promise<void> {
     for (const [enabled, asks] of [['false|locked', 0], ['false', 1]] as const) {
@@ -87,7 +88,12 @@ async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promis
             await within(page.evaluate(() => {
                 const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                 navigator.mediaDevices.getUserMedia = (want) => {
-                    document.documentElement.dataset.asked = `${document.documentElement.dataset.asked ?? ''}x`;
+                    const html = document.documentElement;
+                    if (html.dataset.deny) {
+                        delete html.dataset.deny;
+                        return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+                    }
+                    html.dataset.asked = `${html.dataset.asked ?? ''}x`;
                     return ask(want);
                 };
             }));
@@ -105,8 +111,15 @@ async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promis
                 continue;
             }
             const offered = (await button.count()) > 0;
-            const before = await speakers();
             if (offered) {
+                await within(page.evaluate(() => { document.documentElement.dataset.deny = '1'; }));
+                await button.click();
+                await waitFor(async () => (await page.locator('html').getAttribute('data-deny')) === null && (await button.count()) > 0, 5);
+            }
+            const again = (await button.count()) > 0;
+            res.check(`microphone_enabled=${enabled}: a request the user turned down leaves the button to ask again`, offered && again, `offered=${offered} again=${again}`);
+            const before = await speakers();
+            if (again) {
                 await page.context().grantPermissions(['microphone']);
                 await button.click();
             }
