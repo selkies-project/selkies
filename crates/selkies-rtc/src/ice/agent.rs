@@ -442,11 +442,15 @@ impl IceAgent {
     }
 
     /// Forget what the agent holds for `peer`, a source the driver no longer holds as
-    /// authenticated; the selected pair's is kept.
+    /// authenticated, the peer-reflexive candidate learned from it included; the selected
+    /// pair's is kept.
     pub fn forget_peer(&mut self, peer: SocketAddr) {
         match self {
             IceAgent::Lite(a) => a.forget_peer(peer),
-            IceAgent::Full(a) => a.arrived_on.retain(|&(_, p), _| p != peer),
+            IceAgent::Full(a) => {
+                a.arrived_on.retain(|&(_, p), _| p != peer);
+                a.agent.forget_peer_reflexive(peer);
+            }
         }
     }
 
@@ -456,6 +460,15 @@ impl IceAgent {
         match self {
             IceAgent::Lite(a) => a.peer_state(),
             IceAgent::Full(a) => a.arrived_on.len(),
+        }
+    }
+
+    /// How many remote candidates the full agent's core holds; `None` for ICE-lite.
+    #[cfg(test)]
+    pub(crate) fn core_remote_candidates(&self) -> Option<usize> {
+        match self {
+            IceAgent::Lite(_) => None,
+            IceAgent::Full(a) => Some(a.agent.remote_candidate_count()),
         }
     }
 

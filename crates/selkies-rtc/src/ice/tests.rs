@@ -512,13 +512,14 @@ fn flood_source(i: usize) -> SocketAddr {
 }
 
 /// Signed checks handed straight to `conn` as if from `sources`, on its point at `local`;
-/// `to` is the credentials of the connection checked and `from` those of the peer checking.
+/// `to` is the credentials of the connection checked and `from` those of the peer checking,
+/// which claims `role`.
 fn flood(
     conn: &mut IceConnection,
     local: SocketAddr,
-    to: &IceParameters,
-    from: &IceParameters,
+    (to, from): (&IceParameters, &IceParameters),
     sources: std::ops::Range<usize>,
+    role: Role,
     nominate: bool,
 ) {
     for i in sources {
@@ -526,7 +527,7 @@ fn flood(
             &to.username_fragment,
             &from.username_fragment,
             candidate_priority(1, CandidateType::Prflx, 65535),
-            Role::Controlling(12345),
+            role,
             nominate,
             &to.password,
         )
@@ -556,7 +557,14 @@ async fn checks_from_many_sources_leave_the_lite_agent_bounded() {
     let (to, from) = (server.conn.local_parameters(), peer.parameters());
     let bound = 2 * (MAX_AUTHENTICATED + 1);
 
-    flood(&mut server.conn, addr, &to, &from, 0..8, false);
+    flood(
+        &mut server.conn,
+        addr,
+        (&to, &from),
+        0..8,
+        Role::Controlling(12345),
+        false,
+    );
     let moved = FakePeer::new(&server.conn).await;
     let (answer, _) = tokio::join!(
         moved.check(addr, true, true),
@@ -566,7 +574,14 @@ async fn checks_from_many_sources_leave_the_lite_agent_bounded() {
     let moved_addr = moved.socket.local_addr().unwrap();
     assert_eq!(selected_remote(&server), Some(moved_addr), "the peer moved");
 
-    flood(&mut server.conn, addr, &to, &from, 8..FLOOD, false);
+    flood(
+        &mut server.conn,
+        addr,
+        (&to, &from),
+        8..FLOOD,
+        Role::Controlling(12345),
+        false,
+    );
     let held = server.conn.agent_peer_state();
     assert!(
         held <= bound,
@@ -585,14 +600,28 @@ async fn checks_from_many_sources_leave_the_lite_agent_bounded() {
     );
     assert_eq!(server.conn.state(), IceState::Completed);
 
-    flood(&mut server.conn, addr, &to, &from, 0..1, true);
+    flood(
+        &mut server.conn,
+        addr,
+        (&to, &from),
+        0..1,
+        Role::Controlling(12345),
+        true,
+    );
     assert_eq!(
         selected_remote(&server),
         Some(flood_source(0)),
         "a forgotten source is learned again and followed"
     );
 
-    flood(&mut server.conn, addr, &to, &from, FLOOD..2 * FLOOD, true);
+    flood(
+        &mut server.conn,
+        addr,
+        (&to, &from),
+        FLOOD..2 * FLOOD,
+        Role::Controlling(12345),
+        true,
+    );
     let held = server.conn.agent_peer_state();
     assert!(
         held <= bound,
@@ -616,8 +645,22 @@ async fn checks_from_many_sources_leave_the_full_agent_bounded() {
     let (addr_a, addr_b) = (server_addr(&a), server_addr(&b));
     let selected = selected_remote(&a);
 
-    flood(&mut a.conn, addr_a, &pa, &pb, 0..FLOOD, false);
-    flood(&mut b.conn, addr_b, &pb, &pa, 0..FLOOD, true);
+    flood(
+        &mut a.conn,
+        addr_a,
+        (&pa, &pb),
+        0..FLOOD,
+        Role::Controlled(12345),
+        false,
+    );
+    flood(
+        &mut b.conn,
+        addr_b,
+        (&pb, &pa),
+        0..FLOOD,
+        Role::Controlling(12345),
+        true,
+    );
     for (h, name) in [(&a, "controlling"), (&b, "controlled")] {
         let held = h.conn.agent_peer_state();
         assert!(
@@ -640,6 +683,116 @@ async fn checks_from_many_sources_leave_the_full_agent_bounded() {
         a.run_for(Duration::from_millis(500))
     );
     assert_eq!(got.as_deref(), Some(&b"after-flood"[..]));
+}
+
+/// A full controlling agent whose peer shows itself only by checking, from an address it
+/// learns as peer-reflexive, after signed checks from `flooded` other source addresses, sent
+/// before the agent starts or after; whether it selected the peer's pair.
+async fn full_after_flood(flooded: usize, before_start: bool) -> (Harness, FakePeer, bool) {
+    let mut server = Harness::new(loopback_config(true, false)).await;
+    let peer = FakePeer::new(&server.conn).await;
+    server.conn.set_remote_parameters(peer.parameters());
+    server.conn.add_remote_candidate(Instant::now(), None);
+    let addr = server_addr(&server);
+    let (to, from) = (server.conn.local_parameters(), peer.parameters());
+    let sources = (0..flooded, Role::Controlled(12345));
+    if before_start {
+        flood(
+            &mut server.conn,
+            addr,
+            (&to, &from),
+            sources.0.clone(),
+            sources.1,
+            false,
+        );
+    }
+    server.start();
+    if !before_start {
+        flood(
+            &mut server.conn,
+            addr,
+            (&to, &from),
+            sources.0,
+            sources.1,
+            false,
+        );
+    }
+    let checks = async {
+        for _ in 0..16 {
+            let check = peer.check(addr, false, false);
+            let _ = tokio::time::timeout(Duration::from_millis(500), check).await;
+        }
+    };
+    let (_, completed) = tokio::join!(
+        checks,
+        server.run_until(Harness::completed, Duration::from_secs(8))
+    );
+    let selected = completed && selected_remote(&server) == peer.socket.local_addr().ok();
+    (server, peer, selected)
+}
+
+/// That the full agent's core holds no more remote candidates than `server` holds sources.
+fn assert_core_within_sources(server: &Harness, after: &str) {
+    let held = server.conn.agent_core_remote_candidates().unwrap();
+    let (sources, _) = server.conn.authenticated_sources(server_addr(server));
+    assert!(
+        held <= sources,
+        "{held} remote candidates for {sources} sources held after {after}"
+    );
+}
+
+/// A full agent checked from more source addresses than it holds candidates for, before or
+/// after it starts or selects a pair, still learns a peer that shows itself only by checking:
+/// forgotten sources give up their peer-reflexive candidates rather than shutting the next one
+/// out, so the agent holds no more of them than the connection holds sources.
+#[tokio::test]
+async fn a_full_agent_learns_its_peer_after_checks_from_many_sources() {
+    let cases = [
+        (0, false),
+        (200, false),
+        (300, false),
+        (512, false),
+        (512, true),
+    ];
+    for (flooded, before_start) in cases {
+        let (server, _, selected) = full_after_flood(flooded, before_start).await;
+        let when = if before_start { "before" } else { "after" };
+        assert!(
+            selected,
+            "the peer's pair selected after {flooded} other sources {when} start"
+        );
+        assert_core_within_sources(&server, &format!("{flooded} sources {when} start"));
+    }
+
+    let (mut server, peer, selected) = full_after_flood(0, false).await;
+    assert!(selected);
+    let addr = server_addr(&server);
+    let (to, from) = (server.conn.local_parameters(), peer.parameters());
+    let flood_role = Role::Controlled(12345);
+    flood(
+        &mut server.conn,
+        addr,
+        (&to, &from),
+        0..FLOOD,
+        flood_role,
+        false,
+    );
+    assert_core_within_sources(&server, &format!("{FLOOD} sources after selection"));
+    let moved = FakePeer::new(&server.conn).await;
+    let (answer, _) = tokio::join!(
+        moved.check(addr, false, false),
+        server.run_for(Duration::from_millis(500))
+    );
+    assert_eq!(
+        stun::class(&answer.expect("a new source is answered after the flood")),
+        Class::Success
+    );
+    assert!(server.completed());
+    assert_eq!(
+        selected_remote(&server),
+        peer.socket.local_addr().ok(),
+        "the selected pair is kept"
+    );
 }
 
 const CONSENT_INTERVAL: Duration = Duration::from_millis(200);

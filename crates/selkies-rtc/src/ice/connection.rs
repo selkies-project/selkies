@@ -829,7 +829,12 @@ impl IceConnection {
         Ok(())
     }
 
+    /// Hand an early check to the agent, unless its source was forgotten since it came: the
+    /// agent learns only the sources this connection holds.
     fn replay(&mut self, packet: Packet) {
+        if !self.authenticated.contains_key(&packet.peer) {
+            return;
+        }
         let Some(local_index) = self.point_index(packet.local, packet.protocol) else {
             return;
         };
@@ -1041,6 +1046,12 @@ impl IceConnection {
     #[cfg(test)]
     pub(crate) fn agent_peer_state(&self) -> usize {
         self.agent.peer_state()
+    }
+
+    /// How many remote candidates the full agent's core holds; `None` for ICE-lite.
+    #[cfg(test)]
+    pub(crate) fn agent_core_remote_candidates(&self) -> Option<usize> {
+        self.agent.core_remote_candidates()
     }
 
     /// Advance the agent's clock.
