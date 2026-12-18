@@ -15,7 +15,7 @@
  * nothing new.
  *
  * A newer send ends an older one still under way, also where it sends nothing,
- * as a copy of what the session holds does. A payload that fits one message is sent only if its send is still the newest
+ * as a copy of what the session holds and a dashboard push of it do. A payload that fits one message is sent only if its send is still the newest
  * once the worker has encoded it, since on the server it would end the newer
  * transfer. The bridge is loaded with the worker module Vite inlines left
  * out, and encodes through a stand-in.
@@ -393,6 +393,25 @@ for (const isChromium of [true, false]) {
     check(`copying again what the session holds ends a send under way (Chromium: ${isChromium})`, !other() && line.length === 0,
           `goes on=${other()} sends=${line.length}`);
     unwire();
+}
+
+// The dashboard pushes what the session holds while a copy is being sent: nothing is sent, and the copy's send is out of date.
+{
+    const clipboardSync = createClipboardSync({ sendRequest: () => {} });
+    const sent: unknown[] = [];
+    // The transport sends nothing the session holds, as the clients' own do.
+    const sendClipboardData = (data: string | ArrayBuffer, mime?: string): Promise<void> => {
+        if (clipboardSync.shouldSend(data, mime)) {
+            clipboardSync.startSend();
+            sent.push(data);
+        }
+        return Promise.resolve();
+    };
+    const sender = createLocalClipboardSender({ isChromium: true, isSharedMode: () => false, canSync: () => true, canRead: () => true, binaryEnabled: () => false, sendClipboardData, clipboardSync });
+    clipboardSync.markSynced(COPIED);
+    const other = clipboardSync.startSend();
+    await sender.sendExplicit(COPIED);
+    check('a dashboard push of what the session holds ends a send under way', !other() && sent.length === 0, `goes on=${other()} sends=${sent.length}`);
 }
 
 // A data channel that closes with a full buffer never drains, and a send must not wait on it for good.

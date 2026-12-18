@@ -474,8 +474,8 @@ export interface LocalClipboardSender {
  * `sendExplicit` carries the dashboard's own pushes -- the clipboard box and
  * the image upload -- and outranks a read while it runs and briefly after:
  * choosing a file blurs the page and refocuses it, and the read that refocus
- * fires would put the local clipboard straight back over the upload. It reads
- * a Blob itself, so the push is on record from the call rather than from
+ * fires would put the local clipboard straight back over the upload; it ends
+ * a send still under way, as a copy does. It reads a Blob itself, so the push is on record from the call rather than from
  * whenever its bytes arrive; a copy made later reaches the session on the next
  * focus or paste.
  * @param hooks
@@ -603,6 +603,8 @@ export function createLocalClipboardSender({
     async function sendExplicit(data: string | ArrayBuffer | Blob, mime?: string, onSkip?: ClipboardSkip): Promise<void> {
         explicitRunning++;
         clipboardSync.noteExplicit();
+        // A send of the user's still under way is out of date, also where this one sends nothing.
+        clipboardSync.startSend();
         await asSendInFlight((async (): Promise<void> => {
             try {
                 const payload = typeof data === 'string' || data instanceof ArrayBuffer ? data : await data.arrayBuffer();
