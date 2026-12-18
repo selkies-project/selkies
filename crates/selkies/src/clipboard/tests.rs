@@ -296,6 +296,8 @@ struct FakeCompositor {
     set_error: Mutex<Option<String>>,
     /// The app compositor's selection, served by mime.
     app: Mutex<HashMap<String, Vec<u8>>>,
+    /// Mimes the app compositor's selection lists and serves nothing for.
+    app_refused: Mutex<Vec<String>>,
     app_reads: Mutex<Vec<String>>,
     dc_error: Mutex<Option<String>>,
     /// What `clipboard_write_app` offered, per call.
@@ -355,6 +357,12 @@ impl FakeCompositor {
         self.clone()
     }
 
+    /// The app selection also lists `mimes`, and its owner serves nothing for them.
+    fn refusing_app(self: &Arc<Self>, mimes: &[&str]) -> Arc<Self> {
+        *self.app_refused.lock() = mimes.iter().map(|m| m.to_string()).collect();
+        self.clone()
+    }
+
     /// Start the fetches the chord triggers.
     fn chord(self: &Arc<Self>) {
         for (delay, mime) in self.fetches.lock().clone() {
@@ -398,6 +406,7 @@ impl CompositorClipboard for FakeCompositor {
             return Err(e);
         }
         let mut types: Vec<String> = self.app.lock().keys().cloned().collect();
+        types.extend(self.app_refused.lock().iter().cloned());
         types.sort();
         Ok(types)
     }
@@ -1303,6 +1312,12 @@ async fn a_hint_that_reads_as_nothing_marks_a_secret() {
         let h = nested_handler(controller(), comp, true);
         let p = h.app_clipboard_read(true).await.unwrap();
         assert!(is_secret(&p, HIDDEN_TEXT), "data-control {hint}");
+        let comp = FakeCompositor::new()
+            .with_app(&wayland[..1])
+            .refusing_app(&[hint]);
+        let h = nested_handler(controller(), comp, true);
+        let p = h.app_clipboard_read(true).await.unwrap();
+        assert!(is_secret(&p, HIDDEN_TEXT), "data-control {hint}, refused");
     }
 }
 
