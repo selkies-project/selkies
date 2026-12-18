@@ -256,6 +256,9 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.keyboardKeysOnly = isSettingRenderable(s.keyboard_keys_only);
   // Offered only where Option acts as level-3 shift instead of Alt.
   r.macOptionAsAlt = isSettingRenderable(s.mac_option_as_alt) && isMacDesktop();
+  r.media = shown('media_player');
+  r.mediaArtwork = r.media && isSettingRenderable(s.media_artwork);
+  r.mediaKeys = r.media && isSettingRenderable(s.media_keys) && 'mediaSession' in navigator;
   r.videoBitrate = isSettingRenderable(s.video_bitrate);
   r.audioBitrate = isSettingRenderable(s.audio_bitrate);
   // The HiDPI toggle drives use_css_scaling, inverted.

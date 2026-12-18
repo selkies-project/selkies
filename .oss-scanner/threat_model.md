@@ -54,6 +54,17 @@
   recording, webcam, and Ogg sockets. pixelflux's own token-gated HTTP server for those requests
   (`crates/pixelflux/src/computer_use/server.rs`, the `computer-use-server` feature) is built into its Python
   wheel alone (`PIXELFLUX_CU`); the `selkies` executable does not carry it.
+- The session's media players (`media_player`, on by default; `media/mod.rs`): what any application on the session
+  bus says of itself over MPRIS, which a web page fills in too through its browser (title, artist, album, artwork
+  address, position), is read, and told as bounded text to the primary display's controllers alone, over both
+  transports; a viewer and a second display's page are not told. The `media,<action>` verb (controller-only, held to
+  secure mode's input token like `cmd`) is a fixed set of actions with a checked value, called on a player found on
+  that bus, never on a bus name or a method the page gives; a pick is matched against the players there are. Once a
+  controller's page asks for the artwork (`media,artwork`, unless `media_artwork` is locked off), the server reads the
+  address the player named (`media/artwork.rs`): a `data:` URL, a regular file, or one GET with nothing of the session
+  in it, redirected to http(s) only, each within a size and a time. The bytes go to the `image` crate's decoders, one
+  picture at a time within a bound of its sides and memory, and `GET /api/media/artwork/{id}` (controller-only) serves
+  a new image of the decoded pixels. Serving bytes it did not encode, or a file through a redirect, is a defect.
 - Under `--wm` (`crates/selkies-wm`, installed in the compositor through `crates/pixelflux/src/wm.rs`): the
   openbox-format `rc.xml` and `menu.xml` the session user's configuration directory or `/etc/xdg` carries are
   parsed (`selkies-wm/src/config`), as is the user's key bind override file the desktop shell's shortcut editor
@@ -260,6 +271,9 @@
   listed from is the operator's (`--apps-catalog`): a URL the page and, for Pelorus, the server fetch, or a file
   the server serves under `/api/apps/` behind the session's login, icons only from the `img/` directory beside it
   (`files/apps.rs` `icon_path`).
+- The artwork of what plays is fetched from whatever host the player names, the local network's included: the
+  session's applications reach the same ones by themselves, and neither the address nor the outcome is told to
+  whoever named it (`media/artwork.rs`, under the entry points above).
 - With authentication turned off (no password, no tokens), any connector controls the desktop by design; operators
   front such deployments with their own proxy.
 - The documented placeholder container password (`mypasswd`), which the base image sets for its operator to

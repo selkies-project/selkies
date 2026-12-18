@@ -75,7 +75,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setTouchScroll`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -147,6 +147,8 @@ import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
+import { createMediaKeys } from './lib/media-keys.ts';
+import { createMediaPlayer } from './lib/media-player.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
@@ -333,7 +335,7 @@ interface SocketClose {
 /** A JSON message from the server on the session socket, by its `type`. */
 /** The JSON messages the server sends over the socket, by `type`. */
 const SERVER_MESSAGE_TYPES: readonly string[] = ['stream_info', 'stream_stats', 'display_settings', 'server_settings',
-  'server_apps', 'print_document', 'file_dialog', 'pipeline_status', 'stream_resolution'];
+  'server_apps', 'print_document', 'file_dialog', 'media_player', 'pipeline_status', 'stream_resolution'];
 
 /**
  * Whether a parsed socket message is one the server sends: a known `type`
@@ -353,6 +355,7 @@ function isServerMessage(value: unknown): value is ServerMessage {
     case 'pipeline_status': return true;
     case 'print_document': return typeof value.name === 'string' && typeof value.size_bytes === 'number';
     case 'file_dialog': return typeof value.id === 'string';
+    case 'media_player': return typeof value.state === 'string';
     case 'stream_resolution': return dimension(value.width) && dimension(value.height);
     default: return false;
   }
@@ -379,6 +382,7 @@ type ServerMessage =
   | { type: 'server_apps'; apps?: unknown }
   | ({ type: 'print_document' } & PrintDocument)
   | { type: 'file_dialog'; id: string }
+  | { type: 'media_player'; state: string }
   | { type: 'pipeline_status'; video?: boolean; audio?: boolean }
   | { type: 'stream_resolution'; displayId?: string; width: number | string; height: number | string };
 
@@ -2039,6 +2043,28 @@ const inputToggles = createInputToggles({
   handler: () => window.webrtcInput,
   readStored: (key: string): string | null => getStringParam(key, null),
   store: setBoolParam,
+});
+
+/** The client's media keys, held for the session's player (lib/media-keys.ts). */
+const mediaKeys = createMediaKeys({
+  send: (message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); },
+  readStored: (key: string): string | null => getStringParam(key, null),
+  store: setBoolParam,
+  turned: (): void => { mediaPlayer.ask(); },
+  // Chromium keeps the page a media player while a context that played beside the anchor plays on.
+  released: (): void => {
+    const context = audioContext;
+    if (context?.state === 'running') void context.suspend().then(() => context.resume()).catch(() => { /* closed meanwhile */ });
+  },
+});
+
+/** The session's media player, for the dashboards and the media keys (lib/media-player.ts). */
+const mediaPlayer = createMediaPlayer({
+  send: (message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); },
+  readStored: (key: string): string | null => getStringParam(key, null),
+  store: setBoolParam,
+  changed: mediaKeys.follow,
+  keysOn: mediaKeys.on,
 });
 
 function sanitizeAndStoreSettings(serverSettings: Record<string, ServerSettingEntry>): Record<string, unknown> {
@@ -5749,7 +5775,8 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
     console.warn('Received message without a type property:', message);
     return;
   }
-  if (inputToggles.pick(message.type, message.value)) return;
+  if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
+    || mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
   switch (message.type) {
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
@@ -6551,6 +6578,8 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   }
   // Only a dashboard pick persists a toggle.
   inputToggles.push(settings);
+  mediaKeys.push(settings);
+  mediaPlayer.push(settings);
   if (settings.debug !== undefined) {
     debug = settings.debug === true;
     // Persisted even when server-authored: the reload settles on the stored flag.
@@ -9289,6 +9318,8 @@ class WorkerWebSocket {
                                      window.location.origin);
               }
               inputToggles.resolve(obj.settings);
+              mediaKeys.resolve(obj.settings);
+              mediaPlayer.resolve(obj.settings);
               // After the gates above, so the one-time initial push honors them.
               void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);
@@ -9354,6 +9385,8 @@ class WorkerWebSocket {
             if (!urlFragmentKeyword().startsWith('#display2')) void printJobs.announce(obj.name, obj.size_bytes);
           } else if (obj.type === 'file_dialog') {
             if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(obj);
+          } else if (obj.type === 'media_player') {
+            if (!urlFragmentKeyword().startsWith('#display2')) mediaPlayer.receive(obj);
           } else if (obj.type === 'pipeline_status') {
             let statusChanged = false;
             if (obj.video !== undefined && obj.video !== isVideoPipelineActive) {
@@ -9719,6 +9752,7 @@ class WorkerWebSocket {
     stillOverlay.reset();
     pagePings.closed();
     streamStats.disconnected();
+    mediaPlayer.disconnected();
     // No renewal will come; a rumble playing stops now rather than at its lease.
     if (window.webrtcInput && typeof window.webrtcInput.stopRumble === 'function') window.webrtcInput.stopRumble();
     incomingClipboard.reset();

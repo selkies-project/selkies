@@ -163,7 +163,7 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
           return (
             <MenuSub key={panel.id}>
               <MenuSubTrigger title={title}>{Icon && <Icon />}<Clip>{title}</Clip></MenuSubTrigger>
-              <MenuSubPopup className={panel.menuClass}>{Body && <Body place="menu" />}</MenuSubPopup>
+              <MenuSubPopup className={panel.menuClass}>{Body && <Body place="menu" active />}</MenuSubPopup>
             </MenuSub>
           );
         })}
@@ -254,7 +254,7 @@ export function FloatingToolPanels({ open, onClose }: { open: Record<string, boo
               <h3 className="pointer-events-none text-sm font-semibold">{t(title)}</h3>
               <Button variant="ghost" size="icon-sm" onClick={() => onClose(id)} aria-label={t('common.close')} title={t('common.close')}><X className="size-4" /></Button>
             </div>
-            <div className="min-h-0 cursor-default overflow-y-auto border-t px-3 py-3">{Body && <Body place="float" />}</div>
+            <div className="min-h-0 cursor-default overflow-y-auto border-t px-3 py-3">{Body && <Body place="float" active />}</div>
           </div>
         </FloatingPanel>
       ))}

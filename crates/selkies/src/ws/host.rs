@@ -361,8 +361,9 @@ pub trait Supervisor: Send + Sync {
     /// Whether any client is connected, for the idle shutdown gate.
     fn set_clients_present(&self, present: bool);
 
-    /// What waits for a controller page that connects now, `(kind, payload)` each: the printed
-    /// documents in the spool and the open file dialogs.
+    /// What waits for a controller page of the primary display that connects now, `(kind,
+    /// payload)` each: the printed documents in the spool, the open file dialogs, and what the
+    /// session's media player plays.
     fn pending_announcements(&self) -> Vec<(String, serde_json::Value)>;
 }
 
