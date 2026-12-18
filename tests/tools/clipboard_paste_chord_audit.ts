@@ -10,7 +10,9 @@
  * keeps focus (a copy in another tab, a clipboard tool, a desktop shortcut
  * that does not move focus), and the chord would then paste the value the
  * last focus read sent. So the chord's keydown starts a read of its own and
- * its V waits for it.
+ * its V waits for it, and for every send still under way: on a slow line the
+ * focus read's own can take much longer than the chord's read, which finds
+ * nothing new.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -301,7 +303,7 @@ for (const permission of ['granted', 'prompt'] as const) {
 }
 
 /** Gestures on the real sender and clipboard state, over a line on which each send takes until its gate is released. */
-function session(isChromium: boolean): { line: ReturnType<typeof gate>[]; clipboardSync: ClipboardSync; focus: () => void; unwire: () => void } {
+function session(isChromium: boolean, pasteHoldMaxMs?: number): { line: ReturnType<typeof gate>[]; clipboardSync: ClipboardSync; focus: () => void; unwire: () => void } {
     listeners.length = 0;
     replayed.length = 0;
     readPermission = null;
@@ -313,9 +315,46 @@ function session(isChromium: boolean): { line: ReturnType<typeof gate>[]; clipbo
     };
     const shared = { isChromium, clipboardSync, sendClipboardData, canSync: () => true, canRead: () => true, binaryEnabled: () => false };
     const sender = createLocalClipboardSender({ ...shared, isSharedMode: () => false });
-    const g = createClipboardGestures({ ...shared, canWrite: () => true, getSendInFlight: sender.getSendInFlight, readLocalClipboard: sender.readAndSend });
+    const g = createClipboardGestures({ ...shared, canWrite: () => true, getSendInFlight: sender.getSendInFlight, readLocalClipboard: sender.readAndSend, pasteHoldMaxMs });
     g.wire();
     return { line, clipboardSync, focus: () => { void sender.readAndSend(); }, unwire: () => g.unwire() };
+}
+
+// The chord's read finds nothing new and ends while the focus read's send goes on.
+{
+    const { line, focus, unwire } = session(true);
+    focus();
+    await settle();
+    press(keyEvent('keydown', 'KeyV'));
+    await settle();
+    check("a V waits for the focus read's send, which its own read does not repeat", line.length === 1 && replayed.length === 0,
+          `sends=${line.length} replayed=${replayed.length}`);
+    for (const send of line) send.release();
+    await settle();
+    check('... and is replayed behind it', replayed.length === 1, `replayed=${replayed.length}`);
+    unwire();
+}
+
+// Outside Chromium a paste whose send outlasts the hold's bound (shortened here from 10 s) is dropped, and the one the user makes next finds nothing new.
+{
+    const HOLD_MS = 200;
+    const { line, unwire } = session(false, HOLD_MS);
+    const paste = { type: 'paste', clipboardData: { items: [], getData: () => COPIED }, preventDefault() {} };
+    const chord = (): void => {
+        press(keyEvent('keydown', 'KeyV'));
+        for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(paste));
+    };
+    chord();
+    await new Promise((r) => setTimeout(r, HOLD_MS + 100));
+    check("a V is dropped once its content has been on its way for the hold's bound", replayed.length === 0, `replayed=${replayed.length}`);
+    chord();
+    await new Promise((r) => setTimeout(r, 50));
+    check('... and the next one still waits for that send', line.length === 1 && replayed.length === 0,
+          `sends=${line.length} replayed=${replayed.length}`);
+    for (const send of line) send.release();
+    await settle();
+    check('... and is replayed behind it', replayed.length === 1, `replayed=${replayed.length}`);
+    unwire();
 }
 
 // What the session holds is copied again while something else is being sent: nothing is sent, and the other send is out of date.
