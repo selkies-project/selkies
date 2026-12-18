@@ -552,7 +552,8 @@ export function useStreamSettings() {
      * permission prompt. Where the server has the microphone locked off it is
      * not asked for, and the lists hold what the browser names without it;
      * the speakers' names need the same grant, so `askForAudioOutputs` asks
-     * for it when the user wants them.
+     * for it when the user wants them, and again after a request that failed:
+     * a prompt the user dismissed is shown once more.
      *
      * Output selection is probed on the sink the active core plays through,
      * `HTMLMediaElement.setSinkId` for the WebRTC core's video element and
@@ -598,6 +599,7 @@ export function useStreamSettings() {
                     : error.name === 'NotFoundError' ? 'sections.audio.deviceErrorNotFound'
                     : 'sections.audio.deviceErrorDefault';
                 setAudioDeviceError(t(messageKey, { errorName: error.name || 'unknown' }));
+                if (ask) setAudioOutputsUnnamed(true);
             } finally {
                 setIsLoadingAudioDevices(false);
             }
