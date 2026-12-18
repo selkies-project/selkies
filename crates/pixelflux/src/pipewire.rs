@@ -83,6 +83,7 @@ pub const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 4;
 pub const PW_STREAM_FLAG_DRIVER: u32 = 8;
 pub const PW_STREAM_STATE_ERROR: c_int = -1;
 pub const PW_STREAM_STATE_UNCONNECTED: c_int = 0;
+pub const PW_STREAM_STATE_CONNECTING: c_int = 1;
 pub const PW_STREAM_STATE_PAUSED: c_int = 2;
 pub const PW_STREAM_STATE_STREAMING: c_int = 3;
 pub const PW_VERSION_STREAM_EVENTS: u32 = 2;

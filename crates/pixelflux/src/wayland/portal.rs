@@ -196,6 +196,35 @@ pub fn save_restore_token(virtual_only: bool, token: &str) {
     }
 }
 
+/// Drop the saved restore token for this session kind. The portal spends a token when it
+/// translates it in SelectSources/SelectDevices, so a failed attempt must not leave the spent
+/// token behind for the next attempt.
+pub fn clear_restore_token(virtual_only: bool) {
+    let Some(path) = token_path(virtual_only) else {
+        return;
+    };
+    if !sound_path(&path) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "[HostCapture] portal restore token not removed from {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Add the saved token to a portal options map and drop the saved copy: the portal is about to
+/// spend it, and a fresh token is only written once Start succeeds.
+fn offer_restore_token(options: &mut Options<'_>, restore_token: Option<&str>, virtual_only: bool) {
+    if let Some(t) = restore_token {
+        options.insert("restore_token", Variant::from(t.to_string()));
+        clear_restore_token(virtual_only);
+    }
+}
+
 fn value_i32(v: &Variant<'_>) -> Option<i32> {
     match v {
         Variant::I32(x) => Some(*x),
@@ -410,9 +439,7 @@ impl PortalSession {
             }
             if persist_on_sources {
                 opt_u32(&mut options, "persist_mode", PERSIST_UNTIL_REVOKED);
-                if let Some(t) = restore_token {
-                    options.insert("restore_token", Variant::from(t.to_string()));
-                }
+                offer_restore_token(&mut options, restore_token, virtual_only);
             }
             let (sc, session) = (self.screencast.clone(), self.session.clone());
             self.request("SelectSources", options, async |o| {
@@ -429,9 +456,7 @@ impl PortalSession {
             opt_u32(&mut options, "types", devices & available);
             if persist_on_devices {
                 opt_u32(&mut options, "persist_mode", PERSIST_UNTIL_REVOKED);
-                if let Some(t) = restore_token {
-                    options.insert("restore_token", Variant::from(t.to_string()));
-                }
+                offer_restore_token(&mut options, restore_token, virtual_only);
             }
             let session = self.session.clone();
             self.request("SelectDevices", options, async |o| {
