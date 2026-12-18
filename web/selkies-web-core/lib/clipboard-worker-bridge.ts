@@ -283,8 +283,8 @@ export async function encodeClipboardChunk(worker: ClipboardWorkerBridge, bytes:
  * @param io.worker The bridge to encode through.
  * @param io.send Sends one wire message.
  * @param io.waitDrain Awaited before every
- *     chunk for backpressure; resolving `false` aborts the transfer (the
- *     channel closed).
+ *     chunk and the end for backpressure; resolving `false` aborts the
+ *     transfer (the channel closed, or a newer send began).
  * @param io.chunkRawBytes Raw bytes per chunk.
  * @param io.nextTid Allocates the multipart transfer id.
  * @returns The payload's digest, or `undefined`
@@ -311,6 +311,7 @@ export async function sendClipboardChunked(bytes: Uint8Array, mimeType: string, 
         hash = out.hash;
         send(isText ? `cwd,${tid},${out.b64}` : `cbd,${tid},${out.b64}`);
     }
+    if (waitDrain && await waitDrain() === false) return undefined;
     send(isText ? `cwe,${tid}` : `cbe,${tid}`);
     return hash;
 }

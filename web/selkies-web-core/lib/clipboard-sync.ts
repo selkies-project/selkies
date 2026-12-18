@@ -575,6 +575,7 @@ export function createLocalClipboardSender({
                 const localSig = await clipboardSync.localSig(payload!, mime);
                 const changed = clipboardSync.noteLocal(localSig);
                 if (!changed || explicitHasPrecedence()) return;
+                clipboardSync.startSend();
                 if (res.kind !== 'image' && clipboardSync.echoes(res.text)) return;
                 let skipped = null as string | null;
                 await sendClipboardData(payload!, mime, (reason: string, code: string): void => { skipped = code || reason; });
@@ -1225,6 +1226,8 @@ export interface ClipboardSync {
   sig: (data: ClipboardPayload, mime?: string) => string;
   /** Change-only gate. */
   shouldSend: (data: ClipboardPayload, mime?: string) => boolean;
+  /** Makes a send the newest; the result tells whether it still is. */
+  startSend: () => () => boolean;
   /** Records content as synced, on transfer success. */
   markSynced: (data: ClipboardPayload, mime?: string) => void;
   /** Signature of content read from the local clipboard. */
@@ -1302,6 +1305,7 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
     // the same value come back in the engine's own form (its markup rewrapped, an image beside it), no copy.
     let lastSyncedText: string | null = null;
     let pending: ClipboardRequest[] = [];
+    let newestSend = 0;
     function noteSynced(s: string | null, text: string | null = null): void {
         lastSyncedSig = s;
         lastReencodeSig = null;
@@ -1355,6 +1359,17 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
         const { full, legacy } = sigOf(data, mime);
         if (full === lastSyncedSig || full === lastReencodeSig) return false;
         return !(legacy !== null && (legacy === lastSyncedSig || legacy === lastReencodeSig));
+    }
+
+    /**
+     * Makes this send the newest and returns whether it still is. An older
+     * one stops: a small copy overtakes a transfer in chunks, which would
+     * otherwise end on top of it. A new local copy ends it as well where
+     * nothing is sent for it, the session holding the same content already.
+     */
+    function startSend(): () => boolean {
+        const mine = ++newestSend;
+        return (): boolean => mine === newestSend;
     }
 
     /** Records content as synced; called on transfer success. */
@@ -1568,6 +1583,7 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
     return {
         sig,
         shouldSend,
+        startSend,
         markSynced,
         localSig,
         noteLocal,
@@ -1895,6 +1911,7 @@ export function createClipboardGestures({
         }
         const sending = content.then(async ([data, mime]: [string | ArrayBuffer, string]): Promise<void> => {
             if (!clipboardSync.noteLocal(await clipboardSync.localSig(data, mime))) return;
+            clipboardSync.startSend();
             if (typeof data === 'string' && clipboardSync.echoes(data)) return;
             await sendClipboardData(data, mime);
         }).catch((err: Error | null): void => console.warn(`Paste could not reach the session: ${err && err.name}`));

@@ -423,7 +423,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/clipboard_large.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["websockets", "webrtc"],
+        selectors: &["websockets", "webrtc", "uplink"],
         name: None,
     },
     Suite {

@@ -16,9 +16,10 @@ import { t } from "@/i18n";
  * editable, plus an image upload when the binary clipboard is on.
  *
  * Reads `clipboardContentUpdate` and `serverSettings` messages from the core
- * and posts `clipboardUpdateFromUI` (text, on blur), `clipboardImageUpdate`
- * (an image blob), `clipboardCopySecret` (the masked secret's copy button), and
- * `settings` (the `enable_binary_clipboard` toggle, which the core persists). A
+ * and posts `clipboardUpdateFromUI` (text the user edited, on blur),
+ * `clipboardImageUpdate` (an image blob), `clipboardCopySecret` (the masked
+ * secret's copy button), and `settings` (the `enable_binary_clipboard` toggle,
+ * which the core persists). A
  * rejected non-image file is reported through the `fileUpload` warning channel
  * core-emitted clipboard skips use.
  *
@@ -136,12 +137,21 @@ export function Clipboard() {
 		}
 	}), []);
 
+	/**
+	 * Whether the user typed in the box since it was last posted. The box can
+	 * show text older than the session's clipboard, which a copy made on this
+	 * computer does not update, and one left as it was posts nothing.
+	 */
+	const edited = useRef(false);
+
 	const handleClipboardChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+		edited.current = true;
 		setDashboardClipboardContent(event.target.value);
 	};
 
 	const handleClipboardBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
-		if (clipboardTruncated || clipboardSecret) return;
+		if (clipboardTruncated || clipboardSecret || !edited.current) return;
+		edited.current = false;
 		window.postMessage({ type: 'clipboardUpdateFromUI', text: event.target.value }, window.location.origin);
 	};
 
