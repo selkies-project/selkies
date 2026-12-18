@@ -14,11 +14,20 @@
  * focus read's own can take much longer than the chord's read, which finds
  * nothing new.
  *
+ * A newer send ends an older one still under way, also where it sends nothing,
+ * as a copy of what the session holds does. A payload that fits one message is sent only if its send is still the newest
+ * once the worker has encoded it, since on the server it would end the newer
+ * transfer. The bridge is loaded with the worker module Vite inlines left
+ * out, and encodes through a stand-in.
+ *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 
+import { registerHooks } from 'node:module';
+
 import type { ClipboardSync } from '../../web/selkies-web-core/lib/clipboard-sync.ts';
+import type { ClipboardWorkerBridge } from '../../web/selkies-web-core/lib/clipboard-worker-bridge.ts';
 import { type StandIn, standIn } from './stand_in.ts';
 
 /** A key listener as the stand-in window calls it. */
@@ -82,6 +91,17 @@ Object.defineProperty(globalThis, 'navigator', {
 const { createClipboardGestures, createClipboardSync, createLocalClipboardSender } = await import(
     '../../web/selkies-web-core/lib/clipboard-sync.ts');
 const { WebRTCClient } = await import('../../web/selkies-web-core/lib/webrtc.ts');
+registerHooks({
+    resolve(specifier, context, nextResolve) {
+        if (specifier.endsWith('?worker&inline')) {
+            return { url: `data:text/javascript,${encodeURIComponent('export default class {}')}`, shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+    },
+});
+// The worker gate (`lib/worker-block.ts`) listens on the document for policy violations.
+Object.assign(page, { addEventListener: () => {} });
+const { sendClipboardChunked } = await import('../../web/selkies-web-core/lib/clipboard-worker-bridge.ts');
 
 let failed = 0;
 
@@ -392,6 +412,25 @@ for (const isChromium of [true, false]) {
     heard.get('close')?.();
     await settle();
     check('a wait for the data channel to drain ends with the channel', waited && ended, `waited=${waited} ended=${ended}`);
+}
+
+// A newer send begins while the worker encodes an older one's single message: that message is not sent.
+{
+    let encoded!: () => void;
+    const worker = {
+        encodeBinary: (): Promise<{ result: string; hash: number }> => new Promise((r) => { encoded = () => { r({ result: 'QQ==', hash: 1 }); }; }),
+    };
+    let newest = true;
+    const sent: string[] = [];
+    const sending = sendClipboardChunked(new Uint8Array([65]), 'text/plain', {
+        worker: standIn<ClipboardWorkerBridge>(worker), send: (m: string) => { sent.push(m); },
+        waitDrain: () => Promise.resolve(newest), chunkRawBytes: 1024, nextTid: () => 1,
+    });
+    await settle();
+    newest = false;
+    encoded();
+    await sending;
+    check('a send that a newer one overtakes while its one message is encoded sends nothing', sent.length === 0, `sent=${JSON.stringify(sent)}`);
 }
 
 process.exit(failed ? 1 : 0);
