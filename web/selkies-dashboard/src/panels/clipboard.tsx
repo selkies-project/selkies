@@ -115,9 +115,18 @@ export function Clipboard() {
 		);
 	};
 
+	/**
+	 * Whether the user typed in the box since it was last posted. The box can
+	 * show text older than the session's clipboard, which a copy made on this
+	 * computer does not update, and one left as it was posts nothing; nor
+	 * does one whose text a session copy replaced.
+	 */
+	const edited = useRef(false);
+
 	useEffect(() => onCoreMessage((message) => {
 		if (message.type === 'clipboardContentUpdate') {
 			if (typeof message.text === 'string') {
+				edited.current = false;
 				setDashboardClipboardContent(message.text);
 				setClipboardTruncated(message.truncated === true);
 				setClipboardSecret(message.secret === true);
@@ -136,13 +145,6 @@ export function Clipboard() {
 			follow('clipboard_out_enabled', payload?.clipboard_receive, setClipboardDown);
 		}
 	}), []);
-
-	/**
-	 * Whether the user typed in the box since it was last posted. The box can
-	 * show text older than the session's clipboard, which a copy made on this
-	 * computer does not update, and one left as it was posts nothing.
-	 */
-	const edited = useRef(false);
 
 	const handleClipboardChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
 		edited.current = true;
