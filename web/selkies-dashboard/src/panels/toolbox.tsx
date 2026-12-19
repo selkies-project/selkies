@@ -175,7 +175,7 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
         )}
         <MenuSeparator />
         <div className="flex items-center gap-1 px-2 py-1.5">
-          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t('projectLinkLabel')} className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-primary">
+          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t('projectLinkTitled', { title: d.uiTitle })} className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-primary">
             {d.uiShowLogo && <SelkiesLogo width={16} height={16} />}
             <span>{d.uiTitle}</span>
           </a>
