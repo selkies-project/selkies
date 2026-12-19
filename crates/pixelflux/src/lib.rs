@@ -187,6 +187,8 @@ pub mod nvgpufilter;
 pub mod pipeline;
 /// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink and host capture.
 pub mod pipewire;
+/// The session's runtime directory, or this user's own where none is set.
+pub mod runtime_dir;
 /// X11/XShm capture loop, stripe dispatch, and per-stripe change detection.
 pub mod x11;
 

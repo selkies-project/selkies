@@ -112,3 +112,34 @@ fn hooked_calls_made_before_the_constructor_succeed() {
     );
     checks.finish("");
 }
+
+/// Without `SELKIES_WEBCAM_SOCKET_PATH` or `XDG_RUNTIME_DIR`, the camera socket is looked for in
+/// this user's own directory under /tmp, where the server binds it, not in /tmp itself.
+#[test]
+fn without_a_named_directory_the_socket_is_in_the_users_own() {
+    let dir = scratch("v4l2-interposer-fallback");
+    let lib = interposer(&dir);
+    let ran = run_within(
+        Command::new("true")
+            .env("LD_PRELOAD", &lib)
+            .env("WEBCAM_LOG", "1")
+            .env_remove("SELKIES_WEBCAM_SOCKET_PATH")
+            .env_remove("XDG_RUNTIME_DIR"),
+        Duration::from_secs(20),
+    );
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let expected = format!("/tmp/selkies-{}/selkies_webcam0.sock", unsafe {
+        libc::geteuid()
+    });
+    let mut checks = Checks::new("v4l2-interposer-fallback");
+    checks.check(
+        &format!("the camera socket is looked for at {expected}"),
+        ran.as_ref()
+            .is_ok_and(|r| r.stderr.contains(&format!("-> {expected}."))),
+        match &ran {
+            Ok(r) => r.stderr.trim().replace('\n', "; "),
+            Err(e) => e.clone(),
+        },
+    );
+    checks.finish("");
+}

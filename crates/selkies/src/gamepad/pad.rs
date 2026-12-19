@@ -334,9 +334,9 @@ impl Pad {
     async fn bind(&self, path: &Path) -> Option<UnixListener> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
-            && let Err(e) = tokio::fs::create_dir_all(dir).await
+            && let Err(e) = pixelflux::runtime_dir::prepare(dir)
         {
-            error!(target: "gamepad", "Failed to create directory {} for socket: {e}", dir.display());
+            error!(target: "gamepad", "No socket directory at {}: {e}", dir.display());
             return None;
         }
         match tokio::fs::symlink_metadata(path).await {

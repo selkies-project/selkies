@@ -128,8 +128,8 @@ pub fn desktop_config_file() -> PathBuf {
 /// The socket the running desktop shell takes commands on: under the runtime directory, named
 /// after the display it runs on so one shell per session is reachable, read from the
 /// environment a variable lookup gives, which the window manager fills from the environment it
-/// starts the shell with. Without a runtime directory it is this user's own directory under
-/// the system's temporary one, which [`desktop_socket`] checks before the socket is used.
+/// starts the shell with. Without a runtime directory it is in [`fallback_runtime_dir`], which
+/// [`desktop_socket`] checks before the socket is used.
 ///
 /// # Arguments
 /// * `var` - Looks a variable up: `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `DISPLAY`.
@@ -137,7 +137,7 @@ pub fn desktop_socket_path(var: impl Fn(&str) -> Option<String>) -> PathBuf {
     let set = |name: &str| var(name).filter(|v| !v.is_empty());
     let dir = set("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(fallback_socket_dir);
+        .unwrap_or_else(fallback_runtime_dir);
     let display = set("WAYLAND_DISPLAY")
         .or_else(|| set("DISPLAY"))
         .unwrap_or_else(|| "default".to_string());
@@ -163,17 +163,17 @@ pub fn desktop_socket_path(var: impl Fn(&str) -> Option<String>) -> PathBuf {
 pub fn desktop_socket(var: impl Fn(&str) -> Option<String>) -> std::io::Result<PathBuf> {
     let path = desktop_socket_path(&var);
     if var("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) {
-        private_dir(&fallback_socket_dir())?;
+        private_dir(&fallback_runtime_dir())?;
     }
     Ok(path)
 }
 
-/// The control socket's directory where no runtime directory is set: one per user under the
-/// system's temporary directory, which every user may write to.
-fn fallback_socket_dir() -> PathBuf {
+/// This user's directory for a session without a runtime directory, to be checked with
+/// [`private_dir`] before use: under `/tmp`, which every user may write to, rather than
+/// `TMPDIR`, as pixelflux and the interposers resolve it.
+pub fn fallback_runtime_dir() -> PathBuf {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    std::env::temp_dir().join(format!("selkies-desktop-{uid}"))
+    PathBuf::from(format!("/tmp/selkies-{}", unsafe { libc::geteuid() }))
 }
 
 /// Makes `dir` with mode 0700 where it is missing, and refuses it where it is a symbolic link,
@@ -504,9 +504,7 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         assert_eq!(
             path,
-            std::env::temp_dir()
-                .join(format!("selkies-desktop-{uid}"))
-                .join("selkies-desktop-_1.sock")
+            PathBuf::from(format!("/tmp/selkies-{uid}/selkies-desktop-_1.sock"))
         );
         let runtime = desktop_socket_path(|name| match name {
             "XDG_RUNTIME_DIR" => Some("/run/user/1000".to_string()),

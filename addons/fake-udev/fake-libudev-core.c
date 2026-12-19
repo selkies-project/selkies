@@ -51,8 +51,8 @@
  * A udev_monitor reports pad hotplug by watching the interposer's socket
  * directory with inotify: creation or deletion of "selkies_<sysname>.sock"
  * becomes an "add" or "remove" for that node. The directory is
- * SELKIES_JS_SOCKET_PATH, else XDG_RUNTIME_DIR, else /tmp, as the interposer
- * and the server resolve it. The
+ * SELKIES_JS_SOCKET_PATH, else XDG_RUNTIME_DIR, else this user's own
+ * /tmp/selkies-<euid>, as the interposer and the server resolve it. The
  * fd handed to consumers is an epoll set over the inotify fd, the real
  * monitor's fd, and an eventfd that stays armed while buffered inotify records
  * remain undispensed, so it polls readable exactly while
@@ -109,9 +109,9 @@ static void fake_udev_logging_init_if_needed(void) {
 #define INPUT_MAJOR 13
 #define EVDEV_MINOR_BASE 64
 
+#define FAKE_UDEV_SOCKET_DIR_FALLBACK "/tmp/selkies-%u"
 /* The inotify read buffer must hold at least one max-length record or read()
  * fails with EINVAL. */
-#define FAKE_UDEV_SOCKET_DIR_DEFAULT "/tmp"
 #define FAKE_UDEV_INOTIFY_EVBUF_SIZE 4096
 
 /* Type magics opening every object this library allocates; see the module
@@ -318,10 +318,29 @@ static void fake_udev_load_real(void) {
 /* ------------------------------------------------------------------------ */
 
 static const char *fake_udev_socket_dir(void) {
+    static char fallback[32];
     const char *d = getenv("SELKIES_JS_SOCKET_PATH");
     if (!d || !d[0])
         d = getenv("XDG_RUNTIME_DIR");
-    return (d && d[0]) ? d : FAKE_UDEV_SOCKET_DIR_DEFAULT;
+    if (d && d[0])
+        return d;
+    snprintf(fallback, sizeof(fallback), FAKE_UDEV_SOCKET_DIR_FALLBACK, (unsigned)geteuid());
+    return fallback;
+}
+
+/* Whether `dir` can be watched: the /tmp fallback is made mode 0700 where
+ * missing, as the server makes it, and refused unless it is a directory of
+ * this user's alone; a directory the environment names is taken as it is. */
+static bool fake_udev_socket_dir_ready(const char *dir) {
+    char fallback[32];
+    snprintf(fallback, sizeof(fallback), FAKE_UDEV_SOCKET_DIR_FALLBACK, (unsigned)geteuid());
+    if (strcmp(dir, fallback) != 0)
+        return true;
+    struct stat st;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+        return false;
+    return lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+           (st.st_mode & 0777) == 0700;
 }
 
 /* Whether the interposer socket behind the node `sysname` is bound. Only a
@@ -571,6 +590,12 @@ static bool udyn_read_desc(int num, udyn_desc_t *out) {
     snprintf(path, sizeof(path), "%s/selkies_event%d.desc", dir, num);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (st.st_uid != geteuid() && st.st_uid != 0)) {
+        FAKE_UDEV_LOG_WARN("ignoring %s: another user wrote it", path);
+        close(fd);
+        return false;
+    }
     memset(out, 0, sizeof(*out));
     // A regular file reads whole in one call, short only at its end. A
     // descriptor before version 3 ends before uniq; one before version 2
@@ -1968,8 +1993,9 @@ struct udev_monitor *udev_monitor_new_from_netlink(struct udev *udev, const char
     mon->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (mon->inotify_fd >= 0) {
         const char *sock_dir = fake_udev_socket_dir();
-        mon->watch_wd = inotify_add_watch(mon->inotify_fd, sock_dir, IN_CREATE | IN_DELETE);
-        if (mon->watch_wd < 0) {
+        if (!fake_udev_socket_dir_ready(sock_dir)) {
+            FAKE_UDEV_LOG_WARN("%s is not a directory of this user's alone; gamepad hotplug disabled", sock_dir);
+        } else if ((mon->watch_wd = inotify_add_watch(mon->inotify_fd, sock_dir, IN_CREATE | IN_DELETE)) < 0) {
             FAKE_UDEV_LOG_WARN("inotify_add_watch(%s) failed: %s", sock_dir, strerror(errno));
         }
     } else {
