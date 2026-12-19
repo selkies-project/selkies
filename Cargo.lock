@@ -4180,6 +4180,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "selkies-qemu"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "log",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "wayland-client",
+ "wayland-protocols",
+ "zbus",
+]
+
+[[package]]
 name = "selkies-rtc"
 version = "0.0.0"
 dependencies = [
@@ -6063,6 +6079,7 @@ dependencies = [
  "serde",
  "serde_repr",
  "socket2",
+ "tokio",
  "uds_windows",
  "uuid",
  "windows-sys 0.61.2",
