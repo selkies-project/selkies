@@ -2235,8 +2235,8 @@ const TITLE_TAP = `
  * set names the app, and unset or blank leaves it to `ui_title`. The served
  * page names the tab, escaped, so the tab shows that name from its first
  * paint and never "Selkies", and so does the manifest; the dashboard's header
- * keeps `ui_title`. Over WebRTC the manifest's fetch fails, which leaves the
- * page's own name.
+ * keeps `ui_title`, its link to the project labeled as one. Over WebRTC the
+ * manifest's fetch fails, which leaves the page's own name.
  */
 async function appNameBlock(host: Host, mode: string, appName: string | undefined): Promise<Checks> {
     const label = `${mode} ${appName === undefined ? 'unset' : appName ? 'set' : 'blank'}`;
@@ -2265,6 +2265,7 @@ async function appNameBlock(host: Host, mode: string, appName: string | undefine
             const header = await ev<{ text?: string; label?: string | null }>(page,
                 "(() => { const a = document.querySelector('.sidebar-header a'); return { text: a?.querySelector('h2')?.textContent, label: a?.getAttribute('aria-label') }; })()");
             res.check("the dashboard's header shows ui_title", header.text === DASH_TITLE, header);
+            res.check('its link is labeled as the project site', header.label === 'Selkies project on GitHub', header);
         } finally {
             await browser.close();
         }
