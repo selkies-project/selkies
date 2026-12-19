@@ -39,6 +39,9 @@
 // share that one alone, as a user does who picks one monitor of several in
 // GNOME's dialog: the session's one display, which ranks at the first monitor,
 // captures the shared one at its mode, and the pointer lands on that monitor.
+// `restart` (KDE) and `gnome-restart` kill the session's PipeWire under the
+// running capture and start it again, as a crash and its restart do: the
+// session reopens, frames come again, and the pointer still reaches the client.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -137,6 +140,9 @@ abstract class PortalRig {
     bus = '';
     private busPid = 0;
     private readonly procs: ChildProcess[] = [];
+    private readonly extraLogs: string[] = [];
+    private pipewire: ChildProcess | null = null;
+    private wireplumber: ChildProcess | null = null;
 
     constructor(socketName: string, scale: number, env: Record<string, string>, shared: { mode: Pt; output: number } | null = null) {
         mkdirSync(this.runtime, { mode: 0o700 });
@@ -175,10 +181,26 @@ abstract class PortalRig {
         this.busPid = Number(words.find((w) => /^\d+$/.test(w)) ?? 0);
         if (!this.bus) return 'dbus-daemon printed no address';
         this.env.DBUS_SESSION_BUS_ADDRESS = this.bus;
-        this.spawnLogged(['pipewire'], 'pipewire');
+        this.pipewire = this.spawnLogged(['pipewire'], 'pipewire');
         await sleep(500);
-        this.spawnLogged(['wireplumber'], 'wireplumber');
+        this.wireplumber = this.spawnLogged(['wireplumber'], 'wireplumber');
         return '';
+    }
+
+    /** Kill the session's PipeWire and WirePlumber, as a crash does, and start them again. */
+    async restartPipeWire(): Promise<void> {
+        for (const proc of [this.wireplumber, this.pipewire]) {
+            try {
+                if (proc?.pid !== undefined) process.kill(-proc.pid, 'SIGKILL');
+            } catch {
+                // already gone
+            }
+        }
+        await sleep(1000);
+        this.extraLogs.push('pipewire-restarted', 'wireplumber-restarted');
+        this.pipewire = this.spawnLogged(['pipewire'], 'pipewire-restarted');
+        await sleep(500);
+        this.wireplumber = this.spawnLogged(['wireplumber'], 'wireplumber-restarted');
     }
 
     protected async waitSocket(): Promise<string> {
@@ -213,7 +235,7 @@ abstract class PortalRig {
             }
         }
         // The stack's logs go where the suite runner keeps a suite's record.
-        for (const name of this.logs) {
+        for (const name of [...this.logs, ...this.extraLogs]) {
             try {
                 copyFileSync(this.log(name), join(WORKDIR, `portal-${name}.log`));
             } catch {
@@ -470,7 +492,46 @@ async function growAndToggle(host: Host, res: Checks, rig: PortalRig, client: Cl
 
 const close2 = (a: Pt | null, b: Pt | null): boolean => a !== null && b !== null && Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2;
 
-async function run(host: Host, res: Checks, mode: string, scale: number, desktop: string, eis: boolean, grow: boolean, lone: boolean): Promise<void> {
+/**
+ * Kill the session's PipeWire under the running capture and start it again:
+ * the portal session reopens, its stream delivers frames again, and the
+ * pointer reaches a client again, all without the host session ending. KDE's
+ * backend takes tens of seconds to answer the reopen: it waits out a
+ * notification no daemon answers in the rig.
+ */
+async function restartPipeWire(host: Host, res: Checks, rig: PortalRig, page: Page): Promise<void> {
+    const log = (): Promise<string> => host.log();
+    const firstFrames = async (): Promise<number> => ((await log()).match(/output 0: first portal frame/g) ?? []).length;
+    const before = await firstFrames();
+    await rig.restartPipeWire();
+    res.check('a PipeWire restart reopens the portal session', await host.saw('reopening the portal session', 20), textTail(await log(), 8));
+    if (before === 0) {
+        res.skip('frames come again after the PipeWire restart', 'the compositor emitted no screencast frame');
+    } else {
+        let after = await firstFrames();
+        for (const until = Date.now() + 120_000; after <= before && Date.now() < until; after = await firstFrames()) await sleep(500);
+        res.check('frames come again after the PipeWire restart', after > before, textTail(await log(), 8));
+    }
+    const text = await log();
+    res.check('the host session outlives the restart', !text.includes('portal session lost') && !text.includes('host compositor connection lost'), textTail(text, 8));
+    // Headless Mutter sends a client mapped before its PipeWire restarted no input afterwards,
+    // whichever session injects it (a fresh server's too), so a client mapped since takes it.
+    // The new session's injector binds its devices a moment after its first frame.
+    const obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: 'ff20c040', WLOBS_CURSOR: rig instanceof GnomeRig ? `24x${rig.scale}` : '', WLOBS_OUTPUT: String(rig.output) });
+    try {
+        await obs.ready(15);
+        const pointed = async (): Promise<number> => (await obs.lines()).filter((l) => l.kind === 'ptr_motion' || l.kind === 'ptr_enter').length;
+        for (let i = 0, until = Date.now() + 10_000; (await pointed()) === 0 && Date.now() < until; i++) {
+            await page.mouse.move(400 + (i % 2) * 300, 300 + (i % 2) * 120);
+            await sleep(500);
+        }
+        res.check("the pointer reaches a client after the restart", (await pointed()) > 0, textTail(await log(), 4));
+    } finally {
+        await obs.release();
+    }
+}
+
+async function run(host: Host, res: Checks, mode: string, scale: number, desktop: string, eis: boolean, grow: boolean, lone: boolean, restart: boolean): Promise<void> {
     const gnome = desktop === 'gnome';
     const rig: PortalRig = gnome ? new GnomeRig(scale, eis, grow, lone) : new KdeRig(scale);
     const why = await rig.start();
@@ -609,6 +670,7 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
             const sprite = /portal cursor sprites arrive \((\d+)x(\d+)/.exec(await log());
             res.check("the sprite is the cursor's size at the output's scale", sprite !== null && Number(sprite[1]) === Number(sprite[2]) && Number(sprite[1]) === 24 * scale, sprite ? sprite[0] : 'no sprite');
             if (grow) await growAndToggle(host, res, rig, client, url, mode);
+            if (restart) await restartPipeWire(host, res, rig, page);
             const real = realConsole(client.consoleErrors, client.notFound);
             res.check('no browser console errors', real.errors.length === 0 && real.notFound.length === 0, [...real.errors, ...real.notFound].slice(0, 3));
         } finally {
@@ -621,7 +683,7 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
     }
 }
 
-const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean; lone?: boolean }> = {
+const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean; lone?: boolean; restart?: boolean }> = {
     websockets: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
     webrtc: { mode: 'webrtc', scale: 1, desktop: 'kde', eis: true },
     scaled: { mode: 'websockets', scale: 2, desktop: 'kde', eis: true },
@@ -630,17 +692,19 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     'gnome-notify': { mode: 'websockets', scale: 2, desktop: 'gnome', eis: false },
     'gnome-grow': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, grow: true },
     'gnome-lone': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, lone: true },
+    restart: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true, restart: true },
+    'gnome-restart': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, restart: true },
     // The registry's `wayland` case runs the default block, as the suite runs with no selector.
     wayland: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
 };
 
 for (const [which, run_] of Object.entries(RUNS)) {
     test(which, async () => {
-        const { mode, scale, desktop, eis, grow = false, lone = false } = run_;
-        const res = new Checks(`wl-host-portal-${mode}${desktop === 'gnome' ? '-gnome' : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${lone ? '-lone' : ''}`);
+        const { mode, scale, desktop, eis, grow = false, lone = false, restart = false } = run_;
+        const res = new Checks(`wl-host-portal-${mode}${desktop === 'gnome' ? '-gnome' : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await run(host, res, mode, scale, desktop, eis, grow, lone);
+            await run(host, res, mode, scale, desktop, eis, grow, lone, restart);
         } finally {
             await host.close();
         }

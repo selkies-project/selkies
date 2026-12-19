@@ -149,6 +149,43 @@ impl Drop for PwCore {
     }
 }
 
+/// Whether a PipeWire daemon currently accepts a client connection. A lost portal session waits
+/// for this before asking the portal for a new session, so a restore token is not spent while
+/// PipeWire is still restarting.
+pub fn daemon_reachable() -> bool {
+    let Ok(api) = crate::pipewire::api() else {
+        return false;
+    };
+    unsafe {
+        let thread_loop = (api.thread_loop_new)(c"pixelflux-portal-probe".as_ptr(), ptr::null());
+        if thread_loop.is_null() {
+            return false;
+        }
+        let context =
+            (api.context_new)((api.thread_loop_get_loop)(thread_loop), ptr::null_mut(), 0);
+        if context.is_null() {
+            (api.thread_loop_destroy)(thread_loop);
+            return false;
+        }
+        let started = (api.thread_loop_start)(thread_loop) >= 0;
+        if !started {
+            (api.context_destroy)(context);
+            (api.thread_loop_destroy)(thread_loop);
+            return false;
+        }
+        (api.thread_loop_lock)(thread_loop);
+        let core = (api.context_connect)(context, ptr::null_mut(), 0);
+        if !core.is_null() {
+            (api.core_disconnect)(core);
+        }
+        (api.thread_loop_unlock)(thread_loop);
+        (api.thread_loop_stop)(thread_loop);
+        (api.context_destroy)(context);
+        (api.thread_loop_destroy)(thread_loop);
+        !core.is_null()
+    }
+}
+
 /// What a stream asks the compositor for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamConfig {
@@ -311,6 +348,8 @@ struct Shared {
     generation: AtomicU64,
     state: AtomicI32,
     errored: AtomicBool,
+    /// Whether an established connection to the PipeWire server went away.
+    lost: AtomicBool,
     frames: AtomicU64,
     stamps: Mutex<Stamps>,
     cursor_pos: AtomicI64,
@@ -480,9 +519,16 @@ fn parse_format(pod: &[u8]) -> Option<Negotiated> {
     })
 }
 
+/// Whether a stream state transition means an established connection to the PipeWire server
+/// ended. A stream starts `UNCONNECTED`; returning to it from any other state, or with an
+/// error reported, is a lost connection rather than a startup step.
+fn lost_connection(old: c_int, new: c_int, has_error: bool) -> bool {
+    new == PW_STREAM_STATE_UNCONNECTED && (old != PW_STREAM_STATE_UNCONNECTED || has_error)
+}
+
 unsafe extern "C" fn on_state_changed(
     data: *mut c_void,
-    _old: c_int,
+    old: c_int,
     new: c_int,
     error: *const c_char,
 ) {
@@ -508,6 +554,9 @@ unsafe extern "C" fn on_state_changed(
     );
     if new == PW_STREAM_STATE_ERROR {
         shared.errored.store(true, Ordering::Release);
+    }
+    if lost_connection(old, new, !error.is_null()) {
+        shared.lost.store(true, Ordering::Release);
     }
 }
 
@@ -1048,6 +1097,7 @@ impl PwStream {
             generation: AtomicU64::new(0),
             state: AtomicI32::new(0),
             errored: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             stamps: Mutex::new(Stamps::default()),
             cursor_pos: AtomicI64::new(i64::MIN),
@@ -1199,6 +1249,12 @@ impl PwStream {
             || self.shared.state.load(Ordering::Acquire) == PW_STREAM_STATE_ERROR
     }
 
+    /// Whether the stream's PipeWire connection went away after it had connected; the portal
+    /// session that owns it is no longer usable and has to be reopened.
+    pub fn lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Acquire)
+    }
+
     pub fn frames(&self) -> u64 {
         self.shared.frames.load(Ordering::Relaxed)
     }
@@ -1242,6 +1298,42 @@ mod tests {
 
     const PERIOD: i64 = 16_683_333;
     const NOW: i64 = 5_000_000_000_000;
+
+    /// A stream starts unconnected and connecting; only a transition back to unconnected from
+    /// a connected or connecting state, or an error while unconnected, is a lost connection.
+    #[test]
+    fn a_return_to_unconnected_is_a_lost_connection() {
+        assert!(!lost_connection(
+            PW_STREAM_STATE_UNCONNECTED,
+            PW_STREAM_STATE_UNCONNECTED,
+            false
+        ));
+        assert!(!lost_connection(
+            PW_STREAM_STATE_STREAMING,
+            PW_STREAM_STATE_PAUSED,
+            false
+        ));
+        assert!(lost_connection(
+            PW_STREAM_STATE_STREAMING,
+            PW_STREAM_STATE_UNCONNECTED,
+            true
+        ));
+        assert!(lost_connection(
+            PW_STREAM_STATE_PAUSED,
+            PW_STREAM_STATE_UNCONNECTED,
+            false
+        ));
+        assert!(lost_connection(
+            PW_STREAM_STATE_CONNECTING,
+            PW_STREAM_STATE_UNCONNECTED,
+            true
+        ));
+        assert!(lost_connection(
+            PW_STREAM_STATE_UNCONNECTED,
+            PW_STREAM_STATE_UNCONNECTED,
+            true
+        ));
+    }
 
     /// A cursor meta lands at the display's union-layout origin plus its stream position
     /// scaled to the capture size, whatever the host's own layout; without known sizes it is
