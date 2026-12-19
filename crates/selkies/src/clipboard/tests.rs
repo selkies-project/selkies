@@ -1351,6 +1351,51 @@ async fn a_hint_that_reads_as_nothing_marks_a_secret() {
     }
 }
 
+/// The `xclip` rung reads a copy whose hint it lists and reads as nothing as a secret, whether
+/// the owner serves the hint empty or refuses it; a hint saying anything else leaves it
+/// ordinary.
+#[tokio::test(flavor = "multi_thread")]
+async fn xclip_reads_a_hint_that_reads_as_nothing_as_a_secret() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::Builder::new()
+        .prefix("selkies-xclip-")
+        .tempdir()
+        .expect("tmpdir");
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::x11(Some(":7777")),
+        None,
+        policy("true", true),
+    );
+    *h.x11.retry_at.lock() = Some(Instant::now() + Duration::from_secs(3600));
+    for (n, hint) in HINTS.iter().enumerate() {
+        for (m, (serves, secret)) in [("exit 1", true), (":", true), ("printf other", false)]
+            .into_iter()
+            .enumerate()
+        {
+            // A stand-in answering `xclip -selection clipboard -o -t TARGET`, one file per case
+            // since a script rewritten in place can be busy when it is run.
+            let script = dir.path().join(format!("xclip-{n}-{m}"));
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ncase \"$5\" in\nTARGETS) printf 'UTF8_STRING\\n{hint}\\n' ;;\n\
+                     UTF8_STRING) printf '{HIDDEN_TEXT}' ;;\n*) {serves} ;;\nesac\n"
+                ),
+            )
+            .expect("script");
+            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .expect("chmod");
+            *h.xclip.program.lock() = script.to_str().expect("path").into();
+            let p = h.read(true).await.expect("xclip reads the copy");
+            assert!(
+                p.secret == secret && p.text_lossy() == HIDDEN_TEXT,
+                "{hint} served by `{serves}`: {p:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_compositors_flavors_read_a_secret_as_its_text() {
     for hint in HINTS {
