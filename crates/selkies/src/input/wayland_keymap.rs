@@ -657,7 +657,8 @@ pub(crate) mod testing {
         pub moves: Mutex<Vec<(&'static str, f64, f64)>>,
         pub buttons: Mutex<Vec<(u32, u32)>>,
         pub typer_unavailable: Mutex<bool>,
-        /// What KWin's fake input typed; `None` for a compositor without it.
+        /// What KWin's fake input typed, batch by batch (an empty one is no batch); `None` for a
+        /// compositor without it.
         pub fake_input: Mutex<Option<Vec<Vec<u32>>>>,
         /// The keycodes the seat held down as each of those batches was typed.
         pub fake_input_held: Mutex<Vec<Vec<u32>>>,
@@ -794,6 +795,7 @@ pub(crate) mod testing {
 
         fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error> {
             match self.fake_input.lock().unwrap().as_mut() {
+                Some(_) if keysyms.is_empty() => Ok(()),
                 Some(typed) => {
                     typed.push(keysyms);
                     self.fake_input_held.lock().unwrap().push(self.pressed());
