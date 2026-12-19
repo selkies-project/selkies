@@ -10214,8 +10214,14 @@ function buildMultiopusDescription(channels: number): ArrayBuffer | null {
  * Gecko), while plain mono and stereo Opus decode alike everywhere, and the
  * stream table of the description puts each channel back where the server's
  * encoder read it -- the order the worklet's output takes as the speaker
- * layout. An engine without AudioDecoder decodes on libopus in WASM
- * (`wasmDecoder`) loaded from the `opusUrl` of `init`.
+ * layout. Every WebCodecs decoder, a surround stream's included, is
+ * configured with the OpusHead of its mono or stereo stream (`opusHead`), the
+ * description the codec registration defines: WebKit's GStreamer decoder
+ * (WebKitGTK and WPE) builds its input caps from it and, given none, offers
+ * caps its Opus element refuses, failing every packet, while Chromium and
+ * Gecko decode alike with it or without it. An engine without AudioDecoder
+ * decodes on libopus in WASM (`wasmDecoder`) loaded from the `opusUrl` of
+ * `init`.
  */
 const audioDecoderWorkerCode = `
   let decoderAudio;
@@ -10318,6 +10324,15 @@ const audioDecoderWorkerCode = `
     sampleRate: 48000,
   };
 
+  // The OpusHead of a mono or stereo stream (RFC 7845 5.1): version 1, a zero
+  // pre-skip, 48 kHz, zero gain, mapping family 0.
+  function opusHead(channels) {
+    const head = new Uint8Array(19);
+    head.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1, channels]);
+    new DataView(head.buffer).setUint32(12, 48000, true);
+    return head.buffer;
+  }
+
   // An Opus frame length field at pos (RFC 6716 3.2.1): [bytes it takes, length].
   function frameLength(u8, pos) {
     const b = u8[pos];
@@ -10410,7 +10425,8 @@ const audioDecoderWorkerCode = `
       },
       async configure() {
         for (let k = 0; k < streams; k++) {
-          decoders[k].configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: k < coupled ? 2 : 1 });
+          const width = k < coupled ? 2 : 1;
+          decoders[k].configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: width, description: opusHead(width) });
         }
       },
       decode(chunk) {
@@ -10530,11 +10546,12 @@ const audioDecoderWorkerCode = `
     decoderAudio = surround
       ? surroundDecoder(decoderConfig.description, decoderConfig.numberOfChannels, onPcm, onError)
       : new AudioDecoder({ output: handleDecodedAudioFrameInWorker, error: onError });
+    const config = surround ? decoderConfig : { ...decoderConfig, description: opusHead(decoderConfig.numberOfChannels) };
     try {
       const support = await AudioDecoder.isConfigSupported(
-        surround ? { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 } : decoderConfig);
+        surround ? { codec: 'opus', sampleRate: 48000, numberOfChannels: 2 } : config);
       if (support.supported) {
-        await decoderAudio.configure(decoderConfig);
+        await decoderAudio.configure(config);
         self.postMessage({ type: 'decoderInitialized' });
       } else {
         failed('configNotSupported');
