@@ -190,6 +190,8 @@ const CLIPBOARD_PERMISSIONS: Readonly<Record<Engine, string[]>> = {
  *   two reach the context only when supplied, so a suite fronting the server
  *   with an authenticating TLS proxy can use them and observe whether its
  *   sockets pass, which this option does not promise for any engine.
+ *   `prepare` readies the context before the page opens (an init script, a
+ *   function exposed to it).
  * @returns The client.
  */
 export async function launchClient(url: string, options: {
@@ -198,6 +200,7 @@ export async function launchClient(url: string, options: {
     engine?: Engine;
     httpCredentials?: BrowserContextOptions['httpCredentials'];
     ignoreHTTPSErrors?: boolean;
+    prepare?: (context: BrowserContext) => Promise<void>;
 } = {}): Promise<Client> {
     const engine = options.engine ?? 'chromium';
     const browser = await launchBrowser(engine);
@@ -208,6 +211,7 @@ export async function launchClient(url: string, options: {
     const permissions = CLIPBOARD_PERMISSIONS[engine];
     if (permissions.length) await context.grantPermissions(permissions, { origin: url }).catch(() => undefined);
     if (options.mode) await context.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${options.mode}';` });
+    if (options.prepare) await options.prepare(context);
     const page = await context.newPage();
     const consoleErrors: string[] = [];
     const notFound: string[] = [];
