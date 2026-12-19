@@ -541,19 +541,25 @@ export function useStreamSettings() {
     }, [serverSettings, streamMode, debouncedPostSetting, isWebrtc]);
 
     const microphone = serverSettings?.microphone_enabled;
-    /** Whether the server has the microphone locked off; null until its settings arrive. */
-    const microphoneLockedOff = serverSettings ? microphone?.value === false && !!microphone.locked : null;
+    const audioOff = serverSettings?.audio_enabled?.value === false;
+    /**
+     * Whether the session can never hear the browser's microphone: the server
+     * has audio off, or the microphone locked off. Null until its settings
+     * arrive.
+     */
+    const microphoneUnheard = serverSettings ? audioOff || (microphone?.value === false && !!microphone.locked) : null;
     const audioDevicesRequested = useRef(false);
     const [audioOutputsUnnamed, setAudioOutputsUnnamed] = useState(false);
     /**
      * Populates the audio device lists once. Enumerating labeled devices
      * needs a getUserMedia grant, so this runs only when the audio panel is
      * actually shown: merely opening the settings must not raise a microphone
-     * permission prompt. Where the server has the microphone locked off it is
-     * not asked for, and the lists hold what the browser names without it;
-     * the speakers' names need the same grant, so `askForAudioOutputs` asks
-     * for it when the user wants them, and again after a request that failed:
-     * a prompt the user dismissed is shown once more.
+     * permission prompt. Where the session can never hear the microphone it
+     * is not asked for, and the lists hold what the browser names without it;
+     * the speakers' names need the same grant, so where audio plays
+     * `askForAudioOutputs` asks for it when the user wants them, and again
+     * after a request that failed: a prompt the user dismissed is shown once
+     * more.
      *
      * Output selection is probed on the sink the active core plays through,
      * `HTMLMediaElement.setSinkId` for the WebRTC core's video element and
@@ -563,7 +569,7 @@ export function useStreamSettings() {
      * nothing.
      */
     const ensureAudioDevices = useCallback((ask = false) => {
-        if ((audioDevicesRequested.current && !ask) || microphoneLockedOff === null) return;
+        if ((audioDevicesRequested.current && !ask) || microphoneUnheard === null) return;
         audioDevicesRequested.current = true;
         void (async () => {
             setIsLoadingAudioDevices(true);
@@ -575,7 +581,7 @@ export function useStreamSettings() {
                 || (!isWebrtc && typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype);
             setIsOutputSelectionSupported(supportsSinkId);
             try {
-                if (ask || !microphoneLockedOff) {
+                if (ask || !microphoneUnheard) {
                     const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
                     tempStream.getTracks().forEach(track => track.stop());
                 }
@@ -591,7 +597,7 @@ export function useStreamSettings() {
                 });
                 setAudioInputDevices(inputs);
                 setAudioOutputDevices(outputs);
-                setAudioOutputsUnnamed(!ask && microphoneLockedOff && supportsSinkId && outputs.length === 0);
+                setAudioOutputsUnnamed(!ask && microphoneUnheard && !audioOff && supportsSinkId && outputs.length === 0);
             } catch (err) {
                 const error = err instanceof Error ? err : new Error(String(err));
                 console.error('Error getting media devices:', error);
@@ -604,7 +610,7 @@ export function useStreamSettings() {
                 setIsLoadingAudioDevices(false);
             }
         })();
-    }, [isWebrtc, microphoneLockedOff]);
+    }, [isWebrtc, microphoneUnheard, audioOff]);
     const askForAudioOutputs = useCallback(() => ensureAudioDevices(true), [ensureAudioDevices]);
 
     const selectAudioDevice = (context: "input" | "output", deviceId: string) => {
