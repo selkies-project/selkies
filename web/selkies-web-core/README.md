@@ -107,6 +107,18 @@ All messages sent to the client must be JavaScript objects with a `type` propert
 *   **`setMacOptionAsAlt`**
     *   **Payload:** `{ type: 'setMacOptionAsAlt', value: <boolean> }`
     *   **Description:** Whether a macOS Option key is sent as `Alt_L`/`Alt_R` so Option chords reach the session as Alt shortcuts instead of level-3 composition. Persisted as the user's `mac_option_as_alt` choice.
+*   **`setMediaKeys`**
+    *   **Payload:** `{ type: 'setMediaKeys', value: <boolean> }`
+    *   **Description:** Whether the page holds the client's media keys for the session's current media player, through the browser's Media Session. Persisted as the user's `media_keys` choice.
+*   **`setMediaArtwork`**
+    *   **Payload:** `{ type: 'setMediaArtwork', value: <boolean> }`
+    *   **Description:** Whether the page shows the artwork of what plays, which the server reads once the page asks for it: while a media player panel is open (`mediaPanelOpen`) or the page holds the media keys. Persisted as the user's `media_artwork` choice.
+*   **`mediaControl`**
+    *   **Payload:** `{ type: 'mediaControl', action: <string>, value?: <string | number | boolean> }`
+    *   **Description:** Acts on the session's current media player: `play`, `pause`, `stop`, `next`, `previous`, `seek` (seconds), `shuffle` (a boolean), `repeat` (`none`, `track`, or `playlist`), `volume` (0 to 1), or `pick` (a player's id, or empty for the automatic choice). The core tells the player on the `mediaPlayer` message, `{ type: 'mediaPlayer', player: <PlayerState | null>, players: <PlayerChoice[]> }` (`lib/media-player.ts`). Both are the primary display's controllers' alone: a viewer is told of no player, and its actions are refused.
+*   **`mediaPanelOpen`**
+    *   **Payload:** `{ type: 'mediaPanelOpen', open: <boolean> }`
+    *   **Description:** Whether a media player panel is on screen, which has the page ask for the artwork of what plays. A dashboard says it as the panel opens and closes, and again with each `mediaPlayer` message while it is open, since the core may have started after it.
 *   **`touchinput:trackpad` / `touchinput:touch`**
     *   **Payload:** `{ type: 'touchinput:trackpad' }` or `{ type: 'touchinput:touch' }`
     *   **Description:** Switches touch interaction between relative trackpad mode and absolute touch mode.

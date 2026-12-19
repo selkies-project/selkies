@@ -3877,3 +3877,63 @@ async fn a_broadcast_to_a_page_that_stopped_reading_holds_up_no_other_page() {
     );
     dead.stop();
 }
+
+/// The title says what the user listens to, so neither a viewer nor a page of another display is
+/// told: not as it connects, not between that and its `SETTINGS`, and not after.
+#[tokio::test]
+async fn an_announcement_reaches_the_primary_displays_controllers_alone() {
+    let rig = Rig::new();
+    let told = async |page: &RigPage| -> Vec<String> {
+        let texts = page.texts().await;
+        let parsed = texts
+            .iter()
+            .filter_map(|t| serde_json::from_str::<Json>(t).ok());
+        parsed
+            .filter(|m| m["type"] == "media_player")
+            .map(|m| m["title"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let announce = |title: &str| {
+        let payload = json!({"state": "playing", "title": title});
+        *rig.supervisor.pending.lock() = vec![("media_player".into(), payload.clone())];
+        rig.service.announce("media_player", payload)
+    };
+    assert_eq!(announce("first"), 0, "nobody is there");
+
+    let mut owner = rig.controller().await;
+    let viewer = rig.viewer().await;
+    let mut second = rig.controller().await;
+    assert_eq!(
+        announce("second"),
+        2,
+        "the controllers that have yet to say their display count"
+    );
+    assert!(told(&owner).await.is_empty() && told(&second).await.is_empty());
+
+    owner
+        .say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc"}"#)
+        .await;
+    second.say(&secondary_settings("display2", "left")).await;
+    assert!(rig.service.reg.lock().owns(second.id(), "display2"));
+    let mut beside = rig.controller().await;
+    beside
+        .say(r#"SETTINGS,{"tabId":"b","initialClientWidth":640,"initialClientHeight":480}"#)
+        .await;
+    assert!(rig.service.reg.lock().is_beside(beside.id()));
+    assert_eq!(announce("third"), 2);
+    owner.say(r#"SETTINGS,{"tabId":"a"}"#).await;
+    settle().await;
+    assert_eq!(told(&owner).await, ["second", "third"]);
+    assert_eq!(told(&beside).await, ["second", "third"]);
+    // Made the owner, a page is not beside it any more, and is not its owner yet.
+    rig.service.reg.lock().co_controllers.clear();
+    assert_eq!(announce("fourth"), 2);
+    settle().await;
+    assert_eq!(
+        told(&beside).await,
+        ["second", "third", "fourth"],
+        "it misses nothing"
+    );
+    assert!(told(&second).await.is_empty(), "a second display's page");
+    assert!(told(&viewer).await.is_empty(), "a viewer");
+}

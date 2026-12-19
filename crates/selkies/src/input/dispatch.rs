@@ -527,6 +527,10 @@ impl Dispatcher {
                 }
                 self.apps_request(msg.get(5..).unwrap_or(""), conn).await;
             }
+            "media" => {
+                let action = crate::media::Action::parse(&toks[1..]).ok_or("no media action")?;
+                crate::media::press(action);
+            }
             "_arg_fps" => {
                 let fps: f64 = toks
                     .get(1)

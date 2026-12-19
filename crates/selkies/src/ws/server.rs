@@ -2118,7 +2118,7 @@ impl WsService {
         });
     }
 
-    /// The primary display's controller pages.
+    /// The primary display's controller pages, and those that have yet to say their display.
     pub fn controller_targets(&self) -> Vec<Arc<Client>> {
         let reg = self.reg.lock();
         let secondary = reg.secondary_owners();
@@ -2130,10 +2130,13 @@ impl WsService {
     }
 
     /// Tell every controller page `kind` with its `payload` ([`announcement`]); how many were
-    /// told. Returns at once.
+    /// told. One that has yet to say its display counts, though it is told what still waits only
+    /// as it says the primary (`Connection::handle_settings`), so a second display's page learns
+    /// nothing and a file dialog waits for a page that is connecting. Returns at once.
     pub fn announce(&self, kind: &str, payload: Json) -> usize {
-        let targets = self.controller_targets();
+        let mut targets = self.controller_targets();
         let told = targets.len();
+        targets.retain(|c| c.renders_primary());
         let message = announcement(kind, payload);
         let service = self.arc();
         self.runtime

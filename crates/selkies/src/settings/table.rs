@@ -832,6 +832,48 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "media_player",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Follow the session's media players and offer a Media Player panel for them: what plays, with its artwork, and play, pause, next, previous, seeking, shuffle, repeat, and the player's own volume, as far as the player takes them. Players are read off the session bus (MPRIS), which Spotify, VLC, and the browsers among others take part in. Only the primary display's controller pages are told what plays. Off, the session bus is not followed, and media_artwork and media_keys have nothing to act on.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "media_artwork",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Show the artwork of what plays, in the Media Player panel and in the client system's media controls. The server reads the picture the player names, from a file or over the web, once a page with this on asks for it, and serves the page a new image of it. Off, the page shows the Selkies logo and asks for none; locked off, the server reads none. Needs media_player. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "media_keys",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Hand the client machine's media keys (play, pause, stop, next, and previous) to the session's current media player, whichever application has the focus there: the page presents itself to the browser as that player, with its title, artist, artwork, and position, so the system's own media controls show and drive it. With several players, the keys go to the one picked in the Media Player panel, else to the one that started playing last, as long as it has sound; a player that has yet to play never takes over on its own, and without one to go to the page leaves the keys alone. The page holds the keys by playing a tone below hearing, and asks for a click or a key first where the browser wants one before any sound. Needs media_player. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "atspi_caret",
         kind: Kind::Bool,
         default: "False",
@@ -3141,6 +3183,18 @@ impl Settings {
 
     pub fn mac_option_as_alt(&self) -> BoolSetting {
         self.bool_setting("mac_option_as_alt")
+    }
+
+    pub fn media_player(&self) -> BoolSetting {
+        self.bool_setting("media_player")
+    }
+
+    pub fn media_artwork(&self) -> BoolSetting {
+        self.bool_setting("media_artwork")
+    }
+
+    pub fn media_keys(&self) -> BoolSetting {
+        self.bool_setting("media_keys")
     }
 
     pub fn atspi_caret(&self) -> BoolSetting {

@@ -107,6 +107,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/mac_ctrl_click_audit.ts", "unit", 120),
     suite("tools/diagnostics_audit.ts", "unit", 120),
     suite("tools/mac_option_as_alt_audit.ts", "unit", 120),
+    suite("tools/media_keys_audit.ts", "unit", 120),
     suite("tools/gamepad_poll_audit.ts", "unit", 120),
     suite("tools/gamepad_slots_audit.ts", "unit", 120),
     suite("tools/gamepad_motion_audit.ts", "unit", 120),
@@ -761,6 +762,13 @@ pub static SUITES: &[Suite] = &[
         tier: "e2e",
         timeout: 900,
         selectors: &["websockets", "webrtc", "wayland", "alone"],
+        name: None,
+    },
+    Suite {
+        path: "e2e/media_player.spec.ts",
+        tier: "e2e",
+        timeout: 900,
+        selectors: &["websockets", "webrtc", "wayland"],
         name: None,
     },
     Suite {
