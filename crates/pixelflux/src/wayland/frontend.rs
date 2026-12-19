@@ -614,11 +614,12 @@ pub struct OutputNode {
 }
 
 /// A host-capture layout request in flight for one display: the epoch of the apply it
-/// rode on, the size the capture was configured for, and the geometry readers parked
-/// behind it, answered once the host has decided so they report the size actually
-/// captured (the realized-geometry barrier).
+/// rode on, when it was issued, the size the capture was configured for, and the geometry
+/// readers parked behind it, answered once the host has decided so they report the size
+/// actually captured (the realized-geometry barrier).
 pub struct PendingHostLayout {
     pub epoch: u64,
+    pub issued: std::time::Instant,
     pub want: (i32, i32),
     pub geometry_waiters: Vec<std::sync::mpsc::Sender<(i32, i32, f64)>>,
 }

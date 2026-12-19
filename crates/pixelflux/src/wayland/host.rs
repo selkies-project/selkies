@@ -338,9 +338,10 @@ pub(crate) struct FrameSink {
     pub(crate) index: usize,
     /// The output's cursor as its stream's metas describe it, for the consumer to draw.
     pub(crate) cursor: Arc<Mutex<HostCursor>>,
-    /// The pixel size the output's last PipeWire stream negotiated, published by its format
-    /// callback (`pwcapture::Shared`); the host-mode check reports it as the current output
-    /// size so a capture fed by another rank's stream does not restart at the wrong mode.
+    /// The pixel size the output's PipeWire stream negotiated, published by its format
+    /// callback (`pwcapture::Shared`) while the stream lives; the host-mode check reports it as
+    /// the current output size so a capture fed by another rank's stream does not restart at
+    /// the wrong mode.
     pub(crate) stream_size: Arc<Mutex<Option<(i32, i32)>>>,
 }
 
@@ -355,7 +356,8 @@ impl FrameSink {
         true
     }
 
-    /// Record the pixel size this output's PipeWire stream negotiated, `None` when it withdrew.
+    /// Record the pixel size this output's PipeWire stream negotiated, `None` when it withdrew
+    /// the format or ended.
     pub(crate) fn set_stream_size(&self, size: Option<(i32, i32)>) {
         *self.stream_size.lock().unwrap() = size;
     }
@@ -1118,8 +1120,9 @@ struct OutputHandle {
     /// The output's stream-buffer pixel size, which its portal stream updates
     /// (`FrameSink::stream_size`).
     stream_size: Arc<Mutex<Option<(i32, i32)>>>,
-    /// Whether this output's frames come through an xdg-desktop-portal PipeWire stream, whose
-    /// negotiated size is the only current mode it can report.
+    /// Whether this host monitor's frames come through the session's portal stream, whose
+    /// negotiated size is the only current mode it can report. A grown display's monitor takes
+    /// its size from the display instead.
     portal_capture: bool,
 }
 
@@ -1431,7 +1434,7 @@ impl HostSession {
             } else {
                 portal.clone().filter(|_| !native_capture)
             };
-            let portal_capture = portal_ctl.is_some();
+            let portal_capture = portal_ctl.is_some() && !grown;
             let (dma_formats, cursor_tx, geoms) = (
                 dma_formats.clone(),
                 cursor_tx.clone(),
@@ -1612,7 +1615,8 @@ impl HostSession {
 
     /// The current mode of the host output backing `display_id` (physical
     /// pixels), as the host last announced it — what a capture follows when the
-    /// host keeps its own mode instead of taking the requested one.
+    /// host keeps its own mode instead of taking the requested one. A monitor fed by a
+    /// portal stream reports the size that stream negotiated, while it has one.
     pub fn current_output_size(&self, display_id: u32) -> Option<(i32, i32)> {
         let rank = self.output_index_for(display_id)?;
         let output = self.outputs.get(rank)?;
@@ -1621,30 +1625,29 @@ impl HostSession {
         // fed by that stream, and the size its frames actually arrive in is the only
         // mode it can run at; reporting the rank's own wl_output mode restarts the
         // capture at a size no frame ever arrives in.
-        if let Some(size) = *output.stream_size.lock().unwrap()
+        if output.portal_capture
+            && let Some(size) = *output.stream_size.lock().unwrap()
             && size.0 > 0
             && size.1 > 0
         {
             return Some(size);
-        }
-        if output.portal_capture {
-            return None;
         }
         let registry_idx = *self.order.get(rank)?;
         let size = *self.sizes.lock().unwrap().get(registry_idx)?;
         (size.0 > 0 && size.1 > 0).then_some(size)
     }
 
-    /// True while a portal-fed output has an assigned stream that has not published its
-    /// negotiated size yet, so `current_output_size` is unknown rather than a rank-local
-    /// `wl_output` mode that may belong to another monitor.
+    /// True while a portal-fed host monitor has no negotiated stream size to report yet: its
+    /// session is still opening, or assigns it a stream that has not negotiated. The caller
+    /// then waits for that size, up to the host's own deadline, rather than settling at once on
+    /// the output's `wl_output` mode, which may belong to another monitor than the one the
+    /// portal shares; an output the live session shares no stream for, or a dead session,
+    /// settles on that mode at once.
     pub fn output_size_pending(&self, display_id: u32) -> bool {
         let Some(rank) = self.output_index_for(display_id) else {
             return false;
         };
-        let Some(output) = self.outputs.get(rank) else {
-            return false;
-        };
+        let output = &self.outputs[rank];
         if !output.portal_capture
             || output
                 .stream_size
@@ -1654,11 +1657,15 @@ impl HostSession {
         {
             return false;
         }
-        let Some(live) = self.portal.as_ref().and_then(|c| c.live()) else {
+        let Some(ctl) = &self.portal else {
             return false;
         };
-        let assignment = assign_streams(&live.session.streams, &self.geoms);
-        assignment.stream_for_rank(rank).is_some()
+        match ctl.live() {
+            Some(live) => assign_streams(&live.session.streams, &self.geoms)
+                .stream_for_rank(rank)
+                .is_some(),
+            None => !ctl.dead(),
+        }
     }
 
     /// Number a layout request and hand it to the control thread.

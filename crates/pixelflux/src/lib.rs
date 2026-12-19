@@ -3244,9 +3244,14 @@ fn reconcile_host_layouts(state: &mut AppState) {
                 // Unanswered: the host has not ruled, so its announced mode may still be
                 // the one from before the request.
                 None => continue,
-                Some(_) if host.output_size_pending(id) => {
-                    // The portal stream feeding this output has not negotiated its size yet:
-                    // keep the request pending rather than settling on another mode.
+                Some(_)
+                    if host.output_size_pending(id)
+                        && pending.issued.elapsed() < wayland::host::LAYOUT_DEADLINE =>
+                {
+                    // The portal session feeding this output is still opening, or its stream
+                    // has not negotiated a size: wait for that size, as long as a host may take
+                    // to rule, rather than settle on the output's own mode, which may be
+                    // another monitor's.
                     continue;
                 }
                 Some(_) => host_layout_resolution(pending.want, host.current_output_size(id)),
@@ -3915,6 +3920,7 @@ fn start_capture_on_display(
             display_id,
             wayland::frontend::PendingHostLayout {
                 epoch,
+                issued: Instant::now(),
                 want: (settings.width, settings.height),
                 geometry_waiters: std::mem::take(&mut geometry_waiters),
             },

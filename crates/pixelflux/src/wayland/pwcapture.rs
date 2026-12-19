@@ -1231,6 +1231,8 @@ impl Drop for PwStream {
                 (self.shared.api.stream_destroy)(self.stream);
             }
         });
+        // After the destroy, so no format callback can publish a size again.
+        self.shared.sink.set_stream_size(None);
     }
 }
 
