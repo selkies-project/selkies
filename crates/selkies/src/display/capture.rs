@@ -257,6 +257,7 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
 
     cs.use_wayland = Some(p.is_wayland);
     cs.recording_socket = server.recording_socket().to_string();
+    cs.vnc_url = server.vnc_url().to_string();
     cs.wayland_host_display = server.wayland_host_display().to_string();
     cs.cursor_size = server.cursor_size() as i32;
     cs.cursor_size_cap = if p.cursor_size_cap_hint > 0 {
@@ -278,7 +279,7 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
 }
 
 /// Whether two capture settings agree on everything structural, so a running capture is kept
-/// across a reconfiguration: the codec, the encoder path, its threading, the chroma, the bit depth, and the rate-control mode. Everything else applies live.
+/// across a reconfiguration: the codec, the encoder path, its threading, the chroma, the bit depth, the rate-control mode, and the capture source (a VNC URL change switches the backend). Everything else applies live.
 pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
     a.codec == b.codec
         && a.use_cpu == b.use_cpu
@@ -286,6 +287,7 @@ pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
         && a.video_fullcolor == b.video_fullcolor
         && a.video_bit_depth == b.video_bit_depth
         && a.video_cbr_mode == b.video_cbr_mode
+        && a.vnc_url == b.vnc_url
 }
 
 /// The cursor payload a client is sent: the PNG as base64, the image's real pixel size (not

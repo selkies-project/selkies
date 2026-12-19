@@ -146,12 +146,7 @@ fn cu_listeners(bind: &str) -> Result<Vec<TcpListener>, String> {
     for addr in addrs {
         match bind_listener(addr) {
             Ok(listener) => listeners.push(listener),
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT)
-                ) =>
-            {
+            Err(e) if addr_unavailable(&e) => {
                 skipped.push(format!("{addr} ({e})"));
             }
             Err(e) => return Err(format!("cannot bind {addr}: {e}")),
@@ -169,9 +164,27 @@ fn cu_listeners(bind: &str) -> Result<Vec<TcpListener>, String> {
     Ok(listeners)
 }
 
+/// Whether a bind failed because the host lacks the address or its address family, so
+/// another address of the bind can be tried.
+#[cfg(target_os = "linux")]
+fn addr_unavailable(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT)
+    )
+}
+
+/// Whether a bind failed because the host lacks the address, so another address of the
+/// bind can be tried.
+#[cfg(not(target_os = "linux"))]
+fn addr_unavailable(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AddrNotAvailable
+}
+
 /// A listening socket on `addr`, IPv6-only for an IPv6 address so `[::]` and
 /// `0.0.0.0` can share a port: the standard library binds `[::]` dual-stack and
 /// offers no way to change that before the bind.
+#[cfg(target_os = "linux")]
 fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 
@@ -247,6 +260,13 @@ fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { TcpListener::from_raw_fd(sock.into_raw_fd()) })
+}
+
+/// A listening socket on `addr` through the standard library's bind: Windows keeps
+/// `[::]` IPv6-only on its own, so `[::]` and `0.0.0.0` share a port.
+#[cfg(not(target_os = "linux"))]
+fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::bind(addr)
 }
 
 /// Expose the captured desktop to an AI agent over HTTP, so a Computer Use client can drive
@@ -564,6 +584,7 @@ mod tests {
             .port()
     }
 
+    #[cfg(target_os = "linux")]
     fn v6only(listener: &TcpListener) -> libc::c_int {
         use std::os::fd::AsRawFd;
         let mut value: libc::c_int = -1;
@@ -595,6 +616,7 @@ mod tests {
                 .iter()
                 .all(|l| l.local_addr().unwrap().ip().is_unspecified())
         );
+        #[cfg(target_os = "linux")]
         if let Some(v6) = listeners.iter().find(|l| l.local_addr().unwrap().is_ipv6()) {
             assert_eq!(listeners.len(), 2);
             assert_eq!(v6only(v6), 1);

@@ -235,6 +235,7 @@ mod tests {
     //! alone, and a catalog lists what the panel would.
 
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::symlink;
 
     const METADATA: &str = "include:\n  - name: firefox\n    full_name: Firefox\n    description: Browser\n    icon: firefox.svg\n";
@@ -285,12 +286,15 @@ mod tests {
         ] {
             assert_eq!(icon(name), None, "not a file name: {name:?}");
         }
-        symlink(folder.join("SHALAYER"), folder.join("metadata/img/out.svg")).unwrap();
-        assert_eq!(
-            icon("out.svg"),
-            None,
-            "a link leading out of the image directory"
-        );
+        #[cfg(target_os = "linux")]
+        {
+            symlink(folder.join("SHALAYER"), folder.join("metadata/img/out.svg")).unwrap();
+            assert_eq!(
+                icon_path(&source, "out.svg"),
+                None,
+                "a link leading out of the image directory"
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

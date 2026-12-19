@@ -10,6 +10,9 @@
 //! measurements (`cleanup_bench`) and the encode benchmarks (`benches/encode.rs`) drive the
 //! pipeline with them; nothing in a capture reads them.
 
+#[cfg(not(target_os = "linux"))]
+use crate::geometry::{Physical, Rectangle};
+#[cfg(target_os = "linux")]
 use smithay::utils::{Physical, Rectangle};
 
 /// A document taller than the screen: dense text in a few colors on white, a title bar, and a

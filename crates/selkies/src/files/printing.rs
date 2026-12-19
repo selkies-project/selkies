@@ -28,22 +28,36 @@
 //! this process (`PR_SET_PDEATHSIG`): one killed
 //! outright would otherwise leave the scheduler holding the socket and the program for the
 //! next start to trip over.
+//!
+//! Off Linux no CUPS scheduler runs: Windows watches the spool itself with
+//! `ReadDirectoryChangesW` (`spool_win`), and elsewhere the watcher's start answers the failure
+//! a Linux session that cannot watch the spool does. The queue's start reports the absence a
+//! host without CUPS installed does, while the routes still hand over documents that land in
+//! the spool by other means.
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
-use std::ffi::{CString, OsStr};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use nix::unistd::AccessFlags;
 
-use super::confine::{FileRoot, Pinned};
+#[cfg(target_os = "linux")]
+use nix::unistd::AccessFlags;
+#[cfg(target_os = "linux")]
+use std::ffi::{CString, OsStr};
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+use super::confine::{FileRoot, Pinned, mtime_pair};
 use super::transfer::{FileServe, audited_file_response};
 use super::{FilesState, RequestAuth, text};
 use crate::http::auth::Grant;
@@ -60,10 +74,13 @@ pub const DEFAULT_QUEUE_INFO: &str = "Selkies printer";
 /// RFC 8011 `name(127)`).
 const MAX_QUEUE_NAME_LEN: usize = 127;
 
-/// The queue's CUPS backend, written into the scheduler's private tree.
-const BACKEND: &[u8] = include_bytes!("../../assets/cups/backend");
-/// The queue's PPD, as shipped (A4).
+/// The queue's PPD, as shipped (A4). Linux alone: the CUPS queue it names is the Linux
+/// spool's own.
+#[cfg(target_os = "linux")]
 const PPD: &str = include_str!("../../assets/cups/selkies.ppd");
+/// The queue's CUPS backend, written into the scheduler's private tree.
+#[cfg(target_os = "linux")]
+const BACKEND: &[u8] = include_bytes!("../../assets/cups/backend");
 
 /// The print spool: `configured` when set (`~` expanded), else `selkies/print` under the XDG
 /// state directory, as the server's other state is.
@@ -90,9 +107,14 @@ pub fn spool_path_in(configured: &str, state_home: Option<&str>, home: &str) -> 
 }
 
 /// `name` when it names a document in the spool, else `None`: a path, a hidden or partial
-/// file, or anything that is not a PDF is refused.
+/// file, or anything that is not a PDF is refused. Off Linux the backslash is a path
+/// separator too, so a name holding one is a path there and refused with the slashes.
 pub fn document_name(name: &str) -> Option<&str> {
     if name.is_empty() || name.contains('/') || name.starts_with('.') || name.contains('\0') {
+        return None;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if name.contains('\\') {
         return None;
     }
     name.to_lowercase().ends_with(".pdf").then_some(name)
@@ -112,7 +134,8 @@ pub fn pending(spool: &Path) -> Vec<(String, u64)> {
             if !meta.is_file() {
                 return None;
             }
-            let mtime = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            let (secs, nsec) = mtime_pair(&meta);
+            let mtime = i128::from(secs) * 1_000_000_000 + i128::from(nsec);
             Some((mtime, name, meta.len()))
         })
         .collect();
@@ -181,6 +204,7 @@ pub fn default_paper(ppd: &str, requested: &str) -> (String, Option<String>) {
 pub type OnDocument = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
 /// Announces each document that lands whole in the spool (module docs).
+#[cfg(target_os = "linux")]
 pub struct SpoolWatcher {
     stop: Arc<AtomicBool>,
     reader: Option<std::thread::JoinHandle<()>>,
@@ -189,9 +213,11 @@ pub struct SpoolWatcher {
 
 /// The inotify events the watcher reads: a name created, moved in, opened, modified, or
 /// closed after writing.
+#[cfg(target_os = "linux")]
 const WATCH_MASK: u32 =
     libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_OPEN | libc::IN_MODIFY | libc::IN_CLOSE_WRITE;
 
+#[cfg(target_os = "linux")]
 impl SpoolWatcher {
     /// Watch `spool`, creating it where missing, and call `on_document` for each whole file
     /// whose name `accepts` takes; fails where inotify cannot watch the directory.
@@ -243,6 +269,7 @@ impl SpoolWatcher {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for SpoolWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -252,6 +279,7 @@ impl Drop for SpoolWatcher {
 
 /// The reader thread: poll the inotify descriptor, parse each event into its mask and name,
 /// and send them on; closes the descriptor when told to stop or when the receiver is gone.
+#[cfg(target_os = "linux")]
 fn read_events(fd: i32, stop: &AtomicBool, tx: &tokio::sync::mpsc::UnboundedSender<(u32, String)>) {
     let mut buf = vec![0u8; 64 * 1024];
     while !stop.load(Ordering::Relaxed) {
@@ -293,6 +321,7 @@ fn read_events(fd: i32, stop: &AtomicBool, tx: &tokio::sync::mpsc::UnboundedSend
 
 /// The announcing task: a document moved in or closed after writing is announced at once; one
 /// merely created is announced after [`SETTLE_SECONDS`] unless it is opened or modified first.
+#[cfg(target_os = "linux")]
 async fn announce_loop(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<(u32, String)>,
     spool: PathBuf,
@@ -322,11 +351,62 @@ async fn announce_loop(
 }
 
 /// Announce `name` where it is still in the spool.
+#[cfg(target_os = "linux")]
 fn announce(spool: &Path, name: &str, on_document: &OnDocument) {
     let Ok(meta) = std::fs::metadata(spool.join(name)) else {
         return;
     };
     on_document(name, meta.len());
+}
+
+/// The native Windows spool watcher, with the same whole-document contract as inotify.
+#[cfg(target_os = "windows")]
+pub struct SpoolWatcher {
+    inner: super::spool_win::Watcher,
+}
+
+#[cfg(target_os = "windows")]
+impl SpoolWatcher {
+    /// Watch the spool directory for whole documents a virtual printer wrote there.
+    pub fn start(
+        spool: PathBuf,
+        accepts: fn(&str) -> bool,
+        on_document: OnDocument,
+    ) -> std::io::Result<SpoolWatcher> {
+        let filtered: OnDocument = Arc::new(move |name: &str, size: u64| {
+            if accepts(name) {
+                on_document(name, size);
+            }
+        });
+        super::spool_win::Watcher::start(spool, filtered).map(|inner| SpoolWatcher { inner })
+    }
+
+    /// Stop the watcher and join its reader thread.
+    pub fn stop(&mut self) {
+        self.inner.stop();
+    }
+}
+
+/// The watcher where no directory-change events are implemented (module docs).
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub struct SpoolWatcher;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl SpoolWatcher {
+    /// Report that this host has no spool watcher.
+    pub fn start(
+        _spool: PathBuf,
+        _accepts: fn(&str) -> bool,
+        _on_document: OnDocument,
+    ) -> std::io::Result<SpoolWatcher> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no spool watcher is wired for this OS",
+        ))
+    }
+
+    /// There is no watcher to stop.
+    pub fn stop(&mut self) {}
 }
 
 /// The refusals every caller meets before its role is read: printing off, then another
@@ -392,6 +472,7 @@ pub async fn handle_print_document(
 
 /// The first `name` in an absolute directory of the `:`-separated `path` the caller may
 /// `access` with `mode`: a file, never a directory ([`crate::core::find_on_search_path`]).
+#[cfg(target_os = "linux")]
 fn which_in(path: &str, name: &str, mode: AccessFlags) -> Option<PathBuf> {
     crate::core::find_on_search_path(OsStr::new(path), name, |candidate, metadata| {
         metadata.is_file() && nix::unistd::access(candidate, mode).is_ok()
@@ -413,6 +494,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// Escape a directive value for CUPS `printers.conf` (matching `cupsFilePutConf`: `cupsFileGetConf`
 /// treats unescaped `#` as an inline comment to end of line and strips only a `\` immediately
 /// before `#`, leaving `\\` and `\n` literal).
+#[cfg(target_os = "linux")]
 fn escape_cups_conf_value(value: &str) -> String {
     value.replace('#', "\\#")
 }
@@ -466,6 +548,7 @@ pub fn queue_names(configured: &str) -> (String, String) {
 }
 
 /// The session's print queue (module docs).
+#[cfg(target_os = "linux")]
 pub struct PrintQueue {
     /// The scheduler's state root.
     pub root: PathBuf,
@@ -482,6 +565,7 @@ pub struct PrintQueue {
     process: Option<tokio::process::Child>,
 }
 
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::disallowed_methods,
     reason = "the scheduler's own tree under the runtime directory, and the scheduler it runs"
@@ -819,12 +903,45 @@ impl PrintQueue {
     }
 }
 
-#[cfg(test)]
+/// The queue where no CUPS scheduler runs (module docs): a start reports the absence a host
+/// without CUPS installed does, one line telling the story, and no job is ever scheduled.
+#[cfg(not(target_os = "linux"))]
+pub struct PrintQueue;
+
+#[cfg(not(target_os = "linux"))]
+impl PrintQueue {
+    /// A queue spooling to `spool`; nothing runs until a start, and no start starts anything.
+    pub fn new(_spool: PathBuf) -> Self {
+        PrintQueue
+    }
+
+    /// The configured queue name, ignored where no CUPS scheduler runs.
+    pub fn with_name(self, _configured: &str) -> Self {
+        self
+    }
+
+    /// Start; always reports that no scheduler runs, one line telling the story, the answer a
+    /// host without CUPS installed gets.
+    pub async fn start(&mut self) -> bool {
+        log::info!(
+            target: "printing",
+            "No CUPS scheduler on this OS: documents printed into the spool are still handed over, but there is no Selkies queue to print to"
+        );
+        false
+    }
+
+    /// Nothing was started, so there is nothing to stop.
+    pub async fn stop(&mut self) {}
+}
+
+/// CUPS, its PPD files, and its process protocol are Linux's print path.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     //! Names, the spool's place, the paper, pending documents, the watcher, the scheduler's
     //! discovery, and the state root's claim.
 
     use super::*;
+    #[cfg(target_os = "linux")]
     use parking_lot::Mutex;
 
     #[test]
@@ -948,6 +1065,8 @@ mod tests {
         std::fs::remove_dir_all(&spool).unwrap();
     }
 
+    /// The watcher reads inotify; the scheduler cases read the Unix file mode.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_watcher_announces_whole_documents_once() {
         let root = scratch();
@@ -1071,6 +1190,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_state_root_is_this_users_alone() {
         let tmp = scratch();

@@ -25,6 +25,7 @@ import { RESOLUTION_PRESETS, STREAMING_MODES, WEBCAM_ENCODER_OPTIONS, canPlayEnc
 import { useSettings } from "@/state/settings-context";
 import { setHideOnBlur, useHideOnBlur } from "@/state/hide-on-blur";
 import { t, tl } from "@/i18n";
+import { sessionPageURL } from "../../../selkies-web-core/lib/page-url.ts";
 
 /** Enlarges a native range on coarse pointers, where a finger is the thumb. */
 const TOUCH_RANGE = "pointer-coarse:h-8";
@@ -198,6 +199,18 @@ export function DisplaySettings() {
   const { addScreen, renderable, isSecondaryDisplay } = useDashboard();
   return (
     <>
+      {renderable.secondScreen && (
+        <div className="flex gap-2">
+          <ActionButton className="flex-1" variant={isSecondaryDisplay ? "outline" : "secondary"} aria-pressed={!isSecondaryDisplay}
+            onClick={() => { if (isSecondaryDisplay) window.location.href = sessionPageURL(""); }}>
+            <Clip>{t('sections.screen.display1Button')}</Clip>
+          </ActionButton>
+          <ActionButton className="flex-1" variant={isSecondaryDisplay ? "secondary" : "outline"} aria-pressed={isSecondaryDisplay}
+            onClick={() => { if (!isSecondaryDisplay) window.location.href = sessionPageURL("display2-right"); }}>
+            <Clip>{t('sections.screen.display2Button')}</Clip>
+          </ActionButton>
+        </div>
+      )}
       {!isSecondaryDisplay && renderable.secondScreen && (
         <ActionButton className="w-full" onClick={addScreen} title={hint(t('sections.screen.addScreenButton'), t('sections.screen.addScreenTitle'))}>
           <Clip>{t('sections.screen.addScreenButton')}</Clip>

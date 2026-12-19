@@ -614,7 +614,7 @@ pub fn sanitize(name: &str, value: Option<&Json>) -> Option<Json> {
     settings::settings().sanitize_client_setting(name, value, "ws")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::ws::testkit::settings_installed;

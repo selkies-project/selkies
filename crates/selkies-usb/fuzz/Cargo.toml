@@ -1,0 +1,51 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Fuzz targets for the wire codecs of a USB device shared over a Selkies
+# session, built with `cargo fuzz` (nightly) and run by ClusterFuzzLite
+# (.clusterfuzzlite/, .github/workflows/fuzz.yaml). Each target drives the
+# public decoders of selkies-usb the way the server does; the crate links no
+# library at all.
+[package]
+name = "selkies-usb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+selkies-usb = { path = ".." }
+
+[[bin]]
+name = "tunnel"
+path = "fuzz_targets/tunnel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "usbip"
+path = "fuzz_targets/usbip.rs"
+test = false
+doc = false
+bench = false
+
+# A crate of its own, outside the workspace above it.
+[workspace]
+members = ["."]
+
+# The workspace's lint table, which a crate outside the workspace does not inherit.
+[lints.clippy]
+assigning_clones = "deny"
+cast_lossless = "deny"
+cloned_instead_of_copied = "deny"
+implicit_clone = "deny"
+large_types_passed_by_value = "deny"
+needless_collect = "deny"
+rc_buffer = "deny"
+redundant_clone = "deny"
+trivially_copy_pass_by_ref = "deny"

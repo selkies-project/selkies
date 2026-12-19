@@ -9,7 +9,7 @@
 //! side is the suites under `tests/e2e`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -44,6 +44,7 @@ use crate::ws::testkit::{
 };
 
 type Log = Arc<Mutex<Vec<String>>>;
+#[cfg(target_os = "linux")]
 type Rect = (i32, i32, i32, i32);
 
 fn logged(log: &Log) -> Vec<String> {
@@ -270,6 +271,7 @@ struct FakePlane {
     root: Mutex<(i32, i32)>,
     rounding: i32,
     refuse_grow: AtomicBool,
+    retired: AtomicUsize,
     capability: Mutex<(bool, String)>,
     /// The refresh the outputs run at: what the last resize or refresh request carried.
     refresh: Mutex<Option<f64>>,
@@ -285,6 +287,7 @@ impl FakePlane {
             root: Mutex::new(root),
             rounding: 8,
             refuse_grow: AtomicBool::new(false),
+            retired: AtomicUsize::new(0),
             capability: Mutex::new((true, String::new())),
             refresh: Mutex::new(None),
             hold_resize: Mutex::new(None),
@@ -296,7 +299,9 @@ impl FakePlane {
 impl DisplayPlane for FakePlane {
     async fn ensure_window_manager(&self, _display_count: usize) {}
 
-    async fn retire_displays(&self) {}
+    async fn retire_displays(&self) {
+        self.retired.fetch_add(1, Ordering::Relaxed);
+    }
 
     async fn root_size(&self) -> Option<(i32, i32)> {
         Some(*self.root.lock())
@@ -558,6 +563,7 @@ fn quick() -> Timings {
 }
 
 /// Replay the steps, and list every moment a pinned capture lay past the root.
+#[cfg(target_os = "linux")]
 fn region_past_root(log: &[String], root: (i32, i32), rects: &[(&str, Rect)]) -> Vec<String> {
     let mut root = root;
     let mut rects: HashMap<String, Rect> = rects.iter().map(|(d, r)| (d.to_string(), *r)).collect();
@@ -583,6 +589,8 @@ fn region_past_root(log: &[String], root: (i32, i32), rects: &[(&str, Rect)]) ->
 
 // The capture region.
 
+/// The display-mode transition these cases measure is the X server’s, not Windows output fit.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn capture_region_shrink_moves_before_the_root() {
     let rig = Rig::new((2368, 1304), quick());
@@ -603,6 +611,7 @@ async fn capture_region_shrink_moves_before_the_root() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn capture_region_grow_moves_after_the_root() {
     let rig = Rig::new((1920, 1000), quick());
@@ -692,6 +701,7 @@ async fn the_outputs_refresh_at_the_fastest_display_of_the_layout() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_resize_during_a_layout_pass_is_the_size_the_display_keeps() {
     let rig = Rig::new((1920, 1080), quick());
@@ -710,6 +720,7 @@ async fn a_resize_during_a_layout_pass_is_the_size_the_display_keeps() {
     assert_eq!(rig.primary().geometry(), (1600, 900, None));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn capture_region_wider_and_shorter_grows_to_the_union() {
     let rig = Rig::new((1920, 1080), quick());
@@ -722,6 +733,7 @@ async fn capture_region_wider_and_shorter_grows_to_the_union() {
     assert!(region_past_root(&steps, (1920, 1080), &[("primary", (0, 0, 1918, 1080))]).is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn capture_region_root_follow_and_no_capture_move_nothing() {
     let rig = Rig::new((1920, 1080), quick());
@@ -746,6 +758,43 @@ async fn capture_region_root_follow_and_no_capture_move_nothing() {
     ));
     rig.service.resize_primary_display("1918x1000").await;
     assert_eq!(rig.steps()[0], "root 1920 1000", "the root alone changes");
+}
+
+/// Windows realizes the client-sized monitor mode and makes the capture follow that whole output.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_resize_realizes_monitor_mode_and_follows_root() {
+    let rig = Rig::new((1280, 800), quick());
+    let pipeline = FakePipeline::new(&rig.log, "primary", 1280, 800, None).capturing();
+    rig.set_primary(pipeline.clone());
+
+    rig.service.resize_primary_display("960x600").await;
+    assert_eq!(pipeline.geometry(), (960, 600, None));
+    assert_eq!(*rig.plane.root.lock(), (960, 600));
+    assert_eq!(
+        rig.steps(),
+        [
+            "root 960 600",
+            "follow primary",
+            "restart",
+            "revive primary"
+        ]
+    );
+
+    let steps = rig.steps();
+    rig.service.resize_primary_display("960x600").await;
+    assert_eq!(rig.steps(), steps, "a repeated mode-set is not needed");
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_shutdown_retires_dynamic_displays_once() {
+    let rig = Rig::new((1280, 800), quick());
+    rig.set_primary(FakePipeline::new(&rig.log, "primary", 1280, 800, None).capturing());
+    rig.service.shutdown().await;
+    assert_eq!(rig.plane.retired.load(Ordering::Relaxed), 1);
+    rig.service.shutdown().await;
+    assert_eq!(rig.plane.retired.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -2026,6 +2075,8 @@ fn started(rig: &Rig) -> bool {
     rig.steps().iter().any(|s| s.starts_with("start"))
 }
 
+/// First-frame geometry is measured through the X11 resize sequence on this host.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_size_holds_a_first_capture_for_its_page() {
     // Its resize starts the capture.

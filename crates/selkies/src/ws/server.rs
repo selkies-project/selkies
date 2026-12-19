@@ -1643,6 +1643,12 @@ impl WsService {
     /// an initial `SETTINGS`, and a client's own carries the geometry, so a resize ahead of it
     /// is left to it: waited for here, it would hold the loop that has to read that `SETTINGS`.
     pub async fn handle_resize(&self, resolution: &str, display_id: &str) {
+        // A VNC framebuffer owns its geometry: a client's window size cannot resize the guest,
+        // and a display reconfigure here would restart the capture and drop its single viewer.
+        if !settings().vnc_url().is_empty() {
+            debug!(target: "display", "VNC source owns the framebuffer size; ignoring resize to {resolution}");
+            return;
+        }
         if !*self.settings_received.borrow() {
             debug!(target: "ws", "Ignoring resize request received before initial SETTINGS.");
             return;
@@ -1944,6 +1950,10 @@ impl WsService {
         payload.insert(
             "ws_max_message_bytes".into(),
             json!({"value": crate::settings::WS_MAX_MESSAGE_BYTES}),
+        );
+        payload.insert(
+            "server_os".into(),
+            json!({"value": if cfg!(target_os = "windows") { "windows" } else { "linux" }}),
         );
         let (available, _) = self.second_screen_availability();
         if !available
@@ -2908,9 +2918,11 @@ impl WsService {
                 cs.encode_node_path.clear();
             }
         } else {
-            // A codec the resolved probe serves no hardware backend for opens in software, so it
-            // starts with the routing the reconciler would otherwise reopen it with.
-            if backends.is_some() && hardware.is_none() {
+            // A codec the resolved Linux probe serves no hardware backend for opens in software,
+            // so it starts with the routing the reconciler would otherwise reopen it with. The
+            // Windows backend discovers its adapter and NVENC session per capture instead of
+            // publishing a render-node table; its empty startup table is not a software verdict.
+            if cfg!(target_os = "linux") && backends.is_some() && hardware.is_none() {
                 cs.encode_node_index = -1;
                 cs.encode_node_path.clear();
             }
@@ -3933,9 +3945,21 @@ impl WsService {
         let _ = tokio::time::timeout(Duration::from_secs_f64(BOUNDED_SEND_SECONDS), send).await;
     }
 
-    /// Tell a display's controller what its capture streams and how.
+    /// Tell a display's controller what its capture streams and how, and on Windows the
+    /// geometry its capture actually produced, which an aspect-fit source can change.
     pub(crate) async fn publish_stream_info(&self, display_id: &str, info: Map<String, Json>) {
         let reconcile = info.get("encoder").and_then(Json::as_str).is_some();
+        let fitted = if cfg!(target_os = "windows") {
+            match (
+                info.get("width").and_then(Json::as_i64),
+                info.get("height").and_then(Json::as_i64),
+            ) {
+                (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         if let Some(client) = self.controller_socket(display_id) {
             self.send_stream_message(
                 client,
@@ -3945,6 +3969,14 @@ impl WsService {
         }
         if reconcile {
             self.schedule_reference_reconcile(display_id);
+        }
+        if let (Some((width, height)), Some(client)) = (fitted, self.controller_socket(display_id))
+        {
+            self.send_stream_message(
+                client,
+                json!({"type": "stream_resolution", "displayId": display_id, "width": width, "height": height}),
+            )
+            .await;
         }
     }
 
@@ -4463,7 +4495,9 @@ impl WsService {
             {
                 warn!(target: "ws", "The extended layout {total_w}x{total_h} could not be realized; clamping to the realized size below.");
             }
-            layouts = requested;
+            if !cfg!(target_os = "windows") || requested.len() != 1 {
+                layouts = requested;
+            }
             self.clamp_to_realized_root(
                 &mut layouts,
                 &mut keep,
@@ -4472,6 +4506,8 @@ impl WsService {
                 stream_fps,
             )
             .await;
+            #[cfg(target_os = "windows")]
+            self.retarget_realized_windows(&layouts, &mut keep).await;
         } else {
             let scale = self
                 .st
@@ -4617,7 +4653,13 @@ impl WsService {
             let fresh = wanted
                 .filter(|_| alive)
                 .and_then(|l| self.capture_settings(&did, l));
-            match fresh.filter(|f| structurally_same(f, &old)) {
+            // Windows realizes the mode before deciding whether WGC must be replaced: the
+            // realized-layout pass stops a changed output, while rates and tunables stay live
+            // throughout the layout operation. A VNC framebuffer cannot be resized by the browser;
+            // keep its capture alive through window-size changes, since restarting it would drop
+            // the console's single viewer.
+            let vnc = !settings().vnc_url().is_empty();
+            match fresh.filter(|f| vnc || structurally_same(f, &old)) {
                 Some(mut fresh) => {
                     if (fresh.width, fresh.height) != (old.width, old.height) {
                         self.settle_depth_on_resize(&did, &mut fresh);
@@ -4633,7 +4675,8 @@ impl WsService {
 
     /// X11, kept captures: grow first, shrink after, since a region outside the root fails the
     /// grab and kills the capture thread. At the framebuffer's bound a layout past the root
-    /// restarts after the mode-set.
+    /// restarts after the mode-set. Windows has no X framebuffer to retarget and takes this
+    /// path never; `classify_running_captures` restarts its changed output geometry instead.
     async fn retarget_kept_x11(
         &self,
         layouts: &Layouts,
@@ -4641,7 +4684,7 @@ impl WsService {
         total_w: i32,
         total_h: i32,
     ) {
-        if keep.is_empty() {
+        if keep.is_empty() || cfg!(target_os = "windows") {
             return;
         }
         let (cur_w, cur_h) = self
@@ -4677,6 +4720,36 @@ impl WsService {
                     keep.remove(&did);
                     self.stop_capture_for_display(&did).await;
                 }
+            }
+        }
+    }
+
+    /// Carry Windows' realized output sizes into the clients and reopen any WGC capture whose
+    /// classification used the requested rather than realized geometry.
+    #[cfg(target_os = "windows")]
+    async fn retarget_realized_windows(&self, layouts: &Layouts, keep: &mut HashSet<String>) {
+        for (display_id, layout) in layouts {
+            let previous = {
+                let mut st = self.st.lock();
+                let previous = st
+                    .instances
+                    .get(display_id)
+                    .map(|instance| (instance.settings.width, instance.settings.height));
+                if let Some(display) = st.displays.get_mut(display_id) {
+                    display.width = layout.w;
+                    display.height = layout.h;
+                }
+                if display_id == PRIMARY_DISPLAY {
+                    st.seeds.display_width = layout.w;
+                    st.seeds.display_height = layout.h;
+                }
+                previous
+            };
+            if keep.contains(display_id)
+                && previous.is_some_and(|(w, h)| (w, h) != (layout.w, layout.h))
+            {
+                keep.remove(display_id);
+                self.stop_capture_for_display(display_id).await;
             }
         }
     }
@@ -4950,6 +5023,12 @@ impl WsService {
         for display_id in ids {
             self.ensure_backpressure_stopped(&display_id, true).await;
         }
+        let running: Vec<String> = self.st.lock().instances.keys().cloned().collect();
+        for display_id in running {
+            self.stop_capture_for_display(&display_id).await;
+        }
+        #[cfg(target_os = "windows")]
+        self.deps.display.retire_displays().await;
     }
 
     /// Shut the plane down; idempotent. Closes every socket with 4000 and no `KILL`: `KILL` is

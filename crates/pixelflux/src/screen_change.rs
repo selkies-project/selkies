@@ -14,6 +14,7 @@
 //!   report damaged rectangles or full-screen changes directly to [`global`].
 //! - On X11, a lightweight background watcher subscribes to `DAMAGE` on the root window and
 //!   feeds each non-empty damage region to [`global`].
+//! - On Windows, each delivered capture frame reports a whole-display change to [`global`].
 //!
 //! Tiny-pixel churn (such as a blinking text caret below [`MIN_SIGNIFICANT_PIXELS`]) is ignored
 //! so a cursor blink never tricks a waiter into thinking the screen updated. Waiters block on a

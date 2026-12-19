@@ -8,7 +8,10 @@
 resolver = "3"
 members = [
     "crates/selkies",
+    "crates/selkies-display-agent",
     "crates/selkies-rtc",
+    "crates/selkies-usb",
+    "crates/selkies-device-link",
     "crates/pixelflux",
     "crates/pcmflux",
     "crates/selkies-wm",

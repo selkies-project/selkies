@@ -33,8 +33,12 @@
 //! `ui_unfocused_image` names is served the same way, in place of [`UNFOCUSED_IMAGE`], and its
 //! `none` as an image with nothing in it, so the client asks for one name whatever is set.
 
+use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::extract::{OriginalUri, Request, State};
@@ -42,8 +46,9 @@ use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use tokio::io::{AsyncRead, AsyncSeek};
 use tower::ServiceExt;
-use tower_http::services::fs::{Backend, TokioBackend};
+use tower_http::services::fs::{Backend, File as BackendFile};
 use tower_http::services::{ServeDir, ServeFile};
 
 use super::embedded::{self, EMBEDDED, EmbeddedClient};
@@ -345,25 +350,69 @@ fn pin_inside(root: &Path, name: &str) -> Option<Pinned> {
 }
 
 /// `ServeDir`'s filesystem for one request: the entry the check pinned, whatever path it is
-/// asked for. With the index and the default extension off, `ServeDir` asks for the requested
-/// file alone, so its answers (the directory's 404, the type from the request's name, `HEAD`,
-/// a `Range`, the conditionals) read the object the check resolved, through its
-/// [`Pinned::proc_path`], and never a name looked up again.
+/// asked for. With the index and default extension off, `ServeDir` asks for the requested file
+/// alone, so its type, `HEAD`, `Range`, and conditional answers read that object. Opens clone the
+/// held descriptor and metadata comes from the same object, never a name looked up again.
 #[derive(Clone)]
 struct PinnedEntry(Arc<Pinned>);
 
+/// The Tokio file tower-http reads and seeks, opened from a [`Pinned`] object rather than a name.
+#[derive(Debug)]
+struct PinnedFile(tokio::fs::File);
+
+impl AsyncRead for PinnedFile {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncSeek for PinnedFile {
+    fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
+        Pin::new(&mut self.0).start_seek(position)
+    }
+
+    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Pin::new(&mut self.0).poll_complete(cx)
+    }
+}
+
+impl BackendFile for PinnedFile {
+    type Metadata = std::fs::Metadata;
+    type MetadataFuture<'a> =
+        Pin<Box<dyn Future<Output = io::Result<std::fs::Metadata>> + Send + 'a>>;
+
+    fn metadata(&self) -> Self::MetadataFuture<'_> {
+        Box::pin(async move { self.0.metadata().await })
+    }
+}
+
 impl Backend for PinnedEntry {
-    type File = <TokioBackend as Backend>::File;
-    type Metadata = <TokioBackend as Backend>::Metadata;
-    type OpenFuture = <TokioBackend as Backend>::OpenFuture;
-    type MetadataFuture = <TokioBackend as Backend>::MetadataFuture;
+    type File = PinnedFile;
+    type Metadata = std::fs::Metadata;
+    type OpenFuture = Pin<Box<dyn Future<Output = io::Result<PinnedFile>> + Send>>;
+    type MetadataFuture = Pin<Box<dyn Future<Output = io::Result<std::fs::Metadata>> + Send>>;
 
     fn open(&self, _path: PathBuf) -> Self::OpenFuture {
-        TokioBackend.open(self.0.proc_path())
+        let pinned = self.0.clone();
+        Box::pin(async move {
+            let file = tokio::task::spawn_blocking(move || pinned.open_file())
+                .await
+                .map_err(io::Error::other)??;
+            Ok(PinnedFile(tokio::fs::File::from_std(file)))
+        })
     }
 
     fn metadata(&self, _path: PathBuf) -> Self::MetadataFuture {
-        TokioBackend.metadata(self.0.proc_path())
+        let pinned = self.0.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || pinned.metadata())
+                .await
+                .map_err(io::Error::other)?
+        })
     }
 }
 
@@ -540,6 +589,7 @@ mod tests {
         std::fs::write(web.join("core.js"), "let core = 1;").unwrap();
         std::fs::write(web.join("macro.docm"), vec![7u8; 4096]).unwrap();
         std::fs::create_dir_all(web.join("sub")).unwrap();
+        #[cfg(target_os = "linux")]
         std::os::unix::fs::symlink("core.js", web.join("alias.js")).unwrap();
         let plain = || ServeDir::new(&web).append_index_html_on_directories(false);
         let (_, first, _) = answer(plain(), &Method::GET, "core.js", &[]).await;
@@ -565,11 +615,16 @@ mod tests {
             ),
             ("core.js", Method::GET, unmodified.to_vec()),
             ("macro.docm", Method::GET, vec![]),
-            ("alias.js", Method::GET, vec![]),
             ("sub", Method::GET, vec![]),
             ("sub/", Method::GET, vec![]),
             ("sub/../core.js", Method::GET, vec![]),
         ];
+        #[cfg(target_os = "linux")]
+        let cases = {
+            let mut cases = cases;
+            cases.push(("alias.js", Method::GET, vec![]));
+            cases
+        };
         for (rel, method, headers) in &cases {
             assert!(resolves_inside(&web, rel), "{rel}");
             let pinned = pin_inside(&web, rel).expect("pinned");

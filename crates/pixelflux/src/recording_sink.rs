@@ -14,13 +14,19 @@
 
 use std::fs;
 use std::io::{ErrorKind, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+/// The socket the fan-out listens on: the kernel's AF_UNIX on Linux, Windows' own where the
+/// recording tools run there. The session-user hardening below is Linux's SO_PEERCRED.
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+#[cfg(not(target_os = "linux"))]
+use uds_windows::UnixListener;
 
 use crate::encoders::codec::{Codec, VIDEO_HEADER_LEN, WIRE_VIDEO};
 use crate::encoders::frame_rate::FrameRate;
@@ -101,7 +107,12 @@ impl RecordingSink {
     fn bind(path: String, fps: FrameRate) -> std::io::Result<Self> {
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
+        #[cfg(target_os = "linux")]
         crate::webcam::server::restrict_to_owner(&path)?;
+        #[cfg(not(target_os = "linux"))]
+        eprintln!(
+            "[recording_sink] {path}: socket access follows the file's ACL, which this build does not restrict"
+        );
         listener.set_nonblocking(true)?;
 
         let clients: Arc<Mutex<Vec<ClientHandle>>> = Arc::new(Mutex::new(Vec::new()));
@@ -118,6 +129,7 @@ impl RecordingSink {
             while !shutdown_acc.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        #[cfg(target_os = "linux")]
                         if !crate::webcam::server::peer_is_session_user(stream.as_raw_fd()) {
                             continue;
                         }
@@ -447,7 +459,8 @@ mod prefix_tests {
     }
 }
 
-#[cfg(test)]
+/// The Unix-domain socket and its `/tmp` name are the transport this measurement drives.
+#[cfg(all(test, target_os = "linux"))]
 mod cost_tests {
     //! The sink's isolation contract, measured: feeding a frame must cost nothing when no
     //! recorder is connected (empty-clients early return), microseconds when a healthy

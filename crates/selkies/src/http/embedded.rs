@@ -312,6 +312,7 @@ mod tests {
         assert_ne!(tag, web_bundle::etag(b"two"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_bundle_is_listed_by_slash_separated_names_in_order_through_links() {
         let root = crate::http::testing::tempfile_dir("selkies-web-bundle-");

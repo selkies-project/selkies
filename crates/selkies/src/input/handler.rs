@@ -41,7 +41,9 @@ use super::keysyms::{
     lower_case_keysym, printable_codepoint, text_to_layout_keysyms, text_to_wayland_keysyms,
     xkey_name,
 };
-use super::pointer::{PointerEcho, PointerTracker, caret_message};
+#[cfg(target_os = "linux")]
+use super::pointer::caret_message;
+use super::pointer::{PointerEcho, PointerTracker};
 use super::seat::{CAPS_LOCKED, WaylandSeat};
 use super::wayland_keymap::WaylandKeymapOwner;
 use super::x11_link::X11Link;
@@ -140,8 +142,16 @@ impl InputConfig {
         let s = crate::settings::settings();
         Self {
             is_wayland: s.wayland().on,
-            pen_tablet: s.wayland_host_display().trim().is_empty()
-                || pixelflux::uinput::available(),
+            pen_tablet: {
+                #[cfg(target_os = "linux")]
+                {
+                    s.wayland_host_display().trim().is_empty() || pixelflux::uinput::available()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    false
+                }
+            },
             x_display: None,
             enable_cursors: s.enable_cursors().on,
             cursor_size: s.cursor_size(),
@@ -463,10 +473,12 @@ impl Dispatcher {
             self.reset_keyboard().await;
         }
         self.start_tasks();
+        #[cfg(target_os = "linux")]
         if !self.cfg.is_wayland && self.cfg.atspi_caret {
             self.follow_atspi_caret();
         }
         if self.cfg.is_wayland {
+            #[cfg(target_os = "linux")]
             self.report_text_caret();
             self.take_wayland_keymap().await;
             self.push_wayland_base_layout(false).await;
@@ -480,6 +492,7 @@ impl Dispatcher {
     /// (`caret_message`), so the page of its display composes its input method's text there.
     /// The compositor's caret thread hands each report to the transport itself, since neither
     /// waits to queue a system action.
+    #[cfg(target_os = "linux")]
     fn report_text_caret(self: &Arc<Self>) {
         let Some(seat) = &self.seat else { return };
         let me = Arc::downgrade(self);
@@ -494,6 +507,7 @@ impl Dispatcher {
 
     /// Tell every page where the focused text field's caret is on an X11 session, as the
     /// applications report it on the accessibility bus ([`super::atspi_caret`]).
+    #[cfg(target_os = "linux")]
     fn follow_atspi_caret(self: &Arc<Self>) {
         let me = Arc::downgrade(self);
         super::atspi_caret::watch(
@@ -511,6 +525,7 @@ impl Dispatcher {
     }
 
     /// Send one caret, or its absence, to every page, and keep it for a page that joins after.
+    #[cfg(target_os = "linux")]
     fn tell_caret(&self, caret: Option<pixelflux::sink::TextCaret>) {
         let message = caret_message(&self.host.display_layouts(), caret);
         self.state.lock().caret = Some(message.clone());
@@ -523,8 +538,8 @@ impl Dispatcher {
         self.state.lock().caret.clone()
     }
 
-    /// Start the background tasks: the Wayland keyboard worker, the stale-key sweep, and the
-    /// repeat loop. Each holds the handler weakly and ends with it.
+    /// Start the background tasks: the Wayland keyboard worker, the Windows cursor monitor,
+    /// the stale-key sweep, and the repeat loop. Each holds the handler weakly and ends with it.
     pub(crate) fn start_tasks(self: &Arc<Self>) {
         let mut tasks = Vec::new();
         if self.cfg.is_wayland {
@@ -558,11 +573,44 @@ impl Dispatcher {
                 h.key_repeat_tick().await;
             }
         }));
+        #[cfg(target_os = "windows")]
+        {
+            let me = Arc::downgrade(self);
+            let monitor = std::thread::Builder::new()
+                .name("windows-cursor".into())
+                .spawn(move || {
+                    super::windows_link::follow_input_desktop();
+                    let mut identity = None;
+                    loop {
+                        let Some(h) = me.upgrade() else { break };
+                        // A VNC framebuffer already carries the guest's cursor: publishing the
+                        // host's cursor here would draw a second one that follows the browser.
+                        if h.cfg.enable_cursors
+                            && crate::settings::settings().vnc_url().is_empty()
+                            && let Some(image) =
+                                super::windows_link::poll_windows_cursor(&mut identity)
+                        {
+                            let cursor = {
+                                let mut st = h.state.lock();
+                                let cap = st.cursor_size_cap;
+                                let debug_log = h.cfg.cursor_debug;
+                                st.cursor_encoder.encode(&image, cap, debug_log)
+                            };
+                            h.host.send_cursor(&cursor);
+                        }
+                        drop(h);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            if let Err(e) = monitor {
+                error!(target: "input", "Failed to start the Windows cursor monitor: {e}");
+            }
+        }
         self.state.lock().tasks.extend(tasks);
     }
 
     /// Install an X thread built elsewhere (a test's fake connection).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn install_x(&self, worker: XWorker) {
         self.state.lock().x = Some(worker);
     }
@@ -1047,10 +1095,12 @@ impl Dispatcher {
     }
 
     /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
-    /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`).
-    /// The display config tells the page (`pen`); elsewhere a pen is the mouse.
+    /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`),
+    /// or an installed host digitizer (Windows). The display config tells the page (`pen`);
+    /// elsewhere a pen is the mouse.
     pub fn pen_available(&self) -> bool {
-        self.finger_scroll_available() && self.cfg.pen_tablet
+        (self.finger_scroll_available() && self.cfg.pen_tablet)
+            || (cfg!(target_os = "windows") && super::pen::installed())
     }
 
     /// A touchpad's scroll on the Wayland seat, or its end with None, behind any key still
@@ -1102,6 +1152,14 @@ impl Dispatcher {
         down: bool,
         neutralize: Option<bool>,
     ) {
+        // A live VNC capture drives the remote machine directly: the keysym the
+        // client produced travels as itself in an RFB KeyEvent — the guest's VNC
+        // server owns the keysym-to-key mapping, so the host's keyboard shim,
+        // XTEST, and virtual-keymap logic all stay out of the way.
+        if let Some(vnc) = pixelflux::vnc::live_input() {
+            let _ = vnc.send(pixelflux::vnc::VncInput::Key { keysym, down });
+            return;
+        }
         let (keysym, neutralize, held_level_mods, shortcut_held) = {
             let mut st = self.state.lock();
             let mut keysym = keysym;
@@ -2219,7 +2277,10 @@ impl Dispatcher {
     /// One-shot fetch of the current X cursor as a client message, for seeding a newly connected
     /// client; None when unavailable or on Wayland.
     pub async fn current_cursor(self: &Arc<Self>) -> Option<CursorMessage> {
-        if self.cfg.is_wayland || !self.cfg.enable_cursors {
+        if self.cfg.is_wayland
+            || !self.cfg.enable_cursors
+            || !crate::settings::settings().vnc_url().is_empty()
+        {
             return None;
         }
         let x = self.x()?;
@@ -2602,7 +2663,7 @@ pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<S
         .unwrap_or(capture)
         .to_string();
     let runtime = std::path::Path::new(runtime);
-    if !(runtime.is_absolute() && !runtime.components().any(|c| c == Component::ParentDir)) {
+    if !runtime.is_absolute() || runtime.components().any(|c| c == Component::ParentDir) {
         return None;
     }
     let entries = std::fs::read_dir(runtime).ok()?;
@@ -2613,10 +2674,14 @@ pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<S
             if !name.starts_with("wayland-") || name.ends_with(".lock") || name == cap_base {
                 return None;
             }
+            #[cfg(target_os = "linux")]
             let meta = std::fs::metadata(e.path()).ok()?;
-            use std::os::unix::fs::FileTypeExt;
-            if !meta.file_type().is_socket() {
-                return None;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !meta.file_type().is_socket() {
+                    return None;
+                }
             }
             // A stale wayland-* file left by a dead compositor must not be adopted; it would
             // silently break clipboard and input.
@@ -2649,8 +2714,16 @@ pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<S
 
 /// Whether a Wayland socket accepts a connection right now (rejecting a stale socket file with
 /// no listener).
+#[cfg(target_os = "linux")]
 fn wl_socket_live(path: &std::path::Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// No Unix socket exists off Linux, so nothing answers live: the app-compositor detection
+/// finds no socket to adopt, and a named app compositor is always re-detected.
+#[cfg(not(target_os = "linux"))]
+fn wl_socket_live(_path: &std::path::Path) -> bool {
+    false
 }
 
 /// The `xdotool key` argument for a keysym the shim could not inject, and the character an

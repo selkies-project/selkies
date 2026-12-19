@@ -9243,6 +9243,8 @@ class WorkerWebSocket {
               // for an unlocked bool keeps the client's persisted value.
               const ce = obj.settings && obj.settings.command_enabled;
               serverCommandEnabled = (ce && typeof ce.value === 'boolean') ? ce.value : true;
+              const so = obj.settings && obj.settings.server_os;
+              if (window.webrtcInput && typeof window.webrtcInput.setServerWindows === 'function' && so && typeof so.value === 'string') window.webrtcInput.setServerWindows(so.value === 'windows');
               // The start policy reads the server values (same reasoning as
               // command_enabled) and runs before the held initial audio
               // request is resolved, so nothing is started only to be stopped.

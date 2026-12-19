@@ -151,6 +151,7 @@ fn vulkan_api_version() -> String {
 
 /// Every library directory's `gbm`, the directories libgbm loads backends from on one system or
 /// another.
+#[cfg(target_os = "linux")]
 fn gbm_backend_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
     dirs.iter()
         .map(|d| d.join("gbm"))
@@ -162,6 +163,7 @@ fn gbm_backend_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// load it: outside `GBM_BACKENDS_PATH` where that is set, else outside the `gbm` beside the
 /// first libgbm in `dirs`, which is the one directory Mesa's libgbm searches by default. Where
 /// no libgbm is found, any library directory's `gbm` counts.
+#[cfg(target_os = "linux")]
 fn unseen_nvidia_gbm_backend(dirs: &[PathBuf], configured: Option<&str>) -> Option<PathBuf> {
     let backend = "nvidia-drm_gbm.so";
     let searched: Vec<PathBuf> = match configured.filter(|v| !v.is_empty()) {
@@ -259,23 +261,26 @@ pub fn driver_files(runtime_dir: &Path, get: impl Fn(&str) -> Option<String>) ->
         }
     }
 
-    let dirs = library_dirs();
-    let configured = get("GBM_BACKENDS_PATH");
-    if let Some(found) = unseen_nvidia_gbm_backend(&dirs, configured.as_deref()) {
-        let dir = root.join("gbm");
-        let link = dir.join("nvidia-drm_gbm.so");
-        if fs::create_dir_all(&dir).is_ok()
-            && (link.exists() || std::os::unix::fs::symlink(&found, &link).is_ok())
-        {
-            // GBM_BACKENDS_PATH replaces libgbm's own directory, where Mesa keeps its backend.
-            let rest = match configured {
-                Some(v) => v.split(':').map(str::to_string).collect::<Vec<_>>(),
-                None => gbm_backend_dirs(&dirs)
-                    .iter()
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .collect(),
-            };
-            env.insert("GBM_BACKENDS_PATH".into(), prepend_path(&dir, rest));
+    #[cfg(target_os = "linux")]
+    {
+        let dirs = library_dirs();
+        let configured = get("GBM_BACKENDS_PATH");
+        if let Some(found) = unseen_nvidia_gbm_backend(&dirs, configured.as_deref()) {
+            let dir = root.join("gbm");
+            let link = dir.join("nvidia-drm_gbm.so");
+            if fs::create_dir_all(&dir).is_ok()
+                && (link.exists() || std::os::unix::fs::symlink(&found, &link).is_ok())
+            {
+                // GBM_BACKENDS_PATH replaces libgbm's own directory, where Mesa keeps its backend.
+                let rest = match configured {
+                    Some(v) => v.split(':').map(str::to_string).collect::<Vec<_>>(),
+                    None => gbm_backend_dirs(&dirs)
+                        .iter()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .collect(),
+                };
+                env.insert("GBM_BACKENDS_PATH".into(), prepend_path(&dir, rest));
+            }
         }
     }
     env
@@ -494,11 +499,13 @@ mod tests {
         None
     }
 
+    #[cfg(target_os = "linux")]
     fn touch(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"").unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_nvidia_gbm_backend_beside_libgbm_is_left_where_it_is() {
         let tmp = tempfile::tempdir().unwrap();
@@ -509,6 +516,7 @@ mod tests {
         assert_eq!(unseen_nvidia_gbm_backend(&[own, other], None), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_nvidia_gbm_backend_outside_libgbms_own_directory_is_found() {
         let tmp = tempfile::tempdir().unwrap();
@@ -526,6 +534,7 @@ mod tests {
         assert_eq!(unseen_nvidia_gbm_backend(&dirs, Some(&listed)), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_standalone_nvidia_gbm_backend_is_found_and_none_is_not_invented() {
         let tmp = tempfile::tempdir().unwrap();
@@ -542,6 +551,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn without_libgbm_any_library_directorys_gbm_counts() {
         let tmp = tempfile::tempdir().unwrap();

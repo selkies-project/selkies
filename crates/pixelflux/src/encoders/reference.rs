@@ -765,10 +765,10 @@ impl ReferenceWindow {
                 let Some(&(oldest, _, _)) = self.recent.front() else {
                     return Invalidation::Ignored;
                 };
-                if !self
+                if self
                     .age
                     .behind(frame_id)
-                    .is_some_and(|b| b > u64::from(self.age.newest.wrapping_sub(oldest)))
+                    .is_none_or(|b| b <= u64::from(self.age.newest.wrapping_sub(oldest)))
                 {
                     return Invalidation::Ignored;
                 }
@@ -1163,10 +1163,10 @@ impl ReferenceSlots {
                 let Some(&(oldest, _)) = self.recent.front() else {
                     return Invalidation::Ignored;
                 };
-                if !self
+                if self
                     .age
                     .behind(frame_id)
-                    .is_some_and(|b| b > u64::from(self.age.newest.wrapping_sub(oldest)))
+                    .is_none_or(|b| b <= u64::from(self.age.newest.wrapping_sub(oldest)))
                 {
                     return Invalidation::Ignored;
                 }

@@ -98,10 +98,11 @@ Resolution, scaling, the color scheme, cursors, and the second display.
 
 ## Backends
 
-The X11 or Wayland capture backend and the GPU it renders on.
+The local X11, Wayland, or Windows capture backend, a remote VNC source, and the GPU it renders on.
 
 | Setting | Default | Description |
 | --- | --- | --- |
+| `--vnc-url`<br>`SELKIES_VNC_URL` | (empty)<br>str | VNC (RFB) source to stream instead of the local desktop, for a machine's power-on/BIOS/boot screens a desktop capture cannot see: tcp://host:port for a classic server, ws://host:port/path for one behind a WebSocket bridge. Empty (default) captures the local desktop as always. The VNC source decodes Raw rect updates into BGRA and encodes through the same software H.264 rung; keys and pointer ride the RFB event stream. |
 | `--wayland`<br>`SELKIES_WAYLAND`<br>`PIXELFLUX_WAYLAND` | `false`<br>bool | Run the Wayland (headless compositor) backend instead of X11 capture/input (default: X11); PIXELFLUX_WAYLAND remains as a legacy fallback. |
 | `--wm`<br>`SELKIES_WM` | `false`<br>bool | Manage the session's windows in the selkies process, on whichever backend runs: on Wayland the capture compositor places, frames, focuses, and stacks its clients itself and runs Xwayland for the X11 ones, so no labwc nests inside it; on X11 selkies claims the screen's window manager selection, so no openbox runs. The openbox-format rc.xml and menu.xml the images configure are read as they stand. |
 | `--desktop`<br>`SELKIES_DESKTOP` | `false`<br>bool | Start the session on the selkies-desktop shell (the panel, start menu, taskbar, wallpaper, and file manager) over the Selkies window manager, started and kept running by the server, rather than on the application alone; implies --wm. A user's switch from the window manager's menus is kept for the next session and wins over this unless it is locked. |

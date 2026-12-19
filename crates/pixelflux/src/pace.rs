@@ -1785,7 +1785,7 @@ mod pacing_tests {
             while t >= next_src {
                 // A host capture copies into two buffers, one the frame on screen: while a frame
                 // it delivered waits untaken it copies nothing, and the host's frames go by.
-                if !(host && !src.is_empty()) {
+                if !host || src.is_empty() {
                     src.push((next_src, run.src_frames));
                 }
                 run.src_frames += 1;

@@ -336,7 +336,7 @@ pub async fn listen(serving: &Serving) -> Result<Listener, String> {
     .map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::http::testing::{self, TestServer};

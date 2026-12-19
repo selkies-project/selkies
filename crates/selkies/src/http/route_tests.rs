@@ -4031,7 +4031,9 @@ fn implied(
         Access::ComputerUse => ComputerUseRefusal,
         Access::Master if secure && presented == Presented::MasterToken => Reached("controller"),
         Access::Master if secure => BearerChallenge,
-        _ if presented == Presented::ComputerUseToken && path == "/api/recording" => {
+        _ if presented == Presented::ComputerUseToken
+            && matches!(path, "/api/recording" | "/api/wait") =>
+        {
             Reached("controller")
         }
         _ => credentialed,
@@ -4224,6 +4226,10 @@ const BELOW_CONTROLLER: &[(&str, &str)] = &[
     ("GET /api/apps/img/{name} Viewer", "the catalog's icons"),
     ("GET /api/recording Viewer", "the recorder's state"),
     ("GET /api/screenshot Viewer", "what the stream shows"),
+    (
+        "GET /api/wait Viewer",
+        "screen activity the stream already shows",
+    ),
     ("GET /api/websockets Socket", "checks its own token"),
     ("GET /api/websockets/ Socket", "checks its own token"),
     ("GET /api/ws Socket", "checks its own token"),

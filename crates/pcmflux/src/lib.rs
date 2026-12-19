@@ -26,7 +26,9 @@
 //! [`State`], `last_error`, and [`Error`], and swept by [`stop_all`]. The `python` feature
 //! adds the `pcmflux` extension module (`python.rs`), thin wrappers over these types that
 //! read settings by attribute name, export a frame through the buffer protocol, call the
-//! capture callback on the delivery thread, and release the GIL around every join.
+//! capture callback on the delivery thread, and release the GIL around every join. In-process
+//! consumers declare a compatible track ahead of capture with [`opus_stream_info`] and
+//! [`OpusStreamInfo`].
 //!
 //! Concurrency design (the invariants below are load-bearing):
 //!   - A lifecycle mutex serializes joining/reassigning the capture thread.
@@ -54,16 +56,27 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{JoinHandle, ThreadId};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 use libpulse_binding as pulse;
+#[cfg(target_os = "linux")]
 use pulse::callbacks::ListResult;
+#[cfg(target_os = "linux")]
 use pulse::channelmap::Map as ChannelMap;
+#[cfg(target_os = "linux")]
 use pulse::context::{Context, FlagSet as CtxFlags};
+#[cfg(target_os = "linux")]
 use pulse::def::BufferAttr;
+#[cfg(target_os = "linux")]
 use pulse::mainloop::standard::Mainloop;
+#[cfg(target_os = "linux")]
 use pulse::sample::{Format, Spec};
+#[cfg(target_os = "linux")]
 use pulse::stream::{FlagSet as StreamFlags, PeekResult, Stream};
+#[cfg(target_os = "linux")]
 use pulse::time::MicroSeconds;
 
 /// Non-panicking `eprintln!` replacement that swallows write errors (e.g. EPIPE) instead
@@ -77,10 +90,13 @@ macro_rules! elog {
     }};
 }
 
+#[cfg(unix)]
 mod ogg_sink;
 #[cfg(feature = "python")]
 mod python;
 mod red;
+#[cfg(target_os = "windows")]
+mod wasapi;
 
 use red::RED_MAX_DISTANCE;
 
@@ -90,8 +106,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Returns the calling thread's OS tid (`gettid` syscall) so a stop/start issued from
 /// inside the sink can detect it is on one of the run's own threads and avoid self-joining.
 #[inline]
+#[cfg(target_os = "linux")]
 fn gettid() -> i64 {
     unsafe { libc::syscall(libc::SYS_gettid) as i64 }
+}
+
+#[cfg(target_os = "windows")]
+fn gettid() -> i64 {
+    i64::from(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() })
 }
 
 /// `start_state`: no worker has run yet, or the last run stopped cleanly.
@@ -116,6 +138,7 @@ const STOP_EXTERNAL: i64 = -1;
 
 /// PulseAudio mainloop pump timeout (~20 ms) — upper bound on how long a pending
 /// stop can go unobserved even when the audio source delivers nothing.
+#[cfg(target_os = "linux")]
 const PUMP_TIMEOUT_US: u64 = 20 * 1000;
 /// Max Opus output packet size in bytes per stream; sizes the emit buffer pool.
 const MAX_OPUS_PACKET: usize = 4000;
@@ -181,7 +204,7 @@ fn sounds(v: f32) -> bool {
 /// whose byte length overflows `RED_MAX_LEN` (10 bits) is skipped, so `n_red` counts only
 /// what fit. The second byte's top bit is not part of `n_red`: it is `WS_QUIET`, set by the
 /// emit path on the silent frame that ends a sound.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn build_ws_body(
     primary: &[u8],
     primary_pts: u64,
@@ -640,6 +663,58 @@ impl AudioFrame {
     }
 }
 
+/// The Opus stream description an in-process consumer needs to declare its track. Its fields
+/// carry the Ogg Opus identification values without tying Rust consumers to an Ogg transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpusStreamInfo {
+    pub channels: u8,
+    /// Encoder lookahead in 48 kHz samples, which an Opus decoder discards first.
+    pub pre_skip: u16,
+    pub input_sample_rate: u32,
+    pub mapping_family: u8,
+    /// Multistream count, coupled count, and channel mapping for family 1; empty for family 0.
+    pub mapping: Vec<u8>,
+}
+
+/// Describe the Opus stream `settings` produces, including the encoder's actual lookahead.
+/// This creates and discards an encoder but opens no audio device. A following capture start
+/// applies the same validated settings and encoder application, so the declared track matches.
+pub fn opus_stream_info(settings: &AudioCaptureSettings) -> Result<OpusStreamInfo, Error> {
+    let parsed = settings.validate()?;
+    let mut encoder = PcmEncoder::new(
+        parsed.sample_rate,
+        parsed.channels,
+        parsed.use_vbr,
+        parsed.opus_bitrate,
+        parsed.opus_complexity,
+    )
+    .map_err(Error::Start)?;
+    let scale = 48_000 / u64::from(parsed.sample_rate);
+    let pre_skip = (encoder.lookahead().max(0) as u64 * scale).min(u64::from(u16::MAX)) as u16;
+    let channels = u8::try_from(parsed.channels)
+        .map_err(|_| Error::Settings("channel count does not fit Opus".to_string()))?;
+    let (mapping_family, mapping) = match multiopus_layout(parsed.channels) {
+        Some((streams, coupled, table)) => {
+            let mut mapping = vec![
+                u8::try_from(streams)
+                    .map_err(|_| Error::Settings("stream count does not fit Opus".to_string()))?,
+                u8::try_from(coupled)
+                    .map_err(|_| Error::Settings("coupled count does not fit Opus".to_string()))?,
+            ];
+            mapping.extend_from_slice(table);
+            (1, mapping)
+        }
+        None => (0, Vec::new()),
+    };
+    Ok(OpusStreamInfo {
+        channels,
+        pre_skip,
+        input_sample_rate: parsed.sample_rate,
+        mapping_family,
+        mapping,
+    })
+}
+
 impl fmt::Debug for AudioFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AudioFrame")
@@ -891,6 +966,7 @@ fn spawn_worker(
     match std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
             unsafe {
                 let _ = libc::setpriority(libc::PRIO_PROCESS, gettid() as libc::id_t, -15);
             }
@@ -1288,6 +1364,7 @@ fn playback_registry() -> &'static Mutex<Vec<Weak<PbShared>>> {
 /// The `timeout_us` bound is what makes a pending stop observable within ~20 ms even when
 /// the audio source delivers nothing, since every loop that calls this re-checks
 /// `stop_pending()` between pumps.
+#[cfg(target_os = "linux")]
 fn pump(ml: &mut pulse::mainloop::standard::Mainloop, timeout_us: u64) -> bool {
     if ml.prepare(Some(MicroSeconds(timeout_us))).is_err() {
         return false;
@@ -1322,6 +1399,7 @@ fn multiopus_layout(channels: i32) -> Option<(i32, i32, &'static [u8])> {
 /// AIFF default, which at six channels names front-left-of-center, front-right-of-center, and
 /// rear-center instead of the surround pair and LFE, and at eight has no map at all, so the
 /// stream cannot even be created. `None` for mono and stereo, whose defaults are right.
+#[cfg(target_os = "linux")]
 fn surround_channel_map(channels: i32) -> Option<&'static str> {
     match channels {
         6 => Some("front-left,front-right,front-center,lfe,rear-left,rear-right"),
@@ -1710,7 +1788,7 @@ impl BufferPool {
     /// Take a fully initialized buffer of exactly `buf_size` length, recycling a
     /// pooled one when available. The runtime path takes through `PoolTaker`; this direct,
     /// locking form serves the unit tests.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn take(&self) -> Vec<u8> {
         let recycled = self.bufs.lock().unwrap_or_else(|e| e.into_inner()).pop();
         match recycled {
@@ -1830,7 +1908,9 @@ struct RunState<'a> {
     total_samples_processed: u64,
     /// The Ogg Opus stream on the output socket, and the 48 kHz samples one input
     /// sample is worth for its granule positions.
+    #[cfg(unix)]
     ogg: Option<ogg_sink::OggSink>,
+    #[cfg(unix)]
     ogg_scale: u64,
     first_sound_detected: bool,
     current_applied_bitrate: i32,
@@ -1968,6 +2048,7 @@ impl<'a> RunState<'a> {
         self.tail_sounding = !silent && self.accum[n - held..n].iter().copied().any(sounds);
         self.chunks_encoded += 1;
         self.bytes_encoded += encoded as u64;
+        #[cfg(unix)]
         if let Some(sink) = self.ogg.as_mut() {
             sink.write_packet(
                 &data[prefix..prefix + encoded],
@@ -2006,6 +2087,7 @@ impl<'a> RunState<'a> {
     /// pause starts at), since no frame is left to carry the mark, so a player plays out what
     /// it holds rather than waiting for more. A raw Opus capture has nothing to frame it with,
     /// and its RTP timestamps carry the pause already.
+    #[cfg(target_os = "linux")]
     fn emit_quiet(&mut self, pts: u64) {
         if std::mem::take(&mut self.sounding)
             && self.inner.emit_audio_header.load(Ordering::Relaxed)
@@ -2102,6 +2184,7 @@ impl<'a> RunState<'a> {
 /// Drop order matters (declaration order): the stream must die first, then its
 /// owning context, then the mainloop both pulse threads pump — the reverse of
 /// the build. A wrong order is a use-after-free on the libpulse side.
+#[cfg(target_os = "linux")]
 struct PaCaptureSession {
     stream: Stream,
     /// Must outlive the stream (the connection owns it); never read after open.
@@ -2111,6 +2194,7 @@ struct PaCaptureSession {
 }
 
 /// Why a session failed to open: drives the retry policy of the caller.
+#[cfg(target_os = "linux")]
 enum SessionOpenError {
     /// The named source is absent at startup (misconfiguration-ish); the caller gives it
     /// only its short bring-up window rather than the full startup retry budget.
@@ -2130,6 +2214,7 @@ enum SessionOpenError {
 /// it is reported as `DeviceNotFound` and the caller spends only a short window on it;
 /// the same device vanishing mid-run (PulseAudio/PipeWire restart kills every source) is
 /// transient and must be retried or audio never comes back.
+#[cfg(target_os = "linux")]
 fn pa_capture_session_open(
     inner: &Inner,
     spec: &Spec,
@@ -2249,6 +2334,7 @@ fn pa_capture_session_open(
     })
 }
 
+#[cfg(target_os = "linux")]
 fn capture_run(
     inner: &Arc<Inner>,
     settings: &AudioCaptureSettings,
@@ -2618,6 +2704,7 @@ fn capture_run(
 /// One PulseAudio session for playback: mainloop, context, and the playback stream, all
 /// recreated together on reconnect — the mirror of `PaCaptureSession`, with the same
 /// drop-order requirement (stream first, then its context, then the mainloop).
+#[cfg(target_os = "linux")]
 struct PaPlaybackSession {
     stream: Stream,
     /// Must outlive the stream (the connection owns it); never read after open.
@@ -2633,6 +2720,7 @@ struct PaPlaybackSession {
 /// Every failure is `Transient`: `connect_playback` resolves a sink name asynchronously,
 /// so a wrong device name and a server that is still coming up are the same failed stream
 /// state here, and the caller's retry budget is what bounds either one.
+#[cfg(target_os = "linux")]
 fn pa_playback_session_open(
     inner: &Inner,
     spec: &Spec,
@@ -2738,6 +2826,7 @@ fn pa_playback_session_open(
 /// Each drain feeds `StandingDepth`, and depth that stood through a whole window is
 /// spliced out of the queue's head, so the uplink's delay returns to the sink's own
 /// buffer after a burst and does not grow with a client clock running fast.
+#[cfg(target_os = "linux")]
 fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQueue) {
     inner
         .debug_logging
@@ -2969,7 +3058,10 @@ impl AudioCapture {
         let parsed = settings.validate()?;
 
         let t_inner = inner.clone();
+        #[cfg(target_os = "linux")]
         let body = move || capture_run(&t_inner, &parsed, sink);
+        #[cfg(target_os = "windows")]
+        let body = move || wasapi::capture_run(&t_inner, &parsed, sink);
         let my_thread = spawn_worker(&self.shared.thread, &inner, "pcmflux-capture", body)
             .ok_or_else(|| Error::Start("capture thread spawn failed".to_string()))?;
 
@@ -3151,7 +3243,10 @@ impl AudioPlayback {
 
         let queue = self.shared.queue.clone();
         let t_inner = inner.clone();
+        #[cfg(target_os = "linux")]
         let body = move || playback_run(&t_inner, &parsed, &queue);
+        #[cfg(target_os = "windows")]
+        let body = move || wasapi::playback_run(&t_inner, &parsed, &queue);
         let my_thread = spawn_worker(&self.shared.thread, &inner, "pcmflux-playback", body)
             .ok_or_else(|| Error::Start("playback thread spawn failed".to_string()))?;
 
@@ -3249,7 +3344,7 @@ pub fn stop_all() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

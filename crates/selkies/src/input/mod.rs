@@ -41,7 +41,7 @@
 //! so input never stalls behind a slow display server. The handler's state sits behind one
 //! mutex held for the length of a decision and never across an await.
 //!
-//! The verbs the dispatcher parses: `kd`/`ku`/`kr`/`kh`, `m`/`m2`, `p`, `sf`/`sfe`, `co,end`,
+//! The verbs the dispatcher parses: `kd`/`ku`/`kr`/`kh`, `m`/`m2`, `pen`, `p`, `sf`/`sfe`, `co,end`,
 //! `vp`, `_pointer_echo`, `r`, `s`, `vb`, `ab`, `_arg_fps`, `_f`, `_l`,
 //! `_stats_video`/`_stats_audio`, `_rc`, `_crf`, `SETTINGS`, `SET_NATIVE_CURSOR_RENDERING`,
 //! `REQUEST_KEYFRAME`, `cmd`, `pong`; `js` goes to the [`GamepadSink`] and the clipboard verbs
@@ -50,9 +50,18 @@
 //! is its own (`START_VIDEO`, `STOP_VIDEO`, a viewer's `SETTINGS`, and the other verbs of its
 //! data plane), and hands the rest to [`Dispatcher::on_message`], which holds it to the
 //! authority again before any handler runs.
+//!
+//! Off Linux the X server connection (`x11_link`) and the compositor keymap owner
+//! (`wayland_keymap`) gate with the display servers they speak to. On Windows the
+//! [`windows_link`] implementation provides the same [`x11_link::XLink`] contract through
+//! DPI-aware `SendInput`, so the keyboard shim and worker keep their ordering and overlay
+//! behavior without an X server. On other operating systems twins answer the absence and
+//! leave those ladders to their last rung.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+/// The focused text field's caret on the X accessibility bus, gated with that bus.
+#[cfg(target_os = "linux")]
 pub mod atspi_caret;
 pub mod authority;
 pub mod command;
@@ -61,13 +70,45 @@ pub mod dispatch;
 pub mod handler;
 pub mod keysym_names;
 pub mod keysyms;
+pub mod pen;
+/// The Windows client of the virtual digitizer driver, where one can be installed.
+#[cfg(target_os = "windows")]
+pub mod pen_win;
 pub mod pointer;
 pub mod seat;
+/// USB device redirection over the session's data socket, where a host driver is installed.
+pub mod usb;
+/// The one-shot loopback transport, built for host-side USB/IP integration and its socket tests.
+#[cfg(any(test, target_os = "windows"))]
+pub mod usb_loopback;
+/// The Windows host over the VHF virtual-USB driver's pipe, where the driver can be loaded.
+#[cfg(target_os = "windows")]
+pub mod usb_win;
+/// The compositor keymap owner, gated with the compositor it compiles a keymap for.
+#[cfg(target_os = "linux")]
 pub mod wayland_keymap;
+/// The keymap owner's names where no compositor runs, as [`wayland_keymap`] off Linux.
+#[cfg(not(target_os = "linux"))]
+pub mod wayland_keymap_stub;
+#[cfg(not(target_os = "linux"))]
+pub use wayland_keymap_stub as wayland_keymap;
 pub mod x11_keyboard;
+/// The X server connection, gated with the X server it speaks to.
+#[cfg(target_os = "linux")]
 pub mod x11_link;
+/// The X server's names where no X server runs, as [`x11_link`] off Linux.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub mod x11_stub;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub use x11_stub as x11_link;
+/// Native Windows `SendInput`, virtual-key translation, and cursor placement.
+#[cfg(target_os = "windows")]
+pub mod windows_link;
+#[cfg(target_os = "windows")]
+pub use windows_link as x11_link;
 pub mod x11_worker;
 
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests;
 
@@ -99,6 +140,12 @@ pub trait InputHost: Send + Sync {
     fn send_cursor(&self, cursor: &CursorMessage);
     /// The displays' rectangles in the combined desktop layout.
     fn display_layouts(&self) -> Layouts;
+    /// Native desktop pixels per encoded-frame pixel when output is scaled, `None` when there is
+    /// no rescaling. Keeping this in the capture avoids guessing a CSS or device density.
+    fn video_to_native_scale(&self, display_id: &str) -> Option<(f64, f64)> {
+        let _ = display_id;
+        None
+    }
     /// `r,<w>x<h>`: a resize request for a display, passed through verbatim.
     async fn resize(&self, resolution: &str, display_id: &DisplayId);
     /// `s,<scale>`: a DPI scale for a display.

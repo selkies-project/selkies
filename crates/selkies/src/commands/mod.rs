@@ -16,6 +16,7 @@
 //! `selkies --help` lists the commands after the server's options ([`help_epilog`]).
 
 pub mod bundle;
+#[cfg(target_os = "linux")]
 pub mod carried;
 pub mod payload;
 pub mod session;

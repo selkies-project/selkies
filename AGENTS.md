@@ -1,7 +1,9 @@
 # Working on this repository
 
 Selkies' Rust workspace lives under `crates/`: `crates/selkies` is the executable, `crates/selkies-rtc` its WebRTC
-stack, `crates/pixelflux` its screen-capture and video-encode library, `crates/pcmflux` its audio-capture and encode
+stack, `crates/selkies-usb` the shared USB/IP and tunnel wire codecs (no driver or physical-device backend),
+`crates/selkies-device-link` the companion's session and physical-ownership core, `crates/pixelflux` its screen-capture
+and video-encode library, `crates/pcmflux` its audio-capture and encode
 library, `crates/selkies-wm` the window manager the server runs under `--wm` (the window policy of pixelflux's
 compositor on Wayland, an x11rb manager on X11), `crates/selkies-draw` the one rasterizer the window manager's frames
 and menus and the desktop shell draw with, and `crates/selkies-desktop` that shell, its own binary the server starts
@@ -183,11 +185,12 @@ credential or role its principals, and a change to what a role may reach its rul
 tier needs (a system package the crates build against, a Makefile under `addons/` or `tests/tools`, a web
 package's lockfile) into `Dockerfile`.
 
-`.clusterfuzzlite/` builds the independent `cargo fuzz` workspaces of `crates/selkies-rtc`, `crates/pixelflux`, and
-`crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
+`.clusterfuzzlite/` builds the independent `cargo fuzz` workspaces of `crates/selkies-rtc`, `crates/selkies-usb`,
+`crates/pixelflux`, and `crates/pcmflux` in an OSS-Fuzz builder for ClusterFuzzLite (`.github/workflows/fuzz.yaml`: changed code for five
 minutes, every target for an hour a day) and OSS-Fuzz. `build.sh` builds every target each `cargo fuzz list` names
 and zips its seeds from `fuzz/seeds/<target>/`. The targets are `rtp`, `sctp`, `sdp`, and `stun` for the WebRTC
-stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `sps` and `keyframe` for pixelflux (the sequence parameter set reads and rewrites, and the frame-kind reads
+stack (`datagrams` is the framing `rtp` and `sctp` split their input with), `tunnel` and `usbip` for the shared USB wire codecs,
+`stream` for the Device Link stream decoder, `sps` and `keyframe` for pixelflux (the sequence parameter set reads and rewrites, and the frame-kind reads
 the webcam uplink runs on a client's bitstream before any decoder), and `red` for pcmflux. DTLS and SRTP have none:
 the pinned `rtc-dtls` and `rtc-srtp` crates parse them, and a finding there is theirs to fix.
 Code that parses bytes a peer, a client, or another local account controls gets a target, a seed corpus where valid

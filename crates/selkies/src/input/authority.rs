@@ -129,6 +129,7 @@ pub const VERBS: &[Verb] = &[
     verb("PAGE_SHOWN", Need::Controller),
     verb("START_AUDIO", Need::Controller),
     verb("STOP_AUDIO", Need::Controller),
+    drives("usb", Need::Controller),
 ];
 
 /// The entry of the verb `msg` opens with, its text up to the first comma or space.
@@ -141,7 +142,7 @@ pub fn verb_of(msg: &str) -> Option<&'static Verb> {
 /// button, an IME's text. Key releases, a blur's resets, a gamepad's axes, which a drifting
 /// stick or trigger moves on its own, and what a page sends by itself (acks, stats, sizes) are
 /// none of it.
-pub const PAGE_USE_PREFIXES: &[&str] = &["kd,", "m,", "m2,", "js,b,", "co,"];
+pub const PAGE_USE_PREFIXES: &[&str] = &["kd,", "m,", "m2,", "pen,", "js,b,", "co,"];
 
 /// Whether `msg` starts with any of `prefixes`.
 pub fn starts_with_any(msg: &str, prefixes: &[&str]) -> bool {
@@ -154,8 +155,12 @@ pub fn page_put_to_use(msg: &str) -> bool {
     starts_with_any(msg, PAGE_USE_PREFIXES)
 }
 
+/// The verbs secure mode holds to the token check on either transport: what drives the desktop
+/// or runs on it, whatever role the connection has.
+pub const SECURE_INPUT_VERBS: &[&str] = &["cmd", "apps", "co", "usb"];
+
 /// What a transport knows about a message's sender, as the gates read it; each transport
-/// answers it from its live token table whenever a message is admitted, so a revocation or a
+/// answers it from its live token table whenever a message is admitted, so a revocation or
 /// re-slot lands on the next message.
 #[derive(Clone, Debug, Default)]
 pub struct Sender {
@@ -346,6 +351,19 @@ mod tests {
             admit("cmd,ls", &controller, true, true),
             Admission::UnauthorizedSecure
         );
+        assert_eq!(
+            admit("usb,claim,device-1", &controller, true, true),
+            Admission::UnauthorizedSecure
+        );
+        let authorized = Sender {
+            role: Some(Role::Controller),
+            input_authorized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            admit("usb,claim,device-1", &authorized, true, true),
+            Admission::Allowed
+        );
         assert_eq!(admit("kd,97", &controller, false, true), Admission::Allowed);
         assert_eq!(
             admit("js,b,0,1,1", &controller, false, true),
@@ -431,7 +449,7 @@ mod tests {
         );
         assert_eq!(
             names(|v| v.need == Need::Controller && v.drives_session),
-            ["apps", "cmd"]
+            ["apps", "cmd", "usb"]
         );
         let mut seen = std::collections::HashSet::new();
         assert!(
@@ -529,7 +547,7 @@ mod tests {
             .find("async fn dispatch_message")
             .expect("the dispatcher");
         let body = &source[start..];
-        let end = body.find("\n    }\n").expect("its end");
+        let end = body.find("\n    }").expect("its end");
         let mut found = Vec::new();
         for line in body[..end].lines() {
             let arm_indent = line.len() - line.trim_start().len() == 12;

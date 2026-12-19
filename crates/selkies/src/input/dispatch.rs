@@ -111,6 +111,19 @@ impl PointerReader for XPointerReader {
     }
 }
 
+/// Convert an encoded-frame pixel coordinate to a native desktop pixel coordinate.
+fn scale_pixel(value: i32, factor: f64) -> i32 {
+    ((f64::from(value) * factor).round()).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Scale a relative encoded-pixel delta and advance the native estimate by the exact injected
+/// distance, rather than adding both encoded and native deltas to the same position. The native
+/// relative injector takes an `i16`, so a larger client delta saturates rather than wrapping.
+fn scale_relative_coordinate(previous: i32, delta: i32, factor: f64) -> (i32, i32) {
+    let native_delta = scale_pixel(delta, factor).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    (previous.saturating_add(native_delta), native_delta)
+}
+
 /// A coordinate a peer named, held to what the pointer logic computes in.
 fn saturate_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -520,6 +533,77 @@ impl Dispatcher {
                     warn!(target: "input", "Received 'cmd' message without a command string.");
                 }
             }
+            "usb" => {
+                let sub = toks.get(1).copied().unwrap_or("");
+                let reply = match sub {
+                    "list" => {
+                        let devices: Vec<serde_json::Value> = super::usb::host()
+                            .map(|h| {
+                                h.list()
+                                    .into_iter()
+                                    .map(|d| {
+                                        serde_json::json!({
+                                            "id": d.id,
+                                            "vendor": d.vendor,
+                                            "product": d.product,
+                                            "description": d.description,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        format!("usb_list,{}", serde_json::Value::Array(devices))
+                    }
+                    "claim" | "release" | "cancel" => {
+                        let id = toks.get(2).copied().unwrap_or("");
+                        if !super::usb::valid_id(id) {
+                            warn!(target: "input", "Refusing a USB verb with an invalid device id");
+                            return Ok(());
+                        }
+                        let endpoint = toks
+                            .get(3)
+                            .and_then(|t| t.trim().parse::<u8>().ok())
+                            .unwrap_or(0);
+                        let ok = match super::usb::host() {
+                            Some(h) if sub == "claim" => h.claim(id),
+                            Some(h) if sub == "release" => h.release(id),
+                            Some(h) => h.cancel(id, endpoint),
+                            None => false,
+                        };
+                        format!("usb_{sub},{id},{}", if ok { "ok" } else { "fail" })
+                    }
+                    "submit" => {
+                        let id = toks.get(2).copied().unwrap_or("");
+                        let Some(endpoint) = toks.get(3).and_then(|t| t.trim().parse::<u8>().ok())
+                        else {
+                            warn!(target: "input", "Refusing a USB submit without an endpoint");
+                            return Ok(());
+                        };
+                        if !super::usb::valid_id(id) {
+                            warn!(target: "input", "Refusing a USB submit with an invalid device id");
+                            return Ok(());
+                        }
+                        match super::usb::decode(toks.get(4).copied().unwrap_or("")) {
+                            Ok(bytes) => match super::usb::host() {
+                                Some(h) => match h.submit(id, endpoint, &bytes) {
+                                    Ok(data) => format!(
+                                        "usb_data,{id},{endpoint},{}",
+                                        super::usb::encode(&data)
+                                    ),
+                                    Err(e) => format!("usb_error,{id},{}", e.replace(',', " ")),
+                                },
+                                None => format!("usb_error,{id},no USB host on this platform"),
+                            },
+                            Err(e) => format!("usb_error,{id},{}", e.replace(',', " ")),
+                        }
+                    }
+                    other => {
+                        warn!(target: "input", "Unknown USB verb {other:?}");
+                        return Ok(());
+                    }
+                };
+                self.host.send_system_action(conn, &reply);
+            }
             "apps" => {
                 if !self.cfg.command_enabled {
                     warn!(target: "input", "Received an apps request, but command execution is disabled by server settings.");
@@ -662,6 +746,28 @@ impl Dispatcher {
         mut sample: PenSample,
         display_id: &str,
     ) {
+        // The installed host digitizer (Windows) takes the sample where one
+        // is present; no sink is installed on other backends, so this is
+        // inert there. Barrel button one rides as the secondary mask bit,
+        // which is what the digitizer's report reads it as.
+        let digitizer = super::pen::PenSample {
+            x,
+            y,
+            buttons: (u32::from(sample.contact) * MOUSE_MASK_BIT_PRIMARY)
+                | (u32::from(sample.eraser) * MOUSE_MASK_BIT_ERASER)
+                | u32::from(sample.barrel & 1) << 2,
+            pressure: (sample.pressure.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16,
+            tilt_x: i8::try_from(sample.tilt.0.round() as i32)
+                .unwrap_or(0)
+                .clamp(-90, 90),
+            tilt_y: i8::try_from(sample.tilt.1.round() as i32)
+                .unwrap_or(0)
+                .clamp(-90, 90),
+            tool: u8::from(sample.eraser),
+        };
+        if super::pen::emit(digitizer) {
+            return;
+        }
         let Some(seat) = self.seat.clone().filter(|_| self.pen_available()) else {
             if !sample.out {
                 let mask = u32::from(sample.contact) * MOUSE_MASK_BIT_PRIMARY;
@@ -697,6 +803,53 @@ impl Dispatcher {
         relative: bool,
         display_id: &str,
     ) {
+        // A live VNC capture: the client's coordinates are the stream's pixels,
+        // which equal the framebuffer's (the VNC encoder does not rescale), so
+        // they travel to the RFB PointerEvent as they are — no layout resolve,
+        // no DPI scale, no local desktop between the two. Wheel ticks become
+        // press/release pairs of RFB buttons 4 (up) and 5 (down); horizontal
+        // wheel bits have no RFB home yet and are dropped.
+        if let Some(vnc) = pixelflux::vnc::live_input() {
+            let x = u16::try_from(x.clamp(0, i32::from(u16::MAX))).unwrap_or(u16::MAX);
+            let y = u16::try_from(y.clamp(0, i32::from(u16::MAX))).unwrap_or(u16::MAX);
+            const WHEEL_UP: u32 = 1 << 3;
+            const WHEEL_DOWN: u32 = 1 << 4;
+            // The eraser folds into the primary button, as the local paths do:
+            // RFB has no eraser button, and OR-ing keeps press/release balanced.
+            let folded = if button_mask & MOUSE_MASK_BIT_ERASER != 0 {
+                (button_mask | MOUSE_MASK_BIT_PRIMARY) & !MOUSE_MASK_BIT_ERASER
+            } else {
+                button_mask
+            };
+            let buttons = (folded & !MOUSE_MASK_SCROLL_BITS) as u8;
+            let _ = vnc.send(pixelflux::vnc::VncInput::Pointer {
+                x,
+                y,
+                mask: buttons,
+            });
+            if scroll_magnitude > 0 {
+                let tick: u8 = if folded & WHEEL_UP != 0 {
+                    8
+                } else if folded & WHEEL_DOWN != 0 {
+                    16
+                } else {
+                    0
+                };
+                for _ in 0..scroll_magnitude.clamp(0, 64) {
+                    let _ = vnc.send(pixelflux::vnc::VncInput::Pointer {
+                        x,
+                        y,
+                        mask: buttons | tick,
+                    });
+                    let _ = vnc.send(pixelflux::vnc::VncInput::Pointer {
+                        x,
+                        y,
+                        mask: buttons,
+                    });
+                }
+            }
+            return;
+        }
         // Client-controlled; unbounded, the X11 scroll loop would stall the X thread.
         let scroll_magnitude = scroll_magnitude.clamp(0, 64) as i32;
         let button_mask = if button_mask & MOUSE_MASK_BIT_ERASER != 0 {
@@ -705,13 +858,35 @@ impl Dispatcher {
             button_mask
         };
         let layouts = self.host.display_layouts();
-        let (mv, previous_mask) = {
+        #[cfg(target_os = "windows")]
+        let scale = self.host.video_to_native_scale(display_id);
+        #[cfg(not(target_os = "windows"))]
+        let scale = None;
+        let (mv, previous_mask, previous_position) = {
             let mut st = self.state.lock();
+            let previous_position = (st.pointer.last_x, st.pointer.last_y);
             let Some(mv) = st.pointer.resolve(x, y, relative, display_id, &layouts) else {
                 return;
             };
-            (mv, st.pointer.button_mask)
+            (mv, st.pointer.button_mask, previous_position)
         };
+        #[cfg(not(target_os = "windows"))]
+        let _ = previous_position;
+        let mut mv = mv;
+        if let Some((scale_x, scale_y)) = scale {
+            if relative {
+                let (last_x, dx) = scale_relative_coordinate(previous_position.0, mv.x, scale_x);
+                let (last_y, dy) = scale_relative_coordinate(previous_position.1, mv.y, scale_y);
+                let mut st = self.state.lock();
+                st.pointer.last_x = last_x;
+                st.pointer.last_y = last_y;
+                mv.x = dx;
+                mv.y = dy;
+            } else {
+                mv.x = scale_pixel(mv.x, scale_x);
+                mv.y = scale_pixel(mv.y, scale_y);
+            }
+        }
         let changed_bits = (0..8u32)
             .map(|bit| 1u32 << bit)
             .filter(|bit| (previous_mask & bit) != (button_mask & bit));
@@ -923,6 +1098,7 @@ impl Dispatcher {
 
     /// Forward one pointer action to the uinput helper socket as the msgpack
     /// `{"args": [[type, code], value], "kwargs": {...}}` it reads.
+    #[cfg(target_os = "linux")]
     fn uinput_mouse_emit(&self, action: MouseAction) {
         #[derive(serde::Serialize)]
         struct Cmd {
@@ -959,6 +1135,11 @@ impl Dispatcher {
             }
         }
     }
+
+    /// The uinput mouse helper rides a Unix datagram socket, which no off-Linux host serves,
+    /// so no pointer action reaches one; the XTEST ladder above is the portable rung.
+    #[cfg(not(target_os = "linux"))]
+    fn uinput_mouse_emit(&self, _action: MouseAction) {}
 
     /// Start or stop echoing the pointer to a trackpad page, which draws it from the echo:
     /// `pointer,<display>,<x>,<y>,<scale>,<seq>`, the position in that display's server pixels,
@@ -1151,5 +1332,31 @@ impl Dispatcher {
         st.pointer.last_x = i32::from(xy.0);
         st.pointer.last_y = i32::from(xy.1);
         Some((f64::from(xy.0), f64::from(xy.1), 1.0, None))
+    }
+}
+
+#[cfg(test)]
+mod coordinate_scale_tests {
+    use super::{scale_pixel, scale_relative_coordinate};
+
+    #[test]
+    fn a_fitted_video_maps_back_to_native_desktop_pixels() {
+        assert_eq!(scale_pixel(78, 1280.0 / 1000.0), 100);
+        assert_eq!(scale_pixel(70, 800.0 / 624.0), 90);
+        assert_eq!(scale_pixel(469, 1280.0 / 1000.0), 600);
+        assert_eq!(scale_pixel(312, 800.0 / 624.0), 400);
+    }
+
+    #[test]
+    fn relative_scaling_adds_only_the_injected_delta_and_cannot_wrap_the_injector() {
+        assert_eq!(scale_relative_coordinate(100, 10, 1.28), (113, 13));
+        assert_eq!(
+            scale_relative_coordinate(0, 30_000, 2.0),
+            (i32::from(i16::MAX), i32::from(i16::MAX))
+        );
+        assert_eq!(
+            scale_relative_coordinate(0, -30_000, 2.0),
+            (i32::from(i16::MIN), i32::from(i16::MIN))
+        );
     }
 }

@@ -95,17 +95,21 @@
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
+#[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
+/// Off Linux no socket descriptor is read, so the handle type is the unit placeholder.
+#[cfg(not(target_os = "linux"))]
+type RawFd = ();
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 pub use super::allowance::{Allowance, TRANSFER_CHUNK_DELAY_BUDGET, Verdict};
+#[cfg(target_os = "linux")]
+use super::gauge::window_step;
 pub use super::gauge::{BESIDE_SHARE, BESIDE_WINDOW, upload_window};
-use super::gauge::{
-    BesideShare, PingCadence, Reading, SmallHold, follow_round_trip, verdict_of, window_step,
-};
+use super::gauge::{BesideShare, PingCadence, Reading, SmallHold, follow_round_trip, verdict_of};
 
 /// The smallest chunk a gauged transfer moves.
 pub const TRANSFER_CHUNK_MIN_BYTES: usize = 8 * 1024;
@@ -143,6 +147,7 @@ pub const BESIDE_INFLATION_US: u32 = 250_000;
 /// stand the client's first hop full beside the session, or, where the clamp found at its
 /// first piece is small, stall it at that clamp: the kernel raises a clamp only as its
 /// tuning grows the buffer, and does not grow one already past what the clamp lets through.
+#[cfg(target_os = "linux")]
 struct Window {
     fd: RawFd,
     mss: u32,
@@ -158,12 +163,16 @@ struct Window {
 
 /// `SO_BUF_LOCK` and its receive bit (Linux 5.14): which of a socket's buffers the process
 /// sized, cleared to hand the sizing back to the kernel.
+#[cfg(target_os = "linux")]
 pub(crate) const SO_BUF_LOCK: libc::c_int = 72;
+#[cfg(target_os = "linux")]
 pub(crate) const SOCK_RCVBUF_LOCK: libc::c_int = 2;
 /// Where `struct tcp_info` keeps the least round trip the connection has measured, in
 /// microseconds (`tcpi_min_rtt`, Linux 4.6), all ones before any.
+#[cfg(target_os = "linux")]
 const TCPI_MIN_RTT: usize = 148;
 
+#[cfg(target_os = "linux")]
 impl Window {
     /// The socket's window as it stands and its segment size, or `None` where the
     /// descriptor is no TCP socket or its kernel cannot hand a buffer's sizing back.
@@ -299,7 +308,37 @@ impl Window {
     }
 }
 
+/// No socket window is read off Linux, so an upload paces by its reads alone.
+#[cfg(not(target_os = "linux"))]
+struct Window {
+    mss: u32,
+    held: bool,
+    set: u32,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Window {
+    fn of(_fd: RawFd) -> Option<Self> {
+        None
+    }
+
+    fn least_round_trip(&self) -> Option<f64> {
+        None
+    }
+
+    /// No kernel socket window is offered through this interface; upload pacing uses
+    /// the measured transfer queue alone.
+    fn offered(&self) -> Option<u32> {
+        None
+    }
+
+    fn hold(&mut self, _window: u32) {}
+
+    fn release(&mut self) {}
+}
+
 /// An int option of a socket, or `None` where the kernel refuses.
+#[cfg(target_os = "linux")]
 pub(crate) fn socket_option(
     fd: RawFd,
     level: libc::c_int,
@@ -314,6 +353,7 @@ pub(crate) fn socket_option(
 }
 
 /// Set an int option of a socket; whether the kernel took it.
+#[cfg(target_os = "linux")]
 fn set_socket_option(
     fd: RawFd,
     level: libc::c_int,
@@ -461,7 +501,7 @@ impl SmallUploads {
     }
 
     /// A connection whose small uploads without a token found a slow path, `fd`'s window held.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn held(fd: RawFd) -> SmallUploads {
         let uploads = SmallUploads::default();
         let mut path = uploads.begin(&[], true).expect("small");
@@ -1623,6 +1663,7 @@ mod tests {
     }
 
     /// A loopback connection, its accepted side's descriptor first.
+    #[cfg(target_os = "linux")]
     fn connection() -> (RawFd, std::net::TcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let client = std::net::TcpStream::connect(listener.local_addr().expect("address"));
@@ -1635,12 +1676,14 @@ mod tests {
     }
 
     /// Whether the process holds the socket's receive buffer.
+    #[cfg(target_os = "linux")]
     fn locked(fd: RawFd) -> bool {
         socket_option(fd, libc::SOL_SOCKET, SO_BUF_LOCK).expect("a socket") & SOCK_RCVBUF_LOCK != 0
     }
 
     /// A window held for a connection's next small upload stays only for the same session's,
     /// and only while its path is still known to be slow.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_held_window_is_kept_for_the_same_sessions_small_uploads_alone() {
         let (fd, _accepted, _client) = connection();
@@ -1682,6 +1725,7 @@ mod tests {
     }
 
     /// A small upload with no session to gauge gives a window held for it back.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_small_upload_without_a_session_gives_its_window_back() {
         let (fd, _accepted, _client) = connection();
@@ -1697,6 +1741,7 @@ mod tests {
 
     /// A small upload is cut for a queue neither of the window offered before its hold nor
     /// within what the held window stands by itself.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_small_upload_is_cut_only_for_a_queue_a_cut_can_drain() {
         let (fd, _accepted, _client) = connection();
@@ -1869,6 +1914,7 @@ mod tests {
         assert_eq!(upload_window(f64::MAX, 1.0, 1460), i32::MAX as u32);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_uploads_socket_follows_its_allowance_and_is_given_back() {
         use std::os::fd::AsRawFd;

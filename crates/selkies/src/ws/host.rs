@@ -147,6 +147,10 @@ pub trait CaptureHandle: StreamSource + Send + Sync {
     fn update_display_rate(&self, fps: f64) -> Result<(), String>;
     fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), String>;
     fn update_capture_region(&self, x: i32, y: i32, w: i32, h: i32) -> Result<(), String>;
+    /// Native desktop pixels per encoded-frame pixel on each axis, when an encoder scales output.
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        None
+    }
     /// The codec the capture streams once frames flow, `None` before it decided.
     fn active_codec(&self) -> Option<String>;
     /// Where the pointer's image goes; `None` withdraws this capture's sink.

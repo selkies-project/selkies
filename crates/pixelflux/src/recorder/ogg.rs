@@ -14,7 +14,9 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 
 /// What `OpusHead` declares; `mapping` holds the stream count, coupled count, and channel
-/// table for channel mapping family 1 and is empty for family 0.
+/// table for channel mapping family 1 and is empty for family 0. Rust hosts can supply the
+/// same description directly instead of connecting an Ogg transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpusHead {
     pub channels: u8,
     pub pre_skip: u16,

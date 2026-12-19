@@ -2008,6 +2008,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: true,
     },
     SettingDef {
+        name: "vnc_url",
+        kind: Kind::Str,
+        default: "",
+        help: "VNC (RFB) source to stream instead of the local desktop, for a machine's power-on/BIOS/boot screens a desktop capture cannot see: tcp://host:port for a classic server, ws://host:port/path for one behind a WebSocket bridge. Empty (default) captures the local desktop as always. The VNC source decodes Raw rect updates into BGRA and encodes through the same software H.264 rung; keys and pointer ride the RFB event stream.",
+        env_vars: &["SELKIES_VNC_URL"],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "file_manager_path",
         kind: Kind::Str,
         default: "~/Desktop",
@@ -3463,6 +3477,10 @@ impl Settings {
 
     pub fn recording_socket(&self) -> &str {
         self.str_value("recording_socket")
+    }
+
+    pub fn vnc_url(&self) -> &str {
+        self.str_value("vnc_url")
     }
 
     pub fn file_manager_path(&self) -> &str {

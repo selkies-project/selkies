@@ -26,17 +26,19 @@
 //!   atomically. Transfers idle past [`UPLOAD_PART_TTL_SECONDS`] are expired on the next
 //!   chunked request.
 //!
-//! The write lands in a directory descriptor the confinement walked and verified
+//! The write lands in a directory the confinement walked and verified
 //! ([`FileRoot::open_dir_fd`](super::FileRoot::open_dir_fd)): every component down to it was
 //! opened relative to the one before and verified from the descriptor it opened to, so a
 //! symlink planted over an intermediate name after the request's path was validated cannot
 //! redirect the body or the final rename outside the root, and `O_NOFOLLOW` on the staging
-//! leaf does the same for the file itself. Both shapes carry the mode of a file of this user's
-//! they replace onto the replacement ([`carry_destination_mode`]) and are refused for
-//! view-only credentials. A chunked transfer is tracked by its destination, so a slice for a
-//! path whose staging file another slice is still writing is refused rather than interleaved.
+//! leaf does the same for the file itself. Windows keeps the same discipline through native
+//! directory handles, handle-relative names, and no-follow opens. Other native backends without
+//! one use the resolved path the string confinement verified. Both descriptor shapes carry the
+//! mode of a file of this user's they replace onto the replacement
+//! ([`carry_destination_mode`]) and are refused for view-only credentials. A chunked transfer
+//! is tracked by its destination, so a slice for a path whose staging file another slice is
+//! still writing is refused rather than interleaved.
 
-use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -45,18 +47,27 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use nix::fcntl::AtFlags;
-use nix::fcntl::{OFlag, openat, renameat};
-use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
 use super::confine::FileRoot;
 use super::confine::WalkError;
+#[cfg(target_os = "linux")]
+use nix::fcntl::{AtFlags, OFlag, openat, renameat};
+#[cfg(target_os = "linux")]
+use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat};
+#[cfg(target_os = "linux")]
+use nix::unistd::{UnlinkatFlags, unlinkat};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, OwnedFd, RawFd};
+#[cfg(not(target_os = "linux"))]
+type RawFd = ();
+
+use super::confine::DirFd;
 use super::pacing::{SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged};
 use super::{ChunkState, FilesState, RequestAuth, json_error, strerror};
 use crate::http::auth::Grant;
+#[cfg(target_os = "linux")]
 use crate::http::listen::ConnInfo;
 
 /// Idle chunked transfers older than this are reaped; generous relative to one 64 MiB slice,
@@ -65,6 +76,9 @@ pub const UPLOAD_PART_TTL_SECONDS: f64 = 3600.0;
 /// Hidden staging sibling an upload is renamed from, so a destination is only ever replaced by
 /// a complete file.
 pub const UPLOAD_STAGING_PREFIX: &str = ".selkies-upload-";
+/// At most this many chunked transfers can retain directory handles on Windows.
+#[cfg(target_os = "windows")]
+pub const MAX_CHUNKED_UPLOADS: usize = 64;
 
 /// A staging file name for an upload: fixed length and random rather than appended to the
 /// destination basename, so a filename that is legal but sits close to the filesystem's
@@ -81,6 +95,7 @@ pub fn staging_leaf_name() -> String {
 /// the staging file's creation mode, and the set-ID and sticky bits are never carried: a file
 /// another account planted under the name must not leave the upload writable by it, or a
 /// set-ID program of this user's that it can run.
+#[cfg(target_os = "linux")]
 pub fn carry_destination_mode(dir_fd: &OwnedFd, staging: &str, dest: &str, euid: u32) {
     let Ok(st) = fstatat(dir_fd.as_fd(), dest, AtFlags::AT_SYMLINK_NOFOLLOW) else {
         return;
@@ -98,15 +113,91 @@ pub fn carry_destination_mode(dir_fd: &OwnedFd, staging: &str, dest: &str, euid:
 /// Rename the complete staged upload `staging` onto `dest`, both relative to `dir_fd`, the
 /// held descriptor of the directory they live in, carrying its mode over: the rename moves the
 /// object the confinement opened rather than re-walking a path that could have been swapped.
-pub fn finalize_upload(dir_fd: &OwnedFd, staging: &str, dest: &str) -> std::io::Result<()> {
+#[cfg(target_os = "linux")]
+pub fn finalize_upload(dir_fd: &DirFd, staging: &str, dest: &str) -> std::io::Result<()> {
     carry_destination_mode(dir_fd, staging, dest, nix::unistd::geteuid().as_raw());
     renameat(dir_fd.as_fd(), staging, dir_fd.as_fd(), dest)?;
     Ok(())
 }
 
+/// Rename the staging file through the pinned Windows parent and its native target name.
+#[cfg(target_os = "windows")]
+pub fn finalize_upload(dir: &DirFd, staging: &str, dest: &str) -> std::io::Result<()> {
+    super::windows::finalize_upload(
+        dir,
+        std::ffi::OsStr::new(staging),
+        std::ffi::OsStr::new(dest),
+    )
+}
+
+/// Rename a staged upload by resolved path where no native directory backend exists.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn finalize_upload(dir: &DirFd, staging: &str, dest: &str) -> std::io::Result<()> {
+    std::fs::rename(dir.join(staging), dir.join(dest))
+}
+
 /// Remove `leaf` under `dir_fd`, ignoring a file that is already gone or cannot go.
-fn remove_quietly(dir_fd: &OwnedFd, leaf: &str) {
+#[cfg(target_os = "linux")]
+fn remove_quietly(dir_fd: &DirFd, leaf: &str) {
     let _ = unlinkat(dir_fd.as_fd(), leaf, UnlinkatFlags::NoRemoveDir);
+}
+
+/// Remove `leaf` from its pinned Windows parent handle.
+#[cfg(target_os = "windows")]
+fn remove_quietly(dir: &DirFd, leaf: &str) {
+    super::windows::remove_file(dir, std::ffi::OsStr::new(leaf));
+}
+
+/// Remove `leaf` by resolved path where no native directory backend exists.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn remove_quietly(dir: &DirFd, leaf: &str) {
+    let _ = std::fs::remove_file(dir.join(leaf));
+}
+
+/// Finalize on the blocking-pool thread, translating a task failure into an ordinary upload
+/// failure instead of accidentally accepting the destination.
+#[cfg(target_os = "windows")]
+async fn finalize_staged_upload(
+    parent: Arc<DirFd>,
+    staging: String,
+    destination: String,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || finalize_upload(&parent, &staging, &destination))
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())))
+}
+
+/// Clean a Windows chunked staging file through its retained parent, off the Tokio worker.
+#[cfg(target_os = "windows")]
+fn discard_staging(parent: Arc<DirFd>, part: String) {
+    tokio::task::spawn_blocking(move || {
+        super::windows::remove_file(&parent, std::ffi::OsStr::new(&part));
+    });
+}
+
+/// The staged length measured relative to the upload's held parent, or `None` when the staging
+/// entry no longer has the continuation the tracking table describes.
+#[cfg(target_os = "linux")]
+fn staged_size(dir_fd: &DirFd, part: &str) -> Option<u64> {
+    fstatat(dir_fd.as_fd(), part, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .ok()
+        .map(|st| st.st_size as u64)
+}
+
+/// The staged length measured by opening the no-follow child through its retained Windows parent.
+#[cfg(target_os = "windows")]
+fn staged_size(dir: &DirFd, part: &str) -> Option<u64> {
+    let file = super::windows::open_staged_file(dir, std::ffi::OsStr::new(part), true).ok()?;
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then_some(metadata.len())
+}
+
+/// The staged length where no native directory backend exists.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn staged_size(dir: &DirFd, part: &str) -> Option<u64> {
+    std::fs::metadata(dir.join(part))
+        .ok()
+        .map(|metadata| metadata.len())
 }
 
 /// What a request that is dropped before it settles (its connection closed mid-body) leaves to
@@ -116,7 +207,7 @@ fn remove_quietly(dir_fd: &OwnedFd, leaf: &str) {
 /// released, discarded or done), so it does nothing after them.
 struct Unsettled<'a> {
     state: &'a FilesState,
-    dir_fd: &'a OwnedFd,
+    dir_fd: &'a DirFd,
     leaf: &'a str,
     chunked: Option<&'a Path>,
 }
@@ -194,10 +285,13 @@ pub async fn upload_into(
     request: Request,
 ) -> Response {
     let auth = RequestAuth::of(request.extensions());
+    #[cfg(target_os = "linux")]
     let socket = request
         .extensions()
         .get::<ConnInfo>()
         .and_then(|conn| conn.fd);
+    #[cfg(not(target_os = "linux"))]
+    let socket: Option<RawFd> = None;
     let headers = request.headers().clone();
     // A proxy's connection is not its clients' path, nor one client's alone.
     let proxied = ["forwarded", "via", "x-forwarded-for", "x-real-ip"]
@@ -220,6 +314,8 @@ pub async fn upload_into(
     if !enabled {
         return failed(state, &rel, "uploads disabled", StatusCode::FORBIDDEN);
     }
+    #[cfg(target_os = "windows")]
+    expire_stale_chunked_uploads(state);
     let parts = match super::file_parts(&rel) {
         Some(parts) if !parts.is_empty() => parts,
         _ => return failed(state, &rel, "invalid upload path", StatusCode::BAD_REQUEST),
@@ -232,6 +328,10 @@ pub async fn upload_into(
         return failed(state, &rel, "invalid upload path", StatusCode::BAD_REQUEST);
     }
     let leaf = parts.last().cloned().unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    if super::windows::validate_leaf(std::ffi::OsStr::new(&leaf)).is_err() {
+        return failed(state, &rel, "invalid file name", StatusCode::BAD_REQUEST);
+    }
     let name = parts.join("/");
 
     let upload_id = headers
@@ -285,27 +385,55 @@ pub async fn upload_into(
 
     let root = root.clone();
     let dirs: Vec<String> = parts[..parts.len() - 1].to_vec();
-    let parent_fd = match tokio::task::spawn_blocking(move || root.open_dir_fd(&dirs, true)).await {
-        Ok(Ok(fd)) => Arc::new(fd),
-        Ok(Err(WalkError::Escape(_))) => {
-            return failed(state, &rel, "path escape rejected", StatusCode::BAD_REQUEST);
+    let parent_from_root = {
+        let root = root.clone();
+        let dirs = dirs.clone();
+        let failure_state = state.clone();
+        let failure_rel = rel.clone();
+        async move {
+            match tokio::task::spawn_blocking(move || root.open_dir_fd(&dirs, true)).await {
+                Ok(Ok(fd)) => Ok(Arc::new(fd)),
+                Ok(Err(WalkError::Escape(_))) => Err(failed(
+                    &failure_state,
+                    &failure_rel,
+                    "path escape rejected",
+                    StatusCode::BAD_REQUEST,
+                )),
+                Ok(Err(WalkError::Io(e))) => Err(failed(
+                    &failure_state,
+                    &failure_rel,
+                    &format!("mkdir failed: {}", strerror(&e)),
+                    if cfg!(target_os = "windows") && e.kind() == std::io::ErrorKind::InvalidInput {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    },
+                )),
+                Err(_) => Err(failed(
+                    &failure_state,
+                    &failure_rel,
+                    "mkdir failed",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )),
+            }
         }
-        Ok(Err(WalkError::Io(e))) => {
-            return failed(
-                state,
-                &rel,
-                &format!("mkdir failed: {}", strerror(&e)),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
-        }
-        Err(_) => {
-            return failed(
-                state,
-                &rel,
-                "mkdir failed",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
-        }
+    };
+    // A valid Windows continuation never needs its destination walked again: the first chunk's
+    // native parent remains authoritative even after the directory is renamed or replaced.
+    #[cfg(target_os = "windows")]
+    let retained_parent = if offset == 0 {
+        None
+    } else {
+        state.chunked.lock().get(&dest).map(|s| s.parent.clone())
+    };
+    #[cfg(not(target_os = "windows"))]
+    let retained_parent: Option<Arc<DirFd>> = None;
+    let parent_fd = match retained_parent {
+        Some(parent) => parent,
+        None => match parent_from_root.await {
+            Ok(parent) => parent,
+            Err(response) => return response,
+        },
     };
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -333,19 +461,39 @@ pub async fn upload_into(
                 return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
             }
         };
-        let (fd, staging_leaf, dest_leaf) = (parent_fd.clone(), staging.clone(), leaf.clone());
-        if let Ok(Err(e)) =
-            tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf))
-                .await
+        #[cfg(target_os = "windows")]
+        if let Err(error) =
+            finalize_staged_upload(parent_fd.clone(), staging.clone(), leaf.clone()).await
         {
             let (fd, leaf) = (parent_fd.clone(), staging.clone());
             let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
             return failed(
                 state,
                 &rel,
-                &format!("finalize failed: {}", strerror(&e)),
-                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("finalize failed: {}", strerror(&error)),
+                if error.kind() == std::io::ErrorKind::InvalidInput {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
             );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let (fd, staging_leaf, dest_leaf) = (parent_fd.clone(), staging.clone(), leaf.clone());
+            if let Ok(Err(e)) =
+                tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf))
+                    .await
+            {
+                let (fd, leaf) = (parent_fd.clone(), staging.clone());
+                let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
+                return failed(
+                    &state,
+                    &rel,
+                    &format!("finalize failed: {}", strerror(&e)),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                );
+            }
         }
         log::info!(target: "server", "HTTP upload finished: {} ({written} bytes)", dest.display());
         state.audit(
@@ -360,16 +508,27 @@ pub async fn upload_into(
         .get("x-upload-final")
         .map(|v| v.as_bytes() == b"1")
         .unwrap_or(false);
-    let part_leaf = {
+    let (part_leaf, active_parent_fd) = {
         let mut table = state.chunked.lock();
         if offset == 0 {
-            if let Some(existing) = table.get(&dest) {
-                if existing.busy {
-                    return in_flight();
-                }
-                let part = existing.part.clone();
-                table.remove(&dest);
-                remove_quietly(&parent_fd, &part);
+            #[cfg(target_os = "windows")]
+            if !table.contains_key(&dest) && table.len() >= MAX_CHUNKED_UPLOADS {
+                drop(table);
+                return failed(
+                    state,
+                    &rel,
+                    "too many chunked uploads in progress",
+                    StatusCode::TOO_MANY_REQUESTS,
+                );
+            }
+            if table.get(&dest).is_some_and(|existing| existing.busy) {
+                return in_flight();
+            }
+            if let Some(existing) = table.remove(&dest) {
+                #[cfg(target_os = "windows")]
+                discard_staging(existing.parent.clone(), existing.part);
+                #[cfg(not(target_os = "windows"))]
+                remove_quietly(&parent_fd, &existing.part);
             }
             let part = staging_leaf_name();
             table.insert(
@@ -378,30 +537,35 @@ pub async fn upload_into(
                     id: upload_id.clone(),
                     offset: 0,
                     ts: monotonic(),
+                    #[cfg(not(target_os = "windows"))]
                     dirs: parts[..parts.len() - 1].to_vec(),
                     part: part.clone(),
+                    #[cfg(target_os = "windows")]
+                    parent: parent_fd.clone(),
                     busy: true,
                 },
             );
-            part
+            (part, parent_fd.clone())
         } else {
             let existing = table.get(&dest);
             if existing.is_some_and(|s| s.busy) {
                 return in_flight();
             }
-            let staged = existing.map(|s| {
-                fstatat(
-                    parent_fd.as_fd(),
-                    s.part.as_str(),
-                    AtFlags::AT_SYMLINK_NOFOLLOW,
-                )
-                .map(|st| st.st_size as u64)
-                .ok()
-            });
+            #[cfg(target_os = "windows")]
+            let active_parent = existing.map(|s| s.parent.clone());
+            #[cfg(not(target_os = "windows"))]
+            let active_parent = Some(parent_fd.clone());
+            let staged = active_parent
+                .as_ref()
+                .zip(existing)
+                .and_then(|(parent, state)| staged_size(parent, &state.part));
             let continues = matches!(existing, Some(s) if s.id == upload_id && s.offset == offset)
-                && staged.flatten() == Some(offset);
+                && staged == Some(offset);
             if !continues {
                 if let Some(s) = table.remove(&dest) {
+                    #[cfg(target_os = "windows")]
+                    discard_staging(s.parent.clone(), s.part);
+                    #[cfg(not(target_os = "windows"))]
                     remove_quietly(&parent_fd, &s.part);
                 }
                 drop(table);
@@ -412,9 +576,10 @@ pub async fn upload_into(
                     StatusCode::CONFLICT,
                 );
             }
+            let active_parent = active_parent.expect("a continuing transfer has a parent");
             let entry = table.get_mut(&dest).expect("checked above");
             entry.busy = true;
-            entry.part.clone()
+            (entry.part.clone(), active_parent)
         }
     };
 
@@ -432,14 +597,14 @@ pub async fn upload_into(
         declared,
         body,
         &part_leaf,
-        &parent_fd,
+        &active_parent_fd,
         offset > 0,
     )
     .await
     {
         Ok(written) => written,
         Err(e) => {
-            discard_chunked_upload(state, &dest, &parent_fd, &part_leaf);
+            discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
             return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
         }
     };
@@ -460,7 +625,7 @@ pub async fn upload_into(
             .into_response();
     }
     if total.is_some_and(|t| t != received) {
-        discard_chunked_upload(state, &dest, &parent_fd, &part_leaf);
+        discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
         return failed(
             state,
             &rel,
@@ -471,17 +636,38 @@ pub async fn upload_into(
             StatusCode::BAD_REQUEST,
         );
     }
-    let (fd, staging_leaf, dest_leaf) = (parent_fd.clone(), part_leaf.clone(), leaf.clone());
-    if let Ok(Err(e)) =
-        tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf)).await
+    #[cfg(target_os = "windows")]
+    if let Err(error) =
+        finalize_staged_upload(active_parent_fd.clone(), part_leaf.clone(), leaf.clone()).await
     {
-        discard_chunked_upload(state, &dest, &parent_fd, &part_leaf);
+        discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
         return failed(
             state,
             &rel,
-            &format!("finalize failed: {}", strerror(&e)),
-            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("finalize failed: {}", strerror(&error)),
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
         );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (fd, staging_leaf, dest_leaf) =
+            (active_parent_fd.clone(), part_leaf.clone(), leaf.clone());
+        if let Ok(Err(e)) =
+            tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf))
+                .await
+        {
+            discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
+            return failed(
+                &state,
+                &rel,
+                &format!("finalize failed: {}", strerror(&e)),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        }
     }
     state.chunked.lock().remove(&dest);
     log::info!(target: "server", "HTTP chunked upload finished: {} ({received} bytes)", dest.display());
@@ -492,10 +678,22 @@ pub async fn upload_into(
     axum::Json(json!({"status": "success", "bytes": received, "complete": true})).into_response()
 }
 
-/// Drop a chunked transfer's tracking entry and its `.part` file in `dir_fd` together.
-fn discard_chunked_upload(state: &FilesState, dest: &Path, dir_fd: &OwnedFd, part: &str) {
-    state.chunked.lock().remove(dest);
-    remove_quietly(dir_fd, part);
+/// Drop a chunked transfer's tracking entry and its staging file. Windows uses the parent
+/// retained by that entry, so cleanup still lands beside the original file after a parent rename.
+fn discard_chunked_upload(state: &FilesState, dest: &Path, dir_fd: &DirFd, part: &str) {
+    let discarded = state.chunked.lock().remove(dest);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (dir_fd, part);
+        if let Some(discarded) = discarded {
+            discard_staging(discarded.parent.clone(), discarded.part);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = discarded;
+        remove_quietly(dir_fd, part);
+    }
 }
 
 /// Reap transfers idle past [`UPLOAD_PART_TTL_SECONDS`] (entry and `.part` file).
@@ -508,21 +706,59 @@ fn expire_stale_chunked_uploads(state: &FilesState) {
         .map(|(k, _)| k.clone())
         .collect();
     for key in stale {
-        if let Some(s) = table.remove(&key)
-            && let Ok(dir_fd) = state.root.open_dir_fd(&s.dirs, false)
-        {
-            remove_quietly(&dir_fd, &s.part);
+        if let Some(s) = table.remove(&key) {
+            #[cfg(target_os = "windows")]
+            discard_staging(s.parent.clone(), s.part);
+            #[cfg(not(target_os = "windows"))]
+            if let Ok(dir_fd) = state.root.open_dir_fd(&s.dirs, false) {
+                remove_quietly(&dir_fd, &s.part);
+            }
         }
         log::debug!(target: "server", "Expired stale chunked upload: {}", key.display());
     }
 }
 
-/// Stream a request body into the file `leaf` names in the open directory `dir_fd`.
+/// Open the staging file `leaf` names in the upload's directory: created refusing one that
+/// already exists, or appended to. On Linux it is opened `O_NOFOLLOW` relative to the held
+/// descriptor, and on Windows through a native no-follow open, so a planted link is refused.
+/// Where no native directory backend exists it uses the path the confinement resolved.
+#[cfg(target_os = "linux")]
+fn open_staged_file(dir: &Arc<DirFd>, leaf: &str, append: bool) -> std::io::Result<std::fs::File> {
+    let mut flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    flags |= if append {
+        OFlag::O_APPEND
+    } else {
+        OFlag::O_EXCL
+    };
+    let fd = openat(dir.as_fd(), leaf, flags, Mode::from_bits_truncate(0o644))?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// Create or append the staging file through the pinned Windows parent handle.
+#[cfg(target_os = "windows")]
+fn open_staged_file(dir: &Arc<DirFd>, leaf: &str, append: bool) -> std::io::Result<std::fs::File> {
+    super::windows::open_staged_file(dir, std::ffi::OsStr::new(leaf), append)
+}
+
+/// Open a staging file by resolved path where no native directory backend exists.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn open_staged_file(dir: &Arc<DirFd>, leaf: &str, append: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if append {
+        options.append(true);
+    } else {
+        options.create_new(true);
+    }
+    options.open(dir.join(leaf))
+}
+
+/// Stream a request body into the file `leaf` names in the upload's directory.
 ///
 /// Creates the file when `append` is false, refusing one that already exists, and appends when
-/// true. `O_NOFOLLOW` blocks a symlink planted over the leaf's name, and no component above it
-/// is re-walked by name. Enforces the declared `Content-Length`. Reads pace against two
-/// allowances: a paused read fills the server's flow-control buffer, the TCP window closes,
+/// true; the leaf is opened through the directory the confinement walked, so no component
+/// above it is re-walked by name. Enforces the declared `Content-Length`. Reads pace against
+/// two allowances: a paused read fills the server's flow-control buffer, the TCP window closes,
 /// and the client's uplink is freed for the input and feedback traffic the stream depends on.
 /// The operator's static cap is the shared `transfer_cap` bucket; congestion control is
 /// `upload_pacer` fed one gauge verdict per chunk, so the transfer takes whatever the uplink
@@ -547,33 +783,19 @@ async fn stream_upload_body(
     declared: Option<u64>,
     body: Body,
     leaf: &str,
-    dir_fd: &Arc<OwnedFd>,
+    dir_fd: &Arc<DirFd>,
     append: bool,
 ) -> Result<u64, String> {
     let cap = state
         .transfer_cap
         .active()
         .then(|| state.transfer_cap.clone());
-    let mut flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    flags |= if append {
-        OFlag::O_APPEND
-    } else {
-        OFlag::O_EXCL
-    };
-    let (fd, leaf_name) = (dir_fd.clone(), leaf.to_string());
-    let raw = tokio::task::spawn_blocking(move || {
-        openat(
-            fd.as_fd(),
-            leaf_name.as_str(),
-            flags,
-            Mode::from_bits_truncate(0o644),
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    let std_file = std::fs::File::from(raw);
-    let mut file = tokio::fs::File::from_std(std_file);
+    let (dir, leaf_name) = (dir_fd.clone(), leaf.to_string());
+    let staged = tokio::task::spawn_blocking(move || open_staged_file(&dir, &leaf_name, append))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::File::from_std(staged);
     // Past everything that can fail before the body: an upload that takes the connection's
     // held window reaches the end below, where it is given back or kept.
     let large = declared.is_some_and(|d| d >= TRANSFER_MIN_GAUGED_BYTES);
@@ -631,11 +853,14 @@ async fn stream_upload_body(
     Ok(written)
 }
 
+/// The upload's mode carry is a property of the Unix file mode; `tests/unit/test_upload_mode.py`.
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     //! An upload carries the mode of a file it replaces only from this user's own file, never its
     //! set-ID or sticky bits.
 
+    #[cfg(target_os = "linux")]
     use super::super::pacing::{SO_BUF_LOCK, SOCK_RCVBUF_LOCK, socket_option};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -658,10 +883,12 @@ mod tests {
     }
 
     /// Whether the process sized the socket's receive buffer (`SO_BUF_LOCK`'s receive bit).
+    #[cfg(target_os = "linux")]
     fn sized(fd: RawFd) -> bool {
         socket_option(fd, libc::SOL_SOCKET, SO_BUF_LOCK).expect("a socket") & SOCK_RCVBUF_LOCK != 0
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_failed_upload_gives_its_socket_window_back() {
         use std::os::fd::AsRawFd;
@@ -801,6 +1028,132 @@ mod tests {
             carried(0o4755, true),
             0o644,
             "another account's set-UID file passes nothing on"
+        );
+    }
+}
+
+/// Native chunk continuations keep the first slice's parent through renames and cleanup.
+#[cfg(all(test, target_os = "windows"))]
+mod windows_chunk_tests {
+    use super::*;
+    use crate::files::{FilesConfig, Hooks};
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use std::time::{Duration, Instant};
+    use tower::ServiceExt;
+
+    async fn slice(
+        state: &Arc<FilesState>,
+        id: &str,
+        offset: u64,
+        total: u64,
+        final_slice: bool,
+        body: &'static [u8],
+    ) -> StatusCode {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/upload")
+            .header("x-upload-path", "dir/report.bin")
+            .header("x-upload-id", id)
+            .header("x-upload-offset", offset.to_string())
+            .header("x-upload-total", total.to_string())
+            .body(Body::from(body))
+            .unwrap();
+        if final_slice {
+            request
+                .headers_mut()
+                .insert("x-upload-final", axum::http::HeaderValue::from_static("1"));
+        }
+        request.extensions_mut().insert(RequestAuth {
+            origin_allowed: true,
+            session_tokens: Vec::new(),
+            remote: None,
+        });
+        request
+            .extensions_mut()
+            .insert(crate::http::auth::principal_for_tests(
+                crate::core::Role::Controller,
+            ));
+        let response = crate::files::routes()
+            .with_state(state.clone())
+            .into_router()
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let _ = response.into_body().collect().await.unwrap().to_bytes();
+        status
+    }
+
+    #[tokio::test]
+    async fn continuations_and_cleanup_use_the_first_chunks_parent() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let state = Arc::new(FilesState::new(
+            FilesConfig {
+                file_manager_path: base.to_string_lossy().into_owned(),
+                uploads: true,
+                ..FilesConfig::default()
+            },
+            Hooks::default(),
+        ));
+        assert_eq!(
+            slice(&state, "take", 0, 11, false, b"hello ").await,
+            StatusCode::OK
+        );
+        std::fs::rename(base.join("dir"), base.join("moved")).unwrap();
+        assert_eq!(
+            slice(&state, "take", 6, 11, true, b"world").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            std::fs::read(base.join("moved/report.bin")).unwrap(),
+            b"hello world"
+        );
+
+        std::fs::rename(base.join("moved"), base.join("dir")).unwrap();
+        assert_eq!(
+            slice(&state, "discard", 0, 3, false, b"x").await,
+            StatusCode::OK
+        );
+        std::fs::rename(base.join("dir"), base.join("moved-again")).unwrap();
+        assert_eq!(
+            slice(&state, "wrong", 1, 3, true, b"y").await,
+            StatusCode::CONFLICT
+        );
+        let root = state.root.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let clean = {
+                let root = root.clone();
+                tokio::task::spawn_blocking(move || {
+                    let parent = root
+                        .open_dir_fd(&["moved-again".into()], false)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    for entry in crate::files::windows::read_directory(&parent) {
+                        if entry?
+                            .name
+                            .to_string_lossy()
+                            .starts_with(UPLOAD_STAGING_PREFIX)
+                        {
+                            return Ok::<_, std::io::Error>(false);
+                        }
+                    }
+                    Ok::<_, std::io::Error>(true)
+                })
+                .await
+                .unwrap()
+                .unwrap()
+            };
+            if clean {
+                break;
+            }
+            assert!(Instant::now() < deadline, "staged upload was not discarded");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read(base.join("moved-again/report.bin")).unwrap(),
+            b"hello world"
         );
     }
 }

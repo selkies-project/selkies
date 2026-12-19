@@ -4,6 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#![cfg(target_os = "linux")]
+
 //! The session's file dialogs, answered from the browser (`file_dialogs`).
 //!
 //! Applications that open or save files through the desktop portal's

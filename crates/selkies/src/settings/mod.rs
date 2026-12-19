@@ -1139,14 +1139,14 @@ impl Settings {
                 }
             })
         };
-        served.cbr_streams
-            && !use_cpu
-            && !(fullcolor && software_takes(served.fullcolor.hardware, served.fullcolor.software))
-            && !(ten_bit
+        !(!served.cbr_streams
+            || use_cpu
+            || (fullcolor && software_takes(served.fullcolor.hardware, served.fullcolor.software))
+            || (ten_bit
                 && software_takes(
                     ten_bit_on(&served.ten_bit.hardware, served.fullcolor.hardware),
                     ten_bit_on(&served.ten_bit.software, served.fullcolor.software),
-                ))
+                )))
     }
 
     /// Whether a `video_10bit` session on this encoder streams 10 bits from this host; each
@@ -1448,17 +1448,15 @@ impl Settings {
                         entry.insert("default".into(), json!(d));
                     }
                 }
-                Kind::Enum => {
-                    if self.allowed.contains_key(def.name) {
-                        let v = match value {
-                            Value::Str(s) => s.clone(),
-                            other => other.to_json().to_string(),
-                        };
-                        entry.insert(
-                            "allowed".into(),
-                            json!(self.published_enum_allowed(def, &v)),
-                        );
-                    }
+                Kind::Enum if self.allowed.contains_key(def.name) => {
+                    let v = match value {
+                        Value::Str(s) => s.clone(),
+                        other => other.to_json().to_string(),
+                    };
+                    entry.insert(
+                        "allowed".into(),
+                        json!(self.published_enum_allowed(def, &v)),
+                    );
                 }
                 Kind::List => {
                     if let Some(a) = self.allowed.get(def.name) {
@@ -1961,6 +1959,18 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_resize_defaults_enabled() {
+        let settings = parse(&[], &[]);
+        assert_eq!(
+            settings.enable_resize(),
+            BoolSetting {
+                on: true,
+                locked: false
+            }
+        );
+    }
+
+    #[test]
     fn empty_override_means_default_and_unknown_args_kept() {
         let s = parse(&["--bogus-flag", "1", "--port="], &[]);
         assert_eq!(s.port(), 8080);
@@ -2241,7 +2251,7 @@ mod tests {
             let s = parse(&[&format!("--apps-catalog={written}")], &[]);
             assert_eq!(
                 s.apps_catalog_source(),
-                AppsCatalog::File("/srv/apps/m.yml".into()),
+                AppsCatalog::File(absolute_path("/srv/apps/m.yml")),
                 "{written}"
             );
             assert_eq!(s.client_payload()["apps_catalog"]["value"], json!(""));
@@ -2255,7 +2265,7 @@ mod tests {
         }
         assert_eq!(
             parse(&["--apps-catalog=file:///srv/my%20apps/m.yml"], &[]).apps_catalog_source(),
-            AppsCatalog::File("/srv/my apps/m.yml".into())
+            AppsCatalog::File(absolute_path("/srv/my apps/m.yml"))
         );
         let s = parse(
             &["--apps-catalog=/srv/apps/m.yml"],
@@ -2263,7 +2273,7 @@ mod tests {
         );
         assert_eq!(
             s.apps_catalog_source(),
-            AppsCatalog::Repo("/mnt/apps".into())
+            AppsCatalog::Repo(absolute_path("/mnt/apps"))
         );
     }
 

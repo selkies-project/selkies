@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
+#![cfg(target_os = "linux")]
 
 //! What the capture tests share: a private runtime directory, a throwaway X server, and the
 //! checks' outcomes. Each test binary that starts the in-process compositor is one of its own,

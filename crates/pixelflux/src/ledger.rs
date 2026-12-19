@@ -29,6 +29,12 @@
 //! did the detection, and a source that over-reports (a client damaging its whole surface)
 //! only refines less, never wrongly.
 
+#[cfg(not(target_os = "linux"))]
+use crate::geometry::{Physical, Rectangle};
+/// The geometry the blocks are cut from: smithay's Rectangle on Linux, where the capture
+/// backends hand the pipeline smithay rectangles and this must be the same type, and the
+/// crate's own geometry anywhere else, where smithay does not build.
+#[cfg(target_os = "linux")]
 use smithay::utils::{Physical, Rectangle};
 
 /// The side of a block in pixels: an H.264 or VP8 macroblock. An encoder whose quantizer map is

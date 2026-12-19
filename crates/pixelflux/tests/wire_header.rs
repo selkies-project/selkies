@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
+#![cfg(target_os = "linux")]
 
 //! The wire header names the picture the encoder produced, at the offset and in the nibbles a
 //! consumer reads them.

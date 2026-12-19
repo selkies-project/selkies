@@ -119,6 +119,8 @@ const en: Dictionary = {
             rawPointerMotionDisableTitle: "Keep this device's pointer acceleration under pointer lock",
             addScreenTitle: "Add a second screen",
             addScreenButton: "Add Screen +",
+            display1Button: "Display 1",
+            display2Button: "Display 2",
             forceAlignedResolutionLabel: "Force Aligned Resolution",
             forceAlignedResolutionDetails: "Forces the display resolution to be a multiple of 16 pixels",
         },

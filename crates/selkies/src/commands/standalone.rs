@@ -32,6 +32,7 @@
 //! environment names) or one of its commands; so is a bare `selkies` started inside a
 //! session, which is how a session starts its server ([`super::session::SESSION_ID_VAR`]).
 
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -145,9 +146,23 @@ pub fn main() -> i32 {
             return 1;
         }
     };
-    let err = Command::new(exe).arg("session").envs(env).exec();
-    eprintln!("selkies: cannot start the session: {err}");
-    1
+    let mut command = Command::new(exe);
+    command.arg("session").envs(env);
+    #[cfg(target_os = "linux")]
+    let err = command.exec();
+    #[cfg(not(target_os = "linux"))]
+    match command.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            eprintln!("selkies: cannot start the session: {err}");
+            1
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        eprintln!("selkies: cannot start the session: {err}");
+        1
+    }
 }
 
 #[cfg(test)]
@@ -221,6 +236,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn the_certificate_is_the_users_own_in_the_state_directory() {
         let home = env(&[("HOME", "/home/u")]);
         let added: HashMap<String, String> =

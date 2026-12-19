@@ -57,24 +57,43 @@
 
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
 use std::fs::File;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The GBM allocator the render targets and zero-copy dmabufs come from, a Linux DRM device.
+#[cfg(target_os = "linux")]
 use gbm::{BufferObject, BufferObjectFlags, Device as RawGbmDevice, Format as GbmFormat};
+/// The headless Smithay compositor: every renderer, input, and Wayland protocol state
+/// `run_wayland_thread` is built from. Linux alone — the compositor is the capture backend
+/// this port has not wired for any other OS.
+#[cfg(target_os = "linux")]
 use smithay::backend::egl::fence::EGLFence;
+#[cfg(target_os = "linux")]
 use smithay::desktop::utils::{OutputPresentationFeedback, send_frames_surface_tree};
+#[cfg(target_os = "linux")]
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+#[cfg(target_os = "linux")]
 use smithay::reexports::wayland_server::protocol::wl_shm;
+#[cfg(target_os = "linux")]
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
+#[cfg(target_os = "linux")]
 use smithay::wayland::image_capture_source::{ImageCaptureSourceState, OutputCaptureSourceState};
+#[cfg(target_os = "linux")]
 use smithay::wayland::image_copy_capture::{CaptureFailureReason, ImageCopyCaptureState};
+#[cfg(target_os = "linux")]
 use smithay::wayland::presentation::{PresentationState, Refresh};
+#[cfg(target_os = "linux")]
 use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
+#[cfg(target_os = "linux")]
 use smithay::wayland::selection::wlr_data_control::DataControlState;
+#[cfg(target_os = "linux")]
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
+#[cfg(target_os = "linux")]
 use smithay::wayland::viewporter::ViewporterState;
+#[cfg(target_os = "linux")]
 use smithay::{
     backend::{
         allocator::{
@@ -151,8 +170,12 @@ pub mod log;
 #[cfg(feature = "python")]
 mod python;
 
+/// The one monotonic clock capture and encode stamp with.
+pub mod clock;
 /// The Anthropic Computer Use actions for AI agent desktop control.
 pub mod computer_use;
+/// The geometry the frame pipeline speaks.
+pub mod geometry;
 /// Per-block stillness and cleanliness of a region, for refining blocks while others move.
 pub mod ledger;
 /// When a capture is due a frame, shared by the X11 and Wayland backends.
@@ -170,8 +193,10 @@ pub mod sink;
 /// The exact pixels of a still screen, laid over a 4:2:0 video stream.
 pub mod still;
 /// Kernel uinput devices, the first rung of host-capture input injection.
+#[cfg(target_os = "linux")]
 pub mod uinput;
 /// Headless Wayland compositor and cursor rendering.
+#[cfg(target_os = "linux")]
 pub mod wayland;
 /// The window policy interface a window manager implements for the compositor.
 pub mod wm;
@@ -182,13 +207,27 @@ mod cleanup_bench;
 #[doc(hidden)]
 pub mod fixtures;
 /// Multi-GPU NVENC device filtering via kernel ioctl.
+#[cfg(target_os = "linux")]
 pub mod nvgpufilter;
 /// Frame-processing policy shared by the X11 and Wayland backends.
 pub mod pipeline;
 /// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink and host capture.
+#[cfg(target_os = "linux")]
 pub mod pipewire;
 /// X11/XShm capture loop, stripe dispatch, and per-stripe change detection.
+#[cfg(target_os = "linux")]
 pub mod x11;
+
+/// Windows desktop capture: Windows.Graphics.Capture frames encoded in place by NVENC on
+/// the same D3D11 device.
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+/// The VNC capture source: a remote framebuffer decoded into BGRA and encoded through
+/// the shared software pipeline, so a machine's power-on/BIOS/boot screens stream beside
+/// the local desktop capture. Selected by `CaptureSettings::vnc_url` — empty, the default,
+/// is the local capture.
+pub mod vnc;
 
 pub mod webcam;
 
@@ -207,6 +246,10 @@ fn get_process_rss_bytes() -> usize {
 
 /// Blocks actually allocated, not apparent size, so a sparse file is not reported as
 /// memory the process took. Feeds the debug log line only.
+///
+/// Linux alone: the block count is `st_blocks`, a POSIX `stat` field, and `/dev/shm` is a
+/// Linux tmpfs the session's Wayland clients allocate in.
+#[cfg(target_os = "linux")]
 fn shm_usage_in(dir: &str) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let mut total_size = 0;
@@ -220,21 +263,38 @@ fn shm_usage_in(dir: &str) -> u64 {
     total_size
 }
 
+/// The session's `/dev/shm` usage (`shm_usage_in`), for the compositor's debug log line.
+#[cfg(target_os = "linux")]
 fn get_shm_usage_bytes() -> u64 {
     shm_usage_in("/dev/shm")
 }
 
+#[cfg(target_os = "linux")]
+use encoders::FrameSource;
+/// The watermark overlay the compositor renders into each frame, Linux alone with the
+/// renderer that draws it.
+#[cfg(target_os = "linux")]
 use encoders::overlay::OverlayState;
+#[cfg(target_os = "linux")]
 use encoders::software::MAX_STRIPE_CAPACITY;
+#[cfg(target_os = "linux")]
 use encoders::vaapi::DmabufReader;
-use encoders::{Codec, FrameEncoder, FrameSource};
+use encoders::{Codec, FrameEncoder};
 
+/// The compositor's virtual-keyboard manager global, for the compositor thread's own
+/// keymap protocol wiring.
+#[cfg(target_os = "linux")]
 use smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 
+#[cfg(target_os = "linux")]
 use pace::{FramePace, TickTrigger};
+/// The compositor's cursor worker and calloop state, with the compositor itself Linux alone.
+#[cfg(target_os = "linux")]
 use wayland::cursor::{Cursor, CursorJob};
+#[cfg(target_os = "linux")]
 use wayland::frontend::{AppState, ClientState, FocusTarget, next_serial, wayland_time};
 
+#[cfg(target_os = "linux")]
 smithay::backend::renderer::element::render_elements! {
     pub CompositionElements<R, E> where R: ImportAll + ImportMem;
     Space=SpaceRenderElements<R, E>,
@@ -249,6 +309,7 @@ smithay::backend::renderer::element::render_elements! {
 /// effect where one runs on it (the surface tree scaled into the effect's rectangle and blended
 /// at its alpha, the frame parts scaled and blended with it), else as the window stands with its
 /// frame parts beside it.
+#[cfg(target_os = "linux")]
 fn push_window_elements<R>(
     space: &smithay::desktop::Space<smithay::desktop::Window>,
     wm: Option<&wayland::wm::WmState>,
@@ -345,6 +406,7 @@ fn push_window_elements<R>(
 
 /// Push the ghosts of closing windows the policy animates, over the windows: each its last
 /// picture and frame scaled and blended through its effect.
+#[cfg(target_os = "linux")]
 fn push_ghost_elements<R>(
     renderer: &mut R,
     elements: &mut Vec<CompositionElements<R, WaylandSurfaceRenderElement<R>>>,
@@ -374,6 +436,7 @@ fn push_ghost_elements<R>(
 /// order `layer_map.layers()` reversed gives, each with its popups and subsurfaces. Shared by
 /// both renderers and by both of a frame's layer passes, which differ only in the layers they
 /// name.
+#[cfg(target_os = "linux")]
 fn push_layer_elements<R>(
     renderer: &mut R,
     elements: &mut Vec<CompositionElements<R, WaylandSurfaceRenderElement<R>>>,
@@ -410,6 +473,7 @@ fn push_layer_elements<R>(
 /// reaches the encoder sheared. A buffer the display engine may scan out carries that engine's aligned pitch, so a
 /// linear allocation whose pitch is not a multiple of 64 is made again for scanout as well, and
 /// that one is kept only where it came out aligned.
+#[cfg(target_os = "linux")]
 pub(crate) fn alloc_render_target<T: std::os::fd::AsFd>(
     gbm: &RawGbmDevice<T>,
     width: u32,
@@ -441,6 +505,7 @@ pub(crate) fn alloc_render_target<T: std::os::fd::AsFd>(
 /// the buffer is described precisely enough (fd, stride, DRM modifier) for the importer to interpret
 /// it. The render targets and host capture slots have one plane; retain the BO's format so an
 /// opaque host slot is not imported as a buffer with alpha.
+#[cfg(target_os = "linux")]
 pub(crate) fn create_dmabuf_from_bo(bo: &BufferObject<()>) -> Dmabuf {
     let fd = bo.fd().expect("Failed to get FD from GBM BO");
     let modifier = bo.modifier();
@@ -471,7 +536,9 @@ pub(crate) fn create_dmabuf_from_bo(bo: &BufferObject<()>) -> Dmabuf {
 /// Python `CaptureSettings` class carries the defaults selkies sessions start from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptureSettings {
-    /// Wayland display key this capture binds to (0 = primary output); ignored on X11.
+    /// Display this capture binds to: a Wayland output key, or a Windows monitor index with
+    /// the primary first as `windows::outputs` reports it on that platform (0 = primary).
+    /// Ignored on X11.
     pub display_id: u32,
     /// Backend choice: `Some(true)` or `Some(false)` force Wayland or X11; `None` follows
     /// `WAYLAND_DISPLAY` (`wants_wayland`).
@@ -585,6 +652,10 @@ pub struct CaptureSettings {
     /// directly and ignore these.
     pub video_min_qp: i32,
     pub video_max_qp: i32,
+    /// The VNC source's URL; empty (the default) captures the local desktop as
+    /// always. `tcp://host:port` for a classic RFB server, `ws://host:port/path`
+    /// for one behind a WebSocket bridge.
+    pub vnc_url: String,
 }
 
 /// The per-frame decision/quality knobs every encoder re-reads from the settings on each
@@ -697,6 +768,7 @@ impl Default for CaptureSettings {
             keyframe_interval_s: 0.0,
             video_min_qp: 0,
             video_max_qp: 0,
+            vnc_url: String::new(),
         }
     }
 }
@@ -818,7 +890,7 @@ pub enum ThreadCommand {
     StartCapture {
         display_id: u32,
         callback: Option<Arc<dyn crate::sink::FrameSink>>,
-        settings: CaptureSettings,
+        settings: Box<CaptureSettings>,
     },
     /// Stop the capture bound to output `display_id` (other displays keep running).
     StopCapture {
@@ -1094,6 +1166,7 @@ pub enum ThreadCommand {
 
 /// `memfd_create(2)` through the raw system call: glibc wraps it only from 2.27, and the wheels
 /// hold to the glibc 2.17 manylinux floor. The descriptor, or -1 with `errno` set.
+#[cfg(target_os = "linux")]
 pub(crate) fn memfd_create(name: &std::ffi::CStr, flags: libc::c_uint) -> libc::c_int {
     unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags) as libc::c_int }
 }
@@ -1363,6 +1436,7 @@ fn auto_select_render_node(token: Option<&str>) -> Option<String> {
 /// thread: the slot's buffer (a readback's packed rows, or the zero-copy session's GPU target)
 /// plus the per-frame inputs of the encode dispatch (damage, overlay animation); the IDR
 /// request travels separately via the controls atomic.
+#[cfg(target_os = "linux")]
 pub struct WlFrame<B = Vec<u8>> {
     /// Pool slot id; travels with the buffer so recycle returns it to the right slot.
     id: usize,
@@ -1387,6 +1461,7 @@ pub struct WlFrame<B = Vec<u8>> {
 }
 
 /// Interior state of `WlFramePool`: the free-buffer list plus the single publish slot.
+#[cfg(target_os = "linux")]
 struct WlPoolInner<B> {
     free: Vec<(usize, B)>,
     slot: Option<WlFrame<B>>,
@@ -1403,12 +1478,14 @@ struct WlPoolInner<B> {
 /// The zero-copy session runs the same split on GPU buffers: the calloop composites into one
 /// of the pool's render targets and publishes it, and the encode thread encodes it in place,
 /// so the compositor thread is free again as soon as the composite is.
+#[cfg(target_os = "linux")]
 pub struct WlFramePool<B = Vec<u8>> {
     inner: Mutex<WlPoolInner<B>>,
     cv: Condvar,
     stop: AtomicBool,
 }
 
+#[cfg(target_os = "linux")]
 impl WlFramePool<Vec<u8>> {
     /// Pre-allocate all `n` capture buffers up front (each `buf_len` bytes, all initially
     /// free) so the steady-state render/encode loop hands buffers around without ever allocating on
@@ -1418,6 +1495,7 @@ impl WlFramePool<Vec<u8>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl<B> WlFramePool<B> {
     /// A pool of the buffers given, all initially free, numbered in order.
     fn of(buffers: Vec<B>) -> Self {
@@ -1496,6 +1574,7 @@ impl<B> WlFramePool<B> {
 /// frame ALREADY in flight instead of waiting one pipeline stage for the next publish.
 /// `reference_reports` are what clients said of frames (lost, or held by every one of them),
 /// drained ahead of the same encode.
+#[cfg(target_os = "linux")]
 pub struct WlEncodeControls {
     rate_dirty: AtomicBool,
     bitrate_kbps: AtomicI32,
@@ -1526,6 +1605,7 @@ pub struct WlEncodeControls {
     tunables: Mutex<Option<LiveTunables>>,
 }
 
+#[cfg(target_os = "linux")]
 impl WlEncodeControls {
     /// The controls of a capture whose session opened on `encoder`, its scanout limits already
     /// that encoder's, so the render tick deciding the capture's first frame reads them.
@@ -1608,6 +1688,7 @@ fn frame_period(fps: f64) -> Duration {
 /// The period of a capture's display: the windows its frames are paced in and the boundaries
 /// its clients' frame callbacks go out on. A stream thinner than its display renders on some of
 /// them alone (`WlCapture::stream_hold`).
+#[cfg(target_os = "linux")]
 fn capture_period(cap: &wayland::frontend::WlCapture) -> Duration {
     frame_period(cap.settings.display_rate())
 }
@@ -1620,6 +1701,7 @@ pub(crate) const SCROLL_V120_PER_UNIT: f64 = 12.0;
 /// Shared capture stats: whichever thread owns the encoders counts frames/stripes and
 /// composes `desc` + `n_stripes` (the encoder half of the 1 s debug log line); the calloop
 /// log loads, prints, and resets the counters.
+#[cfg(target_os = "linux")]
 pub struct WlEncodeStats {
     frames: AtomicU32,
     stripes: AtomicU32,
@@ -1630,6 +1712,7 @@ pub struct WlEncodeStats {
     recycled: AtomicU64,
 }
 
+#[cfg(target_os = "linux")]
 impl WlEncodeStats {
     fn new() -> Self {
         Self {
@@ -1645,6 +1728,7 @@ impl WlEncodeStats {
 /// Everything the Wayland encode thread needs, fixed for the life of one capture (a
 /// StartCapture reconfigure tears the thread down and spawns a fresh one). Rate changes
 /// flow through `controls`; damage and the IDR request arrive per-frame in `WlFrame`.
+#[cfg(target_os = "linux")]
 struct WlEncodeConfig {
     settings: CaptureSettings,
     /// Output/display id this encode loop serves; keys the recorder's delivery-layer tap.
@@ -1677,6 +1761,7 @@ struct WlEncodeConfig {
 /// A zero-copy hardware session (GLES render + same-GPU dmabuf encode), driven by the
 /// capture's encode thread. The calloop opens it and takes it back at a restart to reuse in
 /// place; the thread holds the lock for one encode at a time, never across a delivery.
+#[cfg(target_os = "linux")]
 struct ZeroCopySession {
     encoder: Arc<Mutex<Option<FrameEncoder>>>,
     /// The renderer's EGL display (`FrameSource::Dmabuf`), as an address, for a rebuild after
@@ -1686,6 +1771,7 @@ struct ZeroCopySession {
 
 /// What a Wayland encode thread encodes a frame from: the packed rows a readback filled, or
 /// the GPU buffer a zero-copy session encodes in place.
+#[cfg(target_os = "linux")]
 trait WlPayload: Send + 'static {
     /// Encode the frame on a full-frame session. `source` stands in for the slot's own buffer
     /// (`WlFrame::source`).
@@ -1706,6 +1792,7 @@ trait WlPayload: Send + 'static {
     fn rows(&self) -> Option<&[u8]>;
 }
 
+#[cfg(target_os = "linux")]
 impl WlPayload for Vec<u8> {
     fn encode(
         &self,
@@ -1735,6 +1822,7 @@ impl WlPayload for Vec<u8> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl WlPayload for Dmabuf {
     fn encode(
         &self,
@@ -1760,6 +1848,7 @@ impl WlPayload for Dmabuf {
 /// `encode_cpu` builds its own per-region state. A compatible NVENC
 /// session handed over from the previous encode thread is reconfigured in place rather than
 /// rebuilt, which would stall the stream.
+#[cfg(target_os = "linux")]
 fn build_readback_encoders(
     settings: &mut CaptureSettings,
     try_gpu: bool,
@@ -1809,6 +1898,7 @@ fn build_readback_encoders(
 /// a readback hardware session is handed back to the calloop so a restart can reuse it in
 /// place when the new settings stay compatible (a plain `StopCapture` just drops it); a
 /// zero-copy one stays in its `ZeroCopySession`.
+#[cfg(target_os = "linux")]
 fn wayland_encode_loop<B: WlPayload>(
     pool: &WlFramePool<B>,
     cfg: WlEncodeConfig,
@@ -2487,6 +2577,7 @@ mod stream_settings_line_tests {
 /// the restart — and a plain stop hands both to the reaper. The zero-copy session (if any)
 /// is left on the capture for the caller to reuse or drop, and so are the host frames its
 /// thread may still be reading (`release_host_inflight`).
+#[cfg(target_os = "linux")]
 fn teardown_capture(
     cap: &mut wayland::frontend::WlCapture,
 ) -> (
@@ -2517,6 +2608,7 @@ fn teardown_capture(
 
 /// Stop a capture's zero-copy session: its encode thread ends after the frame in flight, and
 /// its render targets go. False where none ran.
+#[cfg(target_os = "linux")]
 fn end_zero_copy(cap: &mut wayland::frontend::WlCapture) -> bool {
     let Some(pool) = cap.gpu_pool.take() else {
         return false;
@@ -2532,6 +2624,7 @@ fn end_zero_copy(cap: &mut wayland::frontend::WlCapture) -> bool {
 /// Count a tick whose zero-copy render target the renderer refused to bind (`refused`) or
 /// bound. True once `HW_ERROR_RECOVERY_THRESHOLD` refusals in a row: a target refused that
 /// often publishes no frame, so the encode thread sees no failure to give the session up on.
+#[cfg(target_os = "linux")]
 fn note_target_bind(cap: &mut wayland::frontend::WlCapture, refused: bool) -> bool {
     if refused {
         cap.target_bind_refusals += 1;
@@ -2546,6 +2639,7 @@ fn note_target_bind(cap: &mut wayland::frontend::WlCapture, refused: bool) -> bo
 /// encode thread that still tries a hardware encoder. The zero-copy encode thread ends after
 /// its frame in flight and hands the successor its place in the delivery order. False where
 /// no zero-copy session ran.
+#[cfg(target_os = "linux")]
 fn demote_zero_copy_to_readback(
     cap: &mut wayland::frontend::WlCapture,
     display_id: u32,
@@ -2568,6 +2662,7 @@ fn demote_zero_copy_to_readback(
 
 /// Keep `frame` as the display's host content. Under a zero-copy session the frame it replaces
 /// goes back to the host only once no frame in flight to the encode thread reads it.
+#[cfg(target_os = "linux")]
 fn retain_host_frame(
     host: &wayland::host::HostSession,
     cap: Option<&mut wayland::frontend::WlCapture>,
@@ -2589,6 +2684,7 @@ fn retain_host_frame(
 /// `HostSession::detach_retained` for a GPU frame, which only a zero-copy session takes: the
 /// renderer copies it into a buffer of the capture's own, which re-encodes then read, and the
 /// stream's buffer goes back once no frame in flight reads it.
+#[cfg(target_os = "linux")]
 fn detach_retained_gpu(
     renderer: Option<&mut GlesRenderer>,
     gbm: Option<&RawGbmDevice<std::fs::File>>,
@@ -2649,6 +2745,7 @@ fn detach_retained_gpu(
 }
 
 /// Hand back the pool reservations a render tick made and did not publish.
+#[cfg(target_os = "linux")]
 fn cancel_slots(
     node: &wayland::frontend::OutputNode,
     pool_slot: &mut Option<(usize, Vec<u8>)>,
@@ -2672,6 +2769,7 @@ fn cancel_slots(
 /// Hand back to the host the frames its compositor blitted that a zero-copy encode no longer
 /// reads: each once the encode thread is done with every frame published from it, or all of
 /// them (`all`) where the capture is going away.
+#[cfg(target_os = "linux")]
 fn release_host_inflight(
     host: Option<&wayland::host::HostSession>,
     cap: &mut wayland::frontend::WlCapture,
@@ -2696,6 +2794,7 @@ fn release_host_inflight(
 /// Let go of the client buffers encoded as they stood that no frame in flight reads anymore
 /// (`WlCapture::scanout_inflight`), or all of them (`all`) where the capture or its zero-copy
 /// session is going away: the last hold on one releases it to its client.
+#[cfg(target_os = "linux")]
 fn release_scanout_inflight(cap: &mut wayland::frontend::WlCapture, all: bool) {
     if cap.scanout_inflight.is_empty() {
         return;
@@ -2708,6 +2807,7 @@ fn release_scanout_inflight(cap: &mut wayland::frontend::WlCapture, all: bool) {
 /// Say, at debug, that a display's frames moved between compositing and a client's buffer,
 /// or are composited for a new reason: the choice is made every frame, so only its change is
 /// worth a line.
+#[cfg(target_os = "linux")]
 fn note_direct(
     cap: &mut wayland::frontend::WlCapture,
     display_id: u32,
@@ -2729,6 +2829,7 @@ fn note_direct(
 /// The software cursor an output's frame draws, where it does: the theme that resolves a
 /// named cursor, what the client set, where the pointer is on the output, and the time for
 /// an animated cursor's frame.
+#[cfg(target_os = "linux")]
 struct SoftwareCursor<'a> {
     theme: &'a Cursor,
     icon: &'a Option<CursorImageStatus>,
@@ -2737,6 +2838,7 @@ struct SoftwareCursor<'a> {
 }
 
 /// What an output's frame is composed of, for `composition_elements`.
+#[cfg(target_os = "linux")]
 struct FrameScene<'a> {
     space: &'a Space<smithay::desktop::Window>,
     wm: Option<&'a wayland::wm::WmState>,
@@ -2761,6 +2863,7 @@ struct FrameScene<'a> {
 /// the watermark, the window manager's overlays, the overlay and top wlr-layer layers, the windows
 /// with their frames, and the bottom and background layers. One list for both renderers, read
 /// by `scanout_candidate` before anything is drawn.
+#[cfg(target_os = "linux")]
 fn composition_elements<R>(
     renderer: &mut R,
     scene: &FrameScene<'_>,
@@ -2923,6 +3026,7 @@ where
 /// popup, or a second window on the output is on top of it or beside it, and ends the direct
 /// path the frame it appears. The client whose buffer qualifies is the usual full-screen
 /// case: a game, a kiosk browser, a maximized window under a policy that frames none.
+#[cfg(target_os = "linux")]
 fn scanout_candidate<R>(
     elements: &[CompositionElements<R, WaylandSurfaceRenderElement<R>>],
     size: (i32, i32),
@@ -2980,6 +3084,7 @@ where
 /// encoder's driver reads (`reader`: radeonsi misreads DCC). What the driver then makes of its
 /// modifier and pitch only the import says, and a refusal there ends the direct path for the
 /// capture (`WlEncodeControls::scanout_refused`).
+#[cfg(target_os = "linux")]
 fn scanout_dmabuf<R: smithay::backend::renderer::Renderer + ImportAll>(
     surface: &WaylandSurfaceRenderElement<R>,
     size: (i32, i32),
@@ -3019,6 +3124,7 @@ fn scanout_dmabuf<R: smithay::backend::renderer::Renderer + ImportAll>(
 /// A client's shm buffer the readback path encodes where it lies, with its description for
 /// the log, or why not: the rows have to be what the pool's are, B,G,R,A (`ARGB8888` or
 /// `XRGB8888`) packed at the capture's width, since the encoders read them at that pitch.
+#[cfg(target_os = "linux")]
 fn scanout_shm<R: smithay::backend::renderer::Renderer + ImportAll>(
     surface: &WaylandSurfaceRenderElement<R>,
     size: (i32, i32),
@@ -3051,6 +3157,7 @@ const SHM_GONE: &str = "the client's shm buffer is gone";
 /// call, so the encode runs inside it, handed the buffer's data as well, which tells the buffer
 /// apart for an encoder that keeps its rows page-locked past the call. `SHM_GONE` where the pool
 /// was resized or destroyed under the frame.
+#[cfg(target_os = "linux")]
 fn encode_shm_rows<T>(
     buffer: &SurfaceBuffer,
     width: i32,
@@ -3080,6 +3187,7 @@ fn encode_shm_rows<T>(
 /// capture it fed: their displays leave the alive set, so `is_capturing` turns false and the
 /// consumer rebuilds them (the next start reconnects), and no input is written to a dead
 /// connection. The same signal X11 gives when its capture thread ends.
+#[cfg(target_os = "linux")]
 fn reap_dead_host(state: &mut AppState) {
     if !state.host.as_ref().is_some_and(|h| !h.alive()) {
         return;
@@ -3117,6 +3225,7 @@ fn reap_dead_host(state: &mut AppState) {
 
 /// Stop the capture bound to `display_id`, leaving the output (and every other display's
 /// capture) running.
+#[cfg(target_os = "linux")]
 fn stop_capture_on_display(state: &mut AppState, display_id: u32) {
     let Some(idx) = state.node_idx_for_id(display_id) else {
         return;
@@ -3142,6 +3251,7 @@ fn stop_capture_on_display(state: &mut AppState, display_id: u32) {
 
 /// The geometry `get_realized_geometry` reports for `display_id`: the live capture's size
 /// and scale, else the output's current mode, else zeros for an unknown display.
+#[cfg(target_os = "linux")]
 fn realized_geometry(state: &AppState, display_id: u32) -> (i32, i32, f64) {
     state
         .node_idx_for_id(display_id)
@@ -3167,6 +3277,7 @@ fn realized_geometry(state: &AppState, display_id: u32) -> (i32, i32, f64) {
 
 /// Answer geometry readers parked behind a host layout request with what `display_id`
 /// captures now.
+#[cfg(target_os = "linux")]
 fn answer_geometry_waiters(
     state: &AppState,
     display_id: u32,
@@ -3211,6 +3322,7 @@ const HOST_MODE_REFUSALS_BEFORE_HINT: u32 = 3;
 /// in-place reconfigure a resize takes, so it never gates on a size the host will not
 /// produce, and the mismatch becomes the capture's caveat. Geometry readers parked behind a
 /// request answer once it is settled, with the size actually captured.
+#[cfg(target_os = "linux")]
 fn reconcile_host_layouts(state: &mut AppState) {
     if state.host_layout_pending.is_empty() {
         return;
@@ -3300,6 +3412,7 @@ fn reconcile_host_layouts(state: &mut AppState) {
 /// capture whose zero-copy session is absent or just died. Mirrors the start-capture
 /// bootstrap: u64::MAX content generations mark every pool slot stale so each one is
 /// read back before its first publish, whatever the damage says.
+#[cfg(target_os = "linux")]
 fn bootstrap_readback_pool(
     cap: &mut wayland::frontend::WlCapture,
     display_id: u32,
@@ -3358,6 +3471,7 @@ fn bootstrap_readback_pool(
 
 /// `WL_POOL_SURFACES` zero-copy render targets the size of the capture, or `None` where the
 /// GPU refuses one.
+#[cfg(target_os = "linux")]
 fn alloc_zero_copy_ring(
     gbm: &RawGbmDevice<std::fs::File>,
     settings: &CaptureSettings,
@@ -3389,6 +3503,7 @@ fn alloc_zero_copy_ring(
 
 /// Start a zero-copy capture's encode thread on `encoder`, a session the calloop opened on the
 /// renderer's EGL display, on `ring`'s render targets.
+#[cfg(target_os = "linux")]
 fn bootstrap_zero_copy_pool(
     cap: &mut wayland::frontend::WlCapture,
     ring: Vec<(BufferObject<()>, Dmabuf)>,
@@ -3454,6 +3569,10 @@ fn bootstrap_zero_copy_pool(
 /// refusals of a zero-copy target (`note_target_bind`), so recovery timing matches.
 pub(crate) const HW_ERROR_RECOVERY_THRESHOLD: u32 = 30;
 
+/// The compositor's dispatch of a capture start: everything above the encoder — the output
+/// reprogram, render targets, the host session, and the encode/delivery threads — runs on
+/// the calloop, Linux alone with the compositor itself.
+#[cfg(target_os = "linux")]
 fn start_capture_on_display(
     state: &mut AppState,
     display_id: u32,
@@ -4091,6 +4210,7 @@ fn start_capture_on_display(
 /// Stamp the watermark element onto `target` in place — no clear, so the
 /// captured content underneath stays — returning the draw's sync point for the
 /// encoder to wait on.
+#[cfg(target_os = "linux")]
 fn draw_host_watermark(
     renderer: &mut GlesRenderer,
     overlay: &crate::encoders::overlay::OverlayState,
@@ -4114,6 +4234,7 @@ fn draw_host_watermark(
 /// Re-compose `src` (the retained host frame) into `target`, with the watermark where `overlay`
 /// is given: the path a moving watermark needs, since re-drawing over the same retained buffer
 /// would leave trails.
+#[cfg(target_os = "linux")]
 fn compose_host_frame(
     renderer: &mut GlesRenderer,
     overlay: Option<&crate::encoders::overlay::OverlayState>,
@@ -4229,6 +4350,7 @@ fn warn_once_host_watermark(e: &str) {
 
 /// Copy full rows from `src` (tight `width*4` stride) into an Argb8888/Xrgb8888 shm
 /// buffer, honoring the destination's own offset and stride.
+#[cfg(target_os = "linux")]
 fn copy_rows_into_shm(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     src: &[u8],
@@ -4263,6 +4385,7 @@ fn copy_rows_into_shm(
 
 /// The GPU target the last render composited into: `source`, a zero-copy capture's target
 /// still on the calloop, or else the output's own.
+#[cfg(target_os = "linux")]
 fn composited_target(
     node: &wayland::frontend::OutputNode,
     source: Option<&Dmabuf>,
@@ -4278,6 +4401,7 @@ fn composited_target(
 /// composited buffer (`composited_target`); an shm target by one readback (GLES) or one
 /// row copy (pixman). With no damage, a session that has already received content keeps
 /// its frame parked, so a static screen costs capture clients nothing.
+#[cfg(target_os = "linux")]
 fn service_copy_frames(
     state: &mut AppState,
     node: &mut wayland::frontend::OutputNode,
@@ -4383,6 +4507,7 @@ fn service_copy_frames(
 /// Answer the frame callbacks of a surface-backed cursor. Xwayland and libwayland-cursor
 /// clients wait for the cursor surface's frame callback before attaching their next
 /// sprite, so a cursor surface that never gets one stops updating after its first sprite.
+#[cfg(target_os = "linux")]
 fn send_cursor_frame(state: &AppState, output: &Output, time: impl Into<Duration>) {
     if let Some(CursorImageStatus::Surface(surface)) = &state.current_cursor_icon {
         send_frames_surface_tree(surface, output, time, Some(Duration::ZERO), |_, _| {
@@ -4393,6 +4518,7 @@ fn send_cursor_frame(state: &AppState, output: &Output, time: impl Into<Duration
 
 /// Hotspot of a surface-backed cursor, in the surface's logical coordinates (zero when the
 /// client set none). The sprite is placed at pointer - hotspot, like named and X11 cursors.
+#[cfg(target_os = "linux")]
 fn cursor_surface_hotspot(
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
 ) -> Point<i32, smithay::utils::Logical> {
@@ -4417,6 +4543,7 @@ const UNDRAWN_TICKS_PER_FRAME: u32 = 60;
 /// Reads `target` back as RGBA into `dst`. The read runs in a frame of the target: a dmabuf
 /// bound as a texture gets a framebuffer of its own on each bind, which only a frame makes
 /// current, so a bare read on a tick that drew nothing would read another framebuffer.
+#[cfg(target_os = "linux")]
 fn read_back_rgba(
     renderer: &mut GlesRenderer,
     target: &mut smithay::backend::renderer::gles::GlesTarget<'_>,
@@ -4447,6 +4574,7 @@ const READBACK_SLOT_IDLE: Duration = Duration::from_secs(10);
 /// compositor reads back synchronously into the caller's buffer instead. Declared ahead of the
 /// renderer in [`AppState`](wayland::frontend::AppState), so its drop forgets every mapping, waiting
 /// out a copy under way, before the GL context goes away.
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(crate) struct ScreenshotReadbacks {
     slots: Vec<(Arc<computer_use::ReadbackSlot>, Instant)>,
@@ -4454,6 +4582,7 @@ pub(crate) struct ScreenshotReadbacks {
     storage: Option<Option<BufferStorageFn>>,
 }
 
+#[cfg(target_os = "linux")]
 impl ScreenshotReadbacks {
     fn lookup(gl: &smithay::backend::renderer::gles::ffi::Gles2) -> Option<BufferStorageFn> {
         if std::env::var_os("PIXELFLUX_SCREENSHOT_SYNC").is_some_and(|v| !v.is_empty() && v != "0")
@@ -4575,6 +4704,7 @@ impl ScreenshotReadbacks {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ScreenshotReadbacks {
     fn drop(&mut self) {
         for (slot, _) in &self.slots {
@@ -4585,6 +4715,7 @@ impl Drop for ScreenshotReadbacks {
 
 /// Start reading the bound target back into a pixel-pack buffer and return the readback the
 /// caller waits for, or `None` where the buffers are unavailable.
+#[cfg(target_os = "linux")]
 fn read_back_rgba_async(
     renderer: &mut GlesRenderer,
     readbacks: &mut ScreenshotReadbacks,
@@ -4630,6 +4761,7 @@ fn read_back_rgba_async(
 }
 
 /// Screenshot reads also check GL errors before any pixels can be handed to the caller.
+#[cfg(target_os = "linux")]
 fn read_back_rgba_result(
     renderer: &mut GlesRenderer,
     target: &mut smithay::backend::renderer::gles::GlesTarget<'_>,
@@ -4667,6 +4799,7 @@ fn read_back_rgba_result(
 }
 
 /// Where a screenshot's pixels are once its output has rendered.
+#[cfg(target_os = "linux")]
 enum ShotPixels {
     /// The render's own CPU pixels: the pool slot while one is held, else the frame buffer.
     Rendered,
@@ -4702,6 +4835,7 @@ fn screenshot_pixels(
 }
 
 /// Reject truncated host mappings instead of retaining pixels from an earlier frame.
+#[cfg(target_os = "linux")]
 fn validate_host_screenshot(
     frame: &wayland::host::HostCpuFrame,
     width: i32,
@@ -4742,6 +4876,7 @@ fn validate_host_screenshot(
     )
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod screenshot_frame_tests {
     use super::{screenshot_pixels, validate_host_screenshot};
@@ -4866,6 +5001,7 @@ mod screenshot_frame_tests {
 /// rather than a compositor thread parked forever. The wait is one `eglClientWaitSync` to the
 /// deadline, flushing whatever commands still queue ahead of the fence; a fence-less sync
 /// point is reached at once.
+#[cfg(target_os = "linux")]
 fn wait_render_fence(sync: &SyncPoint, display_id: u32) -> bool {
     let reached = match sync.get::<EGLFence>() {
         Some(fence) => fence
@@ -4885,6 +5021,7 @@ fn wait_render_fence(sync: &SyncPoint, display_id: u32) -> bool {
 /// Render every output that is due for `trigger`, and say whether a readback pool was still
 /// busy. The nodes are taken out of the state so each per-output render can borrow the shared
 /// renderer/space alongside its own damage tracker and buffers.
+#[cfg(target_os = "linux")]
 fn render_pass(state: &mut AppState, trigger: TickTrigger) -> bool {
     let drivers: Vec<bool> = state
         .output_nodes
@@ -4907,6 +5044,7 @@ fn render_pass(state: &mut AppState, trigger: TickTrigger) -> bool {
 /// copies into two buffers, one of them the content on screen, and a frame left waiting in the
 /// queue would leave it nowhere to copy the next frame the hold waits for. The next frame
 /// rendered publishes it (`WlCapture::host_merged`).
+#[cfg(target_os = "linux")]
 fn merge_held_host_frame(
     host: Option<&wayland::host::HostSession>,
     id: u32,
@@ -4943,6 +5081,7 @@ fn merge_held_host_frame(
 /// the pacing holds for a source's next frame waits for the next change
 /// (`WlCapture::holds_change`). While a client draws at the cadence, its commit renders as it
 /// lands and every other change waits for its next frame instead (`WlCapture::follows_source`).
+#[cfg(target_os = "linux")]
 fn serve_changes(state: &mut AppState) {
     let now = Instant::now();
     let host = state.host.as_ref();
@@ -4980,6 +5119,7 @@ fn serve_changes(state: &mut AppState) {
 /// the vblank a display gives them. A change renders as it lands (`serve_changes`), and a
 /// client drawing on frame callbacks takes its clock from them, which the boundaries keep even.
 /// The frame timer wakes at every boundary while a display captures, and calls this each time.
+#[cfg(target_os = "linux")]
 fn answer_frame_callbacks(state: &mut AppState) {
     use smithay::reexports::wayland_server::Resource;
     let now = Instant::now();
@@ -5040,6 +5180,7 @@ fn answer_frame_callbacks(state: &mut AppState) {
 }
 
 /// One display's render tick, for a trigger that concerns that display alone.
+#[cfg(target_os = "linux")]
 fn render_display(state: &mut AppState, display_id: u32, trigger: TickTrigger) {
     let drives = state
         .output_nodes
@@ -5058,6 +5199,7 @@ fn render_display(state: &mut AppState, display_id: u32, trigger: TickTrigger) {
 /// view would render as many times a frame as there are displays over it, one asked by nobody
 /// (the screen itself is often captured by views alone) would freeze on the frame it first
 /// painted, and one driven by a slower sibling would stream stale frames on the faster display.
+#[cfg(target_os = "linux")]
 fn drives_screen(
     nodes: &[wayland::frontend::OutputNode],
     node: &wayland::frontend::OutputNode,
@@ -5092,6 +5234,7 @@ fn drives_screen(
 /// later composite repaints what changed meanwhile. Wayland otherwise costs a render pass X11
 /// never pays, since X11 clients draw into the one framebuffer the capture reads, and this is
 /// the one case where the compositor can skip its own.
+#[cfg(target_os = "linux")]
 fn render_node_tick(
     state: &mut AppState,
     node: &mut wayland::frontend::OutputNode,
@@ -6388,6 +6531,7 @@ type OutputOverlap = (u32, &'static str, (i32, i32, i32, i32));
 /// (Space layout, scale-divided) and physical (mode pixels at the same origin) — because
 /// input injection and cursor compositing key off the physical rects while window layout
 /// keys off the logical ones, and neither may overlap.
+#[cfg(target_os = "linux")]
 fn find_output_overlap(
     nodes: &[wayland::frontend::OutputNode],
     skip_id: Option<u32>,
@@ -6424,6 +6568,7 @@ fn find_output_overlap(
 /// validated: a capture reconfigure (StartCapture on an existing output) resizes UNVALIDATED, so
 /// keeping a multi-step relayout overlap-free at every step is the caller's ordering
 /// responsibility.
+#[cfg(target_os = "linux")]
 fn create_output_on(
     state: &mut AppState,
     id: u32,
@@ -6610,6 +6755,7 @@ fn create_output_on(
 /// UNVALIDATED, so keeping a multi-step relayout overlap-free at every step is the
 /// caller's ordering responsibility. Under host capture the host's layout moves with the
 /// screen: a view captures under its own display id, so its entry is re-sent at its new position.
+#[cfg(target_os = "linux")]
 fn reposition_output_on(state: &mut AppState, id: u32, x: i32, y: i32) -> bool {
     let Some(idx) = state.node_idx_for_id(id) else {
         return false;
@@ -6729,6 +6875,7 @@ fn reposition_output_on(state: &mut AppState, id: u32, x: i32, y: i32) -> bool {
 
 /// Destroy a secondary output: end its capture, relocate its windows onto the primary
 /// output, unmap it from the space, and retract its global. The primary (id 0) is refused.
+#[cfg(target_os = "linux")]
 fn destroy_output_on(state: &mut AppState, id: u32) -> bool {
     if id == 0 {
         return false;
@@ -6818,6 +6965,7 @@ fn destroy_output_on(state: &mut AppState, id: u32) -> bool {
 /// PARKED_LOGICAL_SIZE until `create_output` gives them a screen, and resizing them would
 /// double the session's coordinate space onto a screen nobody watches, which is where a window
 /// that centers itself then lands.
+#[cfg(target_os = "linux")]
 fn windows_on_display(
     state: &AppState,
     display_id: u32,
@@ -6846,6 +6994,7 @@ fn windows_on_display(
 /// and fractional scale, so a client draws at the new density rather than being stretched to
 /// it. The size a client keeps is the policy's business where one runs, and the fullscreen
 /// configure's otherwise.
+#[cfg(target_os = "linux")]
 fn announce_scale_to_windows(state: &AppState, display_id: u32, output: &Output) {
     for window in windows_on_display(state, display_id, output) {
         if let Some(surface) = window.wl_surface() {
@@ -6857,6 +7006,7 @@ fn announce_scale_to_windows(state: &AppState, display_id: u32, output: &Output)
     }
 }
 
+#[cfg(target_os = "linux")]
 fn configure_windows_for_mode(
     state: &AppState,
     display_id: u32,
@@ -6882,6 +7032,8 @@ fn configure_windows_for_mode(
     }
 }
 
+/// Resize a screen's output in place on the compositor's space, keeping its position.
+#[cfg(target_os = "linux")]
 fn resize_output_on(state: &mut AppState, id: u32, width: i32, height: i32, scale: f64) -> bool {
     if width <= 0 || height <= 0 || scale <= 0.0 {
         return false;
@@ -7013,6 +7165,7 @@ const DEFAULT_VIEW_ID: u32 = 1;
 /// displays the client is shown. That is what a window drag needs: the pointer grab it
 /// runs under stays inside one surface across the whole desk, where separate screens
 /// stop it at the edge of the one it began on.
+#[cfg(target_os = "linux")]
 fn create_view_on(
     state: &mut AppState,
     id: u32,
@@ -7094,6 +7247,7 @@ fn create_view_on(
 
 /// Startup inputs for the compositor thread: its two calloop channels, the sender it hands
 /// to computer-use, the initial geometry, and the GPU / cursor policy.
+#[cfg(target_os = "linux")]
 struct WaylandThreadConfig {
     command_rx: smithay::reexports::calloop::channel::Channel<ThreadCommand>,
     wake_rx: smithay::reexports::calloop::channel::Channel<()>,
@@ -7137,6 +7291,7 @@ fn egl_library() -> Result<(), String> {
 /// is missing. Every EGL display is made here, after [`egl_library`] has opened it, so a host
 /// without libEGL gets an error its GPU path declines on, as for any other EGL failure.
 /// `clippy.toml` holds the crate to this function and keeps smithay's EGL entry points out.
+#[cfg(target_os = "linux")]
 pub(crate) fn egl_display<N>(native: N) -> Result<EGLDisplay, String>
 where
     N: smithay::backend::egl::native::EGLNativeDisplay + 'static,
@@ -7154,6 +7309,7 @@ where
 ///
 /// The compositor and [`probe_wayland_gpu`] share this so the probe's answer is the
 /// compositor's own. Errors name the step that failed, which is all a caller can act on.
+#[cfg(target_os = "linux")]
 fn gpu_render_init(
     device_path: &std::path::Path,
 ) -> Result<(RawGbmDevice<File>, GlesRenderer), String> {
@@ -7177,6 +7333,7 @@ fn gpu_render_init(
 
 /// What the compositor renders with on a GPU, all of it brought up before any client hears of
 /// the GPU (`gpu_bring_up`).
+#[cfg(target_os = "linux")]
 struct GpuBringUp {
     gbm: RawGbmDevice<File>,
     renderer: GlesRenderer,
@@ -7191,6 +7348,7 @@ struct GpuBringUp {
 /// whose EGL comes up but whose allocator refuses the target, as on a virtual GPU) offered the
 /// GL renderer's formats to a compositor rendering in Pixman, which refused every buffer, and a
 /// nested kwin_wayland died of the protocol error.
+#[cfg(target_os = "linux")]
 fn gpu_bring_up(
     device_path: &std::path::Path,
     width: u32,
@@ -7217,6 +7375,7 @@ fn gpu_bring_up(
 /// `GL_RENDERER` of a live renderer — the driver that actually answered, which is the only
 /// thing that separates a GPU from Mesa's software fallback on the same node. Empty when the
 /// context cannot be made current or the string is unavailable.
+#[cfg(target_os = "linux")]
 fn gl_renderer_name(renderer: &mut GlesRenderer) -> String {
     renderer
         .with_context(|gl| unsafe {
@@ -7235,6 +7394,7 @@ fn gl_renderer_name(renderer: &mut GlesRenderer) -> String {
 /// The name the GL driver gives the GPU behind render node `node_index`, asked once per node
 /// and remembered: what a VA-API session, which names no device, is reported to run on.
 /// Empty where no GL context comes up on the node.
+#[cfg(target_os = "linux")]
 fn node_gpu_name(node_index: i32) -> String {
     static NAMES: OnceLock<Mutex<std::collections::HashMap<i32, String>>> = OnceLock::new();
     let mut names = NAMES.get_or_init(Default::default).lock().unwrap();
@@ -7249,11 +7409,19 @@ fn node_gpu_name(node_index: i32) -> String {
         .clone()
 }
 
+/// No render node exists to name a GPU from off Linux, so a hardware session there has no
+/// driver name to report.
+#[cfg(not(target_os = "linux"))]
+fn node_gpu_name(_node_index: i32) -> String {
+    String::new()
+}
+
 /// A GPU is exposed to this container or machine.
 ///
 /// Only device nodes count. `/sys/class/drm` is the host's and lists cards a container may
 /// have no access to, while `/dev` is the container's own; the NVIDIA character devices
 /// answer for a driver stack that was given no DRM node at all.
+#[cfg(target_os = "linux")]
 fn gpu_exposed() -> bool {
     std::path::Path::new("/dev/nvidiactl").exists()
         || std::fs::read_dir("/dev/dri")
@@ -7309,6 +7477,7 @@ fn gpu_exposed() -> bool {
 ///    delivery thread — it feeds the delivery sender and must be gone first — and the retained
 ///    callbacks are dropped and gated by a process-shutdown flag so nothing fires into a finalizing
 ///    interpreter.
+#[cfg(target_os = "linux")]
 fn run_wayland_thread(cfg: WaylandThreadConfig) {
     let WaylandThreadConfig {
         command_rx,
@@ -7991,7 +8160,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 callback,
                 settings,
             } => {
-                start_capture_on_display(state, display_id, callback, settings);
+                start_capture_on_display(state, display_id, callback, *settings);
             }
             ThreadCommand::StopCapture { display_id } => {
                 // Cursor and clipboard sinks deliberately SURVIVE StopCapture:
@@ -8924,13 +9093,16 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
             };
             // A host frame landing in a period a frame already took waits for the next to open.
             crate::screen_change::global().note_change(id, None);
+            let now = Instant::now();
+            let host = state.host.as_ref();
             if let Some(cap) = state
                 .output_nodes
                 .iter_mut()
                 .find(|n| n.id == id)
                 .and_then(|n| n.capture.as_mut())
+                && cap.change_pending
             {
-                cap.note_change();
+                merge_held_host_frame(host, id, cap, now);
             }
             state.space.refresh();
             render_display(state, id, TickTrigger::HostFrame);
@@ -9210,6 +9382,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
 /// demand: constructing it spawns that thread and it stays up for the process lifetime. The
 /// struct itself is nothing but the command-channel sender used to drive that thread across
 /// the boundary; `ensure_wayland_display` hands out the process-wide one.
+#[cfg(target_os = "linux")]
 pub struct Compositor {
     tx: smithay::reexports::calloop::channel::Sender<ThreadCommand>,
     /// The compositor's pointer, as its thread last published it (`pointer_location`).
@@ -9222,6 +9395,7 @@ pub struct Compositor {
     wake_tx: smithay::reexports::calloop::channel::Sender<()>,
 }
 
+#[cfg(target_os = "linux")]
 impl Compositor {
     fn send(&self, cmd: ThreadCommand) -> Result<(), String> {
         self.tx.send(cmd).map_err(|e| e.to_string())?;
@@ -9268,6 +9442,7 @@ impl Compositor {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Compositor {
     /// Construct the backend and spawn the long-lived compositor thread, handing it the
     /// strongest scheduling edge (nice -15) because it drives the calloop, input dispatch, the render
@@ -9346,7 +9521,7 @@ impl Compositor {
         self.send(ThreadCommand::StartCapture {
             display_id,
             callback: Some(sink),
-            settings,
+            settings: Box::new(settings),
         })
         .map_err(|e| Error::Compositor(format!("Failed to send start command: {e}")))?;
         Ok(())
@@ -9891,6 +10066,7 @@ fn wayland_capture_state(display_id: u32) -> (String, Option<String>) {
     (state.to_string(), last_error)
 }
 
+#[cfg(target_os = "linux")]
 impl Compositor {
     /// Retune the live per-frame knobs of `display_id`'s capture without restarting it.
     pub fn update_tunables(&self, display_id: u32, t: LiveTunables) -> Result<(), Error> {
@@ -9902,13 +10078,18 @@ impl Compositor {
     }
 }
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32};
 use std::sync::{Condvar, Mutex, OnceLock};
 
+#[cfg(target_os = "linux")]
 use crate::encoders::software::{EncodedStripe, FrameTiming};
+#[cfg(target_os = "linux")]
 use crate::sink::Delivery;
 
 /// Process-wide Wayland backend: input and capture share ONE compositor (constructed lazily).
+#[cfg(target_os = "linux")]
 static WAYLAND_BACKEND: OnceLock<Mutex<Option<Arc<Compositor>>>> = OnceLock::new();
 /// The compositor's auto-picked socket name (e.g. "wayland-1"), published by the compositor
 /// thread once its listening socket exists. `ListeningSocketSource::new_auto` binds the first
@@ -10020,8 +10201,11 @@ static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
 /// Registry of every live X11 capture's `Controls`, so the atexit sweep can flag them all to
 /// stop before the interpreter finalizes even after the owning `ScreenCapture` Python handles have
 /// been dropped — without a central registry those captures would have no reachable stop switch.
+/// Linux alone, with the X11 capture backend that produces them.
+#[cfg(target_os = "linux")]
 static LIVE_X11: OnceLock<Mutex<Vec<Arc<crate::x11::Controls>>>> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn live_x11() -> &'static Mutex<Vec<Arc<crate::x11::Controls>>> {
     LIVE_X11.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -10070,6 +10254,7 @@ pub(crate) fn join_within(handle: thread::JoinHandle<()>, what: &str) {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod gpu_bring_up_tests {
     use super::*;
 
@@ -10120,6 +10305,7 @@ mod join_tests {
 /// level within the daemon's own bounds to any process of the seat. A host without rtkit,
 /// or without a system bus at all as a container is, leaves the thread at the default, said
 /// once in the log.
+#[cfg(target_os = "linux")]
 pub(crate) fn boost_thread_priority(nice: libc::c_int) {
     static RTKIT: OnceLock<zbus::Result<zbus::Connection>> = OnceLock::new();
     static REFUSED: std::sync::Once = std::sync::Once::new();
@@ -10154,7 +10340,13 @@ pub(crate) fn boost_thread_priority(nice: libc::c_int) {
     }
 }
 
+/// Windows threads carry the priority their scheduler class gives them, so the capture and
+/// compositor threads run at their default priority there.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn boost_thread_priority(_nice: i32) {}
+
 /// Forward a live rate change to the shared Wayland backend (no-op if none is running).
+#[cfg(target_os = "linux")]
 fn wayland_update_rate(
     display_id: u32,
     bitrate_kbps: Option<i32>,
@@ -10168,8 +10360,19 @@ fn wayland_update_rate(
     }
 }
 
+/// No Wayland backend runs off Linux, so a rate change there has nobody to forward to.
+#[cfg(not(target_os = "linux"))]
+fn wayland_update_rate(
+    _display_id: u32,
+    _bitrate_kbps: Option<i32>,
+    _vbv_multiplier: Option<f64>,
+    _fps: Option<f64>,
+) {
+}
+
 /// Forward the rate a display's path carries to the shared Wayland backend (no-op if none is
 /// running).
+#[cfg(target_os = "linux")]
 fn wayland_update_link_rate(display_id: u32, link_kbps: i32) {
     if let Some(slot) = WAYLAND_BACKEND.get()
         && let Some(be) = slot.lock().unwrap().as_ref()
@@ -10181,7 +10384,12 @@ fn wayland_update_link_rate(display_id: u32, link_kbps: i32) {
     }
 }
 
+/// No Wayland backend runs off Linux, so a link-rate change there has nobody to forward to.
+#[cfg(not(target_os = "linux"))]
+fn wayland_update_link_rate(_display_id: u32, _link_kbps: i32) {}
+
 /// Forward live per-frame tunables to the shared Wayland backend (no-op if none is running).
+#[cfg(target_os = "linux")]
 fn wayland_update_tunables(display_id: u32, t: LiveTunables) {
     if let Some(slot) = WAYLAND_BACKEND.get()
         && let Some(be) = slot.lock().unwrap().as_ref()
@@ -10189,6 +10397,10 @@ fn wayland_update_tunables(display_id: u32, t: LiveTunables) {
         let _ = be.update_tunables(display_id, t);
     }
 }
+
+/// No Wayland backend runs off Linux, so a tunables change there has nobody to forward to.
+#[cfg(not(target_os = "linux"))]
+fn wayland_update_tunables(_display_id: u32, _t: LiveTunables) {}
 
 /// Get-or-create the singleton Wayland backend (idempotent: the first dimensions and render
 /// node win, and a later capture just resizes).
@@ -10198,6 +10410,7 @@ fn wayland_update_tunables(display_id: u32, t: LiveTunables) {
 /// at creation, by precedence: an explicit `render_node_path`, then an `auto_gpu` pick, then the
 /// encoder node (so a caller that sets only one node still renders on that GPU); empty selects the
 /// software renderer.
+#[cfg(target_os = "linux")]
 pub fn ensure_compositor(
     width: i32,
     height: i32,
@@ -10219,6 +10432,7 @@ pub fn ensure_compositor(
 
 /// [`ensure_compositor`] listening on `socket_name` where it creates the compositor
 /// ([`Compositor::new`]); a compositor already running keeps its socket.
+#[cfg(target_os = "linux")]
 fn ensure_named_compositor(
     width: i32,
     height: i32,
@@ -10267,44 +10481,86 @@ fn ensure_named_compositor(
 }
 
 /// Install a window policy on the running compositor; an error where none runs.
+#[cfg(target_os = "linux")]
 pub fn install_window_policy(policy: Box<dyn crate::wm::WindowPolicy>) -> Result<(), Error> {
     running_compositor()
         .ok_or_else(|| Error::Compositor("no compositor is running".to_string()))?
         .install_window_policy(policy)
 }
 
+/// No compositor runs off Linux, so there is no policy to install.
+#[cfg(not(target_os = "linux"))]
+pub fn install_window_policy(_policy: Box<dyn crate::wm::WindowPolicy>) -> Result<(), Error> {
+    Err(Error::Compositor("no compositor is running".to_string()))
+}
+
 /// The desktop as the window policy installed on the running compositor holds it; `None` where
 /// no compositor runs or none has a policy.
+#[cfg(target_os = "linux")]
 pub fn desktop_view() -> Option<wm::DesktopView> {
     running_compositor()?.desktop_view().ok().flatten()
 }
 
+/// No compositor holds a desktop off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn desktop_view() -> Option<wm::DesktopView> {
+    None
+}
+
 /// Ask the window policy installed on the running compositor to act on a window; false where
 /// no compositor runs or none has a policy.
+#[cfg(target_os = "linux")]
 pub fn window_request(id: wm::WindowId, request: wm::Request) -> bool {
     running_compositor().is_some_and(|be| be.window_request(id, request).unwrap_or(false))
 }
 
+/// No window to act on off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn window_request(_id: wm::WindowId, _request: wm::Request) -> bool {
+    false
+}
+
 /// Ask the window policy installed on the running compositor for the session's desktop or its
 /// application alone; false where no compositor runs or none has a policy.
+#[cfg(target_os = "linux")]
 pub fn desktop_mode(on: bool) -> bool {
     running_compositor().is_some_and(|be| be.desktop_mode(on).unwrap_or(false))
 }
 
+/// No session mode to switch off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn desktop_mode(_on: bool) -> bool {
+    false
+}
+
 /// The variable naming the Xwayland a caller ships, found ahead of the host's
 /// ([`wayland::xwm::XWAYLAND_VAR`]).
+#[cfg(target_os = "linux")]
 pub const XWAYLAND_VAR: &str = wayland::xwm::XWAYLAND_VAR;
 
+/// The variable naming the Xwayland a caller ships, named the same where no compositor runs.
+#[cfg(not(target_os = "linux"))]
+pub const XWAYLAND_VAR: &str = "PIXELFLUX_XWAYLAND";
+
 /// Start Xwayland on the running compositor; `notify` is told the display number.
+#[cfg(target_os = "linux")]
 pub fn start_xwayland(notify: Option<std::sync::mpsc::Sender<u32>>) -> Result<(), Error> {
     running_compositor()
         .ok_or_else(|| Error::Compositor("no compositor is running".to_string()))?
         .start_xwayland(notify)
 }
 
+/// No compositor to start Xwayland on off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn start_xwayland(_notify: Option<std::sync::mpsc::Sender<u32>>) -> Result<(), Error> {
+    Err(Error::Compositor("no compositor is running".to_string()))
+}
+
 /// The live Wayland backend, if any — never creates one. The pre-capture entry points
 /// (input injection, cursor/config setters) use this so they can't lock in a backend
-/// with a placeholder render node.
+/// with a placeholder render node. Linux alone: the compositor it finds exists nowhere
+/// else, and the entry points below answer "nothing running" themselves.
+#[cfg(target_os = "linux")]
 pub fn running_compositor() -> Option<Arc<Compositor>> {
     let slot = WAYLAND_BACKEND.get()?;
     let g = slot.lock().unwrap();
@@ -10314,8 +10570,77 @@ pub fn running_compositor() -> Option<Arc<Compositor>> {
 /// Mutable per-capture state behind `ScreenCapture`'s mutex: the active backend, the live
 /// X11 controls and thread handle, and the capture / encode thread ids used to detect a re-entrant
 /// stop.
+/// The knob surface the Windows and VNC controls share, field for field. The two
+/// `Controls` types mirror each other deliberately so the live arms (`request_idr`,
+/// the rate changes, tunables, the stream info) apply the same fields to whichever
+/// backend this instance runs; this view is the compile-checked statement of that —
+/// a field that stops existing in either type breaks the build here, not at runtime.
+#[cfg(target_os = "windows")]
+struct ControlView<'a> {
+    stop: &'a std::sync::atomic::AtomicBool,
+    force_idr: &'a std::sync::atomic::AtomicBool,
+    source_width: &'a std::sync::atomic::AtomicI32,
+    source_height: &'a std::sync::atomic::AtomicI32,
+    output_width: &'a std::sync::atomic::AtomicI32,
+    output_height: &'a std::sync::atomic::AtomicI32,
+    fps_bits: &'a std::sync::atomic::AtomicU64,
+    bitrate_kbps: &'a std::sync::atomic::AtomicI32,
+    link_kbps: &'a std::sync::atomic::AtomicI32,
+    vbv_multiplier_milli: &'a std::sync::atomic::AtomicI32,
+    rate_dirty: &'a std::sync::atomic::AtomicBool,
+    tunables: &'a Mutex<Option<LiveTunables>>,
+    tunables_dirty: &'a std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "windows")]
+trait ControlKnobs {
+    fn knobs(&self) -> ControlView<'_>;
+}
+
+#[cfg(target_os = "windows")]
+impl ControlKnobs for crate::windows::Controls {
+    fn knobs(&self) -> ControlView<'_> {
+        ControlView {
+            stop: &self.stop,
+            force_idr: &self.force_idr,
+            source_width: &self.source_width,
+            source_height: &self.source_height,
+            output_width: &self.output_width,
+            output_height: &self.output_height,
+            fps_bits: &self.fps_bits,
+            bitrate_kbps: &self.bitrate_kbps,
+            link_kbps: &self.link_kbps,
+            vbv_multiplier_milli: &self.vbv_multiplier_milli,
+            rate_dirty: &self.rate_dirty,
+            tunables: &self.tunables,
+            tunables_dirty: &self.tunables_dirty,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ControlKnobs for crate::vnc::Controls {
+    fn knobs(&self) -> ControlView<'_> {
+        ControlView {
+            stop: &self.stop,
+            force_idr: &self.force_idr,
+            source_width: &self.source_width,
+            source_height: &self.source_height,
+            output_width: &self.output_width,
+            output_height: &self.output_height,
+            fps_bits: &self.fps_bits,
+            bitrate_kbps: &self.bitrate_kbps,
+            link_kbps: &self.link_kbps,
+            vbv_multiplier_milli: &self.vbv_multiplier_milli,
+            rate_dirty: &self.rate_dirty,
+            tunables: &self.tunables,
+            tunables_dirty: &self.tunables_dirty,
+        }
+    }
+}
+
 struct ScState {
-    /// 0 = idle, 1 = X11, 2 = Wayland.
+    /// 0 = idle, 1 = X11, 2 = Wayland, 3 = Windows, 4 = VNC (remote framebuffer).
     backend: u8,
     /// This capture holds one reference on the shared X11 cursor monitor. Set in
     /// the same locked section as `backend = 1` and TAKEN in the same locked
@@ -10325,12 +10650,15 @@ struct ScState {
     /// the monitor once the acquire lands). The GIL happens to serialize that
     /// window today; the pairing must not depend on it.
     cursor_ref: bool,
+    /// Linux alone, with the X11 capture backend that produces the controls.
+    #[cfg(target_os = "linux")]
     controls: Option<Arc<crate::x11::Controls>>,
     /// The controls of an X11 capture whose threads already run while `start_capture` has not
     /// published it: its first frames can reach a consumer before the start returns, and what
     /// that consumer asks for in reply (a lost frame, a key frame, a rate) has to reach the
     /// capture. A stop or a newer start in that window ends that capture, which is then never
     /// published.
+    #[cfg(target_os = "linux")]
     starting: Option<Arc<crate::x11::Controls>>,
     handle: Option<thread::JoinHandle<()>>,
     cap_thread_id: Option<thread::ThreadId>,
@@ -10345,6 +10673,18 @@ struct ScState {
     /// caller), a deadlock cycle. The id send strictly precedes any callback running on
     /// that thread, so a `try_recv` at stop time cannot miss it.
     encode_tid_rx: Option<std::sync::mpsc::Receiver<thread::ThreadId>>,
+    /// The controls of the Windows capture this instance runs (backend == 3). Set when its
+    /// thread is spawned, before the start has proven the pipeline live, so a stop arriving
+    /// while the capture still comes up reaches the same flags the capture loop reads; the
+    /// X11 backend keeps this window covered by its `starting` slot.
+    #[cfg(target_os = "windows")]
+    win_controls: Option<Arc<crate::windows::Controls>>,
+    /// The controls of the VNC capture this instance runs (backend == 4). The same
+    /// lifecycle as `win_controls`: set when its thread is spawned, before the start
+    /// has proven the connection live, so a stop arriving while it still dials reaches
+    /// the flag the capture loop reads.
+    #[cfg(target_os = "windows")]
+    vnc_controls: Option<Arc<crate::vnc::Controls>>,
     /// Delivery thread: owns the GIL-bound Python callback so encode(N+1) never
     /// serializes behind deliver(N). Joined on stop; a re-entrant stop from
     /// inside the callback (which runs on this thread) must detach instead of
@@ -10361,13 +10701,27 @@ struct ScState {
 
 impl ScState {
     /// The X11 controls a request reaches: the published capture's, else those of one still
-    /// starting.
+    /// starting. Linux alone, with the controls themselves.
+    #[cfg(target_os = "linux")]
     fn x11_controls(&self) -> Option<Arc<crate::x11::Controls>> {
         match self.backend {
             1 => self.controls.clone(),
             0 => self.starting.clone(),
             _ => None,
         }
+    }
+
+    /// The knob view of whichever Windows/VNC capture this instance runs, by
+    /// which control slot is populated — the way the Windows arms always read
+    /// `win_controls` directly, without a backend gate. The borrow is tied to
+    /// the lock the caller holds, so the caller's body runs inside its
+    /// critical section — these arms are a few atomic stores each.
+    #[cfg(target_os = "windows")]
+    fn live_knobs(&self) -> Option<ControlView<'_>> {
+        if let Some(c) = self.win_controls.as_ref() {
+            return Some(c.knobs());
+        }
+        self.vnc_controls.as_ref().map(|c| c.knobs())
     }
 }
 
@@ -10410,10 +10764,14 @@ impl ScreenCapture {
     /// Both slots outlive the capture that set them, so they carry the latest live
     /// registration (`CURSOR_REGISTRATIONS`): `None` withdraws this capture's own, releasing
     /// what it holds and restoring the one registered before it.
+    #[cfg(target_os = "linux")]
     pub fn set_cursor_sink(
         &self,
         sink: Option<Arc<dyn crate::sink::CursorSink>>,
     ) -> Result<(), Error> {
+        // The VNC capture emits cursor images on this platform too, from its
+        // own thread; it reads the same registration.
+        crate::vnc::set_cursor_sink(sink.clone());
         let sink = {
             let mut regs = CURSOR_REGISTRATIONS.lock().unwrap();
             regs.retain(|(id, _)| *id != self.id);
@@ -10434,8 +10792,21 @@ impl ScreenCapture {
         }
     }
 
+    /// Off Linux the VNC capture emits cursor images (the Windows capture's
+    /// cursor comes from the session's own monitor instead), so the
+    /// registration goes to the VNC backend's sink slot.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_cursor_sink(
+        &self,
+        sink: Option<Arc<dyn crate::sink::CursorSink>>,
+    ) -> Result<(), Error> {
+        crate::vnc::set_cursor_sink(sink);
+        Ok(())
+    }
+
     /// Hand what a client said of a frame to the capture: the X11 controls, drained ahead of the
     /// next encode, or the shared Wayland backend.
+    #[cfg(target_os = "linux")]
     fn hand_report(&self, report: encoders::reference::ReferenceReport) {
         use encoders::reference::ReferenceReport;
         let (backend, controls, did) = {
@@ -10472,6 +10843,30 @@ impl ScreenCapture {
         }
     }
 
+    /// The Windows H.264 session predicts from one preceding picture, so a lost or withheld
+    /// reference is repaired with an IDR. Other reports concern the reference-anchor pools
+    /// this session does not keep.
+    #[cfg(target_os = "windows")]
+    fn hand_report(&self, report: encoders::reference::ReferenceReport) {
+        use encoders::reference::ReferenceReport;
+        if !matches!(
+            report,
+            ReferenceReport::Lost(_) | ReferenceReport::Withheld(_)
+        ) {
+            return;
+        }
+        {
+            let st = self.inner.lock().unwrap();
+            if let Some(c) = st.live_knobs() {
+                c.force_idr.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// No capture runs elsewhere to hand a report to, so the call is a no-op.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    fn hand_report(&self, _report: encoders::reference::ReferenceReport) {}
+
     /// Stop this capture: signal the capture thread, drop the live controls, and join.
     ///
     /// The path forks on the backend. A **Wayland** capture only tells the shared compositor to
@@ -10482,6 +10877,7 @@ impl ScreenCapture {
     /// GIL across the joins would deadlock. A re-entrant stop arriving on the capture, encode, or
     /// deliver thread cannot join itself, so it detaches and lets the threads exit on the stop flag.
     /// An X11 capture still starting is only signaled: its start joins it and publishes nothing.
+    #[cfg(target_os = "linux")]
     fn stop_internal(&self) -> Result<(), Error> {
         let (handle, deliver_handle, same_thread, backend, controls, wl_display, cursor_ref) = {
             let mut st = self.inner.lock().unwrap();
@@ -10567,6 +10963,73 @@ impl ScreenCapture {
         }
         Ok(())
     }
+
+    /// Stop the Windows capture: flag the capture thread — which owns the NVENC session and
+    /// the frame pool, and tears both down as it exits — then join it and the delivery
+    /// thread behind it. A re-entrant stop arriving on either thread cannot join a chain
+    /// that includes itself, so it detaches and lets the threads exit on the stop flag. A
+    /// capture still starting is only flagged: its start joins it and publishes nothing.
+    #[cfg(target_os = "windows")]
+    fn stop_internal(&self) -> Result<(), Error> {
+        let (handle, deliver_handle, same_thread, backend, controls, vnc_controls) = {
+            let mut st = self.inner.lock().unwrap();
+            if let Some(c) = &st.win_controls {
+                c.stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(c) = &st.vnc_controls {
+                c.stop.store(true, Ordering::Relaxed);
+            }
+            let cur = Some(thread::current().id());
+            let same = st.cap_thread_id == cur || st.deliver_thread_id == cur;
+            let controls = st.win_controls.take();
+            let vnc_controls = st.vnc_controls.take();
+            let handle = st.handle.take();
+            let deliver_handle = st.deliver_handle.take();
+            let backend = st.backend;
+            st.backend = 0;
+            st.cap_thread_id = None;
+            st.deliver_thread_id = None;
+            st.err = None;
+            (
+                handle,
+                deliver_handle,
+                same,
+                backend,
+                controls,
+                vnc_controls,
+            )
+        };
+        // A VNC stop withdraws the input target it published, but only its own:
+        // a newer VNC capture started meanwhile keeps its queue live.
+        if let Some(c) = vnc_controls.as_ref() {
+            crate::vnc::clear_live_input(c);
+        }
+        drop(controls);
+        drop(vnc_controls);
+        if (backend == 3 || backend == 4) && !same_thread {
+            if let Some(h) = handle {
+                join_within(h, "capture");
+            }
+            // The capture thread's end drops the delivery sender, so the deliver thread
+            // drains its one queued frame and exits behind it.
+            if let Some(h) = deliver_handle {
+                join_within(h, "delivery");
+            }
+        } else {
+            // Detach: the threads exit on the stop flag once the callback returns, or were
+            // never published (a start still in flight joins them itself).
+            drop(handle);
+            drop(deliver_handle);
+        }
+        Ok(())
+    }
+
+    /// No capture runs off Linux or Windows, so there is nothing to stop and the call
+    /// reports nothing to do.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    fn stop_internal(&self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 impl ScreenCapture {
@@ -10574,7 +11037,13 @@ impl ScreenCapture {
     fn report(&self) -> Option<Arc<report::StreamReport>> {
         let st = self.inner.lock().unwrap();
         match st.backend {
+            #[cfg(target_os = "linux")]
             1 => st.controls.as_ref().map(|c| c.report.clone()),
+            #[cfg(target_os = "windows")]
+            3 => st.win_controls.as_ref().map(|c| c.report.clone()),
+            #[cfg(target_os = "windows")]
+            4 => st.vnc_controls.as_ref().map(|c| c.report.clone()),
+            #[cfg(target_os = "linux")]
             2 => report::wayland_reports()
                 .lock()
                 .unwrap()
@@ -10592,12 +11061,18 @@ impl ScreenCapture {
             inner: Mutex::new(ScState {
                 backend: 0,
                 cursor_ref: false,
+                #[cfg(target_os = "linux")]
                 controls: None,
+                #[cfg(target_os = "linux")]
                 starting: None,
                 handle: None,
                 cap_thread_id: None,
                 encode_thread_id: None,
                 encode_tid_rx: None,
+                #[cfg(target_os = "windows")]
+                win_controls: None,
+                #[cfg(target_os = "windows")]
+                vnc_controls: None,
                 deliver_handle: None,
                 deliver_thread_id: None,
                 wl_display: 0,
@@ -10609,6 +11084,7 @@ impl ScreenCapture {
     /// The codec this capture streams, by name, once its pipeline has been built: the
     /// requested one, or the one the selection ladder demoted it to when no encoder could
     /// serve the request. None before the first frame or after a stop.
+    #[cfg(target_os = "linux")]
     pub fn active_codec(&self) -> Result<Option<String>, Error> {
         let (backend, controls, wl_display) = {
             let st = self.inner.lock().unwrap();
@@ -10629,6 +11105,23 @@ impl ScreenCapture {
         Ok(Codec::from_id(id).map(|c| c.name().to_string()))
     }
 
+    /// A running Windows capture streams H.264 on either its NVENC or software path; a
+    /// VNC capture encodes through the same software rung.
+    #[cfg(target_os = "windows")]
+    pub fn active_codec(&self) -> Result<Option<String>, Error> {
+        let active = {
+            let st = self.inner.lock().unwrap();
+            st.backend == 3 || st.backend == 4
+        };
+        Ok(active.then(|| Codec::H264.name().to_string()))
+    }
+
+    /// No capture runs elsewhere to name the codec of, so the read reports none.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn active_codec(&self) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+
     /// What this capture streams and how it got there, or None before a start and after a
     /// stop: `backend` (`x11`, `wayland`), `capture` (the path: `NvFBC`, `DRI3`, `XShm`,
     /// `dmabuf`, `readback`), `zero_copy` and the `capture_reason` a faster path was declined
@@ -10643,6 +11136,16 @@ impl ScreenCapture {
         let report = self.report()?;
         let (info, renderer) = {
             let mut info = report.info();
+            #[cfg(target_os = "windows")]
+            {
+                let st = self.inner.lock().unwrap();
+                if let Some(controls) = st.live_knobs() {
+                    info.source_width = controls.source_width.load(Ordering::Relaxed);
+                    info.source_height = controls.source_height.load(Ordering::Relaxed);
+                    info.width = controls.output_width.load(Ordering::Relaxed);
+                    info.height = controls.output_height.load(Ordering::Relaxed);
+                }
+            }
             let renderer = (info.backend == "wayland").then(report::renderer);
             if info.hardware && info.gpu.is_empty() {
                 info.gpu = match &renderer {
@@ -10676,6 +11179,7 @@ impl ScreenCapture {
         self.stop_internal()
     }
 
+    #[cfg(target_os = "linux")]
     pub fn request_idr_frame(&self) -> Result<(), Error> {
         let (backend, controls, did) = {
             let st = self.inner.lock().unwrap();
@@ -10695,6 +11199,22 @@ impl ScreenCapture {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// No capture runs off Linux to ask a keyframe of, so the call reports nothing to do.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn request_idr_frame(&self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Ask the running Windows or VNC capture for a keyframe on its next encoded frame.
+    #[cfg(target_os = "windows")]
+    pub fn request_idr_frame(&self) -> Result<(), Error> {
+        let st = self.inner.lock().unwrap();
+        if let Some(c) = st.live_knobs() {
+            c.force_idr.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -10733,6 +11253,7 @@ impl ScreenCapture {
     ///
     /// On the X11 path the dirty flag is Release-published after the payload store, so the encode
     /// thread's Acquire read can never observe the flag set against a stale bitrate.
+    #[cfg(target_os = "linux")]
     pub fn update_video_bitrate(&self, kbps: i32) -> Result<(), Error> {
         let (backend, controls, did) = {
             let st = self.inner.lock().unwrap();
@@ -10751,9 +11272,27 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Publish the new bitrate; the capture thread applies it on its next encode.
+    #[cfg(target_os = "windows")]
+    pub fn update_video_bitrate(&self, kbps: i32) -> Result<(), Error> {
+        let st = self.inner.lock().unwrap();
+        if let Some(c) = st.live_knobs() {
+            c.bitrate_kbps.store(kbps, Ordering::Relaxed);
+            c.rate_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// No capture runs elsewhere to retarget, so the call reports nothing to do.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn update_video_bitrate(&self, _kbps: i32) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Apply the rate (kbps) the path the stream crosses carries, as the transport measures it, which
     /// a still screen's constant-rate cleanup may run at; 0 where the transport has no measure,
     /// which keeps the cleanup to the stream's rate.
+    #[cfg(target_os = "linux")]
     pub fn update_link_rate(&self, kbps: i32) -> Result<(), Error> {
         let (backend, controls, did) = {
             let st = self.inner.lock().unwrap();
@@ -10771,6 +11310,23 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Tell the capture the link's measured rate; a software cleanup uses it on its next frame.
+    #[cfg(target_os = "windows")]
+    pub fn update_link_rate(&self, kbps: i32) -> Result<(), Error> {
+        let st = self.inner.lock().unwrap();
+        if let Some(c) = st.live_knobs() {
+            c.link_kbps.store(kbps, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// No capture runs elsewhere to tell the rate to, so the call reports nothing to do.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn update_link_rate(&self, _kbps: i32) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn update_framerate(&self, fps: f64) -> Result<(), Error> {
         let (backend, controls, did) = {
             let st = self.inner.lock().unwrap();
@@ -10790,9 +11346,28 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Publish a frame-rate cap; the capture thread applies both its admission period and the
+    /// encoder's rate control without tearing down the session.
+    #[cfg(target_os = "windows")]
+    pub fn update_framerate(&self, fps: f64) -> Result<(), Error> {
+        let st = self.inner.lock().unwrap();
+        if let Some(c) = st.live_knobs() {
+            c.fps_bits.store(fps.max(1.0).to_bits(), Ordering::Relaxed);
+            c.rate_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// No capture runs elsewhere to retarget, so the call reports nothing to do.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn update_framerate(&self, _fps: f64) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Set the display's own refresh (`CaptureSettings::display_fps`) live, 0 for the stream's
     /// rate: the X server's fake vblank on X11, the frame callbacks' period on Wayland. A
     /// consumer lowering only the stream (`update_framerate`) leaves it where it was.
+    #[cfg(target_os = "linux")]
     pub fn update_display_rate(&self, fps: f64) -> Result<(), Error> {
         let fps = if fps.is_finite() && fps > 0.0 {
             fps.min(MAX_FPS)
@@ -10822,7 +11397,21 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Windows captures follow the monitor's own refresh, so there is no separate display rate
+    /// to set.
+    #[cfg(target_os = "windows")]
+    pub fn update_display_rate(&self, _fps: f64) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// No capture runs elsewhere to set a display rate on, so the call reports nothing to do.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn update_display_rate(&self, _fps: f64) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Live CBR VBV change, as a multiple of one frame's bit budget (<= 0 = policy default).
+    #[cfg(target_os = "linux")]
     pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
         let (backend, controls, did) = {
             let st = self.inner.lock().unwrap();
@@ -10842,11 +11431,30 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Publish a VBV multiplier; the capture thread applies it on its next encode, without a reset.
+    #[cfg(target_os = "windows")]
+    pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
+        let st = self.inner.lock().unwrap();
+        if let Some(c) = st.live_knobs() {
+            c.vbv_multiplier_milli
+                .store((multiplier * 1000.0).round() as i32, Ordering::Relaxed);
+            c.rate_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// No capture runs elsewhere to retarget, so the call reports nothing to do.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn update_vbv_multiplier(&self, _multiplier: f64) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Move/resize the live X11 capture region (root-relative). The capture loop drains
     /// in-flight frames, re-targets its surfaces, and the encoder follows in place where
     /// it can (NVENC reconfigure / stripe re-derive) -- no capture restart. `width`/
     /// `height` <= 0 mean "to the root edge". On Wayland the output IS the capture
     /// region: restart the capture with new dimensions instead (in-place there too).
+    #[cfg(target_os = "linux")]
     pub fn update_capture_region(
         &self,
         x: i32,
@@ -10868,9 +11476,22 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// No capture runs off Linux to move the region of, so the call reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn update_capture_region(
+        &self,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
     pub fn is_capturing(&self) -> bool {
         let st = self.inner.lock().unwrap();
         match st.backend {
+            #[cfg(target_os = "linux")]
             1 => st
                 .controls
                 .as_ref()
@@ -10880,28 +11501,71 @@ impl ScreenCapture {
                 wayland_owners().lock().unwrap().get(&st.wl_display) == Some(&self.id)
                     && wayland_alive().lock().unwrap().contains(&st.wl_display)
             }
+            #[cfg(target_os = "windows")]
+            3 => st
+                .win_controls
+                .as_ref()
+                .map(|c| !c.stop.load(Ordering::Relaxed))
+                .unwrap_or(false),
+            #[cfg(target_os = "windows")]
+            4 => st
+                .vnc_controls
+                .as_ref()
+                .map(|c| !c.stop.load(Ordering::Relaxed))
+                .unwrap_or(false),
             _ => false,
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn inject_key(&self, scancode: u32, state: u32) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.inject_key(scancode, state))
     }
 
+    /// No compositor runs off Linux, so a key has nowhere to be injected and the
+    /// call reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_key(&self, _scancode: u32, _state: u32) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Inject an ordered run of `(keycode, state)` events in one message.
+    #[cfg(target_os = "linux")]
     pub fn inject_keys(&self, events: Vec<(u32, u32)>) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.inject_keys(events))
     }
 
+    /// No compositor runs off Linux, so a key run has nowhere to be injected and the
+    /// call reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_keys(&self, _events: Vec<(u32, u32)>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn set_keymap_string(&self, text: String) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.set_keymap_string(text))
+    }
+
+    /// No compositor runs off Linux to carry a keymap, so the call reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_keymap_string(&self, _text: String) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Bind explicit `(keycode, keysym)` pairs onto the current base keymap in one swap;
     /// false when no backend runs or no base keymap is installed. See the backend method
     /// for the split of responsibility.
+    #[cfg(target_os = "linux")]
     pub fn set_keymap_overlay(&self, binds: Vec<(u32, u32)>) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.set_keymap_overlay(binds))
+    }
+
+    /// No compositor runs off Linux to carry a keymap, so an overlay has nothing to bind
+    /// onto and the call reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_keymap_overlay(&self, _binds: Vec<(u32, u32)>) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Compositor apps run under (a nested labwc/kwin session pixelflux captures),
@@ -10921,6 +11585,7 @@ impl ScreenCapture {
     /// live under (the nested session's, or pixelflux's own in a direct session).
     /// Blocking; releases the GIL for the duration. Raises
     /// [`VirtualKeyboardUnavailable`] when the compositor lacks the protocol.
+    #[cfg(target_os = "linux")]
     pub fn type_text_wayland(&self, display: &str, text: &str) -> Result<(), Error> {
         {
             let path = crate::wayland::wlclient::socket_path(display)
@@ -10939,6 +11604,7 @@ impl ScreenCapture {
     /// Tap `keysyms` in order through `display`'s virtual keyboard, verbatim: the
     /// caller owns which keysym spells which character (selkies' policy layer);
     /// this owns delivery. Same one-shot client and errors as `type_text_wayland`.
+    #[cfg(target_os = "linux")]
     pub fn type_keysyms_wayland(&self, display: &str, keysyms: &[u32]) -> Result<(), Error> {
         {
             let path = crate::wayland::wlclient::socket_path(display)
@@ -10963,6 +11629,7 @@ impl ScreenCapture {
     /// nothing waits on the seat. Blocking. [`Error::Unavailable`]
     /// when no device at that version serves the app compositor set by
     /// [`Self::set_app_wayland_display`].
+    #[cfg(target_os = "linux")]
     pub fn type_keysyms_fake_input(&self, keysyms: &[u32]) -> Result<(), Error> {
         // Unanswered, the compositor thread is gone and the keys behind go nowhere either.
         let synced = || {
@@ -10977,10 +11644,19 @@ impl ScreenCapture {
         }
     }
 
+    /// No app compositor runs off Linux, so no device offers fake-input keyboard typing.
+    #[cfg(not(target_os = "linux"))]
+    pub fn type_keysyms_fake_input(&self, _keysyms: &[u32]) -> Result<(), Error> {
+        Err(Error::Unavailable(
+            "app compositor offers no org_kde_kwin_fake_input keyboard_keysym".into(),
+        ))
+    }
+
     /// Scale the app compositor's `index`-th screen, so its applications draw
     /// larger while the capture keeps its full resolution. False when that
     /// compositor manages no outputs for clients (KWin), whose scale follows
     /// the capture output's instead.
+    #[cfg(target_os = "linux")]
     pub fn set_app_output_scale(
         &self,
         display: &str,
@@ -11004,6 +11680,7 @@ impl ScreenCapture {
     /// accepts a scale over its own output management and then ignores it, its
     /// screens taking their scale from the host window's preferred fractional
     /// scale, which is the capture output's.
+    #[cfg(target_os = "linux")]
     pub fn set_app_screen_geometry(
         &self,
         display: &str,
@@ -11028,6 +11705,7 @@ impl ScreenCapture {
     /// `kde_output_management_v2` (positions only there — a nested KWin
     /// screen's size follows its host window). Returns how many were
     /// positioned; 0 = that compositor manages no outputs for clients.
+    #[cfg(target_os = "linux")]
     pub fn set_app_screen_layout(
         &self,
         display: &str,
@@ -11052,6 +11730,7 @@ impl ScreenCapture {
     /// other way to be checked against. The same ladder as
     /// `set_app_screen_layout` (zwlr, then KWin's output devices). Empty =
     /// that compositor manages no outputs for clients.
+    #[cfg(target_os = "linux")]
     pub fn list_app_screens(&self, display: &str) -> Result<Vec<crate::wayland::AppScreen>, Error> {
         {
             let path = crate::wayland::wlclient::socket_path(display)
@@ -11071,6 +11750,7 @@ impl ScreenCapture {
     /// session serves no control socket. A registry read that touches no
     /// screen: whether the compositor registers the screen it grows is proven
     /// when a display asks for one (`add_app_screen` refuses one that does not).
+    #[cfg(target_os = "linux")]
     pub fn app_screen_control_offered(&self, display: &str) -> Result<bool, Error> {
         {
             let path = crate::wayland::wlclient::socket_path(display)
@@ -11084,6 +11764,7 @@ impl ScreenCapture {
     /// `remove_app_screen`. The name is what `list_app_screens` reports and
     /// removal addresses; `width`/`height`/`scale` only seed the screen, whose
     /// size follows the capture output that adopts its host window.
+    #[cfg(target_os = "linux")]
     pub fn add_app_screen(
         &self,
         display: &str,
@@ -11103,6 +11784,7 @@ impl ScreenCapture {
     /// Remove a screen `add_app_screen` grew; the compositor's own
     /// output-destroy path returns its windows to the primary. False when no
     /// such screen is held.
+    #[cfg(target_os = "linux")]
     pub fn remove_app_screen(&self, name: &str) -> Result<bool, Error> {
         Ok(crate::wayland::kdeclient::remove_screen(name))
     }
@@ -11111,6 +11793,7 @@ impl ScreenCapture {
     /// so a session that opened more screens than there are capture outputs does
     /// not lay its desktop out across one nobody sees. Returns how many were
     /// resized (0 = that compositor manages no outputs for clients).
+    #[cfg(target_os = "linux")]
     pub fn hold_spare_app_screens(
         &self,
         display: &str,
@@ -11127,12 +11810,14 @@ impl ScreenCapture {
     }
 
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
+    #[cfg(target_os = "linux")]
     pub fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, Error> {
         (crate::wayland::dcclient::list_types(&app_socket_path(display)?)).map_err(Error::Capture)
     }
 
     /// The app compositor selection's payload for `mime`, or None when nothing is
     /// copied or the selection does not offer that mime.
+    #[cfg(target_os = "linux")]
     pub fn clipboard_read_app(&self, display: &str, mime: &str) -> Result<Option<Vec<u8>>, Error> {
         let data = (crate::wayland::dcclient::read(&app_socket_path(display)?, mime))
             .map_err(Error::Capture)?;
@@ -11141,6 +11826,7 @@ impl ScreenCapture {
 
     /// Take the app compositor's selection, serving `entries` (mime, bytes) to
     /// every paster from a background thread until another client copies.
+    #[cfg(target_os = "linux")]
     pub fn clipboard_write_app(
         &self,
         display: &str,
@@ -11153,6 +11839,7 @@ impl ScreenCapture {
     /// The mimes the selection `clipboard_write_app` last took has served to pasters,
     /// in order, once it has served more than `after` of them or `timeout_s` has
     /// passed (at most a minute).
+    #[cfg(target_os = "linux")]
     pub fn clipboard_served_app(&self, after: usize, timeout_s: f64) -> Vec<String> {
         let timeout = Duration::from_secs_f64(if timeout_s.is_finite() {
             timeout_s.clamp(0.0, 60.0)
@@ -11163,11 +11850,13 @@ impl ScreenCapture {
     }
 
     /// Drop the app compositor's selection.
+    #[cfg(target_os = "linux")]
     pub fn clipboard_clear_app(&self, display: &str) -> Result<(), Error> {
         (crate::wayland::dcclient::clear(&app_socket_path(display)?)).map_err(Error::Capture)
     }
 
     /// Stop the selection watch for `display` (no-op without one).
+    #[cfg(target_os = "linux")]
     pub fn clipboard_unwatch_app(&self, display: &str) {
         if let Ok(path) = app_socket_path(display) {
             crate::wayland::dcclient::unwatch(&path);
@@ -11175,56 +11864,124 @@ impl ScreenCapture {
     }
 
     /// The move's number (`pointer_location`), or None without a running compositor.
+    #[cfg(target_os = "linux")]
     pub fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error> {
         running_compositor().map_or(Ok(None), |be| be.inject_mouse_move(x, y).map(Some))
     }
 
+    /// No compositor runs off Linux, so a move has nowhere to go and no number to report.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_mouse_move(&self, _x: f64, _y: f64) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
     /// The move's number (`pointer_location`), or None without a running compositor.
+    #[cfg(target_os = "linux")]
     pub fn inject_relative_mouse_move(&self, dx: f64, dy: f64) -> Result<Option<u64>, Error> {
         running_compositor().map_or(Ok(None), |be| {
             be.inject_relative_mouse_move(dx, dy).map(Some)
         })
     }
 
+    /// No compositor runs off Linux, so a relative move has nowhere to go and no number
+    /// to report.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_relative_mouse_move(&self, _dx: f64, _dy: f64) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn inject_mouse_button(&self, btn: u32, state: u32) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.inject_mouse_button(btn, state))
     }
 
+    #[cfg(target_os = "linux")]
     pub fn inject_pen(&self, sample: PenSample) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.inject_pen(sample))
     }
 
+    /// No compositor runs off Linux, so a pen has nowhere to be injected and the call
+    /// reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_pen(&self, _sample: PenSample) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// No compositor runs off Linux, so a button has nowhere to be injected and the call
+    /// reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_mouse_button(&self, _btn: u32, _state: u32) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn inject_mouse_scroll(&self, x: f64, y: f64) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.inject_mouse_scroll(x, y))
     }
 
+    /// No compositor runs off Linux, so a scroll has nowhere to be injected and the call
+    /// reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_mouse_scroll(&self, _x: f64, _y: f64) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// `WaylandBackend.inject_finger_scroll`; nothing without a running compositor.
+    #[cfg(target_os = "linux")]
     pub fn inject_finger_scroll(&self, dx: f64, dy: f64) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.inject_finger_scroll(dx, dy))
     }
 
+    /// No compositor runs off Linux, so a finger scroll has nowhere to be injected and the
+    /// call reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_finger_scroll(&self, _dx: f64, _dy: f64) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// `WaylandBackend.inject_finger_scroll_end`; nothing without a running compositor.
+    #[cfg(target_os = "linux")]
     pub fn inject_finger_scroll_end(&self) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.inject_finger_scroll_end())
+    }
+
+    /// No compositor runs off Linux, so a finger scroll has no end to signal and the call
+    /// reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn inject_finger_scroll_end(&self) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Where the Wayland compositor's pointer is, as `(x, y, scale, motion)`
     /// (`WaylandBackend.pointer_location`), or None without a running compositor or before its
     /// first pass. Under host capture the host's cursor answers, None before its first cursor
     /// meta or where the host paints its cursor. An X11 session reads its pointer from the X server.
+    #[cfg(target_os = "linux")]
     pub fn pointer_location(&self) -> Option<(f64, f64, f64, u64)> {
         running_compositor().and_then(|be| be.pointer_location())
     }
 
+    /// No compositor runs off Linux, so there is no pointer to locate.
+    #[cfg(not(target_os = "linux"))]
+    pub fn pointer_location(&self) -> Option<(f64, f64, f64, u64)> {
+        None
+    }
+
     /// Register the consumer of the Wayland compositor's text caret (`wayland::text_input`),
     /// `None` to withdraw it; a new one is told the caret at once. An X11 session reports none.
+    #[cfg(target_os = "linux")]
     pub fn set_text_caret_sink(&self, sink: Option<Arc<dyn crate::sink::TextCaretSink>>) {
         crate::wayland::text_input::set_sink(sink);
     }
 
+    /// No compositor runs off Linux, so no caret producer can be registered.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_text_caret_sink(&self, _sink: Option<Arc<dyn crate::sink::TextCaretSink>>) {}
+
     /// Toggle compositing the cursor into captured frames (the alternative to the
     /// out-of-band cursor callback): the X11 grab re-reads the flag per frame, Wayland
     /// forwards to the compositor.
+    #[cfg(target_os = "linux")]
     pub fn set_cursor_rendering(&self, enabled: bool) -> Result<(), Error> {
         let controls = self.inner.lock().unwrap().x11_controls();
         if let Some(c) = &controls {
@@ -11234,11 +11991,26 @@ impl ScreenCapture {
         running_compositor().map_or(Ok(()), |be| be.set_cursor_rendering(enabled))
     }
 
+    /// No capture runs whose frames a cursor could be composited into off Linux, so the
+    /// call reports nothing to do.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_cursor_rendering(&self, _enabled: bool) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn get_xkb_keymap_string(&self) -> Result<String, Error> {
         running_compositor().map_or(Ok(String::new()), |be| be.get_xkb_keymap_string())
     }
 
+    /// No compositor runs off Linux to carry a keymap, so there is none to read.
+    #[cfg(not(target_os = "linux"))]
+    pub fn get_xkb_keymap_string(&self) -> Result<String, Error> {
+        Ok(String::new())
+    }
+
     /// Compositor-side clipboard offer: serve one payload per `(mime, data)` entry.
+    #[cfg(target_os = "linux")]
     pub fn set_clipboard(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
         match running_compositor() {
             Some(be) => be.set_clipboard(entries),
@@ -11246,8 +12018,16 @@ impl ScreenCapture {
         }
     }
 
+    /// No compositor runs off Linux to serve a selection from, so the offer is refused the
+    /// way a Linux session without one is.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_clipboard(&self, _entries: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
+        Err(Error::Capture("wayland backend not running".into()))
+    }
+
     /// Set the seat's BASE xkb layout from RMLVO names; false when no backend runs or the
     /// layout fails to compile.
+    #[cfg(target_os = "linux")]
     pub fn set_xkb_layout(
         &self,
         layout: String,
@@ -11261,23 +12041,60 @@ impl ScreenCapture {
         })
     }
 
+    /// No compositor runs off Linux to carry a keymap, so there is no layout to set.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_xkb_layout(
+        &self,
+        _layout: String,
+        _variant: String,
+        _options: String,
+        _model: String,
+        _rules: String,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Seat keyboard readback: `(pressed_keycodes, modifier_mask)`; empty when no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn get_keyboard_state(&self) -> Result<(Vec<u32>, u32), Error> {
         running_compositor().map_or(Ok((Vec::new(), 0)), |be| be.get_keyboard_state())
     }
 
+    /// No compositor runs off Linux, so there is no seat keyboard to read back.
+    #[cfg(not(target_os = "linux"))]
+    pub fn get_keyboard_state(&self) -> Result<(Vec<u32>, u32), Error> {
+        Ok((Vec::new(), 0))
+    }
+
     /// Wait until the events of the input injected before this went out to the compositor's
     /// clients, so what reaches one by another path (KWin's fake input) lands behind them.
+    #[cfg(target_os = "linux")]
     pub fn sync_seat(&self) -> Result<(), Error> {
         running_compositor().map_or(Ok(()), |be| be.sync_seat())
+    }
+
+    /// No compositor runs off Linux, so there is no seat to wait on.
+    #[cfg(not(target_os = "linux"))]
+    pub fn sync_seat(&self) -> Result<(), Error> {
+        Ok(())
     }
 
     /// The capture geometry actually live on the given display `(width, height, scale)`;
     /// `None` when no Wayland backend runs or the compositor did not answer in time (a
     /// timeout is distinct from a real answer so the caller treats it as unknown rather than
     /// "nothing to reconcile"). X11 has no compositor to read back and returns `None`.
+    #[cfg(target_os = "linux")]
     pub fn get_realized_geometry(&self, display_id: u32) -> Result<Option<(i32, i32, f64)>, Error> {
         running_compositor().map_or(Ok(None), |be| be.get_realized_geometry(display_id))
+    }
+
+    /// No capture runs off Linux, so there is no live geometry to read back.
+    #[cfg(not(target_os = "linux"))]
+    pub fn get_realized_geometry(
+        &self,
+        _display_id: u32,
+    ) -> Result<Option<(i32, i32, f64)>, Error> {
+        Ok(None)
     }
 
     /// Lifecycle of this capture as `(state, last_error)`: `state` is `"running"`, `"failed"`,
@@ -11285,6 +12102,7 @@ impl ScreenCapture {
     /// came up with (encoder fell back to CPU, host connect refused, a refused resize). The
     /// Wayland outcome is recorded by the compositor thread; the X11 outcome is the capture
     /// thread's own exit error. `display_id` selects a Wayland output; X11 ignores it.
+    #[cfg(target_os = "linux")]
     pub fn capture_state(&self, display_id: u32) -> (String, Option<String>) {
         let (backend, running, err) = {
             let st = self.inner.lock().unwrap();
@@ -11315,8 +12133,56 @@ impl ScreenCapture {
         }
     }
 
+    /// No capture runs off Linux, so the lifecycle reads idle with no error.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn capture_state(&self, _display_id: u32) -> (String, Option<String>) {
+        ("idle".to_string(), None)
+    }
+
+    /// Lifecycle of this capture as `(state, last_error)`, the Windows capture thread's own
+    /// exit error standing in for the X11 one: the capture runs until its thread is flagged
+    /// down, so the flags it leaves behind say whether it is running and the error slot why
+    /// it died. Each handle already knows the monitor its capture settings selected.
+    #[cfg(target_os = "windows")]
+    pub fn capture_state(&self, _display_id: u32) -> (String, Option<String>) {
+        let (backend, running, err) = {
+            let st = self.inner.lock().unwrap();
+            let running = match st.backend {
+                3 => st
+                    .win_controls
+                    .as_ref()
+                    .map(|c| !c.stop.load(Ordering::Relaxed))
+                    .unwrap_or(false),
+                4 => st
+                    .vnc_controls
+                    .as_ref()
+                    .map(|c| !c.stop.load(Ordering::Relaxed))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let err = st
+                .err
+                .as_ref()
+                .and_then(|e| e.lock().ok().and_then(|g| g.clone()));
+            (st.backend, running, err)
+        };
+        if backend == 3 || backend == 4 {
+            let state = if running {
+                "running"
+            } else if err.is_some() {
+                "failed"
+            } else {
+                "idle"
+            };
+            (state.to_string(), err)
+        } else {
+            ("idle".to_string(), None)
+        }
+    }
+
     /// Create an additional Wayland output (see `WaylandBackend.create_output`); false when
     /// no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn create_output(
         &self,
         id: u32,
@@ -11331,8 +12197,23 @@ impl ScreenCapture {
         })
     }
 
+    /// No compositor runs off Linux, so there is no output to create.
+    #[cfg(not(target_os = "linux"))]
+    pub fn create_output(
+        &self,
+        _id: u32,
+        _width: i32,
+        _height: i32,
+        _x: i32,
+        _y: i32,
+        _scale: f64,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Add a display over a rectangle of an existing Wayland output (see
     /// `WaylandBackend.create_view`); false when no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn create_view(
         &self,
         id: u32,
@@ -11347,8 +12228,23 @@ impl ScreenCapture {
         })
     }
 
+    /// No compositor runs off Linux, so there is no display to add.
+    #[cfg(not(target_os = "linux"))]
+    pub fn create_view(
+        &self,
+        _id: u32,
+        _owner: u32,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Resize a Wayland screen's output in place (see `WaylandBackend.resize_output`);
     /// false when no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn resize_output(
         &self,
         id: u32,
@@ -11359,51 +12255,114 @@ impl ScreenCapture {
         running_compositor().map_or(Ok(false), |be| be.resize_output(id, width, height, scale))
     }
 
+    /// No compositor runs off Linux, so there is no output to resize.
+    #[cfg(not(target_os = "linux"))]
+    pub fn resize_output(
+        &self,
+        _id: u32,
+        _width: i32,
+        _height: i32,
+        _scale: f64,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Destroy a secondary Wayland output; false when no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn destroy_output(&self, id: u32) -> Result<bool, Error> {
         running_compositor().map_or(Ok(false), |be| be.destroy_output(id))
     }
 
+    /// No compositor runs off Linux, so there is no output to destroy.
+    #[cfg(not(target_os = "linux"))]
+    pub fn destroy_output(&self, _id: u32) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Move a Wayland output (the primary included) to layout offset `(x, y)`; false when
     /// no backend runs or the id is unknown.
+    #[cfg(target_os = "linux")]
     pub fn reposition_output(&self, id: u32, x: i32, y: i32) -> Result<bool, Error> {
         running_compositor().map_or(Ok(false), |be| be.reposition_output(id, x, y))
     }
 
+    /// No compositor runs off Linux, so there is no output to move.
+    #[cfg(not(target_os = "linux"))]
+    pub fn reposition_output(&self, _id: u32, _x: i32, _y: i32) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Recreate the Wayland cursor theme at `size` pixels (named-cursor callbacks and the
     /// burned-in overlay); false when no backend runs or the size is non-positive.
+    #[cfg(target_os = "linux")]
     pub fn set_cursor_size(&self, size: i32) -> Result<bool, Error> {
         running_compositor().map_or(Ok(false), |be| be.set_cursor_size(size))
     }
 
+    /// No compositor runs off Linux, so there is no cursor theme to recreate.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_cursor_size(&self, _size: i32) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Every live Wayland output as `(id, x, y, width, height, scale, capturing)`; empty
     /// when no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn list_outputs(&self) -> Result<Vec<OutputDesc>, Error> {
         running_compositor().map_or(Ok(Vec::new()), |be| be.list_outputs())
     }
 
+    /// No compositor runs off Linux, so there are no outputs to list. Real Windows monitors
+    /// are enumerated directly by `windows::outputs`, which needs no compositor.
+    #[cfg(not(target_os = "linux"))]
+    pub fn list_outputs(&self) -> Result<Vec<OutputDesc>, Error> {
+        Ok(Vec::new())
+    }
+
     /// Display capacity (see `WaylandBackend.output_capacity`); -1 when no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn output_capacity(&self) -> Result<i64, Error> {
         running_compositor().map_or(Ok(-1), |be| be.output_capacity())
     }
 
+    /// No compositor runs off Linux, so there is no display capacity to report.
+    #[cfg(not(target_os = "linux"))]
+    pub fn output_capacity(&self) -> Result<i64, Error> {
+        Ok(-1)
+    }
+
     /// Move a window onto an output (fullscreened there); false when no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn move_window_to_output(&self, window_id: u32, output_id: u32) -> Result<bool, Error> {
         running_compositor().map_or(Ok(false), |be| {
             be.move_window_to_output(window_id, output_id)
         })
     }
 
+    /// No compositor runs off Linux, so there is no window to move.
+    #[cfg(not(target_os = "linux"))]
+    pub fn move_window_to_output(&self, _window_id: u32, _output_id: u32) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Every mapped window as `(window_id, title, app_id, output_id, waiting)`; empty when
     /// no backend runs.
+    #[cfg(target_os = "linux")]
     pub fn list_windows(&self) -> Result<Vec<WindowDesc>, Error> {
         running_compositor().map_or(Ok(Vec::new()), |be| be.list_windows())
+    }
+
+    /// No compositor runs off Linux, so there are no windows to list.
+    #[cfg(not(target_os = "linux"))]
+    pub fn list_windows(&self) -> Result<Vec<WindowDesc>, Error> {
+        Ok(Vec::new())
     }
 
     /// Begin a capture delivering every frame to `sink`, on the backend `settings` select
     /// (`CaptureSettings::wants_wayland`): the shared compositor's display `display_id`, or
     /// an X11 capture of this instance's own. A start on a Wayland display this instance
     /// already captures reconfigures it in place; any other start stops what ran before.
+    #[cfg(target_os = "linux")]
     pub fn start_capture(
         &self,
         sink: Arc<dyn crate::sink::FrameSink>,
@@ -11606,8 +12565,319 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Begin a Windows capture delivering every frame to `sink`: Windows.Graphics.Capture
+    /// takes the selected monitor's frames and NVENC encodes them on the same D3D11 device.
+    /// Any start stops what ran before it.
+    ///
+    /// The consumer runs on its own thread, bounded at one in-flight frame exactly as the
+    /// X11 arm arranges, so a slow consumer backpressures the encoder by one frame and
+    /// loses none. The capture thread's start is proven by a handshake — it signals once the
+    /// pipeline is live, or the reason it came up short — before the capture is published,
+    /// and the controls are seated at spawn so a stop arriving inside that window still
+    /// reaches the capture's flags.
+    #[cfg(target_os = "windows")]
+    pub fn start_capture(
+        &self,
+        sink: Arc<dyn crate::sink::FrameSink>,
+        settings: CaptureSettings,
+    ) -> Result<(), Error> {
+        use crate::encoders::software::EncodedStripe;
+
+        self.stop_internal()?;
+        // A fresh start proves the interpreter is alive: clear the teardown flag the atexit
+        // sweep may have set, or the delivery thread below would drop every frame.
+        SHUTDOWN.store(false, Ordering::Relaxed);
+        // The VNC source streams a remote framebuffer instead of the local desktop; the local
+        // Windows capture below is untouched, and an empty `vnc_url` — the default — lands here
+        // as always.
+        if !settings.vnc_url.is_empty() {
+            return self.start_vnc_capture(sink, settings);
+        }
+        let mut rs = settings;
+        // The Windows NVENC wrapper codes H.264 only. Every other codec takes the shared
+        // software pipeline, which selects the encoder the build actually links.
+        if rs.codec != Codec::H264 {
+            rs.use_cpu = true;
+        }
+        // CRF is served by the software pipeline; the hardware path keeps its CBR budget.
+        if !rs.video_cbr_mode && !rs.use_cpu {
+            eprintln!(
+                "[Windows] CRF mode is not served by the hardware encoder yet; streaming CBR at {} kbps instead",
+                rs.video_bitrate_kbps
+            );
+            rs.video_cbr_mode = true;
+        }
+        if rs.video_bitrate_kbps <= 0 {
+            rs.video_bitrate_kbps = 8_000;
+        }
+        println!(
+            "[Windows] Configuring Output: {}x{} @ {:.2} FPS",
+            rs.width, rs.height, rs.target_fps
+        );
+
+        let controls = Arc::new(crate::windows::Controls::new());
+        let cb = sink;
+        let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let err_slot2 = err_slot.clone();
+
+        // The consumer runs on its own thread (as the X11 arm and the Wayland backend do)
+        // so encode(N+1) never serializes behind deliver(N). Bounded at one in-flight
+        // frame: a slower consumer backpressures the encoder by exactly one frame instead
+        // of growing a queue, and no frame is ever dropped.
+        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
+        let deliver_handle = thread::spawn(move || {
+            crate::boost_thread_priority(-10);
+            while let Ok(frame) = deliver_rx.recv() {
+                if SHUTDOWN.load(Ordering::Relaxed) {
+                    continue;
+                }
+                cb.frames(frame);
+            }
+        });
+        let deliver_thread_id = deliver_handle.thread().id();
+
+        let on_frame = move |frame: Vec<EncodedStripe>| {
+            // Blocks only when the single slot is still occupied (consumer more than one
+            // frame behind); a dropped receiver (stop) discards.
+            let _ = deliver_tx.send(frame);
+        };
+
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let started_err = started_tx.clone();
+        {
+            let mut st = self.inner.lock().unwrap();
+            if let Some(other) = st.win_controls.replace(controls.clone()) {
+                other.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        let c2 = controls.clone();
+        let c3 = controls.clone();
+        let handle = thread::spawn(move || {
+            crate::boost_thread_priority(-15);
+            let _ = tid_tx.send(thread::current().id());
+            let res = crate::windows::run_capture(rs, c2, started_tx, on_frame);
+            c3.stop.store(true, Ordering::Release);
+            if let Err(e) = res {
+                // Where the failure raced the start's handshake, hand it the reason rather
+                // than a bare disconnect; past the handshake this lands in a channel
+                // nobody reads any more and is dropped.
+                let _ = started_err.send(Err(e.clone()));
+                eprintln!("[Windows] capture error: {e}");
+                if let Ok(mut g) = err_slot2.lock() {
+                    *g = Some(e);
+                }
+            }
+        });
+        let tid = tid_rx.recv().ok();
+        let failure = match started_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => None,
+            Ok(Err(msg)) => Some(msg),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(
+                err_slot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "Windows capture thread exited during start".to_string()),
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                controls.stop.store(true, Ordering::Relaxed);
+                Some("the Windows capture did not come up within 10 s".to_string())
+            }
+        };
+        if let Some(msg) = failure {
+            let superseded = {
+                let st = self.inner.lock().unwrap();
+                !st.win_controls
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &controls))
+            };
+            join_within(handle, "capture");
+            join_within(deliver_handle, "delivery");
+            // A stop or a newer start already claimed this capture: it joined the threads
+            // it owned and the newer one owns the outcome, so this start reports nothing.
+            if superseded {
+                return Ok(());
+            }
+            return Err(Error::Capture(msg));
+        }
+        let mut st = self.inner.lock().unwrap();
+        if !st
+            .win_controls
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &controls))
+        {
+            drop(st);
+            join_within(handle, "capture");
+            join_within(deliver_handle, "delivery");
+            return Ok(());
+        }
+        st.backend = 3;
+        st.handle = Some(handle);
+        st.cap_thread_id = tid;
+        st.deliver_handle = Some(deliver_handle);
+        st.deliver_thread_id = Some(deliver_thread_id);
+        st.err = Some(err_slot);
+        drop(st);
+        Ok(())
+    }
+
+    /// Begin a capture where no backend is wired yet: the start reports the absence the
+    /// way a refused Linux start reports its own, so the caller learns the OS this build
+    /// serves rather than a silent no-op.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn start_capture(
+        &self,
+        _sink: Arc<dyn crate::sink::FrameSink>,
+        _settings: CaptureSettings,
+    ) -> Result<(), Error> {
+        Err(Error::Capture(
+            "no capture backend is wired for this OS yet".into(),
+        ))
+    }
+
+    /// How long a VNC start waits for the handshake. A console bridged over a cluster API,
+    /// such as KubeVirt's `virtctl vnc --proxy-only`, was measured taking about 20 s to send
+    /// ServerInit on a fresh connection, so the local desktop's shorter start budget does not
+    /// fit a remote framebuffer.
+    const VNC_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Start the VNC capture: dial `settings.vnc_url`, decode its framebuffer into BGRA,
+    /// and encode it through the same software H.264 rung the Windows capture's software
+    /// path uses. The shape mirrors the Windows arm above — a delivery thread bounded at
+    /// one in-flight frame, a capture thread with the `started` handshake, and the same
+    /// publish-into-`ScState` contract — so a consumer cannot tell the two backends apart
+    /// by anything but the frames they produce.
+    #[cfg(target_os = "windows")]
+    fn start_vnc_capture(
+        &self,
+        sink: Arc<dyn crate::sink::FrameSink>,
+        settings: CaptureSettings,
+    ) -> Result<(), Error> {
+        use crate::encoders::software::EncodedStripe;
+
+        let mut rs = settings;
+        // The VNC encoder runs the software H.264 rung regardless of what was asked;
+        // say so where the ask would have gone elsewhere, the way the Windows arm does.
+        if rs.codec != Codec::H264 {
+            eprintln!(
+                "[VNC] {} is not served by the VNC source; streaming H264 instead",
+                rs.codec.display()
+            );
+            rs.codec = Codec::H264;
+        }
+        if rs.video_bitrate_kbps <= 0 {
+            rs.video_bitrate_kbps = 8_000;
+        }
+        println!(
+            "[VNC] Configuring remote framebuffer capture: {}x{} @ {:.2} FPS",
+            rs.width, rs.height, rs.target_fps
+        );
+
+        let controls = crate::vnc::Controls::new();
+        let cb = sink;
+        let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let err_slot2 = err_slot.clone();
+
+        // The delivery thread, exactly the Windows arm's: one in-flight frame, backpressure
+        // by exactly one frame, nothing dropped.
+        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
+        let deliver_handle = thread::spawn(move || {
+            crate::boost_thread_priority(-10);
+            while let Ok(frame) = deliver_rx.recv() {
+                if SHUTDOWN.load(Ordering::Relaxed) {
+                    continue;
+                }
+                cb.frames(frame);
+            }
+        });
+        let deliver_thread_id = deliver_handle.thread().id();
+
+        let on_frame = move |frame: Vec<EncodedStripe>| {
+            let _ = deliver_tx.send(frame);
+        };
+
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let started_err = started_tx.clone();
+        {
+            let mut st = self.inner.lock().unwrap();
+            if let Some(other) = st.vnc_controls.replace(controls.clone()) {
+                other.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        let c2 = controls.clone();
+        let c3 = controls.clone();
+        let handle = thread::spawn(move || {
+            crate::boost_thread_priority(-15);
+            let _ = tid_tx.send(thread::current().id());
+            let res = crate::vnc::run_capture(rs, c2, started_tx, on_frame);
+            c3.stop.store(true, Ordering::Release);
+            if let Err(e) = res {
+                let _ = started_err.send(Err(e.clone()));
+                eprintln!("[VNC] capture error: {e}");
+                if let Ok(mut g) = err_slot2.lock() {
+                    *g = Some(e);
+                }
+            }
+        });
+        let tid = tid_rx.recv().ok();
+        let failure = match started_rx.recv_timeout(Self::VNC_START_TIMEOUT) {
+            Ok(Ok(())) => None,
+            Ok(Err(msg)) => Some(msg),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(
+                err_slot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "the VNC capture thread exited during start".to_string()),
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                controls.stop.store(true, Ordering::Relaxed);
+                Some("the VNC capture did not come up within 60 s".to_string())
+            }
+        };
+        if let Some(msg) = failure {
+            let superseded = {
+                let st = self.inner.lock().unwrap();
+                !st.vnc_controls
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &controls))
+            };
+            join_within(handle, "capture");
+            join_within(deliver_handle, "delivery");
+            if superseded {
+                return Ok(());
+            }
+            return Err(Error::Capture(msg));
+        }
+        let mut st = self.inner.lock().unwrap();
+        if !st
+            .vnc_controls
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, &controls))
+        {
+            drop(st);
+            join_within(handle, "capture");
+            join_within(deliver_handle, "delivery");
+            return Ok(());
+        }
+        // The connection is live: the session's keys and pointer route into the RFB
+        // event stream while this capture owns the instance.
+        crate::vnc::set_live_input(&controls);
+        st.backend = 4;
+        st.handle = Some(handle);
+        st.cap_thread_id = tid;
+        st.deliver_handle = Some(deliver_handle);
+        st.deliver_thread_id = Some(deliver_thread_id);
+        st.err = Some(err_slot);
+        drop(st);
+        Ok(())
+    }
+
     /// Retune the live per-frame knobs (`LiveTunables::from_settings`) of a running capture
     /// without restarting it.
+    #[cfg(target_os = "linux")]
     pub fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), Error> {
         let rs = settings;
         let t = LiveTunables::from_settings(rs);
@@ -11630,7 +12900,28 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Publish live display tunables, with cursor state applied on the next WGC frame. The
+    /// payload is read once and applied in place rather than forcing another capture restart.
+    #[cfg(target_os = "windows")]
+    pub fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), Error> {
+        let tunables = crate::LiveTunables::from_settings(settings);
+        let st = self.inner.lock().unwrap();
+        if let Some(c) = st.live_knobs() {
+            let mut guard = c.tunables.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(tunables);
+            c.tunables_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// No capture runs elsewhere to retune.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn update_tunables(&self, _settings: &CaptureSettings) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Register the consumer of what client applications copy to the compositor's clipboard.
+    #[cfg(target_os = "linux")]
     pub fn set_clipboard_sink(
         &self,
         sink: Arc<dyn crate::sink::ClipboardSink>,
@@ -11641,8 +12932,20 @@ impl ScreenCapture {
         }
     }
 
+    /// No compositor runs off Linux to watch a selection on, so the registration is
+    /// refused the way a Linux session without one is.
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_clipboard_sink(
+        &self,
+        _sink: Arc<dyn crate::sink::ClipboardSink>,
+    ) -> Result<(), Error> {
+        Err(Error::Compositor("wayland backend not running".into()))
+    }
+
     /// Report every selection change of the application compositor `display` to `watch`,
     /// from a thread of its own; a second watch on the same display replaces the first.
+    /// Linux alone: it reads the application compositor's socket.
+    #[cfg(target_os = "linux")]
     pub fn clipboard_watch_app(
         &self,
         display: &str,
@@ -11659,6 +12962,7 @@ impl ScreenCapture {
 /// atexit sweep.
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
         if let Ok(mut st) = self.inner.lock() {
             if let Some(c) = &st.controls {
                 c.stop.store(true, Ordering::Relaxed);
@@ -11690,12 +12994,23 @@ impl Drop for ScreenCapture {
                 crate::x11::cursor::release();
             }
         }
+        // A dropped handle that never saw stop_capture flags its Windows capture down; the
+        // join is left to a stop that never came or the process's exit, either of which is
+        // safe because the thread owns every COM and NVENC object it touched.
+        #[cfg(target_os = "windows")]
+        if let Ok(st) = self.inner.lock()
+            && let Some(c) = &st.win_controls
+        {
+            c.stop.store(true, Ordering::Relaxed);
+        }
     }
 }
 
 /// The `pixelflux` Python module: registers the exported classes and functions, and hooks
 /// `_stop_all_captures` into `atexit` so every live capture is stopped before interpreter shutdown.
 /// Socket path for a Wayland display name, with the ABI methods' error shape.
+/// Linux alone: the runtime directory it resolves from is the compositor's.
+#[cfg(target_os = "linux")]
 fn app_socket_path(display: &str) -> Result<String, String> {
     crate::wayland::wlclient::socket_path(display)
         .ok_or_else(|| "XDG_RUNTIME_DIR is unset".to_string())
@@ -11716,36 +13031,43 @@ pub fn shutdown() {
     SHUTDOWN.store(true, Ordering::Relaxed);
     crate::recorder::finalize_on_exit();
     *PENDING_CURSOR_CALLBACK.lock().unwrap() = None;
-    crate::x11::cursor::shutdown();
-    crate::wayland::dcclient::unwatch_all();
-    let x11: Vec<Arc<crate::x11::Controls>> = live_x11().lock().unwrap().iter().cloned().collect();
-    for c in &x11 {
-        c.stop.store(true, Ordering::Relaxed);
-    }
-    if !x11.is_empty() {
-        let deadline = Instant::now() + Duration::from_secs(2);
+    // The sweep is the Linux capture paths' own: the X11 cursor monitor and capture
+    // threads, the selection watches, and the compositor's command channel, none of
+    // which exist off Linux.
+    #[cfg(target_os = "linux")]
+    {
+        crate::x11::cursor::shutdown();
+        crate::wayland::dcclient::unwatch_all();
+        let x11: Vec<Arc<crate::x11::Controls>> =
+            live_x11().lock().unwrap().iter().cloned().collect();
         for c in &x11 {
-            while !c.finished.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
+            c.stop.store(true, Ordering::Relaxed);
+        }
+        if !x11.is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for c in &x11 {
+                while !c.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
-    }
-    // The handle is cloned out of the slot so its mutex is released before the barrier wait:
-    // a capture dropped meanwhile takes the same mutex.
-    let be = WAYLAND_BACKEND
-        .get()
-        .and_then(|slot| slot.lock().unwrap().as_ref().cloned());
-    if let Some(be) = be {
-        let mut displays: Vec<u32> = wayland_alive().lock().unwrap().iter().copied().collect();
-        if !displays.contains(&0) {
-            displays.push(0);
-        }
-        for did in displays {
-            let _ = be.stop_capture(did);
-        }
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
-        if be.send(ThreadCommand::Barrier { reply: ack_tx }).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        // The handle is cloned out of the slot so its mutex is released before the barrier wait:
+        // a capture dropped meanwhile takes the same mutex.
+        let be = WAYLAND_BACKEND
+            .get()
+            .and_then(|slot| slot.lock().unwrap().as_ref().cloned());
+        if let Some(be) = be {
+            let mut displays: Vec<u32> = wayland_alive().lock().unwrap().iter().copied().collect();
+            if !displays.contains(&0) {
+                displays.push(0);
+            }
+            for did in displays {
+                let _ = be.stop_capture(did);
+            }
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+            if be.send(ThreadCommand::Barrier { reply: ack_tx }).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+            }
         }
     }
     wayland_owners().lock().unwrap().clear();
@@ -11802,6 +13124,7 @@ pub fn start_recording(
 /// (`O_EXCL`), the first at `path` or, where that is taken, at the first free name of `-2`,
 /// `-3` before the extension, which the status reports as the recording's path and its next
 /// files are named after, a name taken meanwhile skipped too.
+#[cfg(not(target_os = "windows"))]
 pub fn start_recording_screens(
     dir: std::io::Result<std::os::fd::OwnedFd>,
     path: String,
@@ -11824,6 +13147,44 @@ pub fn start_recording_screens(
     crate::recorder::start(opts).map_err(Error::Capture)
 }
 
+/// Start the built-in MP4 recorder on `path` with the capture the `PIXELFLUX_RECORD_*`
+/// environment describes, on display `display_id` alone when given; without one, every
+/// monitor, each into files of its own, the selected one's file carrying the audio.
+///
+/// `dir` is the directory `path` names, as the caller opened it: every file of the recording
+/// is created there by its last component, against that handle and never through a reparse
+/// point, so a link swapped into `path` after the caller checked it cannot move a file
+/// elsewhere, and the status reports each by its name under `path`'s directory. A directory
+/// the caller could not open is the failure creating the named file reports, in turn with the
+/// recorder's other refusals.
+///
+/// No file already in `dir` is written over: every file of the recording is created new, the
+/// first at `path` or, where that is taken, at the first free name of `-2`, `-3` before the
+/// extension, which the status reports as the recording's path and its next files are named
+/// after, a name taken meanwhile skipped too. `audio` declares the track for the raw Opus
+/// packets the host delivers through [`crate::recorder::write_audio_frame`]; `None` is
+/// video-only.
+#[cfg(target_os = "windows")]
+pub fn start_recording_screens(
+    dir: std::io::Result<std::fs::File>,
+    path: String,
+    display_id: Option<u32>,
+    audio: Option<crate::recorder::ogg::OpusHead>,
+) -> Result<crate::recorder::RecordingStatus, Error> {
+    let mut opts = crate::recorder::RecordOptions::from_env(path);
+    opts.dir = match dir {
+        Ok(dir) => crate::recorder::RecordDir::Held(Arc::new(dir)),
+        Err(e) => crate::recorder::RecordDir::Unopened(Arc::new(e)),
+    };
+    opts.existing = crate::recorder::Existing::Keep;
+    opts.audio = audio;
+    match display_id {
+        Some(id) => opts.display_id = id,
+        None => opts.all_screens = true,
+    }
+    crate::recorder::start(opts).map_err(Error::Capture)
+}
+
 /// Finalize the recording in progress and report what it wrote.
 pub fn stop_recording() -> Result<crate::recorder::RecordingStatus, Error> {
     crate::recorder::stop().map_err(Error::Capture)
@@ -11838,6 +13199,8 @@ pub fn recording_status() -> Option<crate::recorder::RecordingStatus> {
 /// consumer can place `WAYLAND_DISPLAY` for the clients it starts; empty where the compositor
 /// published no socket within five seconds. `socket_name` is the socket a compositor this call
 /// creates listens on, as [`Compositor::new`] takes it.
+/// Linux alone: the compositor it waits for is the in-process Wayland one.
+#[cfg(target_os = "linux")]
 pub fn ensure_wayland_display(
     width: i32,
     height: i32,
@@ -11860,7 +13223,9 @@ pub fn ensure_wayland_display(
 
 /// What `probe_wayland_gpu` found: the render node tried, whether it renders in hardware, the
 /// GL renderer's name, and why it was refused where it was.
+/// Linux alone: the probe it reports is of the compositor's GBM/GL bring-up.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
 pub struct WaylandGpuProbe {
     /// The render node probed, empty where none was found.
     pub node: String,
@@ -11878,6 +13243,8 @@ pub struct WaylandGpuProbe {
 /// Probe the render node the compositor would run on: `render_node` explicitly, else the
 /// `auto_gpu` pick. Allocates one GBM buffer, exports it, and opens a GL context on it, so a
 /// deployment learns before starting whether the compositor renders in hardware.
+/// Linux alone: the GBM buffer it exports is the compositor's own.
+#[cfg(target_os = "linux")]
 pub fn probe_wayland_gpu(render_node: &str, auto_gpu: &str) -> WaylandGpuProbe {
     let node = if render_node.is_empty() {
         auto_render_node(auto_gpu)
@@ -11937,9 +13304,16 @@ pub fn hardware_encoders(encode_node_index: i32, auto_gpu: &str) -> encoders::Ha
 
 /// The socket name of the running compositor, `None` without one or where it published none
 /// within two seconds.
+#[cfg(target_os = "linux")]
 pub fn wayland_display_name() -> Option<String> {
     running_compositor()?;
     wait_socket_name(Duration::from_secs(2))
+}
+
+/// No compositor runs off Linux, so there is no socket name to wait for.
+#[cfg(not(target_os = "linux"))]
+pub fn wayland_display_name() -> Option<String> {
+    None
 }
 
 /// Start the standalone Computer-Use HTTP server on `bind`, every request carrying `token`
@@ -12102,6 +13476,7 @@ mod encode_node_tests {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod shm_usage_tests {
     //! What the session reports as its /dev/shm usage: allocated blocks, so a sparse
     //! file is not counted as memory anyone holds.
@@ -12266,6 +13641,7 @@ mod output_overlap_tests {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod wl_frame_pool_tests {
     //! Invariants under test: try_begin is non-blocking and hands out a buffer ONLY while the
     //! publish slot is empty (so publish can never block the calloop); take blocks until a
@@ -12350,7 +13726,7 @@ mod wl_frame_pool_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod target_bind_fallback_tests {
     //! A zero-copy capture whose render targets the renderer refuses to bind publishes no
     //! frame, so its encode thread never fails and never gives the session up: the render

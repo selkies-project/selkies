@@ -630,7 +630,7 @@ fn authorize(state: &AppState, request: &Request, access: Access) -> Verdict {
         return Verdict::Pass(Principal::operator());
     }
 
-    if is_route("/api/recording")
+    if (is_route("/api/recording") || is_route("/api/wait"))
         && computer_use::grant(headers, &config.computer_use_token).is_some()
     {
         return Verdict::Pass(Principal::of_role(Role::Controller));

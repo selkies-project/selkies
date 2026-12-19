@@ -35,7 +35,10 @@ use pixelflux::CaptureSettings;
 use pixelflux::encoders::Codec;
 use pixelflux::encoders::software::set_x264_me_range;
 use pixelflux::fixtures::{Canvas, changed_blocks, paint_video};
+#[cfg(not(target_os = "linux"))]
+use pixelflux::geometry::{Physical, Rectangle};
 use pixelflux::pipeline::X11Pipeline;
+#[cfg(target_os = "linux")]
 use smithay::utils::{Physical, Rectangle};
 
 const W: usize = 1280;

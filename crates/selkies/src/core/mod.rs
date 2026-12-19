@@ -8,9 +8,15 @@
 //! the expansion of a configured path that starts at the home directory, and the search for a
 //! program along `PATH`.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::fmt;
+/// The byte-level path access the expansion below works in: the Unix FFI's, where the
+/// kernel hands paths as bytes.
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -47,9 +53,16 @@ impl fmt::Display for Role {
     }
 }
 
-/// `~` and `~/...` under `$HOME`, any other path as written; see [`expand_user_in`].
+/// `~` and `~/...` under `$HOME`, falling back to `$USERPROFILE` on Windows.
+///
+/// Any other path stays as written; see [`expand_user_in`]. Windows services and scheduled
+/// tasks do not reliably provide `HOME`, but do provide the interactive user's profile.
 pub fn expand_user(path: &str) -> PathBuf {
-    expand_user_in(path, std::env::var_os("HOME").as_deref())
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME");
+    expand_user_in(path, home.as_deref())
 }
 
 /// `~` and `~/...` under `home`, the shell's rule for a configured path.
@@ -66,26 +79,43 @@ pub fn expand_user_in(path: &str, home: Option<&OsStr>) -> PathBuf {
     let Some(home) = home else {
         return PathBuf::from(path);
     };
-    let mut bytes = home.as_bytes().to_vec();
-    while bytes.last() == Some(&b'/') {
-        bytes.pop();
+    #[cfg(target_os = "linux")]
+    {
+        let mut bytes = home.as_bytes().to_vec();
+        while bytes.last() == Some(&b'/') {
+            bytes.pop();
+        }
+        bytes.extend_from_slice(rest.as_bytes());
+        if bytes.is_empty() {
+            bytes.push(b'/');
+        }
+        PathBuf::from(OsString::from_vec(bytes))
     }
-    bytes.extend_from_slice(rest.as_bytes());
-    if bytes.is_empty() {
-        bytes.push(b'/');
+    // Off Linux the home directory is UTF-8 text the shell's rule applies to the same way.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut home: String = home.to_string_lossy().into_owned();
+        while home.ends_with('/') {
+            home.pop();
+        }
+        let joined = format!("{home}{rest}");
+        PathBuf::from(if joined.is_empty() {
+            "/".to_string()
+        } else {
+            joined
+        })
     }
-    PathBuf::from(OsString::from_vec(bytes))
 }
 
-/// The first file `name` names in a directory of `search_path`, a `:`-separated list as `PATH`
-/// is, that `wanted` accepts.
+/// The first file `name` names in a directory of `search_path`, a list [`std::env::split_paths`]
+/// reads as `PATH` is on this platform, that `wanted` accepts.
 ///
 /// Only an absolute directory free of `..` is searched: an empty or relative entry, which
 /// `execvp` resolves against the working directory, is passed over, as Go's `exec.LookPath`
 /// refuses one, since a program is not to be found wherever the process happens to stand.
 ///
 /// # Arguments
-/// * `search_path` - The directories, `:`-separated.
+/// * `search_path` - The directories, separated as `PATH` is on this platform.
 /// * `name` - The file's name in each directory.
 /// * `wanted` - Whether a candidate, given its path and metadata, is the one sought.
 ///
@@ -97,7 +127,7 @@ pub fn find_on_search_path(
     wanted: impl Fn(&Path, &std::fs::Metadata) -> bool,
 ) -> Option<PathBuf> {
     for dir in std::env::split_paths(search_path) {
-        if !(dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir)) {
+        if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
             continue;
         }
         let candidate = dir.join(name);
@@ -108,9 +138,17 @@ pub fn find_on_search_path(
     None
 }
 
-/// Whether a file found on a search path is a program: a regular file with an execute bit.
+/// Whether a file found on a search path is a program: a regular file with an execute bit off
+/// Linux, where the mode carries no execute bit and a plain file is what the platform runs.
 pub fn is_program(_: &Path, metadata: &std::fs::Metadata) -> bool {
-    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    #[cfg(target_os = "linux")]
+    {
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        metadata.is_file()
+    }
 }
 
 /// The first program `name` names on `PATH` ([`find_on_search_path`], [`is_program`]).
@@ -159,6 +197,8 @@ mod tests {
         assert_eq!(expand_user_in("~/x", None), PathBuf::from("~/x"));
     }
 
+    /// Non-UTF-8 paths are the Unix byte interface's contract.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_home_that_is_not_utf8_still_expands() {
         let home = OsStr::from_bytes(b"/home/\xff");
@@ -185,22 +225,26 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let program = dir.join("prog");
             std::fs::write(&program, "#!/bin/sh\n").unwrap();
+            #[cfg(target_os = "linux")]
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::env::set_current_dir(cwd.path()).unwrap();
         let name = absolute.path().file_name().unwrap().to_str().unwrap();
         let through_parent = absolute.path().join("..").join(name);
-        let search = format!(
-            "bin::{}:{}",
-            through_parent.display(),
-            absolute.path().display()
-        );
+        let search = std::env::join_paths([
+            PathBuf::from("bin"),
+            PathBuf::new(),
+            through_parent,
+            absolute.path().to_path_buf(),
+        ])
+        .unwrap();
         assert_eq!(
             find_on_search_path(OsStr::new(&search), "prog", is_program),
             Some(absolute.path().join("prog"))
         );
+        let relative_alone = std::env::join_paths([PathBuf::from("bin"), PathBuf::new()]).unwrap();
         assert_eq!(
-            find_on_search_path(OsStr::new("bin:"), "prog", is_program),
+            find_on_search_path(OsStr::new(&relative_alone), "prog", is_program),
             None
         );
         assert_eq!(

@@ -16,14 +16,23 @@
 //! is set as the runner reads it. A launch failure or any nonzero exit, above all 127, the
 //! command-not-installed case, is reported with the runtime, the reason its output gives, and
 //! the echoed command; a clean exit as done.
+//!
+//! Off Linux no `/bin/sh` session shell, no `/proc`, and no Unix socket to probe a session bus
+//! over exist, so a launch is refused outright and nothing is adopted: the requester is handed
+//! the launch failure the reporting above already describes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 
 use log::{debug, error, info, warn};
 use tokio::io::AsyncReadExt;
@@ -90,9 +99,19 @@ pub fn live_x_displays() -> Vec<String> {
 }
 
 /// Whether the first transport of a D-Bus address is a Unix socket that accepts a connection,
-/// or is not a Unix socket at all (unverifiable, kept).
+/// or is not a Unix socket at all (unverifiable, kept); a `unix:` address off Linux names a
+/// socket no host serves, so it is answered dead.
 pub fn dbus_address_live(address: &str) -> bool {
     let first = address.split(';').next().unwrap_or("");
+    if !first.starts_with("unix:") {
+        return true;
+    }
+    unix_bus_live(first)
+}
+
+/// Whether the Unix socket a `unix:` D-Bus address names accepts a connection.
+#[cfg(target_os = "linux")]
+fn unix_bus_live(first: &str) -> bool {
     let Some(params) = first.strip_prefix("unix:") else {
         return true;
     };
@@ -115,7 +134,14 @@ pub fn dbus_address_live(address: &str) -> bool {
     true
 }
 
+/// No Unix socket exists off Linux, so no bus address over one is live.
+#[cfg(not(target_os = "linux"))]
+fn unix_bus_live(_first: &str) -> bool {
+    false
+}
+
 /// The given pids plus every live descendant of theirs, from `/proc/*/stat`.
+#[cfg(target_os = "linux")]
 fn descendants(roots: &HashSet<i32>) -> HashSet<i32> {
     let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -152,6 +178,7 @@ fn descendants(roots: &HashSet<i32>) -> HashSet<i32> {
 }
 
 /// A process's environment from `/proc`, or None when unreadable.
+#[cfg(target_os = "linux")]
 fn process_environ(pid: i32) -> Option<HashMap<String, String>> {
     let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     Some(
@@ -177,6 +204,7 @@ fn process_environ(pid: i32) -> Option<HashMap<String, String>> {
 /// process of this runtime dir ranks before a leftover of an earlier session. Commands launched
 /// from here and their descendants carry whatever was adopted for them and are never a source.
 /// Blocking: it walks `/proc`.
+#[cfg(target_os = "linux")]
 pub fn session_environment(
     x11_display: Option<&str>,
     wayland_display: Option<&str>,
@@ -247,6 +275,16 @@ pub fn session_environment(
                 .collect();
         }
     }
+    HashMap::new()
+}
+
+/// The desktop-session environment off Linux: no `/proc` exists to read a session from, so
+/// nothing is adopted -- the answer a Linux session that has not started gives.
+#[cfg(not(target_os = "linux"))]
+pub fn session_environment(
+    _x11_display: Option<&str>,
+    _wayland_display: Option<&str>,
+) -> HashMap<String, String> {
     HashMap::new()
 }
 
@@ -432,11 +470,16 @@ pub async fn run_watched<F>(
         }
         let Ok(status) = status else { return };
         let runtime = started.elapsed().as_secs_f64();
-        use std::os::unix::process::ExitStatusExt;
-        // A signal death reads as the negative number a process's owner would see.
-        let code = status
-            .code()
-            .unwrap_or_else(|| -status.signal().unwrap_or(1));
+        #[cfg(target_os = "linux")]
+        let code = {
+            use std::os::unix::process::ExitStatusExt;
+            // A signal death reads as the negative number a process's owner would see.
+            status
+                .code()
+                .unwrap_or_else(|| -status.signal().unwrap_or(1))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let code = status.code().unwrap_or(1);
         if code == 0 {
             on_end(CommandOutcome::Done);
             return;
@@ -464,15 +507,24 @@ pub async fn run_watched<F>(
     });
 }
 
+/// The read end a launched command's combined output arrives on.
+#[cfg(target_os = "linux")]
+type CommandPipe = tokio::net::unix::pipe::Receiver;
+/// No command is launched off Linux, so nothing is ever read; the alias holds the place the
+/// Linux pipe fills.
+#[cfg(not(target_os = "linux"))]
+type CommandPipe = tokio::io::Empty;
+
 /// Spawn `command` in `env` alone, from the home directory, with no input and its stdout and
 /// stderr on one pipe, whose read end comes back: one stream keeps what a program printed in
 /// the order it printed it. Both ends are close-on-exec, so the child holds the pipe only as its
 /// stdout and stderr: a stray copy under another number would keep the stream open for whatever
 /// the child leaves running with its output sent elsewhere.
+#[cfg(target_os = "linux")]
 pub fn spawn_merged(
     mut command: tokio::process::Command,
     env: &HashMap<String, String>,
-) -> std::io::Result<(tokio::process::Child, tokio::net::unix::pipe::Receiver)> {
+) -> std::io::Result<(tokio::process::Child, CommandPipe)> {
     let (read, write): (OwnedFd, OwnedFd) =
         nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(std::io::Error::from)?;
     let stderr = write.try_clone()?;
@@ -491,6 +543,17 @@ pub fn spawn_merged(
     ))
 }
 
+/// No `/bin/sh` session shell runs off Linux, so no command is launched; the requester is
+/// handed the launch failure `run_watched` already reports.
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_merged(
+    _command: tokio::process::Command,
+    _env: &HashMap<String, String>,
+) -> std::io::Result<(tokio::process::Child, CommandPipe)> {
+    Err(std::io::Error::other("no session shell runs on this OS"))
+}
+
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1077,7 +1077,7 @@ impl WebRtcService {
                 .or_default()
                 .note(&reading);
             if owns {
-                by_owner.entry(display.clone()).or_default().note(&reading);
+                by_owner.entry(display).or_default().note(&reading);
             }
         }
         per_display.extend(by_owner);
@@ -1502,7 +1502,7 @@ impl WebRtcService {
     ) {
         let padding = bps > 0.0 && !peers.is_empty();
         let was = self.st.lock().padded.remove(display).unwrap_or_default();
-        if padding != !was.is_empty() {
+        if padding == was.is_empty() {
             if padding {
                 debug!(target: "webrtc", "Congestion control[{display}]: probing the path at {:.0} kbps of padding (a still screen under a cut target)", bps / 1000.0);
             } else {

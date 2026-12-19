@@ -52,6 +52,12 @@ pub struct StreamInfo {
     pub encoder_reason: String,
     pub codec: &'static str,
     pub fullcolor: bool,
+    /// The native capture's width and height before output scaling, zero where it is unknown.
+    pub source_width: i32,
+    pub source_height: i32,
+    /// The encoded output's width and height in video pixels, zero before they are known.
+    pub width: i32,
+    pub height: i32,
     pub bit_depth: u32,
     pub full_range: bool,
     pub stripes: usize,
@@ -366,6 +372,22 @@ pub fn stream(
         info.bit_depth = 8;
         info.full_range = full_range;
         info.stripes = stripes;
+    });
+}
+
+/// The video frames' encoded width and height in pixels.
+pub fn output_dimensions(width: i32, height: i32) {
+    record(|info| {
+        info.width = width;
+        info.height = height;
+    });
+}
+
+/// The native capture's width and height before output scaling.
+pub fn source_dimensions(width: i32, height: i32) {
+    record(|info| {
+        info.source_width = width;
+        info.source_height = height;
     });
 }
 

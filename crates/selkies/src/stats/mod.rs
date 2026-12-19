@@ -44,6 +44,7 @@
 #[cfg(feature = "frame-log")]
 pub mod frame_log;
 pub mod gpu_probe;
+#[cfg(target_os = "linux")]
 mod gpu_probe_helpers;
 pub mod metrics;
 pub mod resources;
@@ -83,15 +84,24 @@ pub const PEAK_WINDOW_S: f64 = 10.0;
 
 /// The monotonic clock in nanoseconds, the one pixelflux stamps its frames with
 /// (`CLOCK_MONOTONIC`), so a frame's capture time and the moment it reaches the wire are
-/// on one axis.
+/// on one axis. Off Linux this delegates to pixelflux's standard-library clock directly:
+/// capture and delivery thereby share one epoch rather than carrying the startup offset of
+/// two independent clocks.
 pub fn now_ns() -> i64 {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `t` is a valid, writable timespec and CLOCK_MONOTONIC is always available.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
-    t.tv_sec * 1_000_000_000 + t.tv_nsec
+    #[cfg(target_os = "linux")]
+    {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid, writable timespec and CLOCK_MONOTONIC is always available.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+        t.tv_sec * 1_000_000_000 + t.tv_nsec
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        pixelflux::clock::now_ns()
+    }
 }
 
 /// Round to `digits` decimals the way the figures are published.
@@ -177,10 +187,14 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     map.insert("bit_depth".into(), json!(info.bit_depth));
     map.insert("full_range".into(), json!(info.full_range));
     map.insert("capped".into(), json!(info.capped));
+    map.insert("width".into(), json!(info.width));
+    map.insert("height".into(), json!(info.height));
+    map.insert("source_width".into(), json!(info.source_width));
+    map.insert("source_height".into(), json!(info.source_height));
     map.insert("striped".into(), json!(info.stripes > 1));
     map.insert("gpu".into(), json!(info.gpu));
     map.insert("driver".into(), json!(info.driver));
-    let encode_node = if info.hardware {
+    let encode_node = if info.hardware && info.encode_node >= 0 {
         format!("/dev/dri/renderD{}", 128 + info.encode_node)
     } else {
         String::new()
@@ -853,6 +867,9 @@ mod tests {
 
     #[test]
     fn a_window_keeps_its_extremes_and_times_the_way_to_the_wire() {
+        // The portable process clock starts at its first reading; establish its epoch before
+        // the window below names capture times a few milliseconds in its past.
+        let _ = now_ns();
         let watch = StreamWatch::silent("primary");
         let capture = Counting::new();
         watch.attach(capture.clone());

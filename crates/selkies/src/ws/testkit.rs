@@ -287,6 +287,8 @@ pub struct FakeDisplay {
     pub refresh: Mutex<Option<f64>>,
     /// The size the last mode-set gave the outputs.
     pub shown: Mutex<Option<(i32, i32)>>,
+    /// Realize a lone output at its whole root, including when the request is smaller.
+    pub whole_single_output: Mutex<bool>,
     /// Holds the next layout request, once it is taken, until notified: a pass in flight.
     pub hold_layout: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
@@ -321,6 +323,14 @@ impl Display for FakeDisplay {
             && let Some((rw, rh)) = root
         {
             crate::display::geometry::reconcile_realized_layout(layouts, rw, rh);
+        }
+        if *self.whole_single_output.lock()
+            && layouts.len() == 1
+            && let Some((rw, rh)) = root
+            && let Some(output) = layouts.values_mut().next()
+        {
+            output.w = rw;
+            output.h = rh;
         }
         true
     }

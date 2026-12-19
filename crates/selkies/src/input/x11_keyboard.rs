@@ -696,7 +696,7 @@ impl<L: XLink> XTestKeyboard<L> {
             .iter()
             .copied()
             .filter(|m| {
-                !down.contains(m) && !(*m == self.shift_kc && down.contains(&self.shift_r_kc))
+                !(down.contains(m) || (*m == self.shift_kc && down.contains(&self.shift_r_kc)))
             })
             .collect();
         for m in &synth {
@@ -989,6 +989,7 @@ pub(crate) mod testing {
             self.recorded.lock().unwrap().typed.clone()
         }
 
+        #[cfg(target_os = "linux")]
         pub fn presses(&self) -> Vec<(u8, bool)> {
             self.recorded
                 .lock()
@@ -999,6 +1000,7 @@ pub(crate) mod testing {
                 .collect()
         }
 
+        #[cfg(target_os = "linux")]
         pub fn clear(&self) {
             let mut r = self.recorded.lock().unwrap();
             r.keys.clear();

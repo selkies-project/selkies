@@ -36,7 +36,65 @@ use std::time::{Duration, Instant};
 use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use rayon::prelude::*;
-use smithay::utils::{Physical, Rectangle};
+
+#[cfg(target_os = "linux")]
+use smithay::utils::{Physical, Rectangle as SmithayRectangle};
+
+/// One rectangle in frame pixels. On Linux this is smithay's physical-pixel `Rectangle`,
+/// the type the capture damage already is; elsewhere smithay and its native Wayland
+/// libraries do not build, so the slice of it this module uses is held locally below
+/// (its sink is cross-platform).
+#[cfg(target_os = "linux")]
+pub type Rectangle = SmithayRectangle<i32, Physical>;
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rectangle {
+    pub loc: Point,
+    pub size: Size,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub w: i32,
+    pub h: i32,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl From<(i32, i32)> for Point {
+    fn from((x, y): (i32, i32)) -> Self {
+        Self { x, y }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl From<(i32, i32)> for Size {
+    fn from((w, h): (i32, i32)) -> Self {
+        Self { w, h }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Rectangle {
+    fn new(loc: Point, size: Size) -> Self {
+        Self { loc, size }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.loc.x < other.loc.x + other.size.w
+            && other.loc.x < self.loc.x + self.size.w
+            && self.loc.y < other.loc.y + other.size.h
+            && other.loc.y < self.loc.y + self.size.h
+    }
+}
 
 /// Side of the square blocks damage, clears, and tiles are counted in, in pixels.
 const BLOCK: i32 = 16;
@@ -95,9 +153,9 @@ pub struct StillPixels<'a> {
 struct Job {
     stamp: u32,
     /// The tiles to encode, in frame pixels.
-    tiles: Vec<Rectangle<i32, Physical>>,
+    tiles: Vec<Rectangle>,
     /// The refresh's bounding rectangle and its pixels, `stride` bytes a row.
-    rect: Rectangle<i32, Physical>,
+    rect: Rectangle,
     pixels: Vec<u8>,
     stride: usize,
     rgba: bool,
@@ -105,7 +163,7 @@ struct Job {
 }
 
 /// A refresh's tiles: where each lies in the frame, and its PNG.
-type Encoded = Vec<(Rectangle<i32, Physical>, Vec<u8>)>;
+type Encoded = Vec<(Rectangle, Vec<u8>)>;
 
 /// What a refresh came to: its tiles, or none where damage canceled it or it was too large.
 struct Done {
@@ -116,7 +174,7 @@ struct Done {
 /// A refresh in flight: the frame it was read from, its tiles, and the flag that cancels it.
 struct InFlight {
     stamp: u32,
-    tiles: Vec<Rectangle<i32, Physical>>,
+    tiles: Vec<Rectangle>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -165,7 +223,7 @@ impl StillRefresh {
         &mut self,
         width: i32,
         height: i32,
-        changed: Option<&[Rectangle<i32, Physical>]>,
+        changed: Option<&[Rectangle]>,
         pixels: Option<StillPixels<'_>>,
         restart: bool,
         now: Instant,
@@ -248,7 +306,7 @@ impl StillRefresh {
     }
 
     /// The indices of the blocks `rect` reaches.
-    fn blocks(&self, rect: Rectangle<i32, Physical>) -> impl Iterator<Item = usize> + use<> {
+    fn blocks(&self, rect: Rectangle) -> impl Iterator<Item = usize> + use<> {
         let x0 = rect.loc.x.max(0) / BLOCK;
         let y0 = rect.loc.y.max(0) / BLOCK;
         let x1 = in_blocks((rect.loc.x + rect.size.w).min(self.width));
@@ -279,7 +337,7 @@ impl StillRefresh {
     }
 
     /// The rectangle of `blocks` blocks from `(x, y)` along a row of blocks, within the frame.
-    fn clip(&self, x: i32, y: i32, blocks: i32) -> Rectangle<i32, Physical> {
+    fn clip(&self, x: i32, y: i32, blocks: i32) -> Rectangle {
         let w = (blocks * BLOCK).min(self.width - x);
         let h = BLOCK.min(self.height - y);
         Rectangle::new((x, y).into(), (w, h).into())
@@ -397,7 +455,7 @@ impl StillRefresh {
     }
 
     /// The bounding rectangle of the dirty blocks, within the frame.
-    fn dirty_bounds(&self) -> Option<Rectangle<i32, Physical>> {
+    fn dirty_bounds(&self) -> Option<Rectangle> {
         let cols = self.cols.max(1);
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
         for (i, _) in self.dirty.iter().enumerate().filter(|(_, d)| **d) {
@@ -557,7 +615,7 @@ mod tests {
         })
     }
 
-    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle {
         Rectangle::new((x, y).into(), (w, h).into())
     }
 

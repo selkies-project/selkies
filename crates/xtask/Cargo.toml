@@ -4,7 +4,7 @@
 
 [package]
 name = "xtask"
-description = "The repository's own tooling, run as `cargo xtask`: the generated pages, fragments, and images, the license gate, and the wheel."
+description = "The repository's own tooling, run as `cargo xtask`: generated pages, fragments, and images, the license gate, and platform-specific packaging."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -42,6 +42,8 @@ use crate::encoders::codec::{
 use crate::fixtures::{Canvas, changed_blocks, paint_video};
 use crate::pipeline::X11Pipeline;
 use crate::webcam::decode::{Decoder, JpegDecoder, VideoDecoder};
+#[cfg(target_os = "linux")]
+use smithay::utils::{Physical, Rectangle};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Component;
@@ -58,7 +60,7 @@ fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
 /// against the working directory; one through `..` is refused.
 fn create_output(path: &str) -> std::io::Result<std::fs::File> {
     let path = std::path::absolute(path)?;
-    if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "names a parent directory",
@@ -817,7 +819,7 @@ fn still_blocks_beside_motion_are_refined() {
         seed ^= seed << 5;
         px.copy_from_slice(&[seed as u8, (seed >> 8) as u8, (seed >> 16) as u8, 255]);
     }
-    let changed = [smithay::utils::Rectangle::new(
+    let changed = [Rectangle::new(
         (area.0 as i32, area.1 as i32).into(),
         (area.2 as i32, area.3 as i32).into(),
     )];
