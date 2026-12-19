@@ -296,6 +296,8 @@ struct FakeCompositor {
     set_error: Mutex<Option<String>>,
     /// The app compositor's selection, served by mime.
     app: Mutex<HashMap<String, Vec<u8>>>,
+    /// Mimes the app compositor's selection lists and serves nothing for.
+    app_refused: Mutex<Vec<String>>,
     app_reads: Mutex<Vec<String>>,
     dc_error: Mutex<Option<String>>,
     /// What `clipboard_write_app` offered, per call.
@@ -355,6 +357,12 @@ impl FakeCompositor {
         self.clone()
     }
 
+    /// The app selection also lists `mimes`, and its owner serves nothing for them.
+    fn refusing_app(self: &Arc<Self>, mimes: &[&str]) -> Arc<Self> {
+        *self.app_refused.lock() = mimes.iter().map(|m| m.to_string()).collect();
+        self.clone()
+    }
+
     /// Start the fetches the chord triggers.
     fn chord(self: &Arc<Self>) {
         for (delay, mime) in self.fetches.lock().clone() {
@@ -398,6 +406,7 @@ impl CompositorClipboard for FakeCompositor {
             return Err(e);
         }
         let mut types: Vec<String> = self.app.lock().keys().cloned().collect();
+        types.extend(self.app_refused.lock().iter().cloned());
         types.sort();
         Ok(types)
     }
@@ -1178,6 +1187,15 @@ async fn a_missing_xclip_warns_once() {
 
 /// The X11 monitor's read, its conversions answered by a table of what the owner offers.
 fn x11_table_read(offer: &[(&str, &[u8])], use_binary: bool) -> Option<Payload> {
+    x11_table_read_refusing(&[], offer, use_binary)
+}
+
+/// `x11_table_read` from an owner that refuses to convert the `refused` targets it offers.
+fn x11_table_read_refusing(
+    refused: &[&str],
+    offer: &[(&str, &[u8])],
+    use_binary: bool,
+) -> Option<Payload> {
     let names = [
         "TARGETS",
         "UTF8_STRING",
@@ -1228,7 +1246,7 @@ fn x11_table_read(offer: &[(&str, &[u8])], use_binary: bool) -> Option<Payload> 
         let name = names[(atom - 100) as usize];
         offer
             .iter()
-            .find(|(n, _)| *n == name)
+            .find(|(n, _)| *n == name && !refused.contains(n))
             .map(|(_, d)| Reply::Bytes(d.to_vec()))
     };
     read_selection(&atoms, &mut convert, use_binary)
@@ -1273,6 +1291,34 @@ fn x11_reads_a_password_managers_copy_as_a_secret() {
         !p.secret && p.text_lossy() == "hello",
         "an ordinary copy reads as before"
     );
+}
+
+/// A GTK 4 program's hint is offered, and reads as nothing on every backend.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hint_that_reads_as_nothing_marks_a_secret() {
+    for hint in HINTS {
+        let x11: &[(&str, &[u8])] = &[("UTF8_STRING", HIDDEN_TEXT.as_bytes()), (hint, b"")];
+        for refused in [&[][..], &[hint]] {
+            let p = x11_table_read_refusing(refused, x11, true).unwrap();
+            assert!(
+                is_secret(&p, HIDDEN_TEXT),
+                "x11 {hint}, refused {refused:?}"
+            );
+        }
+        let wayland: &[(&str, &[u8])] = &[("text/plain", HIDDEN_TEXT.as_bytes()), (hint, b"")];
+        let p = native_payload(&text_entries(wayland), true).unwrap();
+        assert!(is_secret(&p, HIDDEN_TEXT), "compositor {hint}");
+        let comp = FakeCompositor::new().with_app(wayland);
+        let h = nested_handler(controller(), comp, true);
+        let p = h.app_clipboard_read(true).await.unwrap();
+        assert!(is_secret(&p, HIDDEN_TEXT), "data-control {hint}");
+        let comp = FakeCompositor::new()
+            .with_app(&wayland[..1])
+            .refusing_app(&[hint]);
+        let h = nested_handler(controller(), comp, true);
+        let p = h.app_clipboard_read(true).await.unwrap();
+        assert!(is_secret(&p, HIDDEN_TEXT), "data-control {hint}, refused");
+    }
 }
 
 #[test]

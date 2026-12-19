@@ -26,13 +26,13 @@
 //!
 //! The readable targets are one set in one precedence order on every rung, since a target
 //! offered on one path must be readable on all of them: a password manager's hint first
-//! (`SECRET_HINTS`, a copy marked `secret` reads as its text alone), then the markup
-//! (`text/html`), the pictures (`image/png` first), a file manager's `text/uri-list` resolved
-//! to the picture it names, and the plain text. A copy whose markup carries text is text, and
-//! its picture is left out; one whose markup is only an `img` tag is the picture
-//! ([`flavors::markup_has_text`]). Markup travels with the plain text beneath it as one
-//! envelope under [`flavors::FLAVORS_MIME`], so a paste into a rich editor takes the markup
-//! and one into a plain field the text the source wrote.
+//! (`SECRET_HINTS`, a copy marked `secret`, or offering the hint with no value, reads as its
+//! text alone), then the markup (`text/html`), the pictures (`image/png` first), a file
+//! manager's `text/uri-list` resolved to the picture it names, and the plain text. A copy
+//! whose markup carries text is text, and its picture is left out; one whose markup is only
+//! an `img` tag is the picture ([`flavors::markup_has_text`]). Markup travels with the plain
+//! text beneath it as one envelope under [`flavors::FLAVORS_MIME`], so a paste into a rich
+//! editor takes the markup and one into a plain field the text the source wrote.
 //!
 //! Writes offer every flavor a copy carried. A client's picture in another format is offered
 //! as PNG as well, first, since that is what most applications paste ([`png::png_beside`]);
@@ -96,8 +96,8 @@ pub use paste::PasteKeys;
 pub use x11::X11Monitor;
 
 /// The target a password manager offers beside a secret it copies, valued `secret`
-/// (KeePassXC, KDE), in KDE's spelling and the prefixed ones a toolkit that validates mime
-/// types can see.
+/// (KeePassXC, KDE) or served as nothing (a GTK 4 program, `secret_hint`), in KDE's spelling
+/// and the prefixed ones a toolkit that validates mime types can see.
 pub const SECRET_HINTS: [&str; 3] = [
     "x-kde-passwordManagerHint",
     "text/x-kde-passwordManagerHint",
@@ -138,7 +138,8 @@ pub const PASTE_CHORDS: [(u32, [u32; 2]); 3] = [
 /// Backoff after a failed XFixes monitor build, so pollers do not hammer a dead display.
 const X11_MONITOR_RETRY: Duration = Duration::from_secs(10);
 
-/// Whether a hint target's value marks its copy secret.
+/// Whether a hint target's value marks its copy secret: `secret`, or nothing, since GTK 4 offers
+/// a hint its program sets but serves no value for it.
 pub fn secret_hint(value: &[u8]) -> bool {
     let trimmed: &[u8] = {
         let is_pad = |b: &u8| matches!(*b, 0 | b' ' | b'\t' | b'\r' | b'\n');
@@ -149,7 +150,7 @@ pub fn secret_hint(value: &[u8]) -> bool {
             .map_or(start, |i| i + 1);
         &value[start..end]
     };
-    trimmed == b"secret"
+    trimmed.is_empty() || trimmed == b"secret"
 }
 
 /// Text with LF line ends and no trailing line end: the form two clipboards holding the same
@@ -631,7 +632,7 @@ impl Clipboard {
             if let Some(hint) = SECRET_HINTS.iter().find(|h| has(h))
                 && comp
                     .clipboard_read_app(display, hint)?
-                    .is_some_and(|v| secret_hint(&v))
+                    .is_none_or(|v| secret_hint(&v))
             {
                 let Some(source) = APP_TEXT_MIMES.iter().find(|m| has(m)) else {
                     return Ok(Some(Payload::concealed("")));
