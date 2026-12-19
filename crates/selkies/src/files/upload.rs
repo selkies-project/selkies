@@ -59,7 +59,7 @@ use nix::sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat};
 #[cfg(target_os = "linux")]
 use nix::unistd::{UnlinkatFlags, unlinkat};
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, OwnedFd, RawFd};
 #[cfg(not(target_os = "linux"))]
 type RawFd = ();
 
@@ -139,7 +139,7 @@ pub fn finalize_upload(dir: &DirFd, staging: &str, dest: &str) -> std::io::Resul
 /// Remove `leaf` under `dir_fd`, ignoring a file that is already gone or cannot go.
 #[cfg(target_os = "linux")]
 fn remove_quietly(dir_fd: &DirFd, leaf: &str) {
-    let _ = unlinkat(Some(dir_fd.as_raw_fd()), leaf, UnlinkatFlags::NoRemoveDir);
+    let _ = unlinkat(dir_fd.as_fd(), leaf, UnlinkatFlags::NoRemoveDir);
 }
 
 /// Remove `leaf` from its pinned Windows parent handle.
@@ -198,6 +198,34 @@ fn staged_size(dir: &DirFd, part: &str) -> Option<u64> {
     std::fs::metadata(dir.join(part))
         .ok()
         .map(|metadata| metadata.len())
+}
+
+/// What a request that is dropped before it settles (its connection closed mid-body) leaves to
+/// clean: its staging file and, for a chunked slice, the entry it holds busy. Dropped, it removes
+/// the staging file, and a chunked entry only while that entry is still busy on this file; the
+/// paths that settle leave nothing for it (a staging file finalized under its new name, an entry
+/// released, discarded or done), so it does nothing after them.
+struct Unsettled<'a> {
+    state: &'a FilesState,
+    dir_fd: &'a DirFd,
+    leaf: &'a str,
+    chunked: Option<&'a Path>,
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if let Some(dest) = self.chunked {
+            let mut table = self.state.chunked.lock();
+            if !table
+                .get(dest)
+                .is_some_and(|s| s.busy && s.part == self.leaf)
+            {
+                return;
+            }
+            table.remove(dest);
+        }
+        remove_quietly(self.dir_fd, self.leaf);
+    }
 }
 
 /// Refuse the transfer, recording the attempt and why it was refused.
@@ -415,6 +443,12 @@ pub async fn upload_into(
 
     let Some(upload_id) = upload_id else {
         let staging = staging_leaf_name();
+        let _unsettled = Unsettled {
+            state,
+            dir_fd: &parent_fd,
+            leaf: &staging,
+            chunked: None,
+        };
         let written = match stream_upload_body(
             state, &auth, socket, small, declared, body, &staging, &parent_fd, false,
         )
@@ -549,6 +583,12 @@ pub async fn upload_into(
         }
     };
 
+    let _unsettled = Unsettled {
+        state,
+        dir_fd: &parent_fd,
+        leaf: &part_leaf,
+        chunked: Some(&dest),
+    };
     let written = match stream_upload_body(
         state,
         &auth,
@@ -690,13 +730,8 @@ fn open_staged_file(dir: &Arc<DirFd>, leaf: &str, append: bool) -> std::io::Resu
     } else {
         OFlag::O_EXCL
     };
-    let raw = openat(
-        Some(dir.as_raw_fd()),
-        leaf,
-        flags,
-        Mode::from_bits_truncate(0o644),
-    )?;
-    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) }))
+    let fd = openat(dir.as_fd(), leaf, flags, Mode::from_bits_truncate(0o644))?;
+    Ok(std::fs::File::from(fd))
 }
 
 /// Create or append the staging file through the pinned Windows parent handle.

@@ -22,6 +22,7 @@
 //! parameters (`LiteTimings`) so a test can scale them.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,9 @@ pub struct LiteAgent {
     tie_breaker: u64,
     locals: Vec<LocalEntry>,
     remotes: Vec<Candidate>,
+    /// Slots in `remotes` of forgotten peer-reflexive candidates, each reused by the next
+    /// source learned.
+    free: Vec<usize>,
     pairs: Vec<Pair>,
     selected: Option<usize>,
     state: IceState,
@@ -109,6 +113,7 @@ impl LiteAgent {
             tie_breaker: u64::from_ne_bytes(crate::crypto::random()),
             locals: Vec::new(),
             remotes: Vec::new(),
+            free: Vec::new(),
             pairs: Vec::new(),
             selected: None,
             state: IceState::New,
@@ -160,6 +165,44 @@ impl LiteAgent {
         ))
     }
 
+    /// Forget the peer-reflexive candidate learned from `peer`, unless the selected pair rides
+    /// it; a signaled candidate stays, its count bounded where it is taken.
+    ///
+    /// The driver calls this for a source it stops holding as authenticated, which bounds what
+    /// checks from many source addresses leave here. The candidate's slot, and its pairs with
+    /// their nomination cleared, are kept for the next source learned, so turning sources
+    /// over neither allocates nor moves the indices the pairs and the selection hold. A later
+    /// check from `peer` learns it again.
+    pub fn forget_peer(&mut self, peer: SocketAddr) {
+        let Some(gone) = self
+            .remotes
+            .iter()
+            .position(|c| c.kind == CandidateType::Prflx && c.addr() == Some(peer))
+        else {
+            return;
+        };
+        if self.selected.is_some_and(|i| self.pairs[i].remote == gone) {
+            return;
+        }
+        self.remotes[gone].host.clear();
+        for pair in self.pairs.iter_mut().filter(|p| p.remote == gone) {
+            pair.nominated = false;
+        }
+        self.free.push(gone);
+    }
+
+    /// How many remote candidates and pairs the agent holds.
+    #[cfg(test)]
+    pub(crate) fn peer_state(&self) -> usize {
+        self.remotes.len() + self.pairs.len()
+    }
+
+    /// The peer's address on the selected pair.
+    pub fn selected_peer(&self) -> Option<SocketAddr> {
+        self.selected
+            .and_then(|i| self.remotes[self.pairs[i].remote].addr())
+    }
+
     /// A datagram from the peer arrived: it is alive.
     pub fn note_received(&mut self, now: Instant) {
         self.last_received = Some(now);
@@ -196,27 +239,7 @@ impl LiteAgent {
         }
         let remote_index = match self.remotes.iter().position(|c| c.addr() == Some(peer)) {
             Some(i) => i,
-            None => {
-                let local = &self.locals[local_index];
-                let candidate = Candidate {
-                    foundation: stun::random_string(10),
-                    component: local.candidate.component,
-                    transport: local.protocol,
-                    priority: stun::priority(message).unwrap_or_else(|| {
-                        candidate_priority(local.candidate.component, CandidateType::Prflx, 65535)
-                    }),
-                    host: peer.ip().to_string(),
-                    port: peer.port(),
-                    kind: CandidateType::Prflx,
-                    related_address: None,
-                    related_port: None,
-                    tcptype: (local.protocol == Protocol::Tcp).then_some(TcpType::Active),
-                    generation: None,
-                };
-                info!(target: "ice", "{} Discovered peer reflexive candidate {candidate}", self.name);
-                self.remotes.push(candidate);
-                self.remotes.len() - 1
-            }
+            None => self.learn(local_index, peer, message),
         };
         let pair_index = match self
             .pairs
@@ -237,6 +260,43 @@ impl LiteAgent {
             self.pairs[pair_index].nominated = true;
             self.select(now, pair_index);
         }
+    }
+
+    /// Learn `peer` as a peer-reflexive candidate checking on local point `local_index`, in a
+    /// forgotten candidate's slot where there is one, and return its index.
+    fn learn(&mut self, local_index: usize, peer: SocketAddr, message: &Message) -> usize {
+        let index = match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.remotes.push(Candidate {
+                    foundation: stun::random_string(10),
+                    component: 0,
+                    transport: Protocol::Udp,
+                    priority: 0,
+                    host: String::new(),
+                    port: 0,
+                    kind: CandidateType::Prflx,
+                    related_address: None,
+                    related_port: None,
+                    tcptype: None,
+                    generation: None,
+                });
+                self.remotes.len() - 1
+            }
+        };
+        let local = &self.locals[local_index];
+        let candidate = &mut self.remotes[index];
+        candidate.component = local.candidate.component;
+        candidate.transport = local.protocol;
+        candidate.priority = stun::priority(message).unwrap_or_else(|| {
+            candidate_priority(local.candidate.component, CandidateType::Prflx, 65535)
+        });
+        candidate.host.clear();
+        let _ = write!(candidate.host, "{}", peer.ip());
+        candidate.port = peer.port();
+        candidate.tcptype = (local.protocol == Protocol::Tcp).then_some(TcpType::Active);
+        info!(target: "ice", "{} Discovered peer reflexive candidate {candidate}", self.name);
+        index
     }
 
     fn select(&mut self, now: Instant, pair_index: usize) {
@@ -269,10 +329,7 @@ impl LiteAgent {
         if pending.transaction_id != message.transaction_id.0 {
             return;
         }
-        let selected_peer = self
-            .selected
-            .and_then(|i| self.remotes[self.pairs[i].remote].addr());
-        if selected_peer != Some(peer) {
+        if self.selected_peer() != Some(peer) {
             debug!(target: "ice.agent", "{} consent answer from {peer} is not the pair's", self.name);
             return;
         }
@@ -402,10 +459,7 @@ impl LiteAgent {
     /// An ICE-TCP stream from `peer` closed; when the selected pair rode it the connection
     /// ends with it instead of waiting for consent to expire.
     pub fn peer_stream_lost(&mut self, _now: Instant, peer: SocketAddr) {
-        let selected_peer = self
-            .selected
-            .and_then(|i| self.remotes[self.pairs[i].remote].addr());
-        if selected_peer == Some(peer) {
+        if self.selected_peer() == Some(peer) {
             info!(target: "ice", "{} Stream to {peer} lost, connection over", self.name);
             self.fail();
         }

@@ -53,7 +53,9 @@ use nix::unistd::AccessFlags;
 #[cfg(target_os = "linux")]
 use std::ffi::{CString, OsStr};
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use super::confine::{FileRoot, Pinned, mtime_pair};
 use super::transfer::{FileServe, audited_file_response};

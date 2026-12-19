@@ -1383,11 +1383,13 @@ let framerateAsked: number | null = null;
 /**
  * The rate this page's decoder keeps up with (lib/decode-pace.ts), null where
  * it keeps up with any: the video worker's where it decodes, else `pagePace`,
- * the page's own full-frame decoder's. The server runs the display's capture
- * no faster (`DECODE_PACE`) while this page's socket lasts, and the rate the
- * page chose stays what it asks for. A settled pace is kept in `localStorage`
- * per origin, codec, resolution, 4:4:4, and 10-bit so the next session starts
- * there instead of repeating the initial backlog and drop cycle.
+ * the page's own full-frame decoder's. The server streams the display no
+ * faster (`DECODE_PACE`) while this page's socket lasts, the display itself
+ * keeping the rate the page chose, so the applications on it never slow to
+ * the page's decoder; that rate stays what the page asks for. A settled pace
+ * is kept in `localStorage` per origin, codec, resolution, 4:4:4, and 10-bit
+ * so the next session starts there instead of repeating the initial backlog
+ * and drop cycle.
  */
 let decodePace: number | null = null;
 /** Active stream whose decode pace `decodePace`, `pagePace`, and the worker track. */

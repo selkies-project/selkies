@@ -160,6 +160,9 @@ pub(crate) struct DisplayTick<H> {
     pacer_dropped: bool,
     /// Whether a peer's queue ran this tick early (`queues_crossed`).
     early: bool,
+    /// Whether a peer's path delay stands raised by another flow's queue
+    /// (`Window::path_raised`).
+    raised: bool,
     rooms: Vec<f64>,
     paces: Vec<f64>,
     peers: Vec<H>,
@@ -177,6 +180,7 @@ impl<H> Default for DisplayTick<H> {
             padding_bps: 0.0,
             pacer_dropped: false,
             early: false,
+            raised: false,
             rooms: Vec::new(),
             paces: Vec::new(),
             peers: Vec::new(),
@@ -213,6 +217,7 @@ impl<H: Clone> DisplayTick<H> {
         self.padding_bps = self.padding_bps.max(r.window.padding_bps as f64);
         self.pacer_dropped |= r.tick.video_dropped > 0;
         self.early |= r.ran_early;
+        self.raised |= r.window.path_raised;
         self.worst_loss = self.worst_loss.max(r.window.loss_fraction);
         if let Some(standing) = r.standing {
             self.queue_ms = Some(self.queue_ms.unwrap_or(0.0).max(standing));
@@ -879,10 +884,13 @@ impl WebRtcService {
     /// display's target and a CRF display's peak are steered and padded alike, the CRF one under
     /// its own ceiling (`peak_ceiling`). Each peer's own loss and queue set its sender's FlexFEC
     /// repairs (`Peer::tick`). The tick runs once a second, and at once, at most once between two,
-    /// when a peer's feedback shows a queue of `EARLY_QUEUE_S` on a path its steer is not already
+    /// when a peer's feedback shows a queue of `EARLY_QUEUE_S` (`TWCC_QUEUE_MS` while its steer
+    /// lifts past a wall it learned, `CongestionSteer::lifting`) on a path its steer is not already
     /// draining: a link that narrowed fills its queue within a fraction of a second. That tick reads
     /// the path's rate from what it delivered while the queue stood, and the queue as it stands
-    /// past the feedback's lag (`early_queue_s`).
+    /// past the feedback's lag (`early_queue_s`). While a peer's path delay stands raised by
+    /// another flow's queue, and after it until the stream carries again what it did before, the
+    /// steer holds no wall (`CongestionSteer::share_path`).
     ///
     /// The ceiling is the user-selected bitrate in CBR and, in CRF, the rate the display's
     /// largest frame asks for (`ws::steer::peak_ceiling_kbps`) within the configured range's high end
@@ -946,15 +954,25 @@ impl WebRtcService {
             let Some(delivered) = delivered.filter(|d| *d > 0.0) else {
                 continue;
             };
-            if queue_s < EARLY_QUEUE_S {
-                continue;
-            }
-            let holding = self
+            let (holding, lifting) = self
                 .st
                 .lock()
                 .congestion
                 .get(&display)
-                .is_some_and(|steer| steer.holding(now));
+                .map_or((false, false), |steer| {
+                    (steer.holding(now), steer.lifting())
+                });
+            let early_s = if lifting {
+                TWCC_QUEUE_MS / 1000.0
+            } else {
+                EARLY_QUEUE_S
+            };
+            if queue_s < early_s {
+                continue;
+            }
+            if queue_s < EARLY_QUEUE_S {
+                debug!(target: "webrtc", "Congestion control: an early tick for a lift's queue of {:.0} ms", queue_s * 1000.0);
+            }
             if !holding {
                 crossed.insert(peer_id, (queue_s, delivered));
             }
@@ -1118,6 +1136,7 @@ impl WebRtcService {
             let (target, restored, queued, hold) = {
                 let mut st = self.st.lock();
                 let steer = st.congestion.entry(did.clone()).or_default();
+                steer.share_path(bucket.raised, goodput / 1000.0, now);
                 let target = steer
                     .target(SteerTick {
                         current,
@@ -1133,11 +1152,12 @@ impl WebRtcService {
                         probed,
                         pacer_dropped: bucket.pacer_dropped,
                         pace_bps: least_pace,
+                        standing_s: bucket.queue_ms.map(|q| q.max(0.0) / 1000.0),
                     })
                     .round();
-                // A peak the padding alone fills climbs `PROBE_STEP` a second, as a cut
-                // target's probe does: the start's doubling is for a stream that has content to
-                // show for it, and padding that outruns the path queues the audio beside it.
+                // A peak the padding alone fills climbs `PROBE_STEP` a second at most: the
+                // start's doubling is for a stream that has content to show for it, and padding
+                // that outruns the path queues the audio beside it.
                 let target = if capped && probed {
                     target.min(
                         (current * CongestionSteer::PROBE_STEP.powf(CONGESTION_TICK.as_secs_f64()))
@@ -1396,7 +1416,8 @@ impl WebRtcService {
     }
 
     /// The padding a display's `PathProbe` asks for after a tick that set `target` under `ceiling`
-    /// (kbps), the stream itself having sent `content_bps` over a queue of `queue_s`.
+    /// (kbps), the stream itself having sent `content_bps` over a queue of `queue_s`; none while
+    /// its steer holds the padding back (`probe_held`).
     fn probe_rate(
         &self,
         display: &str,
@@ -1407,14 +1428,20 @@ impl WebRtcService {
         now: f64,
     ) -> f64 {
         let mut st = self.st.lock();
-        let held = st
-            .congestion
-            .get(display)
-            .is_some_and(|s| now < s.hold_until);
-        st.path_probes
-            .entry(display.to_string())
-            .or_default()
-            .rate_bps(target, ceiling, content_bps, Some(queue_s), held, now)
+        let (held, holding) = st.congestion.get(display).map_or((false, false), |s| {
+            (probe_held(s, target, now), now < s.hold_until)
+        });
+        let probe = st.path_probes.entry(display.to_string()).or_default();
+        if held
+            && !holding
+            && !probe.quiet(now)
+            && queue_s <= 0.0
+            && target < ceiling
+            && content_bps.is_some_and(|c| c < target * 1_000.0 * CongestionSteer::APP_LIMITED)
+        {
+            debug!(target: "webrtc", "Congestion control[{display}]: no padding at {target:.0} kbps, the capacity's");
+        }
+        probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now)
     }
 
     /// Lower or restore a display's capture rate from what its bridge dropped for the budget this
@@ -1512,6 +1539,13 @@ impl WebRtcService {
     }
 }
 
+/// Whether `steer`, having set `target` (kbps), holds a still screen's padding back: while it
+/// holds its target, and while it holds the padding at a fresh capacity
+/// (`CongestionSteer::holds_padding`).
+fn probe_held(steer: &CongestionSteer, target: f64, now: f64) -> bool {
+    now < steer.hold_until || steer.holds_padding(target, now)
+}
+
 #[cfg(test)]
 mod shed_tests {
     use super::*;
@@ -1524,6 +1558,22 @@ mod shed_tests {
         assert!((early_queue_s(0.2, 1000.0, 1_000_000.0) - 0.2).abs() < 1e-9);
         assert!((early_queue_s(0.2, 1500.0, 1_000_000.0) - 0.3).abs() < 1e-9);
         assert_eq!(early_queue_s(0.2, 8000.0, 0.0), EARLY_QUEUE_MAX_S);
+    }
+
+    #[test]
+    fn a_still_screen_is_padded_toward_the_capacity_and_not_at_it() {
+        let mut steer = CongestionSteer::default();
+        steer.capacity_kbps = Some(4500.0);
+        assert!(!probe_held(&steer, 3500.0, 10.0), "under the capacity");
+        assert!(probe_held(&steer, 4100.0, 10.0), "within NEAR of it");
+        assert!(probe_held(&steer, 4500.0, 10.0), "at it");
+        assert!(
+            !probe_held(&CongestionSteer::default(), 4500.0, 10.0),
+            "no capacity read: the start's climb is padded"
+        );
+        let mut held = CongestionSteer::default();
+        held.hold_until = 11.0;
+        assert!(probe_held(&held, 3500.0, 10.0), "a hold");
     }
 
     const CEILING: f64 = 8000.0;

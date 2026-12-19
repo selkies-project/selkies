@@ -260,6 +260,48 @@ impl fmt::Display for Candidate {
 }
 
 impl Candidate {
+    /// Becomes `other`, copied into this candidate's own buffers.
+    ///
+    /// Replacing a candidate in place this way frees the buffers `other` was just built with
+    /// rather than this one's older ones, as dropping a candidate that is never taken does, so
+    /// turning candidates over leaves the heap as it was.
+    pub(crate) fn assign_in_place(&mut self, other: Candidate) {
+        let Candidate {
+            id,
+            network_type,
+            candidate_type,
+            component,
+            address,
+            port,
+            related_address,
+            tcp_type,
+            resolved_addr,
+            last_sent,
+            last_received,
+            last_authenticated,
+            foundation_override,
+            priority_override,
+            network,
+            url,
+        } = other;
+        self.id.clone_from(&id);
+        self.network_type = network_type;
+        self.candidate_type = candidate_type;
+        self.component = component;
+        self.address.clone_from(&address);
+        self.port = port;
+        self.related_address.clone_from(&related_address);
+        self.tcp_type = tcp_type;
+        self.resolved_addr = resolved_addr;
+        self.last_sent = last_sent;
+        self.last_received = last_received;
+        self.last_authenticated = last_authenticated;
+        self.foundation_override.clone_from(&foundation_override);
+        self.priority_override = priority_override;
+        self.network.clone_from(&network);
+        self.url.clone_from(&url);
+    }
+
     /// The candidate's foundation, computed from its type, base address and transport.
     ///
     /// A foundation groups equivalent candidates; it is deterministic bookkeeping rather than a

@@ -17,7 +17,6 @@ exec turnserver \
     --max-port="${TURN_MAX_PORT:-65535}" \
     --lt-cred-mech \
     --user="selkies:selkies" \
-    --allow-loopback-peers \
     --userdb="/tmp/turnserver-turndb" \
     --pidfile="/tmp/turnserver.pid" \
     --log-file="stdout" \

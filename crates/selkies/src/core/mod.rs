@@ -9,6 +9,8 @@
 //! program along `PATH`.
 
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::fmt;
 /// The byte-level path access the expansion below works in: the Unix FFI's, where the
 /// kernel hands paths as bytes.

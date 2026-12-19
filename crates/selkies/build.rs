@@ -78,6 +78,7 @@ fn main() {
         .map(|dir| dir.canonicalize().unwrap_or(dir).display().to_string())
         .unwrap_or_default();
     println!("cargo:rustc-env=SELKIES_WEB_EMBEDDED_FROM={embedded_from}");
+    #[cfg(not(target_os = "linux"))]
     generate_legacy_keymap(&manifest);
     build_vigemclient(&manifest);
 }
@@ -124,6 +125,7 @@ fn modified(path: &Path) -> Option<u64> {
 
 /// Generate the legacy-X-keysym table from the web client's Unicode mapping, so Windows can
 /// type every script the client resolves without an independently maintained table.
+#[cfg(not(target_os = "linux"))]
 fn generate_legacy_keymap(manifest: &Path) {
     let input = manifest
         .join("../..")

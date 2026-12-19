@@ -3913,7 +3913,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4510,7 +4510,7 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/selkies-project/smithay?rev=e84120286a741eb7b2715b4fddf104067419f248#e84120286a741eb7b2715b4fddf104067419f248"
+source = "git+https://github.com/selkies-project/smithay?rev=3848fda9d8513a4c35f3005b1159e9fe9aad1cdc#3848fda9d8513a4c35f3005b1159e9fe9aad1cdc"
 dependencies = [
  "appendlist",
  "bitflags 2.13.2",
@@ -5696,15 +5696,6 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets 0.52.6",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets 0.52.6",
 ]

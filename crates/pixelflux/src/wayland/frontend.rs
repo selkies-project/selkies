@@ -441,6 +441,22 @@ impl WlCapture {
             .map(|at| at + period.mul_f64(SOURCE_WAIT_PERIODS))
     }
 
+    /// Until when a stream thinner than its display (`CaptureSettings::thins_stream`) holds
+    /// its next frame (`FramePace::thinned_until`). None where it may render now.
+    ///
+    /// The display keeps its own period for everything its clients see (the windows, the
+    /// frame callbacks on their boundaries, the output's refresh), and only the frames it
+    /// renders and encodes are thinned, so an application drawing on frame callbacks keeps the
+    /// display's rate whatever the stream's: one whose clock is its frames (a game stepping
+    /// once a frame) would otherwise run as much slower.
+    pub fn stream_hold(&self, now: Instant) -> Option<Instant> {
+        if !self.settings.thins_stream() {
+            return None;
+        }
+        self.pace
+            .thinned_until(crate::frame_period(self.settings.target_fps), now)
+    }
+
     /// A frame was rendered: whatever was pending is on it.
     pub fn changes_rendered(&mut self) {
         self.change_pending = false;
@@ -462,8 +478,14 @@ impl WlCapture {
 
     /// When the event loop next has to wake for this capture: the end of a hold where a change
     /// is held, else what the pacing says (`FramePace::next_wake`). A hold never sleeps past the
-    /// next window boundary either, where the clients' frame callbacks go out.
+    /// next window boundary either, where the clients' frame callbacks go out. A stream thinner
+    /// than its display wakes for its next frame (`Self::stream_hold`) and for the boundaries
+    /// before it (`FramePace::thinned_wake`).
     pub fn next_wake(&self, period: std::time::Duration, now: Instant) -> Instant {
+        if self.stream_hold(now).is_some() {
+            let stream = crate::frame_period(self.settings.target_fps);
+            return self.pace.thinned_wake(period, stream, now);
+        }
         if self.change_pending
             && let Some(until) = self.source_wait(period, now)
         {

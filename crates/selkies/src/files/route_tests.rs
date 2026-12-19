@@ -1537,3 +1537,138 @@ async fn downloads_answer_as_the_file_response_on_the_resolved_path() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Files under `root` other than `keep`: the staging files a transfer left behind.
+fn leftovers(root: &std::path::Path, keep: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !keep.contains(&n.as_str()))
+        .collect();
+    names.sort();
+    names
+}
+
+/// A body that sends `head` and then never ends, as a client whose connection stalls mid-body.
+fn stalled_body(head: &'static [u8]) -> Body {
+    let first =
+        futures::stream::once(
+            async move { Ok::<_, std::io::Error>(bytes::Bytes::from_static(head)) },
+        );
+    Body::from_stream(futures::StreamExt::chain(first, futures::stream::pending()))
+}
+
+/// A request dropped mid-body (its connection closed) leaves neither its staging file nor, for
+/// a chunked slice, its path held busy: the next transfer to the same path starts at once.
+#[tokio::test]
+async fn an_upload_dropped_mid_body_leaves_nothing_behind() {
+    let root = scratch("selkies-upload-dropped");
+    let server = state(&root, Arc::new(Recorder::default()));
+    let wait = std::time::Duration::from_millis(300);
+
+    let first_slice = [
+        ("x-upload-path", "chunked.bin"),
+        ("x-upload-id", "t1"),
+        ("x-upload-offset", "0"),
+        ("x-upload-total", "64"),
+    ];
+    let dropped = tokio::time::timeout(
+        wait,
+        call(
+            &server,
+            Who::Controller,
+            Method::POST,
+            "/upload",
+            &first_slice,
+            stalled_body(b"half"),
+        ),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "the stalled slice is still reading when it is dropped"
+    );
+    assert_eq!(
+        leftovers(&root, &[]),
+        Vec::<String>::new(),
+        "no staging file is left"
+    );
+    let (status, _, body) = call(
+        &server,
+        Who::Controller,
+        Method::POST,
+        "/upload",
+        &[
+            ("x-upload-path", "chunked.bin"),
+            ("x-upload-id", "t2"),
+            ("x-upload-offset", "0"),
+            ("x-upload-total", "4"),
+            ("x-upload-final", "1"),
+        ],
+        Body::from("done"),
+    )
+    .await;
+    assert_eq!(
+        (status, json(&body)["complete"].as_bool()),
+        (StatusCode::OK, Some(true)),
+        "the path is not held busy by the dropped slice"
+    );
+
+    // A later slice of a transfer, dropped mid-body, discards the transfer and frees the path.
+    let (status, _, _) = call(
+        &server,
+        Who::Controller,
+        Method::POST,
+        "/upload",
+        &[
+            ("x-upload-path", "later.bin"),
+            ("x-upload-id", "t3"),
+            ("x-upload-offset", "0"),
+            ("x-upload-total", "64"),
+        ],
+        Body::from("head"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let later_slice = [
+        ("x-upload-path", "later.bin"),
+        ("x-upload-id", "t3"),
+        ("x-upload-offset", "4"),
+        ("x-upload-total", "64"),
+    ];
+    let dropped = tokio::time::timeout(
+        wait,
+        call(
+            &server,
+            Who::Controller,
+            Method::POST,
+            "/upload",
+            &later_slice,
+            stalled_body(b"more"),
+        ),
+    )
+    .await;
+    assert!(dropped.is_err());
+    assert_eq!(leftovers(&root, &["chunked.bin"]), Vec::<String>::new());
+    assert!(
+        server.chunked.lock().is_empty(),
+        "the transfer's entry is gone"
+    );
+
+    // A plain upload dropped mid-body leaves no staging file either.
+    let dropped = tokio::time::timeout(
+        wait,
+        call(
+            &server,
+            Who::Controller,
+            Method::POST,
+            "/upload",
+            &[("x-upload-path", "plain.bin")],
+            stalled_body(b"part"),
+        ),
+    )
+    .await;
+    assert!(dropped.is_err());
+    assert_eq!(leftovers(&root, &["chunked.bin"]), Vec::<String>::new());
+    std::fs::remove_dir_all(&root).unwrap();
+}

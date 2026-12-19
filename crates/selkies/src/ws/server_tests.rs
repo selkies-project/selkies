@@ -1038,6 +1038,10 @@ async fn the_decode_pace_holds_the_capture_and_never_outlives_its_page() {
     );
     owner.say("DECODE_PACE 41").await;
     assert!(capture.has("framerate 41"));
+    assert!(
+        !capture.has("display rate"),
+        "the display keeps its refresh, so its applications keep drawing at it"
+    );
     assert_eq!(
         rig.service.st.lock().displays[PRIMARY_DISPLAY].framerate,
         60.0,
@@ -1094,6 +1098,10 @@ async fn the_decode_pace_holds_the_capture_and_never_outlives_its_page() {
     assert!(
         capture.has("framerate 30"),
         "a lower chosen framerate is never raised by a higher remembered pace"
+    );
+    assert!(
+        capture.has("display rate 30"),
+        "a chosen framerate is the display's refresh as well"
     );
     assert_eq!(
         rig.service.st.lock().displays[PRIMARY_DISPLAY].capture_fps(),

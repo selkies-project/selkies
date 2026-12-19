@@ -53,6 +53,14 @@ use super::session::{
 };
 use crate::CaptureSettings;
 
+/// Widen a libvpx flag or capability constant to the platform C type it is passed as.
+fn vpx_cast<T: TryFrom<u32>>(value: u32) -> T
+where
+    T::Error: std::fmt::Debug,
+{
+    T::try_from(value).expect("libvpx constant fits the C type")
+}
+
 /// The rate target, in kbit/s, a pinned-quantizer session names and never reaches.
 const RATE_CEILING_KBPS: u32 = 100_000;
 
@@ -109,7 +117,7 @@ pub fn encodes_444() -> bool {
 /// need.
 pub fn encodes_ten_bit() -> bool {
     (unsafe { vpx_codec_get_caps(vpx_codec_vp9_cx()) })
-        & VPX_CODEC_CAP_HIGHBITDEPTH as vpx_codec_caps_t
+        & vpx_cast::<vpx_codec_caps_t>(VPX_CODEC_CAP_HIGHBITDEPTH)
         != 0
 }
 
@@ -298,7 +306,7 @@ impl VpxEncoder {
                 iface,
                 &me.cfg,
                 if ten_bit {
-                    VPX_CODEC_USE_HIGHBITDEPTH as vpx_codec_flags_t
+                    vpx_cast::<vpx_codec_flags_t>(VPX_CODEC_USE_HIGHBITDEPTH)
                 } else {
                     0
                 },
@@ -967,7 +975,11 @@ impl VpxEncoder {
         }
         let key = force_idr || !self.references.has_reference();
         let pts = self.references.next_pts();
-        let mut flags: c_long = if key { VPX_EFLAG_FORCE_KF as c_long } else { 0 };
+        let mut flags: c_long = if key {
+            vpx_cast::<c_long>(VPX_EFLAG_FORCE_KF)
+        } else {
+            0
+        };
         self.plan = self.references.plan(key);
         self.arm_active_map(!key && self.last_refresh.refreshes(self.plan.predict_from))?;
         self.active_map.clear();
@@ -997,7 +1009,7 @@ impl VpxEncoder {
                 }
             }
             _ => {
-                flags |= VP8_EFLAG_NO_UPD_ENTROPY as c_long;
+                flags |= vpx_cast::<c_long>(VP8_EFLAG_NO_UPD_ENTROPY);
                 if !key {
                     for (buffer, no_ref, no_upd, force) in [
                         (
@@ -1020,12 +1032,12 @@ impl VpxEncoder {
                         ),
                     ] {
                         if self.plan.predict_from != buffer {
-                            flags |= no_ref as c_long;
+                            flags |= vpx_cast::<c_long>(no_ref);
                         }
                         if self.plan.refresh.refreshes(buffer) {
-                            flags |= force as c_long;
+                            flags |= vpx_cast::<c_long>(force);
                         } else {
-                            flags |= no_upd as c_long;
+                            flags |= vpx_cast::<c_long>(no_upd);
                         }
                     }
                 }
@@ -1068,7 +1080,7 @@ impl VpxEncoder {
                 pts as i64,
                 1,
                 flags,
-                VPX_DL_REALTIME as c_ulong,
+                vpx_cast::<c_ulong>(VPX_DL_REALTIME),
             )
         };
         if res != VPX_CODEC_OK {

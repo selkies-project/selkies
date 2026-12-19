@@ -1,3 +1,8 @@
+---
+title: Windows drivers
+description: Optional virtual display, audio, pen, USB, and gamepad drivers and prerequisites for Selkies on Windows.
+---
+
 # Windows drivers
 
 The Windows server drives capture, input, and clipboard through Win32 APIs that need no driver.

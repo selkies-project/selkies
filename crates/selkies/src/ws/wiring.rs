@@ -95,6 +95,10 @@ impl CaptureHandle for DisplayCapture {
         text(DisplayCapture::update_framerate(self, fps))
     }
 
+    fn update_display_rate(&self, fps: f64) -> Result<(), String> {
+        text(DisplayCapture::update_display_rate(self, fps))
+    }
+
     fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), String> {
         text(DisplayCapture::update_tunables(self, settings))
     }

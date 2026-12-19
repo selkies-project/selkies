@@ -31,7 +31,7 @@ use serde_json::json;
 #[cfg(target_os = "linux")]
 use nix::sys::stat::{Mode, mkdirat};
 #[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 
 use super::confine::{BrowseError, DirFd, WalkError, browse_dir};
 use super::{FilesState, RequestAuth, body_bytes, json_error, query_param, strerror};
@@ -89,11 +89,7 @@ fn files_read_only(state: &FilesState) -> bool {
 /// `EEXIST`, not a check ahead of it a concurrent request could invalidate.
 #[cfg(target_os = "linux")]
 fn mkdir_in(parent: &DirFd, leaf: &str) -> std::io::Result<()> {
-    mkdirat(
-        Some(parent.as_raw_fd()),
-        leaf,
-        Mode::from_bits_truncate(0o777),
-    )?;
+    mkdirat(parent.as_fd(), leaf, Mode::from_bits_truncate(0o777))?;
     Ok(())
 }
 

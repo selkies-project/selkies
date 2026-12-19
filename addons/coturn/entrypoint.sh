@@ -30,12 +30,13 @@ if [ -z "${TURN_SHARED_SECRET}" ] || [ "${TURN_SHARED_SECRET}" = "changeme" ]; t
 fi
 
 export TURN_EXTERNAL_IP="${TURN_EXTERNAL_IP:-$(detect_external_ip)}"
+relay_ips="$(relay_ip_args "${TURN_EXTERNAL_IP}")"
 
 # NOTE that the listening IP must be bound to only the IPs you will be responding to if not using "0.0.0.0" or "::".
 # Binding to the wrong IP(s) can result in connectivity issues that are difficult to trace.
 # Typically $(hostname -i) will return the primary IP to listen on.
 
-# shellcheck disable=SC2086  # TURN_EXTRA_ARGS carries whole flags, split on purpose
+# shellcheck disable=SC2086  # relay_ips and TURN_EXTRA_ARGS carry whole flags, split on purpose
 turnserver \
     --verbose \
     --listening-ip="0.0.0.0" \
@@ -54,6 +55,6 @@ turnserver \
     --userdb="/tmp/turnserver-turndb" \
     --pidfile="/tmp/turnserver.pid" \
     --log-file="stdout" \
-    --allow-loopback-peers \
     --prometheus \
+    ${relay_ips} \
     ${TURN_EXTRA_ARGS} "$@"

@@ -148,6 +148,9 @@ COPY addons/base/ucf-fakeroot /usr/local/bin/ucf-fakeroot
 # version is taken (`fetch-verified`), for this image's layers and the images
 # built on it
 COPY addons/base/fetch-verified /usr/local/bin/fetch-verified
+# The embedded coTURN's relay address where its external IP is a local one,
+# shared with the coTURN container
+COPY addons/coturn/relay_ip_args.sh /usr/local/bin/relay_ip_args
 
 ARG DEBIAN_FRONTEND="noninteractive"
 # Configure rootless user environment for constrained conditions without escalated root privileges inside containers

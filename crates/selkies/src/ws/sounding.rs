@@ -222,7 +222,9 @@ impl DisplayLink {
     }
 
     /// The padding for the next tick, in bits per second. A probe starts as [`PathProbe`]
-    /// starts one, at the target `rate` (kbps); from there its rate climbs `PROBE_STEP` a
+    /// starts one, at the target `rate` (kbps), but for the first after a landing where it comes
+    /// after the shortest quiet, which it skips and waits out as one that met a queue
+    /// (`CongestionSteer::skip_probe`); from there its rate climbs `PROBE_STEP` a
     /// second on clean ticks (`START_STEP` on a path that has queued nothing yet) whose newest
     /// ack came back clear of a queue, whatever the stream sends under it, until the detector
     /// fires, a tick reads a queue, the steer holds, the target reaches the ceiling, or the rate
@@ -247,6 +249,17 @@ impl DisplayLink {
         let probe = self.link_probe.get_or_insert_with(PathProbe::default);
         let Some(running) = self.sounding.rate_kbps else {
             let bps = probe.rate_bps(rate, ceiling, content_bps, queue_s, held, now);
+            let shortest = probe.after_shortest_quiet();
+            if bps > 0.0
+                && self
+                    .link_steer
+                    .as_mut()
+                    .is_some_and(|s| s.skip_probe(shortest))
+            {
+                debug!(target: "ws", "Path sounding: the probe after a landing skipped at {rate:.0} kbps");
+                probe.ended(now);
+                return 0.0;
+            }
             if bps > 0.0 {
                 self.sounding.rate_kbps = Some(rate);
             }

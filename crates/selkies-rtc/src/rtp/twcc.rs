@@ -235,6 +235,9 @@ pub struct Window {
     pub queue_rising_ms: Option<f64>,
     /// How deep the queue is by the interval's end.
     pub queue_depth_ms: Option<f64>,
+    /// Whether the path's own delay stands raised `TWCC_QUEUE_MS` or more past where it stood
+    /// before a queue that outlasted the stream's cuts became it (`path_delay`): another flow's.
+    pub path_raised: bool,
     pub sent_bps: u64,
     /// Of `sent_bps`, the padding.
     pub padding_bps: u64,
@@ -284,6 +287,9 @@ pub struct TwccSender {
     received_at: f64,
     sent_at: f64,
     stand: Option<Stand>,
+    /// The path's own delay before a queue raised it by `TWCC_QUEUE_MS` or more, until it falls
+    /// back within that.
+    raised_from: Option<f64>,
     /// What feedback acked while a queue stood on the path, and over how long: bytes, s.
     queued_delivery: Option<(usize, f64)>,
     /// The queue the newest feedback's least-delayed packet found, in s.
@@ -313,6 +319,7 @@ impl TwccSender {
             received_at: 0.0,
             sent_at: 0.0,
             stand: None,
+            raised_from: None,
             queued_delivery: None,
             feedback_queue_s: 0.0,
         }
@@ -787,6 +794,7 @@ impl TwccSender {
             queue_ms,
             queue_rising_ms: rising_ms,
             queue_depth_ms: depth_ms,
+            path_raised: self.raised_from.is_some(),
             sent_bps,
             padding_bps,
         })
@@ -802,7 +810,9 @@ impl TwccSender {
     /// stream filled drains, so delay that held within `TWCC_PATH_BAND_MS` through them is
     /// the path's. Where nothing cuts the rate, delay that has stood with nothing lost for
     /// `TWCC_DELAY_FLOOR_S` gives way to the least of that time. An interval of too few
-    /// feedback packets to read a queue from (`measured` unset) can only lower it.
+    /// feedback packets to read a queue from (`measured` unset) can only lower it. A delay
+    /// raised so by `TWCC_QUEUE_MS` or more stands raised (`Window::path_raised`) until it falls
+    /// back within that of where it stood: another flow's queue, or a longer path.
     fn path_delay(
         &mut self,
         now: f64,
@@ -861,6 +871,23 @@ impl TwccSender {
                     .fold(f64::INFINITY, f64::min);
                 self.stand = None;
             }
+        }
+        let queue = TWCC_QUEUE_MS / 1000.0;
+        if let Some((_, before)) = self.delay_base
+            && base > before + queue
+        {
+            if self.raised_from.is_none() {
+                log::debug!(
+                    "TWCC: the path's own delay raised {:.0} -> {:.0} ms",
+                    before * 1000.0,
+                    base * 1000.0
+                );
+            }
+            self.raised_from.get_or_insert(before);
+        }
+        if self.raised_from.is_some_and(|from| base <= from + queue) {
+            log::debug!("TWCC: the path's own delay back at {:.0} ms", base * 1000.0);
+            self.raised_from = None;
         }
         self.delay_base = Some((now, base));
         base
@@ -1981,6 +2008,36 @@ mod tests {
             opened: *clock - 1.0,
         });
         tr.take_window(*clock).unwrap()
+    }
+
+    /// A queue the stream's cuts left standing, once it becomes the path's own delay, is
+    /// reported raised until the delay falls back within `TWCC_QUEUE_MS` of where it stood.
+    #[test]
+    fn a_path_delay_a_standing_queue_raised_is_reported_until_it_falls_back() {
+        let base = 40.0;
+        let mut clock = 1000.0;
+        let mut tr = TwccSender::new(clock);
+        for _ in 0..3 {
+            assert!(!tick(&mut tr, &mut clock, base, 8000.0, 8000.0, 0.0, 10).path_raised);
+        }
+        let mut raised = Vec::new();
+        for sent in [8000.0, 6500.0, 5300.0, 4300.0, 4300.0, 4900.0, 5600.0] {
+            let window = tick(&mut tr, &mut clock, base + 300.0, sent, sent, 0.0, 10);
+            raised.push(window.path_raised);
+        }
+        assert!(!raised[0] && *raised.last().unwrap(), "{raised:?}");
+        let near = tick(
+            &mut tr,
+            &mut clock,
+            base + 300.0 - TWCC_QUEUE_MS / 2.0,
+            5600.0,
+            5600.0,
+            0.0,
+            10,
+        );
+        assert!(near.path_raised);
+        let back = tick(&mut tr, &mut clock, base + 5.0, 5600.0, 5600.0, 0.0, 10);
+        assert!(!back.path_raised);
     }
 
     #[test]
