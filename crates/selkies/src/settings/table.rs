@@ -863,7 +863,21 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "ui_title",
         kind: Kind::Str,
         default: "Selkies",
-        help: "Title in the dashboard's header, and of the browser tab when set.",
+        help: "Title in the dashboard's header. When set, it also names the installed app and the browser tab, unless ui_app_name does.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "ui_app_name",
+        kind: Kind::Str,
+        default: "",
+        help: "Name of the installed app and of the browser tab from the page's first paint, in place of ui_title, which then titles only the dashboard's header. Unset or blank, ui_title names them where it is set, else the web root's manifest and page do.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3139,6 +3153,10 @@ impl Settings {
 
     pub fn ui_title(&self) -> &str {
         self.str_value("ui_title")
+    }
+
+    pub fn ui_app_name(&self) -> &str {
+        self.str_value("ui_app_name")
     }
 
     pub fn ui_icon(&self) -> &str {

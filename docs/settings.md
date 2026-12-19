@@ -226,7 +226,8 @@ What the shipped web interface shows; the feature behind a hidden control keeps 
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `--ui-title`<br>`SELKIES_UI_TITLE` | `Selkies`<br>str | Title in the dashboard's header, and of the browser tab when set. |
+| `--ui-title`<br>`SELKIES_UI_TITLE` | `Selkies`<br>str | Title in the dashboard's header. When set, it also names the installed app and the browser tab, unless ui_app_name does. |
+| `--ui-app-name`<br>`SELKIES_UI_APP_NAME` | (empty)<br>str | Name of the installed app and of the browser tab from the page's first paint, in place of ui_title, which then titles only the dashboard's header. Unset or blank, ui_title names them where it is set, else the web root's manifest and page do. |
 | `--ui-icon`<br>`SELKIES_UI_ICON` | (empty)<br>str | Absolute path to an image served as the dashboard's icon, favicon, and installed-app icon in place of Selkies' own. |
 | `--ui-unfocused-image`<br>`SELKIES_UI_UNFOCUSED_IMAGE` | `logo`<br>str | What covers the page while its window is unfocused, for users who turn on "Hide when unfocused" in the Screen settings: 'logo' for the Selkies logo on black, 'none' for plain black, or the absolute path to an image shown on black. An image that cannot be read leaves the logo. |
 | `--ui-show-logo`<br>`SELKIES_UI_SHOW_LOGO` | `true`<br>bool | Show the Selkies logo in the dashboard's header. |
