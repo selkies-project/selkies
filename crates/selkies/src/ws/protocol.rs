@@ -192,6 +192,7 @@ pub struct ClientSettings {
     pub video_paintover_crf: Option<i64>,
     pub video_paintover_burst_frames: Option<i64>,
     pub use_paint_over_quality: Option<bool>,
+    pub video_lossless_still: Option<bool>,
     pub scaling_dpi: Option<i64>,
     pub enable_binary_clipboard: Option<bool>,
     /// `primary` where the payload names none.
@@ -315,6 +316,7 @@ impl ClientSettings {
             video_paintover_crf: get_int("video_paintover_crf")?,
             video_paintover_burst_frames: get_int("video_paintover_burst_frames")?,
             use_paint_over_quality: get_bool("use_paint_over_quality"),
+            video_lossless_still: get_bool("video_lossless_still"),
             scaling_dpi: get_int("scaling_dpi")?,
             enable_binary_clipboard: get_bool("enable_binary_clipboard"),
             display_id: match get_str("displayId").filter(|d| !d.is_empty()) {
@@ -349,6 +351,7 @@ impl ClientSettings {
             "jpeg_quality" => self.jpeg_quality.map(Json::from),
             "paint_over_jpeg_quality" => self.paint_over_jpeg_quality.map(Json::from),
             "use_paint_over_quality" => self.use_paint_over_quality.map(Json::from),
+            "video_lossless_still" => self.video_lossless_still.map(Json::from),
             "video_paintover_crf" => self.video_paintover_crf.map(Json::from),
             "video_paintover_burst_frames" => self.video_paintover_burst_frames.map(Json::from),
             "video_bitrate" => self.video_bitrate.map(Json::from),
@@ -377,6 +380,7 @@ impl ClientSettings {
             "jpeg_quality" => self.jpeg_quality = None,
             "paint_over_jpeg_quality" => self.paint_over_jpeg_quality = None,
             "use_paint_over_quality" => self.use_paint_over_quality = None,
+            "video_lossless_still" => self.video_lossless_still = None,
             "video_paintover_crf" => self.video_paintover_crf = None,
             "video_paintover_burst_frames" => self.video_paintover_burst_frames = None,
             "video_bitrate" => self.video_bitrate = None,
@@ -410,6 +414,7 @@ impl ClientSettings {
                 "use_paint_over_quality" => {
                     out.use_paint_over_quality = self.use_paint_over_quality
                 }
+                "video_lossless_still" => out.video_lossless_still = self.video_lossless_still,
                 "video_paintover_crf" => out.video_paintover_crf = self.video_paintover_crf,
                 "video_paintover_burst_frames" => {
                     out.video_paintover_burst_frames = self.video_paintover_burst_frames

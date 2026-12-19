@@ -368,6 +368,9 @@ export const USE_PAINT_OVER_QUALITY_SPEC: SettingSpec = {
     conditional: (ctx) => (ctx.videoStreamingMode === undefined ? undefined
         : ctx.encoder === "jpeg" || !ctx.videoStreamingMode),
 };
+/** The still screen's exact pixels laid over a 4:2:0 stream (`video_lossless_still`). */
+export const VIDEO_LOSSLESS_STILL_SPEC: SettingSpec = boolSpec("video_lossless_still", false,
+    (value, _ctx, io) => io.postSetting({ video_lossless_still: value }));
 export const USE_CPU_SPEC: SettingSpec = boolSpec("use_cpu", false,
     (value, _ctx, io) => io.postSetting({ use_cpu: value }));
 export const CPU_ENCODE_THREADING_SPEC: SettingSpec = boolSpec("cpu_encode_threading", true,

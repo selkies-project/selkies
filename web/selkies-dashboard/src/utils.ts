@@ -43,7 +43,7 @@ export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName };
 const PER_DISPLAY_SETTINGS = [
   'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
   'video_streaming_mode', 'jpeg_quality', 'paint_over_jpeg_quality', 'use_cpu', 'cpu_encode_threading',
-  'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality',
+  'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
   'manual_resolution', 'manual_width', 'manual_height',
   'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
   'video_bitrate', 'force_aligned_resolution', 'scaling_dpi',
@@ -235,6 +235,7 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.videoPaintoverCRF = isSettingRenderable(s.video_paintover_crf);
   r.videoPaintoverBurstFrames = isSettingRenderable(s.video_paintover_burst_frames);
   r.usePaintOverQuality = isSettingRenderable(s.use_paint_over_quality);
+  r.videoLosslessStill = isSettingRenderable(s.video_lossless_still);
   r.videoStreamingMode = isSettingRenderable(s.video_streaming_mode);
   r.videoFullColor = isSettingRenderable(s.video_fullcolor);
   r.video10Bit = isSettingRenderable(s.video_10bit);

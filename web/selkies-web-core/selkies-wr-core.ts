@@ -756,7 +756,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const PER_DISPLAY_SETTINGS = [
 		'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
 		'video_streaming_mode', 'use_cpu', 'cpu_encode_threading',
-		'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality',
+		'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
 		'manual_resolution', 'manual_width', 'manual_height',
 		'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
 		'video_bitrate', 'force_aligned_resolution', 'scaling_dpi'
@@ -1477,12 +1477,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			'audio_bitrate', 'video_bitrate', 'enable_binary_clipboard',
 			'rate_control_mode', 'video_crf', 'use_cpu', 'cpu_encode_threading', 'force_aligned_resolution',
 			'video_fullcolor', 'video_10bit', 'video_streaming_mode', 'use_paint_over_quality',
-			'video_paintover_crf', 'video_paintover_burst_frames'
+			'video_lossless_still', 'video_paintover_crf', 'video_paintover_burst_frames'
 		];
 		const booleanSettingKeys = [
 			'manual_resolution', 'enable_binary_clipboard', 'use_cpu', 'cpu_encode_threading',
 			'video_fullcolor', 'video_10bit', 'video_streaming_mode', 'use_paint_over_quality',
-			'force_aligned_resolution'
+			'video_lossless_still', 'force_aligned_resolution'
 		];
 		const integerSettingKeys = [
 			'audio_bitrate', 'video_crf',
@@ -2470,6 +2470,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (settings.video_10bit !== undefined) passthrough.video_10bit = !!settings.video_10bit;
 		if (settings.video_streaming_mode !== undefined) passthrough.video_streaming_mode = !!settings.video_streaming_mode;
 		if (settings.use_paint_over_quality !== undefined) passthrough.use_paint_over_quality = !!settings.use_paint_over_quality;
+		if (settings.video_lossless_still !== undefined) passthrough.video_lossless_still = !!settings.video_lossless_still;
 		if (settings.video_paintover_crf !== undefined) passthrough.video_paintover_crf = Number.parseInt(String(settings.video_paintover_crf), 10);
 		if (settings.video_paintover_burst_frames !== undefined) passthrough.video_paintover_burst_frames = Number.parseInt(String(settings.video_paintover_burst_frames), 10);
 		if (settings.force_aligned_resolution !== undefined) passthrough.force_aligned_resolution = !!settings.force_aligned_resolution;

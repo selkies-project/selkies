@@ -612,7 +612,7 @@ const postedExplicitOnly = new Set();
 const PER_DISPLAY_SETTINGS = [
     'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
     'video_streaming_mode', 'jpeg_quality', 'paint_over_jpeg_quality', 'use_cpu', 'cpu_encode_threading',
-    'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality',
+    'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
     'manual_resolution', 'manual_width', 'manual_height',
     'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
     'video_bitrate', 'force_aligned_resolution', 'scaling_dpi'
@@ -4229,6 +4229,7 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
         ['video_paintover_crf', (): number | null => getIntParam('video_paintover_crf', 18)],
         ['video_paintover_burst_frames', (): number | null => getIntParam('video_paintover_burst_frames', 5)],
         ['use_paint_over_quality', (): boolean => getBoolParam('use_paint_over_quality', true)],
+        ['video_lossless_still', (): boolean => getBoolParam('video_lossless_still', false)],
         ['enable_binary_clipboard', (): boolean => getBoolParam('enable_binary_clipboard', false)],
         ['rate_control_mode', (): string => getStringParam('rate_control_mode', 'cbr')],
         ['video_bitrate', (): number | null => getIntParam('video_bitrate', 8000)],
@@ -6540,6 +6541,10 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
     if (!fromServer) postedExplicitOnly.add('use_paint_over_quality');
     settingsChanged = true;
   }
+  if (settings.video_lossless_still !== undefined) {
+    storeBool('video_lossless_still', !!settings.video_lossless_still);
+    settingsChanged = true;
+  }
   if (settings.scaling_dpi !== undefined) {
     scalingDPI = Number.parseInt(String(settings.scaling_dpi), 10);
     // Not stored: the localStorage pin is the dashboard's explicit slider pick;
@@ -8527,14 +8532,14 @@ class WorkerWebSocket {
         'video_crf', 'encoder', 'manual_resolution',
         'audio_bitrate', 'video_fullcolor', 'video_10bit', 'video_streaming_mode',
         'jpeg_quality', 'paint_over_jpeg_quality', 'use_cpu', 'cpu_encode_threading', 'video_paintover_crf',
-        'video_paintover_burst_frames', 'use_paint_over_quality',
+        'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
         'enable_binary_clipboard', 'rate_control_mode', 'video_bitrate',
         'force_aligned_resolution'
       ];
       const booleanSettingKeys = [
         'manual_resolution', 'video_fullcolor', 'video_10bit', 'video_streaming_mode',
-        'use_cpu', 'cpu_encode_threading', 'use_paint_over_quality', 'enable_binary_clipboard',
-        'force_aligned_resolution'
+        'use_cpu', 'cpu_encode_threading', 'use_paint_over_quality', 'video_lossless_still',
+        'enable_binary_clipboard', 'force_aligned_resolution'
       ];
       const integerSettingKeys = [
         'video_crf', 'audio_bitrate', 'jpeg_quality',

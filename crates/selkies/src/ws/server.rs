@@ -2882,6 +2882,7 @@ impl WsService {
             ten_bit: d.video_10bit,
             streaming: d.video_streaming_mode,
             use_paint_over_quality: d.use_paint_over_quality,
+            lossless_still: d.video_lossless_still,
             capture_cursor,
             cursor_size_cap_hint: cap,
             cpu_encode_threading: d.cpu_encode_threading,
@@ -5133,6 +5134,12 @@ fn store_stream_settings(
         d.use_paint_over_quality = v;
     }
     if let Some(v) = s
+        .video_lossless_still
+        .and_then(|v| bool_of("video_lossless_still", v))
+    {
+        d.video_lossless_still = v;
+    }
+    if let Some(v) = s
         .video_paintover_crf
         .and_then(|v| i64_of("video_paintover_crf", json!(v)))
     {
@@ -5229,6 +5236,9 @@ fn seed_session(
     }
     if s.use_paint_over_quality.is_some() {
         seeds.use_paint_over_quality = d.use_paint_over_quality;
+    }
+    if s.video_lossless_still.is_some() {
+        seeds.video_lossless_still = d.video_lossless_still;
     }
     if s.video_paintover_crf.is_some() {
         seeds.video_paintover_crf = d.video_paintover_crf;

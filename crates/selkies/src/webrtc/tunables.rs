@@ -286,7 +286,7 @@ pub(crate) fn shed_step(
 }
 
 /// The keys a page's `SETTINGS` may change.
-const SETTINGS_ALLOWED: [&str; 19] = [
+const SETTINGS_ALLOWED: [&str; 20] = [
     "rate_control_mode",
     "video_crf",
     "video_bitrate",
@@ -304,11 +304,12 @@ const SETTINGS_ALLOWED: [&str; 19] = [
     "video_10bit",
     "video_streaming_mode",
     "use_paint_over_quality",
+    "video_lossless_still",
     "video_paintover_crf",
     "video_paintover_burst_frames",
 ];
 /// The keys a pipeline applies live or by a restart.
-const VIDEO_SETTINGS: [&str; 13] = [
+const VIDEO_SETTINGS: [&str; 14] = [
     "rate_control_mode",
     "video_crf",
     "video_bitrate",
@@ -320,6 +321,7 @@ const VIDEO_SETTINGS: [&str; 13] = [
     "video_10bit",
     "video_streaming_mode",
     "use_paint_over_quality",
+    "video_lossless_still",
     "video_paintover_crf",
     "video_paintover_burst_frames",
 ];
@@ -350,6 +352,7 @@ fn store_on_entry(entry: &mut DisplayState, key: &str, value: &Json) {
         }
         "cpu_encode_threading" => entry.cpu_encode_threading = as_bool,
         "use_paint_over_quality" => entry.use_paint_over_quality = as_bool,
+        "video_lossless_still" => entry.video_lossless_still = as_bool,
         "video_paintover_crf" => entry.video_paintover_crf = as_f64 as i64,
         "video_paintover_burst_frames" => entry.video_paintover_burst_frames = as_f64 as i64,
         "rate_control_mode" => {
@@ -421,6 +424,10 @@ impl WebRtcService {
                     }
                     "video_10bit" => {
                         seeds.video_10bit = value.as_bool().unwrap_or(seeds.video_10bit);
+                    }
+                    "video_lossless_still" => {
+                        seeds.video_lossless_still =
+                            value.as_bool().unwrap_or(seeds.video_lossless_still);
                     }
                     _ => {}
                 }

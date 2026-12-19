@@ -828,6 +828,7 @@ fn config(display: &str) -> PipelineConfig {
         cpu_encode_threading: true,
         video_streaming_mode: true,
         use_paint_over_quality: true,
+        video_lossless_still: false,
         video_paintover_crf: 18,
         video_paintover_burst_frames: 5,
         scale: 1.0,

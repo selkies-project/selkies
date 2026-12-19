@@ -247,6 +247,7 @@ pub const STREAM_SETTINGS: &[&str] = &[
     "jpeg_quality",
     "paint_over_jpeg_quality",
     "use_paint_over_quality",
+    "video_lossless_still",
     "video_paintover_crf",
     "video_paintover_burst_frames",
     "video_bitrate",

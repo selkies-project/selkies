@@ -422,6 +422,7 @@ impl WebRtcService {
             video_streaming_mode: d.map_or(seeds.video_streaming_mode, |d| d.video_streaming_mode),
             use_paint_over_quality: d
                 .map_or(seeds.use_paint_over_quality, |d| d.use_paint_over_quality),
+            video_lossless_still: d.map_or(seeds.video_lossless_still, |d| d.video_lossless_still),
             video_paintover_crf: d.map_or(seeds.video_paintover_crf, |d| d.video_paintover_crf),
             video_paintover_burst_frames: d.map_or(seeds.video_paintover_burst_frames, |d| {
                 d.video_paintover_burst_frames

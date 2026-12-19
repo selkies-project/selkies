@@ -67,6 +67,7 @@ const en: Dictionary = {
             paintoverCrfLabel: "Paint-Overs CRF ({crf}):",
             paintoverBurstLabel: "Paint-Over Burst Frames ({frames}):",
             usePaintOverQualityLabel: "Use Paint-Overs",
+            losslessStillLabel: "Lossless Paint-Over",
             rateControlLabel: "Encoder Rate Control Mode",
         },
         audio: {
@@ -525,6 +526,7 @@ const es: Dictionary = {
             paintoverCrfLabel: "CRF de Mejora de Estáticos ({crf}):",
             paintoverBurstLabel: "Fotogramas de Ráfaga de Mejora de Estáticos ({frames}):",
             usePaintOverQualityLabel: "Usar Mejora de Estáticos",
+            losslessStillLabel: "Mejora de Estáticos sin Pérdida",
             rateControlLabel: "Modo de Control de Tasa del Codificador",
         },
         audio: {
@@ -983,6 +985,7 @@ const zh_cn: Dictionary = {
             paintoverCrfLabel: "静态区域优化 CRF ({crf}):",
             paintoverBurstLabel: "静态区域优化连发帧数 ({frames}):",
             usePaintOverQualityLabel: "使用静态区域优化",
+            losslessStillLabel: "无损静态区域优化",
             rateControlLabel: "编码器码率控制模式",
         },
         audio: {
@@ -1441,6 +1444,7 @@ const zh_tw: Dictionary = {
             paintoverCrfLabel: "覆蓋繪製 CRF ({crf}):",
             paintoverBurstLabel: "覆蓋繪製爆裂影格 ({frames}):",
             usePaintOverQualityLabel: "使用覆蓋繪製",
+            losslessStillLabel: "無損覆蓋繪製",
             rateControlLabel: "位元率控制模式",
         },
         audio: {
@@ -1899,6 +1903,7 @@ const hi: Dictionary = {
             paintoverCrfLabel: "स्थिर छवि सुधार CRF ({crf}):",
             paintoverBurstLabel: "स्थिर छवि सुधार बर्स्ट फ़्रेम ({frames}):",
             usePaintOverQualityLabel: "स्थिर छवि सुधार का उपयोग करें",
+            losslessStillLabel: "हानिरहित स्थिर छवि सुधार",
             rateControlLabel: "एन्कोडर दर नियंत्रण मोड",
         },
         audio: {
@@ -2357,6 +2362,7 @@ const pt: Dictionary = {
             paintoverCrfLabel: "CRF de Melhoria de Estáticos ({crf}):",
             paintoverBurstLabel: "Quadros de Rajada de Melhoria de Estáticos ({frames}):",
             usePaintOverQualityLabel: "Usar Melhoria de Estáticos",
+            losslessStillLabel: "Melhoria de Estáticos sem Perdas",
             rateControlLabel: "Modo de Controle de Taxa do Codificador",
         },
         audio: {
@@ -2815,6 +2821,7 @@ const fr: Dictionary = {
             paintoverCrfLabel: "CRF du raffinage statique ({crf}):",
             paintoverBurstLabel: "Images en rafale du raffinage statique ({frames}):",
             usePaintOverQualityLabel: "Utiliser le raffinage statique",
+            losslessStillLabel: "Raffinage statique sans perte",
             rateControlLabel: "Mode de contrôle du débit de l'encodeur",
         },
         audio: {
@@ -3273,6 +3280,7 @@ const ru: Dictionary = {
             paintoverCrfLabel: "CRF улучшения статики ({crf}):",
             paintoverBurstLabel: "Кадры серии улучшения статики ({frames}):",
             usePaintOverQualityLabel: "Использовать улучшение статики",
+            losslessStillLabel: "Улучшение статики без потерь",
             rateControlLabel: "Режим управления битрейтом кодировщика",
         },
         audio: {
@@ -3731,6 +3739,7 @@ const de: Dictionary = {
             paintoverCrfLabel: "CRF für Bildverbesserung ({crf}):",
             paintoverBurstLabel: "Burst-Frames der Bildverbesserung ({frames}):",
             usePaintOverQualityLabel: "Statische Bildverbesserung nutzen",
+            losslessStillLabel: "Verlustfreie statische Bildverbesserung",
             rateControlLabel: "Raten\u00ADsteuerungs\u00ADmodus des Encoders",
         },
         audio: {
@@ -4189,6 +4198,7 @@ const tr: Dictionary = {
             paintoverCrfLabel: "Statik İyileştirme CRF ({crf}):",
             paintoverBurstLabel: "Statik İyileştirme Seri Kare Sayısı ({frames}):",
             usePaintOverQualityLabel: "Statik İyileştirme Kullan",
+            losslessStillLabel: "Kayıpsız Statik İyileştirme",
             rateControlLabel: "Kodlayıcı Hız Kontrol Modu",
         },
         audio: {
@@ -4647,6 +4657,7 @@ const it: Dictionary = {
             paintoverCrfLabel: "CRF Miglioramento Statico ({crf}):",
             paintoverBurstLabel: "Fotogrammi Burst Miglioramento Statico ({frames}):",
             usePaintOverQualityLabel: "Usa Miglioramento Statico",
+            losslessStillLabel: "Miglioramento Statico senza Perdita",
             rateControlLabel: "Modalità Controllo Bitrate dell'Encoder",
         },
         audio: {
@@ -5105,6 +5116,7 @@ const nl: Dictionary = {
             paintoverCrfLabel: "Statische Verbetering CRF ({crf}):",
             paintoverBurstLabel: "Statische Verbetering Burst-frames ({frames}):",
             usePaintOverQualityLabel: "Gebruik Statische Verbetering",
+            losslessStillLabel: "Verliesvrije Statische Verbetering",
             rateControlLabel: "Encoder Rate Control-modus",
         },
         audio: {
@@ -5563,6 +5575,7 @@ const ar: Dictionary = {
             paintoverCrfLabel: "CRF تحسين الصورة الثابتة ({crf}):",
             paintoverBurstLabel: "إطارات دفعة تحسين الصورة الثابتة ({frames}):",
             usePaintOverQualityLabel: "استخدام تحسين الصورة الثابتة",
+            losslessStillLabel: "تحسين الصورة الثابتة دون فقدان",
             rateControlLabel: "وضع التحكم في معدل المُرمِّز",
         },
         audio: {
@@ -6021,6 +6034,7 @@ const ko: Dictionary = {
             paintoverCrfLabel: "정적 영역 개선 CRF ({crf}):",
             paintoverBurstLabel: "정적 영역 개선 버스트 프레임 ({frames}):",
             usePaintOverQualityLabel: "정적 영역 개선 사용",
+            losslessStillLabel: "무손실 정적 영역 개선",
             rateControlLabel: "인코더 레이트 컨트롤 모드",
         },
         audio: {
@@ -6479,6 +6493,7 @@ const ja: Dictionary = {
             paintoverCrfLabel: "静止領域補正 CRF ({crf}):",
             paintoverBurstLabel: "静止領域補正バーストフレーム ({frames}):",
             usePaintOverQualityLabel: "静止領域の補正を使用",
+            losslessStillLabel: "静止領域のロスレス補正",
             rateControlLabel: "エンコーダーレート制御モード",
         },
         audio: {
@@ -6937,6 +6952,7 @@ const vi: Dictionary = {
             paintoverCrfLabel: "CRF Cải thiện vùng tĩnh ({crf}):",
             paintoverBurstLabel: "Số khung hình liên tiếp Cải thiện vùng tĩnh ({frames}):",
             usePaintOverQualityLabel: "Sử dụng Cải thiện vùng tĩnh",
+            losslessStillLabel: "Cải thiện vùng tĩnh không mất dữ liệu",
             rateControlLabel: "Chế độ điều khiển tốc độ bộ mã hóa",
         },
         audio: {
@@ -7395,6 +7411,7 @@ const th: Dictionary = {
             paintoverCrfLabel: "CRF การปรับปรุงพื้นที่นิ่ง ({crf}):",
             paintoverBurstLabel: "เฟรมต่อเนื่องของการปรับปรุงพื้นที่นิ่ง ({frames}):",
             usePaintOverQualityLabel: "ใช้การปรับปรุงพื้นที่นิ่ง",
+            losslessStillLabel: "การปรับปรุงพื้นที่นิ่งแบบไม่สูญเสีย",
             rateControlLabel: "โหมดควบคุมอัตราบิตของตัวเข้ารหัส",
         },
         audio: {
@@ -7853,6 +7870,7 @@ const fil: Dictionary = {
             paintoverCrfLabel: "CRF sa Paglilinis ng Static ({crf}):",
             paintoverBurstLabel: "Burst Frames sa Paglilinis ng Static ({frames}):",
             usePaintOverQualityLabel: "Gamitin ang Paglilinis ng Static",
+            losslessStillLabel: "Lossless na Paglilinis ng Static",
             rateControlLabel: "Rate Control Mode ng Encoder",
         },
         audio: {
@@ -8311,6 +8329,7 @@ const da: Dictionary = {
             paintoverCrfLabel: "Statisk Forbedring CRF ({crf}):",
             paintoverBurstLabel: "Statisk Forbedring Burst-billeder ({frames}):",
             usePaintOverQualityLabel: "Brug Statisk Forbedring",
+            losslessStillLabel: "Tabsfri Statisk Forbedring",
             rateControlLabel: "Encoderens hastigheds\u00ADkontrol\u00ADtilstand",
         },
         audio: {

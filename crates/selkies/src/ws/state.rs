@@ -83,6 +83,7 @@ pub struct Seeds {
     pub cpu_encode_threading: bool,
     pub cpu_encode_threading_provided: bool,
     pub use_paint_over_quality: bool,
+    pub video_lossless_still: bool,
     pub video_paintover_crf: i64,
     pub video_paintover_burst_frames: i64,
     /// `cbr` or `crf`.
@@ -130,6 +131,7 @@ impl Seeds {
             cpu_encode_threading: initial_bool("cpu_encode_threading"),
             cpu_encode_threading_provided: provided,
             use_paint_over_quality: initial_bool("use_paint_over_quality"),
+            video_lossless_still: initial_bool("video_lossless_still"),
             video_paintover_crf: initial_i64("video_paintover_crf", 18),
             video_paintover_burst_frames: initial_i64("video_paintover_burst_frames", 5),
             rc_mode,
@@ -190,6 +192,7 @@ pub struct DisplayState {
     pub video_paintover_crf: i64,
     pub video_paintover_burst_frames: i64,
     pub use_paint_over_quality: bool,
+    pub video_lossless_still: bool,
     pub rate_control_mode: String,
     pub video_bitrate: f64,
     pub force_aligned_resolution: bool,
@@ -205,7 +208,7 @@ pub struct DisplayState {
 /// The fields whose change reaches a running capture, compared across one `SETTINGS`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoParams {
-    pub restart: (String, bool, bool, bool, bool, String),
+    pub restart: (String, bool, bool, bool, bool, String, bool),
     pub scale: f64,
     pub live: (f64, i64, bool, i64, i64, i64, i64, bool, f64),
 }
@@ -245,6 +248,7 @@ impl DisplayState {
             video_paintover_crf: seeds.video_paintover_crf,
             video_paintover_burst_frames: seeds.video_paintover_burst_frames,
             use_paint_over_quality: seeds.use_paint_over_quality,
+            video_lossless_still: seeds.video_lossless_still,
             rate_control_mode: seeds.rc_mode.clone(),
             video_bitrate: seeds.video_bitrate,
             force_aligned_resolution: settings().force_aligned_resolution().on,
@@ -294,6 +298,7 @@ impl DisplayState {
                 self.video_fullcolor,
                 self.video_10bit,
                 self.rate_control_mode.clone(),
+                self.video_lossless_still,
             ),
             scale: self.scale,
             live: (
@@ -332,6 +337,7 @@ pub fn display_settings(state: Option<&DisplayState>, seeds: &Seeds) -> Map<Stri
             "use_paint_over_quality".into(),
             json!(d.use_paint_over_quality),
         );
+        values.insert("video_lossless_still".into(), json!(d.video_lossless_still));
         values.insert("video_paintover_crf".into(), json!(d.video_paintover_crf));
         values.insert(
             "video_paintover_burst_frames".into(),

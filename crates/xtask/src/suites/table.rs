@@ -534,6 +534,8 @@ pub static SUITES: &[Suite] = &[
             "x11-wr-chromium-dpr2",
             "x11-ws-chromium-off",
             "wl-wr-chromium-off",
+            "x11-ws-chromium-toggled",
+            "x11-wr-chromium-toggled",
         ],
         name: None,
     },

@@ -116,6 +116,10 @@ export function PerformanceSettings() {
         <SwitchRow id="usePaintOverQualityToggle" label={t('sections.video.usePaintOverQualityLabel')}
           checked={s.usePaintOverQuality} onToggle={s.togglePaintOver} disabled={s.paintOverLocked} />
       )}
+      {s.show.losslessStill && (
+        <SwitchRow id="videoLosslessStillToggle" label={t('sections.video.losslessStillLabel')}
+          checked={s.videoLosslessStill} onToggle={s.toggleLosslessStill} disabled={s.losslessStillLocked} />
+      )}
       {s.show.paintoverCrf && (
         <Field htmlFor="videoPaintoverCRFSlider" label={tl('sections.video.paintoverCrfLabel', { crf: s.videoPaintoverCRF })}>
           <RangeSlider id="videoPaintoverCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoPaintoverCRFChoices.length - 1} step={1}

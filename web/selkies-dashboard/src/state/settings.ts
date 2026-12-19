@@ -43,7 +43,7 @@ import { BITRATE_STOPS, CRF_STOPS, FRAMERATE_STOPS, framerateStopIndex, stopInde
 import { FRAMERATE_DISPLAY, followsDisplay, framerateLabel, matchDisplay } from "../../../selkies-web-core/lib/display-refresh.ts";
 import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettingPinned, HIDPI_SPEC, RATE_CONTROL_SPEC,
     USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC, VIDEO_STREAMING_MODE_SPEC,
-    USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
+    USE_PAINT_OVER_QUALITY_SPEC, VIDEO_LOSSLESS_STILL_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
     tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
     RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
     KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
@@ -361,6 +361,7 @@ export function useStreamSettings() {
     });
     useEffect(() => { syncHidpi(); }, [serverSettings]);
     const [videoFullColor, setVideoFullColor] = useConditionalSetting(VIDEO_FULLCOLOR_SPEC, serverSettings, conditionalCtx, resolveBoolean);
+    const [videoLosslessStill, setVideoLosslessStill] = useConditionalSetting(VIDEO_LOSSLESS_STILL_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     // Full color is 4:4:4; where the decoder has no such profile the core
     // turns it off, so offering the switch would offer nothing.
     const [fullColorDecodable, setFullColorDecodable] = useState(true);
@@ -771,6 +772,10 @@ export function useStreamSettings() {
     const turboForced = cbrVideo && cbrForcesTurbo(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor, video10Bit);
     const locked = (key: string) => !serverSettings || !!serverSettings[key]?.locked;
     const fixed = (key: string) => !serverSettings || serverSettings[key]?.min === serverSettings[key]?.max;
+    // The exact pixels go beside a 4:2:0 stream alone, and once they cover a still screen no
+    // paint-over quality shows.
+    const losslessStillOffered = isVideoEncoder && !videoFullColor && renderable.videoLosslessStill;
+    const lossless = losslessStillOffered && videoLosslessStill;
 
     const show = {
         streamMode: renderable.enableDualMode || !!window.__SELKIES_DUAL_MODE__,
@@ -785,8 +790,9 @@ export function useStreamSettings() {
         turbo: isVideoEncoder && renderable.videoStreamingMode && !turboForced,
         jpegQuality: showJpegOptions && renderable.jpegQuality,
         paintOver: ((isVideoEncoder && !cbrVideo) || encoder === 'jpeg') && renderable.usePaintOverQuality,
-        paintoverCrf: isVideoEncoder && (usePaintOverQuality || cbrVideo) && renderable.videoPaintoverCRF,
-        paintoverBurst: isVideoEncoder && (usePaintOverQuality || cbrVideo) && renderable.videoPaintoverBurstFrames,
+        losslessStill: losslessStillOffered,
+        paintoverCrf: isVideoEncoder && (usePaintOverQuality || cbrVideo) && !lossless && renderable.videoPaintoverCRF,
+        paintoverBurst: isVideoEncoder && (usePaintOverQuality || cbrVideo) && !lossless && renderable.videoPaintoverBurstFrames,
         paintOverJpeg: showJpegOptions && usePaintOverQuality && renderable.paintOverJpegQuality,
         cpu: softwareChoiceAvailable(encoder, conditionalCtx.encoderBackends) && renderable.useCpu,
         cpuThreading: cpuEncodeThreadingApplies(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor, video10Bit) && renderable.cpuEncodeThreading,
@@ -834,6 +840,8 @@ export function useStreamSettings() {
         jpegQualityRange: { min: serverSettings?.jpeg_quality?.min || 1, max: serverSettings?.jpeg_quality?.max || 100 }, jpegQualityFixed: fixed('jpeg_quality'),
         usePaintOverQuality, togglePaintOver: () => writeConditional(USE_PAINT_OVER_QUALITY_SPEC, !usePaintOverQuality, setUsePaintOverQuality, { persist: true }),
         paintOverLocked: locked('use_paint_over_quality'),
+        videoLosslessStill, toggleLosslessStill: () => writeConditional(VIDEO_LOSSLESS_STILL_SPEC, !videoLosslessStill, setVideoLosslessStill, { persist: true }),
+        losslessStillLocked: locked('video_lossless_still'),
         videoPaintoverCRF, videoPaintoverCRFChoices, paintoverCrfIndex: stopIndex(videoPaintoverCRFChoices, videoPaintoverCRF) as number,
         setVideoPaintoverCRF: (value: number) => storeAndPost('video_paintover_crf', value, setVideoPaintoverCRF), paintoverCrfFixed: fixed('video_paintover_crf'),
         videoPaintoverBurstFrames, setVideoPaintoverBurstFrames: (value: number) => storeAndPost('video_paintover_burst_frames', value, setVideoPaintoverBurstFrames),
