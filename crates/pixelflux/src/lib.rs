@@ -9380,7 +9380,8 @@ impl Compositor {
     /// False when the id is taken, the geometry/scale is invalid, the rectangle overlaps a
     /// live output, or the GPU render target cannot be allocated. Capture reconfigures
     /// (`start_capture` on an existing output) resize without this validation, so a
-    /// multi-step relayout must stay overlap-free at every step by caller ordering.
+    /// multi-step relayout must stay overlap-free at every step by caller ordering. A side
+    /// past `MAX_CAPTURE_DIM`, the bound capture settings are held to, is an error.
     pub fn create_output(
         &self,
         id: u32,
@@ -9390,6 +9391,11 @@ impl Compositor {
         y: i32,
         scale: f64,
     ) -> Result<bool, Error> {
+        if width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+            return Err(Error::Settings(format!(
+                "output {width}x{height} is past {MAX_CAPTURE_DIM} pixels a side"
+            )));
+        }
         let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
         self.send(ThreadCommand::CreateOutput {
             id,

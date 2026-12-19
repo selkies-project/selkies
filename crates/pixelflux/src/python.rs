@@ -570,7 +570,8 @@ impl PyWaylandBackend {
     /// False when the id is taken, the geometry/scale is invalid, the rectangle overlaps a
     /// live output, or the GPU render target cannot be allocated. Capture reconfigures
     /// (`start_capture` on an existing output) resize without this validation, so a
-    /// multi-step relayout must stay overlap-free at every step by caller ordering.
+    /// multi-step relayout must stay overlap-free at every step by caller ordering. Raises
+    /// ValueError for a side past 16384 pixels.
     #[pyo3(signature = (id, width, height, x = 0, y = 0, scale = 1.0))]
     // The parameter list is the Python signature; grouping it would change the ABI.
     #[allow(clippy::too_many_arguments)]
