@@ -1,26 +1,71 @@
 name: Release published
 
-# The Release workflow assembles a draft, and GitHub decides the "Latest" badge
-# when a maintainer publishes it, from the publisher's checkbox rather than
-# from anything the draft carried. The run's `latest` decision rides in the
-# draft's notes as a marker; this applies it once the release is public, then
-# rebuilds the docs site, which lists the release and aliases `latest` to the
-# release holding the badge. The run's `pypi` decision rides beside it, and
-# publishes the Selkies wheel and sdist and both native wheel families through
-# trusted publishers registered on each PyPI project for this workflow file
-# and the `pypi` environment.
+# The Release workflow publishes the release and starts this on its tag, since
+# a release published with a run's token sends no `release` event; one a
+# maintainer publishes starts it too. The run's `latest` decision rides in the
+# release's notes as a marker; this applies it, whatever the release was
+# published with, then rebuilds the docs site, which lists the release and
+# aliases `latest` to the release holding the badge. The run's `pypi` decision
+# rides beside it, and publishes the Selkies wheel and sdist and both native
+# wheel families through trusted publishers registered on each PyPI project for
+# this workflow file and the `pypi` environment.
 
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The published release's tag
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
+  read:
+    name: Read the release
+    if: github.repository == 'selkies-project/selkies'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+      latest: ${{ steps.release.outputs.latest }}
+      pypi: ${{ steps.release.outputs.pypi }}
+    steps:
+      - name: Read its tag, kind, and the run's markers
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -eu
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft,isPrerelease,body > release.json
+          if [ "$(jq -r .isDraft release.json)" = true ]; then
+            echo "::error::${TAG} is a draft"
+            exit 1
+          fi
+          body="$(jq -r .body release.json)"
+          case "${body}" in
+            *'<!-- selkies-release: latest=true -->'*) latest=true ;;
+            *'<!-- selkies-release: latest=false -->'*) latest=false ;;
+            *) latest= ;;
+          esac
+          case "${body}" in
+            *'<!-- selkies-release: pypi=true -->'*) pypi=true ;;
+            *) pypi=false ;;
+          esac
+          {
+            echo "tag=${TAG}"
+            echo "prerelease=$(jq -r .isPrerelease release.json)"
+            echo "latest=${latest}"
+            echo "pypi=${pypi}"
+          } >> "${GITHUB_OUTPUT}"
+
   latest:
     name: Apply the release's latest designation
-    if: github.repository == 'selkies-project/selkies'
+    needs: read
     permissions:
       contents: write
       actions: write
@@ -28,20 +73,19 @@ jobs:
     steps:
       - name: Put the badge where the run decided
         # A pre-release holds no badge, whatever its notes say
-        if: ${{ !github.event.release.prerelease }}
+        if: needs.read.outputs.prerelease != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-          BODY: ${{ github.event.release.body }}
+          TAG: ${{ needs.read.outputs.tag }}
+          LATEST: ${{ needs.read.outputs.latest }}
         run: |
           set -e
-          case "${BODY}" in
-            *'<!-- selkies-release: latest=true -->'*) latest=true ;;
-            *'<!-- selkies-release: latest=false -->'*) latest=false ;;
-            *) echo "${TAG} keeps the badge GitHub gave it"; exit 0 ;;
-          esac
-          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --latest="${latest}"
-          echo "${TAG}: latest=${latest}"
+          if [ -z "${LATEST}" ]; then
+            echo "${TAG} keeps the badge GitHub gave it"
+            exit 0
+          fi
+          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --latest="${LATEST}"
+          echo "${TAG}: latest=${LATEST}"
       - name: Rebuild the docs site around the published release
         if: ${{ !cancelled() }}
         env:
@@ -50,14 +94,12 @@ jobs:
 
   pypi:
     name: Publish the wheel to PyPI
-    needs: pypi-pixelflux
-    if: >-
-      ${{ github.repository == 'selkies-project/selkies' &&
-          contains(github.event.release.body, '<!-- selkies-release: pypi=true -->') }}
+    needs: [read, pypi-pixelflux]
+    if: needs.read.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/selkies/${{ github.event.release.tag_name }}/
+      url: https://pypi.org/project/selkies/${{ needs.read.outputs.tag }}/
     permissions:
       contents: read
       id-token: write
@@ -65,21 +107,19 @@ jobs:
       - name: Take the wheels and the sdist off the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ needs.read.outputs.tag }}
         run: gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist --pattern "selkies-${TAG}-py3-none-*.whl" --pattern "selkies-${TAG}.tar.gz"
       - name: Publish them to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   pypi-pixelflux:
     name: Publish pixelflux wheels to PyPI
-    needs: pypi-pcmflux
-    if: >-
-      ${{ github.repository == 'selkies-project/selkies' &&
-          contains(github.event.release.body, '<!-- selkies-release: pypi=true -->') }}
+    needs: [read, pypi-pcmflux]
+    if: needs.read.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/pixelflux/${{ github.event.release.tag_name }}/
+      url: https://pypi.org/project/pixelflux/${{ needs.read.outputs.tag }}/
     permissions:
       contents: read
       id-token: write
@@ -87,20 +127,19 @@ jobs:
       - name: Take the pixelflux wheels off the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ needs.read.outputs.tag }}
         run: gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist --pattern "pixelflux-${TAG}-*.whl"
       - name: Publish pixelflux to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
   pypi-pcmflux:
     name: Publish pcmflux wheels to PyPI
-    if: >-
-      ${{ github.repository == 'selkies-project/selkies' &&
-          contains(github.event.release.body, '<!-- selkies-release: pypi=true -->') }}
+    needs: read
+    if: needs.read.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/pcmflux/${{ github.event.release.tag_name }}/
+      url: https://pypi.org/project/pcmflux/${{ needs.read.outputs.tag }}/
     permissions:
       contents: read
       id-token: write
@@ -108,7 +147,7 @@ jobs:
       - name: Take the pcmflux wheels off the release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ needs.read.outputs.tag }}
         run: gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist --pattern "pcmflux-${TAG}-*.whl"
       - name: Publish pcmflux to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
