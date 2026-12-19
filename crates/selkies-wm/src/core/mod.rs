@@ -2005,7 +2005,7 @@ impl Engine {
             link.sending = true;
         }
         let env = self.launcher.env();
-        let path = selkies_draw::style::desktop_socket_path(|name| {
+        let path = selkies_draw::style::desktop_socket(|name| {
             env.iter()
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
@@ -2021,7 +2021,8 @@ impl Engine {
                     .map(|((x, y), attached)| format!("{x},{y}:{}", u8::from(*attached)))
                     .collect();
                 let line = format!("bar-attached {}\n", words.join(" "));
-                let delivered = std::os::unix::net::UnixStream::connect(&path)
+                let delivered = path
+                    .and_then(std::os::unix::net::UnixStream::connect)
                     .and_then(|mut stream| stream.write_all(line.as_bytes()))
                     .is_ok();
                 let mut link = link.lock().unwrap_or_else(|p| p.into_inner());
