@@ -13,14 +13,21 @@
  * shows through wherever something did. A page asks for them with `_still,1`
  * on either transport.
  *
- * Each update is a `0x08` message: the kind (0 a tile, 1 a clear, 2 a reset),
- * the `u32` frame it is stamped with, the frame's `u16` width and height,
- * then a tile's `u16` x, y, width and height and its PNG, or a clear's
- * rectangles as as many such quadruples, big-endian. The stamp makes the order
- * the updates arrive in irrelevant: the page notes for each `BLOCK`-pixel
- * block the latest clear that reached it, and a tile drawn after a later
- * clear, or decoded across one, is cleared again where that clear reached. A
- * reset drops everything and starts the stamps over from its own.
+ * Each update is a `0x08` message: the kind (0 a tile that ends its refresh,
+ * 3 one that more of its refresh follow, 1 a clear, 2 a reset), the `u32`
+ * frame it is stamped with, the frame's `u16` width and height, then a tile's
+ * `u16` x, y, width and height and its PNG, or a clear's rectangles as as many
+ * such quadruples, big-endian. The stamp makes the order the updates arrive in
+ * irrelevant: the page notes for each `BLOCK`-pixel block the latest clear
+ * that reached it, and a tile drawn after a later clear, or decoded across
+ * one, is cleared again where that clear reached. A reset drops everything and
+ * starts the stamps over from its own.
+ *
+ * A refresh's tiles are drawn together, in one task once the tile that ends
+ * it and every one before it decoded, so a still screen's exact pixels
+ * replace the video at once rather than tile by tile down the screen as the
+ * server paces them onto the path. A tile of another refresh ends the one
+ * whose end never came.
  *
  * The canvas sits in the container of whichever sink shows the stream, at that
  * sink's box, `object-fit` and `image-rendering`, with the stream's size as its
@@ -108,6 +115,9 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
   let presented = false;
   /** The draws of the tiles that came before that frame. */
   let waiting: (() => void)[] = [];
+  /** The refresh whose tiles are decoding, and their draws, which its last tile runs together. */
+  let refresh = -1;
+  let decoding: Promise<(() => void) | null>[] = [];
 
   /** The first of the sinks that is shown, or null. */
   const shownSink = (): HTMLElement | null => sinks().find((el): el is HTMLElement =>
@@ -159,6 +169,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     clearedAt = new Uint32Array(cols * Math.ceil(height / BLOCK)).fill(stamp);
     held = new Uint8Array(clearedAt.length);
     heldCount = 0;
+    flush();
     place();
     awaitFrame();
   };
@@ -215,21 +226,36 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     return ctx;
   };
 
-  /** Draws a tile's PNG, `png` its bytes, once decoded, unless a resize came between. */
-  const draw = (x: number, y: number, w: number, h: number, stamp: number, png: Uint8Array<ArrayBuffer>): void => {
-    if (blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) return;
+  /** Runs the draws of the refresh decoding together, once every one of them decoded. */
+  const flush = (): void => {
+    void Promise.all(decoding.splice(0)).then((draws: ((() => void) | null)[]): void => {
+      for (const run of draws) run?.();
+    });
+  };
+
+  /**
+   * Decodes a tile's PNG, `png` its bytes, for its refresh's draws, which run
+   * once the tile that ends it, `more` false, decoded; a tile decoded across a
+   * resize is dropped.
+   */
+  const draw = (x: number, y: number, w: number, h: number, stamp: number, png: Uint8Array<ArrayBuffer>, more: boolean): void => {
     if (!presented) {
-      waiting.push((): void => draw(x, y, w, h, stamp, png));
+      waiting.push((): void => draw(x, y, w, h, stamp, png, more));
       return;
     }
-    const gen = generation;
-    decodeTile(png, bitmaps).then((image: ImageBitmap | HTMLImageElement): void => {
-      if (gen === generation) {
-        surface()?.drawImage(image, x, y);
-        settle(x, y, w, h, stamp);
-      }
-      if ('close' in image) image.close();
-    }).catch((): void => { /* an undecodable tile leaves the video showing */ });
+    if (stamp !== refresh) flush();
+    refresh = stamp;
+    if (!blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) {
+      const gen = generation;
+      decoding.push(decodeTile(png, bitmaps).then((image: ImageBitmap | HTMLImageElement): () => void => (): void => {
+        if (gen === generation) {
+          surface()?.drawImage(image, x, y);
+          settle(x, y, w, h, stamp);
+        }
+        if ('close' in image) image.close();
+      }, (): null => null));
+    }
+    if (!more) flush();
   };
 
   return {
@@ -245,9 +271,9 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
         return;
       }
       if (width !== frameWidth || height !== frameHeight) resize(width, height, 0);
-      if (kind === 0 && data.byteLength > HEADER + 8) {
+      if ((kind === 0 || kind === 3) && data.byteLength > HEADER + 8) {
         const [x, y, w, h] = [0, 2, 4, 6].map((o: number): number => v.getUint16(HEADER + o));
-        draw(x, y, w, h, stamp, new Uint8Array(data, HEADER + 8));
+        draw(x, y, w, h, stamp, new Uint8Array(data, HEADER + 8), kind === 3);
         return;
       }
       for (let o = HEADER; kind === 1 && o + 8 <= data.byteLength; o += 8) {

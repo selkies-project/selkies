@@ -13,7 +13,11 @@
  * `panels/toolbox.tsx`, shared with the edge layout, and which of them is
  * open is `useBarState` (`layouts/actions.ts`). The settings hang under the
  * bar; on a touch client the soft keys open at the bottom left, hidden until
- * their button is pressed and while the bar is slid up.
+ * their button is pressed and while the bar is slid up. A window too narrow
+ * for the bar's one row, a 320-pixel phone's once a touch client's buttons
+ * join it, wraps its groups of buttons onto a second row rather than letting
+ * the last ones run off the edge, the handle and the fold button keeping the
+ * end.
  *
  * What this layout adds is where the bar is: a fraction of the room the
  * window leaves it, dragged by the handle, and how it slides up and where the
@@ -40,14 +44,16 @@ export default function ToolbarLayout() {
     <>
       <div ref={barRef} className="toolbar fixed left-0 z-[2000] w-fit max-w-[100vw] rounded-lg border bg-background shadow-lg"
         style={barStyle(placement, bar.collapsed)}>
-        {/* Tighter on a phone, where the touch buttons join the bar: 320 pixels hold it, with smaller buttons
-            and the logo left to the menu's footer there. */}
-        <div className="flex items-center gap-0.5 px-1 py-2 max-sm:[--bar-button:1.4375rem] sm:gap-1.5 sm:px-2">
-          <BarLogo className="pr-1" />
-          <ToolboxMenu open={bar.menuOpen} onOpenChange={bar.onMenuOpenChange} />
-          <MainButtons bar={bar} />
-          <GamingButton />
-          <TouchButtons bar={bar} />
+        {/* Tighter on a phone, where the touch buttons join the bar: smaller buttons, and the logo left to the
+            menu's footer there. */}
+        <div className="flex items-center gap-1 px-1 py-2 max-sm:[--bar-button:1.5rem] sm:gap-1.5 sm:px-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1 sm:gap-1.5">
+            <BarLogo className="pr-1" />
+            <ToolboxMenu open={bar.menuOpen} onOpenChange={bar.onMenuOpenChange} />
+            <MainButtons bar={bar} />
+            <GamingButton />
+            <TouchButtons bar={bar} />
+          </div>
           <Button variant="secondary" size="icon-sm" className="size-(--bar-button) cursor-grab touch-none select-none active:cursor-grabbing" aria-label={t('topMenu.dragHandle')} title={t('topMenu.dragHandle')}
             onPointerDown={placement.begin}>
             <Hand className="size-4" />

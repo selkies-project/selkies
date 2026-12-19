@@ -7,8 +7,9 @@
 // Dashboard e2e: the dashboard in each of its layouts, the sidebar (default),
 // the toolbar (wish), and the edge button (edge), covering the settings loop,
 // the translucency knob, mode switching, and the admin UI gates in each; the
-// edge button's own fan, dock, and figures strip; and the layout toggle
-// stepping through all three.
+// edge button's own fan, dock, and figures strip; the layout toggle
+// stepping through all three; and the installed app's name apart from the
+// dashboard's text.
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2216,6 +2217,64 @@ async function edgeBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The installed app's name, with what the served page has to escape. */
+const APP_NAME = 'Desk <7> & "Co"';
+/** The dashboard's own text, apart from the app's name. */
+const DASH_TITLE = 'Desk Board';
+/** Records every name the tab shows from the document's start. */
+const TITLE_TAP = `
+  window.__titles = [];
+  new MutationObserver(() => {
+    const title = document.title;
+    if (title && window.__titles.at(-1) !== title) window.__titles.push(title);
+  }).observe(document, { subtree: true, childList: true, characterData: true });
+`;
+
+/**
+ * The installed app's name apart from the dashboard's text: `ui_app_name`
+ * set names the app, and unset or blank leaves it to `ui_title`. The served
+ * page names the tab, escaped, so the tab shows that name from its first
+ * paint and never "Selkies", and so does the manifest; the dashboard's header
+ * keeps `ui_title`, its link to the project labeled as one. Over WebRTC the
+ * manifest's fetch fails, which leaves the page's own name.
+ */
+async function appNameBlock(host: Host, mode: string, appName: string | undefined): Promise<Checks> {
+    const label = `${mode} ${appName === undefined ? 'unset' : appName ? 'set' : 'blank'}`;
+    const res = new Checks(`app-name ${label}`);
+    const env: Record<string, string> = { SELKIES_UI_TITLE: DASH_TITLE, ...(appName === undefined ? {} : { SELKIES_UI_APP_NAME: appName }) };
+    const url = await dashboardServer(host, `app-name-${label.replace(' ', '-')}`, 'default', mode, env);
+    const want = appName || DASH_TITLE;
+    try {
+        const escaped = want.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+        const shell = (await curl(url, '/'))[1];
+        res.check('the served page names the app', shell.includes(`<title>${escaped}</title>`), /<title>.*?<\/title>/s.exec(shell)?.[0] ?? shell.slice(0, 200));
+        const manifest: unknown = JSON.parse((await curl(url, '/manifest.json'))[1] || '{}');
+        const field = (k: string): unknown => (manifest !== null && typeof manifest === 'object' ? Reflect.get(manifest, k) : undefined);
+        res.check('the manifest names the installed app', field('name') === want && field('short_name') === want, [field('name'), field('short_name')]);
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, mode, { deviceScaleFactor: 1 });
+            await ctx.addInitScript({ content: TITLE_TAP });
+            if (mode === 'webrtc') await ctx.route('**/manifest.json', (route) => route.abort());
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            res.check('video streams', (await waitVideo(page, mode)) !== null);
+            await sleep(1000);
+            const titles = await ev<string[]>(page, 'window.__titles || []');
+            res.check('the tab shows the name from its first paint on, and nothing else', titles.length > 0 && titles.every((t) => t === want), titles);
+            const header = await ev<{ text?: string; label?: string | null }>(page,
+                "(() => { const a = document.querySelector('.sidebar-header a'); return { text: a?.querySelector('h2')?.textContent, label: a?.getAttribute('aria-label') }; })()");
+            res.check("the dashboard's header shows ui_title", header.text === DASH_TITLE, header);
+            res.check('its link is labeled as the project site', header.label === 'Selkies project on GitHub', header);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 /** The layout the page shows, told by its chrome. */
 async function shownLayout(page: Page): Promise<string | null> {
     if (await isEdge(page)) return 'edge';
@@ -2323,6 +2382,11 @@ const RUNS: Record<string, Run> = {
     'dpi-resolution': perLayout(dpiForResolutionBlock),
     'second-screen': async (h) => [...await perLayout(secondScreenBlock)(h), await secondScreenAutoBlock(h, 'default')],
     layout: async (h) => [await layoutBlock(h)],
+    'app-name': async (h) => {
+        const out: Checks[] = [];
+        for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));
+        return out;
+    },
 };
 
 for (const [which, run] of Object.entries(RUNS)) {

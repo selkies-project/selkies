@@ -66,6 +66,7 @@ jobs:
   latest:
     name: Apply the release's latest designation
     needs: read
+    if: github.repository == 'selkies-project/selkies'
     permissions:
       contents: write
       actions: write
@@ -95,7 +96,7 @@ jobs:
   pypi:
     name: Publish the wheel to PyPI
     needs: [read, pypi-pixelflux]
-    if: needs.read.outputs.pypi == 'true'
+    if: github.repository == 'selkies-project/selkies' && needs.read.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -115,7 +116,7 @@ jobs:
   pypi-pixelflux:
     name: Publish pixelflux wheels to PyPI
     needs: [read, pypi-pcmflux]
-    if: needs.read.outputs.pypi == 'true'
+    if: github.repository == 'selkies-project/selkies' && needs.read.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -135,7 +136,7 @@ jobs:
   pypi-pcmflux:
     name: Publish pcmflux wheels to PyPI
     needs: read
-    if: needs.read.outputs.pypi == 'true'
+    if: github.repository == 'selkies-project/selkies' && needs.read.outputs.pypi == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi

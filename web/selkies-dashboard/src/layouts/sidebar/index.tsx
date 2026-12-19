@@ -195,7 +195,7 @@ export default function SidebarLayout() {
       )}
       <aside className={`sidebar z-[2000] ${shown ? "is-open" : ""}`} aria-hidden={!shown}>
         <header className="sidebar-header">
-          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer">
+          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t("projectLinkLabel")}>
             {d.uiShowLogo && <SelkiesLogo width={30} height={30} />}
             <h2>{d.uiTitle}</h2>
           </a>

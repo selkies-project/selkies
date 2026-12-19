@@ -356,6 +356,7 @@ async fn still_updates_reach_the_pages_that_lay_them_over_their_video_ahead_of_t
         height: 720,
         rect: [0, 0, 16, 16],
         png: vec![1, 2, 3],
+        more: false,
     };
     let clear = StillUpdate::Clear {
         stamp: 3,

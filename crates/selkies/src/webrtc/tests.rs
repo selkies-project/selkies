@@ -1258,6 +1258,7 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
         height: 32,
         rect: [0, 0, 16, 16],
         png: vec![1],
+        more: false,
     };
     let clear = StillUpdate::Clear {
         stamp: 3,
