@@ -717,14 +717,22 @@ impl<L: XLink> XTestKeyboard<L> {
     /// Release a keysym, replaying its press-time keycode. Only an untracked press is
     /// re-resolved: the layout may have changed mid-keystroke, so a re-resolve of a tracked
     /// one could miss the key.
+    ///
+    /// An untracked release is looked up without binding (`current_keycode`), and one that no
+    /// keycode carries is a no-op, as it is on Wayland: no key can be down for it. Binding it
+    /// just to release it, as a keyboard reset does with every modifier the layout lacks
+    /// (`Meta_R` and `Hyper_R` on a US layout), would put that keysym on a text spare that a
+    /// character is later lent to, and Chromium on X11 keeps the keymap it read at startup
+    /// (it selects XKB map events, which suppress the core `MappingNotify`, and refreshes only
+    /// on the latter), so an app started between the two reads that character's key as the
+    /// modifier and drops it.
     pub fn release(&mut self, keysym: u32) -> Result<(), String> {
         let kc = match self.pressed_kc.remove(&keysym) {
             Some(kc) => kc,
-            None => {
-                let (kc, _, _) = self.resolve(keysym)?;
-                self.settle();
-                kc
-            }
+            None => match self.current_keycode(keysym) {
+                0 => return Ok(()),
+                kc => kc,
+            },
         };
         self.leave_group(keysym);
         self.link.fake_key(kc, false);
@@ -740,6 +748,21 @@ impl<L: XLink> XTestKeyboard<L> {
         self.settle_group();
         self.link.flush();
         Ok(())
+    }
+
+    /// The keycode `keysym` sits on now, this shim's overlay bind or the layout's, without
+    /// binding one; 0 where neither carries it. The layout is read as `resolve` reads it: the
+    /// XKB placement where the link has XKB and answers, else the core keymap.
+    fn current_keycode(&mut self, keysym: u32) -> u8 {
+        if let Some(kc) = self.overlay.get(&keysym) {
+            return *kc;
+        }
+        if self.link.has_xkb()
+            && let Ok(placed) = self.placement_of(keysym)
+        {
+            return placed.map_or(0, |(kc, _, _)| kc);
+        }
+        self.layout_keycode(keysym)
     }
 
     /// Whether `keysym` is down through this shim.
@@ -1372,6 +1395,42 @@ mod tests {
         assert!(
             !kb.bindings_intact(8, 248),
             "a foreign change in range reads as one"
+        );
+    }
+
+    /// A release of a keysym no key carries, as a keyboard reset sends for `Meta_R` and
+    /// `Hyper_R` on a US layout, binds no spare and injects nothing, so the text spare it would
+    /// have taken is still the first a character gets; a keysym a live bind or the layout
+    /// carries still comes up on its key.
+    #[test]
+    fn releasing_a_keysym_no_key_carries_binds_nothing() {
+        const META_R: u32 = 0xFFE8;
+        const HYPER_R: u32 = 0xFFEE;
+        let mut kb = keyboard(xfree86());
+        kb.release(META_R).unwrap();
+        kb.release(HYPER_R).unwrap();
+        assert!(
+            kb.link().recorded.lock().unwrap().changes.is_empty(),
+            "no spare is bound"
+        );
+        assert!(kb.link().presses().is_empty(), "no key is released");
+        assert_eq!(
+            kb.overlay_keycode(HANGUL[0]),
+            Some(191),
+            "the first text spare goes to the first character"
+        );
+        kb.link().clear();
+        kb.release(HANGUL[0]).unwrap();
+        let a = kb.link().keysym_to_keycode(0x61);
+        kb.release(0x61).unwrap();
+        assert_eq!(
+            kb.link().presses(),
+            vec![(191, false), (a, false)],
+            "a bound character and a layout key come up on their keys"
+        );
+        assert!(
+            kb.link().recorded.lock().unwrap().changes.is_empty(),
+            "without a bind"
         );
     }
 
