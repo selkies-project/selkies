@@ -179,7 +179,8 @@ impl Icons {
     /// Finds and loads an icon at a physical pixel size.
     ///
     /// # Arguments
-    /// * `name` - An icon name, with or without extension, or an absolute path.
+    /// * `name` - An icon name, with or without extension, or an absolute path; a relative
+    ///   name with a `/` names no icon.
     /// * `size` - Physical pixel size of the longer side.
     ///
     /// # Returns
@@ -203,7 +204,8 @@ impl Icons {
     /// a full-color icon is the one `get` returns.
     ///
     /// # Arguments
-    /// * `name` - An icon name, with or without extension, or an absolute path.
+    /// * `name` - An icon name, with or without extension, or an absolute path; a relative
+    ///   name with a `/` names no icon.
     /// * `size` - Physical pixel size of the longer side.
     /// * `color` - The foreground the glyph takes.
     pub fn get_colored(&mut self, name: &str, size: u32, color: Color) -> Option<Arc<Pixmap>> {
@@ -241,7 +243,8 @@ impl Icons {
     /// Finds the file an icon name resolves to for a size, without loading it.
     ///
     /// # Arguments
-    /// * `name` - An icon name, with or without extension, or an absolute path.
+    /// * `name` - An icon name, with or without extension, or an absolute path; a relative
+    ///   name with a `/` names no icon.
     /// * `size` - Physical pixel size wanted.
     pub fn locate(&mut self, name: &str, size: u32) -> Option<PathBuf> {
         if name.starts_with('/') {
@@ -253,6 +256,11 @@ impl Icons {
                 .iter()
                 .map(|ext| PathBuf::from(format!("{name}.{ext}")))
                 .find(|p| p.is_file());
+        }
+        // A name is a file name in the theme's directories; one with a separator would be
+        // joined into them as a path and reach outside.
+        if name.contains('/') {
+            return None;
         }
 
         let base = EXTENSIONS
@@ -620,6 +628,42 @@ mod tests {
             icons.find_in_chain("browser", 20),
             Some(second.join("browser.png"))
         );
+    }
+
+    /// An absolute name is taken as the path it is, and a relative one with a path separator
+    /// is refused rather than joined into the theme directories.
+    #[test]
+    fn a_relative_name_with_a_separator_names_no_icon() {
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-icons-")
+            .tempdir()
+            .unwrap();
+        let theme = scratch.path().join("theme");
+        let apps = theme.join("16x16/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(apps.join("browser.png"), b"png").unwrap();
+        std::fs::write(theme.join("outside.png"), b"png").unwrap();
+        let mut icons = Icons {
+            search_roots: Vec::new(),
+            chain: vec![Theme {
+                roots: vec![theme.clone()],
+                dirs: vec![SubDir {
+                    path: "16x16/apps".to_string(),
+                    size: 16,
+                    scale: 1,
+                    kind: DirType::Fixed,
+                }],
+            }],
+            pixmap_dirs: Vec::new(),
+            cache: HashMap::new(),
+            colored: HashMap::new(),
+            other_themes: Some(Vec::new()),
+        };
+        assert_eq!(icons.locate("browser", 16), Some(apps.join("browser.png")));
+        let outside = theme.join("outside.png");
+        assert_eq!(icons.locate(outside.to_str().unwrap(), 16), Some(outside.clone()));
+        assert_eq!(icons.locate("../../outside", 16), None);
+        assert_eq!(icons.locate("16x16/apps/browser", 16), None);
     }
 
     #[test]
