@@ -540,12 +540,20 @@ export function useStreamSettings() {
         if (!storedAllowed && !s_scaling_dpi.overridden && derived !== serverVal) debouncedPostSetting({ scaling_dpi: derived });
     }, [serverSettings, streamMode, debouncedPostSetting, isWebrtc]);
 
+    const microphone = serverSettings?.microphone_enabled;
+    /** Whether the server has the microphone locked off; null until its settings arrive. */
+    const microphoneLockedOff = serverSettings ? microphone?.value === false && !!microphone.locked : null;
     const audioDevicesRequested = useRef(false);
+    const [audioOutputsUnnamed, setAudioOutputsUnnamed] = useState(false);
     /**
      * Populates the audio device lists once. Enumerating labeled devices
      * needs a getUserMedia grant, so this runs only when the audio panel is
      * actually shown: merely opening the settings must not raise a microphone
-     * permission prompt.
+     * permission prompt. Where the server has the microphone locked off it is
+     * not asked for, and the lists hold what the browser names without it;
+     * the speakers' names need the same grant, so `askForAudioOutputs` asks
+     * for it when the user wants them, and again after a request that failed:
+     * a prompt the user dismissed is shown once more.
      *
      * Output selection is probed on the sink the active core plays through,
      * `HTMLMediaElement.setSinkId` for the WebRTC core's video element and
@@ -554,20 +562,23 @@ export function useStreamSettings() {
      * context through; probing the wrong one would render a picker that does
      * nothing.
      */
-    const ensureAudioDevices = useCallback(() => {
-        if (audioDevicesRequested.current) return;
+    const ensureAudioDevices = useCallback((ask = false) => {
+        if ((audioDevicesRequested.current && !ask) || microphoneLockedOff === null) return;
         audioDevicesRequested.current = true;
         void (async () => {
             setIsLoadingAudioDevices(true);
             setAudioDeviceError(null);
             setAudioInputDevices([]);
             setAudioOutputDevices([]);
+            setAudioOutputsUnnamed(false);
             const supportsSinkId = 'setSinkId' in HTMLMediaElement.prototype
                 || (!isWebrtc && typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype);
             setIsOutputSelectionSupported(supportsSinkId);
             try {
-                const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                tempStream.getTracks().forEach(track => track.stop());
+                if (ask || !microphoneLockedOff) {
+                    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    tempStream.getTracks().forEach(track => track.stop());
+                }
                 const devices = await navigator.mediaDevices.enumerateDevices();
                 const inputs: AudioDevice[] = [];
                 const outputs: AudioDevice[] = [];
@@ -580,6 +591,7 @@ export function useStreamSettings() {
                 });
                 setAudioInputDevices(inputs);
                 setAudioOutputDevices(outputs);
+                setAudioOutputsUnnamed(!ask && microphoneLockedOff && supportsSinkId && outputs.length === 0);
             } catch (err) {
                 const error = err instanceof Error ? err : new Error(String(err));
                 console.error('Error getting media devices:', error);
@@ -587,11 +599,13 @@ export function useStreamSettings() {
                     : error.name === 'NotFoundError' ? 'sections.audio.deviceErrorNotFound'
                     : 'sections.audio.deviceErrorDefault';
                 setAudioDeviceError(t(messageKey, { errorName: error.name || 'unknown' }));
+                if (ask) setAudioOutputsUnnamed(true);
             } finally {
                 setIsLoadingAudioDevices(false);
             }
         })();
-    }, [isWebrtc]);
+    }, [isWebrtc, microphoneLockedOff]);
+    const askForAudioOutputs = useCallback(() => ensureAudioDevices(true), [ensureAudioDevices]);
 
     const selectAudioDevice = (context: "input" | "output", deviceId: string) => {
         if (context === "input") setSelectedInputDeviceId(deviceId);
@@ -848,7 +862,7 @@ export function useStreamSettings() {
         audioBitRate, audioBitrateChoices,
         setAudioBitRate: (value: number) => storeAndPost('audio_bitrate', value, setAudioBitRate),
         audioInputDevices, audioOutputDevices, selectedInputDeviceId, selectedOutputDeviceId, isOutputSelectionSupported,
-        audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, selectAudioDevice,
+        audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, audioOutputsUnnamed, askForAudioOutputs, selectAudioDevice,
         antiAliasing, toggleAntiAliasing,
         useBrowserCursors: effectiveCursor !== null ? effectiveCursor : useBrowserCursors,
         /**
