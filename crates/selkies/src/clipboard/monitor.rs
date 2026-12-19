@@ -547,8 +547,14 @@ impl Clipboard {
             } else {
                 false
             };
-            if recopied || self.baseline().as_ref() != Some(&payload.bytes) {
+            let differs = self.baseline().as_ref() != Some(&payload.bytes);
+            if recopied || differs {
                 debug!(target: "input", "Clipboard changed. Sending content ({})", payload.mime);
+                // Only new content outdates an upload: the same bytes again may be a clipboard
+                // manager taking over from an owner that left, and nothing a secret let go.
+                if differs && !payload.is_empty() {
+                    self.outdate_transfer();
+                }
                 self.set_baseline(&payload);
                 secret_out = payload.secret && !payload.is_empty();
                 let me = self.clone();

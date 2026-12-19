@@ -1285,6 +1285,16 @@ export class WebRTCClient {
 	}
 
 	/**
+	 * Takes the data channel as it is now; the result tells whether sends
+	 * still go out on it, for a transfer that a later connection's channel
+	 * must not go on with.
+	 */
+	holdDataChannel(): () => boolean {
+		const ch = this._send_channel;
+		return (): boolean => ch === this._send_channel && this.dataChannelOpen();
+	}
+
+	/**
 	 * Resolves once queued sends (including the asynchronous gzip queue) have
 	 * reached the channel and its buffered amount is below `threshold`. Bulk
 	 * senders call this between chunks; without it a burst overflows the SCTP
@@ -1292,7 +1302,8 @@ export class WebRTCClient {
 	 * the session. It resumes on the `bufferedamountlow` event rather than a
 	 * poll: polling lets the buffer drain to empty between chunks, which
 	 * collapses throughput, while keeping about `threshold` bytes queued keeps
-	 * the pipe full and still yields the channel to input and stats.
+	 * the pipe full and still yields the channel to input and stats. A channel
+	 * that closes drains no more, so that ends the wait too.
 	 * @param threshold Bytes.
 	 */
 	async waitForDataChannelDrain(threshold: number = 1024 * 1024): Promise<void> {
@@ -1301,8 +1312,13 @@ export class WebRTCClient {
 		if (!ch || ch.readyState !== 'open' || ch.bufferedAmount <= threshold) return;
 		ch.bufferedAmountLowThreshold = threshold;
 		await new Promise((resolve: (value: void) => void): void => {
-			const done = (): void => { ch.removeEventListener('bufferedamountlow', done); resolve(); };
+			const done = (): void => {
+				ch.removeEventListener('bufferedamountlow', done);
+				ch.removeEventListener('close', done);
+				resolve();
+			};
 			ch.addEventListener('bufferedamountlow', done);
+			ch.addEventListener('close', done);
 			if (ch.readyState !== 'open' || ch.bufferedAmount <= threshold) done();
 		});
 	}

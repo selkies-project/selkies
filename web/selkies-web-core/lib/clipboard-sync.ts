@@ -455,24 +455,27 @@ export interface LocalClipboardSender {
   sendExplicit: (data: string|ArrayBuffer|Blob, mime?: string, onSkip?: ClipboardSkip) => Promise<void>;
   /** The connect-time send: once a page, */
   maybeInitial: () => Promise<void>;
-  /** The send the */
+  /** Settles with every send under way; `null` where there is none. */
   getSendInFlight: () => (Promise<void>|null);
 }
 
 /**
  * Focus and gesture driven local-to-server clipboard sync.
  *
- * `readAndSend` is serialized so the paste-ordering hold can hold Ctrl/Cmd+V
- * until the send settles. `maybeInitial` covers a focused Chromium tab, which
- * gets no `focus` event after connect and would otherwise leave the server on
- * its stale clipboard until the first alt-tab; it runs only when clipboard
- * read is already granted, since it must never raise a prompt at load.
+ * The paste-ordering hold holds Ctrl/Cmd+V until every send under way has
+ * settled, not only the last one started: the chord's own read finds nothing
+ * new and ends at once while the focus read's send is still on its way.
+ *
+ * `maybeInitial` covers a focused Chromium tab, which gets no `focus` event
+ * after connect and would otherwise leave the server on its stale clipboard
+ * until the first alt-tab; it runs only when clipboard read is already
+ * granted, since it must never raise a prompt at load.
  *
  * `sendExplicit` carries the dashboard's own pushes -- the clipboard box and
  * the image upload -- and outranks a read while it runs and briefly after:
  * choosing a file blurs the page and refocuses it, and the read that refocus
- * fires would put the local clipboard straight back over the upload. It reads
- * a Blob itself, so the push is on record from the call rather than from
+ * fires would put the local clipboard straight back over the upload; it ends
+ * a send still under way, as a copy does. It reads a Blob itself, so the push is on record from the call rather than from
  * whenever its bytes arrive; a copy made later reaches the session on the next
  * focus or paste.
  * @param hooks
@@ -513,17 +516,13 @@ export function createLocalClipboardSender({
             || Date.now() - explicitSettledAt < EXPLICIT_PRECEDENCE_MS;
     }
 
-    /** Runs `work` as the send the paste-ordering hold waits on. */
+    /** Runs `work` as a send the paste-ordering hold waits on, beside those already under way. */
     async function asSendInFlight(work: Promise<void>): Promise<void> {
-        let settle!: () => void;
-        const tracker = new Promise((resolve: (value: void) => void): void => { settle = resolve; });
-        sendInFlight = tracker;
-        try {
-            await work;
-        } finally {
-            settle();
+        const tracker: Promise<void> = Promise.allSettled([sendInFlight, work]).then((): void => {
             if (sendInFlight === tracker) sendInFlight = null;
-        }
+        });
+        sendInFlight = tracker;
+        await work;
     }
 
     /**
@@ -575,6 +574,7 @@ export function createLocalClipboardSender({
                 const localSig = await clipboardSync.localSig(payload!, mime);
                 const changed = clipboardSync.noteLocal(localSig);
                 if (!changed || explicitHasPrecedence()) return;
+                clipboardSync.startSend();
                 if (res.kind !== 'image' && clipboardSync.echoes(res.text)) return;
                 let skipped = null as string | null;
                 await sendClipboardData(payload!, mime, (reason: string, code: string): void => { skipped = code || reason; });
@@ -603,6 +603,8 @@ export function createLocalClipboardSender({
     async function sendExplicit(data: string | ArrayBuffer | Blob, mime?: string, onSkip?: ClipboardSkip): Promise<void> {
         explicitRunning++;
         clipboardSync.noteExplicit();
+        // A send of the user's still under way is out of date, also where this one sends nothing.
+        clipboardSync.startSend();
         await asSendInFlight((async (): Promise<void> => {
             try {
                 const payload = typeof data === 'string' || data instanceof ArrayBuffer ? data : await data.arrayBuffer();
@@ -1046,7 +1048,8 @@ export function createIncomingClipboard({
 
     /**
      * Caches a complete payload, shows its preview, and lands it locally
-     * through the write already issued for it or a new one.
+     * through the write already issued for it or a new one. New content
+     * copied in the session ends a send of this page's still under way.
      */
     function land(t: IncomingTransfer, decoded: DecodedClipboard): void {
         if (t.gen !== generation && t.landing && t.landing.withdrawn) return;
@@ -1085,6 +1088,7 @@ export function createIncomingClipboard({
                 content = { blob, mime: t.mime };
             }
         }
+        if (fresh && !t.cacheOnly) clipboardSync.startSend();
         if (!fresh || !wanted(t.kind, t.cacheOnly)) {
             withdraw(t.landing, 'unchanged');
             return;
@@ -1225,6 +1229,8 @@ export interface ClipboardSync {
   sig: (data: ClipboardPayload, mime?: string) => string;
   /** Change-only gate. */
   shouldSend: (data: ClipboardPayload, mime?: string) => boolean;
+  /** Makes a send the newest; the result tells whether it still is. */
+  startSend: () => () => boolean;
   /** Records content as synced, on transfer success. */
   markSynced: (data: ClipboardPayload, mime?: string) => void;
   /** Signature of content read from the local clipboard. */
@@ -1302,6 +1308,7 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
     // the same value come back in the engine's own form (its markup rewrapped, an image beside it), no copy.
     let lastSyncedText: string | null = null;
     let pending: ClipboardRequest[] = [];
+    let newestSend = 0;
     function noteSynced(s: string | null, text: string | null = null): void {
         lastSyncedSig = s;
         lastReencodeSig = null;
@@ -1355,6 +1362,19 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
         const { full, legacy } = sigOf(data, mime);
         if (full === lastSyncedSig || full === lastReencodeSig) return false;
         return !(legacy !== null && (legacy === lastSyncedSig || legacy === lastReencodeSig));
+    }
+
+    /**
+     * Makes this send the newest and returns whether it still is. An older
+     * one stops: a small copy overtakes a transfer in chunks, which would
+     * otherwise end on top of it. A new local copy ends it as well where
+     * nothing is sent for it, the session holding the same content already,
+     * and so does new content copied in the session, over which the session
+     * lands nothing of the older send.
+     */
+    function startSend(): () => boolean {
+        const mine = ++newestSend;
+        return (): boolean => mine === newestSend;
     }
 
     /** Records content as synced; called on transfer success. */
@@ -1568,6 +1588,7 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
     return {
         sig,
         shouldSend,
+        startSend,
         markSynced,
         localSig,
         noteLocal,
@@ -1630,13 +1651,15 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
  * @param hooks.canWrite Server-to-local direction enabled.
  * @param hooks.binaryEnabled Whether images are sent.
  * @param hooks.getSendInFlight The local sender's
- *     pending send.
+ *     pending sends.
  * @param hooks.getDeferredWriteLanding The
  *     deferred writer's write whose data are complete, still landing.
  * @param hooks.hasPendingServerWrite Whether a session
  *     value has yet to land in the local clipboard.
  * @param hooks.readLocalClipboard Chromium's read
  *     and send of the local clipboard, which a paste chord starts.
+ * @param hooks.pasteHoldMaxMs How long a held V
+ *     waits at most; a test shortens it.
  * @returns Listener registration.
  */
 export function createClipboardGestures({
@@ -1651,7 +1674,8 @@ export function createClipboardGestures({
     getDeferredWriteLanding,
     hasPendingServerWrite,
     readLocalClipboard,
-}: { isChromium: boolean; clipboardSync: ClipboardSync; sendClipboardData: ClipboardSend; canSync: () => boolean; canRead: () => boolean; canWrite: () => boolean; binaryEnabled: () => boolean; getSendInFlight: () => Promise<void> | null; getDeferredWriteLanding?: () => Promise<boolean> | null; hasPendingServerWrite?: () => boolean; readLocalClipboard?: () => Promise<void> }): { wire: () => void; unwire: () => void } {
+    pasteHoldMaxMs = 10000,
+}: { isChromium: boolean; clipboardSync: ClipboardSync; sendClipboardData: ClipboardSend; canSync: () => boolean; canRead: () => boolean; canWrite: () => boolean; binaryEnabled: () => boolean; getSendInFlight: () => Promise<void> | null; getDeferredWriteLanding?: () => Promise<boolean> | null; hasPendingServerWrite?: () => boolean; readLocalClipboard?: () => Promise<void>; pasteHoldMaxMs?: number }): { wire: () => void; unwire: () => void } {
     function inPageFormField(): boolean {
         const ae = document.activeElement;
         return !!(ae && ae.id !== 'overlayInput' &&
@@ -1661,7 +1685,7 @@ export function createClipboardGestures({
 
     const heldPasteEvents: KeyboardEvent[] = [];
     let heldPasteReplayPending = false;
-    /** The send the last paste event started, which its chord's V waits on. */
+    /** The sends paste events started, which their chord's V waits on. */
     let pasteSendInFlight: Promise<void> | null = null;
     /** When the last paste event arrived. */
     let pasteSeenAt = -Infinity;
@@ -1700,7 +1724,7 @@ export function createClipboardGestures({
     const PASTE_EVENT_WAIT_MS = 100;
     // Outlasts Chromium's first-use clipboard-read prompt, which keeps the read
     // pending well past 2s, yet bounds how long an abandoned prompt can hold V.
-    const PASTE_HOLD_MAX_MS = 10000;
+    const PASTE_HOLD_MAX_MS = pasteHoldMaxMs;
     function replayHeldPasteEvents(): void {
         heldPasteReplayPending = false;
         for (const ev of heldPasteEvents.splice(0)) {
@@ -1893,11 +1917,14 @@ export function createClipboardGestures({
             if (!text) return;
             content = Promise.resolve([text, 'text/plain']);
         }
+        const earlier = pasteSendInFlight;
         const sending = content.then(async ([data, mime]: [string | ArrayBuffer, string]): Promise<void> => {
             if (!clipboardSync.noteLocal(await clipboardSync.localSig(data, mime))) return;
+            clipboardSync.startSend();
             if (typeof data === 'string' && clipboardSync.echoes(data)) return;
             await sendClipboardData(data, mime);
-        }).catch((err: Error | null): void => console.warn(`Paste could not reach the session: ${err && err.name}`));
+        }).catch((err: Error | null): void => console.warn(`Paste could not reach the session: ${err && err.name}`))
+            .then(async (): Promise<void> => { await earlier; });
         pasteSendInFlight = sending;
         void sending.finally((): void => { if (pasteSendInFlight === sending) pasteSendInFlight = null; });
     }

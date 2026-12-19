@@ -61,6 +61,7 @@ async function curl(url: string, path: string, method = 'GET', data?: unknown): 
 declare global {
     interface Window {
         __clipMsgs?: { text?: string }[];
+        __uiPosts?: string[];
         __clipImages?: number[];
         __clipRefusals?: string[];
         __gaming?: unknown[];
@@ -143,7 +144,33 @@ async function barClipboardSeedCheck(host: Host, page: Page, res: Checks): Promi
         }
     }
     res.check('clipboard panel opens with the text that arrived while closed', opened && shown === push, shown.slice(0, 80));
+    if (opened) await editedThenReplacedCheck(host, page, res);
     await barCloseMenus(page);
+}
+
+/**
+ * Text typed in the clipboard box that a session copy then replaces is not the
+ * user's any more: leaving the box posts nothing.
+ */
+async function editedThenReplacedCheck(host: Host, page: Page, res: Checks): Promise<void> {
+    const area = page.locator('#dashboardClipboardTextarea');
+    await within(page.evaluate(() => {
+        window.__uiPosts = [];
+        window.addEventListener('message', (e: MessageEvent<{ type?: string }>) => {
+            if (e.data?.type === 'clipboardUpdateFromUI') window.__uiPosts?.push(e.data.type);
+        });
+    }));
+    await area.click();
+    await area.pressSequentially(' typed');
+    const push = `e2e-bar-clip-newer-${Math.floor(Date.now() / 1000)}`;
+    const owner = await host.ownClipboard(push);
+    let shown = '';
+    for (const until = Date.now() + 8000; Date.now() < until && shown !== push; await page.waitForTimeout(250)) shown = await area.inputValue();
+    await owner.release();
+    await within(page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }));
+    await page.waitForTimeout(500);
+    const posted = await within(page.evaluate(() => window.__uiPosts?.length ?? -1));
+    res.check('the clipboard box, edited and then replaced by a session copy, posts nothing when left', shown === push && posted === 0, `shown=${shown.slice(0, 40)} posted=${posted}`);
 }
 
 interface Measured {

@@ -3051,7 +3051,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * gate: a multi-MB burst overflows the SCTP send buffer and Chromium closes
 	 * the channel, taking the session with it. Raw chunks are sized so their
 	 * base64 fits the data-channel message budget. Only a completed transfer
-	 * marks the content synced, so a failure leaves it re-sendable.
+	 * marks the content synced, so a failure leaves it re-sendable. A newer
+	 * send ends one still under way (`startSend`).
 	 * @param data Text or binary content.
 	 * @param [mimeType] Content type; text is always `text/plain`.
 	 * @param [onSkip] Called with reason and
@@ -3087,6 +3088,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			dataBytes = new TextEncoder().encode(data);
 			mimeType = 'text/plain';
 		}
+		// Taken before the digest, so an older copy still being digested cannot overtake a newer one.
+		const isNewest = clipboardSync.startSend();
 		// Binary content is compared by the digest the worker takes, so the page
 		// does not walk a payload of any size to decide whether to send it.
 		let subject: string | ArrayBuffer | Uint8Array<ArrayBufferLike> | ClipboardDigest = data;
@@ -3100,22 +3103,27 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			skip('already the current clipboard', 'clipboardSkipUnchanged');
 			return;
 		}
+		const onSameChannel = webrtc.holdDataChannel();
 		try {
 			await sendClipboardChunked(dataBytes, mimeType, {
 				worker: clipboardWorker!,
 				send: (m: string): void => webrtc!.sendDataChannelMessage(m),
-				waitDrain: async (): Promise<true> => {
+				waitDrain: async (): Promise<boolean> => {
 					if (typeof webrtc!.waitForDataChannelDrain === 'function') {
 						await webrtc!.waitForDataChannelDrain(CLIPBOARD_BACKLOG_BYTES);
 					}
-					return true;
+					return onSameChannel() && isNewest();
 				},
 				chunkRawBytes: Math.min(CLIPBOARD_CHUNK_SIZE,
 					Math.max(1, Math.floor(dcMessageBudget() * 3 / 4))),
 				nextTid: (): number => ++__clipboardTransferCounter,
 			});
+			if (!isNewest()) {
+				skip('replaced by a newer copy', 'clipboardSkipSendFailed');
+				return;
+			}
 			// A closed channel drops sends quietly, so a mid-transfer death throws nothing.
-			if (!webrtc.dataChannelOpen()) {
+			if (!onSameChannel()) {
 				skip('connection lost during send', 'clipboardSkipSendFailed');
 				return;
 			}
