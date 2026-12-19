@@ -268,26 +268,53 @@ impl Queue {
     }
 }
 
-/// Recycled encoded-frame buffers so the steady state allocates nothing per frame.
-struct Pool(Mutex<Vec<Vec<u8>>>);
+/// Recycled encoded-frame buffers so the steady state allocates nothing per frame. A buffer
+/// more than twice the largest frame of the last `POOL_WINDOW` to twice that many frames is let
+/// go rather than kept, so what a run of large frames took comes back once frames shrink.
+struct Pool(Mutex<PoolState>);
+
+#[derive(Default)]
+struct PoolState {
+    buffers: Vec<Vec<u8>>,
+    /// The largest frame taken in this window of frames, and in the one before it.
+    largest: [usize; 2],
+    /// Frames taken in this window.
+    taken: u32,
+}
+
+/// Frames in one window of the pool's memory of frame sizes.
+const POOL_WINDOW: u32 = 128;
+/// Buffers the pool keeps at most.
+const POOL_BUFFERS: usize = 8;
+/// A buffer this small is kept whatever size the frames are.
+const POOL_FLOOR: usize = 64 << 10;
 
 impl Pool {
+    fn new() -> Self {
+        Pool(Mutex::new(PoolState::default()))
+    }
+
     fn take(&self, len: usize) -> Vec<u8> {
-        let mut v = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_default();
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.taken += 1;
+        if st.taken == POOL_WINDOW {
+            st.taken = 0;
+            st.largest = [0, st.largest[0]];
+        }
+        st.largest[0] = st.largest[0].max(len);
+        let mut v = st.buffers.pop().unwrap_or_default();
+        drop(st);
         v.clear();
         v.reserve(len);
         v
     }
 
     fn put(&self, v: Vec<u8>) {
-        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < 8 {
-            pool.push(v);
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = (2 * st.largest[0].max(st.largest[1])).max(POOL_FLOOR);
+        st.buffers.retain(|b| b.capacity() <= keep);
+        if v.capacity() <= keep && st.buffers.len() < POOL_BUFFERS {
+            st.buffers.push(v);
         }
     }
 }
@@ -773,7 +800,7 @@ impl VirtualCamera {
             let pipewire_on = pipewire.is_some();
             let queue = Arc::new(Queue::new(queue_depth));
             let keyframe_wanted = Arc::new(AtomicBool::new(true));
-            let pool = Arc::new(Pool(Mutex::new(Vec::new())));
+            let pool = Arc::new(Pool::new());
             let cfg = WorkerConfig {
                 queue: queue.clone(),
                 ring,
@@ -1076,6 +1103,36 @@ mod tests {
             matches!(&pushed, Err(Error::Settings(m)) if m.contains("bytes")),
             "{pushed:?}"
         );
+    }
+
+    /// Buffers recycled for large frames are let go once frames have stayed small, rather than
+    /// held at the largest size ever pushed.
+    #[test]
+    fn the_pool_lets_large_buffers_go_once_frames_shrink() {
+        let pool = Pool::new();
+        let held = |pool: &Pool| -> usize {
+            pool.0
+                .lock()
+                .unwrap()
+                .buffers
+                .iter()
+                .map(Vec::capacity)
+                .sum()
+        };
+        let big: Vec<Vec<u8>> = (0..8).map(|_| pool.take(4 << 20)).collect();
+        for v in big {
+            pool.put(v);
+        }
+        assert!(
+            held(&pool) >= 8 * (4 << 20),
+            "large frames' buffers are reused"
+        );
+        for _ in 0..1000 {
+            let mut v = pool.take(2000);
+            v.resize(2000, 0);
+            pool.put(v);
+        }
+        assert!(held(&pool) < 1 << 20, "{} bytes still held", held(&pool));
     }
 
     #[test]
