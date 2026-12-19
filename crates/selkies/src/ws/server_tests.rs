@@ -3902,7 +3902,11 @@ async fn an_announcement_reaches_the_primary_displays_controllers_alone() {
     let mut owner = rig.controller().await;
     let viewer = rig.viewer().await;
     let mut second = rig.controller().await;
-    assert_eq!(announce("second"), 0, "none has said its display");
+    assert_eq!(
+        announce("second"),
+        2,
+        "the controllers that have yet to say their display count"
+    );
     assert!(told(&owner).await.is_empty() && told(&second).await.is_empty());
 
     owner

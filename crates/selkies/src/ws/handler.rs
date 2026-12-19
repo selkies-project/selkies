@@ -847,7 +847,7 @@ impl Connection {
             self.visibility_asked = true;
             self.client.reply(Frame::text("PAGE_VISIBILITY"));
             // Its display was not known until now, and what waits is the primary's alone, as what
-            // is announced from here on is (`WsService::controller_targets`).
+            // is announced from here on is (`WsService::announce`).
             self.client.set_renders_primary();
             for (kind, payload) in service.deps.supervisor.pending_announcements() {
                 let message = super::server::announcement(&kind, payload);
