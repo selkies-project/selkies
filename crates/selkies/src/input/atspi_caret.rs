@@ -24,6 +24,13 @@
 //! the field that reported it loses the focus or its window is deactivated, and the page goes
 //! back to the last click.
 //!
+//! A Chromium `contenteditable` editor keeps the focus on its editable root and reports its
+//! caret moves from the paragraph the caret is in, which never takes the focus. A caret move
+//! from another object of the focused field's application is followed once a walk up its
+//! `Parent` reaches the field within [`ANCESTRY`] levels, as screen readers do, and its source
+//! is asked where the caret is; the last source so confirmed is kept until the focus moves, so
+//! the walk runs once per paragraph rather than once per keystroke.
+//!
 //! The bus is the one applications find: the `AT_SPI_BUS` property of the root window, which
 //! the bus launcher sets, before the one the session bus hands out. The registry is told of
 //! three events alone, since a toolkit emits only what someone listens for, and a burst of
@@ -66,6 +73,10 @@ const COORD_SCREEN: u32 = 0;
 /// listener.
 const CALL_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How many parents up from a caret move's source the focused field is looked for: Chromium's
+/// paragraph is a child of the editable root that holds the focus.
+const ANCESTRY: usize = 4;
+
 /// How long after a bus that was not there, or went away, it is looked for again.
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -96,8 +107,15 @@ enum Event {
 #[derive(Default)]
 struct Tracker {
     focus: Option<Object>,
-    /// The caret's offset in the focused field, where an event said it; asked for otherwise.
+    /// The descendant of the focused field its caret moves were last confirmed to come from;
+    /// None while the field reports its own.
+    source: Option<Object>,
+    /// The caret's offset in the source, else in the focused field, where an event said it;
+    /// asked for otherwise.
     offset: Option<i32>,
+    /// A caret move from another object of the focused field's application, which counts once
+    /// a walk up its parents reaches the field.
+    unconfirmed: Option<(Object, i32)>,
     /// A field whose caret moved while no focus was known, which takes it where its state says
     /// it is focused: the listener can start after the focus last moved.
     candidate: Option<(Object, i32)>,
@@ -107,17 +125,22 @@ struct Tracker {
 impl Tracker {
     fn apply(&mut self, event: Event) {
         match event {
-            Event::Caret(object, offset) => {
-                if self.focus.as_ref() == Some(&object) {
-                    self.offset = Some(offset);
-                    self.dirty = true;
-                } else if self.focus.is_none() {
-                    self.candidate = Some((object, offset));
+            Event::Caret(object, offset) => match &self.focus {
+                Some(focus) if *focus == object => self.moved(None, offset),
+                Some(_) if self.source.as_ref() == Some(&object) => {
+                    self.moved(Some(object), offset)
                 }
-            }
+                Some(focus) if focus.owner == object.owner => {
+                    self.unconfirmed = Some((object, offset));
+                }
+                Some(_) => {}
+                None => self.candidate = Some((object, offset)),
+            },
             Event::Focus(object, true) => {
                 self.focus = Some(object);
+                self.source = None;
                 self.offset = None;
+                self.unconfirmed = None;
                 self.candidate = None;
                 self.dirty = true;
             }
@@ -148,9 +171,19 @@ impl Tracker {
         }
     }
 
+    /// The focused field's caret moved to `offset` in `source`, the field itself where None.
+    fn moved(&mut self, source: Option<Object>, offset: i32) {
+        self.source = source;
+        self.offset = Some(offset);
+        self.unconfirmed = None;
+        self.dirty = true;
+    }
+
     fn clear(&mut self) {
         self.focus = None;
+        self.source = None;
         self.offset = None;
+        self.unconfirmed = None;
         self.dirty = true;
     }
 }
@@ -312,11 +345,20 @@ async fn listen(address: &str, tell: &mut impl FnMut(Option<TextCaret>)) -> zbus
             tracker.offset = Some(offset);
             tracker.dirty = true;
         }
+        if let Some((object, offset)) = tracker.unconfirmed.take()
+            && let Some(focus) = &tracker.focus
+            && descends(&conn, &object, focus).await
+        {
+            tracker.moved(Some(object), offset);
+        }
         if !std::mem::take(&mut tracker.dirty) {
             continue;
         }
         let caret = match &tracker.focus {
-            Some(object) => caret_of(&conn, object, tracker.offset).await,
+            Some(focus) => {
+                let object = tracker.source.as_ref().unwrap_or(focus);
+                caret_of(&conn, object, tracker.offset).await
+            }
             None => None,
         };
         tell(caret);
@@ -359,6 +401,31 @@ async fn focused(conn: &Connection, object: &Object) -> bool {
         .await
         .and_then(|words| words.first().copied())
         .is_some_and(|word| word & (1 << STATE_FOCUSED) != 0)
+}
+
+/// The object's accessible parent, or None where it has none or does not answer.
+async fn parent_of(conn: &Connection, object: &Object) -> Option<Object> {
+    let value: zbus::OwnedVariant =
+        call(conn, object, PROPERTIES, "Get", &(ACCESSIBLE, "Parent")).await?;
+    let (owner, path) = <(String, zbus::OwnedObjectPath)>::try_from(value).ok()?;
+    Some(Object {
+        owner,
+        path: path.as_str().to_owned(),
+    })
+}
+
+/// Whether `field` is among the first [`ANCESTRY`] ancestors of `object`, the walk stopping
+/// at the first parent another connection owns.
+async fn descends(conn: &Connection, object: &Object, field: &Object) -> bool {
+    let mut parent = parent_of(conn, object).await;
+    for _ in 1..ANCESTRY {
+        match parent {
+            Some(p) if p == *field => return true,
+            Some(p) if p.owner == field.owner => parent = parent_of(conn, &p).await,
+            _ => return false,
+        }
+    }
+    parent.as_ref() == Some(field)
 }
 
 /// Where a field's caret is: at the left of the character at its offset, else at the right of
@@ -470,5 +537,57 @@ mod tests {
         assert!(!t.dirty);
         t.apply(Event::Gone(":1.5".into()));
         assert_eq!(t.candidate, None);
+    }
+
+    /// A caret move from another object of the focused field's application waits for the walk
+    /// up its parents; once confirmed, its source's moves are followed without another walk,
+    /// and another application's are not.
+    #[test]
+    fn a_descendant_of_the_focused_field_reports_its_caret_once_confirmed() {
+        let mut t = Tracker::default();
+        t.apply(Event::Focus(object(":1.5", "/editor"), true));
+        t.dirty = false;
+        t.apply(Event::Caret(object(":1.5", "/editor/p1"), 2));
+        assert_eq!(t.unconfirmed, Some((object(":1.5", "/editor/p1"), 2)));
+        assert!(!t.dirty && t.source.is_none());
+        let (source, offset) = t.unconfirmed.take().unwrap();
+        t.moved(Some(source), offset);
+        t.dirty = false;
+        t.apply(Event::Caret(object(":1.5", "/editor/p1"), 3));
+        assert_eq!(
+            (t.dirty, t.offset, &t.source, &t.unconfirmed),
+            (true, Some(3), &Some(object(":1.5", "/editor/p1")), &None)
+        );
+        t.dirty = false;
+        t.apply(Event::Caret(object(":1.7", "/term"), 900));
+        assert!(!t.dirty && t.unconfirmed.is_none());
+        t.apply(Event::Caret(object(":1.5", "/editor/p2"), 0));
+        assert_eq!(t.unconfirmed, Some((object(":1.5", "/editor/p2"), 0)));
+        assert_eq!(t.offset, Some(3), "the confirmed source stands until then");
+    }
+
+    /// The confirmed source is dropped when the focus moves, is lost, or the field reports its
+    /// own caret again.
+    #[test]
+    fn a_confirmed_source_is_dropped_with_the_focus() {
+        let source = object(":1.5", "/editor/p1");
+        let mut t = Tracker::default();
+        t.apply(Event::Focus(object(":1.5", "/editor"), true));
+        t.moved(Some(source.clone()), 1);
+        t.apply(Event::Caret(object(":1.5", "/editor"), 4));
+        assert_eq!((&t.source, t.offset), (&None, Some(4)));
+        for change in [
+            Event::Focus(object(":1.5", "/search"), true),
+            Event::Focus(object(":1.5", "/editor"), false),
+        ] {
+            let mut t = Tracker::default();
+            t.apply(Event::Focus(object(":1.5", "/editor"), true));
+            t.moved(Some(source.clone()), 1);
+            t.apply(Event::Caret(object(":1.5", "/editor/p2"), 0));
+            t.apply(change);
+            assert!(t.source.is_none() && t.unconfirmed.is_none());
+            t.apply(Event::Caret(source.clone(), 2));
+            assert_ne!(t.offset, Some(2), "a dropped source is walked again");
+        }
     }
 }
