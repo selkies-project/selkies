@@ -18,12 +18,14 @@
 //! the Notify methods. `--scale N` first sets the primary monitor's scale through Mutter's
 //! DisplayConfig (Mutter 46 has no `gdctl`). `--virtual` offers virtual sources too: a session
 //! that selects one records a virtual monitor through Mutter's `RecordVirtual`, which Mutter
-//! creates for the session and removes when it stops. Each Notify call it forwards goes to stdout with the
-//! time, as Mutter stamps its own log; `mutter_portal: ready` once it owns its bus name. The
-//! portal frontend finds it through a `.portal` file naming [`BUS_NAME`].
+//! creates for the session and removes when it stops. `--monitor CONNECTOR` records that monitor
+//! instead of the primary one, as a user who shares one monitor of several in GNOME's dialog
+//! does. Each Notify call it forwards goes to stdout with the time, as Mutter stamps its own log;
+//! `mutter_portal: ready` once it owns its bus name. The portal frontend finds it through a
+//! `.portal` file naming [`BUS_NAME`].
 //!
 //! ```text
-//! mutter-portal [--no-eis] [--scale N] [--virtual]
+//! mutter-portal [--no-eis] [--scale N] [--virtual] [--monitor CONNECTOR]
 //! ```
 
 use std::collections::HashMap;
@@ -271,14 +273,15 @@ impl SessionObject {
     }
 }
 
-/// What both interfaces share: the connection, the sessions, whether EIS is offered, and
-/// whether virtual sources are.
+/// What both interfaces share: the connection, the sessions, whether EIS is offered, whether
+/// virtual sources are, and the monitor a session records (empty: the primary one).
 #[derive(Clone)]
 struct Backend {
     conn: Connection,
     state: Shared,
     eis: bool,
     virtual_sources: bool,
+    monitor: String,
 }
 
 impl Backend {
@@ -329,7 +332,7 @@ impl Backend {
         Ok((0, Dict::new()))
     }
 
-    /// Record the primary monitor, or a virtual one where the session selected that, start,
+    /// Record the chosen monitor, or a virtual one where the session selected that, start,
     /// and answer once Mutter names the stream's node.
     async fn start(&self, handle: &str) -> Result<Reply, PortalError> {
         let s = session(&self.state, handle)?;
@@ -352,7 +355,7 @@ impl Backend {
                 &s.sc_path,
                 SC_SESSION,
                 "RecordMonitor",
-                &("", options),
+                &(self.monitor.as_str(), options),
             )
             .await?
         };
@@ -837,6 +840,12 @@ async fn run() -> Result<(), String> {
         .position(|a| a == "--scale")
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse::<f64>().ok());
+    let monitor = args
+        .iter()
+        .position(|a| a == "--monitor")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_default();
     let conn = Connection::session().await.map_err(|e| e.to_string())?;
     wait_for_names(
         &conn,
@@ -854,6 +863,7 @@ async fn run() -> Result<(), String> {
         state: Shared::default(),
         eis,
         virtual_sources,
+        monitor,
     };
     conn.object_server()
         .at(PORTAL_PATH, ScreenCast(backend.clone()))
