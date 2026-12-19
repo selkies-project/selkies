@@ -571,8 +571,9 @@ impl X11Monitor {
         Ok(own.ok)
     }
 
-    /// Blocking (call from a blocking thread): drop CLIPBOARD and PRIMARY ownership, clearing
-    /// the host's selection through its Xwayland bridge. True when the clear was performed.
+    /// Blocking (call from a blocking thread): drop the CLIPBOARD and PRIMARY ownership the
+    /// monitor still holds, which empties a selection an Xwayland bridges. True when the clear
+    /// was performed.
     pub fn clear(&self) -> Result<bool, String> {
         if !self.alive() {
             return Err("the X11 clipboard monitor thread has exited".into());
@@ -1005,17 +1006,17 @@ impl EventThread {
         self.shared.own_cv.notify_all();
     }
 
-    /// Drop CLIPBOARD and PRIMARY ownership, clearing the selection.
+    /// Drop CLIPBOARD and PRIMARY ownership, clearing each selection this window still owns: one
+    /// another client took since is left as it is.
     fn clear_ownership(&mut self) {
         self.own_offers.clear();
         let cleared: XResult<()> = (|| {
-            self.conn.set_selection_owner(
-                x11rb::NONE,
-                self.atoms.clipboard,
-                x11rb::CURRENT_TIME,
-            )?;
-            self.conn
-                .set_selection_owner(x11rb::NONE, self.atoms.primary, x11rb::CURRENT_TIME)?;
+            for selection in [self.atoms.clipboard, self.atoms.primary] {
+                if self.conn.get_selection_owner(selection)?.reply()?.owner == self.win {
+                    self.conn
+                        .set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME)?;
+                }
+            }
             self.conn.flush()?;
             Ok(())
         })();

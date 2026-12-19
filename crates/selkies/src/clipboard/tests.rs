@@ -2465,6 +2465,57 @@ impl LiveMonitor {
             .unwrap()
             .unwrap()
     }
+
+    async fn clear(&self) -> bool {
+        let m = self.0.clone();
+        tokio::task::spawn_blocking(move || m.clear())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// A clear drops what the monitor still owns and leaves a selection another client took since:
+/// a copy made after an injection outlives the injection's clear.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Xvfb and xclip"]
+async fn x11_monitor_clears_only_the_selections_it_still_owns() {
+    let x = PrivateX::start();
+    let monitor = LiveMonitor(Arc::new(
+        super::X11Monitor::new(Some(&x.display)).expect("monitor builds"),
+    ));
+    assert!(
+        monitor
+            .offer(text_entries(&[("text/plain", b"typed")]))
+            .await
+    );
+    assert!(monitor.clear().await, "the clear ran");
+    assert!(!monitor.0.owns_selection());
+    assert_eq!(
+        x.xclip_out(&["-selection", "clipboard", "-o"]).await,
+        b"",
+        "the injected text is gone from CLIPBOARD"
+    );
+    assert_eq!(x.xclip_out(&["-selection", "primary", "-o"]).await, b"");
+
+    assert!(
+        monitor
+            .offer(text_entries(&[("text/plain", b"typed")]))
+            .await
+    );
+    x.xclip_copy("primary", b"selected").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(monitor.clear().await);
+    assert_eq!(
+        x.xclip_out(&["-selection", "clipboard", "-o"]).await,
+        b"",
+        "CLIPBOARD, still the monitor's, is cleared"
+    );
+    assert_eq!(
+        x.xclip_out(&["-selection", "primary", "-o"]).await,
+        b"selected",
+        "PRIMARY, taken since, is left as it is"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2712,7 +2763,12 @@ async fn host_capture_takes_the_xwayland_bridge_only_without_data_control() {
     let handler = |session: Arc<FakeSession>, dc_error: Option<&str>| {
         let comp = FakeCompositor::new();
         *comp.dc_error.lock() = dc_error.map(str::to_string);
-        let h = Clipboard::new(controller(), session, Some(comp.clone()), policy("true", false));
+        let h = Clipboard::new(
+            controller(),
+            session,
+            Some(comp.clone()),
+            policy("true", false),
+        );
         (h, comp)
     };
     let host = FakeSession::host_wayland(true, "wayland-0");
