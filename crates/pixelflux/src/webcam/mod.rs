@@ -814,8 +814,8 @@ impl VirtualCamera {
     /// (a horizontal mirror applied after the rotation) carry the frame's upright transform when
     /// the client's encoder left it as metadata instead of baking it into the pixels; the decoded
     /// picture is oriented before it is fitted. Returns a bit set (`KEYFRAME_WANTED`) the caller
-    /// relays to the client. Fails when the camera is not running, the codec id is unknown, or the
-    /// rotation is not a quarter turn.
+    /// relays to the client. Fails when the camera is not running, the codec id is unknown, the
+    /// rotation is not a quarter turn, or the frame is past `decode::MAX_FRAME_LEN` bytes.
     pub fn push(
         &self,
         data: &[u8],
@@ -835,6 +835,13 @@ impl VirtualCamera {
             quarter_turns: (rotation / 90) as u8,
             hflip: flip,
         };
+        if data.len() > decode::MAX_FRAME_LEN {
+            return Err(Error::Settings(format!(
+                "a frame of {} bytes is past the {} a decoder takes",
+                data.len(),
+                decode::MAX_FRAME_LEN
+            )));
+        }
         let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let running = guard
             .as_ref()
@@ -1041,6 +1048,34 @@ mod tests {
         let mut enc = MjpegEncoder::new().unwrap();
         let jpeg = black_frame(&mjpeg, &mut normalizer, Some(&mut enc), 65536).unwrap();
         assert_eq!(&jpeg[..2], [0xff, 0xd8]);
+    }
+
+    /// A frame past what a decoder's C interface takes is refused at the push with a settings
+    /// error, which Python raises as ValueError, rather than queued.
+    #[test]
+    fn a_frame_past_what_a_decoder_takes_is_refused_at_the_push() {
+        let scratch = tempfile::Builder::new()
+            .prefix("pixelflux-webcam-")
+            .tempdir()
+            .unwrap();
+        let camera = VirtualCamera::new();
+        camera
+            .start(&VirtualCameraSettings {
+                socket_path: scratch.path().join("cam.sock").display().to_string(),
+                width: 64,
+                height: 64,
+                device_path: String::new(),
+                pipewire: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let zeros = decode::Zeros::new((1 << 31) + 1);
+        let pushed = camera.push(zeros.bytes(), VirtualCamera::CODEC_MJPEG, true, 0, false);
+        camera.stop();
+        assert!(
+            matches!(&pushed, Err(Error::Settings(m)) if m.contains("bytes")),
+            "{pushed:?}"
+        );
     }
 
     #[test]

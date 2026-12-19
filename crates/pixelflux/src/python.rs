@@ -2235,8 +2235,8 @@ impl PyVirtualCamera {
     /// (a horizontal mirror applied after the rotation) carry the frame's upright transform when
     /// the client's encoder left it as metadata instead of baking it into the pixels; the decoded
     /// picture is oriented before it is fitted. Returns a bit set (`KEYFRAME_WANTED`) the caller
-    /// relays to the client. Raises when the camera is not running, the codec id is unknown, or the
-    /// rotation is not a quarter turn.
+    /// relays to the client. Raises when the camera is not running, the codec id is unknown, the
+    /// rotation is not a quarter turn, or the frame is 2 GiB or more (ValueError).
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (data, codec, keyframe = false, offset = 0, rotation = 0, flip = false))]
     fn push(

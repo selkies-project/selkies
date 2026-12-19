@@ -50,6 +50,22 @@ pub enum DecodeError {
     Fatal(String),
 }
 
+/// The longest encoded frame the decoders take: OpenH264 and libde265 are handed its length as
+/// a C int.
+pub const MAX_FRAME_LEN: usize = c_int::MAX as usize;
+
+/// A frame's length in the integer type a decoder's C interface takes it in, or the frame
+/// refused where it does not fit: cut short, the decoder would read another frame than the one
+/// sent.
+fn ffi_len<T: TryFrom<usize>>(data: &[u8]) -> Result<T, DecodeError> {
+    T::try_from(data.len()).map_err(|_| {
+        DecodeError::Corrupt(format!(
+            "a frame of {} bytes is past what the decoder takes",
+            data.len()
+        ))
+    })
+}
+
 pub trait Decoder {
     fn codec(&self) -> Codec;
     /// Decode one encoded frame. `Ok(true)` when `frame()` now holds a new picture.
@@ -304,6 +320,9 @@ impl H264Backend {
 
     fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>, DecodeError> {
         use openh264_sys2::*;
+        // Refused before the NAL scan reads all of it; the units are framed again below, so
+        // the length is checked again where it is handed over.
+        ffi_len::<c_int>(data)?;
         let mut sps = None;
         let mut scalable = false;
         for nal in annexb_nals(data) {
@@ -339,6 +358,7 @@ impl H264Backend {
         } else {
             data
         };
+        let len: c_int = ffi_len(data)?;
         let mut dst: [*mut u8; 3] = [ptr::null_mut(); 3];
         let mut info: SBufferInfo = unsafe { std::mem::zeroed() };
         let decode = self
@@ -349,7 +369,7 @@ impl H264Backend {
             decode(
                 self.decoder,
                 data.as_ptr(),
-                data.len() as c_int,
+                len,
                 dst.as_mut_ptr(),
                 &mut info,
             )
@@ -480,15 +500,9 @@ impl VpxBackend {
                 full_range: clamping,
             });
         }
-        let res = unsafe {
-            vpx_codec_decode(
-                &mut self.ctx,
-                data.as_ptr(),
-                data.len() as u32,
-                ptr::null_mut(),
-                0,
-            )
-        };
+        let len: u32 = ffi_len(data)?;
+        let res =
+            unsafe { vpx_codec_decode(&mut self.ctx, data.as_ptr(), len, ptr::null_mut(), 0) };
         if res != VPX_CODEC_OK {
             let detail = unsafe { CStr::from_ptr(vpx_codec_err_to_string(res)) }
                 .to_string_lossy()
@@ -710,11 +724,12 @@ impl De265Backend {
                 .to_string_lossy()
                 .into_owned()
         };
+        let len: c_int = ffi_len(data)?;
         unsafe {
             let err = de265_push_data(
                 self.ctx,
                 data.as_ptr() as *const c_void,
-                data.len() as c_int,
+                len,
                 0,
                 ptr::null_mut(),
             );
@@ -919,9 +934,69 @@ impl Decoder for JpegDecoder {
     }
 }
 
+/// `len` zero bytes mapped without backing, so a frame past what memory would hold costs
+/// nothing until it is read.
+#[cfg(test)]
+pub(super) struct Zeros(*mut c_void, usize);
+
+#[cfg(test)]
+impl Zeros {
+    pub(super) fn new(len: usize) -> Self {
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "{len} bytes mapped");
+        Self(ptr, len)
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.0 as *const u8, self.1) }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Zeros {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0, self.1) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame whose length the decoder's C interface cannot carry is refused, not handed over
+    /// at a truncated length.
+    fn refuses_past_its_length(codec: Codec, len: usize) {
+        let zeros = Zeros::new(len);
+        let mut decoder = VideoDecoder::new(codec).unwrap();
+        match decoder.decode(zeros.bytes()) {
+            Err(DecodeError::Corrupt(e)) if e.contains("past what the decoder takes") => {}
+            other => panic!("{codec:?} at {len} bytes: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn openh264_refuses_a_frame_of_2_gib() {
+        refuses_past_its_length(Codec::H264, 1 << 31);
+    }
+
+    #[test]
+    fn libde265_refuses_a_frame_of_2_gib() {
+        refuses_past_its_length(Codec::H265, 1 << 31);
+    }
+
+    #[test]
+    fn libvpx_refuses_a_frame_past_4_gib() {
+        refuses_past_its_length(Codec::Vp8, (1 << 32) + 16);
+    }
 
     #[test]
     fn codec_ids_round_trip() {
