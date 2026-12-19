@@ -36,22 +36,33 @@ window.__dispatch = (kind, data) => {
   }
   el.dispatchEvent(ev);
 };
+// ime_preedit: true shows the preedit in a box on the page, false types it remotely.
+window.__preeditOnPage = (on) => window.__input.setPreeditOnPage(on);
+// The text of the box the preedit is shown in, or null where there is none.
+window.__box = () => {
+  const box = document.querySelector('.selkies-ime-preedit');
+  return box ? box.textContent : null;
+};
 window.__replay = (groups) => {
   for (const g of groups) {
     window.__dispatch('compositionstart', '');
     for (const [kind, data] of g) window.__dispatch(kind, data);
   }
 };
-// Same replay, but the wire text is captured after step index `probeIdx` of
-// each group (indexing matches the trace arrays): asserts the preedit rolled
-// forward mid-syllable instead of only checking end-state text.
+// Same replay, but the wire text and the box's are captured after step index
+// `probeIdx` of each group (indexing matches the trace arrays): asserts where
+// the preedit stood mid-syllable instead of only checking end-state text.
 window.__replayWithProbe = (groups, probeIdx) => {
   window.__mid = [];
+  window.__midBox = [];
   for (const g of groups) {
     window.__dispatch('compositionstart', '');
     for (let i = 0; i < g.length; i++) {
       window.__dispatch(g[i][0], g[i][1]);
-      if (i === probeIdx) window.__mid.push(window.__decodeWire());
+      if (i === probeIdx) {
+        window.__mid.push(window.__decodeWire());
+        window.__midBox.push(window.__box());
+      }
     }
   }
 };
