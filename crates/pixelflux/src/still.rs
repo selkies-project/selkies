@@ -17,7 +17,9 @@
 //! every `REFRESH_EVERY`, the dirty blocks' bounding rectangle is read from the frame and encoded
 //! on a thread of its own, in tiles of at most `TILE_PIXELS` that hold a dirty block: the
 //! first time the whole frame, then only what changed. A refresh compressing past `MAX_BYTES` is
-//! skipped and its region left to the video until it changes again. PNG at deflate's fast level
+//! skipped and its region left to the video until it changes again. A refresh's last tile says
+//! it ends the refresh, so the consumer shows the refresh as one change, not tile by tile as the
+//! transport paces them onto its path. PNG at deflate's fast level
 //! was measured against lossless WebP and QOI on 1080p and 4K editors: it encodes faster than
 //! WebP, Chromium, Firefox and WebKit decode it 1.6 to 2 times faster, and it costs 13 to 19
 //! percent more bytes; QOI has no browser decoder.
@@ -67,6 +69,9 @@ pub enum StillUpdate {
         height: u16,
         rect: [u16; 4],
         png: Vec<u8>,
+        /// More tiles of its refresh follow: the consumer shows a refresh's tiles together, once
+        /// the one that ends it came.
+        more: bool,
     },
     /// Rectangles (`x, y, width, height`) frame `stamp` changed: what lies there is stale.
     Clear {
@@ -286,7 +291,8 @@ impl StillRefresh {
     }
 
     /// Hand over a finished refresh's tiles that no damage reached since, covering their
-    /// blocks; the blocks of the others are dirty again.
+    /// blocks, the last of them saying it ends the refresh; the blocks of the others are dirty
+    /// again.
     fn collect(&mut self, w: u16, h: u16, out: &mut Vec<StillUpdate>) {
         let Some(done) = self
             .ready
@@ -334,7 +340,11 @@ impl StillRefresh {
                     wire(rect.size.h),
                 ],
                 png,
+                more: true,
             });
+        }
+        if let Some(StillUpdate::Tile { more, .. }) = out.last_mut() {
+            *more = false;
         }
     }
 
@@ -776,8 +786,9 @@ mod tests {
         assert!(still.in_flight.is_none());
     }
 
+    /// The tiles a refresh is cut into, the last alone saying it ends the refresh.
     #[test]
-    fn a_picture_wider_than_a_tile_is_cut_across() {
+    fn a_picture_wider_than_a_tile_is_cut_across_and_its_last_tile_ends_it() {
         let (w, h) = (7680, 40);
         let flat = vec![0x40u8; (w * h * 4) as usize];
         let px = Some(StillPixels {
@@ -790,14 +801,14 @@ mod tests {
         still.frame(w, h, None, px, false, t);
         still.frame(w, h, Some(&[]), px, false, t + STILL_AFTER);
         still.settle();
-        let rects: Vec<[u16; 4]> = still
+        let (rects, more): (Vec<[u16; 4]>, Vec<bool>) = still
             .frame(w, h, Some(&[]), px, false, t + STILL_AFTER)
             .iter()
             .filter_map(|u| match u {
-                StillUpdate::Tile { rect, .. } => Some(*rect),
+                StillUpdate::Tile { rect, more, .. } => Some((*rect, *more)),
                 _ => None,
             })
-            .collect();
+            .unzip();
         assert!(
             rects
                 .iter()
@@ -805,6 +816,10 @@ mod tests {
             "{rects:?}"
         );
         assert_eq!(area(&rects), (w * h) as u32);
+        assert!(
+            more.len() > 1 && more.iter().rev().skip(1).all(|m| *m) && more.last() == Some(&false),
+            "{more:?}"
+        );
     }
 
     #[test]

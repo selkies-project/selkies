@@ -7,8 +7,10 @@
 /**
  * The still screen's tiles lie over the video only where nothing changed
  * since they were read (lib/still-overlay.ts): a tile lands where it says, a
- * clear stamped later than a tile still decoding clears its blocks again once
- * it lands, a tile every block of which a later clear reached is not decoded,
+ * refresh's tiles land together once the one that ends it decoded, or a tile
+ * of another refresh came, a clear stamped later than a tile still decoding
+ * clears its blocks again once it lands, a tile every block of which a later
+ * clear reached is not decoded,
  * a reset drops a tile decoding across it, a server's that counts its stamps
  * from the beginning again included, and a tile of another frame size
  * starts the canvas over. The canvas is sized, put in the page and given a
@@ -98,8 +100,8 @@ function message(kind: number, stamp: number, frame: [number, number], rects: nu
     return out.buffer;
 }
 const FRAME: [number, number] = [64, 32];
-const tile = (stamp: number, x: number, y: number, w: number, h: number, tag: string): ArrayBuffer =>
-    message(0, stamp, FRAME, [[x, y, w, h]], `${w},${h},${tag}`);
+const tile = (stamp: number, x: number, y: number, w: number, h: number, tag: string, more = false): ArrayBuffer =>
+    message(more ? 3 : 0, stamp, FRAME, [[x, y, w, h]], `${w},${h},${tag}`);
 const clear = (stamp: number, ...rects: number[][]): ArrayBuffer => message(1, stamp, FRAME, rects);
 /** Lets the stand-in decoder see what was asked of it, then settles every decode. */
 async function land(): Promise<void> {
@@ -136,6 +138,22 @@ const before = decoded;
 overlay.receive(tile(4, 48, 16, 16, 16, 'stale'));
 await land();
 check('a tile every block of which a later clear reached is not decoded', decoded === before && at(48, 16) === null, decoded - before);
+
+overlay.receive(tile(7, 0, 16, 16, 16, 'r1', true));
+overlay.receive(tile(7, 16, 16, 16, 16, 'r2', true));
+await land();
+const early = [at(0, 16), at(16, 16)];
+overlay.receive(tile(7, 48, 16, 16, 16, 'r3'));
+await new Promise((resolve) => setTimeout(resolve, 0));
+decodes.reverse();
+await land();
+check('a refresh\'s tiles are drawn together once the tile that ends it decoded, in whatever order they decoded',
+    early.every((t) => t === null) && at(0, 16) === 'r1' && at(16, 16) === 'r2' && at(48, 16) === 'r3', [early, at(0, 16), at(16, 16), at(48, 16)]);
+
+overlay.receive(tile(8, 16, 0, 16, 16, 'e1', true));
+overlay.receive(tile(9, 32, 0, 16, 16, 'e2'));
+await land();
+check('a tile of another refresh ends the one whose last tile never came', at(16, 0) === 'e1' && at(32, 0) === 'e2', [at(16, 0), at(32, 0)]);
 
 // A server started anew counts its stamps from the beginning again.
 overlay.receive(tile(6, 0, 16, 16, 16, 'c'));

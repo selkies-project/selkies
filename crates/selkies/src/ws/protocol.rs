@@ -73,17 +73,19 @@ pub const WS_BULK_BACKLOG_POLL_S: f64 = 0.002;
 pub const BULK_DRAIN_TIMEOUT_S: f64 = 15.0;
 
 /// A still screen's update as both transports carry it (`pixelflux::still`): `0x08`, the kind
-/// (0 a tile, 1 a clear, 2 a reset), the `u32` frame it is stamped with, the frame's `u16` width
-/// and height, then a tile's `u16` x, y, width, and height and its PNG, or a clear's rectangles
-/// as as many such quadruples; big-endian, as the video header is.
+/// (0 a tile that ends its refresh, 3 one that more of its refresh follow, 1 a clear, 2 a reset),
+/// the `u32` frame it is stamped with, the frame's `u16` width and height, then a tile's `u16`
+/// x, y, width, and height and its PNG, or a clear's rectangles as as many such quadruples;
+/// big-endian, as the video header is.
 pub fn still_message(update: &StillUpdate) -> Bytes {
     let (kind, stamp, width, height) = match update {
         StillUpdate::Tile {
             stamp,
             width,
             height,
+            more,
             ..
-        } => (0u8, stamp, width, height),
+        } => (if *more { 3u8 } else { 0 }, stamp, width, height),
         StillUpdate::Clear {
             stamp,
             width,
@@ -509,6 +511,7 @@ mod tests {
             height: 1080,
             rect: [16, 32, 64, 48],
             png: vec![0x89, b'P'],
+            more: false,
         });
         assert_eq!(
             &tile[..],
@@ -516,6 +519,15 @@ mod tests {
                 8, 0, 1, 2, 3, 4, 7, 128, 4, 56, 0, 16, 0, 32, 0, 64, 0, 48, 0x89, b'P'
             ]
         );
+        let more = still_message(&StillUpdate::Tile {
+            stamp: 1,
+            width: 2,
+            height: 3,
+            rect: [0, 0, 2, 3],
+            png: vec![0x89],
+            more: true,
+        });
+        assert_eq!(more[1], 3, "a tile more of its refresh follow");
         let clear = still_message(&StillUpdate::Clear {
             stamp: 9,
             width: 2,
