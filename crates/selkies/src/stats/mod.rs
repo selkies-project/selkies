@@ -181,7 +181,7 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     map.insert("gpu".into(), json!(info.gpu));
     map.insert("driver".into(), json!(info.driver));
     let encode_node = if info.hardware {
-        format!("/dev/dri/renderD{}", 128 + info.encode_node)
+        pixelflux::render_node_path(info.encode_node)
     } else {
         String::new()
     };

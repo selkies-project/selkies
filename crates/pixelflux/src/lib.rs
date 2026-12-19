@@ -1117,10 +1117,13 @@ pub(crate) fn memfd_create(name: &std::ffi::CStr, flags: libc::c_uint) -> libc::
 ///
 /// Lowercased driver name, or an empty string if the node is unusable or has no driver link.
 pub(crate) fn get_gpu_driver(card_index: i32) -> String {
-    if !std::path::Path::new(&format!("/dev/dri/renderD{}", 128 + card_index)).exists() {
+    if !std::path::Path::new(&render_node_path(card_index)).exists() {
         return String::new();
     }
-    let path = format!("/sys/class/drm/renderD{}/device/driver", 128 + card_index);
+    let path = format!(
+        "/sys/class/drm/{}/device/driver",
+        render_node_name(card_index)
+    );
     match std::fs::read_link(&path) {
         Ok(link_path) => link_path.to_string_lossy().to_lowercase(),
         Err(_) => String::new(),
@@ -1284,9 +1287,22 @@ fn auto_render_node(auto_gpu: &str) -> Option<String> {
     auto_select_render_node(parse_auto_gpu(auto_gpu)?.as_deref())
 }
 
-/// The index `encode_node_index` counts a render node path by (`/dev/dri/renderD{128 + idx}`).
+/// The device name of render node `index`, `renderD{128 + index}`. The minor is counted in
+/// i64, so every index names a node, one the kernel never made as well, which then fails as
+/// missing.
+pub fn render_node_name(index: i32) -> String {
+    format!("renderD{}", 128 + i64::from(index))
+}
+
+/// The device path of render node `index` (`render_node_name`).
+pub fn render_node_path(index: i32) -> String {
+    format!("/dev/dri/{}", render_node_name(index))
+}
+
+/// The index `encode_node_index` counts a render node path by (`render_node_path`).
 fn render_node_index(path: &str) -> Option<i32> {
-    Some(path.strip_prefix("/dev/dri/renderD")?.parse::<i32>().ok()? - 128)
+    let minor = path.strip_prefix("/dev/dri/renderD")?.parse::<i64>().ok()?;
+    i32::try_from(minor.checked_sub(128)?).ok()
 }
 
 /// The index of the first render node present, which a capture that names none encodes on:
@@ -3803,7 +3819,7 @@ fn start_capture_on_display(
         if !state.render_node_path.is_empty()
             && !state
                 .render_node_path
-                .contains(&format!("renderD{}", 128 + encode_node_idx))
+                .contains(&render_node_name(encode_node_idx))
         {
             different_gpu = true;
         }
@@ -7241,7 +7257,7 @@ fn node_gpu_name(node_index: i32) -> String {
     names
         .entry(node_index)
         .or_insert_with(|| {
-            let path = format!("/dev/dri/renderD{}", 128 + node_index);
+            let path = render_node_path(node_index);
             gpu_render_init(std::path::Path::new(&path))
                 .map(|(_gbm, mut renderer)| gl_renderer_name(&mut renderer))
                 .unwrap_or_default()
@@ -10080,7 +10096,7 @@ mod gpu_bring_up_tests {
     #[ignore]
     fn gpu_bring_up_fails_whole_on_a_target_the_allocator_refuses() {
         let index = first_render_node_index().expect("needs a render node");
-        let node = format!("/dev/dri/renderD{}", 128 + index);
+        let node = render_node_path(index);
         let path = std::path::Path::new(&node);
         let err = gpu_bring_up(path, 0, 0)
             .err()
@@ -12098,6 +12114,26 @@ mod encode_node_tests {
     fn auto_gpu_off_picks_nothing() {
         assert_eq!(auto_render_node("false"), None);
         assert_eq!(auto_render_node(""), None);
+    }
+
+    /// An index past every render node, which a Python caller may pass, names a node that
+    /// does not exist, and the probe answers for it as for any missing node.
+    #[test]
+    fn an_index_past_every_render_node_is_probed_as_a_missing_one() {
+        assert_eq!(
+            super::render_node_path(i32::MAX),
+            "/dev/dri/renderD2147483775"
+        );
+        assert_eq!(
+            render_node_index("/dev/dri/renderD2147483775"),
+            Some(i32::MAX)
+        );
+        assert_eq!(render_node_index("/dev/dri/renderD2147483776"), None);
+        assert_eq!(
+            render_node_index("/dev/dri/renderD-9223372036854775808"),
+            None
+        );
+        let _ = super::hardware_encoders(i32::MAX, "");
     }
 }
 

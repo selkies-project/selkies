@@ -1241,7 +1241,7 @@ impl PyScreenCapture {
         d.set_item("gpu", &info.gpu)?;
         d.set_item("driver", &info.driver)?;
         let encode_node = if info.hardware {
-            format!("/dev/dri/renderD{}", 128 + info.encode_node)
+            crate::render_node_path(info.encode_node)
         } else {
             String::new()
         };

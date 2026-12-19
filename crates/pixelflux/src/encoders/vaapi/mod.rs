@@ -396,7 +396,7 @@ impl Device {
     /// Open the render node behind `encode_node_index` (`renderD128` when none is named) and
     /// initialize the driver on it.
     pub(crate) fn open(api: &VaApi, encode_node_index: i32) -> Result<Self, String> {
-        let render_node = format!("/dev/dri/renderD{}", 128 + encode_node_index.max(0));
+        let render_node = crate::render_node_path(encode_node_index.max(0));
         // NVIDIA's VA driver only decodes, and its constructor calls cuInit under the loader's
         // lock, while a cuInit in another thread loads libraries under CUDA's: each would wait
         // for the other.
@@ -4228,12 +4228,9 @@ mod tests {
             video_crf: 25,
             ..Default::default()
         };
-        let Some((gbm, mut renderer)) = gpu_render_on(|| {
-            format!(
-                "/dev/dri/renderD{}",
-                128 + settings.encode_node_index.max(0)
-            )
-        }) else {
+        let Some((gbm, mut renderer)) =
+            gpu_render_on(|| crate::render_node_path(settings.encode_node_index.max(0)))
+        else {
             return;
         };
         let mut enc = VaapiEncoder::new(&settings, Codec::H264, Input::Dmabuf)
