@@ -11,8 +11,8 @@
 // transceiver) -- through the shared in-process sound-server control plane:
 // no `pactl` process is forked on either transport. Chromium's fake audio
 // device stands in for a microphone. The dashboard's audio settings ask the
-// browser for a microphone to name the devices, and for none where the server
-// has it locked off.
+// browser for a microphone to name the devices, and for none where the session
+// can never hear it.
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
@@ -73,15 +73,17 @@ async function transportBlock(host: Host, res: Checks, mode: string): Promise<vo
 
 /**
  * Opening the audio settings asks the browser for a microphone, unless the
- * server has it locked off; there a button asks when the user wants the
- * speakers named. There the page has no microphone permission yet, and
- * the user's yes to the prompt is a grant made as the button is clicked; the
- * no that comes first is a request failing as a refused one does.
+ * session can never hear it: the server has it locked off, where a button
+ * asks when the user wants the speakers named, or has audio off, where no
+ * speaker plays anything to name. There the page has no microphone permission
+ * yet, and the user's yes to the prompt is a grant made as the button is
+ * clicked; the no that comes first is a request failing as a refused one does.
  */
 async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promise<void> {
-    for (const [enabled, asks] of [['false|locked', 0], ['false', 1]] as const) {
+    for (const [name, value, asks] of [['microphone_enabled', 'false|locked', 0], ['audio_enabled', 'false', 0], ['microphone_enabled', 'false', 1]] as const) {
         if (asks && mode !== 'websockets') continue;
-        const { url } = await host.start({ label: `${mode}-settings-${asks}`, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: 'default', SELKIES_MICROPHONE_ENABLED: enabled } });
+        const setting = `${name}=${value}`;
+        const { url } = await host.start({ label: `${mode}-settings-${name}-${asks}`, mode, env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_UI_LAYOUT: 'default', [`SELKIES_${name.toUpperCase()}`]: value } });
         const [browser, page] = await launch(url, mode, asks === 1);
         try {
             await (mode === 'websockets' ? waitWsVideo(page) : waitWrVideo(page));
@@ -103,11 +105,15 @@ async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promis
             if (asks) await waitFor(async () => (await askCount()) >= asks, 10);
             else await sleep(2000);
             const asked = await askCount();
-            res.check(`microphone_enabled=${enabled}: the audio settings ask for a microphone ${asks ? 'once' : 'never, watched for 2 s'}`, shown && asked === asks, `shown=${shown} asked=${asked}`);
+            res.check(`${setting}: the audio settings ask for a microphone ${asks ? 'once' : 'never, watched for 2 s'}`, shown && asked === asks, `shown=${shown} asked=${asked}`);
             const speakers = (): Promise<number> => page.locator('#audioOutputSelect option').count();
             const button = page.locator('#audioOutputsAsk');
             if (asks) {
-                res.check(`microphone_enabled=${enabled}: no button is needed to name the speakers`, (await button.count()) === 0 && (await speakers()) > 1, `speakers=${await speakers()}`);
+                res.check(`${setting}: no button is needed to name the speakers`, (await button.count()) === 0 && (await speakers()) > 1, `speakers=${await speakers()}`);
+                continue;
+            }
+            if (name === 'audio_enabled') {
+                res.check(`${setting}: no button asks to name the speakers`, (await button.count()) === 0, `button=${await button.count()}`);
                 continue;
             }
             const offered = (await button.count()) > 0;
@@ -117,7 +123,7 @@ async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promis
                 await waitFor(async () => (await page.locator('html').getAttribute('data-deny')) === null && (await button.count()) > 0, 5);
             }
             const again = (await button.count()) > 0;
-            res.check(`microphone_enabled=${enabled}: a request the user turned down leaves the button to ask again`, offered && again, `offered=${offered} again=${again}`);
+            res.check(`${setting}: a request the user turned down leaves the button to ask again`, offered && again, `offered=${offered} again=${again}`);
             const before = await speakers();
             if (again) {
                 await page.context().grantPermissions(['microphone']);
@@ -126,7 +132,7 @@ async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promis
             await waitFor(async () => (await speakers()) > before, 10);
             const askedThen = await askCount();
             const after = await speakers();
-            res.check(`microphone_enabled=${enabled}: a button there asks once and names the speakers`, offered && askedThen === 1 && after > before && (await button.count()) === 0,
+            res.check(`${setting}: a button there asks once and names the speakers`, offered && askedThen === 1 && after > before && (await button.count()) === 0,
                 `offered=${offered} asked=${askedThen} speakers ${before} -> ${after}`);
         } finally {
             await browser.close();
