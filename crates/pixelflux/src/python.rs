@@ -1572,6 +1572,14 @@ impl PyScreenCapture {
             .map_err(PyErr::from)
     }
 
+    /// Whether the app compositor advertises a data-control manager, which every other
+    /// `clipboard_*_app` call needs; an error only when it could not be asked.
+    fn clipboard_data_control_app(&self, py: Python<'_>, display: String) -> PyResult<bool> {
+        let c = self.0.clone();
+        py.detach(move || c.clipboard_data_control_app(&display))
+            .map_err(PyErr::from)
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     fn clipboard_types_app(&self, py: Python<'_>, display: String) -> PyResult<Vec<String>> {
         let c = self.0.clone();

@@ -257,7 +257,7 @@ impl Clipboard {
         let mut secret_out = false;
         while self.running.load(Ordering::Relaxed) {
             let separate = wayland && self.has_separate_app_compositor();
-            let host_bridge = separate && self.uses_host_xwayland_bridge();
+            let host_bridge = separate && self.host_xwayland_bridge().await.is_some();
             if separate && !host_bridge {
                 discover_wait = APP_WATCH_RETRY_INITIAL;
                 if let Some(monitor) = x11.take() {

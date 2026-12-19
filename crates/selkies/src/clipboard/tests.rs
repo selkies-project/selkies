@@ -24,7 +24,8 @@ use super::outbound::{CHUNK_SIZE, ClientId, ClipboardHost};
 use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PasteKeys};
 use super::x11::{Atoms, Reply, read_selection};
 use super::{
-    Clipboard, CompositorClipboard, Entry, PNG_WAIT, Payload, Policy, Session, native_payload, png,
+    Clipboard, CompositorClipboard, Entry, HostClipboard, PNG_WAIT, Payload, Policy, Session,
+    native_payload, png,
 };
 use crate::core::Role;
 
@@ -293,6 +294,12 @@ impl Session for FakeSession {
     fn x11_session_display(&self) -> Option<String> {
         self.x11_session_display.lock().clone()
     }
+
+    fn host_xwayland_display(&self) -> Option<String> {
+        (self.wayland && self.host_capture)
+            .then(|| self.x11_session_display.lock().clone())
+            .flatten()
+    }
 }
 
 /// pixelflux's clipboard surface: the capture compositor's sink and offer, and an app
@@ -406,6 +413,14 @@ impl CompositorClipboard for FakeCompositor {
         }
         self.offers.lock().push((entries, Instant::now()));
         Ok(())
+    }
+
+    fn clipboard_data_control_app(&self, _display: &str) -> Result<bool, String> {
+        match self.dc_error.lock().clone() {
+            Some(e) if e == NO_DC => Ok(false),
+            Some(e) => Err(e),
+            None => Ok(true),
+        }
     }
 
     fn clipboard_types_app(&self, _display: &str) -> Result<Vec<String>, String> {
@@ -2688,29 +2703,68 @@ async fn the_x11_session_moves_copies_both_ways_without_an_echo() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
 
-/// A separate app compositor that reaches its clipboard through the host compositor's
-/// Xwayland selection bridge is the host-capture bridge; a plain session's unbridged
-/// Xwayland is not.
-#[test]
-fn host_capture_app_compositor_uses_the_xwayland_bridge() {
-    let nested = FakeSession::wayland(true, "wayland-0");
-    *nested.x11_session_display.lock() = Some(":0".into());
-    assert!(
-        !Session::uses_host_xwayland_bridge(&*nested),
-        "a nested compositor stays on data-control even with an Xwayland display"
-    );
+/// Under host capture the host's own Xwayland bridge carries the clipboard only where the host
+/// offers no data-control, and each answer holds: a host offering data-control keeps it while
+/// its Xwayland runs, a host that could not be asked is asked again, an Xwayland the host starts
+/// later is taken up, and a nested compositor without data-control never takes the bridge.
+#[tokio::test]
+async fn host_capture_takes_the_xwayland_bridge_only_without_data_control() {
+    let handler = |session: Arc<FakeSession>, dc_error: Option<&str>| {
+        let comp = FakeCompositor::new();
+        *comp.dc_error.lock() = dc_error.map(str::to_string);
+        let h = Clipboard::new(controller(), session, Some(comp.clone()), policy("true", false));
+        (h, comp)
+    };
     let host = FakeSession::host_wayland(true, "wayland-0");
-    assert!(!Session::uses_host_xwayland_bridge(&*host));
     *host.x11_session_display.lock() = Some(":0".into());
-    assert!(
-        Session::uses_host_xwayland_bridge(&*host),
-        "host capture on a separate compositor with a live Xwayland is bridged"
+
+    let (h, comp) = handler(host.clone(), Some(NO_DC));
+    assert_eq!(
+        h.host_xwayland_bridge().await.as_deref(),
+        Some(":0"),
+        "no data-control and a live Xwayland: bridged"
     );
-    let direct = FakeSession::wayland(false, "wayland-1");
-    *direct.x11_session_display.lock() = Some(":0".into());
-    assert!(
-        !Session::uses_host_xwayland_bridge(&*direct),
-        "a plain session with an unbridged Xwayland is not the host bridge"
+    *comp.dc_error.lock() = None;
+    assert_eq!(h.host_xwayland_bridge().await.as_deref(), Some(":0"));
+
+    let (h, _) = handler(host.clone(), None);
+    assert_eq!(
+        h.host_xwayland_bridge().await,
+        None,
+        "a host offering data-control keeps it"
+    );
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::DataControl);
+
+    let (h, comp) = handler(host.clone(), Some("connect wayland-0: Connection refused"));
+    assert_eq!(h.host_xwayland_bridge().await, None);
+    assert_eq!(
+        h.host_clipboard.lock().0,
+        HostClipboard::Unknown,
+        "a host that could not be asked is not settled"
+    );
+    *comp.dc_error.lock() = Some(NO_DC.into());
+    h.host_clipboard.lock().1 = None;
+    assert_eq!(h.host_xwayland_bridge().await.as_deref(), Some(":0"));
+
+    let late = FakeSession::host_wayland(true, "wayland-0");
+    let (h, _) = handler(late.clone(), Some(NO_DC));
+    assert_eq!(h.host_xwayland_bridge().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::NoDataControl);
+    *late.x11_session_display.lock() = Some(":0".into());
+    h.host_clipboard.lock().1 = None;
+    assert_eq!(
+        h.host_xwayland_bridge().await.as_deref(),
+        Some(":0"),
+        "an Xwayland the host starts later is taken up on the next probe"
+    );
+
+    let nested = FakeSession::wayland(true, "wayland-9");
+    *nested.x11_session_display.lock() = Some(":0".into());
+    let (h, _) = handler(nested, Some(NO_DC));
+    assert_eq!(
+        h.host_xwayland_bridge().await,
+        None,
+        "a nested compositor without data-control stays off the bridge"
     );
 }
 

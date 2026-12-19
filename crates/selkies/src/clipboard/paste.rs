@@ -133,7 +133,7 @@ impl Clipboard {
     fn paste_sends(&self) -> Option<Arc<dyn CompositorClipboard>> {
         if !self.is_wayland()
             || !self.has_separate_app_compositor()
-            || self.uses_host_xwayland_bridge()
+            || self.host_bridge_display().is_some()
         {
             return None;
         }
@@ -174,9 +174,9 @@ impl Clipboard {
     /// Drop the session's selection: what an injection leaves behind when there was nothing to
     /// restore, since an empty clipboard stays empty for the user. The capture compositor does
     /// not echo its own selection back, so its cached copy goes too, or a later fetch would
-    /// read the typed text.
+    /// read the typed text. On the host's Xwayland bridge the X11 ownership goes.
     pub async fn clear_selection(&self) {
-        if self.uses_host_xwayland_bridge() {
+        if self.host_xwayland_bridge().await.is_some() {
             let outcome = match self.ensure_x11_monitor().await {
                 Some(monitor) => match self.clear_x11_monitor(monitor).await {
                     Ok(true) => Ok(()),

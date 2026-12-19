@@ -11010,6 +11010,13 @@ impl ScreenCapture {
         .map_err(Error::Capture)
     }
 
+    /// Whether the app compositor advertises a data-control manager, which every other
+    /// `clipboard_*_app` call needs; an error only when it could not be asked.
+    pub fn clipboard_data_control_app(&self, display: &str) -> Result<bool, Error> {
+        crate::wayland::dcclient::offers_data_control(&app_socket_path(display)?)
+            .map_err(Error::Capture)
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     pub fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, Error> {
         (crate::wayland::dcclient::list_types(&app_socket_path(display)?)).map_err(Error::Capture)
