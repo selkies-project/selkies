@@ -465,6 +465,19 @@ fn open_device(
     Ok((conn, queue, state, device))
 }
 
+/// Whether the compositor at `socket_path` advertises either data-control manager; an error
+/// only when it could not be asked.
+pub(crate) fn offers_data_control(socket_path: &str) -> Result<bool, String> {
+    let stream =
+        UnixStream::connect(socket_path).map_err(|e| format!("connect {socket_path}: {e}"))?;
+    let conn = Connection::from_socket(stream).map_err(|e| format!("wayland setup: {e}"))?;
+    let mut queue = conn.new_event_queue();
+    let _registry = conn.display().get_registry(&queue.handle(), ());
+    let mut state = DcState::default();
+    bounded_roundtrip(&conn, &mut queue, &mut state)?;
+    Ok(state.manager_ext.is_some() || state.manager_wlr.is_some())
+}
+
 /// Mimes offered by the current selection (empty when nothing is copied).
 pub(crate) fn list_types(socket_path: &str) -> Result<Vec<String>, String> {
     let (_conn, _queue, state, device) = open_device(socket_path)?;

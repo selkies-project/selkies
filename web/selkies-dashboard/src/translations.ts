@@ -17,6 +17,7 @@ export type Dictionary = { [key: string]: string | string[] | Dictionary };
 const en: Dictionary = {
     selkiesLogoAlt: "Selkies Logo",
     projectLinkLabel: "Selkies project on GitHub",
+    projectLinkTitled: "{title} (Selkies project on GitHub)",
     toggleThemeTitle: "Toggle Theme",
     fullscreenTitle: "Enter Fullscreen",
     gamingModeTitle: "Gaming Mode",
@@ -499,6 +500,7 @@ const en: Dictionary = {
 const es: Dictionary = {
     selkiesLogoAlt: "Logo de Selkies",
     projectLinkLabel: "Proyecto Selkies en GitHub",
+    projectLinkTitled: "{title} (Proyecto Selkies en GitHub)",
     toggleThemeTitle: "Cambiar Tema",
     fullscreenTitle: "Entrar en Pantalla Completa",
     gamingModeTitle: "Modo Juego",
@@ -981,6 +983,7 @@ const es: Dictionary = {
 const zh_cn: Dictionary = {
     selkiesLogoAlt: "Selkies 徽标",
     projectLinkLabel: "GitHub 上的 Selkies 项目",
+    projectLinkTitled: "{title}（GitHub 上的 Selkies 项目）",
     toggleThemeTitle: "切换主题",
     fullscreenTitle: "进入全屏",
     gamingModeTitle: "游戏模式",
@@ -1463,6 +1466,7 @@ const zh_cn: Dictionary = {
 const zh_tw: Dictionary = {
     selkiesLogoAlt: "Selkies 標誌",
     projectLinkLabel: "GitHub 上的 Selkies 專案",
+    projectLinkTitled: "{title}（GitHub 上的 Selkies 專案）",
     toggleThemeTitle: "切換介面風格",
     fullscreenTitle: "切換全螢幕模式",
     gamingModeTitle: "遊戲模式",
@@ -1945,6 +1949,7 @@ const zh_tw: Dictionary = {
 const hi: Dictionary = {
     selkiesLogoAlt: "सेल्कीस लोगो",
     projectLinkLabel: "GitHub पर सेल्कीस प्रोजेक्ट",
+    projectLinkTitled: "{title} (GitHub पर सेल्कीस प्रोजेक्ट)",
     toggleThemeTitle: "थीम बदलें",
     fullscreenTitle: "फुलस्क्रीन दर्ज करें",
     gamingModeTitle: "गेमिंग मोड",
@@ -2427,6 +2432,7 @@ const hi: Dictionary = {
 const pt: Dictionary = {
     selkiesLogoAlt: "Logo Selkies",
     projectLinkLabel: "Projeto Selkies no GitHub",
+    projectLinkTitled: "{title} (Projeto Selkies no GitHub)",
     toggleThemeTitle: "Alternar Tema",
     fullscreenTitle: "Entrar em Tela Cheia",
     gamingModeTitle: "Modo de Jogo",
@@ -2909,6 +2915,7 @@ const pt: Dictionary = {
 const fr: Dictionary = {
     selkiesLogoAlt: "Logo Selkies",
     projectLinkLabel: "Projet Selkies sur GitHub",
+    projectLinkTitled: "{title} (Projet Selkies sur GitHub)",
     toggleThemeTitle: "Changer de thème",
     fullscreenTitle: "Passer en plein écran",
     gamingModeTitle: "Mode Jeu",
@@ -3391,6 +3398,7 @@ const fr: Dictionary = {
 const ru: Dictionary = {
     selkiesLogoAlt: "Логотип Selkies",
     projectLinkLabel: "Проект Selkies на GitHub",
+    projectLinkTitled: "{title} (Проект Selkies на GitHub)",
     toggleThemeTitle: "Переключить тему",
     fullscreenTitle: "Войти в полноэкранный режим",
     gamingModeTitle: "Игровой режим",
@@ -3873,6 +3881,7 @@ const ru: Dictionary = {
 const de: Dictionary = {
     selkiesLogoAlt: "Selkies-Logo",
     projectLinkLabel: "Selkies-Projekt auf GitHub",
+    projectLinkTitled: "{title} (Selkies-Projekt auf GitHub)",
     toggleThemeTitle: "Theme wechseln",
     fullscreenTitle: "Vollbildmodus aktivieren",
     gamingModeTitle: "Gaming-Modus",
@@ -4355,6 +4364,7 @@ const de: Dictionary = {
 const tr: Dictionary = {
     selkiesLogoAlt: "Selkies Logosu",
     projectLinkLabel: "GitHub'da Selkies projesi",
+    projectLinkTitled: "{title} (GitHub'da Selkies projesi)",
     toggleThemeTitle: "Temayı Değiştir",
     fullscreenTitle: "Tam Ekrana Gir",
     gamingModeTitle: "Oyun Modu",
@@ -4837,6 +4847,7 @@ const tr: Dictionary = {
 const it: Dictionary = {
     selkiesLogoAlt: "Logo Selkies",
     projectLinkLabel: "Progetto Selkies su GitHub",
+    projectLinkTitled: "{title} (Progetto Selkies su GitHub)",
     toggleThemeTitle: "Cambia Tema",
     fullscreenTitle: "Entra in Schermo Intero",
     gamingModeTitle: "Modalità Gioco",
@@ -5319,6 +5330,7 @@ const it: Dictionary = {
 const nl: Dictionary = {
     selkiesLogoAlt: "Selkies-logo",
     projectLinkLabel: "Selkies-project op GitHub",
+    projectLinkTitled: "{title} (Selkies-project op GitHub)",
     toggleThemeTitle: "Thema wisselen",
     fullscreenTitle: "Volledig scherm openen",
     gamingModeTitle: "Gaming Modus",
@@ -5801,6 +5813,7 @@ const nl: Dictionary = {
 const ar: Dictionary = {
     selkiesLogoAlt: "شعار Selkies",
     projectLinkLabel: "مشروع Selkies على GitHub",
+    projectLinkTitled: "{title} (مشروع Selkies على GitHub)",
     toggleThemeTitle: "تبديل السمة",
     fullscreenTitle: "الدخول في وضع ملء الشاشة",
     gamingModeTitle: "وضع الألعاب",
@@ -6283,6 +6296,7 @@ const ar: Dictionary = {
 const ko: Dictionary = {
     selkiesLogoAlt: "Selkies 로고",
     projectLinkLabel: "GitHub의 Selkies 프로젝트",
+    projectLinkTitled: "{title} (GitHub의 Selkies 프로젝트)",
     toggleThemeTitle: "테마 전환",
     fullscreenTitle: "전체 화면 시작",
     gamingModeTitle: "게임 모드",
@@ -6765,6 +6779,7 @@ const ko: Dictionary = {
 const ja: Dictionary = {
     selkiesLogoAlt: "Selkies ロゴ",
     projectLinkLabel: "GitHub の Selkies プロジェクト",
+    projectLinkTitled: "{title}（GitHub の Selkies プロジェクト）",
     toggleThemeTitle: "テーマを切り替え",
     fullscreenTitle: "フルスクリーンに入る",
     gamingModeTitle: "ゲームモード",
@@ -7247,6 +7262,7 @@ const ja: Dictionary = {
 const vi: Dictionary = {
     selkiesLogoAlt: "Logo Selkies",
     projectLinkLabel: "Dự án Selkies trên GitHub",
+    projectLinkTitled: "{title} (Dự án Selkies trên GitHub)",
     toggleThemeTitle: "Chuyển đổi Chủ đề",
     fullscreenTitle: "Vào Toàn màn hình",
     gamingModeTitle: "Chế độ Chơi game",
@@ -7729,6 +7745,7 @@ const vi: Dictionary = {
 const th: Dictionary = {
     selkiesLogoAlt: "โลโก้ Selkies",
     projectLinkLabel: "โปรเจกต์ Selkies บน GitHub",
+    projectLinkTitled: "{title} (โปรเจกต์ Selkies บน GitHub)",
     toggleThemeTitle: "สลับธีม",
     fullscreenTitle: "เข้าสู่โหมดเต็มหน้าจอ",
     gamingModeTitle: "โหมดเกมมิ่ง",
@@ -8211,6 +8228,7 @@ const th: Dictionary = {
 const fil: Dictionary = {
     selkiesLogoAlt: "Logo ng Selkies",
     projectLinkLabel: "Proyektong Selkies sa GitHub",
+    projectLinkTitled: "{title} (Proyektong Selkies sa GitHub)",
     toggleThemeTitle: "I-toggle ang Tema",
     fullscreenTitle: "Pumasok sa Fullscreen",
     gamingModeTitle: "Modo ng Paglalaro",
@@ -8693,6 +8711,7 @@ const fil: Dictionary = {
 const da: Dictionary = {
     selkiesLogoAlt: "Selkies-logo",
     projectLinkLabel: "Selkies-projektet på GitHub",
+    projectLinkTitled: "{title} (Selkies-projektet på GitHub)",
     toggleThemeTitle: "Skift tema",
     fullscreenTitle: "Start Fuldskærm",
     gamingModeTitle: "Spiltilstand",

@@ -2234,15 +2234,19 @@ const TITLE_TAP = `
  * The installed app's name apart from the dashboard's text: `ui_app_name`
  * set names the app, and unset or blank leaves it to `ui_title`. The served
  * page names the tab, escaped, so the tab shows that name from its first
- * paint and never "Selkies", and so does the manifest; the dashboard's header
- * keeps `ui_title`, its link to the project labeled as one. Over WebRTC the
- * manifest's fetch fails, which leaves the page's own name.
+ * paint and never "Selkies", and so does the manifest; the dashboard keeps
+ * `ui_title`, and its links to the project are named as the project's site,
+ * after the text they show: the sidebar's heading (set and blank) by that
+ * text first, the toolbar's logo (unset), which shows none, by the site
+ * alone. Over WebRTC the manifest's fetch fails, which leaves the page's own
+ * name.
  */
 async function appNameBlock(host: Host, mode: string, appName: string | undefined): Promise<Checks> {
     const label = `${mode} ${appName === undefined ? 'unset' : appName ? 'set' : 'blank'}`;
     const res = new Checks(`app-name ${label}`);
     const env: Record<string, string> = { SELKIES_UI_TITLE: DASH_TITLE, ...(appName === undefined ? {} : { SELKIES_UI_APP_NAME: appName }) };
-    const url = await dashboardServer(host, `app-name-${label.replace(' ', '-')}`, 'default', mode, env);
+    const layout = appName === undefined ? 'wish' : 'default';
+    const url = await dashboardServer(host, `app-name-${label.replace(' ', '-')}`, layout, mode, env);
     const want = appName || DASH_TITLE;
     try {
         const escaped = want.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
@@ -2262,10 +2266,17 @@ async function appNameBlock(host: Host, mode: string, appName: string | undefine
             await sleep(1000);
             const titles = await ev<string[]>(page, 'window.__titles || []');
             res.check('the tab shows the name from its first paint on, and nothing else', titles.length > 0 && titles.every((t) => t === want), titles);
-            const header = await ev<{ text?: string; label?: string | null }>(page,
-                "(() => { const a = document.querySelector('.sidebar-header a'); return { text: a?.querySelector('h2')?.textContent, label: a?.getAttribute('aria-label') }; })()");
-            res.check("the dashboard's header shows ui_title", header.text === DASH_TITLE, header);
-            res.check('its link is labeled as the project site', header.label === 'Selkies project on GitHub', header);
+            if (layout === 'default') {
+                const header = await ev<{ text?: string; label?: string | null }>(page,
+                    "(() => { const a = document.querySelector('.sidebar-header a'); return { text: a?.querySelector('h2')?.textContent, label: a?.getAttribute('aria-label') }; })()");
+                res.check("the dashboard's header shows ui_title", header.text === DASH_TITLE, header);
+                res.check('its link is named by that text, then the project site', header.label === `${DASH_TITLE} (Selkies project on GitHub)`, header);
+            } else {
+                const logo = await ev<{ title?: string | null; label?: string | null; text?: string }>(page,
+                    "(() => { const a = document.querySelector('a[href=\"https://github.com/selkies-project/selkies\"]'); return { title: a?.getAttribute('title'), label: a?.getAttribute('aria-label'), text: a?.textContent }; })()");
+                res.check("the toolbar's logo is titled ui_title and shows no text", logo.title === DASH_TITLE && logo.text === '', logo);
+                res.check('its link is named as the project site', logo.label === 'Selkies project on GitHub', logo);
+            }
         } finally {
             await browser.close();
         }

@@ -2277,16 +2277,25 @@ async fn nested_compositor_routes_text_to_the_virtual_keyboard() {
 
 /// Without the virtual keyboard, text the seat cannot place rides KWin's fake-input keysyms
 /// where the compositor offers them, spelled from its keymap where it can be, with the held
-/// Shift released around them, and the clipboard paste only where it does not.
+/// Shift released around them, and the clipboard paste only for what that keymap cannot spell,
+/// or for all of it where the fake input is missing.
 #[tokio::test]
 async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
-    struct PasteSink(Arc<std::sync::Mutex<Vec<String>>>);
+    /// Each pasted text, with how many batches the fake input had typed by then.
+    struct PasteSink(Arc<std::sync::Mutex<Vec<(String, usize)>>>, Arc<FakeSeat>);
     #[async_trait::async_trait]
     impl super::ClipboardSink for PasteSink {
         async fn handle(&self, _conn: ConnId, _msg: &str) {}
         async fn paste_hold(&self, _keysym: u32) {}
         async fn paste_text(&self, text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> bool {
-            self.0.lock().unwrap().push(text.to_string());
+            let typed = self
+                .1
+                .fake_input
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, Vec::len);
+            self.0.lock().unwrap().push((text.to_string(), typed));
             true
         }
         fn notify_app_compositor(&self) {}
@@ -2299,7 +2308,7 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
     *seat.fake_input.lock().unwrap() = Some(Vec::new());
     let (h, _) = wayland(seat.clone(), true);
     let pasted = Arc::new(std::sync::Mutex::new(Vec::new()));
-    h.set_clipboard(Arc::new(PasteSink(pasted.clone())));
+    h.set_clipboard(Arc::new(PasteSink(pasted.clone(), seat.clone())));
     h.start_tasks();
     send(&h, &["co,end,äé"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2319,13 +2328,25 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
     );
     assert!(pasted.lock().unwrap().is_empty(), "and nothing pasted");
 
-    send(&h, &["co,end,ä漢"], A).await;
+    send(&h, &["co,end,ł漢字ä"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send(&h, &["co,end,漢ö"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
-        *pasted.lock().unwrap(),
-        ["ä漢"],
-        "several keysyms with one the keymap cannot spell are pasted whole"
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|t| t[3..].to_vec()),
+        Some(vec![vec![0x01B3], vec![0xE4], vec![0xF6]]),
+        "among several keysyms, the ones the keymap spells are typed"
     );
+    assert_eq!(
+        *pasted.lock().unwrap(),
+        [("漢字".to_string(), 4), ("漢".to_string(), 5)],
+        "and only the ones it cannot spell are pasted, each in its place"
+    );
+    pasted.lock().unwrap().clear();
 
     let shift = seat.pressed();
     send(&h, &["kd,65505"], A).await;
@@ -2352,12 +2373,18 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
     send(&h, &["ku,65505"], A).await;
 
     *seat.fake_input.lock().unwrap() = None;
-    send(&h, &["co,end,ö"], A).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    for text in ["ö", "ä漢", "漢ä"] {
+        send(&h, &[&format!("co,end,{text}")], A).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
     assert_eq!(
         *pasted.lock().unwrap(),
-        ["ä漢", "ö"],
-        "a compositor without it gets the paste"
+        [
+            ("ö".to_string(), 0),
+            ("ä漢".to_string(), 0),
+            ("漢ä".to_string(), 0)
+        ],
+        "a compositor without it gets each batch as one paste"
     );
     h.disconnect().await;
 }

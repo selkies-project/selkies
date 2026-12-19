@@ -24,7 +24,8 @@ use super::outbound::{CHUNK_SIZE, ClientId, ClipboardHost};
 use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PasteKeys};
 use super::x11::{Atoms, Reply, read_selection};
 use super::{
-    Clipboard, CompositorClipboard, Entry, PNG_WAIT, Payload, Policy, Session, native_payload, png,
+    Clipboard, CompositorClipboard, Entry, HostClipboard, PNG_WAIT, Payload, Policy, Session,
+    native_payload, png,
 };
 use crate::core::Role;
 
@@ -218,6 +219,7 @@ impl ClipboardHost for FakeHost {
 /// The session's topology.
 struct FakeSession {
     wayland: bool,
+    host_capture: bool,
     separate: AtomicBool,
     app_display: String,
     x11_display: Option<String>,
@@ -231,6 +233,7 @@ impl FakeSession {
     fn x11(display: Option<&str>) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             wayland: false,
+            host_capture: false,
             separate: AtomicBool::new(false),
             app_display: String::new(),
             x11_display: display.map(str::to_string),
@@ -241,8 +244,17 @@ impl FakeSession {
     }
 
     fn wayland(separate: bool, app_display: &str) -> Arc<FakeSession> {
+        Self::wayland_session(separate, app_display, false)
+    }
+
+    fn host_wayland(separate: bool, app_display: &str) -> Arc<FakeSession> {
+        Self::wayland_session(separate, app_display, true)
+    }
+
+    fn wayland_session(separate: bool, app_display: &str, host_capture: bool) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             wayland: true,
+            host_capture,
             separate: AtomicBool::new(separate),
             app_display: app_display.into(),
             x11_display: None,
@@ -256,6 +268,10 @@ impl FakeSession {
 impl Session for FakeSession {
     fn is_wayland(&self) -> bool {
         self.wayland
+    }
+
+    fn is_host_capture(&self) -> bool {
+        self.host_capture
     }
 
     fn app_display(&self) -> String {
@@ -277,6 +293,12 @@ impl Session for FakeSession {
 
     fn x11_session_display(&self) -> Option<String> {
         self.x11_session_display.lock().clone()
+    }
+
+    fn host_xwayland_display(&self) -> Option<String> {
+        (self.wayland && self.host_capture)
+            .then(|| self.x11_session_display.lock().clone())
+            .flatten()
     }
 }
 
@@ -391,6 +413,14 @@ impl CompositorClipboard for FakeCompositor {
         }
         self.offers.lock().push((entries, Instant::now()));
         Ok(())
+    }
+
+    fn clipboard_data_control_app(&self, _display: &str) -> Result<bool, String> {
+        match self.dc_error.lock().clone() {
+            Some(e) if e == NO_DC => Ok(false),
+            Some(e) => Err(e),
+            None => Ok(true),
+        }
     }
 
     fn clipboard_types_app(&self, _display: &str) -> Result<Vec<String>, String> {
@@ -2435,6 +2465,57 @@ impl LiveMonitor {
             .unwrap()
             .unwrap()
     }
+
+    async fn clear(&self) -> bool {
+        let m = self.0.clone();
+        tokio::task::spawn_blocking(move || m.clear())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// A clear drops what the monitor still owns and leaves a selection another client took since:
+/// a copy made after an injection outlives the injection's clear.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Xvfb and xclip"]
+async fn x11_monitor_clears_only_the_selections_it_still_owns() {
+    let x = PrivateX::start();
+    let monitor = LiveMonitor(Arc::new(
+        super::X11Monitor::new(Some(&x.display)).expect("monitor builds"),
+    ));
+    assert!(
+        monitor
+            .offer(text_entries(&[("text/plain", b"typed")]))
+            .await
+    );
+    assert!(monitor.clear().await, "the clear ran");
+    assert!(!monitor.0.owns_selection());
+    assert_eq!(
+        x.xclip_out(&["-selection", "clipboard", "-o"]).await,
+        b"",
+        "the injected text is gone from CLIPBOARD"
+    );
+    assert_eq!(x.xclip_out(&["-selection", "primary", "-o"]).await, b"");
+
+    assert!(
+        monitor
+            .offer(text_entries(&[("text/plain", b"typed")]))
+            .await
+    );
+    x.xclip_copy("primary", b"selected").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(monitor.clear().await);
+    assert_eq!(
+        x.xclip_out(&["-selection", "clipboard", "-o"]).await,
+        b"",
+        "CLIPBOARD, still the monitor's, is cleared"
+    );
+    assert_eq!(
+        x.xclip_out(&["-selection", "primary", "-o"]).await,
+        b"selected",
+        "PRIMARY, taken since, is left as it is"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2671,6 +2752,76 @@ async fn the_x11_session_moves_copies_both_ways_without_an_echo() {
     );
     h.stop();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+/// Under host capture the host's own Xwayland bridge carries the clipboard only where the host
+/// offers no data-control, and each answer holds: a host offering data-control keeps it while
+/// its Xwayland runs, a host that could not be asked is asked again, an Xwayland the host starts
+/// later is taken up, and a nested compositor without data-control never takes the bridge.
+#[tokio::test]
+async fn host_capture_takes_the_xwayland_bridge_only_without_data_control() {
+    let handler = |session: Arc<FakeSession>, dc_error: Option<&str>| {
+        let comp = FakeCompositor::new();
+        *comp.dc_error.lock() = dc_error.map(str::to_string);
+        let h = Clipboard::new(
+            controller(),
+            session,
+            Some(comp.clone()),
+            policy("true", false),
+        );
+        (h, comp)
+    };
+    let host = FakeSession::host_wayland(true, "wayland-0");
+    *host.x11_session_display.lock() = Some(":0".into());
+
+    let (h, comp) = handler(host.clone(), Some(NO_DC));
+    assert_eq!(
+        h.host_xwayland_bridge().await.as_deref(),
+        Some(":0"),
+        "no data-control and a live Xwayland: bridged"
+    );
+    *comp.dc_error.lock() = None;
+    assert_eq!(h.host_xwayland_bridge().await.as_deref(), Some(":0"));
+
+    let (h, _) = handler(host.clone(), None);
+    assert_eq!(
+        h.host_xwayland_bridge().await,
+        None,
+        "a host offering data-control keeps it"
+    );
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::DataControl);
+
+    let (h, comp) = handler(host.clone(), Some("connect wayland-0: Connection refused"));
+    assert_eq!(h.host_xwayland_bridge().await, None);
+    assert_eq!(
+        h.host_clipboard.lock().0,
+        HostClipboard::Unknown,
+        "a host that could not be asked is not settled"
+    );
+    *comp.dc_error.lock() = Some(NO_DC.into());
+    h.host_clipboard.lock().1 = None;
+    assert_eq!(h.host_xwayland_bridge().await.as_deref(), Some(":0"));
+
+    let late = FakeSession::host_wayland(true, "wayland-0");
+    let (h, _) = handler(late.clone(), Some(NO_DC));
+    assert_eq!(h.host_xwayland_bridge().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::NoDataControl);
+    *late.x11_session_display.lock() = Some(":0".into());
+    h.host_clipboard.lock().1 = None;
+    assert_eq!(
+        h.host_xwayland_bridge().await.as_deref(),
+        Some(":0"),
+        "an Xwayland the host starts later is taken up on the next probe"
+    );
+
+    let nested = FakeSession::wayland(true, "wayland-9");
+    *nested.x11_session_display.lock() = Some(":0".into());
+    let (h, _) = handler(nested, Some(NO_DC));
+    assert_eq!(
+        h.host_xwayland_bridge().await,
+        None,
+        "a nested compositor without data-control stays off the bridge"
+    );
 }
 
 // --- a real compositor ----------------------------------------------------------------------
