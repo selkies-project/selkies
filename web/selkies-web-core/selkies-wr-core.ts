@@ -3066,6 +3066,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			dataBytes = new TextEncoder().encode(data);
 			mimeType = 'text/plain';
 		}
+		// Taken before the digest, so an older copy still being digested cannot overtake a newer one.
+		const isNewest = clipboardSync.startSend();
 		// Binary content is compared by the digest the worker takes, so the page
 		// does not walk a payload of any size to decide whether to send it.
 		let subject: string | ArrayBuffer | Uint8Array<ArrayBufferLike> | ClipboardDigest = data;
@@ -3079,7 +3081,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			skip('already the current clipboard', 'clipboardSkipUnchanged');
 			return;
 		}
-		const isNewest = clipboardSync.startSend();
 		const onSameChannel = webrtc.holdDataChannel();
 		try {
 			await sendClipboardChunked(dataBytes, mimeType, {
