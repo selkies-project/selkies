@@ -8,15 +8,17 @@
  * The desktop side the suites drive through command-line tools: the sound
  * server's modules (`pactl`), the Wayland compositor's selection
  * (`wl-clipboard`), and the X display's window manager and windows
- * (`openbox`, `wmctrl`).
+ * (`openbox`, `wmctrl`), and the session managers a suite runs over the
+ * session (`Desktop`).
  * @module
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 
 import { sleep, WORKDIR } from './env.ts';
+import { x11Managed } from './game.ts';
 
 /**
  * Load a null sink named `name`. Nothing is loaded when a sink of that name
@@ -184,4 +186,126 @@ export function desktopWindow(): [number, number, number, number] | null {
         }
     }
     return null;
+}
+
+/** Whether a process has ended. */
+const exited = (proc: ChildProcess): boolean => proc.exitCode !== null || proc.signalCode !== null;
+
+/**
+ * A session manager started the way the images run it: openbox or kwin_x11
+ * on the X test display; labwc or kwin_wayland nested on the capture
+ * compositor, sized to the stream, publishing the socket its own clients
+ * connect to. A nested kwin_wayland opens its restricted globals (fake input,
+ * screencast) to the server only under `KWIN_WAYLAND_NO_PERMISSION_CHECKS`,
+ * as the KDE images run it.
+ */
+export class Desktop {
+    readonly name: string;
+    readonly wayland: boolean;
+    proc: ChildProcess | null = null;
+    socket: string | null = null;
+    why = '';
+    private readonly runtime: string;
+    private readonly size: readonly [number, number];
+
+    /**
+     * @param name `openbox`, `kwin`, or `labwc`.
+     * @param wayland Whether it is nested on the capture compositor rather than managing the X test display.
+     * @param runtime The server's runtime directory, where the sockets are.
+     * @param size The stream's size, which a nested compositor's output takes.
+     */
+    constructor(name: string, wayland: boolean, runtime: string, size: readonly [number, number]) {
+        this.name = name;
+        this.wayland = wayland;
+        this.runtime = runtime;
+        this.size = size;
+    }
+
+    private get binary(): string {
+        return this.name === 'openbox' ? 'openbox' : this.name === 'kwin' ? (this.wayland ? 'kwin_wayland' : 'kwin_x11') : 'labwc';
+    }
+
+    private get logPath(): string {
+        return join(WORKDIR, `${this.binary}.log`);
+    }
+
+    async start(capture: string): Promise<boolean> {
+        if (!onPath(this.binary)) {
+            this.why = `${this.binary} not installed`;
+            return false;
+        }
+        if (this.name === 'kwin' && !onPath('dbus-run-session')) {
+            this.why = 'dbus-run-session not installed';
+            return false;
+        }
+        const log = openSync(this.logPath, 'w');
+        const run = (cmd: string[], env: NodeJS.ProcessEnv): void => {
+            this.proc = spawn(cmd[0], cmd.slice(1), { env, stdio: ['ignore', log, log], detached: true });
+        };
+        if (!this.wayland) {
+            const display = process.env.E2E_DISPLAY ?? '';
+            run(this.name === 'openbox' ? ['openbox', '--replace'] : ['dbus-run-session', '--', 'kwin_x11', '--replace'], { ...process.env, DISPLAY: display });
+            return this.wait(() => x11Managed(display), `${this.binary} never took the display`);
+        }
+        if (!capture) {
+            this.why = 'the capture compositor announced no socket';
+            return false;
+        }
+        const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', XDG_RUNTIME_DIR: this.runtime, WAYLAND_DISPLAY: capture };
+        if (this.name === 'labwc') {
+            // labwc picks its socket name; its startup command runs with that
+            // name exported, so the command is what publishes it.
+            const marker = join(WORKDIR, 'labwc-session-socket');
+            if (existsSync(marker)) unlinkSync(marker);
+            run(['labwc', '-s', `sh -c 'echo "$WAYLAND_DISPLAY" > ${marker}'`], { ...env, WLR_BACKENDS: 'wayland', WLR_WL_OUTPUTS: '1' });
+            if (!(await this.wait(() => existsSync(marker) && statSync(marker).size > 0, 'labwc never published its socket'))) return false;
+            this.socket = readFileSync(marker, 'utf8').trim();
+        } else {
+            this.socket = `wayland-kwin-${process.pid}`;
+            // KWin hides its restricted globals (fake input, screencast) from
+            // clients it did not start unless told not to; pixelflux reaches a
+            // nested KWin only under this, as the KDE images run it.
+            run(['dbus-run-session', '--', 'kwin_wayland', '--wayland-display', capture, '--socket', this.socket, '--width', String(this.size[0]), '--height', String(this.size[1]),
+                '--no-lockscreen', '--no-global-shortcuts', '--no-kactivities'], { ...env, KWIN_WAYLAND_NO_PERMISSION_CHECKS: '1' });
+            const path = join(this.runtime, this.socket);
+            if (!(await this.wait(() => existsSync(path), 'kwin_wayland never opened its socket'))) return false;
+        }
+        // The nested compositor's own window has to map on the capture
+        // compositor before the pointer can reach anything inside it.
+        await sleep(2000);
+        return true;
+    }
+
+    private async wait(ready: () => boolean, why: string, timeoutS = 20): Promise<boolean> {
+        for (const until = Date.now() + timeoutS * 1000; Date.now() < until;) {
+            if (ready()) return true;
+            if (this.proc !== null && exited(this.proc)) {
+                const tail = existsSync(this.logPath) ? readFileSync(this.logPath, 'utf8').trimEnd().split('\n').slice(-3).join('\n') : '';
+                this.why = `${this.name} exited with ${this.proc.exitCode ?? this.proc.signalCode}: ${tail}`;
+                return false;
+            }
+            await sleep(250);
+        }
+        this.why = why;
+        return false;
+    }
+
+    /**
+     * Ends the manager and everything it started: a KWin runs under
+     * dbus-run-session, and ending only that would leave it holding the display
+     * and its socket for the suites that follow.
+     */
+    async stop(): Promise<void> {
+        const proc = this.proc;
+        if (proc?.pid === undefined) return;
+        for (const sig of ['SIGTERM', 'SIGKILL'] as const) {
+            try {
+                process.kill(-proc.pid, sig);
+            } catch {
+                return;
+            }
+            for (const until = Date.now() + 5000; Date.now() < until && !exited(proc);) await sleep(100);
+            if (exited(proc)) return;
+        }
+    }
 }

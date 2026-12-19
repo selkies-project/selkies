@@ -37,15 +37,48 @@
 // all. The wire must carry the preedit as a rolling diff and the commit
 // exactly once.
 //
-// The page is tools/ime_client_page.html.
+// The page is tools/ime_client_page.html. The `client` block runs every
+// branch twice, once for each `ime_preedit`: `remote` streams the preedit into
+// the session as above; `page` shows it in a box on the page, so mid-syllable
+// the box holds the preedit and the wire only the syllables committed before
+// it, and every commit goes out whole with no BackSpace before it. Changing
+// the setting mid-composition carries the preedit across.
+//
+// The `completion-*` blocks are the case `page` exists for, in a real session:
+// a GTK entry (tools/gtk_entry_probe.c) that completes inline, as a browser's
+// address bar completes from its history, so after each letter that starts a
+// known word the rest of it stands selected. The page composes through
+// Blink's own IME path over CDP (f, fi, fir, fire, then the commit 🔥) and by
+// the ibus-hangul order above (한글), in each mode on its own server. That the
+// entry completes at all is checked first, by plain keys. In `remote` the
+// commit's BackSpaces take the selection rather than the preedit, so a
+// letter stays in front of the commit (f🔥, 한한글): those checks pin the
+// defect, so that the `page` pass is not a pass against a program that never
+// completed. In `page` nothing reaches the session before the commit, the box
+// shows the preedit, and the entry holds the commit alone. They run on X11
+// under the server's window manager, on the capture compositor, and with
+// kwin_wayland nested on it as the session's compositor, where text goes in
+// through KWin's fake input and a batch its keymap cannot spell by a
+// clipboard paste (the two-emoji commit). KWin types the syllable and its
+// BackSpace in order, so 한글 comes out right there in `remote` too, and each
+// commit takes seconds to land, which its waits allow for.
+import { spawn, spawnSync, type ChildProcessByStdio } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
+
 import type { Browser, Page } from '@playwright/test';
 import { chromium, test, webkit } from '@playwright/test';
 
-import { launchBrowser } from '../lib/browsers.ts';
+import { fields, stringOr } from '../../web/selkies-web-core/lib/narrow.ts';
+import { launchBrowser, launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
-import { REPO, sleep } from '../lib/env.ts';
+import { Desktop } from '../lib/desktop.ts';
+import { REPO, sleep, suiteOf } from '../lib/env.ts';
+import { Host, runtimeDir } from '../lib/host.ts';
+import { builtTool } from '../lib/keys.ts';
+import { WIRE_TAP_JS } from '../lib/page.ts';
 import { serveTypeScript } from '../lib/static.ts';
-import { within } from '../lib/stream.ts';
+import { waitWsVideo, within } from '../lib/stream.ts';
 
 const PAGE = '/tests/tools/ime_client_page.html';
 
@@ -153,8 +186,13 @@ async function ready(page: Page, url: string): Promise<void> {
     await page.waitForFunction('window.__ready === true || window.__errs.length > 0', undefined, { timeout: 15_000 });
 }
 
-async function runBranch(res: Checks, url: string, tag: string, platform: string | null, ua: string | null, replays: readonly Replay[], engine: 'chromium' | 'firefox' | 'webkit' = 'chromium'): Promise<boolean> {
+/** Where a branch shows the preedit: `ime_preedit`'s two values. */
+type Preedit = 'remote' | 'page';
+
+async function runBranch(res: Checks, url: string, tag: string, platform: string | null, ua: string | null, replays: readonly Replay[], engine: 'chromium' | 'firefox' | 'webkit' = 'chromium', preedit: Preedit = 'remote'): Promise<boolean> {
     const browser: Browser = engine === 'firefox' ? await launchBrowser('firefox') : await (engine === 'webkit' ? webkit : chromium).launch({ headless: true });
+    const onPage = preedit === 'page';
+    tag = `${preedit}: ${tag}`;
     try {
         const context = await browser.newContext(ua ? { userAgent: ua } : {});
         const page = await context.newPage();
@@ -166,6 +204,7 @@ async function runBranch(res: Checks, url: string, tag: string, platform: string
         const errs = strings(await js(page, 'window.__errs'));
         res.check(`${tag}: input.ts constructs`, errs.length === 0, errs);
         if (errs.length) return false;
+        if (onPage) await call(page, '__preeditOnPage', true);
         let ok = true;
         for (const replay of replays) {
             await js(page, 'window.__sent = []');
@@ -174,8 +213,18 @@ async function runBranch(res: Checks, url: string, tag: string, platform: string
                 await call(page, '__replayWithProbe', replay.groups, IBUS_PROBE_IDX);
                 await sleep(400);
                 const gotMid = await js(page, 'window.__mid');
-                midOk = same(gotMid, replay.mid);
-                res.check(`${tag}: preedit text rolls forward mid-syllable`, midOk, `mid=${r(gotMid)} expect=${r(replay.mid)}`);
+                if (onPage) {
+                    // Each syllable is in the box mid-syllable, and the session holds only those committed before it.
+                    const gotBox = await js(page, 'window.__midBox');
+                    const wire = ['', ...replay.mid.slice(0, -1)];
+                    const box = replay.groups.map((g) => g[IBUS_PROBE_IDX][1]);
+                    midOk = same(gotMid, wire) && same(gotBox, box);
+                    res.check(`${tag}: mid-syllable the box shows the preedit and nothing of it reaches the session`, midOk,
+                              `wire=${r(gotMid)} expect=${r(wire)} box=${r(gotBox)} expect=${r(box)}`);
+                } else {
+                    midOk = same(gotMid, replay.mid);
+                    res.check(`${tag}: preedit text rolls forward mid-syllable`, midOk, `mid=${r(gotMid)} expect=${r(replay.mid)}`);
+                }
             } else {
                 await call(page, '__replay', replay.groups);
                 await sleep(400);
@@ -184,14 +233,23 @@ async function runBranch(res: Checks, url: string, tag: string, platform: string
             const one = got === replay.expect;
             ok = ok && one && midOk;
             res.check(`${tag}: ${replay.name} mirrors local text remotely`, one, `remote=${r(got)} expect=${r(replay.expect)}`);
+            if (onPage) {
+                const backspaces = strings(await js(page, 'window.__sent')).filter((m) => m === 'kd,65288').length;
+                const box = await js(page, 'window.__box()');
+                ok = ok && backspaces === 0 && box === null;
+                res.check(`${tag}: ${replay.name} sends no BackSpace and leaves no box`, backspaces === 0 && box === null, `backspaces=${backspaces} box=${r(box)}`);
+            }
         }
         await js(page, 'window.__sent = []');
         await js(page, "window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', '한');");
         const during = await js(page, 'window.__decodeWire()');
+        const duringBox = await js(page, 'window.__box()');
         await js(page, "window.__dispatch('compositionend', '')");
-        const shown = during === '한';
+        const afterBox = await js(page, 'window.__box()');
+        const shown = onPage ? during === '' && duringBox === '한' && afterBox === null : during === '한';
         ok = ok && shown;
-        res.check(`${tag}: a preedit stage shows as it is typed`, shown, `during=${r(during)}`);
+        res.check(onPage ? `${tag}: a preedit stage shows in the box and reaches nothing` : `${tag}: a preedit stage shows as it is typed`,
+                  shown, `during=${r(during)} box=${r(duringBox)} after=${r(afterBox)}`);
         await js(page, 'window.__sent = []');
         // The commit rides the end, or the textInput after a clear-only end where the engine commits there.
         await js(page, `(() => {
@@ -216,11 +274,39 @@ async function runBranch(res: Checks, url: string, tag: string, platform: string
         })()`);
         await sleep(350);
         const sent = strings(await js(page, 'window.__sent'));
-        const once = same(sent.filter((m) => m.startsWith('co,')), ['co,end,你好'])
-            && sent.filter((m) => m === 'kd,65288').length === 5 && (await js(page, 'window.__decodeWire()')) === '你好';
-        ok = ok && once;
-        res.check(`${tag}: a commit the last update streamed is not typed again`, once, `sent=${r(sent.filter((m) => !m.startsWith('ku,')))}`);
+        if (onPage) {
+            const alone = same(sent.filter((m) => !m.startsWith('kh,')), ['co,end,你好']);
+            ok = ok && alone;
+            res.check(`${tag}: a commit the last update carried is sent once, and nothing before it`, alone, `sent=${r(sent)}`);
+        } else {
+            const once = same(sent.filter((m) => m.startsWith('co,')), ['co,end,你好'])
+                && sent.filter((m) => m === 'kd,65288').length === 5 && (await js(page, 'window.__decodeWire()')) === '你好';
+            ok = ok && once;
+            res.check(`${tag}: a commit the last update streamed is not typed again`, once, `sent=${r(sent.filter((m) => !m.startsWith('ku,')))}`);
+        }
         return ok;
+    } finally {
+        await browser.close();
+    }
+}
+
+/**
+ * The setting changed while a composition runs takes the preedit along: from
+ * the session into the box, the session's copy taken back, and from the box
+ * into the session again.
+ */
+async function runSwitch(res: Checks, url: string): Promise<void> {
+    const browser = await chromium.launch({ headless: true });
+    try {
+        const page = await browser.newPage();
+        await ready(page, url);
+        await js(page, "window.__sent = []; window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', '한');");
+        await call(page, '__preeditOnPage', true);
+        const toPage = [await js(page, 'window.__decodeWire()'), await js(page, 'window.__box()')];
+        res.check('turned to page mid-composition, the preedit leaves the session for the box', same(toPage, ['', '한']), r(toPage));
+        await call(page, '__preeditOnPage', false);
+        const toRemote = [await js(page, 'window.__decodeWire()'), await js(page, 'window.__box()')];
+        res.check('turned back mid-composition, it is typed into the session again and the box goes', same(toRemote, ['한', null]), r(toRemote));
     } finally {
         await browser.close();
     }
@@ -311,7 +397,263 @@ async function runAnchor(res: Checks, url: string): Promise<void> {
     }
 }
 
-test('ime_composition', async () => {
+/** The words the entry completes, and what each composition commits into it. */
+const WORDS = ['fireplace', '한글'];
+const FIRE_STAGES = ['f', 'fi', 'fir', 'fire'];
+const FIRE_COMMITS = ['🔥', '🔥🔥'];
+const KO_GROUPS = groups(IBUS_SYLLABLE, [['ㅎ', '한'], ['ㄱ', '글']]);
+// The browser window, and so the desktop a nested compositor is sized to.
+const WINDOW = [1280, 720] as const;
+
+/** The GTK entry in the session, the texts it reported kept as they come. */
+class Entry {
+    readonly texts: string[] = [];
+    focused = false;
+    private readonly child: ChildProcessByStdio<null, Readable, null>;
+
+    /** @param env Where it runs: `DISPLAY` or `WAYLAND_DISPLAY` with `XDG_RUNTIME_DIR`. */
+    constructor(env: Record<string, string>) {
+        const own: Record<string, string> = { NO_AT_BRIDGE: '1', GTK_IM_MODULE: 'gtk-im-context-simple' };
+        for (const key of ['PATH', 'HOME', 'LANG', 'XDG_DATA_DIRS']) {
+            const value = process.env[key];
+            if (value !== undefined) own[key] = value;
+        }
+        this.child = spawn(builtTool('gtk_entry_probe', ['gtk+-3.0']), WORDS.map((w) => `complete=${w}`),
+                           { env: { ...own, ...env }, stdio: ['ignore', 'pipe', 'ignore'] });
+        createInterface({ input: this.child.stdout }).on('line', (line) => {
+            let parsed: unknown;
+            try {
+                parsed = JSON.parse(line);
+            } catch {
+                return;
+            }
+            const f = fields(parsed);
+            if (f.kind === 'ready') this.focused = true;
+            const text = stringOr(f.text);
+            if (f.kind === 'text' && text !== undefined) this.texts.push(text);
+        });
+    }
+
+    /** @returns The entry's text as last reported. */
+    get text(): string {
+        return this.texts.at(-1) ?? '';
+    }
+
+    /**
+     * Waits for the entry's text to be `want`, else for it to stand still for `quietMs`.
+     * @param want The text hoped for.
+     * @param timeoutS How long to wait for it.
+     * @param quietMs How long a text that is not `want` must stand before it is taken as final.
+     * @returns The text it came to.
+     */
+    async settle(want: string, timeoutS = 6, quietMs = 1500): Promise<string> {
+        let seen = this.texts.length;
+        let still = Date.now();
+        for (const until = Date.now() + timeoutS * 1000; Date.now() < until && this.text !== want; await sleep(100)) {
+            if (this.texts.length !== seen) [seen, still] = [this.texts.length, Date.now()];
+            else if (Date.now() - still > quietMs && seen > 0) break;
+        }
+        return this.text;
+    }
+
+    /** @returns Whether the entry took the keyboard focus in time. */
+    async ready(timeoutS = 20): Promise<boolean> {
+        for (const until = Date.now() + timeoutS * 1000; Date.now() < until && !this.focused;) await sleep(100);
+        return this.focused;
+    }
+
+    stop(): void {
+        this.child.kill();
+    }
+}
+
+/**
+ * Whether a window manager runs on an X display: the supporting check window the root names,
+ * naming itself.
+ * @param display The display.
+ * @param timeoutS How long to wait.
+ * @returns Whether one runs.
+ */
+async function windowManager(display: string, timeoutS: number): Promise<boolean> {
+    const check = (...args: string[]): string | undefined =>
+        /window id # (0x[0-9a-f]+)/.exec(spawnSync('xprop', ['-display', display, ...args, '_NET_SUPPORTING_WM_CHECK'], { encoding: 'utf8' }).stdout ?? '')?.[1];
+    for (const until = Date.now() + timeoutS * 1000; Date.now() < until; await sleep(100)) {
+        const id = check('-root');
+        if (id !== undefined && check('-id', id) === id) return true;
+    }
+    return false;
+}
+
+/** What the client sent the session since `mark` that types: keys and text commits. */
+async function typedSince(page: Page, mark: number): Promise<string[]> {
+    return strings(await js(page, `(window.__wireSent || []).slice(${mark})`)).filter((m) => m.startsWith('kd,') || m.startsWith('co,'));
+}
+
+/** How many messages the client has sent. */
+async function wireMark(page: Page): Promise<number> {
+    return Number(await js(page, '(window.__wireSent || []).length'));
+}
+
+/** The text of the page's preedit box, or null where there is none. */
+function boxText(page: Page): Promise<unknown> {
+    return js(page, "document.querySelector('.selkies-ime-preedit')?.textContent ?? null");
+}
+
+/**
+ * Empties the entry by its own keys, Control+A and BackSpace.
+ * @param timeoutS How long to wait for it to empty.
+ * @param quietMs How long a text that is not empty must stand before it is taken as final.
+ * @returns Whether it came to be empty.
+ */
+async function clearEntry(page: Page, entry: Entry, timeoutS: number, quietMs: number): Promise<boolean> {
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press('Backspace');
+    return (await entry.settle('', timeoutS, quietMs)) === '';
+}
+
+/**
+ * One server with `ime_preedit` set by the operator, the entry in its session,
+ * and each composition typed into it from a page.
+ * @param res The checks.
+ * @param host The server's host.
+ * @param backend `x11`, `wl` (the capture compositor), or `wl-kwin` (KWin nested on it).
+ * @param preedit The server's `ime_preedit`.
+ */
+async function runCompletion(res: Checks, host: Host, backend: string, preedit: Preedit): Promise<void> {
+    const x11 = backend === 'x11';
+    const kwin = backend === 'wl-kwin';
+    const onPage = preedit === 'page';
+    // KWin is slow to type: a commit outside its keymap lands 4-5 s after it is sent
+    // (through fake input, or by paste for several), 한글 in 2-4 s, and plain keys
+    // have missed a 1.5 s quiet window, most often just after it starts.
+    const [waitS, quietMs] = kwin ? [15, 8000] : [6, 1500];
+    const env: Record<string, string> = { SELKIES_IME_PREEDIT: preedit };
+    if (x11) env.SELKIES_WM = 'true';
+    const { url, pid } = await host.start({ label: `completion-${backend}-${preedit}`, wayland: !x11, env });
+    let session: Desktop | null = null;
+    let entry: Entry | null = null;
+    const browser = await launchChromium();
+    try {
+        let where: Record<string, string>;
+        if (x11) {
+            const display = process.env.E2E_DISPLAY ?? '';
+            // A window mapped before the window manager claims the screen is never given the focus.
+            res.check(`${preedit}: the window manager runs`, await windowManager(display, 20));
+            where = { DISPLAY: display, GDK_BACKEND: 'x11' };
+        } else {
+            const capture = await host.captureSocket();
+            res.check(`${preedit}: the capture compositor announced its socket`, capture !== '', capture);
+            let socket = capture;
+            if (kwin) {
+                session = new Desktop('kwin', true, runtimeDir(pid), WINDOW);
+                if (!(await session.start(capture)) || session.socket === null) {
+                    res.skip(`${preedit}: kwin_wayland runs nested`, session.why);
+                    return;
+                }
+                socket = session.socket;
+            }
+            where = { XDG_RUNTIME_DIR: runtimeDir(pid), WAYLAND_DISPLAY: socket, GDK_BACKEND: 'wayland' };
+        }
+        entry = new Entry(where);
+        const ctx = await browser.newContext({ viewport: { width: WINDOW[0], height: WINDOW[1] } });
+        await ctx.addInitScript({ content: "window.__SELKIES_STREAMING_MODE__ = 'websockets';" });
+        await ctx.addInitScript({ content: WIRE_TAP_JS });
+        const page = await ctx.newPage();
+        await page.goto(`${url}/`, { waitUntil: 'load' });
+        res.check(`${preedit}: video flowing`, Boolean(await waitWsVideo(page)));
+        res.check(`${preedit}: the GTK entry has the keyboard focus`, await entry.ready());
+        // Not a click, which could land beside the entry.
+        await page.focus('#overlayInput');
+        await sleep(500);
+
+        await page.keyboard.type('fire');
+        res.check(`${preedit}: plain keys complete inline (fire to fireplace)`, (await entry.settle(WORDS[0], waitS, quietMs)) === WORDS[0], entry.text);
+        res.check(`${preedit}: the entry empties`, await clearEntry(page, entry, waitS, quietMs), entry.text);
+
+        const cdp = await ctx.newCDPSession(page);
+        for (const commit of FIRE_COMMITS) {
+            const mark = await wireMark(page);
+            for (const stage of FIRE_STAGES) {
+                await cdp.send('Input.imeSetComposition', { text: stage, selectionStart: stage.length, selectionEnd: stage.length });
+                await sleep(120);
+            }
+            await sleep(500);
+            const before = await typedSince(page, mark);
+            const box = await boxText(page);
+            if (onPage) {
+                res.check(`${preedit}: composing fire sends nothing and the box shows it`, before.length === 0 && box === 'fire', { sent: before, box });
+                res.check(`${preedit}: the entry is still empty before the commit`, entry.text === '', entry.text);
+            }
+            await cdp.send('Input.insertText', { text: commit });
+            const got = await entry.settle(commit, waitS, quietMs);
+            if (onPage) {
+                res.check(`${preedit}: the entry holds the commit ${commit} alone`, got === commit, got);
+            } else {
+                res.check(`${preedit}: the entry keeps a letter of the preedit in front of the commit ${commit}`, got !== commit && got.endsWith(commit), got);
+            }
+            res.check(`${preedit}: the box is gone after the commit`, (await boxText(page)) === null);
+            res.check(`${preedit}: the entry empties`, await clearEntry(page, entry, waitS, quietMs), entry.text);
+        }
+
+        const mark = await wireMark(page);
+        let mid: unknown = null;
+        for (const [i, g] of KO_GROUPS.entries()) {
+            await js(page, `(() => {
+                const el = document.getElementById('overlayInput');
+                el.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+                for (const [kind, data] of ${JSON.stringify(g.slice(0, 2))}) el.dispatchEvent(new CompositionEvent(kind, { data }));
+            })()`);
+            await sleep(300);
+            if (i === 0) mid = [await typedSince(page, mark), await boxText(page), entry.text];
+            await js(page, `(() => {
+                const el = document.getElementById('overlayInput');
+                for (const [kind, data] of ${JSON.stringify(g.slice(2))}) {
+                    if (kind === 'textInput') {
+                        const ev = document.createEvent('TextEvent');
+                        ev.initTextEvent('textInput', true, true, window, data, 0, '');
+                        el.dispatchEvent(ev);
+                    } else {
+                        el.dispatchEvent(new CompositionEvent(kind, { data }));
+                    }
+                }
+            })()`);
+            await sleep(300);
+        }
+        if (onPage) res.check(`${preedit}: composing 한 sends nothing, the entry stays empty, and the box shows it`, same(mid, [[], '한', '']), r(mid));
+        const ko = await entry.settle(WORDS[1], waitS, quietMs);
+        if (onPage) res.check(`${preedit}: the entry holds 한글`, ko === WORDS[1], ko);
+        // KWin types the syllable and its BackSpace in order, so the entry comes out right there.
+        else if (kwin) res.check(`${preedit}: the entry ends with 한글`, ko.endsWith(WORDS[1]), ko);
+        else res.check(`${preedit}: the entry keeps the syllable twice (한한글)`, ko !== WORDS[1] && ko.endsWith(WORDS[1]), ko);
+    } finally {
+        entry?.stop();
+        await session?.stop();
+        await browser.close();
+        await host.stop();
+    }
+}
+
+/** The replays and commit paths of each platform branch, with the preedit shown where `preedit` says. */
+async function runBranches(res: Checks, url: string, preedit: Preedit): Promise<void> {
+    await runBranch(res, url, 'linux-ibus', null, null, [IBUS], 'chromium', preedit);
+    await runBranch(res, url, 'win-ibus', 'Windows', WIN_UA, [IBUS], 'chromium', preedit);
+    await runBranch(res, url, 'mac-ibus', 'MacIntel', MAC_UA, [IBUS], 'chromium', preedit);
+    await runBranch(res, url, 'linux-cdp', null, null, [CDP, { ...CDP, name: 'two cdp syllables stay single' }], 'chromium', preedit);
+    await runBranch(res, url, 'win-cdp', 'Windows', WIN_UA, [CDP], 'chromium', preedit);
+    // WebKit (the Safari stand-in) commits a composition as textInput
+    // before compositionend, the cdp anatomy; the ibus anatomy is the
+    // reversed order a platform IME may deliver. Real macOS/iOS Safari
+    // stays uncovered.
+    await runBranch(res, url, 'webkit-textinput-first', null, null, [CDP], 'webkit', preedit);
+    await runBranch(res, url, 'webkit-textinput-after', null, null, [IBUS], 'webkit', preedit);
+    // Older Gecko builds dispatch no textInput at all; the handler asks
+    // the engine which event carries the commit, so both anatomies must
+    // land here.
+    await runBranch(res, url, 'firefox-ibus', null, null, [IBUS], 'firefox', preedit);
+    await runBranch(res, url, 'firefox-cdp', null, null, [CDP], 'firefox', preedit);
+}
+
+test('client', async () => {
     const res = new Checks('ime-client');
     const served = await serveTypeScript(REPO);
     try {
@@ -320,24 +662,25 @@ test('ime_composition', async () => {
         await runAnchor(res, url);
         await runAssist(res, url, 'webkit');
         await runAssist(res, url, 'chromium');
-        await runBranch(res, url, 'linux-ibus', null, null, [IBUS]);
-        await runBranch(res, url, 'win-ibus', 'Windows', WIN_UA, [IBUS]);
-        await runBranch(res, url, 'mac-ibus', 'MacIntel', MAC_UA, [IBUS]);
-        await runBranch(res, url, 'linux-cdp', null, null, [CDP, { ...CDP, name: 'two cdp syllables stay single' }]);
-        await runBranch(res, url, 'win-cdp', 'Windows', WIN_UA, [CDP]);
-        // WebKit (the Safari stand-in) commits a composition as textInput
-        // before compositionend, the cdp anatomy; the ibus anatomy is the
-        // reversed order a platform IME may deliver. Real macOS/iOS Safari
-        // stays uncovered.
-        await runBranch(res, url, 'webkit-textinput-first', null, null, [CDP], 'webkit');
-        await runBranch(res, url, 'webkit-textinput-after', null, null, [IBUS], 'webkit');
-        // Older Gecko builds dispatch no textInput at all; the handler asks
-        // the engine which event carries the commit, so both anatomies must
-        // land here.
-        await runBranch(res, url, 'firefox-ibus', null, null, [IBUS], 'firefox');
-        await runBranch(res, url, 'firefox-cdp', null, null, [CDP], 'firefox');
+        await runBranches(res, url, 'remote');
+        await runBranches(res, url, 'page');
+        await runSwitch(res, url);
     } finally {
         await served.close();
     }
     res.finish();
 });
+
+for (const backend of ['x11', 'wl', 'wl-kwin']) {
+    test(`completion-${backend}`, async () => {
+        const res = new Checks(`ime-completion-${backend}`);
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            await runCompletion(res, host, backend, 'remote');
+            await runCompletion(res, host, backend, 'page');
+        } finally {
+            await host.close();
+        }
+        res.finish();
+    });
+}
