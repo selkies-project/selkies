@@ -8,8 +8,10 @@ name: Snyk
 # beside CodeQL's, and Snyk's vulnerability test of the Rust crates and of the
 # codec libraries each pixelflux build links (scripts/ci/native-sbom.sh), which
 # its GitHub app cannot import. The app imports the repository as well: it checks
-# every pull request (Snyk Code, the npm lockfiles, and secrets), tests the
-# lockfiles, the Dockerfiles, and the infrastructure files daily, and opens fix
+# every pull request (Snyk Code, the npm lockfiles of the projects it imported,
+# which leave out tests/ and tests/browserstack/, whose advisories Dependabot
+# alerts on, and secrets), tests those lockfiles, the Dockerfiles, and the
+# infrastructure files daily, and opens fix
 # pull requests, with its results in Snyk's dashboard. Its open-source results
 # stay there: the npm ones carry its license policy's findings, and code scanning
 # would hold those as alerts no change to the code closes.
