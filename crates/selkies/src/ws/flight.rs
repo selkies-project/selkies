@@ -235,6 +235,8 @@ struct Arrival {
     at: f64,
     through: u64,
     sent: f64,
+    /// When its last byte went onto the socket (`Sent::done`).
+    written: f64,
     clocked: bool,
     exact: bool,
 }
@@ -498,12 +500,22 @@ impl Flight {
             .rev()
             .find(|arrival| arrived - arrival.at >= FLIGHT_RATE_SPAN_S)
             .copied();
+        let written = sent.done.unwrap_or(sent.at);
         let rate = before
             .filter(|before| sent.through > before.through)
             .map(|before| (sent.through - before.through) as f64 / (arrived - before.at));
+        // What the pace is read off goes no faster than those bytes went onto the socket:
+        // acks a stall held, or a hole a lost packet left filled at once, bunch what reached
+        // the page, and only a queue standing on the path, which no pace reads, gives faster.
+        let written_rate = before.and_then(|before| {
+            let apart = written - before.written;
+            (apart > 0.0 && sent.through > before.through)
+                .then(|| (sent.through - before.through) as f64 / apart)
+        });
         if let Some(rate) = rate {
             self.rates.push_back((now, rate));
             if self.paced {
+                let rate = written_rate.map_or(rate, |written| rate.min(written));
                 self.paced_rate = self.paced_rate.max(rate);
                 self.note_paced_rate(rate, now);
             } else if self
@@ -525,6 +537,7 @@ impl Flight {
                 at: arrived,
                 through: sent.through,
                 sent: sent.at,
+                written,
                 clocked: sent.clocked,
                 exact: named,
             });
@@ -904,13 +917,22 @@ impl Flight {
         recent.peek().is_none() || recent.any(|(_, took)| *took > least + FLIGHT_STANDING_S)
     }
 
-    /// The newest rate a paced path delivered at, as of `now` (`narrow_rate`'s window): a path
-    /// that widens shows it here first, the median lagging by half the window.
+    /// The newest rate a paced path delivered at, as of `now` (`narrow_rate`'s window), once
+    /// the two newest readings agree on it: the lesser of them. A path that widens shows it in
+    /// every reading, here first, the median lagging by half the window; one reading alone,
+    /// acks bunched for a moment, moves nothing.
     pub fn newest_paced_rate(&self, now: f64) -> Option<f64> {
-        self.paced_rates
-            .back()
-            .filter(|(at, _)| self.paced && now - at <= PACED_RATES_S)
-            .map(|(_, rate)| *rate)
+        if !self.paced {
+            return None;
+        }
+        let mut recent = self
+            .paced_rates
+            .iter()
+            .rev()
+            .filter(|(at, _)| now - at <= PACED_RATES_S)
+            .map(|(_, rate)| *rate);
+        let newest = recent.next()?;
+        recent.next().map(|before| newest.min(before))
     }
 
     fn note_paced_rate(&mut self, rate: f64, now: f64) {
@@ -2511,6 +2533,36 @@ mod tests {
         }
         let after = stood.unwrap() - narrowed.unwrap();
         assert!(after < 0.2, "stood {after:.3} s after the path narrowed");
+    }
+
+    /// Frames written at 60 kB a second on a paced path; a packet lost behind frame 9 holds
+    /// everything after it at the page until it is sent again, and the page then counts
+    /// frame 27, written 20 ms before, 110 ms after frame 9: a reading of 196 kB a second,
+    /// of what the path delivered at 60. No reading the pace is taken from goes past the rate
+    /// the bytes were written at, so the pace stays the path's.
+    #[test]
+    fn acks_a_hole_let_go_together_read_no_faster_than_the_bytes_were_written() {
+        let mut flight = Flight::default();
+        stamp(&mut flight, 9.99, 0, 0, 0.0);
+        flight.pace_at(60_000.0, 10.0);
+        flight.pace_at(60_000.0, 10.0);
+        for k in 0..40u16 {
+            flight.wrote(
+                1_200,
+                10.0 + 0.02 * f64::from(k),
+                true,
+                Some(k),
+                false,
+                false,
+            );
+        }
+        for (frame, at) in [(4u16, 10.13), (9, 10.45), (27, 10.56), (28, 10.58)] {
+            stamp(&mut flight, at, 1_200 * u64::from(frame + 1), frame, 0.0);
+        }
+        let newest = flight.newest_paced_rate(10.58).unwrap();
+        assert!(newest <= 61_000.0, "newest {newest}");
+        let narrow = flight.narrow_rate(10.58).unwrap();
+        assert!(narrow <= 61_000.0, "narrow {narrow}");
     }
 
     /// A frame told whole as its pieces begin reads its way to the page from its last piece

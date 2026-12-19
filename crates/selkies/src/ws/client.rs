@@ -2250,9 +2250,9 @@ mod tests {
         writer.abort();
     }
 
-    /// A paced path whose newest rate climbs over its median is paced from the newest, by
+    /// A paced path whose newest rates climb over its median is paced from the newest, by
     /// the probe step over it, while its pieces keep the median's size; a frame it carries
-    /// within a piece's time goes whole.
+    /// within a piece's time goes whole. One reading alone moves no pace.
     #[tokio::test]
     async fn pieces_pace_from_the_newest_rate_of_a_widening_path() {
         let (client, _, _, writer) = logged_socket(16);
@@ -2260,6 +2260,12 @@ mod tests {
         for _ in 0..5 {
             client.flight.lock().pace_at(100_000.0, at);
         }
+        client.flight.lock().pace_at(300_000.0, at);
+        assert_eq!(
+            client.probed_path(at),
+            Some(100_000.0),
+            "one reading over the rest"
+        );
         client.flight.lock().pace_at(300_000.0, at);
         assert_eq!(client.narrowed_path(at), Some(100_000.0));
         assert_eq!(client.probed_path(at), Some(300_000.0));
