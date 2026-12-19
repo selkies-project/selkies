@@ -2387,6 +2387,39 @@ async fn a_rejected_copy_in_one_message_leaves_the_transfer_in_progress() {
     );
 }
 
+/// A copy made in the session while a transfer is under way outlasts the transfer's end; the
+/// same bytes handed over again, as a clipboard manager taking over does, leave it to land.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_made_in_the_session_outlasts_the_transfer_in_progress() {
+    let _serial = SERIAL.lock().await;
+    let comp = FakeCompositor::new();
+    let h = wayland_handler(controller(), comp.clone(), true);
+    let task = tokio::spawn(h.clone().run_monitor());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for (tid, newer) in [("t1", true), ("t2", false)] {
+        h.on_message(1, &format!("cws,{tid},3")).await;
+        h.on_message(1, &format!("cwd,{tid},{}", BASE64.encode(b"old")))
+            .await;
+        if newer {
+            comp.copy(text_entries(&[("text/plain", b"newer")]));
+        } else {
+            comp.deliver_current();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        h.on_message(1, &format!("cwe,{tid}")).await;
+    }
+    assert_eq!(
+        comp.offers
+            .lock()
+            .iter()
+            .map(|(e, _)| e.clone())
+            .collect::<Vec<_>>(),
+        vec![text_entries(&[("text/plain", b"old")])],
+        "only the transfer the same bytes handed over again left alone lands"
+    );
+    stop_monitor(&h, task).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_verbs_can_run_on_a_task_of_their_own() {
     let comp = FakeCompositor::new();

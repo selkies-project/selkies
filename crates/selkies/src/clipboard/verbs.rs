@@ -13,7 +13,8 @@
 //! binary switch while the flavor envelope, being text, does not. A multipart transfer is
 //! bounded by its declared size and by what it accumulates, one transfer at a time, a new
 //! start aborting the previous one and any malformed frame closing it, so a client cannot
-//! balloon memory or leave the state half-open.
+//! balloon memory or leave the state half-open. A copy newer than the transfer, sent in one
+//! message or made in the session, keeps the transfer's end from landing over it.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -64,6 +65,10 @@ struct Transfer {
     mime: String,
     declared: usize,
     buffer: Vec<u8>,
+    /// The session copied something else since the transfer began: its end lands nothing. It
+    /// is still received to its end, since a page still sending would otherwise meet a
+    /// mismatched chunk with each of its remaining ones.
+    outdated: bool,
 }
 
 /// Per-client fetch bookkeeping: the `REQUEST_CLIPBOARD` debounce and the `cr` reads in
@@ -134,6 +139,7 @@ impl Clipboard {
                     mime: mime.to_string(),
                     declared: declared as usize,
                     buffer: Vec::new(),
+                    outdated: false,
                 });
                 if binary {
                     debug!(target: "input", "Starting multi-part binary clipboard receive ({mime}), total size: {declared}");
@@ -209,6 +215,10 @@ impl Clipboard {
                         "Multi-part clipboard size mismatch. Expected {}, got {received}. Aborting.",
                         transfer.declared
                     );
+                    return true;
+                }
+                if transfer.outdated {
+                    debug!(target: "input", "Dropping clipboard transfer {} for a newer copy made in the session.", transfer.id);
                     return true;
                 }
                 debug!(target: "input", "Finished multi-part clipboard receive. Total size: {received}");
@@ -296,6 +306,14 @@ impl Clipboard {
     fn supersede_transfer(&self) {
         if let Some(previous) = self.inbound.lock().transfer.take() {
             debug!(target: "input", "Dropping clipboard transfer {} for a newer copy.", previous.id);
+        }
+    }
+
+    /// Keep the end of the multipart transfer in progress from landing: the session copied
+    /// something newer than it.
+    pub(super) fn outdate_transfer(&self) {
+        if let Some(transfer) = self.inbound.lock().transfer.as_mut() {
+            transfer.outdated = true;
         }
     }
 

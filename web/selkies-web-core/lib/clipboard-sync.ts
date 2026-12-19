@@ -1048,7 +1048,8 @@ export function createIncomingClipboard({
 
     /**
      * Caches a complete payload, shows its preview, and lands it locally
-     * through the write already issued for it or a new one.
+     * through the write already issued for it or a new one. New content
+     * copied in the session ends a send of this page's still under way.
      */
     function land(t: IncomingTransfer, decoded: DecodedClipboard): void {
         if (t.gen !== generation && t.landing && t.landing.withdrawn) return;
@@ -1087,6 +1088,7 @@ export function createIncomingClipboard({
                 content = { blob, mime: t.mime };
             }
         }
+        if (fresh && !t.cacheOnly) clipboardSync.startSend();
         if (!fresh || !wanted(t.kind, t.cacheOnly)) {
             withdraw(t.landing, 'unchanged');
             return;
@@ -1366,7 +1368,9 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
      * Makes this send the newest and returns whether it still is. An older
      * one stops: a small copy overtakes a transfer in chunks, which would
      * otherwise end on top of it. A new local copy ends it as well where
-     * nothing is sent for it, the session holding the same content already.
+     * nothing is sent for it, the session holding the same content already,
+     * and so does new content copied in the session, over which the session
+     * lands nothing of the older send.
      */
     function startSend(): () => boolean {
         const mine = ++newestSend;

@@ -9,9 +9,9 @@
 // multipart chunked path carries a payload of many chunks whole.
 //
 // The other way over a slow uplink, where a large copy takes seconds: a newer
-// copy made meanwhile is what the session holds in the end, also where it is
-// what the session held before, and the dashboard's clipboard box, clicked and
-// left as it was, ends no image upload.
+// copy made meanwhile, on this computer or in the session, is what the session
+// holds in the end, also where it is what the session held before, and the
+// dashboard's clipboard box, clicked and left as it was, ends no image upload.
 // The uplink is the bwrelay program over WebSockets, and over WebRTC UDP
 // relays in this process, which the page reaches the server through alone;
 // cutting those while the dashboard sends an image makes the page reconnect in
@@ -139,6 +139,22 @@ for (const mode of ['websockets', 'webrtc'] as const) {
                     await sleep(2 * LARGE_SEND_MS);
                     const after = await held();
                     res.check(`${what} outlasts a large one still being sent`, ready && after === newer, `ready=${ready} after="${after}"`);
+                }
+                {
+                    const inSession = 'made in the session';
+                    await copy('start');
+                    const ready = await holds('start', 10);
+                    const large = randomBytes(LARGE_BYTES).toString('base64');
+                    await copy(large);
+                    await sleep(1000);
+                    const owner = await host.ownClipboard(inSession);
+                    await sleep(2 * LARGE_SEND_MS);
+                    const after = await held();
+                    await owner.release();
+                    res.check('a copy made in the session outlasts a large one still being sent', ready && after === inSession, `ready=${ready} after="${after}"`);
+                    await copy(large);
+                    const again = await holds(large.slice(0, 20), 2 * LARGE_SEND_MS / 1000);
+                    res.check('... and the large one copied again reaches the session', again, `held="${await held()}"`);
                 }
                 // A copy made here leaves the box showing older text than the session holds.
                 await copy('start');
