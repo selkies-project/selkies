@@ -42,6 +42,12 @@
 // `restart` (KDE) and `gnome-restart` kill the session's PipeWire under the
 // running capture and start it again, as a crash and its restart do: the
 // session reopens, frames come again, and the pointer still reaches the client.
+//
+// `gnome-headless` runs Mutter as a headless GNOME Shell starts it, with no
+// monitor and no portal backend: nothing would grant a portal session there,
+// so host capture opens Mutter's own remote-desktop and screen-cast session
+// on a virtual monitor. The page must show the session's client, and a key
+// must reach it.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -55,6 +61,7 @@ import { onPath } from '../lib/desktop.ts';
 import { sleep, suiteOf, WORKDIR } from '../lib/env.ts';
 import { Host, suitesBin, type Observer } from '../lib/host.ts';
 import { launchClient, newPage, type Client } from '../lib/page.ts';
+import { near, PAINT, PAINT_ARGB, sampleAt, type Sample } from '../lib/picture.ts';
 import { realConsole, waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const SIZE = [1280, 720] as const;
@@ -203,6 +210,20 @@ abstract class PortalRig {
         this.wireplumber = this.spawnLogged(['wireplumber'], 'wireplumber-restarted');
     }
 
+    /**
+     * Whether `name` has an owner on the rig's bus, within `timeoutS`.
+     * @param name A bus name.
+     * @param timeoutS How long to wait.
+     * @returns True once it has.
+     */
+    async owned(name: string, timeoutS: number): Promise<boolean> {
+        for (const until = Date.now() + timeoutS * 1000; Date.now() < until; await sleep(200)) {
+            const q = spawnSync('gdbus', ['call', '--session', '--dest', 'org.freedesktop.DBus', '--object-path', '/org/freedesktop/DBus', '--method', 'org.freedesktop.DBus.NameHasOwner', name], { env: this.env, encoding: 'utf8', timeout: 5000 });
+            if ((q.stdout ?? '').includes('true')) return true;
+        }
+        return false;
+    }
+
     protected async waitSocket(): Promise<string> {
         for (const until = Date.now() + 20_000; !existsSync(this.socketPath);) {
             if (Date.now() > until) return `${this.name} never opened its socket: ${tail(this.log(this.logs[0]), 3)}`;
@@ -347,7 +368,9 @@ class KdeRig extends PortalRig {
  *
  * Mutter's virtual monitor takes the mode; the stand-in then sets the scale,
  * under `scale-monitor-framebuffer`, the layout GNOME sessions run scaled
- * with. E2E_MUTTER names another mutter executable.
+ * with. `monitor=false` starts Mutter with no monitor and no portal at all,
+ * as a headless GNOME Shell comes up. E2E_MUTTER names another mutter
+ * executable.
  */
 class GnomeRig extends PortalRig {
     readonly name = 'Mutter';
@@ -356,13 +379,15 @@ class GnomeRig extends PortalRig {
     private readonly eis: boolean;
     private readonly grow: boolean;
     private readonly lone: boolean;
+    private readonly monitor: boolean;
     private readonly mutter: string;
 
-    constructor(scale = 1, eis = true, grow = false, lone = false) {
+    constructor(scale = 1, eis = true, grow = false, lone = false, monitor = true) {
         super('wayland-gnome', scale, { XDG_CURRENT_DESKTOP: 'GNOME', GSETTINGS_BACKEND: 'keyfile' }, lone ? { mode: [LONE[0], LONE[1]], output: 1 } : null);
         this.eis = eis;
         this.grow = grow;
         this.lone = lone;
+        this.monitor = monitor;
         const mutter = resolve(process.env.E2E_MUTTER || onPath('mutter') || '/nonexistent');
         let runnable: boolean;
         try {
@@ -391,13 +416,19 @@ class GnomeRig extends PortalRig {
         const printed = spawnSync(this.mutter, ['--version'], { encoding: 'utf8' }).stdout ?? '';
         const found = /(\d+)\.(\d+)/.exec(printed);
         this.version = found ? [Number(found[1]), Number(found[2])] : [0, 0];
-        let why = await this.startBus([]);
+        let why = await this.startBus(this.monitor ? [] : ['gdbus']);
         if (why) return why;
-        // `lone` adds Meta-1 beside the first monitor, Meta-0, and shares it alone.
-        const monitors = this.lone ? [`${SIZE[0]}x${SIZE[1]}`, `${LONE[0]}x${LONE[1]}`] : [`${this.mode[0]}x${this.mode[1]}`];
+        // `lone` adds Meta-1 beside the first monitor, Meta-0, and shares it alone; with no monitor, none.
+        const monitors = this.lone ? [`${SIZE[0]}x${SIZE[1]}`, `${LONE[0]}x${LONE[1]}`] : this.monitor ? [`${this.mode[0]}x${this.mode[1]}`] : [];
         this.spawnLogged([this.mutter, '--wayland', '--no-x11', '--headless', '--wayland-display', this.socketName, ...monitors.flatMap((m) => ['--virtual-monitor', m])], 'mutter');
         why = await this.waitSocket();
         if (why) return why;
+        if (!this.monitor) {
+            for (const name of ['org.gnome.Mutter.RemoteDesktop', 'org.gnome.Mutter.ScreenCast']) {
+                if (!(await this.owned(name, 20))) return `Mutter never took ${name}: ${tail(this.log('mutter'), 3)}`;
+            }
+            return '';
+        }
         this.spawnLogged([suitesBin('mutter-portal'), ...(this.eis ? [] : ['--no-eis']), ...(this.scale !== 1 ? ['--scale', String(this.scale)] : []), ...(this.grow ? ['--virtual'] : []), ...(this.lone ? ['--monitor', 'Meta-1'] : [])], 'portal-gnome');
         // Up to the backend's own wait for Mutter's bus names, and some.
         for (const until = Date.now() + 40_000; !readFileSync(this.log('portal-gnome'), 'utf8').includes('ready');) {
@@ -683,6 +714,51 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
     }
 }
 
+/**
+ * Mutter with no monitor and no portal: host capture opens Mutter's own
+ * session on a virtual monitor, the page shows the session's client, and a
+ * key reaches it.
+ */
+async function runHeadless(host: Host, res: Checks): Promise<void> {
+    const rig = new GnomeRig(1, true, false, false, false);
+    const why = await rig.start();
+    if (why) {
+        await rig.stop();
+        res.skip('the suite', `${rig.name} stack unavailable: ${why}`);
+        return;
+    }
+    let obs: Observer | null = null;
+    try {
+        const { url } = await host.start({ label: res.block, mode: 'websockets', wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP, XDG_RUNTIME_DIR: rig.runtime } });
+        const client = await launchClient(url, { mode: 'websockets' });
+        const { page } = client;
+        const log = (): Promise<string> => host.log();
+        try {
+            res.check("host capture takes Mutter's own session for a host with no monitor", await host.saw("through Mutter's own ScreenCast and RemoteDesktop API", 60), textTail(await log(), 8));
+            res.check('the session opens with its virtual monitor and both devices', await host.saw('portal session open: 1 stream(s), devices keyboard pointer', 60), textTail(await log(), 8));
+            res.check('no host connect failure', !(await log()).includes('connect failed'), textTail(await log(), 4));
+            // The session's client fills the virtual monitor, which exists only while the session does.
+            obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: PAINT_ARGB, WLOBS_CURSOR: '24x1' });
+            res.check(`the session's client maps inside ${rig.name}`, await obs.ready(15), tail(rig.log('mutter'), 3));
+            let seen: Sample | null = null;
+            for (const until = Date.now() + 20_000; Date.now() < until && !near(seen?.inside, PAINT); await sleep(250)) seen = await sampleAt(page, [250, 200, 900, 600, 650, 200]);
+            res.check("the page shows the session's client", near(seen?.inside, PAINT), r(seen));
+            await page.mouse.click(640, 360);
+            await sleep(300);
+            await page.keyboard.press('a');
+            res.check("a key reaches the session's client", (await obs.wait('kbd_key', 8, { key: 30, state: 1 })) !== null, (await obs.lines()).filter((l) => l.kind === 'kbd_key').slice(-4));
+            const real = realConsole(client.consoleErrors, client.notFound);
+            res.check('no browser console errors', real.errors.length === 0 && real.notFound.length === 0, [...real.errors, ...real.notFound].slice(0, 3));
+        } finally {
+            await client.browser.close();
+        }
+    } finally {
+        await obs?.release();
+        await host.stop();
+        await rig.stop();
+    }
+}
+
 const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean; lone?: boolean; restart?: boolean }> = {
     websockets: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
     webrtc: { mode: 'webrtc', scale: 1, desktop: 'kde', eis: true },
@@ -694,6 +770,7 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     'gnome-lone': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, lone: true },
     restart: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true, restart: true },
     'gnome-restart': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, restart: true },
+    'gnome-headless': { mode: 'websockets', scale: 1, desktop: 'gnome-headless', eis: true },
     // The registry's `wayland` case runs the default block, as the suite runs with no selector.
     wayland: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
 };
@@ -701,10 +778,10 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
 for (const [which, run_] of Object.entries(RUNS)) {
     test(which, async () => {
         const { mode, scale, desktop, eis, grow = false, lone = false, restart = false } = run_;
-        const res = new Checks(`wl-host-portal-${mode}${desktop === 'gnome' ? '-gnome' : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
+        const res = new Checks(`wl-host-portal-${mode}${desktop.startsWith('gnome') ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await run(host, res, mode, scale, desktop, eis, grow, lone, restart);
+            await (desktop === 'gnome-headless' ? runHeadless(host, res) : run(host, res, mode, scale, desktop, eis, grow, lone, restart));
         } finally {
             await host.close();
         }

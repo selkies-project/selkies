@@ -710,6 +710,7 @@ pub static SUITES: &[Suite] = &[
             "gnome-lone",
             "restart",
             "gnome-restart",
+            "gnome-headless",
             "wayland",
         ],
         name: None,
