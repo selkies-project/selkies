@@ -2750,6 +2750,14 @@ struct PortalInner {
     reopen: bool,
     reopen_deadline: Option<Instant>,
     reopen_logged: bool,
+    /// Whether this process reached a PipeWire daemon of its own while the last session was
+    /// open (`pwcapture::daemon_reachable`). The portal hands out its own PipeWire connection,
+    /// which a process in another runtime directory cannot probe; a reopen waits on the probe
+    /// only where it saw that daemon.
+    probes_pipewire: bool,
+    /// Whether the last session opened is the capture-only one a refusal of the input devices
+    /// left; only its reopen falls back to capture alone again.
+    capture_only: bool,
 }
 
 impl PortalInner {
@@ -2900,6 +2908,12 @@ impl PortalCtl {
         true
     }
 
+    /// Report `epoch`'s session lost (`session_lost`), giving it up once its recovery budget
+    /// has ended (`recovery_ended`). Returns whether the capture thread keeps running.
+    fn lose_session(&self, epoch: u64, why: String) -> bool {
+        self.session_lost(epoch, why.clone()) || self.recovery_ended(why)
+    }
+
     fn mark_dead(&self, why: String) {
         let mut inner = self.inner.lock().unwrap();
         if inner.dead.is_none() {
@@ -2992,12 +3006,12 @@ impl std::fmt::Display for OpenFailure {
 /// The portal thread: opens the session once the first Start has decided the cursor mode,
 /// reopens it (restoring with the token the backend gave) whenever the mode it asks for
 /// changes (`reopens_for_cursor`) or a live session was lost (`PortalCtl::session_lost`), and
-/// ends with the host session. A lost session waits for PipeWire to return and retries for a
-/// few seconds while the portal backend restarts; it stops retrying once a failed attempt has
-/// spent the restore token without a replacement, and a fresh open that fails still ends the
-/// host session. A grown display's session is open only while the display wants it
-/// (`PortalCtl::set_wanted`), so one the portal finishes opening after that ended is closed
-/// rather than kept.
+/// ends with the host session. A lost session waits for PipeWire to return, where this process
+/// can see the daemon (`PortalInner::probes_pipewire`), and retries for a few seconds while the
+/// portal backend restarts; it stops retrying once a failed attempt has spent the restore token
+/// without a replacement, and a fresh open that fails still ends the host session. A grown
+/// display's session is open only while the display wants it (`PortalCtl::set_wanted`), so one
+/// the portal finishes opening after that ended is closed rather than kept.
 fn portal_thread(ctl: Arc<PortalCtl>) {
     loop {
         let (paint, mut token) = {
@@ -3057,16 +3071,27 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
         // video and no injection, rather than no session at all. A lost session waits for
         // PipeWire itself, so a restart does not spend the restore token on a portal session
         // that cannot deliver frames yet.
-        let reopening = ctl.inner.lock().unwrap().reopen;
+        let (reopening, probes, capture_only) = {
+            let inner = ctl.inner.lock().unwrap();
+            (inner.reopen, inner.probes_pipewire, inner.capture_only)
+        };
         let mut token_spent = false;
-        let opened = if ctl.capture && reopening && !crate::wayland::pwcapture::daemon_reachable() {
+        let mut fell_back = false;
+        let opened = if ctl.capture
+            && reopening
+            && probes
+            && !crate::wayland::pwcapture::daemon_reachable()
+        {
             Err(OpenFailure::PipeWire(
                 "PipeWire daemon is not reachable".to_string(),
             ))
         } else {
             let mut opened = open(ctl.devices, token.as_deref());
+            // A refusal while PipeWire and the portal backend restart is transient, so a lost
+            // session with input is retried whole rather than replaced by one without it.
             if ctl.capture
                 && ctl.devices != 0
+                && (!reopening || capture_only)
                 && let Err(OpenFailure::Portal(e)) = &opened
             {
                 let e = e.clone();
@@ -3076,10 +3101,12 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                 let available = portal::saved_restore_token(ctl.virtual_src);
                 token_spent = restore_token_lost(token.as_deref(), available.as_deref());
                 token = available;
+                fell_back = true;
                 opened = open(0, token.as_deref());
             }
             opened
         };
+        let probes = ctl.capture && opened.is_ok() && crate::wayland::pwcapture::daemon_reachable();
         let mut inner = ctl.inner.lock().unwrap();
         if !inner.wanted || inner.closed {
             // The display went idle, or the host session ended, while the portal answered:
@@ -3092,6 +3119,8 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
         match opened {
             Ok((session, core)) => {
                 inner.session_opened();
+                inner.probes_pipewire = probes;
+                inner.capture_only = fell_back;
                 inner.epoch += 1;
                 // Prefer libei where the backend offers it: the injector is kept only once its
                 // handshake binds a device, and a successful ConnectToEIS makes the session
@@ -3236,6 +3265,8 @@ fn portal_capture_loop(
     let mut want: Option<Want> = None;
     let mut origin = (0, 0);
     let mut stream: Option<(PwStream, u64)> = None;
+    // This output lost its stream and no replacement has delivered a frame yet.
+    let mut recovering = false;
     let mut warned_unshared = false;
     loop {
         let first = match from_main.recv_timeout(Duration::from_millis(100)) {
@@ -3291,32 +3322,18 @@ fn portal_capture_loop(
                 }
             }
         }
-        let errored = stream
-            .as_ref()
-            .filter(|(s, _)| s.errored())
-            .map(|(_, epoch)| *epoch);
-        if let Some(epoch) = errored {
-            stream = None;
-            let why = format!("output {index}: PipeWire stream failed");
-            if !ctl.session_lost(epoch, why.clone()) {
-                if ctl.recovery_ended(why.clone()) {
-                    continue;
-                }
-                return Err(why);
+        let failed = stream.as_ref().and_then(|(s, epoch)| {
+            if s.errored() {
+                Some((*epoch, "PipeWire stream failed"))
+            } else {
+                s.lost().then_some((*epoch, "PipeWire connection lost"))
             }
-            continue;
-        }
-        if let Some(epoch) = stream
-            .as_ref()
-            .filter(|(s, _)| s.lost())
-            .map(|(_, epoch)| *epoch)
-        {
+        });
+        if let Some((epoch, what)) = failed {
             stream = None;
-            let why = format!("output {index}: PipeWire connection lost");
-            if !ctl.session_lost(epoch, why.clone()) {
-                if ctl.recovery_ended(why.clone()) {
-                    continue;
-                }
+            recovering = true;
+            let why = format!("output {index}: {what}");
+            if !ctl.lose_session(epoch, why.clone()) {
                 return Err(why);
             }
             continue;
@@ -3326,10 +3343,15 @@ fn portal_capture_loop(
             && live.as_ref().is_none_or(|l| l.epoch != *epoch)
         {
             stream = None;
+            recovering = true;
         }
+        // An output that lost its stream and went idle meanwhile has nothing left to recover;
+        // an output that never captured does not end another one's budget.
         if let Some(live) = &live
             && want.is_none()
+            && recovering
         {
+            recovering = false;
             ctl.stream_recovered(live.epoch);
         }
         let Some(w) = want else { continue };
@@ -3374,6 +3396,7 @@ fn portal_capture_loop(
                 s.reconfigure(cfg);
                 s.set_active(true);
                 if s.frames() > 0 {
+                    recovering = false;
                     ctl.stream_recovered(live.epoch);
                 }
             }
@@ -3396,14 +3419,11 @@ fn portal_capture_loop(
                 ) {
                     Ok(s) => stream = Some((s, live.epoch)),
                     Err(e) => {
+                        recovering = true;
                         let why = format!("output {index}: {e}");
-                        if ctl.session_lost(live.epoch, why.clone()) {
-                            continue;
+                        if !ctl.lose_session(live.epoch, why.clone()) {
+                            return Err(why);
                         }
-                        if ctl.recovery_ended(why.clone()) {
-                            continue;
-                        }
-                        return Err(why);
                     }
                 }
             }
