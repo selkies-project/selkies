@@ -1797,8 +1797,9 @@ impl RtcEngine {
 
     /// Tell the primary's controller pages, or one channel, `kind` with its `payload`
     /// (`print_document`, `file_dialog`, ...); how many were told. A page whose connection reads
-    /// `disconnected` is among them: nothing is announced twice, and its channel stays open and
-    /// delivers once the connection heals.
+    /// `disconnected` is among them, since its channel stays open and delivers once the connection
+    /// heals: an event, as a file dialog that closed, reaches it then, which the greeting of a
+    /// healed page ([`EngineHost::data_healed`]) does not repeat, as it does what is still pending.
     pub fn send_announcement(
         &self,
         kind: &str,
