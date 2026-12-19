@@ -236,6 +236,11 @@ export function DisplaySettings() {
           title={t(s.keyboardKeysOnly ? 'sections.screen.keyboardKeysOnlyDisableTitle' : 'sections.screen.keyboardKeysOnlyEnableTitle')}
           checked={s.keyboardKeysOnly} onToggle={s.toggleKeyboardKeysOnly} />
       )}
+      {s.show.imePreedit && (
+        <SwitchRow id="preeditOnPageToggle" label={t('sections.screen.preeditOnPageLabel')}
+          title={t(s.preeditOnPage ? 'sections.screen.preeditOnPageDisableTitle' : 'sections.screen.preeditOnPageEnableTitle')}
+          checked={s.preeditOnPage} onToggle={s.togglePreeditOnPage} />
+      )}
       {s.show.macOptionAsAlt && (
         <SwitchRow id="macOptionAsAltToggle" label={t('sections.screen.macOptionAsAltLabel')}
           title={t(s.macOptionAsAlt ? 'sections.screen.macOptionAsAltDisableTitle' : 'sections.screen.macOptionAsAltEnableTitle')}
