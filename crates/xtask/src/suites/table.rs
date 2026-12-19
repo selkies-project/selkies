@@ -708,6 +708,8 @@ pub static SUITES: &[Suite] = &[
             "gnome-notify",
             "gnome-grow",
             "gnome-lone",
+            "restart",
+            "gnome-restart",
             "wayland",
         ],
         name: None,
