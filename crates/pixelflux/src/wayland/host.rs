@@ -338,6 +338,11 @@ pub(crate) struct FrameSink {
     pub(crate) index: usize,
     /// The output's cursor as its stream's metas describe it, for the consumer to draw.
     pub(crate) cursor: Arc<Mutex<HostCursor>>,
+    /// The pixel size the output's PipeWire stream negotiated, published by its format
+    /// callback (`pwcapture::Shared`) while the stream lives; the host-mode check reports it as
+    /// the current output size so a capture fed by another rank's stream does not restart at
+    /// the wrong mode.
+    pub(crate) stream_size: Arc<Mutex<Option<(i32, i32)>>>,
 }
 
 impl FrameSink {
@@ -349,6 +354,12 @@ impl FrameSink {
         self.queued.fetch_add(1, Ordering::AcqRel);
         let _ = self.wake.send(self.index);
         true
+    }
+
+    /// Record the pixel size this output's PipeWire stream negotiated, `None` when it withdrew
+    /// the format or ended.
+    pub(crate) fn set_stream_size(&self, size: Option<(i32, i32)>) {
+        *self.stream_size.lock().unwrap() = size;
     }
 
     /// Apply `change` to the output's cursor, waking the consumer when what it draws changed:
@@ -1106,6 +1117,13 @@ struct OutputHandle {
     name: Option<String>,
     /// The output's cursor, which its portal stream updates (`FrameSink::cursor`).
     cursor: Arc<Mutex<HostCursor>>,
+    /// The output's stream-buffer pixel size, which its portal stream updates
+    /// (`FrameSink::stream_size`).
+    stream_size: Arc<Mutex<Option<(i32, i32)>>>,
+    /// Whether this host monitor's frames come through the session's portal stream, whose
+    /// negotiated size is the only current mode it can report. A grown display's monitor takes
+    /// its size from the display instead.
+    portal_capture: bool,
 }
 
 impl OutputHandle {
@@ -1396,12 +1414,14 @@ impl HostSession {
             let (frame_tx, frames) = std::sync::mpsc::channel::<HostFrame>();
             let queued = Arc::new(AtomicI64::new(0));
             let cursor = Arc::new(Mutex::new(HostCursor::default()));
+            let stream_size = Arc::new(Mutex::new(None));
             let sink = FrameSink {
                 tx: frame_tx,
                 queued: queued.clone(),
                 wake: frame_wake.clone(),
                 index: i,
                 cursor: cursor.clone(),
+                stream_size: stream_size.clone(),
             };
             let display = display.to_string();
             let expect = name.clone();
@@ -1414,6 +1434,7 @@ impl HostSession {
             } else {
                 portal.clone().filter(|_| !native_capture)
             };
+            let portal_capture = portal_ctl.is_some() && !grown;
             let (dma_formats, cursor_tx, geoms) = (
                 dma_formats.clone(),
                 cursor_tx.clone(),
@@ -1457,6 +1478,8 @@ impl HostSession {
                 retained: Mutex::new(None),
                 name,
                 cursor,
+                stream_size,
+                portal_capture,
             });
         }
 
@@ -1592,12 +1615,57 @@ impl HostSession {
 
     /// The current mode of the host output backing `display_id` (physical
     /// pixels), as the host last announced it — what a capture follows when the
-    /// host keeps its own mode instead of taking the requested one.
+    /// host keeps its own mode instead of taking the requested one. A monitor fed by a
+    /// portal stream reports the size that stream negotiated, while it has one.
     pub fn current_output_size(&self, display_id: u32) -> Option<(i32, i32)> {
         let rank = self.output_index_for(display_id)?;
+        let output = self.outputs.get(rank)?;
+        // A portal session can share a single monitor that is not the output this
+        // display ranks at (the consent dialog offers a subset). The capture is then
+        // fed by that stream, and the size its frames actually arrive in is the only
+        // mode it can run at; reporting the rank's own wl_output mode restarts the
+        // capture at a size no frame ever arrives in.
+        if output.portal_capture
+            && let Some(size) = *output.stream_size.lock().unwrap()
+            && size.0 > 0
+            && size.1 > 0
+        {
+            return Some(size);
+        }
         let registry_idx = *self.order.get(rank)?;
         let size = *self.sizes.lock().unwrap().get(registry_idx)?;
         (size.0 > 0 && size.1 > 0).then_some(size)
+    }
+
+    /// True while a portal-fed host monitor has no negotiated stream size to report yet: its
+    /// session is still opening, or assigns it a stream that has not negotiated. The caller
+    /// then waits for that size, up to the host's own deadline, rather than settling at once on
+    /// the output's `wl_output` mode, which may belong to another monitor than the one the
+    /// portal shares; an output the live session shares no stream for, or a dead session,
+    /// settles on that mode at once.
+    pub fn output_size_pending(&self, display_id: u32) -> bool {
+        let Some(rank) = self.output_index_for(display_id) else {
+            return false;
+        };
+        let output = &self.outputs[rank];
+        if !output.portal_capture
+            || output
+                .stream_size
+                .lock()
+                .unwrap()
+                .is_some_and(|size| size.0 > 0 && size.1 > 0)
+        {
+            return false;
+        }
+        let Some(ctl) = &self.portal else {
+            return false;
+        };
+        match ctl.live() {
+            Some(live) => assign_streams(&live.session.streams, &self.geoms)
+                .stream_for_rank(rank)
+                .is_some(),
+            None => !ctl.dead(),
+        }
     }
 
     /// Number a layout request and hand it to the control thread.
@@ -2020,15 +2088,19 @@ impl HostSession {
         let slots = self.active_slots();
         let rank = nearest_slot(&slots, x, y)?;
         let assignment = assign_streams(&live.session.streams, &self.geoms);
-        let stream = &live.session.streams[(*assignment.get(rank)?)?];
+        let stream_idx = assignment.stream_for_rank(rank)?;
+        let stream = &live.session.streams[stream_idx];
         let slot = &slots[rank];
+        // A lone portal stream can fill a rank that is not the host output it came from;
+        // pointer motion must be offset by the stream's own output position, not the rank's.
+        let owner_rank = assignment.owner_rank(stream_idx).unwrap_or(rank);
         Some(PortalPoint {
             node: stream.node_id,
             logical: stream_point(slot, stream.size.unwrap_or(slot.want), x, y),
             position: region_origin(
                 &self.order,
                 &self.positions.lock().unwrap(),
-                rank,
+                owner_rank,
                 stream.position,
             ),
             output_fraction: output_fraction(slot, self.geoms.len(), rank, x, y),
@@ -2060,7 +2132,10 @@ impl HostSession {
             .and_then(|c| c.live())
             .and_then(|live| {
                 let assignment = assign_streams(&live.session.streams, &self.geoms);
-                live.session.streams[(*assignment.get(rank)?)?].size
+                live.session
+                    .streams
+                    .get(assignment.stream_for_rank(rank)?)?
+                    .size
             })
             .or_else(|| self.geoms.get(rank).map(|g| g.logical));
         match logical {
@@ -2569,22 +2644,48 @@ fn consume_size(
     }
 }
 
+/// Which portal stream backs each output rank, and which host output rank owns each stream.
+/// The two are the same while the portal shares one stream per output; a lone stream fills
+/// every unmatched rank, so its owner is still the output whose geometry matched it.
+struct StreamAssignment {
+    /// Per output rank, the portal stream backing it.
+    per_rank: Vec<Option<usize>>,
+    /// Per portal stream, the host output rank it belongs to.
+    owners: Vec<Option<usize>>,
+}
+
+impl StreamAssignment {
+    fn stream_for_rank(&self, rank: usize) -> Option<usize> {
+        self.per_rank.get(rank).copied().flatten()
+    }
+
+    fn owner_rank(&self, stream: usize) -> Option<usize> {
+        self.owners.get(stream).copied().flatten()
+    }
+}
+
 /// Which portal stream backs each output rank: the stream announcing the output's position,
 /// else the one announcing its logical size when that is unambiguous, else the stream at the
-/// same index (a backend that sends no geometry lists monitors in its output order).
-fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> Vec<Option<usize>> {
+/// same index (a backend that sends no geometry lists monitors in its output order). With a
+/// single stream, every unmatched rank shares it: the portal can share fewer monitors than
+/// the host has, and the consent dialog's one stream is the display the client asked for, so
+/// without this the captured output reports "the portal shares no stream for it" even though
+/// its monitor's stream is bound elsewhere. Only the captured output consumes the binding.
+fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> StreamAssignment {
     let mut taken = vec![false; streams.len()];
-    let mut out = vec![None; geoms.len()];
+    let mut per_rank = vec![None; geoms.len()];
+    let mut owners = vec![None; streams.len()];
     for (rank, g) in geoms.iter().enumerate() {
         if let Some(i) = streams.iter().position(|s| s.position == Some(g.pos))
             && !taken[i]
         {
-            out[rank] = Some(i);
+            per_rank[rank] = Some(i);
+            owners[i] = Some(rank);
             taken[i] = true;
         }
     }
     for (rank, g) in geoms.iter().enumerate() {
-        if out[rank].is_some() {
+        if per_rank[rank].is_some() {
             continue;
         }
         let mut same_size = streams
@@ -2592,17 +2693,27 @@ fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> Vec<Option<
             .enumerate()
             .filter(|(i, s)| !taken[*i] && s.position.is_none() && s.size == Some(g.logical));
         if let (Some((i, _)), None) = (same_size.next(), same_size.next()) {
-            out[rank] = Some(i);
+            per_rank[rank] = Some(i);
+            owners[i] = Some(rank);
             taken[i] = true;
         }
     }
-    for (rank, slot) in out.iter_mut().enumerate() {
+    for (rank, slot) in per_rank.iter_mut().enumerate() {
         if slot.is_none() && rank < streams.len() && !taken[rank] {
             *slot = Some(rank);
+            owners[rank] = Some(rank);
             taken[rank] = true;
         }
     }
-    out
+    if streams.len() == 1 {
+        for slot in per_rank.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(0);
+            }
+        }
+        owners[0].get_or_insert(0);
+    }
+    StreamAssignment { per_rank, owners }
 }
 
 /// A live portal session: the D-Bus session, and the PipeWire connection its streams live on
@@ -3023,10 +3134,7 @@ fn portal_capture_loop(
         let Some(core) = live.core.as_ref() else {
             continue;
         };
-        let assigned = assign_streams(&live.session.streams, &geoms)
-            .get(rank)
-            .copied()
-            .flatten();
+        let assigned = assign_streams(&live.session.streams, &geoms).stream_for_rank(rank);
         let host_virtual = assigned.and_then(|i| live.session.streams[i].source_type)
             == Some(crate::wayland::portal::SOURCE_VIRTUAL);
         let (expect, exact_size) =
@@ -4473,6 +4581,41 @@ mod tests {
         );
     }
 
+    /// A lone portal stream filling an unmatched rank still aims by the output it came from,
+    /// not the rank it was bound to.
+    #[test]
+    fn a_lone_stream_keeps_its_own_output_for_pointer_motion() {
+        let streams = [PortalStream {
+            node_id: 7,
+            position: Some((1062, 1080)),
+            size: Some((1410, 940)),
+            source_type: None,
+        }];
+        let geoms = [
+            OutputGeom {
+                pos: (0, 0),
+                logical: (3840, 1080),
+                mode: (3840, 1080),
+            },
+            OutputGeom {
+                pos: (1062, 1080),
+                logical: (1410, 940),
+                mode: (2256, 1504),
+            },
+        ];
+        let assignment = assign_streams(&streams, &geoms);
+        assert_eq!(
+            assignment.per_rank,
+            [Some(0), Some(0)],
+            "the lone stream fills both ranks"
+        );
+        assert_eq!(
+            assignment.owner_rank(0),
+            Some(1),
+            "but belongs to the second output"
+        );
+    }
+
     /// An arranged host moves its outputs after the portal announced their streams: the
     /// pointer aims by where the output is now, the announced position only as a fallback.
     #[test]
@@ -4663,6 +4806,7 @@ mod tests {
                 wake,
                 index: 3,
                 cursor: Default::default(),
+                stream_size: Default::default(),
             },
             woken,
         )

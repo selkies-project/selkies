@@ -519,6 +519,7 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     shared.generation.fetch_add(1, Ordering::AcqRel);
     if param.is_null() {
         *shared.negotiated.lock().unwrap() = None;
+        shared.sink.set_stream_size(None);
         return;
     }
     let Some(negotiated) = parse_format(unsafe { pod_bytes(param) }) else {
@@ -541,6 +542,9 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     );
     let pods = negotiated_params(&negotiated, negotiated.modifier.is_some());
     *shared.negotiated.lock().unwrap() = Some(negotiated);
+    shared
+        .sink
+        .set_stream_size(Some((negotiated.width, negotiated.height)));
     let stream = shared.stream.load(Ordering::Acquire);
     if stream.is_null() {
         return;
@@ -1227,6 +1231,8 @@ impl Drop for PwStream {
                 (self.shared.api.stream_destroy)(self.stream);
             }
         });
+        // After the destroy, so no format callback can publish a size again.
+        self.shared.sink.set_stream_size(None);
     }
 }
 

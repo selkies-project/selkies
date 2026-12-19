@@ -35,6 +35,10 @@
 // virtual monitor of its own portal session, and toggles the cursor between
 // painted and page-drawn: the session, and its monitor, must stay the one it
 // opened, its cursor painted into the frames from the metadata meanwhile.
+// `gnome-lone` runs Mutter with a second, smaller monitor and has the backend
+// share that one alone, as a user does who picks one monitor of several in
+// GNOME's dialog: the session's one display, which ranks at the first monitor,
+// captures the shared one at its mode, and the pointer lands on that monitor.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -51,6 +55,8 @@ import { launchClient, newPage, type Client } from '../lib/page.ts';
 import { realConsole, waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const SIZE = [1280, 720] as const;
+// The mode of `gnome-lone`'s second monitor, the one the portal shares.
+const LONE = [1024, 768] as const;
 // The box the page maps the pointer through, with the stream's size in
 // pixels: the stream element once that has a size, else the input overlay (a
 // WebRTC <video> has none before a frame).
@@ -123,19 +129,22 @@ abstract class PortalRig {
     readonly socketName: string;
     readonly socketPath: string;
     readonly scale: number;
+    // The mode of the monitor the portal shares, and the output, in announcement order, it is.
     readonly mode: Pt;
+    readonly output: number;
     readonly env: Record<string, string>;
     readonly portal = serviceExec('org.freedesktop.portal.Desktop');
     bus = '';
     private busPid = 0;
     private readonly procs: ChildProcess[] = [];
 
-    constructor(socketName: string, scale: number, env: Record<string, string>) {
+    constructor(socketName: string, scale: number, env: Record<string, string>, shared: { mode: Pt; output: number } | null = null) {
         mkdirSync(this.runtime, { mode: 0o700 });
         this.socketName = socketName;
         this.socketPath = join(this.runtime, socketName);
         this.scale = scale;
-        this.mode = [SIZE[0] * scale, SIZE[1] * scale];
+        this.mode = shared?.mode ?? [SIZE[0] * scale, SIZE[1] * scale];
+        this.output = shared?.output ?? 0;
         this.env = {
             PATH: process.env.PATH ?? '', HOME: homedir(), XDG_RUNTIME_DIR: this.runtime, WAYLAND_DISPLAY: socketName,
             XDG_SESSION_TYPE: 'wayland', XDG_CONFIG_HOME: join(this.root, 'config'), ...env,
@@ -324,12 +333,14 @@ class GnomeRig extends PortalRig {
     version: [number, number] = [0, 0];
     private readonly eis: boolean;
     private readonly grow: boolean;
+    private readonly lone: boolean;
     private readonly mutter: string;
 
-    constructor(scale = 1, eis = true, grow = false) {
-        super('wayland-gnome', scale, { XDG_CURRENT_DESKTOP: 'GNOME', GSETTINGS_BACKEND: 'keyfile' });
+    constructor(scale = 1, eis = true, grow = false, lone = false) {
+        super('wayland-gnome', scale, { XDG_CURRENT_DESKTOP: 'GNOME', GSETTINGS_BACKEND: 'keyfile' }, lone ? { mode: [LONE[0], LONE[1]], output: 1 } : null);
         this.eis = eis;
         this.grow = grow;
+        this.lone = lone;
         const mutter = resolve(process.env.E2E_MUTTER || onPath('mutter') || '/nonexistent');
         let runnable: boolean;
         try {
@@ -360,10 +371,12 @@ class GnomeRig extends PortalRig {
         this.version = found ? [Number(found[1]), Number(found[2])] : [0, 0];
         let why = await this.startBus([]);
         if (why) return why;
-        this.spawnLogged([this.mutter, '--wayland', '--no-x11', '--headless', '--wayland-display', this.socketName, '--virtual-monitor', `${this.mode[0]}x${this.mode[1]}`], 'mutter');
+        // `lone` adds Meta-1 beside the first monitor, Meta-0, and shares it alone.
+        const monitors = this.lone ? [`${SIZE[0]}x${SIZE[1]}`, `${LONE[0]}x${LONE[1]}`] : [`${this.mode[0]}x${this.mode[1]}`];
+        this.spawnLogged([this.mutter, '--wayland', '--no-x11', '--headless', '--wayland-display', this.socketName, ...monitors.flatMap((m) => ['--virtual-monitor', m])], 'mutter');
         why = await this.waitSocket();
         if (why) return why;
-        this.spawnLogged([suitesBin('mutter-portal'), ...(this.eis ? [] : ['--no-eis']), ...(this.scale !== 1 ? ['--scale', String(this.scale)] : []), ...(this.grow ? ['--virtual'] : [])], 'portal-gnome');
+        this.spawnLogged([suitesBin('mutter-portal'), ...(this.eis ? [] : ['--no-eis']), ...(this.scale !== 1 ? ['--scale', String(this.scale)] : []), ...(this.grow ? ['--virtual'] : []), ...(this.lone ? ['--monitor', 'Meta-1'] : [])], 'portal-gnome');
         // Up to the backend's own wait for Mutter's bus names, and some.
         for (const until = Date.now() + 40_000; !readFileSync(this.log('portal-gnome'), 'utf8').includes('ready');) {
             if (Date.now() > until) return `the Mutter portal backend never came up: ${tail(this.log('portal-gnome'), 3)}`;
@@ -457,9 +470,9 @@ async function growAndToggle(host: Host, res: Checks, rig: PortalRig, client: Cl
 
 const close2 = (a: Pt | null, b: Pt | null): boolean => a !== null && b !== null && Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2;
 
-async function run(host: Host, res: Checks, mode: string, scale: number, desktop: string, eis: boolean, grow: boolean): Promise<void> {
+async function run(host: Host, res: Checks, mode: string, scale: number, desktop: string, eis: boolean, grow: boolean, lone: boolean): Promise<void> {
     const gnome = desktop === 'gnome';
-    const rig: PortalRig = gnome ? new GnomeRig(scale, eis, grow) : new KdeRig(scale);
+    const rig: PortalRig = gnome ? new GnomeRig(scale, eis, grow, lone) : new KdeRig(scale);
     const why = await rig.start();
     if (why) {
         await rig.stop();
@@ -473,10 +486,10 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
         // it receives. Under Mutter, which shows no cursor over a surface that
         // sets none, it sets a 24-pixel one drawn at the output's scale, as an
         // application does; KWin shows its own 24-pixel cursor.
-        obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: 'ff2878dc', WLOBS_CURSOR: gnome ? `24x${scale}` : '' });
+        obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: 'ff2878dc', WLOBS_CURSOR: gnome ? `24x${scale}` : '', WLOBS_OUTPUT: String(rig.output) });
         res.check(`observer client maps inside ${rig.name}`, await obs.ready(15), tail(rig.log(rig.logs[0]), 3));
         const mapped = (await obs.lines()).find((l) => l.kind === 'mapped') ?? {};
-        res.check(`${rig.name}'s output is SIZE in logical pixels at the rig's scale`, mapped.w === SIZE[0] && mapped.h === SIZE[1], mapped);
+        res.check(`${rig.name}'s shared output is its mode in logical pixels at the rig's scale`, mapped.w === rig.mode[0] / scale && mapped.h === rig.mode[1] / scale, mapped);
         const { url } = await host.start({ label: res.block, mode, wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP } });
         const client = await launchClient(url, { mode });
         const { page } = client;
@@ -522,7 +535,7 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
             // A trackpad page draws the pointer where the server echoes it:
             // from the host's cursor metas under host capture, in the display's pixels.
             const echoOn = (await within(page.evaluate(ECHO_ON_JS))) === true;
-            const logical: Pt = [Number(mapped.w ?? SIZE[0]) || SIZE[0], Number(mapped.h ?? SIZE[1]) || SIZE[1]];
+            const logical: Pt = [Number(mapped.w ?? rig.mode[0] / scale) || rig.mode[0] / scale, Number(mapped.h ?? rig.mode[1] / scale) || rig.mode[1] / scale];
             for (const [x, y] of [[900, 500], [200, 120]] as const) {
                 const [got, want, at] = await landing(page, obs, x, y, logical, rig.mode);
                 res.check(`the pointer lands where the page points (${x}, ${y}), over ${path}`, close2(got, want), `at ${r(got)}, the page points at ${r(want)}`);
@@ -608,7 +621,7 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
     }
 }
 
-const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean }> = {
+const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean; lone?: boolean }> = {
     websockets: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
     webrtc: { mode: 'webrtc', scale: 1, desktop: 'kde', eis: true },
     scaled: { mode: 'websockets', scale: 2, desktop: 'kde', eis: true },
@@ -616,17 +629,18 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     'gnome-scaled': { mode: 'websockets', scale: 2, desktop: 'gnome', eis: true },
     'gnome-notify': { mode: 'websockets', scale: 2, desktop: 'gnome', eis: false },
     'gnome-grow': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, grow: true },
+    'gnome-lone': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, lone: true },
     // The registry's `wayland` case runs the default block, as the suite runs with no selector.
     wayland: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
 };
 
 for (const [which, run_] of Object.entries(RUNS)) {
     test(which, async () => {
-        const { mode, scale, desktop, eis, grow = false } = run_;
-        const res = new Checks(`wl-host-portal-${mode}${desktop === 'gnome' ? '-gnome' : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}`);
+        const { mode, scale, desktop, eis, grow = false, lone = false } = run_;
+        const res = new Checks(`wl-host-portal-${mode}${desktop === 'gnome' ? '-gnome' : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${lone ? '-lone' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await run(host, res, mode, scale, desktop, eis, grow);
+            await run(host, res, mode, scale, desktop, eis, grow, lone);
         } finally {
             await host.close();
         }
