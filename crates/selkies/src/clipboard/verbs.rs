@@ -25,7 +25,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use log::{debug, error, warn};
 
-use super::{ClientId, Clipboard, FLAVORS_MIME, Payload, flavors};
+use super::{ClientId, Clipboard, Entry, FLAVORS_MIME, Payload, flavors};
 
 /// Bound on one multipart clipboard transfer; the declared size and the accumulated chunks
 /// are both checked.
@@ -267,9 +267,7 @@ impl Clipboard {
                     return true;
                 }
                 match BASE64.decode(toks[2]) {
-                    Ok(data) => {
-                        self.on_incoming(toks[1], Bytes::from(data), false).await;
-                    }
+                    Ok(data) => self.on_single(toks[1], Bytes::from(data)).await,
                     Err(e) => error!(target: "input", "Binary clipboard write error: {e}"),
                 }
             }
@@ -282,8 +280,7 @@ impl Clipboard {
                     Some(Ok(data)) => {
                         // Invalid sequences are dropped, as the browser's own decoder would.
                         let text: String = data.utf8_chunks().map(|c| c.valid()).collect();
-                        self.on_incoming("text/plain", Bytes::from(text), false)
-                            .await;
+                        self.on_single("text/plain", Bytes::from(text)).await;
                     }
                     Some(Err(e)) => error!(target: "input", "Clipboard decode error: {e}"),
                     None => error!(target: "input", "Clipboard decode error: missing payload"),
@@ -292,6 +289,14 @@ impl Clipboard {
             _ => return false,
         }
         true
+    }
+
+    /// Abandon the multipart transfer in progress for a copy that came in one message: the
+    /// copy is newer, and the transfer's end would otherwise put the older content back.
+    fn supersede_transfer(&self) {
+        if let Some(previous) = self.inbound.lock().transfer.take() {
+            debug!(target: "input", "Dropping clipboard transfer {} for a newer copy.", previous.id);
+        }
     }
 
     /// Abandon the multipart transfer in progress, so nothing of it bleeds into the next one:
@@ -304,24 +309,55 @@ impl Clipboard {
     /// markup with every flavor offered, anything else as it is. True when the clipboard took
     /// it; the audit collector hears of a transfer that did.
     pub async fn on_incoming(self: &Arc<Self>, mime: &str, data: Bytes, multipart: bool) -> bool {
-        let (payload, flavors) = if mime == FLAVORS_MIME {
-            match flavors::flavors(&data) {
-                Ok(entries) => {
-                    let (mime, bytes) = entries[0].clone();
-                    (Payload::binary(mime, bytes), Some(entries))
-                }
-                Err(e) => {
-                    if multipart {
-                        error!(target: "input", "Multi-part clipboard flavors rejected: {e}");
-                    } else {
-                        error!(target: "input", "Binary clipboard write error: {e}");
-                    }
-                    return false;
-                }
+        match Self::decode_incoming(mime, data, multipart) {
+            Some((payload, flavors)) => self.write_incoming(payload, flavors, multipart).await,
+            None => false,
+        }
+    }
+
+    /// A copy that came in one message: one the clipboard can take ends the transfer in
+    /// progress before it is written, so the transfer's end cannot land after it. A rejected
+    /// one leaves the transfer to land.
+    async fn on_single(self: &Arc<Self>, mime: &str, data: Bytes) {
+        if let Some((payload, flavors)) = Self::decode_incoming(mime, data, false) {
+            self.supersede_transfer();
+            self.write_incoming(payload, flavors, false).await;
+        }
+    }
+
+    /// What a client pushed as the payload to write and the flavors to offer; `None` for a
+    /// flavor envelope that does not unpack.
+    fn decode_incoming(
+        mime: &str,
+        data: Bytes,
+        multipart: bool,
+    ) -> Option<(Payload, Option<Vec<Entry>>)> {
+        if mime != FLAVORS_MIME {
+            return Some((Payload::binary(mime, data), None));
+        }
+        match flavors::flavors(&data) {
+            Ok(entries) => {
+                let (mime, bytes) = entries[0].clone();
+                Some((Payload::binary(mime, bytes), Some(entries)))
             }
-        } else {
-            (Payload::binary(mime, data), None)
-        };
+            Err(e) => {
+                if multipart {
+                    error!(target: "input", "Multi-part clipboard flavors rejected: {e}");
+                } else {
+                    error!(target: "input", "Binary clipboard write error: {e}");
+                }
+                None
+            }
+        }
+    }
+
+    /// Write a decoded push. True when the clipboard took it.
+    async fn write_incoming(
+        self: &Arc<Self>,
+        payload: Payload,
+        flavors: Option<Vec<Entry>>,
+        multipart: bool,
+    ) -> bool {
         let size = payload.bytes.len();
         let mime = payload.mime.clone();
         if !self.write(payload, flavors).await {
