@@ -418,6 +418,24 @@ export const MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC: SettingSpec = boolSpec("mac_ctr
 export const KEYBOARD_KEYS_ONLY_SPEC: SettingSpec = boolSpec("keyboard_keys_only", false,
     (value, _ctx, io) => io.postToCore({ type: "setKeyboardKeysOnly", value }));
 
+/** Where a client input method's preedit is shown (`ime_preedit`): `remote` first, the default. */
+export const IME_PREEDIT_MODES = ["remote", "page"] as const;
+
+/**
+ * Where the text an input method composes is shown: typed into the remote
+ * program as keys (`remote`, unless chosen or set otherwise) or in a box on
+ * the page, with only the commit sent (`page`). The core owns it, applying
+ * and persisting it on the propagated message.
+ */
+export const IME_PREEDIT_SPEC: SettingSpec = {
+    id: "ime_preedit",
+    serverKey: "ime_preedit",
+    storageKey: "ime_preedit",
+    isValid: (v) => IME_PREEDIT_MODES.some((mode) => mode === v),
+    fallback: IME_PREEDIT_MODES[0],
+    propagate: (value, _ctx, io) => io.postToCore({ type: "setImePreedit", value }),
+};
+
 /**
  * Whether a macOS Option key is sent as Alt instead of level-3 character
  * composition. Off unless chosen or set otherwise; only Apple clients read it,
@@ -449,7 +467,7 @@ const SETTING_SPECS: SettingSpec[] = [
     HIDPI_SPEC, RATE_CONTROL_SPEC, USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC,
     VIDEO_STREAMING_MODE_SPEC, USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, CPU_ENCODE_THREADING_SPEC,
     FORCE_ALIGNED_RESOLUTION_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC,
-    MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
+    MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, MAC_OPTION_AS_ALT_SPEC,
     MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC,
 ];
 
