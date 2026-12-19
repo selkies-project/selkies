@@ -41,8 +41,8 @@ use crate::ws::audio::RedShed;
 use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame};
 use crate::ws::now;
 use crate::ws::protocol::{
-    OPCODE_PIECE, OPCODE_VIDEO, PIECE_FIRST, PIECE_LAST, WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES,
-    gzip_frame,
+    OPCODE_PIECE, OPCODE_VIDEO, PIECE_FIRST, PIECE_LAST, PIECE_NARROWED, PIECE_STARVES,
+    WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES, gzip_frame,
 };
 use crate::ws::steer::CongestionSteer;
 use crate::ws::uplink::{Gauge, Uplink};
@@ -78,6 +78,15 @@ const FLIGHT_HELD_TICK: Duration = Duration::from_millis(10);
 /// pieces to a page that joins them (`_frag,1`), each due once what was written before it, the
 /// audio between included, has crossed at their pace (`Pieces::pace`).
 pub const PIECE_S: f64 = 0.02;
+/// The 50 ms of audio the page's player holds where nothing starves it: a frame that takes
+/// longer to cross a paced path narrows it for the audio, and its pieces say so
+/// (`PIECE_NARROWED`), for the player to give back what it deepened by once they stop.
+pub const PIECE_NARROWED_S: f64 = 0.05;
+/// Three times that: a frame that takes longer to cross a paced path starves the audio, and
+/// its pieces say so (`PIECE_STARVES`), for the player to hold more. Frames a 1.5 Mbit/s path
+/// paces cross in about 70 ms and at most 142, where a deeper player only plays later; at
+/// 460 kbit/s they take about 345 ms, and the player runs dry without it.
+pub const PIECE_STARVES_S: f64 = 0.15;
 /// The least piece worth its two bytes of header and its write.
 const PIECE_MIN_BYTES: usize = 1200;
 /// The longest a frame's pieces take, whatever the path read: a pace read off a path that
@@ -1199,6 +1208,10 @@ struct Pieces {
     rate: f64,
     due: f64,
     began: f64,
+    /// What the frame does to the page's audio, cut while the gauge paced the path: longer
+    /// to cross it than `PIECE_NARROWED_S` (`PIECE_NARROWED`), or than `PIECE_STARVES_S`
+    /// (`PIECE_STARVES` too). Every piece carries the marks.
+    marks: u8,
 }
 
 impl Pieces {
@@ -1233,8 +1246,23 @@ impl Pieces {
                 rate,
                 due: 0.0,
                 began: now(),
+                marks: Pieces::marks(client.flight.lock().paced(), data.len() as f64 / narrow),
             }
         })
+    }
+
+    /// The marks of a frame that takes `crossing` seconds to cross the narrowed path, the gauge
+    /// pacing it (`paced`) or not.
+    fn marks(paced: bool, crossing: f64) -> u8 {
+        if !paced {
+            0
+        } else if crossing > PIECE_STARVES_S {
+            PIECE_NARROWED | PIECE_STARVES
+        } else if crossing > PIECE_NARROWED_S {
+            PIECE_NARROWED
+        } else {
+            0
+        }
     }
 
     /// What the pieces of a frame of `len` bytes go at, the narrowed path delivering `narrow`:
@@ -1267,8 +1295,11 @@ impl Pieces {
         let last = end == self.data.len();
         let mut piece = Vec::with_capacity(2 + end - self.sent);
         piece.push(OPCODE_PIECE);
-        piece
-            .push(if self.sent == 0 { PIECE_FIRST } else { 0 } | if last { PIECE_LAST } else { 0 });
+        piece.push(
+            if self.sent == 0 { PIECE_FIRST } else { 0 }
+                | if last { PIECE_LAST } else { 0 }
+                | self.marks,
+        );
         piece.extend_from_slice(&self.data[self.sent..end]);
         self.sent = end;
         let len = piece.len();
@@ -2120,6 +2151,37 @@ mod tests {
         writer.abort();
     }
 
+    /// The pieces of a frame that narrows or starves the audio say so, every one of them,
+    /// beside their first and last marks; those of one that does neither, do not.
+    #[test]
+    fn pieces_of_a_frame_that_starves_the_audio_are_marked() {
+        for marks in [0, PIECE_NARROWED, PIECE_NARROWED | PIECE_STARVES] {
+            let mut cut = Pieces {
+                data: Bytes::from(vec![OPCODE_VIDEO; 3_000]),
+                frame: None,
+                sent: 0,
+                piece: 1_200,
+                rate: f64::INFINITY,
+                due: 0.0,
+                began: 0.0,
+                marks,
+            };
+            let mut flags = Vec::new();
+            loop {
+                let (message, _, last) = cut.next();
+                flags.push(message.as_payload()[1]);
+                if last {
+                    break;
+                }
+            }
+            assert_eq!(
+                flags,
+                vec![PIECE_FIRST | marks, marks, PIECE_LAST | marks],
+                "marks {marks}"
+            );
+        }
+    }
+
     /// A video frame that would hold a paced path past `PIECE_S` goes to a page that joins
     /// pieces as `0x09` pieces at the rate the path delivers, its sender let go at once, and
     /// the audio and the replies queued meanwhile go between them; the pieces' bytes are the
@@ -2289,6 +2351,45 @@ mod tests {
         let pieces = cut(20_000).unwrap();
         assert_eq!(pieces.piece, 2_000);
         assert_eq!(pieces.rate, 300_000.0 * CongestionSteer::PROBE_STEP);
+        // 200 ms to cross at the narrowed rate: past `PIECE_STARVES_S`.
+        assert_eq!(pieces.marks, PIECE_NARROWED | PIECE_STARVES);
+        writer.abort();
+    }
+
+    /// A frame a paced path takes longer than `PIECE_STARVES_S` to carry starves the audio,
+    /// and one past `PIECE_NARROWED_S` narrows it, and its pieces say so; one cut that crosses
+    /// within that does neither, and nor does any once the path is no longer paced.
+    #[tokio::test]
+    async fn pieces_say_whether_their_frame_starves_the_audio() {
+        let (client, _, _, writer) = logged_socket(18);
+        let at = now();
+        client.flight.lock().pace_at(100_000.0, at);
+        client.flight.lock().pace_at(100_000.0, at);
+        client.set_frag();
+        let alone: Waiting = Arc::new(|| false);
+        let cut = |len: usize| {
+            let out = Outgoing {
+                frame: video(1, len),
+                done: None,
+                stale_at: None,
+                bulk: Some(alone.clone()),
+                path_ping: false,
+                reply: false,
+            };
+            Pieces::cut(&client, &out)
+        };
+        let marks = |len: usize| cut(len).map(|pieces| pieces.marks);
+        // 200 ms to cross at 100 kB/s.
+        assert_eq!(marks(20_000), Some(PIECE_NARROWED | PIECE_STARVES));
+        // 120 ms.
+        assert_eq!(marks(12_000), Some(PIECE_NARROWED));
+        // 45 ms: in pieces, as it would hold the path past a piece's time at the probe.
+        assert_eq!(marks(4_500), Some(0));
+        client.flight.lock().unpace_at(at);
+        assert!(
+            marks(20_000).is_none_or(|marks| marks == 0),
+            "a path not paced"
+        );
         writer.abort();
     }
 

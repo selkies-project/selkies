@@ -31,11 +31,15 @@
  * `_pad,1` (the server probing a cut stream's path), `0x08` the still
  * screen's exact pixels once it advertised `_still,1` (lib/still-overlay.ts),
  * and `0x09` a piece of a larger message once it advertised `_frag,1`
- * (`u8` flags: `0x02` its first piece, `0x01` the one that completes it;
+ * (`u8` flags: `0x02` its first piece, `0x01` the one that completes it,
+ * `0x08` a frame a paced path takes longer to carry than the player holds,
+ * `0x04` with it, three times longer: the audio starves;
  * then the next bytes of that message), which the reader joins back into the
  * message before anything else reads it (`joinPiece`): the server cuts a
  * video frame that would hold a narrowed path longer than the audio player
- * holds, and writes the audio between its pieces.
+ * holds, and writes the audio between its pieces. Pieces marked `0x04` let
+ * the player hold more audio, and once `0x08` stops it gives back what it
+ * deepened by (AUDIO_PATH_HOLD_MS).
  * From the client: `0x02` microphone Opus, `0x06` webcam frames
  * (startWebcamCapture), and `0x05` gzipped large text once the server echoed
  * `_gz,1`. Text messages are control. The client sends `SETTINGS,{json}`,
@@ -726,6 +730,32 @@ const METRICS_INTERVAL_MS = 500;
  * under a target the worklet deepens to.
  */
 const AUDIO_RELAY_CEILING_MS = 80;
+/**
+ * What the server's marks on 0x09 pieces say of the audio's path, each for
+ * AUDIO_PATH_HOLD_MS after the newest piece so marked: 'starved' (flag 0x04, a
+ * paced path takes three times longer to carry the frame than the player
+ * holds), 'narrowed' (flag 0x08 alone, longer than the player holds), else
+ * 'wide'. Starved, the playback worklet may deepen past its ceiling to
+ * AUDIO_STARVED_CEILING_MS less 20 ms of slack, the drop-oldest ceiling and
+ * the page's relay at AUDIO_STARVED_CEILING_MS. Once the path is wide again,
+ * the worklet goes back to the depth it held before it narrowed. A path only
+ * narrowed is not deepened for: there a deeper player only plays later.
+ */
+type AudioPath = 'wide' | 'narrowed' | 'starved';
+const AUDIO_PATH_HOLD_MS = 1000;
+const AUDIO_STARVED_CEILING_MS = 270;
+/** When the page's own reader last joined a piece marked starved, and narrowed (the socket worker keeps its own). */
+let pageStarvedAt = -Infinity, pageNarrowedAt = -Infinity;
+/** What the decoder last told of the path the socket worker reads. */
+let decoderSaysPath: AudioPath = 'wide';
+/** The path the page's own reader reads now. */
+const pageReadsPath = (): AudioPath => {
+  const now = performance.now();
+  if (now - pageStarvedAt < AUDIO_PATH_HOLD_MS) return 'starved';
+  return now - pageNarrowedAt < AUDIO_PATH_HOLD_MS ? 'narrowed' : 'wide';
+};
+/** The worklet depth past which the page's relay drops audio: the worklet's own drop-oldest ceiling. */
+const audioRelayCeiling = (): number => (decoderSaysPath === 'starved' || pageReadsPath() === 'starved' ? AUDIO_STARVED_CEILING_MS : AUDIO_RELAY_CEILING_MS);
 /**
  * The URL an AudioWorklet loads `code` from. A data: URL: WebKit's worklet
  * thread asks the main thread for a Blob URL's origin and waits, while its
@@ -7195,6 +7225,15 @@ function initWebsockets(): void {
 const SOCKET_WORKER_SRC = `
 let ws = null, audioPort = null, audioOn = true, primary = true;
 let lastTick = 0;
+// When the last pieces came that the server marked as starving the audio
+// (0x04) and as narrowing its path (0x08): each packet down the decoder's port
+// says which still holds (AUDIO_PATH_HOLD_MS).
+let starvedAt = -Infinity, narrowedAt = -Infinity;
+function audioPath() {
+  const now = performance.now();
+  if (now - starvedAt < ${AUDIO_PATH_HOLD_MS}) return 'starved';
+  return now - narrowedAt < ${AUDIO_PATH_HOLD_MS} ? 'narrowed' : 'wide';
+}
 
 // Encoded webcam frames sent while the socket was down would corrupt the
 // server's decoder as deltas; held back until a keyframe restores the chain.
@@ -7391,6 +7430,8 @@ self.onmessage = (e) => {
         // A 0x09 piece: joined back into the message it cut (joinPiece).
         if (d.byteLength >= 2 && new Uint8Array(d, 0, 1)[0] === 0x09) {
           const flags = new Uint8Array(d, 1, 1)[0];
+          if (flags & 0x04) starvedAt = performance.now();
+          if (flags & 0x08) narrowedAt = performance.now();
           if (flags & 0x02) pieces = [];
           pieces.push(new Uint8Array(d, 2));
           if (!(flags & 0x01)) return;
@@ -7410,7 +7451,7 @@ self.onmessage = (e) => {
         // is told audio is arriving -- rarely, since this runs per packet.
         const now = Date.now();
         if (now - lastTick > 1000) { lastTick = now; self.postMessage({ type: 'audioTick' }); }
-        audioPort.postMessage({ buffer: d }, [d]);
+        audioPort.postMessage({ buffer: d, path: audioPath() }, [d]);
         return;
       }
       if (videoPort && videoDivert && d instanceof ArrayBuffer && d.byteLength > 6) {
@@ -7799,6 +7840,8 @@ class WorkerWebSocket {
                 // packets of the frame duration the stream carries (see
                 // _learnFrame), so they mean the same at every setting.
                 this.frameSamples = 0;
+                this.path = 'wide';
+                this.targetBeforeNarrowed = 2;
                 this._learnFrame(480);
                 this.target = this.TARGET_MIN;
                 this.priming = true;
@@ -7853,7 +7896,7 @@ class WorkerWebSocket {
                     } else {
                         if (this.underrunPending) {
                             this.underrunPending = false;
-                            this.target = Math.min(this.target + this.STEP, this.TARGET_MAX);
+                            this.target = Math.min(this.target + this.STEP, this._ceiling());
                             this.underrunSamples += this.pendingUnderrunSamples;
                             this.pendingUnderrunSamples = 0;
                             this.cleanCount = 0;
@@ -7864,11 +7907,12 @@ class WorkerWebSocket {
                         else if (this.drainSlackMin < this.shiftSlackMin) this.shiftSlackMin = this.drainSlackMin;
                     }
                     this.drainSlackMin = Infinity;
-                    if (this.audioBufferQueue.length >= this.MAX_BUFFER_PACKETS) this._dropHead();
+                    if (this.audioBufferQueue.length >= (this.path === 'starved' ? this.MAX_STARVED_PACKETS : this.MAX_BUFFER_PACKETS)) this._dropHead();
                     this.audioBufferQueue.push(pcmData);
                 };
                 const receive = (data) => {
                     if (!data) return;
+                    if (data.path !== undefined) this._path(data.path);
                     if (data.audioData) {
                         this.enqueue(data.audioData, !!data.quiet);
                     } else if (data.quiet) {
@@ -7878,7 +7922,7 @@ class WorkerWebSocket {
                     }
                 };
                 this.port.onmessage = (event) => {
-                    if (event.data.audioData || event.data.quiet) {
+                    if (event.data.audioData || event.data.quiet || event.data.path !== undefined) {
                         receive(event.data);
                     } else if (event.data.type === 'pcmPort' && event.data.port) {
                         // The decoder worker's own line in: decoded packets then
@@ -7979,7 +8023,9 @@ class WorkerWebSocket {
                 } else {
                     this.overCount = 0;
                 }
-                if (++this.cleanCount >= 2000) {
+                // A clean stretch on a starved path is shorter: the deeper
+                // target it bought is held only while it keeps proving needed.
+                if (++this.cleanCount >= (this.path === 'starved' ? 750 : 2000)) {
                     this.cleanCount = 0;
                     // Decay only over proven slack: a whole packet must have
                     // stayed spare at every pull, else a shallower target is
@@ -8064,9 +8110,48 @@ class WorkerWebSocket {
                 this.TARGET_MAX = 1 + packets(50);
                 this.STEP = packets(5);
                 this.MAX_BUFFER_PACKETS = this.TARGET_MAX + packets(20);
+                // While the path starves the audio, as far as ${AUDIO_STARVED_CEILING_MS} ms
+                // with the drop-oldest ceiling 20 ms over it.
+                this.TARGET_STARVED = 1 + packets(${AUDIO_STARVED_CEILING_MS} - 20);
+                this.MAX_STARVED_PACKETS = this.TARGET_STARVED + packets(20);
                 if (this.target !== undefined) {
-                    this.target = Math.min(Math.max(this.target, this.TARGET_MIN), this.TARGET_MAX);
+                    this.target = Math.min(Math.max(this.target, this.TARGET_MIN), this._ceiling());
                 }
+            }
+
+            /** How deep the target may go: further while the path starves the audio. */
+            _ceiling() {
+                return this.path === 'starved' ? this.TARGET_STARVED : this.TARGET_MAX;
+            }
+
+            /**
+             * The server's word, through the socket, on the audio's path
+             * (AUDIO_PATH_HOLD_MS): 'starved', 'narrowed' or 'wide'. Starved, an
+             * underrun deepens the target past the ceiling a jittery path is held
+             * to, and the clean stretch that decays it is shorter; starved no
+             * more but still narrowed, the target and the queue go back under
+             * that ceiling. Wide again, the target goes back to the depth it held
+             * before the path narrowed, and what is queued past it is let go at
+             * once rather than a packet a window, so the depth after a narrowed
+             * path widens again is the one before.
+             * @param {string} path The path as the socket reads it now.
+             */
+            _path(path) {
+                if (path === this.path) return;
+                const was = this.path;
+                this.path = path;
+                if (was === 'wide') {
+                    this.targetBeforeNarrowed = this.target;
+                    return;
+                }
+                if (path === 'starved') return;
+                const target = path === 'wide' ? Math.max(this.targetBeforeNarrowed, this.TARGET_MIN) : this.TARGET_MAX;
+                this.target = Math.min(this.target, target, this.TARGET_MAX);
+                const keep = path === 'wide' ? this.target : this.MAX_BUFFER_PACKETS;
+                while (this.audioBufferQueue.length > keep) this._dropHead();
+                this.overCount = 0;
+                this.cleanCount = 0;
+                this.shiftSlackMin = Infinity;
             }
         }
         registerProcessor('audio-frame-processor', AudioFrameProcessor);
@@ -8119,7 +8204,7 @@ class WorkerWebSocket {
       URL.revokeObjectURL(audioDecoderWorkerURL);
       wireDecoderToWorklet();
       wireSocketToDecoder();
-      audioDecoderWorker.onmessage = (event: MessageEvent<{ type: string; reason?: string; message?: string; wasm?: boolean; pcmBuffer?: ArrayBuffer; quiet?: boolean }>): void => {
+      audioDecoderWorker.onmessage = (event: MessageEvent<{ type: string; reason?: string; message?: string; wasm?: boolean; pcmBuffer?: ArrayBuffer; quiet?: boolean; path?: AudioPath }>): void => {
         const {
           type,
           reason,
@@ -8136,12 +8221,15 @@ class WorkerWebSocket {
         } else if (type === 'decodedAudioData') {
           const pcmBufferFromWorker = event.data.pcmBuffer;
           if (pcmBufferFromWorker && audioWorkletProcessorPort && audioContext && audioContext.state === 'running') {
-            if (window.currentAudioBufferDuration < AUDIO_RELAY_CEILING_MS) {
+            if (window.currentAudioBufferDuration < audioRelayCeiling()) {
               audioWorkletProcessorPort.postMessage(event.data.quiet
                 ? { audioData: pcmBufferFromWorker, quiet: true }
                 : { audioData: pcmBufferFromWorker }, [pcmBufferFromWorker]);
             }
           }
+        } else if (type === 'audioPath') {
+          decoderSaysPath = event.data.path ?? 'wide';
+          if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ path: decoderSaysPath });
         } else if (type === 'audioQuiet') {
           if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ quiet: true });
         }
@@ -8677,7 +8765,7 @@ class WorkerWebSocket {
             }
             const opusFrames = extractOpusFrames(arrayBuffer).filter((opus: ArrayBuffer): number => opus.byteLength);
             for (let i = 0; i < opusFrames.length; i++) {
-              if (!isSharedMode && window.currentAudioBufferDuration >= AUDIO_RELAY_CEILING_MS) {
+              if (!isSharedMode && window.currentAudioBufferDuration >= audioRelayCeiling()) {
                 window.currentAudioDropped++;
                 break;
               }
@@ -8686,7 +8774,8 @@ class WorkerWebSocket {
                 data: {
                   opusBuffer: opusFrames[i],
                   timestamp: performance.now() * 1000,
-                  quiet: quiet && i === opusFrames.length - 1
+                  quiet: quiet && i === opusFrames.length - 1,
+                  path: pageReadsPath()
                 }
               }, [opusFrames[i]]);
             }
@@ -8697,7 +8786,7 @@ class WorkerWebSocket {
                 const opusFrames = extractOpusFrames(arrayBuffer);
                 for (const opusDataArrayBuffer of opusFrames) {
                   if (opusDataArrayBuffer.byteLength === 0) continue;
-                  if (!isSharedMode && window.currentAudioBufferDuration >= AUDIO_RELAY_CEILING_MS) { window.currentAudioDropped++; break; }
+                  if (!isSharedMode && window.currentAudioBufferDuration >= audioRelayCeiling()) { window.currentAudioDropped++; break; }
                   audioDecoderWorker.postMessage({
                     type: 'decode',
                     data: { opusBuffer: opusDataArrayBuffer, timestamp: performance.now() * 1000 }
@@ -9687,6 +9776,8 @@ class WorkerWebSocket {
    */
   const joinPiece = (piece: ArrayBuffer): ArrayBuffer | null => {
     const flags = new Uint8Array(piece, 1, 1)[0];
+    if (flags & 0x04) pageStarvedAt = performance.now();
+    if (flags & 0x08) pageNarrowedAt = performance.now();
     if (flags & 0x02) pagePieces = [];
     pagePieces.push(new Uint8Array(piece, 2));
     if (!(flags & 0x01)) return null;
@@ -10135,6 +10226,15 @@ const audioDecoderWorkerCode = `
   let pcmPort = null;
   let audioIn = null;
   let lastAudioTs = null;
+  // What the socket reads of the audio's path (AUDIO_PATH_HOLD_MS): told to
+  // the worklet as it changes, ahead of the PCM decoded after it.
+  let path = 'wide';
+  function notePath(now) {
+    if (now === path) return;
+    path = now;
+    if (pcmPort) pcmPort.postMessage({ path });
+    else self.postMessage({ type: 'audioPath', path });
+  }
 
   // Outputs still due before a pending mark goes out; 0 when none is pending.
   let quietAfter = 0;
@@ -10484,6 +10584,7 @@ const audioDecoderWorkerCode = `
         break;
       case 'quiet': forwardQuiet(); break;
       case 'decode':
+        if (data.path !== undefined) notePath(data.path);
         if (decoderAudio && decoderAudio.state === 'configured') {
           const chunk = packet(data.opusBuffer, data.timestamp || (performance.now() * 1000));
           try {
@@ -10504,6 +10605,7 @@ const audioDecoderWorkerCode = `
       case 'audioIn':
         audioIn = event.data.port;
         audioIn.onmessage = (m) => {
+          if (m.data.path !== undefined) notePath(m.data.path);
           if (!decoderAudio || decoderAudio.state !== 'configured') return;
           const quiet = (new Uint8Array(m.data.buffer, 1, 1)[0] & ${AUDIO_QUIET}) !== 0;
           if (quiet && m.data.buffer.byteLength <= 2) { forwardQuiet(); return; }

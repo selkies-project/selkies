@@ -47,6 +47,13 @@ pub const OPCODE_PIECE: u8 = 0x09;
 /// A `0x09` piece's flags: the first of its message, and the one that completes it.
 pub const PIECE_FIRST: u8 = 0x02;
 pub const PIECE_LAST: u8 = 0x01;
+/// And whether its frame starves the page's audio, a paced path taking longer than
+/// `PIECE_STARVES_S` to carry it: the player holds more while pieces so marked arrive.
+pub const PIECE_STARVES: u8 = 0x04;
+/// And whether a paced path takes longer than `PIECE_NARROWED_S` to carry its frame (set
+/// with `PIECE_STARVES` too): once pieces so marked stop, the player goes back to the depth
+/// it held before the path narrowed.
+pub const PIECE_NARROWED: u8 = 0x08;
 
 /// Bytes of a `0x06` webcam frame ahead of its payload: opcode, codec, flags.
 pub const WEBCAM_HEADER_LEN: usize = 3;

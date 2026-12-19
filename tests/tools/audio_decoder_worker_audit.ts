@@ -11,7 +11,9 @@
  * decoder whose output lags each decode, so it is pinned that a sound's PCM,
  * the server's bare quiet mark behind it (arriving while that decode is still
  * in flight), and the silent frame that ends the sound reach the worklet's
- * port in that order, the last one marked quiet.
+ * port in that order, the last one marked quiet; and that the socket's word that
+ * the server paces a path starving the audio reaches the worklet once each time
+ * it changes, in order with the PCM.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -33,6 +35,7 @@ function check(label: string, ok: boolean, detail = ''): void {
 interface ToWorklet {
   audioData?: ArrayBuffer;
   quiet?: boolean;
+  path?: string;
 }
 
 /** A message the worker takes on its own port or on the audio port it is handed. */
@@ -90,9 +93,9 @@ await message({ type: 'init', data: { initialPipelineStatus: true, channels: 2 }
 message({ type: 'pcmPort', port: { postMessage: (m: ToWorklet) => toWorklet.push(m) } });
 const audioIn: { onmessage: ((event: WorkerEvent) => void) | null } = { onmessage: null };
 message({ type: 'audioIn', port: audioIn });
-const send = (bytes: number[]): void => {
+const send = (bytes: number[], path = 'wide'): void => {
   if (!audioIn.onmessage) throw new Error('the worker listens on no audio port');
-  audioIn.onmessage({ data: { buffer: new Uint8Array(bytes).buffer } });
+  audioIn.onmessage({ data: { buffer: new Uint8Array(bytes).buffer, path } });
 };
 send([0x01, 0x00, 0xfc, 1, 2, 3]);
 send([0x01, 0x80]);
@@ -104,5 +107,18 @@ const seq = toWorklet.map((m) => m.audioData
 check('the sound, the mark that waited for its decode, then the frame that ends it, marked quiet',
   JSON.stringify(seq) === JSON.stringify(['audio:4', 'mark', 'ending:2']),
   `[${seq.map((s) => `'${s}'`).join(', ')}]`);
+
+// The path: told as it changes, not with every packet.
+toWorklet.length = 0;
+send([0x01, 0x00, 0xfc, 5], 'starved');
+await new Promise((resolve) => setTimeout(resolve, 20));
+send([0x01, 0x00, 0xfc, 5, 6], 'starved');
+await new Promise((resolve) => setTimeout(resolve, 20));
+send([0x01, 0x00, 0xfc, 5, 6, 7], 'wide');
+await new Promise((resolve) => setTimeout(resolve, 50));
+const told = toWorklet.map((m) => (m.path !== undefined ? `path:${m.path}` : m.audioData ? 'audio' : 'other'));
+check('the path reaches the worklet once as it changes, in order with the PCM',
+  JSON.stringify(told) === JSON.stringify(['path:starved', 'audio', 'audio', 'path:wide', 'audio']),
+  `[${told.map((s) => `'${s}'`).join(', ')}]`);
 console.log(`[audio-decoder-worker] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
