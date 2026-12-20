@@ -1265,7 +1265,10 @@ impl HostSession {
     /// Connect to `display`, bring up input devices, enumerate the host's
     /// outputs, and spawn one capture thread per output, and one more for a
     /// display grown on a portal virtual monitor where the host allows it (each
-    /// idle until [`start_capture`]), plus the layout-control thread. `gbm_path` (this
+    /// idle until [`start_capture`]), plus the layout-control thread. A host with no
+    /// `wl_output` is captured only where Mutter's own session is offered
+    /// ([`portal::mutter_session_offered`]): its grown display is then the only output, paired
+    /// with input as rank 0. `gbm_path` (this
     /// process's render node) enables the zero-copy path; `frame_wake` is told the
     /// output index every time a capture thread queues a frame.
     pub fn connect(
@@ -1530,7 +1533,6 @@ impl HostSession {
                 .map_err(|e| format!("spawn: {e}"))?;
         }
 
-        // The grown display is the only output, so input pairs it with its stream as rank 0.
         let (portal, geoms) = if direct_only {
             (grown_ctl.clone(), vec![OutputGeom::default()])
         } else {
@@ -3071,7 +3073,6 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                             )
                         }))
                 {
-                    // Mutter's own session takes no restore token.
                     break (
                         p,
                         (!ctl.direct)
@@ -3137,7 +3138,6 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
             let mut opened = open(ctl.devices, token.as_deref());
             // A refusal while PipeWire and the portal backend restart is transient, so a lost
             // session with input is retried whole rather than replaced by one without it.
-            // Mutter's own session refuses no device, so there a failure is the session's.
             if ctl.capture
                 && ctl.devices != 0
                 && !ctl.direct
@@ -3388,7 +3388,6 @@ fn portal_capture_loop(
             }
             continue;
         }
-        // Mutter's stop button ends its own session and leaves the stream merely paused.
         if let Some(l) = ctl.live()
             && l.session.ended()
         {
