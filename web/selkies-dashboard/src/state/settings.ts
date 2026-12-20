@@ -288,6 +288,7 @@ export function useStreamSettings() {
         manualActive: !!readStored("manual_width") || serverSettings?.manual_resolution?.value === true,
         encoderBackends: isEncoderBackends(serverSettings?.encoder_backends?.value) ? serverSettings.encoder_backends.value : undefined,
         allowedRateControl: serverSettings?.rate_control_mode?.allowed || rateControlOptions,
+        allowedImePreedit: serverSettings?.ime_preedit?.allowed,
         macDesktop: isMacDesktop(),
     };
     /**

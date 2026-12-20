@@ -307,6 +307,27 @@ async function runSwitch(res: Checks, url: string): Promise<void> {
         await call(page, '__preeditOnPage', false);
         const toRemote = [await js(page, 'window.__decodeWire()'), await js(page, 'window.__box()')];
         res.check('turned back mid-composition, it is typed into the session again and the box goes', same(toRemote, ['한', null]), r(toRemote));
+        await js(page, "window.__dispatch('compositionend', '')");
+
+        // The box follows the stream when its layout changes and the preedit does not.
+        await call(page, '__preeditOnPage', true);
+        await js(page, "window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', '한');");
+        const left = "document.querySelector('.selkies-ime-preedit')?.getBoundingClientRect().left ?? null";
+        const before = await js(page, left);
+        await js(page, "document.getElementById('overlayInput').style.marginLeft = '200px'; window.dispatchEvent(new Event('resize'))");
+        const after = await js(page, left);
+        res.check('a layout change moves the box with the stream', typeof before === 'number' && typeof after === 'number' && after - before >= 150,
+                  `left before=${r(before)} after=${r(after)}`);
+        await js(page, "document.getElementById('overlayInput').style.marginLeft = ''; window.__dispatch('compositionend', '')");
+
+        // Input taken away mid-composition ends it: nothing of it is typed later, and the next composition starts clean.
+        await js(page, "window.__dispatch('compositionstart', ''); window.__dispatch('compositionupdate', '한')");
+        await js(page, 'window.__input.detach_context(); window.__input.attach_context(); window.__sent = []');
+        const composing = await js(page, 'window.__input.isComposing');
+        await call(page, '__preeditOnPage', false);
+        const leaked = await js(page, 'window.__decodeWire()');
+        res.check('input taken away mid-composition leaves nothing composing and nothing to type', composing === false && leaked === '',
+                  `composing=${r(composing)} typed=${r(leaked)}`);
     } finally {
         await browser.close();
     }

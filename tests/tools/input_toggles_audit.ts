@@ -189,4 +189,15 @@ for (const toggle of INPUT_TOGGLES) {
     check('ime_preedit: a stored value that is none of its names is passed over', calls.length === 0, calls);
 }
 
+{
+    const { toggles, calls, stored } = rig();
+    const base = payload((fallback) => ({ value: fallback }));
+    stored.set('ime_preedit', 'page');
+    toggles.resolve({ ...base, ime_preedit: { value: 'remote', allowed: ['remote', 'page'] } });
+    calls.length = 0;
+    toggles.resolve({ ...base, ime_preedit: { value: 'remote', overridden: true, allowed: ['remote'] } });
+    check('ime_preedit: a stored page gives way once the operator allows remote alone',
+          JSON.stringify(calls) === '["setPreeditOnPage(false)"]', calls);
+}
+
 process.exit(failed ? 1 : 0);
