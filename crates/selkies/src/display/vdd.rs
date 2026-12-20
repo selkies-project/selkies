@@ -29,8 +29,9 @@ pub const SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
 #[cfg(target_os = "windows")]
 const PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
 
-/// Bounds on the virtual monitor count the manager offers.
-pub const MIN_DISPLAYS: u32 = 0;
+/// Bounds on the virtual monitor count the manager offers. The driver's XML loader treats a
+/// configured count of zero as one monitor, so one is the smallest count the driver realizes.
+pub const MIN_DISPLAYS: u32 = 1;
 pub const MAX_DISPLAYS: u32 = 8;
 
 /// The most resolution entries one settings save accepts.
@@ -116,7 +117,8 @@ fn parse_vdd_xml(xml: &str) -> Result<VddConfig, String> {
         .captures(xml)
         .and_then(|captures| captures.get(2))
         .and_then(|value| value.as_str().parse::<u32>().ok())
-        .ok_or_else(|| "vdd_settings.xml has no valid <monitors><count>".to_string())?;
+        .ok_or_else(|| "vdd_settings.xml has no valid <monitors><count>".to_string())?
+        .max(MIN_DISPLAYS);
     let inner = RESOLUTION_BLOCK
         .captures(xml)
         .and_then(|captures| captures.get(0))
@@ -752,6 +754,17 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_zero_count_reads_as_the_drivers_single_monitor() {
+        let zero = SAMPLE.replace("<count>2</count>", "<count>0</count>");
+        let config = parse_vdd_xml(&zero).expect("zero-count settings parse");
+        assert_eq!(config.count, MIN_DISPLAYS);
+        assert_eq!(config.count, 1);
+        let rewritten = rewrite_vdd_xml(&zero, None, Some(&config.resolutions))
+            .expect("resolutions-only save works with a stale zero count");
+        assert_eq!(parse_vdd_xml(&rewritten).expect("still parses").count, 1);
+    }
+
+    #[test]
     fn rewriting_changes_only_count_and_resolutions() {
         let updated = rewrite_vdd_xml(
             SAMPLE,
@@ -803,6 +816,7 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(rewrite_vdd_xml(SAMPLE, Some(0), None).is_err());
         assert!(rewrite_vdd_xml(SAMPLE, Some(99), None).is_err());
         assert!(
             rewrite_vdd_xml(
