@@ -444,6 +444,7 @@ than by a setting, so the capture says what it settled on instead of leaving it 
 | `encoder_reason` | why the session does not encode in hardware: the refusal the hardware session answered with, software encoding being selected, or a session given up after repeated errors |
 | `codec`, `fullcolor`, `striped` | what the stream is, after any demotion |
 | `gpu`, `driver`, `encode_node` | the device a hardware session encodes on |
+| `width`, `height` | Wayland only: the size the capture runs at, a host compositor's own where it keeps it |
 | `renderer`, `render_node`, `render_gpu`, `renderer_reason` | Wayland only: `gl` or `pixman`, the node and GPU the compositor renders on, and why it renders in software |
 
 The description follows the capture: a session that demotes itself mid-stream (zero-copy to

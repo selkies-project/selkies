@@ -167,7 +167,8 @@ pub fn takes_peak(info: Option<&Map<String, Json>>) -> Option<bool> {
 
 /// The `stream_info` object of a capture's report, keyed as the pages read it: pixelflux's
 /// description, `encode_node` as the device path of a hardware session (empty otherwise),
-/// `striped` for more than one stripe (JPEG's), and a Wayland capture's renderer beside it.
+/// `striped` for more than one stripe (JPEG's), and a Wayland capture's size and renderer
+/// beside it.
 pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     let info = &report.info;
     let mut map = Map::new();
@@ -201,12 +202,25 @@ pub fn stream_info_message(report: &StreamInfo) -> Map<String, Json> {
     };
     map.insert("encode_node".into(), json!(encode_node));
     if let Some(renderer) = &report.renderer {
+        map.insert("width".into(), json!(info.width));
+        map.insert("height".into(), json!(info.height));
         map.insert("renderer".into(), json!(renderer.kind));
         map.insert("render_node".into(), json!(renderer.node));
         map.insert("render_gpu".into(), json!(renderer.gpu));
         map.insert("renderer_reason".into(), json!(renderer.reason));
     }
     map
+}
+
+/// The size a stream description says its Wayland capture runs at.
+pub fn described_size(info: &Map<String, Json>) -> Option<(i32, i32)> {
+    let side = |key: &str| {
+        info.get(key)
+            .and_then(Json::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|v| *v > 0)
+    };
+    Some((side("width")?, side("height")?))
 }
 
 /// The host half of a `stream_stats` object from a [`ResourceMonitor`]'s last sample:
@@ -814,6 +828,8 @@ mod tests {
         assert_eq!(info["encode_node"], "/dev/dri/renderD129");
         assert_eq!(info["striped"], false);
         assert!(!info.contains_key("renderer"));
+        assert_eq!(described_size(&info), None, "an X11 capture says none");
+        (report.info.width, report.info.height) = (1024, 768);
         report.info.hardware = false;
         report.info.codec = "jpeg";
         report.info.stripes = 4;
@@ -824,6 +840,7 @@ mod tests {
             reason: String::new(),
         });
         let info = stream_info_message(&report);
+        assert_eq!(described_size(&info), Some((1024, 768)));
         assert_eq!(info["encode_node"], "");
         assert_eq!(info["striped"], true);
         assert_eq!(info["renderer"], "gl");

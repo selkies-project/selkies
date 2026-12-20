@@ -248,6 +248,18 @@ pub(crate) fn audio_rate(before: Option<(u64, f64)>, octets: u64, now: f64) -> f
     }
 }
 
+/// What a display's bridge counted since `before`, its counts now `counts`: all of them where it
+/// is another bridge, which a page that reloads brings, counting from nothing again.
+fn counted_since(before: (u64, u64), counts: (u64, u64)) -> (u64, u64) {
+    match (
+        counts.0.checked_sub(before.0),
+        counts.1.checked_sub(before.1),
+    ) {
+        (Some(over), Some(passed)) => (over, passed),
+        _ => counts,
+    }
+}
+
 /// One congestion tick's answer for a display's capture rate: whether its bridge dropped most of
 /// the tick's frames (`over` of `over + passed`) for the budget, whatever cut it, and the rate to
 /// shed to where it changes (`Some(None)` back at the configured rate). `shed` is the rate shed to
@@ -1441,7 +1453,7 @@ impl WebRtcService {
                 .budget_counts
                 .insert(display.to_string(), counts)
                 .unwrap_or(counts);
-            let (over, passed) = (counts.0 - before.0, counts.1 - before.1);
+            let (over, passed) = counted_since(before, counts);
             let shed = st.shed_fps.get(display).copied();
             let (crowded, change) =
                 shed_step(configured, shed, over, passed, queued, target, ceiling);
@@ -1525,6 +1537,13 @@ fn probe_held(steer: &CongestionSteer, target: f64, now: f64) -> bool {
 #[cfg(test)]
 mod shed_tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_started_anew_is_counted_from_nothing() {
+        assert_eq!(counted_since((3, 100), (5, 160)), (2, 60));
+        assert_eq!(counted_since((3, 100), (0, 40)), (0, 40));
+        assert_eq!(counted_since((0, 100), (2, 40)), (2, 40));
+    }
 
     #[test]
     fn an_early_queue_reads_what_the_lag_hid() {

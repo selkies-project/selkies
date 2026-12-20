@@ -51,6 +51,7 @@ use crate::display::capture::format_cursor;
 use crate::display::geometry::cursor_size_for_dpi;
 use crate::display::{Layouts, wayland_output_id};
 use crate::settings::{STREAM_SETTINGS, settings};
+use crate::stats::described_size;
 use crate::webrtc::channel::ChannelTx;
 use crate::webrtc::engine::{EngineHost, PeerRequest, PeerSnapshot, RtcEngine};
 use crate::webrtc::host::WebRtcDeps;
@@ -2122,6 +2123,19 @@ impl PipelineHost for WebRtcService {
     }
 
     fn stream_info(&self, display_id: &str, info: Map<String, Json>) {
+        if let Some((w, h)) = described_size(&info)
+            && let Some(pipeline) = self.st.lock().pipelines.get(display_id).cloned()
+            && (pipeline.geometry().0, pipeline.geometry().1) != (w, h)
+        {
+            // The capture moved to its host's size after the layout pass read it, as when a
+            // portal's dialog is answered late.
+            let (service, did) = (self.arc(), display_id.to_string());
+            tokio::spawn(async move {
+                service
+                    .push_wayland_realized_geometry(&did, &pipeline)
+                    .await;
+            });
+        }
         self.engine
             .send_stream_info(display_id, &Json::Object(info), None);
     }

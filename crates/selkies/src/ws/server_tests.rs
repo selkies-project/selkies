@@ -380,6 +380,33 @@ async fn still_updates_reach_the_pages_that_lay_them_over_their_video_ahead_of_t
     );
 }
 
+#[tokio::test]
+async fn a_still_tile_goes_in_parts_to_a_page_that_joins_them() {
+    use pixelflux::sink::StillUpdate;
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    owner.say("_stillparts,1").await;
+    owner.say("_still,1").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let tile = StillUpdate::Tile {
+        stamp: 2,
+        width: 1280,
+        height: 720,
+        rect: [0, 0, 64, 16],
+        png: vec![7; 2000],
+        more: false,
+    };
+    capture.deliver_still(vec![tile.clone()]);
+    settle().await;
+    let sent = owner.binaries();
+    let parts: Vec<&Bytes> = sent.iter().filter(|b| b[..2] == [0x08, 4]).collect();
+    assert!(parts.len() > 1, "{sent:?}");
+    assert_eq!((parts[0][2], parts[parts.len() - 1][2]), (1, 2));
+    let whole: Vec<u8> = parts.iter().flat_map(|p| p[3..].to_vec()).collect();
+    assert_eq!(whole, still_message(&tile));
+}
+
 /// The bytes of the binary messages a page was sent: its count, having got them all.
 fn counted(page: &RigPage) -> u64 {
     page.binaries().iter().map(|b| b.len() as u64).sum()

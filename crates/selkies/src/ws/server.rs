@@ -40,6 +40,7 @@ use serde_json::{Map, Value as Json, json};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
 
+use crate::capture::still::StillWindow;
 use crate::capture::{FrameBatch, frame_bytes};
 use crate::clipboard::outbound::ClipboardHost;
 use crate::core::{PRIMARY_DISPLAY, Role};
@@ -56,7 +57,7 @@ use crate::settings::{
     CODEC_LABELS, STREAM_SETTINGS, WS_MESSAGE_SIZE_HARD_CAP, codec_for_encoder, effective_use_cpu,
     encoder_for_codec, settings, settings_mut,
 };
-use crate::stats::StreamWatch;
+use crate::stats::{StreamWatch, described_size};
 use crate::webcam::demand::DemandTransport;
 use crate::ws::audio::AudioTargets;
 use crate::ws::client::{
@@ -3732,10 +3733,17 @@ impl WsService {
             let message = still_message(update);
             for client in &clients {
                 match update {
-                    StillUpdate::Tile { .. } => client.still_tiles.push(Some(message.clone())),
+                    StillUpdate::Tile {
+                        stamp, rect, more, ..
+                    } => client
+                        .still_tiles
+                        .push(message.clone(), *stamp, *rect, *more),
                     _ => {
-                        if matches!(update, StillUpdate::Reset { .. }) {
-                            client.still_tiles.push(None);
+                        match update {
+                            StillUpdate::Clear { stamp, rects, .. } => {
+                                client.still_tiles.clear(*stamp, rects);
+                            }
+                            _ => client.still_tiles.reset(),
                         }
                         let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
                     }
@@ -3744,11 +3752,43 @@ impl WsService {
         }
     }
 
-    /// Write a page's still tiles one at a time, each once the page took the one before (a ping
-    /// written behind it was answered), so a frame waits behind one tile at most; until its
-    /// socket closes.
+    /// Write a page's still tiles until its socket closes: to one that joins parts, as parts
+    /// within a `StillWindow`, a ping behind each saying when it arrived; to another one tile
+    /// at a time, each once the page took the one before, so a frame waits behind one at most.
     pub(crate) async fn run_still_tiles(self: Arc<Self>, client: Arc<Client>) {
-        while let Some(tile) = client.still_tiles.next(|| !client.closed()).await {
+        let mut window = StillWindow::default();
+        let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel::<(usize, f64, f64)>();
+        while client.still_tiles.ready(|| !client.closed()).await {
+            if client.still_tiles.parts() {
+                while let Ok((len, rtt, at)) = answers.try_recv() {
+                    window.answered(len, rtt, at);
+                }
+                if !window.room() {
+                    let wait = Duration::from_secs_f64(BULK_DRAIN_TIMEOUT_S);
+                    match tokio::time::timeout(wait, answers.recv()).await {
+                        Ok(Some((len, rtt, at))) => window.answered(len, rtt, at),
+                        _ => window.lost(),
+                    }
+                    continue;
+                }
+                let Some(part) = client.still_tiles.part(window.part()) else {
+                    continue;
+                };
+                let len = part.len();
+                let sent = client.send_live(Frame::Binary(part), "Still part").await;
+                if sent.is_err() {
+                    return;
+                }
+                window.sent(len, now());
+                let answer = answer.clone();
+                client.ping_behind_answered(Box::new(move |rtt| {
+                    let _ = answer.send((len, rtt, now()));
+                }));
+                continue;
+            }
+            let Some(tile) = client.still_tiles.tile() else {
+                continue;
+            };
             if client
                 .send_live(Frame::Binary(tile), "Still tile")
                 .await
@@ -4149,6 +4189,12 @@ impl WsService {
         } else {
             None
         };
+        let resized = described_size(&info).is_some_and(|size| {
+            let st = self.st.lock();
+            st.layouts
+                .get(display_id)
+                .is_some_and(|l| (l.w, l.h) != size)
+        });
         if let Some(client) = self.controller_socket(display_id) {
             self.send_stream_message(
                 client,
@@ -4166,6 +4212,12 @@ impl WsService {
                 json!({"type": "stream_resolution", "displayId": display_id, "width": width, "height": height}),
             )
             .await;
+        }
+        if resized {
+            // The capture moved to its host's size after the layout pass read it, as when a
+            // portal's dialog is answered late.
+            let (service, did) = (self.arc(), display_id.to_string());
+            tokio::spawn(async move { service.sync_wayland_realized_geometry(&did, true).await });
         }
     }
 

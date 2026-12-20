@@ -507,6 +507,9 @@ export function createLocalClipboardSender({
     // A read whose push found no connection, or lost it mid-send, is made again
     // when the next connection's settings arrive (`maybeInitial`).
     let readAgainOnConnect = false;
+    // How many reads began, and the newest of them that found a copy.
+    let reads = 0;
+    let newestFound = 0;
     let explicitRunning = 0;
     let explicitSettledAt = -Infinity;
 
@@ -536,6 +539,9 @@ export function createLocalClipboardSender({
      * the user asked for has precedence still records what it found, so the
      * clipboard the user had before the upload never counts as a change.
      *
+     * A read that ends after one begun later found its copy is out of date,
+     * as a large image's is that is still being read when text is copied.
+     *
      * A server push still settling through the deferred writer must land
      * before this read: reading around it returns the pre-push content, which
      * would then read as a change. The wait is bounded, since a push whose
@@ -560,6 +566,7 @@ export function createLocalClipboardSender({
 
         const work = (async (): Promise<void> => {
             try {
+                const turn = ++reads;
                 const res = await readLocalClipboard(binaryEnabled());
                 if (!res) return;
                 let payload: string | ArrayBuffer | undefined = (res as typeof res & { text?: string }).text;
@@ -572,6 +579,8 @@ export function createLocalClipboardSender({
                     mime = CLIPBOARD_FLAVOURS_MIME;
                 }
                 const localSig = await clipboardSync.localSig(payload!, mime);
+                if (turn < newestFound) return;
+                newestFound = turn;
                 const changed = clipboardSync.noteLocal(localSig);
                 if (!changed || explicitHasPrecedence()) return;
                 clipboardSync.startSend();

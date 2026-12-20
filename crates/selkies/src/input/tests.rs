@@ -24,7 +24,7 @@ use super::x11_keyboard::testing::FakeLink;
 use super::x11_link::XLink;
 use super::x11_worker::XWorker;
 use super::*;
-use crate::clipboard::Session;
+use crate::clipboard::{Pasted, Session};
 use crate::core::Role;
 use crate::session_screens::testing::{
     Owned, PrivateLabwc, Scratch, isolated, private_x_server, run_isolated,
@@ -2304,7 +2304,7 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
     impl super::ClipboardSink for PasteSink {
         async fn handle(&self, _conn: ConnId, _msg: &str) {}
         async fn paste_hold(&self, _keysym: u32) {}
-        async fn paste_text(&self, text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> bool {
+        async fn paste_text(&self, text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> Pasted {
             let typed = self
                 .1
                 .fake_input
@@ -2313,7 +2313,11 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
                 .as_ref()
                 .map_or(0, Vec::len);
             self.0.lock().unwrap().push((text.to_string(), typed));
-            true
+            if text == "無" {
+                Pasted::Ignored
+            } else {
+                Pasted::Sent
+            }
         }
         fn notify_app_compositor(&self) {}
     }
@@ -2331,19 +2335,26 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     send(&h, &["co,end,ł€"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
-    send(&h, &["co,end,漢"], A).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(pasted.lock().unwrap().is_empty(), "nothing is pasted");
+    for text in ["無", "漢"] {
+        send(&h, &[&format!("co,end,{text}")], A).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
     assert_eq!(
         *seat.fake_input.lock().unwrap(),
         Some(vec![
             vec![0xE4, 0xE9],
             vec![0x01B3, 0x20AC],
-            vec![0x0100_6F22]
+            vec![0x0100_7121]
         ]),
         "keysyms the keymap carries, as their legacy keysyms where one names them, and a lone \
-         one it lacks, each batch in order"
+         one it lacks where no app took its paste"
     );
-    assert!(pasted.lock().unwrap().is_empty(), "and nothing pasted");
+    assert_eq!(
+        *pasted.lock().unwrap(),
+        [("無".to_string(), 2), ("漢".to_string(), 3)]
+    );
+    pasted.lock().unwrap().clear();
 
     send(&h, &["co,end,ł漢字ä"], A).await;
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2363,6 +2374,26 @@ async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
         [("漢字".to_string(), 4), ("漢".to_string(), 5)],
         "and only the ones it cannot spell are pasted, each in its place"
     );
+    pasted.lock().unwrap().clear();
+
+    for text in ["ê", "^", "aÊ~漢"] {
+        send(&h, &[&format!("co,end,{text}")], A).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert_eq!(
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|t| t[6..].to_vec()),
+        Some(vec![
+            vec![0xFE52, 0x65],
+            vec![0xFE52, 0x20],
+            vec![0x61, 0xFE52, 0x45, 0xFE53, 0x20]
+        ]),
+        "a character the keymap has a dead key for is typed with it"
+    );
+    assert_eq!(*pasted.lock().unwrap(), [("漢".to_string(), 9)]);
     pasted.lock().unwrap().clear();
 
     let shift = seat.pressed();
@@ -2699,8 +2730,8 @@ async fn a_nested_compositor_appearing_after_startup_is_adopted_within_backoff()
     impl super::ClipboardSink for NotifySink {
         async fn handle(&self, _conn: ConnId, _msg: &str) {}
         async fn paste_hold(&self, _keysym: u32) {}
-        async fn paste_text(&self, _text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> bool {
-            false
+        async fn paste_text(&self, _text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> Pasted {
+            Pasted::Failed
         }
         fn notify_app_compositor(&self) {
             self.0.fetch_add(1, Ordering::Relaxed);

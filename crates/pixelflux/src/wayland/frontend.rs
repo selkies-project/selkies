@@ -1254,6 +1254,10 @@ pub struct AppState {
     /// answer, then re-sizes the capture to the mode the host announces. Emptied with the
     /// host session.
     pub host_layout_pending: std::collections::HashMap<u32, PendingHostLayout>,
+    /// Per display, the epoch of a request settled on the output's own mode because the portal
+    /// stream feeding it had not negotiated a size by `LAYOUT_DEADLINE`; once the stream has
+    /// one, the request is settled again against it. Emptied with the host session.
+    pub host_size_late: std::collections::HashMap<u32, u64>,
     /// Wakes the calloop when a host capture thread has queued a frame, so its display
     /// renders that frame at once (at frame pace, see `FramePace`) rather than on the next
     /// timer tick.

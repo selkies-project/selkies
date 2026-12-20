@@ -23,6 +23,12 @@
  * one, is cleared again where that clear reached. A reset drops everything and
  * starts the stamps over from its own.
  *
+ * A page that says `_stillparts,1` first is sent a tile's message in parts,
+ * so little of it stands in a slow path ahead of a frame: kind 4, a byte of
+ * flags (1 the message's first part, which drops an unfinished one, 2 its
+ * last), then the part. Kind 5 and a `u32` stamp end that frame's refresh
+ * where the server dropped its last tile, stale before it went.
+ *
  * A refresh's tiles are drawn together, in one task once the tile that ends
  * it and every one before it decoded, so a still screen's exact pixels
  * replace the video at once rather than tile by tile down the screen as the
@@ -118,6 +124,10 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
   /** The refresh whose tiles are decoding, and their draws, which its last tile runs together. */
   let refresh = -1;
   let decoding: Promise<(() => void) | null>[] = [];
+  /** Settled once the refresh last flushed is drawn. */
+  let drawn: Promise<void> = Promise.resolve();
+  /** The parts of the message being joined. */
+  let parts: Uint8Array<ArrayBuffer>[] = [];
 
   /** The first of the sinks that is shown, or null. */
   const shownSink = (): HTMLElement | null => sinks().find((el): el is HTMLElement =>
@@ -226,9 +236,14 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     return ctx;
   };
 
-  /** Runs the draws of the refresh decoding together, once every one of them decoded. */
+  /**
+   * Runs the draws of the refresh decoding together, once every one of them
+   * decoded and the refresh before it is drawn: its older pixels would
+   * otherwise land over this one's.
+   */
   const flush = (): void => {
-    void Promise.all(decoding.splice(0)).then((draws: ((() => void) | null)[]): void => {
+    const tiles = Promise.all(decoding.splice(0));
+    drawn = drawn.then((): Promise<((() => void) | null)[]> => tiles).then((draws: ((() => void) | null)[]): void => {
       for (const run of draws) run?.();
     });
   };
@@ -258,11 +273,34 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     if (!more) flush();
   };
 
-  return {
+  /** Adds a part to the message being joined, and receives it once whole. */
+  const join = (flags: number, part: Uint8Array<ArrayBuffer>): void => {
+    if (flags & 1) parts = [];
+    parts.push(part);
+    if (!(flags & 2)) return;
+    const whole = new Uint8Array(parts.reduce((n: number, p: Uint8Array): number => n + p.length, 0));
+    let at = 0;
+    for (const p of parts) {
+      whole.set(p, at);
+      at += p.length;
+    }
+    parts = [];
+    overlay.receive(whole.buffer);
+  };
+
+  const overlay: StillOverlay = {
     receive(data: ArrayBuffer): void {
-      if (data.byteLength < HEADER) return;
       const v = new DataView(data);
-      const kind = v.getUint8(1);
+      const kind = data.byteLength > 3 ? v.getUint8(1) : -1;
+      if (kind === 4) {
+        join(v.getUint8(2), new Uint8Array(data, 3));
+        return;
+      }
+      if (kind === 5 && data.byteLength >= 6) {
+        if (v.getUint32(2) === refresh) flush();
+        return;
+      }
+      if (data.byteLength < HEADER) return;
       const stamp = v.getUint32(2);
       const width = v.getUint16(6);
       const height = v.getUint16(8);
@@ -286,7 +324,9 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
       }
     },
     reset(): void {
+      parts = [];
       resize(0, 0, 0);
     },
   };
+  return overlay;
 }
