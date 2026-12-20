@@ -46,17 +46,18 @@ function Chrome() {
     document.documentElement.dataset.translucency = String(translucency);
   }, [translucency]);
   const { component: Layout, stats: Stats } = d.layout;
-  if (d.isViewer) return <ViewerControls />;
+  if (d.isViewer && !d.isViewShare) return <ViewerControls />;
   if (!d.renderable.chrome) return null;
   return (
     <>
       <Layout />
+      {d.isViewer && <ViewerControls />}
       <ScreenPlacement />
       <VirtualKeyboardButton />
       {d.statsOpen && !d.isSecondaryDisplay && d.renderable.stats && <Stats />}
       {d.dialog === "apps" && <Apps isOpen onClose={d.closeDialog} />}
       {d.dialog === "files" && <FilesDialog open onOpenChange={(open) => { if (!open) d.closeDialog(); }} />}
-      {d.dialog === "displays" && <DisplayManagerDialog open onClose={d.closeDialog} />}
+      {d.dialog === "displays" && !d.isViewer && !d.isViewShare && <DisplayManagerDialog open onClose={d.closeDialog} />}
     </>
   );
 }

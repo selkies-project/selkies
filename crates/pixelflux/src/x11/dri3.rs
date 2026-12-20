@@ -305,7 +305,7 @@ impl XScreen {
             .reply()
             .map_err(|e| x_err("the server refused DRI3 open", e))?;
         let device_fd = opened.device_fd;
-        let encode_path = format!("/dev/dri/renderD{}", 128 + node);
+        let encode_path = crate::render_node_path(node);
         let encode_dev = std::fs::metadata(&encode_path)
             .map(|m| m.rdev())
             .map_err(|e| x_err(&format!("encode node {encode_path}"), e))?;
@@ -1732,13 +1732,16 @@ mod gpu_tests {
         let node = settings(crate::encoders::codec::Codec::H264)
             .encode_node_index
             .max(0);
-        let render = format!("/dev/dri/renderD{}", 128 + node);
+        let render = crate::render_node_path(node);
         let render_dev = std::fs::metadata(&render).expect("encode node").rdev();
-        let primary = std::fs::read_dir(format!("/sys/class/drm/renderD{}/device/drm", 128 + node))
-            .expect("the encode node's GPU in sysfs")
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .find(|name| name.starts_with("card"))
-            .expect("a primary node on the encode node's GPU");
+        let primary = std::fs::read_dir(format!(
+            "/sys/class/drm/{}/device/drm",
+            crate::render_node_name(node)
+        ))
+        .expect("the encode node's GPU in sysfs")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .find(|name| name.starts_with("card"))
+        .expect("a primary node on the encode node's GPU");
         let primary_dev = std::fs::metadata(format!("/dev/dri/{primary}"))
             .expect("primary node")
             .rdev();

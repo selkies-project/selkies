@@ -473,6 +473,9 @@ impl Audio for FakeAudio {
     fn set_bitrate(&self, bps: i32) {
         self.bitrates.lock().push(bps);
     }
+    fn red_distance(&self) -> usize {
+        0
+    }
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket> {
         self.tx.subscribe()
     }
@@ -520,7 +523,10 @@ impl Stats for FakeStats {
     }
 }
 
-pub struct FakeSupervisor;
+#[derive(Default)]
+pub struct FakeSupervisor {
+    pub pending: Mutex<Vec<(String, serde_json::Value)>>,
+}
 
 impl Supervisor for FakeSupervisor {
     fn current_mode(&self) -> Option<String> {
@@ -528,7 +534,7 @@ impl Supervisor for FakeSupervisor {
     }
     fn set_clients_present(&self, _present: bool) {}
     fn pending_announcements(&self) -> Vec<(String, serde_json::Value)> {
-        Vec::new()
+        self.pending.lock().clone()
     }
 }
 
@@ -680,6 +686,7 @@ pub struct Rig {
     pub audio: Arc<FakeAudio>,
     pub tokens: Arc<FakeTokens>,
     pub input: Arc<FakeInput>,
+    pub supervisor: Arc<FakeSupervisor>,
     next: std::sync::atomic::AtomicU64,
 }
 
@@ -750,6 +757,7 @@ impl Rig {
         let tokens = Arc::new(FakeTokens::default());
         let input = Arc::new(FakeInput::default());
         let metrics = Arc::new(FakeMetrics::default());
+        let supervisor = Arc::new(FakeSupervisor::default());
         let deps = WsDeps {
             tokens: tokens.clone(),
             clipboard: Arc::new(FakeClipboard),
@@ -758,7 +766,7 @@ impl Rig {
             audio: audio.clone(),
             webcam: Arc::new(FakeWebcam),
             stats: Arc::new(FakeStats),
-            supervisor: Arc::new(FakeSupervisor),
+            supervisor: supervisor.clone(),
             metrics: Some(metrics.clone()),
         };
         let service = WsService::with_timings(deps, timings);
@@ -771,6 +779,7 @@ impl Rig {
             audio,
             tokens,
             input,
+            supervisor,
             next: std::sync::atomic::AtomicU64::new(1),
         }
     }

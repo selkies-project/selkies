@@ -194,6 +194,9 @@ const SECTIONS: &[Section] = &[
             "mac_ctrl_click_as_right_click",
             "keyboard_keys_only",
             "mac_option_as_alt",
+            "media_player",
+            "media_artwork",
+            "media_keys",
             "atspi_caret",
         ],
     },
@@ -249,6 +252,7 @@ const SECTIONS: &[Section] = &[
                working.",
         names: &[
             "ui_title",
+            "ui_app_name",
             "ui_icon",
             "ui_unfocused_image",
             "ui_show_logo",

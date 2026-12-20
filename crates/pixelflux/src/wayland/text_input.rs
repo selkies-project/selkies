@@ -42,7 +42,7 @@ use wayland_protocols::wp::text_input::zv3::server::{
 };
 
 use crate::sink::{TextCaret, TextCaretSink};
-use crate::wayland::frontend::{AppState, FocusTarget};
+use crate::wayland::frontend::{AppState, FocusTarget, client_torn_down};
 
 /// The text inputs bound and the focus they follow.
 #[derive(Default)]
@@ -227,7 +227,8 @@ fn same_client(input: &ZwpTextInputV3, surface: &WlSurface) -> bool {
     input.id().same_client_as(&surface.id())
 }
 
-/// Send `enter`, after which the client enables its text input afresh.
+/// Send `enter`, after which the client enables its text input afresh; not to a client being
+/// torn down ([`client_torn_down`]).
 fn enter(input: &ZwpTextInputV3, surface: &WlSurface) {
     if let Some(data) = input.data::<TextInputData>() {
         *data.buffered() = Buffered {
@@ -235,15 +236,18 @@ fn enter(input: &ZwpTextInputV3, surface: &WlSurface) {
             ..Buffered::default()
         };
     }
-    input.enter(surface);
+    if !client_torn_down(surface) {
+        input.enter(surface);
+    }
 }
 
-/// End what the client enabled, and send `leave` where the surface is still there to name.
+/// End what the client enabled, and send `leave` where the surface and its client are still
+/// there to name ([`client_torn_down`]).
 fn leave(input: &ZwpTextInputV3, surface: &WlSurface) {
     if let Some(data) = input.data::<TextInputData>() {
         *data.buffered() = Buffered::default();
     }
-    if surface.is_alive() {
+    if surface.client().is_some() {
         input.leave(surface);
     }
 }

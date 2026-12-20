@@ -4,6 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#![cfg(target_os = "linux")]
+
 //! A session client that sends the compositor a malformed `wl_shm_pool.resize` is disconnected
 //! with a protocol error, and the compositor goes on serving every other client.
 //!

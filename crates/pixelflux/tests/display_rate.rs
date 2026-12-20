@@ -4,6 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#![cfg(target_os = "linux")]
+
 //! A display keeps its own refresh when its stream is thinner (`CaptureSettings::display_fps`):
 //! the applications on it draw at the display's rate while the capture delivers the stream's.
 //!

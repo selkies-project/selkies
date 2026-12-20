@@ -69,7 +69,7 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), `pagePing`, answered with
  * `pagePong` (lib/page-ping.ts), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -103,6 +103,8 @@ import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
+import { createMediaKeys } from './lib/media-keys.ts';
+import { createMediaPlayer } from './lib/media-player.ts';
 import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
@@ -719,8 +721,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const hashDisplay = /^#display([2-9]\d*)/.exec(hash);
 	const queryDisplay = queryDisplayId();
 	const storedDisplay = hash === '' ? selectedDisplayId() : null;
-	const storageDisplayId = queryDisplay ?? (hashDisplay ? `display${hashDisplay[1]}`
-		: storedDisplay && isDisplayId(storedDisplay) ? storedDisplay : 'primary');
+	const storageDisplayId = hashDisplay ? `display${hashDisplay[1]}`
+		: queryDisplay ?? (storedDisplay && isDisplayId(storedDisplay) ? storedDisplay : 'primary');
 	/** Display rectangles (+ per-page scale) from the last display-config update. */
 	let latestDisplayLayouts: DisplayLayouts | null = null;
 	/** Whether the server runs on Wayland, as the last display-config update named it. */
@@ -768,7 +770,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const PER_DISPLAY_SETTINGS = [
 		'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
 		'video_streaming_mode', 'use_cpu', 'cpu_encode_threading',
-		'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality',
+		'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
 		'manual_resolution', 'manual_width', 'manual_height',
 		'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
 		'video_bitrate', 'force_aligned_resolution', 'scaling_dpi'
@@ -905,6 +907,23 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		handler: () => input,
 		readStored: (key: string): string | null => getStringParam(key, null),
 		store: setBoolParam,
+	});
+
+	/** The client's media keys, held for the session's player (`lib/media-keys.ts`). */
+	const mediaKeys = createMediaKeys({
+		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
+		readStored: (key: string): string | null => getStringParam(key, null),
+		store: setBoolParam,
+		turned: (): void => { mediaPlayer.ask(); },
+	});
+
+	/** The session's media player, for the dashboards and the media keys (lib/media-player.ts). */
+	const mediaPlayer = createMediaPlayer({
+		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
+		readStored: (key: string): string | null => getStringParam(key, null),
+		store: setBoolParam,
+		changed: mediaKeys.follow,
+		keysOn: mediaKeys.on,
 	});
 
 	/**
@@ -1489,12 +1508,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			'audio_bitrate', 'video_bitrate', 'enable_binary_clipboard',
 			'rate_control_mode', 'video_crf', 'use_cpu', 'cpu_encode_threading', 'force_aligned_resolution',
 			'video_fullcolor', 'video_10bit', 'video_streaming_mode', 'use_paint_over_quality',
-			'video_paintover_crf', 'video_paintover_burst_frames'
+			'video_lossless_still', 'video_paintover_crf', 'video_paintover_burst_frames'
 		];
 		const booleanSettingKeys = [
 			'manual_resolution', 'enable_binary_clipboard', 'use_cpu', 'cpu_encode_threading',
 			'video_fullcolor', 'video_10bit', 'video_streaming_mode', 'use_paint_over_quality',
-			'force_aligned_resolution'
+			'video_lossless_still', 'force_aligned_resolution'
 		];
 		const integerSettingKeys = [
 			'audio_bitrate', 'video_crf',
@@ -1657,6 +1676,21 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	}
 
 	/**
+	 * Publishes `streamResolutionDiverged`: whether the decoded track, whose
+	 * intrinsic size is the resolution the server realized, is off the element's
+	 * CSS box times the density, be it by the request's own alignment or by a
+	 * mode the server chose instead. Input then maps through the video's fitted
+	 * box rather than window math. Nothing changes until a frame is decoded.
+	 */
+	function updateStreamDivergence(): void {
+		if (!videoElement) return;
+		const { videoWidth, videoHeight, offsetWidth, offsetHeight } = videoElement;
+		if (!(videoWidth > 0 && videoHeight > 0 && offsetWidth > 0 && offsetHeight > 0)) return;
+		window.streamResolutionDiverged =
+			!streamFillsBox(videoWidth, videoHeight, offsetWidth, offsetHeight, streamDensity());
+	}
+
+	/**
 	 * Sizes the video element to the window: the buffer hint in physical
 	 * pixels, the on-screen box in CSS pixels (styling it with physical pixels
 	 * overflows the viewport by dpr squared on HiDPI displays), and its
@@ -1703,6 +1737,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			videoElement.style.left = '0px';
 			videoElement.style.objectFit = 'fill';
 		}
+		updateStreamDivergence();
 		updateVideoImageRendering();
 		console.log(`Resized video with ${videoElement.style.objectFit}: buffer ${logicalWidth}x${logicalHeight}, window ${targetWidth}x${targetHeight}`);
 	}
@@ -2136,7 +2171,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			return;
 		}
 		let message = event.data;
-		if (inputToggles.pick(message.type, message.value)) return;
+		if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
+			|| mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
 		switch(message.type) {
 			case "switchDisplay": {
 				if (isSharedMode || clientRole === 'viewer') { break; }
@@ -2533,6 +2569,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (settings.video_10bit !== undefined) passthrough.video_10bit = !!settings.video_10bit;
 		if (settings.video_streaming_mode !== undefined) passthrough.video_streaming_mode = !!settings.video_streaming_mode;
 		if (settings.use_paint_over_quality !== undefined) passthrough.use_paint_over_quality = !!settings.use_paint_over_quality;
+		if (settings.video_lossless_still !== undefined) passthrough.video_lossless_still = !!settings.video_lossless_still;
 		if (settings.video_paintover_crf !== undefined) passthrough.video_paintover_crf = Number.parseInt(String(settings.video_paintover_crf), 10);
 		if (settings.video_paintover_burst_frames !== undefined) passthrough.video_paintover_burst_frames = Number.parseInt(String(settings.video_paintover_burst_frames), 10);
 		if (settings.force_aligned_resolution !== undefined) passthrough.force_aligned_resolution = !!settings.force_aligned_resolution;
@@ -2619,6 +2656,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		// Never persisted: only a dashboard pick persists a toggle.
 		inputToggles.push(settings);
+		mediaKeys.push(settings);
+		mediaPlayer.push(settings);
 		if (settings.rate_control_mode !== undefined) {
 			rateControlMode = String(settings.rate_control_mode);
 			webrtc!.sendDataChannelMessage(`_rc,${rateControlMode}`);
@@ -3091,7 +3130,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * gate: a multi-MB burst overflows the SCTP send buffer and Chromium closes
 	 * the channel, taking the session with it. Raw chunks are sized so their
 	 * base64 fits the data-channel message budget. Only a completed transfer
-	 * marks the content synced, so a failure leaves it re-sendable.
+	 * marks the content synced, so a failure leaves it re-sendable. A newer
+	 * send ends one still under way (`startSend`).
 	 * @param data Text or binary content.
 	 * @param [mimeType] Content type; text is always `text/plain`.
 	 * @param [onSkip] Called with reason and
@@ -3127,6 +3167,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			dataBytes = new TextEncoder().encode(data);
 			mimeType = 'text/plain';
 		}
+		// Taken before the digest, so an older copy still being digested cannot overtake a newer one.
+		const isNewest = clipboardSync.startSend();
 		// Binary content is compared by the digest the worker takes, so the page
 		// does not walk a payload of any size to decide whether to send it.
 		let subject: string | ArrayBuffer | Uint8Array<ArrayBufferLike> | ClipboardDigest = data;
@@ -3140,22 +3182,27 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			skip('already the current clipboard', 'clipboardSkipUnchanged');
 			return;
 		}
+		const onSameChannel = webrtc.holdDataChannel();
 		try {
 			await sendClipboardChunked(dataBytes, mimeType, {
 				worker: clipboardWorker!,
 				send: (m: string): void => webrtc!.sendDataChannelMessage(m),
-				waitDrain: async (): Promise<true> => {
+				waitDrain: async (): Promise<boolean> => {
 					if (typeof webrtc!.waitForDataChannelDrain === 'function') {
 						await webrtc!.waitForDataChannelDrain(CLIPBOARD_BACKLOG_BYTES);
 					}
-					return true;
+					return onSameChannel() && isNewest();
 				},
 				chunkRawBytes: Math.min(CLIPBOARD_CHUNK_SIZE,
 					Math.max(1, Math.floor(dcMessageBudget() * 3 / 4))),
 				nextTid: (): number => ++__clipboardTransferCounter,
 			});
+			if (!isNewest()) {
+				skip('replaced by a newer copy', 'clipboardSkipSendFailed');
+				return;
+			}
 			// A closed channel drops sends quietly, so a mid-transfer death throws nothing.
-			if (!webrtc.dataChannelOpen()) {
+			if (!onSameChannel()) {
 				skip('connection lost during send', 'clipboardSkipSendFailed');
 				return;
 			}
@@ -3227,15 +3274,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				updateStatusDisplay();
 			});
 			videoElement.addEventListener('resize', (): void => {
-				// The track's intrinsic size is the realized resolution; a divergence from the
-				// request routes input through the video's fitted box instead of window math.
-				const vw = videoElement!.videoWidth, vh = videoElement!.videoHeight;
-				if (vw > 0 && vh > 0 && lastRequestedStreamRes) {
-					window.streamResolutionDiverged =
-						(vw !== lastRequestedStreamRes[0] || vh !== lastRequestedStreamRes[1]);
-				}
 				if (!isSharedMode && !window.manualResolution && lastRequestedStreamRes) {
 					resetToWindowResolution(lastRequestedStreamRes[2], lastRequestedStreamRes[3]);
+				} else {
+					updateStreamDivergence();
 				}
 				if (!isSharedMode) updateVideoImageRendering();
 				// The realized buffer just settled. A resize that did not change the
@@ -3480,6 +3522,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				videoElement!.style.cursor = "auto";
 				incomingClipboard.reset();
 				void releaseWakeLock();
+				mediaPlayer.disconnected();
 				// No renewal will come; a rumble playing stops now rather than at its lease.
 				if (input) input.stopRumble();
 				if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
@@ -3759,6 +3802,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc.onfiledialog = (message: Record<string, unknown>): void => {
 				if (storageDisplayId === 'primary') fileDialogs.receive(message);
 			};
+			webrtc.onmediaplayer = (message: Record<string, unknown>): void => {
+				if (!urlFragmentKeyword().startsWith('#display2')) mediaPlayer.receive(message);
+			};
 			webrtc.onsystemaction = (action: string): void => {
 				if (action.startsWith('rumble,')) {
 					const [slot, strong, weak, ms] = action.split(',').slice(1).map(Number);
@@ -4011,6 +4057,8 @@ perms = parsed;
 					enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
 				}
 				inputToggles.resolve(obj.settings);
+				mediaKeys.resolve(obj.settings);
+				mediaPlayer.resolve(obj.settings);
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {
 					window.postMessage({ type: 'setUseCssScaling', value: cssScaling }, window.location.origin);
@@ -4191,6 +4239,7 @@ perms = parsed;
 			videoConnected = "";
 			statWatchEnabled = false;
 			streamStats.disconnected();
+			mediaPlayer.disconnected();
 			statsBaseline = null;
 			statsTick = null;
 			if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }

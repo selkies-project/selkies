@@ -456,6 +456,7 @@ struct Rig {
     factory: Arc<FakeFactory>,
     input: Arc<FakeInput>,
     tokens: Arc<FakeTokens>,
+    supervisor: Arc<FakeSupervisor>,
 }
 
 impl Rig {
@@ -469,6 +470,7 @@ impl Rig {
         });
         let input = Arc::new(FakeInput::default());
         let tokens = Arc::new(FakeTokens::default());
+        let supervisor = Arc::new(FakeSupervisor::default());
         let service = WebRtcService::with_timings(
             WebRtcDeps {
                 tokens: tokens.clone(),
@@ -478,7 +480,7 @@ impl Rig {
                 audio: None,
                 webcam: Arc::new(FakeWebcam),
                 stats: Arc::new(FakeStats),
-                supervisor: Arc::new(FakeSupervisor),
+                supervisor: supervisor.clone(),
                 metrics: None,
                 rtc_metrics: None,
             },
@@ -502,6 +504,7 @@ impl Rig {
             factory,
             input,
             tokens,
+            supervisor,
         }
     }
 
@@ -882,6 +885,7 @@ fn config(display: &str) -> PipelineConfig {
         cpu_encode_threading: true,
         video_streaming_mode: true,
         use_paint_over_quality: true,
+        video_lossless_still: false,
         video_paintover_crf: 18,
         video_paintover_burst_frames: 5,
         scale: 1.0,
@@ -1308,6 +1312,7 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
         height: 32,
         rect: [0, 0, 16, 16],
         png: vec![1],
+        more: false,
     };
     let clear = StillUpdate::Clear {
         stamp: 3,
@@ -3217,6 +3222,16 @@ async fn announcements_reach_the_primary_displays_controllers_alone() {
         "nor a second display's page"
     );
 
+    let heals = |state| rig.engine.peers.lock().get_mut("c").unwrap().state = state;
+    heals(crate::webrtc::peer::PeerState::Disconnected);
+    rig.engine.send_announcement("file_dialog", &payload, None);
+    assert_eq!(
+        typed(&mut controller).len(),
+        1,
+        "a connection that drops for a moment misses nothing"
+    );
+    heals(crate::webrtc::peer::PeerState::Connected);
+
     let (only, mut only_rx) = ChannelTx::recording();
     assert_eq!(
         rig.engine
@@ -3229,4 +3244,33 @@ async fn announcements_reach_the_primary_displays_controllers_alone() {
         "a page that connects is told alone"
     );
     assert!(typed(&mut controller).is_empty());
+}
+
+/// As over WebSockets: what waits is for the primary display's controllers, as what is announced
+/// later is.
+#[tokio::test]
+async fn what_waits_is_told_the_primary_displays_controllers_as_they_connect() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let player = json!({"state": "playing", "title": "Song"});
+    *rig.supervisor.pending.lock() = vec![("media_player".into(), player.clone())];
+    for (id, client_type, display, told) in [
+        ("c", ClientType::Controller, "primary", true),
+        ("v", ClientType::Viewer, "primary", false),
+        ("d", ClientType::Controller, "display2", false),
+    ] {
+        rig.peer(id, client_type, display).await;
+        let (channel, mut sent) = ChannelTx::recording();
+        rig.service.data_open(id, &channel);
+        let sent = typed(&mut sent);
+        assert!(!sent.is_empty(), "{id} connects");
+        let waiting: Vec<&Json> = sent
+            .iter()
+            .filter(|m| m["type"] == "media_player")
+            .collect();
+        assert_eq!(waiting.len(), usize::from(told), "{id} on {display}");
+        assert!(waiting.iter().all(|m| m["data"] == player));
+    }
+    rig.service.shutdown().await;
 }

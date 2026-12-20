@@ -131,7 +131,10 @@ impl Clipboard {
     /// pixelflux's report of the mimes the app compositor's selection served, where a paste is
     /// served by it: on Wayland under a separate app compositor.
     fn paste_sends(&self) -> Option<Arc<dyn CompositorClipboard>> {
-        if !self.is_wayland() || !self.has_separate_app_compositor() {
+        if !self.is_wayland()
+            || !self.has_separate_app_compositor()
+            || self.host_bridge_display().is_some()
+        {
             return None;
         }
         self.compositor.clone()
@@ -171,8 +174,22 @@ impl Clipboard {
     /// Drop the session's selection: what an injection leaves behind when there was nothing to
     /// restore, since an empty clipboard stays empty for the user. The capture compositor does
     /// not echo its own selection back, so its cached copy goes too, or a later fetch would
-    /// read the typed text.
+    /// read the typed text. On the host's Xwayland bridge the X11 ownership goes.
     pub async fn clear_selection(&self) {
+        if self.host_xwayland_bridge().await.is_some() {
+            let outcome = match self.ensure_x11_monitor().await {
+                Some(monitor) => match self.clear_x11_monitor(monitor).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("the X11 clipboard clear timed out".to_string()),
+                    Err(e) => Err(e),
+                },
+                None => Err("no X11 clipboard monitor".to_string()),
+            };
+            if let Err(e) = outcome {
+                debug!(target: "input", "post-injection clipboard clear failed: {e}");
+            }
+            return;
+        }
         let Some(comp) = self.compositor.clone() else {
             return;
         };

@@ -103,7 +103,7 @@ void (async () => {
   }
 
   if (embeddedCell) return;
-  if (getSessionToken() !== '' || (!noDashboardModes.includes(currentHash) && !sharedDisplayHash && !viewOnlyQuery)) {
+  if (getSessionToken() !== '' || viewOnlyQuery || (!noDashboardModes.includes(currentHash) && !sharedDisplayHash)) {
     const dashboardRoot = document.createElement('div');
     dashboardRoot.id = 'dashboard-root';
     // Keystrokes on dashboard controls (slider arrows, menu navigation) drive

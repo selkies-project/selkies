@@ -185,6 +185,10 @@ impl Audio for EngineAudio {
         self.0.set_bitrate(bps);
     }
 
+    fn red_distance(&self) -> usize {
+        usize::try_from(self.0.active_red_distance()).unwrap_or(0)
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket> {
         self.0.subscribe()
     }

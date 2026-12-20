@@ -287,7 +287,7 @@ impl WebRtcService {
     /// Refuse a secondary display the display server cannot realize: unregister it, stop its
     /// pipeline, and close its peers with a fatal verdict (4000), so the client does not re-register
     /// in a loop. Caller holds `display_lock`.
-    async fn drop_secondary(&self, display: &str, reason: &str) {
+    pub(crate) async fn drop_secondary(&self, display: &str, reason: &str) {
         let pipeline = self.unregister_secondary(display);
         if let Some(primary) = self.st.lock().layouts.get_mut("primary") {
             primary.x = 0;

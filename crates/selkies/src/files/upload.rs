@@ -207,14 +207,24 @@ fn staged_size(dir: &DirFd, part: &str) -> Option<u64> {
 /// released, discarded or done), so it does nothing after them.
 struct Unsettled<'a> {
     state: &'a FilesState,
-    dir_fd: &'a DirFd,
-    leaf: &'a str,
-    chunked: Option<&'a Path>,
+    parent: Arc<DirFd>,
+    leaf: String,
+    chunked: Option<PathBuf>,
+    armed: bool,
+}
+
+impl Unsettled<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for Unsettled<'_> {
     fn drop(&mut self) {
-        if let Some(dest) = self.chunked {
+        if !self.armed {
+            return;
+        }
+        if let Some(dest) = &self.chunked {
             let mut table = self.state.chunked.lock();
             if !table
                 .get(dest)
@@ -224,7 +234,10 @@ impl Drop for Unsettled<'_> {
             }
             table.remove(dest);
         }
-        remove_quietly(self.dir_fd, self.leaf);
+        #[cfg(target_os = "windows")]
+        discard_staging(self.parent.clone(), self.leaf.clone());
+        #[cfg(not(target_os = "windows"))]
+        remove_quietly(&self.parent, &self.leaf);
     }
 }
 
@@ -443,11 +456,12 @@ pub async fn upload_into(
 
     let Some(upload_id) = upload_id else {
         let staging = staging_leaf_name();
-        let _unsettled = Unsettled {
+        let mut unsettled = Unsettled {
             state,
-            dir_fd: &parent_fd,
-            leaf: &staging,
+            parent: parent_fd.clone(),
+            leaf: staging.clone(),
             chunked: None,
+            armed: true,
         };
         let written = match stream_upload_body(
             state, &auth, socket, small, declared, body, &staging, &parent_fd, false,
@@ -458,6 +472,7 @@ pub async fn upload_into(
             Err(e) => {
                 let (fd, leaf) = (parent_fd.clone(), staging.clone());
                 let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
+                unsettled.disarm();
                 return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
             }
         };
@@ -467,6 +482,7 @@ pub async fn upload_into(
         {
             let (fd, leaf) = (parent_fd.clone(), staging.clone());
             let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
+            unsettled.disarm();
             return failed(
                 state,
                 &rel,
@@ -487,6 +503,7 @@ pub async fn upload_into(
             {
                 let (fd, leaf) = (parent_fd.clone(), staging.clone());
                 let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
+                unsettled.disarm();
                 return failed(
                     &state,
                     &rel,
@@ -495,6 +512,7 @@ pub async fn upload_into(
                 );
             }
         }
+        unsettled.disarm();
         log::info!(target: "server", "HTTP upload finished: {} ({written} bytes)", dest.display());
         state.audit(
             "file.upload.end",
@@ -583,11 +601,12 @@ pub async fn upload_into(
         }
     };
 
-    let _unsettled = Unsettled {
+    let mut unsettled = Unsettled {
         state,
-        dir_fd: &parent_fd,
-        leaf: &part_leaf,
-        chunked: Some(&dest),
+        parent: parent_fd.clone(),
+        leaf: part_leaf.clone(),
+        chunked: Some(dest.clone()),
+        armed: true,
     };
     let written = match stream_upload_body(
         state,
@@ -605,12 +624,14 @@ pub async fn upload_into(
         Ok(written) => written,
         Err(e) => {
             discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
+            unsettled.disarm();
             return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
         }
     };
     let received = {
         let mut table = state.chunked.lock();
         let Some(entry) = table.get_mut(&dest) else {
+            unsettled.disarm();
             return failed(state, &rel, "transfer discarded", StatusCode::CONFLICT);
         };
         entry.offset = offset + written;
@@ -626,6 +647,7 @@ pub async fn upload_into(
     }
     if total.is_some_and(|t| t != received) {
         discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
+        unsettled.disarm();
         return failed(
             state,
             &rel,
@@ -641,6 +663,7 @@ pub async fn upload_into(
         finalize_staged_upload(active_parent_fd.clone(), part_leaf.clone(), leaf.clone()).await
     {
         discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
+        unsettled.disarm();
         return failed(
             state,
             &rel,
@@ -661,6 +684,7 @@ pub async fn upload_into(
                 .await
         {
             discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
+            unsettled.disarm();
             return failed(
                 &state,
                 &rel,
@@ -670,6 +694,7 @@ pub async fn upload_into(
         }
     }
     state.chunked.lock().remove(&dest);
+    unsettled.disarm();
     log::info!(target: "server", "HTTP chunked upload finished: {} ({received} bytes)", dest.display());
     state.audit(
         "file.upload.end",

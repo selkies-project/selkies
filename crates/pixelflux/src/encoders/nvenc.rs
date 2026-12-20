@@ -2207,7 +2207,10 @@ impl NvencEncoder {
     /// The PCI bus ID of the GPU behind `/dev/dri/renderD<128+index>`, read from the sysfs
     /// device symlink, so CUDA can bind to the same physical GPU the capture render node lives on.
     fn get_pci_bus_id(render_index: i32) -> Option<String> {
-        let path = format!("/sys/class/drm/renderD{}/device", 128 + render_index);
+        let path = format!(
+            "/sys/class/drm/{}/device",
+            crate::render_node_name(render_index)
+        );
         if let Ok(target) = std::fs::read_link(&path)
             && let Some(name) = target.file_name()
             && let Some(name_str) = name.to_str()

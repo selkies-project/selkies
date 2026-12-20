@@ -18,7 +18,12 @@
  * continuous through a trim, a ceiling drop, running dry, and the re-prime
  * after it. The frame the server sends behind the mark, carrying the end of
  * the sound and marked quiet too, is appended to that sound and never taken
- * for new sound or a late one.
+ * for new sound or a late one. While the server says the path starves the
+ * audio the target deepens past the ceiling, and the drop-oldest ceiling with
+ * it; starved no more but still narrowed, both are back under the ceiling; once
+ * the path is wide again the target is back where it stood before it narrowed,
+ * and what is queued over it goes at once. A path only narrowed deepens no
+ * further than a wide one.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -40,6 +45,7 @@ function check(label: string, ok: boolean, detail = ''): void {
 interface PortData {
   audioData?: ArrayBuffer;
   quiet?: boolean;
+  path?: string;
   type?: string;
   port?: StandInPort;
 }
@@ -57,11 +63,14 @@ interface Processor {
   underrunSamples: number;
   priming: boolean;
   senderQuiet: boolean;
+  path: string;
   audioBufferQueue: Float32Array[];
   droppedOldest: number;
   MAX_BUFFER_PACKETS: number;
   TARGET_MIN: number;
   TARGET_MAX: number;
+  TARGET_STARVED: number;
+  MAX_STARVED_PACKETS: number;
   STEP: number;
   enqueue(buffer: ArrayBuffer): void;
   process(inputs: Float32Array[][], outputs: Float32Array[][], parameters: object): boolean;
@@ -188,6 +197,48 @@ direct({ audioData: new Float32Array(PKT).fill(0.7).buffer });
 out.portFeeds = Math.abs(p.audioBufferQueue[p.audioBufferQueue.length - 1][0] - 0.7) < 1e-6;
 direct({ quiet: true });
 out.portMarksQuiet = p.senderQuiet;
+direct({ path: 'starved' });
+const starvedOnPort = p.path === 'starved';
+direct({ path: 'wide' });
+out.portCarriesThePath = starvedOnPort && p.path === 'wide';
+
+// The path the server reads: underruns deepen the target past the ceiling
+// while it starves the audio, and the drop-oldest ceiling goes with it; starved
+// no more but narrowed, both are back under the ceiling; wide again, the target
+// is back where it stood before the path narrowed and the queue over it is let
+// go at once. Narrowed alone, underruns deepen it no further than a wide path.
+{
+  const q = new Cls({ processorOptions: { channels: 1 } });
+  const fill = (n: number): void => { for (let i = 0; i < n; i++) q.enqueue(new Float32Array(PKT).fill(0.4).buffer); };
+  const play = (n: number): void => { for (let i = 0; i < n; i++) q.process([], [[new Float32Array(128)]], {}); };
+  const starve = (rounds: number): void => {
+    for (let k = 0; k < rounds; k++) {
+      fill(q.target);
+      play(4 * q.target + 8);
+    }
+  };
+  const path = (p: string): void => q.port.onmessage?.({ data: { path: p } });
+  const depthBefore = q.target;
+  path('narrowed');
+  starve(40);
+  out.narrowedKeepsCeiling = q.target === q.TARGET_MAX;
+  path('starved');
+  starve(40);
+  out.starvedDeepensPastCeiling = q.target > q.TARGET_MAX && q.target <= q.TARGET_STARVED;
+  const dropped = q.droppedOldest;
+  fill(q.MAX_STARVED_PACKETS + 3);
+  out.starvedCeilingDeeper = q.audioBufferQueue.length === q.MAX_STARVED_PACKETS && q.droppedOldest - dropped >= 3;
+  path('narrowed');
+  out.narrowedAgainUnderCeiling = q.target === q.TARGET_MAX && q.audioBufferQueue.length === q.MAX_BUFFER_PACKETS;
+  path('wide');
+  out.wideRestoresDepth = q.target === Math.max(depthBefore, q.TARGET_MIN) && q.audioBufferQueue.length <= q.target;
+  path('starved');
+  starve(40);
+  path('wide');
+  out.starvedToWideRestoresDepth = q.target === Math.max(depthBefore, q.TARGET_MIN) && q.audioBufferQueue.length <= q.target;
+  starve(20);
+  out.wideKeepsCeiling = q.target <= q.TARGET_MAX;
+}
 
 // The depths follow the frame duration: the default 10 ms frame keeps two to
 // six packets under a ceiling of eight, 2.5 ms frames reach the same 50 ms of

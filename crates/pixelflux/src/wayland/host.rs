@@ -113,6 +113,10 @@ const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 /// Frames in flight between a capture thread and the encode tick. Two slots:
 /// one being blitted by the compositor while the previous one is encoded.
 const SLOTS: usize = 2;
+/// How long a portal session lost while capturing is retried before giving up, and how long
+/// to wait between failed attempts for a restarted PipeWire and portal backend to return.
+const PORTAL_REOPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const PORTAL_REOPEN_RETRY: Duration = Duration::from_millis(500);
 
 /// The generation of a retained frame the session copied out of its buffer
 /// (`HostSession::detach_retained`): no capture's, so releasing it reaches no slot.
@@ -338,6 +342,11 @@ pub(crate) struct FrameSink {
     pub(crate) index: usize,
     /// The output's cursor as its stream's metas describe it, for the consumer to draw.
     pub(crate) cursor: Arc<Mutex<HostCursor>>,
+    /// The pixel size the output's PipeWire stream negotiated, published by its format
+    /// callback (`pwcapture::Shared`) while the stream lives; the host-mode check reports it as
+    /// the current output size so a capture fed by another rank's stream does not restart at
+    /// the wrong mode.
+    pub(crate) stream_size: Arc<Mutex<Option<(i32, i32)>>>,
 }
 
 impl FrameSink {
@@ -349,6 +358,12 @@ impl FrameSink {
         self.queued.fetch_add(1, Ordering::AcqRel);
         let _ = self.wake.send(self.index);
         true
+    }
+
+    /// Record the pixel size this output's PipeWire stream negotiated, `None` when it withdrew
+    /// the format or ended.
+    pub(crate) fn set_stream_size(&self, size: Option<(i32, i32)>) {
+        *self.stream_size.lock().unwrap() = size;
     }
 
     /// Apply `change` to the output's cursor, waking the consumer when what it draws changed:
@@ -1106,6 +1121,13 @@ struct OutputHandle {
     name: Option<String>,
     /// The output's cursor, which its portal stream updates (`FrameSink::cursor`).
     cursor: Arc<Mutex<HostCursor>>,
+    /// The output's stream-buffer pixel size, which its portal stream updates
+    /// (`FrameSink::stream_size`).
+    stream_size: Arc<Mutex<Option<(i32, i32)>>>,
+    /// Whether this host monitor's frames come through the session's portal stream, whose
+    /// negotiated size is the only current mode it can report. A grown display's monitor takes
+    /// its size from the display instead.
+    portal_capture: bool,
 }
 
 impl OutputHandle {
@@ -1396,12 +1418,14 @@ impl HostSession {
             let (frame_tx, frames) = std::sync::mpsc::channel::<HostFrame>();
             let queued = Arc::new(AtomicI64::new(0));
             let cursor = Arc::new(Mutex::new(HostCursor::default()));
+            let stream_size = Arc::new(Mutex::new(None));
             let sink = FrameSink {
                 tx: frame_tx,
                 queued: queued.clone(),
                 wake: frame_wake.clone(),
                 index: i,
                 cursor: cursor.clone(),
+                stream_size: stream_size.clone(),
             };
             let display = display.to_string();
             let expect = name.clone();
@@ -1414,6 +1438,7 @@ impl HostSession {
             } else {
                 portal.clone().filter(|_| !native_capture)
             };
+            let portal_capture = portal_ctl.is_some() && !grown;
             let (dma_formats, cursor_tx, geoms) = (
                 dma_formats.clone(),
                 cursor_tx.clone(),
@@ -1457,6 +1482,8 @@ impl HostSession {
                 retained: Mutex::new(None),
                 name,
                 cursor,
+                stream_size,
+                portal_capture,
             });
         }
 
@@ -1592,12 +1619,57 @@ impl HostSession {
 
     /// The current mode of the host output backing `display_id` (physical
     /// pixels), as the host last announced it — what a capture follows when the
-    /// host keeps its own mode instead of taking the requested one.
+    /// host keeps its own mode instead of taking the requested one. A monitor fed by a
+    /// portal stream reports the size that stream negotiated, while it has one.
     pub fn current_output_size(&self, display_id: u32) -> Option<(i32, i32)> {
         let rank = self.output_index_for(display_id)?;
+        let output = self.outputs.get(rank)?;
+        // A portal session can share a single monitor that is not the output this
+        // display ranks at (the consent dialog offers a subset). The capture is then
+        // fed by that stream, and the size its frames actually arrive in is the only
+        // mode it can run at; reporting the rank's own wl_output mode restarts the
+        // capture at a size no frame ever arrives in.
+        if output.portal_capture
+            && let Some(size) = *output.stream_size.lock().unwrap()
+            && size.0 > 0
+            && size.1 > 0
+        {
+            return Some(size);
+        }
         let registry_idx = *self.order.get(rank)?;
         let size = *self.sizes.lock().unwrap().get(registry_idx)?;
         (size.0 > 0 && size.1 > 0).then_some(size)
+    }
+
+    /// True while a portal-fed host monitor has no negotiated stream size to report yet: its
+    /// session is still opening, or assigns it a stream that has not negotiated. The caller
+    /// then waits for that size, up to the host's own deadline, rather than settling at once on
+    /// the output's `wl_output` mode, which may belong to another monitor than the one the
+    /// portal shares; an output the live session shares no stream for, or a dead session,
+    /// settles on that mode at once.
+    pub fn output_size_pending(&self, display_id: u32) -> bool {
+        let Some(rank) = self.output_index_for(display_id) else {
+            return false;
+        };
+        let output = &self.outputs[rank];
+        if !output.portal_capture
+            || output
+                .stream_size
+                .lock()
+                .unwrap()
+                .is_some_and(|size| size.0 > 0 && size.1 > 0)
+        {
+            return false;
+        }
+        let Some(ctl) = &self.portal else {
+            return false;
+        };
+        match ctl.live() {
+            Some(live) => assign_streams(&live.session.streams, &self.geoms)
+                .stream_for_rank(rank)
+                .is_some(),
+            None => !ctl.dead(),
+        }
     }
 
     /// Number a layout request and hand it to the control thread.
@@ -2020,15 +2092,19 @@ impl HostSession {
         let slots = self.active_slots();
         let rank = nearest_slot(&slots, x, y)?;
         let assignment = assign_streams(&live.session.streams, &self.geoms);
-        let stream = &live.session.streams[(*assignment.get(rank)?)?];
+        let stream_idx = assignment.stream_for_rank(rank)?;
+        let stream = &live.session.streams[stream_idx];
         let slot = &slots[rank];
+        // A lone portal stream can fill a rank that is not the host output it came from;
+        // pointer motion must be offset by the stream's own output position, not the rank's.
+        let owner_rank = assignment.owner_rank(stream_idx).unwrap_or(rank);
         Some(PortalPoint {
             node: stream.node_id,
             logical: stream_point(slot, stream.size.unwrap_or(slot.want), x, y),
             position: region_origin(
                 &self.order,
                 &self.positions.lock().unwrap(),
-                rank,
+                owner_rank,
                 stream.position,
             ),
             output_fraction: output_fraction(slot, self.geoms.len(), rank, x, y),
@@ -2060,7 +2136,10 @@ impl HostSession {
             .and_then(|c| c.live())
             .and_then(|live| {
                 let assignment = assign_streams(&live.session.streams, &self.geoms);
-                live.session.streams[(*assignment.get(rank)?)?].size
+                live.session
+                    .streams
+                    .get(assignment.stream_for_rank(rank)?)?
+                    .size
             })
             .or_else(|| self.geoms.get(rank).map(|g| g.logical));
         match logical {
@@ -2569,22 +2648,48 @@ fn consume_size(
     }
 }
 
+/// Which portal stream backs each output rank, and which host output rank owns each stream.
+/// The two are the same while the portal shares one stream per output; a lone stream fills
+/// every unmatched rank, so its owner is still the output whose geometry matched it.
+struct StreamAssignment {
+    /// Per output rank, the portal stream backing it.
+    per_rank: Vec<Option<usize>>,
+    /// Per portal stream, the host output rank it belongs to.
+    owners: Vec<Option<usize>>,
+}
+
+impl StreamAssignment {
+    fn stream_for_rank(&self, rank: usize) -> Option<usize> {
+        self.per_rank.get(rank).copied().flatten()
+    }
+
+    fn owner_rank(&self, stream: usize) -> Option<usize> {
+        self.owners.get(stream).copied().flatten()
+    }
+}
+
 /// Which portal stream backs each output rank: the stream announcing the output's position,
 /// else the one announcing its logical size when that is unambiguous, else the stream at the
-/// same index (a backend that sends no geometry lists monitors in its output order).
-fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> Vec<Option<usize>> {
+/// same index (a backend that sends no geometry lists monitors in its output order). With a
+/// single stream, every unmatched rank shares it: the portal can share fewer monitors than
+/// the host has, and the consent dialog's one stream is the display the client asked for, so
+/// without this the captured output reports "the portal shares no stream for it" even though
+/// its monitor's stream is bound elsewhere. Only the captured output consumes the binding.
+fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> StreamAssignment {
     let mut taken = vec![false; streams.len()];
-    let mut out = vec![None; geoms.len()];
+    let mut per_rank = vec![None; geoms.len()];
+    let mut owners = vec![None; streams.len()];
     for (rank, g) in geoms.iter().enumerate() {
         if let Some(i) = streams.iter().position(|s| s.position == Some(g.pos))
             && !taken[i]
         {
-            out[rank] = Some(i);
+            per_rank[rank] = Some(i);
+            owners[i] = Some(rank);
             taken[i] = true;
         }
     }
     for (rank, g) in geoms.iter().enumerate() {
-        if out[rank].is_some() {
+        if per_rank[rank].is_some() {
             continue;
         }
         let mut same_size = streams
@@ -2592,17 +2697,27 @@ fn assign_streams(streams: &[PortalStream], geoms: &[OutputGeom]) -> Vec<Option<
             .enumerate()
             .filter(|(i, s)| !taken[*i] && s.position.is_none() && s.size == Some(g.logical));
         if let (Some((i, _)), None) = (same_size.next(), same_size.next()) {
-            out[rank] = Some(i);
+            per_rank[rank] = Some(i);
+            owners[i] = Some(rank);
             taken[i] = true;
         }
     }
-    for (rank, slot) in out.iter_mut().enumerate() {
+    for (rank, slot) in per_rank.iter_mut().enumerate() {
         if slot.is_none() && rank < streams.len() && !taken[rank] {
             *slot = Some(rank);
+            owners[rank] = Some(rank);
             taken[rank] = true;
         }
     }
-    out
+    if streams.len() == 1 {
+        for slot in per_rank.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(0);
+            }
+        }
+        owners[0].get_or_insert(0);
+    }
+    StreamAssignment { per_rank, owners }
 }
 
 /// A live portal session: the D-Bus session, and the PipeWire connection its streams live on
@@ -2624,12 +2739,41 @@ struct PortalInner {
     paint: Option<bool>,
     live: Option<Arc<PortalLive>>,
     epoch: u64,
-    restore_token: Option<String>,
     dead: Option<String>,
     closed: bool,
     /// Whether a session should be open: always for a host's monitors, only while its
     /// display captures for a virtual monitor.
     wanted: bool,
+    /// Whether a session was lost and should be reopened, the instant its recovery budget
+    /// ends (kept until the replacement stream delivers a frame), and whether a failed reopen
+    /// has been logged.
+    reopen: bool,
+    reopen_deadline: Option<Instant>,
+    reopen_logged: bool,
+    /// Whether this process reached a PipeWire daemon of its own while the last session was
+    /// open (`pwcapture::daemon_reachable`). The portal hands out its own PipeWire connection,
+    /// which a process in another runtime directory cannot probe; a reopen waits on the probe
+    /// only where it saw that daemon.
+    probes_pipewire: bool,
+    /// Whether the last session opened is the capture-only one a refusal of the input devices
+    /// left; only its reopen falls back to capture alone again.
+    capture_only: bool,
+}
+
+impl PortalInner {
+    /// A fresh session is open; keep any recovery deadline until its capture stream delivers a
+    /// frame, so a stream setup failure retries within the same budget.
+    fn session_opened(&mut self) {
+        self.reopen = false;
+        self.reopen_logged = false;
+    }
+
+    /// Stop reopening a lost session and clear its recovery budget.
+    fn clear_recovery(&mut self) {
+        self.reopen = false;
+        self.reopen_deadline = None;
+        self.reopen_logged = false;
+    }
 }
 
 /// Session-wide portal state: the session thread opens (and, when the host's monitors are to
@@ -2691,6 +2835,9 @@ impl PortalCtl {
                 return;
             }
             inner.wanted = on;
+            if !on {
+                inner.clear_recovery();
+            }
             self.changed.notify_all();
             if on { None } else { inner.live.take() }
         };
@@ -2703,6 +2850,68 @@ impl PortalCtl {
 
     fn dead(&self) -> bool {
         self.inner.lock().unwrap().dead.is_some()
+    }
+
+    /// Drop the live session named by `epoch` and tell the portal thread to open a fresh one
+    /// with the restore token. A loss during a recovery budget keeps that deadline; the first
+    /// loss of a healthy session starts a new one. Returns false when the budget has ended,
+    /// leaving the caller to fail the session. A report for a session that is no longer live
+    /// is stale and ignored, so one output's late failure cannot close a session opened for
+    /// another.
+    fn session_lost(&self, epoch: u64, why: String) -> bool {
+        let old = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.live.as_ref().is_some_and(|l| l.epoch == epoch) {
+                return true;
+            }
+            let Some(deadline) = next_recovery_deadline(inner.reopen_deadline, Instant::now())
+            else {
+                return false;
+            };
+            inner.reopen = true;
+            inner.reopen_deadline = Some(deadline);
+            inner.reopen_logged = false;
+            inner.live.take()
+        };
+        eprintln!("[HostCapture] {why}; reopening the portal session.");
+        drop(old);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Note that `epoch`'s output stream is delivering frames again, ending the recovery budget
+    /// of the loss that reopened it. A stale epoch's report is ignored.
+    fn stream_recovered(&self, epoch: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.live.as_ref().is_some_and(|l| l.epoch == epoch) {
+            inner.reopen_deadline = None;
+        }
+    }
+
+    /// Give up on a session whose recovery budget has ended. A host session is fatal, while a
+    /// grown virtual monitor goes idle so its capture thread keeps listening for the next Start.
+    /// Returns whether capture should keep its thread running.
+    fn recovery_ended(&self, why: String) -> bool {
+        if !self.virtual_src {
+            self.mark_dead(why);
+            return false;
+        }
+        let old = {
+            let mut inner = self.inner.lock().unwrap();
+            eprintln!("[HostCapture] virtual monitor session failed: {why}");
+            inner.wanted = false;
+            inner.clear_recovery();
+            inner.live.take()
+        };
+        drop(old);
+        self.changed.notify_all();
+        true
+    }
+
+    /// Report `epoch`'s session lost (`session_lost`), giving it up once its recovery budget
+    /// has ended (`recovery_ended`). Returns whether the capture thread keeps running.
+    fn lose_session(&self, epoch: u64, why: String) -> bool {
+        self.session_lost(epoch, why.clone()) || self.recovery_ended(why)
     }
 
     fn mark_dead(&self, why: String) {
@@ -2762,14 +2971,50 @@ fn consumer_paints_cursor(paint: bool, live_mode: u32) -> bool {
     paint && live_mode == portal::CURSOR_METADATA
 }
 
+/// Whether a failed reopen may have spent the restore token it submitted without receiving a
+/// fresh one. Restore tokens are single-use, so a retry must not submit the same one again.
+fn restore_token_lost(submitted: Option<&str>, available: Option<&str>) -> bool {
+    submitted.is_some() && available.is_none()
+}
+
+/// The recovery deadline for a lost session: keep a running budget across a stream setup
+/// failure, start one for a healthy session's first loss, and return `None` once it has ended.
+fn next_recovery_deadline(existing: Option<Instant>, now: Instant) -> Option<Instant> {
+    match existing {
+        Some(deadline) if now < deadline => Some(deadline),
+        Some(_) => None,
+        None => Some(now + PORTAL_REOPEN_TIMEOUT),
+    }
+}
+
+/// Why opening a portal session failed. A portal refusal can fall back to a capture-only
+/// session; a PipeWire failure happens after the portal opened, so it goes through the reopen
+/// retry path instead of silently dropping input.
+enum OpenFailure {
+    Portal(String),
+    PipeWire(String),
+}
+
+impl std::fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Portal(e) | Self::PipeWire(e) => f.write_str(e),
+        }
+    }
+}
+
 /// The portal thread: opens the session once the first Start has decided the cursor mode,
 /// reopens it (restoring with the token the backend gave) whenever the mode it asks for
-/// changes (`reopens_for_cursor`), and ends with the host session. A grown display's session is open only while the display
-/// wants it (`PortalCtl::set_wanted`), so one the portal finishes opening after that ended
-/// is closed rather than kept.
+/// changes (`reopens_for_cursor`) or a live session was lost (`PortalCtl::session_lost`), and
+/// ends with the host session. A lost session waits for PipeWire to return, where this process
+/// can see the daemon (`PortalInner::probes_pipewire`), and retries for a few seconds while the
+/// portal backend restarts; it stops retrying once a failed attempt has spent the restore token
+/// without a replacement, and a fresh open that fails still ends the host session. A grown
+/// display's session is open only while the display wants it (`PortalCtl::set_wanted`), so one
+/// the portal finishes opening after that ended is closed rather than kept.
 fn portal_thread(ctl: Arc<PortalCtl>) {
     loop {
-        let (paint, token) = {
+        let (paint, mut token) = {
             let mut inner = ctl.inner.lock().unwrap();
             loop {
                 if inner.closed || inner.dead.is_some() {
@@ -2777,23 +3022,18 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                 }
                 if inner.wanted
                     && let Some(p) = inner.paint
-                    && inner.live.as_ref().is_none_or(|l| {
-                        reopens_for_cursor(
-                            ctl.capture,
-                            ctl.virtual_src,
-                            p,
-                            l.session.cursor_mode,
-                            l.session.cursor_modes,
-                        )
-                    })
+                    && (inner.reopen
+                        || inner.live.as_ref().is_none_or(|l| {
+                            reopens_for_cursor(
+                                ctl.capture,
+                                ctl.virtual_src,
+                                p,
+                                l.session.cursor_mode,
+                                l.session.cursor_modes,
+                            )
+                        }))
                 {
-                    break (
-                        p,
-                        inner
-                            .restore_token
-                            .clone()
-                            .or_else(|| portal::saved_restore_token(ctl.virtual_src)),
-                    );
+                    break (p, portal::saved_restore_token(ctl.virtual_src));
                 }
                 inner = ctl.changed.wait(inner).unwrap();
             }
@@ -2803,47 +3043,85 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
         let old = ctl.inner.lock().unwrap().live.take();
         drop(old);
         let cursor_mode = session_cursor_request(ctl.capture, ctl.virtual_src, paint);
-        let open = |devices: u32| {
-            (if ctl.virtual_src {
-                PortalSession::open_virtual(cursor_mode, token.as_deref())
+        let open = |devices: u32,
+                    token: Option<&str>|
+         -> Result<(PortalSession, Option<Arc<PwCore>>), OpenFailure> {
+            let session = if ctl.virtual_src {
+                PortalSession::open_virtual(cursor_mode, token)
             } else {
-                PortalSession::open(ctl.capture, devices, cursor_mode, token.as_deref())
-            })
-            .and_then(|session| {
-                let core = if ctl.capture {
-                    Some(PwCore::connect(session.open_pipewire_remote()?)?)
-                } else {
-                    None
-                };
-                Ok((session, core))
-            })
+                PortalSession::open(ctl.capture, devices, cursor_mode, token)
+            }
+            .map_err(OpenFailure::Portal)?;
+            let core = if ctl.capture {
+                Some(
+                    PwCore::connect(
+                        session
+                            .open_pipewire_remote()
+                            .map_err(OpenFailure::PipeWire)?,
+                    )
+                    .map_err(OpenFailure::PipeWire)?,
+                )
+            } else {
+                None
+            };
+            Ok((session, core))
         };
         // A host that grants the screen but refuses the input devices answers the whole request as
         // a refusal, so asking again for capture alone is what turns that into a session with
-        // video and no injection, rather than no session at all.
-        let opened = match open(ctl.devices) {
-            Err(e) if ctl.capture && ctl.devices != 0 => {
+        // video and no injection, rather than no session at all. A lost session waits for
+        // PipeWire itself, so a restart does not spend the restore token on a portal session
+        // that cannot deliver frames yet.
+        let (reopening, probes, capture_only) = {
+            let inner = ctl.inner.lock().unwrap();
+            (inner.reopen, inner.probes_pipewire, inner.capture_only)
+        };
+        let mut token_spent = false;
+        let mut fell_back = false;
+        let opened = if ctl.capture
+            && reopening
+            && probes
+            && !crate::wayland::pwcapture::daemon_reachable()
+        {
+            Err(OpenFailure::PipeWire(
+                "PipeWire daemon is not reachable".to_string(),
+            ))
+        } else {
+            let mut opened = open(ctl.devices, token.as_deref());
+            // A refusal while PipeWire and the portal backend restart is transient, so a lost
+            // session with input is retried whole rather than replaced by one without it.
+            if ctl.capture
+                && ctl.devices != 0
+                && (!reopening || capture_only)
+                && let Err(OpenFailure::Portal(e)) = &opened
+            {
+                let e = e.clone();
                 eprintln!(
                     "[HostCapture] portal refused keyboard and pointer ({e}); capturing without them."
                 );
-                open(0)
+                let available = portal::saved_restore_token(ctl.virtual_src);
+                token_spent = restore_token_lost(token.as_deref(), available.as_deref());
+                token = available;
+                fell_back = true;
+                opened = open(0, token.as_deref());
             }
-            other => other,
+            opened
         };
+        let probes = ctl.capture && opened.is_ok() && crate::wayland::pwcapture::daemon_reachable();
         let mut inner = ctl.inner.lock().unwrap();
         if !inner.wanted || inner.closed {
             // The display went idle, or the host session ended, while the portal answered:
             // the session closes outside the lock, taking a virtual monitor nothing reads.
+            inner.clear_recovery();
             drop(inner);
             drop(opened);
             continue;
         }
         match opened {
             Ok((session, core)) => {
+                inner.session_opened();
+                inner.probes_pipewire = probes;
+                inner.capture_only = fell_back;
                 inner.epoch += 1;
-                if session.restore_token.is_some() {
-                    inner.restore_token.clone_from(&session.restore_token);
-                }
                 // Prefer libei where the backend offers it: the injector is kept only once its
                 // handshake binds a device, and a successful ConnectToEIS makes the session
                 // refuse the Notify* methods, so the choice stands for the session's life.
@@ -2888,13 +3166,43 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                     ei,
                 }));
             }
-            Err(e) if ctl.virtual_src => {
-                eprintln!("[HostCapture] virtual monitor session failed: {e}");
-                inner.wanted = false;
-            }
             Err(e) => {
-                eprintln!("[HostCapture] portal session failed: {e}");
-                inner.dead = Some(e);
+                let token_lost = inner.reopen
+                    && (token_spent || {
+                        let available = portal::saved_restore_token(ctl.virtual_src);
+                        restore_token_lost(token.as_deref(), available.as_deref())
+                    });
+                if inner.reopen
+                    && !token_lost
+                    && let Some(deadline) = inner.reopen_deadline
+                    && Instant::now() < deadline
+                {
+                    if !inner.reopen_logged {
+                        inner.reopen_logged = true;
+                        eprintln!(
+                            "[HostCapture] portal session reopen failed: {e}; retrying while PipeWire comes back."
+                        );
+                    }
+                    // Let PipeWire and the portal backend finish restarting; a state change
+                    // wakes the wait early without shortening the retry budget.
+                    let wait =
+                        PORTAL_REOPEN_RETRY.min(deadline.saturating_duration_since(Instant::now()));
+                    let _ = ctl.changed.wait_timeout(inner, wait).unwrap();
+                    continue;
+                }
+                if token_lost {
+                    eprintln!(
+                        "[HostCapture] portal restore token was spent by the failed reopen; not retrying without it."
+                    );
+                }
+                if ctl.virtual_src {
+                    eprintln!("[HostCapture] virtual monitor session failed: {e}");
+                    inner.wanted = false;
+                    inner.clear_recovery();
+                } else {
+                    eprintln!("[HostCapture] portal session failed: {e}");
+                    inner.dead = Some(e.to_string());
+                }
             }
         }
         ctl.changed.notify_all();
@@ -2957,6 +3265,8 @@ fn portal_capture_loop(
     let mut want: Option<Want> = None;
     let mut origin = (0, 0);
     let mut stream: Option<(PwStream, u64)> = None;
+    // This output lost its stream and no replacement has delivered a frame yet.
+    let mut recovering = false;
     let mut warned_unshared = false;
     loop {
         let first = match from_main.recv_timeout(Duration::from_millis(100)) {
@@ -3012,21 +3322,44 @@ fn portal_capture_loop(
                 }
             }
         }
+        let failed = stream.as_ref().and_then(|(s, epoch)| {
+            if s.errored() {
+                Some((*epoch, "PipeWire stream failed"))
+            } else {
+                s.lost().then_some((*epoch, "PipeWire connection lost"))
+            }
+        });
+        if let Some((epoch, what)) = failed {
+            stream = None;
+            recovering = true;
+            let why = format!("output {index}: {what}");
+            if !ctl.lose_session(epoch, why.clone()) {
+                return Err(why);
+            }
+            continue;
+        }
         let live = ctl.live();
         if let Some((_, epoch)) = &stream
             && live.as_ref().is_none_or(|l| l.epoch != *epoch)
         {
             stream = None;
+            recovering = true;
+        }
+        // An output that lost its stream and went idle meanwhile has nothing left to recover;
+        // an output that never captured does not end another one's budget.
+        if let Some(live) = &live
+            && want.is_none()
+            && recovering
+        {
+            recovering = false;
+            ctl.stream_recovered(live.epoch);
         }
         let Some(w) = want else { continue };
         let Some(live) = live else { continue };
         let Some(core) = live.core.as_ref() else {
             continue;
         };
-        let assigned = assign_streams(&live.session.streams, &geoms)
-            .get(rank)
-            .copied()
-            .flatten();
+        let assigned = assign_streams(&live.session.streams, &geoms).stream_for_rank(rank);
         let host_virtual = assigned.and_then(|i| live.session.streams[i].source_type)
             == Some(crate::wayland::portal::SOURCE_VIRTUAL);
         let (expect, exact_size) =
@@ -3062,9 +3395,9 @@ fn portal_capture_loop(
             Some((s, _)) => {
                 s.reconfigure(cfg);
                 s.set_active(true);
-                if s.errored() {
-                    ctl.mark_dead(format!("output {index}: PipeWire stream failed"));
-                    return Err("PipeWire stream failed".into());
+                if s.frames() > 0 {
+                    recovering = false;
+                    ctl.stream_recovered(live.epoch);
                 }
             }
             None => {
@@ -3086,8 +3419,11 @@ fn portal_capture_loop(
                 ) {
                     Ok(s) => stream = Some((s, live.epoch)),
                     Err(e) => {
-                        ctl.mark_dead(format!("output {index}: {e}"));
-                        return Err(e);
+                        recovering = true;
+                        let why = format!("output {index}: {e}");
+                        if !ctl.lose_session(live.epoch, why.clone()) {
+                            return Err(why);
+                        }
                     }
                 }
             }
@@ -4473,6 +4809,41 @@ mod tests {
         );
     }
 
+    /// A lone portal stream filling an unmatched rank still aims by the output it came from,
+    /// not the rank it was bound to.
+    #[test]
+    fn a_lone_stream_keeps_its_own_output_for_pointer_motion() {
+        let streams = [PortalStream {
+            node_id: 7,
+            position: Some((1062, 1080)),
+            size: Some((1410, 940)),
+            source_type: None,
+        }];
+        let geoms = [
+            OutputGeom {
+                pos: (0, 0),
+                logical: (3840, 1080),
+                mode: (3840, 1080),
+            },
+            OutputGeom {
+                pos: (1062, 1080),
+                logical: (1410, 940),
+                mode: (2256, 1504),
+            },
+        ];
+        let assignment = assign_streams(&streams, &geoms);
+        assert_eq!(
+            assignment.per_rank,
+            [Some(0), Some(0)],
+            "the lone stream fills both ranks"
+        );
+        assert_eq!(
+            assignment.owner_rank(0),
+            Some(1),
+            "but belongs to the second output"
+        );
+    }
+
     /// An arranged host moves its outputs after the portal announced their streams: the
     /// pointer aims by where the output is now, the announced position only as a fallback.
     #[test]
@@ -4663,6 +5034,7 @@ mod tests {
                 wake,
                 index: 3,
                 cursor: Default::default(),
+                stream_size: Default::default(),
             },
             woken,
         )
@@ -5094,5 +5466,103 @@ mod tests {
                 crate::wayland::pwcapture::host_pointer_at(place, stream, sx as i32, sy as i32, 0);
             assert_eq!((at.x, at.y), (1920.0 + 3000.0, 2000.0));
         }
+    }
+
+    /// A failed reopen that consumed its restore token and got none back must not retry with
+    /// the same token; a fresh token saved by a partial attempt stays usable.
+    #[test]
+    fn a_spent_restore_token_stops_reopen_retries() {
+        assert!(restore_token_lost(Some("old"), None));
+        assert!(!restore_token_lost(Some("old"), Some("old")));
+        assert!(!restore_token_lost(Some("old"), Some("new")));
+        assert!(!restore_token_lost(None, None));
+    }
+
+    /// A running recovery keeps its original deadline across another loss; a new loss after a
+    /// healthy session starts a fresh budget, and an ended budget stays ended.
+    #[test]
+    fn a_recovery_budget_survives_until_the_stream_recovers() {
+        let now = Instant::now();
+        let deadline = now + PORTAL_REOPEN_TIMEOUT;
+        assert_eq!(next_recovery_deadline(Some(deadline), now), Some(deadline));
+        assert_eq!(next_recovery_deadline(Some(deadline), deadline), None);
+        assert_eq!(
+            next_recovery_deadline(None, now),
+            Some(now + PORTAL_REOPEN_TIMEOUT)
+        );
+    }
+
+    /// A grown virtual monitor gives up an ended recovery by idling for the next Start; a
+    /// host session makes the same expiry fatal.
+    #[test]
+    fn recovery_expiry_idles_a_virtual_monitor_and_fails_a_host() {
+        let deadline = Instant::now() + PORTAL_REOPEN_TIMEOUT;
+        let virtual_ctl = PortalCtl {
+            inner: Mutex::new(PortalInner {
+                wanted: true,
+                reopen: true,
+                reopen_deadline: Some(deadline),
+                reopen_logged: true,
+                ..PortalInner::default()
+            }),
+            changed: Condvar::new(),
+            capture: true,
+            devices: 0,
+            virtual_src: true,
+        };
+        assert!(virtual_ctl.recovery_ended("stream failed".into()));
+        let inner = virtual_ctl.inner.lock().unwrap();
+        assert!(!inner.wanted);
+        assert!(!inner.reopen);
+        assert!(inner.reopen_deadline.is_none());
+        assert!(!inner.reopen_logged);
+
+        let host_ctl = PortalCtl {
+            inner: Mutex::new(PortalInner {
+                wanted: true,
+                reopen: true,
+                reopen_deadline: Some(deadline),
+                ..PortalInner::default()
+            }),
+            changed: Condvar::new(),
+            capture: true,
+            devices: 0,
+            virtual_src: false,
+        };
+        assert!(!host_ctl.recovery_ended("stream failed".into()));
+        assert!(host_ctl.dead());
+    }
+
+    /// A display going idle clears a pending reopen and its retry budget, and a lost-session
+    /// report with no matching live epoch changes nothing.
+    #[test]
+    fn an_idle_display_clears_a_pending_reopen() {
+        let deadline = Instant::now() + PORTAL_REOPEN_TIMEOUT;
+        let ctl = PortalCtl {
+            inner: Mutex::new(PortalInner {
+                wanted: true,
+                reopen: true,
+                reopen_deadline: Some(deadline),
+                reopen_logged: true,
+                ..PortalInner::default()
+            }),
+            changed: Condvar::new(),
+            capture: true,
+            devices: 0,
+            virtual_src: false,
+        };
+        assert!(ctl.session_lost(1, "stale".into()));
+        ctl.stream_recovered(1);
+        {
+            let inner = ctl.inner.lock().unwrap();
+            assert!(inner.reopen);
+            assert_eq!(inner.reopen_deadline, Some(deadline));
+            assert!(inner.reopen_logged);
+        }
+        ctl.set_wanted(false);
+        let inner = ctl.inner.lock().unwrap();
+        assert!(!inner.reopen);
+        assert!(inner.reopen_deadline.is_none());
+        assert!(!inner.reopen_logged);
     }
 }

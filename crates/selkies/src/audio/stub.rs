@@ -163,12 +163,14 @@ impl BackendKind {
 }
 
 /// One node of the sound server's graph, which no backend here exposes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PulseNode {
     /// The node's name.
     pub name: String,
     /// The loaded module's index, where one was loaded.
     pub module: Option<u32>,
+    /// The node's property list; none is exposed without a sound server.
+    pub proplist: std::collections::HashMap<String, String>,
 }
 
 /// The sound-server control plane where no sound server runs: `open` never opens, so every
@@ -205,6 +207,11 @@ impl AudioControl {
     /// No sources to list.
     pub async fn sources(&mut self) -> Vec<PulseNode> {
         Vec::new()
+    }
+
+    /// No sound server runs to list the streams applications play; None when it cannot say.
+    pub async fn playing(&mut self) -> Option<Vec<PulseNode>> {
+        None
     }
 
     /// No capture sink to provision: the capture opens its own endpoint.

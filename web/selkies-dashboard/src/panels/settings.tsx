@@ -118,6 +118,10 @@ export function PerformanceSettings() {
         <SwitchRow id="usePaintOverQualityToggle" label={t('sections.video.usePaintOverQualityLabel')}
           checked={s.usePaintOverQuality} onToggle={s.togglePaintOver} disabled={s.paintOverLocked} />
       )}
+      {s.show.losslessStill && (
+        <SwitchRow id="videoLosslessStillToggle" label={t('sections.video.losslessStillLabel')}
+          checked={s.videoLosslessStill} onToggle={s.toggleLosslessStill} disabled={s.losslessStillLocked} />
+      )}
       {s.show.paintoverCrf && (
         <Field htmlFor="videoPaintoverCRFSlider" label={tl('sections.video.paintoverCrfLabel', { crf: s.videoPaintoverCRF })}>
           <RangeSlider id="videoPaintoverCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoPaintoverCRFChoices.length - 1} step={1}
@@ -185,6 +189,9 @@ export function AudioDeviceSettings() {
         <Field htmlFor="audioOutputSelect" label={tl('sections.audio.outputLabel')}>
           <NativeSelect id="audioOutputSelect" value={s.selectedOutputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
             onValueChange={(id) => s.selectAudioDevice("output", id)} options={deviceOptions(s.audioOutputDevices, s.selectedOutputDeviceId)} />
+          {s.audioOutputsUnnamed && (
+            <ActionButton id="audioOutputsAsk" className="w-full" onClick={s.askForAudioOutputs}><Clip>{t('sections.audio.showOutputs')}</Clip></ActionButton>
+          )}
         </Field>
       ) : (!s.isLoadingAudioDevices && !s.audioDeviceError && (
         <p className="text-xs text-muted-foreground">{t('sections.audio.outputNotSupported')}</p>

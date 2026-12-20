@@ -2261,7 +2261,7 @@ impl WsService {
         });
     }
 
-    /// The primary display's controller pages.
+    /// The primary display's controller pages, and those that have yet to say their display.
     pub fn controller_targets(&self) -> Vec<Arc<Client>> {
         let reg = self.reg.lock();
         reg.clients
@@ -2272,10 +2272,13 @@ impl WsService {
     }
 
     /// Tell every controller page `kind` with its `payload` ([`announcement`]); how many were
-    /// told. Returns at once.
+    /// told. One that has yet to say its display counts, though it is told what still waits only
+    /// as it says the primary (`Connection::handle_settings`), so a second display's page learns
+    /// nothing and a file dialog waits for a page that is connecting. Returns at once.
     pub fn announce(&self, kind: &str, payload: Json) -> usize {
-        let targets = self.controller_targets();
+        let mut targets = self.controller_targets();
         let told = targets.len();
+        targets.retain(|c| c.renders_primary());
         let message = announcement(kind, payload);
         let service = self.arc();
         self.runtime
@@ -3025,6 +3028,7 @@ impl WsService {
             ten_bit: d.video_10bit,
             streaming: d.video_streaming_mode,
             use_paint_over_quality: d.use_paint_over_quality,
+            lossless_still: d.video_lossless_still,
             capture_cursor,
             cursor_size_cap_hint: cap,
             cpu_encode_threading: d.cpu_encode_threading,
@@ -3978,6 +3982,43 @@ impl WsService {
         if let Some(kbps) = outcome.applied_kbps {
             let kbps = kbps as i32;
             self.track_capture(display_id, |cs| cs.video_bitrate_kbps = kbps);
+        }
+        if display_id == PRIMARY_DISPLAY
+            && let Some(client) = &client
+        {
+            let steer = {
+                let link = link.lock();
+                let queued = link
+                    .link_steer
+                    .as_ref()
+                    .is_some_and(|s| s.clean_since().is_none());
+                // The relay leaving frames out, or the writer pacing them, is a path full too:
+                // one paced to its rate reads no queue.
+                let congested = queued
+                    || !link.backpressure_enabled
+                    || left_out > 0
+                    || client.paced_within(2.0 * self.timings.backpressure_check_s);
+                link.link_kbps
+                    .filter(|_| steered)
+                    .map(|kbps| (kbps, congested))
+            };
+            match steer {
+                Some((kbps, _)) => client.set_steered((kbps < ceiling.round()).then_some(kbps), at),
+                None => client.clear_steered(),
+            }
+            let configured = self.deps.audio.red_distance();
+            let step = client.red.lock().tick(
+                configured,
+                client.audio_written(),
+                steer,
+                client.narrow_bps().map(|bps| bps / 1000.0),
+                ceiling,
+                at,
+            );
+            if let Some((depth, audio_bps, budget_bps)) = step {
+                info!(target: "ws", "Congestion control[{display_id}]: audio redundancy at depth {depth} for {} ({:.0} kbit/s of {:.0})",
+                    client.remote, audio_bps / 1000.0, budget_bps / 1000.0);
+            }
         }
         if let Some(client) = &client {
             // A capped CRF display is held below what its frames have asked for of late, within
@@ -5546,6 +5587,12 @@ fn store_stream_settings(
         d.use_paint_over_quality = v;
     }
     if let Some(v) = s
+        .video_lossless_still
+        .and_then(|v| bool_of("video_lossless_still", v))
+    {
+        d.video_lossless_still = v;
+    }
+    if let Some(v) = s
         .video_paintover_crf
         .and_then(|v| i64_of("video_paintover_crf", json!(v)))
     {
@@ -5642,6 +5689,9 @@ fn seed_session(
     }
     if s.use_paint_over_quality.is_some() {
         seeds.use_paint_over_quality = d.use_paint_over_quality;
+    }
+    if s.video_lossless_still.is_some() {
+        seeds.video_lossless_still = d.video_lossless_still;
     }
     if s.video_paintover_crf.is_some() {
         seeds.video_paintover_crf = d.video_paintover_crf;

@@ -615,6 +615,10 @@ pub fn ensure_virtual_primary() {
         .iter()
         .any(|output| output.primary && is_dynamic_output(&output.name))
     {
+        let state = selkies_display_agent::default_state_path();
+        if state.exists() {
+            VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+        }
         return;
     }
     let state = selkies_display_agent::default_state_path();

@@ -149,6 +149,7 @@ pub(crate) struct State {
     pub last_resize_success: bool,
     pub last_applied_dpi: Option<i32>,
     pub host_output_capacity: Option<i64>,
+    pub host_display_count: Option<usize>,
     pub enable_binary_clipboard: bool,
     pub peer_tabs: HashMap<String, Option<String>>,
     pub owner_tabs: HashMap<String, String>,
@@ -313,6 +314,7 @@ impl WebRtcService {
                 last_resize_success: true,
                 last_applied_dpi: None,
                 host_output_capacity: None,
+                host_display_count: None,
                 enable_binary_clipboard,
                 peer_tabs: HashMap::new(),
                 owner_tabs: HashMap::new(),
@@ -423,6 +425,7 @@ impl WebRtcService {
             video_streaming_mode: d.map_or(seeds.video_streaming_mode, |d| d.video_streaming_mode),
             use_paint_over_quality: d
                 .map_or(seeds.use_paint_over_quality, |d| d.use_paint_over_quality),
+            video_lossless_still: d.map_or(seeds.video_lossless_still, |d| d.video_lossless_still),
             video_paintover_crf: d.map_or(seeds.video_paintover_crf, |d| d.video_paintover_crf),
             video_paintover_burst_frames: d.map_or(seeds.video_paintover_burst_frames, |d| {
                 d.video_paintover_burst_frames
@@ -862,6 +865,9 @@ impl WebRtcService {
     /// Re-read what bounds a second display on this backend; true when the answer changed.
     pub(crate) async fn refresh_second_screen_capacity(&self) -> bool {
         if !self.wayland() {
+            if let Some(count) = self.deps.display.host_display_count().await {
+                self.st.lock().host_display_count = Some(count);
+            }
             return false;
         }
         if settings().wayland_host_display().trim().is_empty() {
@@ -913,6 +919,8 @@ impl WebRtcService {
             "server_os".into(),
             json!({"value": if cfg!(target_os = "windows") { "windows" } else { "linux" }}),
         );
+        let display_count = self.st.lock().host_display_count.unwrap_or(2);
+        payload.insert("display_count".into(), json!({"value": display_count}));
         json!({"settings": payload})
     }
 
@@ -966,6 +974,36 @@ impl WebRtcService {
     pub(crate) fn broadcast_server_settings(&self) {
         self.engine
             .broadcast("server_settings", &self.server_settings_payload("primary"));
+    }
+
+    /// Re-read the host displays after a Virtual Display Driver change: drop displays whose
+    /// index the host no longer offers, rebuild the layout, and re-announce the display count
+    /// so every page updates its switcher and grid choices.
+    pub async fn refresh_after_display_change(&self) {
+        self.refresh_second_screen_capacity().await;
+        let count = self.st.lock().host_display_count.unwrap_or(0);
+        let stale: Vec<String> = self
+            .st
+            .lock()
+            .displays
+            .keys()
+            .filter(|id| {
+                id.as_str() != "primary"
+                    && usize::try_from(crate::display::windows_monitor_index(id))
+                        .is_ok_and(|index| index >= count)
+            })
+            .cloned()
+            .collect();
+        if !stale.is_empty() {
+            let _guard = self.display_lock.lock().await;
+            for display_id in stale {
+                self.drop_secondary(&display_id, "The host no longer offers this display.")
+                    .await;
+            }
+        }
+        self.reconfigure_displays().await;
+        self.refresh_second_screen_capacity().await;
+        self.broadcast_server_settings();
     }
 
     /// Resend the current cursor, to one channel or to every peer.

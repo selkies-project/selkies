@@ -575,7 +575,8 @@ impl PyWaylandBackend {
     /// False when the id is taken, the geometry/scale is invalid, the rectangle overlaps a
     /// live output, or the GPU render target cannot be allocated. Capture reconfigures
     /// (`start_capture` on an existing output) resize without this validation, so a
-    /// multi-step relayout must stay overlap-free at every step by caller ordering.
+    /// multi-step relayout must stay overlap-free at every step by caller ordering. Raises
+    /// ValueError for a side past 16384 pixels.
     #[pyo3(signature = (id, width, height, x = 0, y = 0, scale = 1.0))]
     // The parameter list is the Python signature; grouping it would change the ABI.
     #[allow(clippy::too_many_arguments)]
@@ -1246,7 +1247,7 @@ impl PyScreenCapture {
         d.set_item("gpu", &info.gpu)?;
         d.set_item("driver", &info.driver)?;
         let encode_node = if info.hardware {
-            format!("/dev/dri/renderD{}", 128 + info.encode_node)
+            crate::render_node_path(info.encode_node)
         } else {
             String::new()
         };
@@ -1601,6 +1602,14 @@ impl PyScreenCapture {
     ) -> PyResult<usize> {
         let c = self.0.clone();
         py.detach(move || c.hold_spare_app_screens(&display, keep, width, height))
+            .map_err(PyErr::from)
+    }
+
+    /// Whether the app compositor advertises a data-control manager, which every other
+    /// `clipboard_*_app` call needs; an error only when it could not be asked.
+    fn clipboard_data_control_app(&self, py: Python<'_>, display: String) -> PyResult<bool> {
+        let c = self.0.clone();
+        py.detach(move || c.clipboard_data_control_app(&display))
             .map_err(PyErr::from)
     }
 
@@ -2259,8 +2268,8 @@ impl PyVirtualCamera {
     /// (a horizontal mirror applied after the rotation) carry the frame's upright transform when
     /// the client's encoder left it as metadata instead of baking it into the pixels; the decoded
     /// picture is oriented before it is fitted. Returns a bit set (`KEYFRAME_WANTED`) the caller
-    /// relays to the client. Raises when the camera is not running, the codec id is unknown, or the
-    /// rotation is not a quarter turn.
+    /// relays to the client. Raises when the camera is not running, the codec id is unknown, the
+    /// rotation is not a quarter turn, or the frame is 2 GiB or more (ValueError).
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (data, codec, keyframe = false, offset = 0, rotation = 0, flip = false))]
     fn push(

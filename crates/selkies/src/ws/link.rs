@@ -86,6 +86,16 @@ pub const PATH_HOLD_MAX_S: f64 = 1.5;
 /// How far past its floor, beyond half the path's jitter, a round trip stands before the
 /// steer reads a queue.
 pub const LINK_QUEUE_MS: f64 = 40.0;
+/// Frames that go unanswered for this many of the path's least round trips, and at least
+/// `LINK_UNANSWERED_MIN_S`, with no ack in a tick, are a queue the steer cuts for though no round
+/// trip reads it (`DisplayLink::unanswered_s`). The least is a frame's longest train of pieces
+/// (`client::PIECE_TRAIN_S`): a frame the writer still cuts is not yet the path's. A page silent
+/// past `LINK_SILENT_BOUNDS` of it, or none at all, is no queue, and its target is held.
+pub const LINK_UNANSWERED_FLOORS: f64 = 10.0;
+pub const LINK_UNANSWERED_MIN_S: f64 = 1.0;
+/// A page silent for this many of those bounds while its acks are missing sits on a socket
+/// half-open; one behind a queue of seconds can fall silent for a bound when nothing reaches it.
+pub const LINK_SILENT_BOUNDS: f64 = 2.0;
 /// Bytes a frame carries for its crossing time to tell what the path carries.
 pub const LINK_MEASURE_BYTES: u64 = 4096;
 /// How long the largest frame a link has sent is kept for a peak's ceiling, at least
@@ -160,6 +170,8 @@ pub struct DisplayLink {
     pub sent_timestamps: VecDeque<(u16, f64, u64)>,
     pub last_sent_frame_id: u16,
     pub has_sent_any_frame: bool,
+    /// When the owner's page was last heard on its socket, as of the last backpressure tick.
+    page_heard_at: Option<f64>,
     /// The first send after the newest ack, cleared by every ack, a repeated one too: how
     /// long the client has said nothing of what it is sent, the stall's clock. Whether a
     /// frame awaits its ack is `awaits_ack`.
@@ -393,6 +405,17 @@ impl DisplayLink {
             None => !self.sent_timestamps.is_empty(),
             Some(at) => self.sent_timestamps.iter().any(|e| e.1 > at),
         }
+    }
+
+    /// How long the oldest frame sent after the newest one the client acked has gone
+    /// unanswered at `now`; 0 where none awaits its ack.
+    pub fn unanswered_s(&self, now: f64) -> f64 {
+        let acked = self.acked_sent_at.unwrap_or(f64::NEG_INFINITY);
+        self.sent_timestamps
+            .iter()
+            .filter(|e| e.1 > acked)
+            .map(|e| now - e.1)
+            .fold(0.0, f64::max)
     }
 
     /// Whether the key frame the client was last sent is still crossing its path, or the
@@ -846,7 +869,26 @@ impl DisplayLink {
             .copied()
             .collect();
         let gated = !self.backpressure_enabled;
-        if window.is_empty() && (!gated || self.link_carried.unwrap_or(true)) {
+        // Frames sent and none answered past many of the path's least round trips: the path
+        // holds them, a queue of seconds that returns no round trip to read, and the tick
+        // steers as on a queue.
+        let unanswered = self.unanswered_s(now);
+        let unanswered_bound = (LINK_UNANSWERED_FLOORS * self.rtt_floor_ms.unwrap_or(0.0) / 1000.0)
+            .max(LINK_UNANSWERED_MIN_S);
+        // A page that goes on talking while none of its acks come is behind a queue; one that
+        // fell silent with them sits on a socket half-open, and a display with no page has no
+        // path: neither says anything of it.
+        let silent_s = self
+            .page_heard_at
+            .map_or(f64::INFINITY, |heard| now - heard);
+        let unanswered_long = window.is_empty() && unanswered > unanswered_bound;
+        let held_unanswered = unanswered_long && silent_s < LINK_SILENT_BOUNDS * unanswered_bound;
+        if held_unanswered {
+            debug!(target: "ws", "Congestion control[{display_id}]: no ack for {unanswered:.2} s of frames sent (bound {unanswered_bound:.2} s): steering as on a queue");
+        } else if unanswered_long {
+            debug!(target: "ws", "Congestion control[{display_id}]: no ack for {unanswered:.2} s and the page silent for {silent_s:.2} s: its socket half-open, the target held");
+        }
+        if window.is_empty() && !held_unanswered && (!gated || self.link_carried.unwrap_or(true)) {
             // A screen that sends nothing acks nothing; with nothing in flight its path is
             // idle, which a cut target may pad to test.
             let mut outcome = SteerOutcome::default();
@@ -1048,6 +1090,8 @@ impl DisplayLink {
             }
             delivered_bps = delivered;
         }
+        // Frames out past the bound with no ack in the tick stand queued for as long.
+        let queue_s = if held_unanswered { unanswered } else { queue_s };
         let current = self.video_bitrate_kbps(target);
         if let (Some(offered), Some(measured)) = (offered_bps, measured_bps)
             && !window.is_empty()
@@ -1091,8 +1135,10 @@ impl DisplayLink {
                 loss: 0.0,
                 now,
                 queue_s: Some(queue_s),
-                offered_bps: steer_offered_bps,
-                acked_offered_bps: steer_acked_bps,
+                // Frames that go unanswered are the path's limit, not the stream's, however
+                // little of it the tick offered.
+                offered_bps: steer_offered_bps.filter(|_| !held_unanswered),
+                acked_offered_bps: steer_acked_bps.filter(|_| !held_unanswered),
                 capacity_bps,
                 probed: false,
                 pacer_dropped: false,
@@ -1463,6 +1509,7 @@ impl DisplayLink {
             / client_fps.max(1.0)
             * 1000.0;
         self.paced_bps = effects.paced_bps();
+        self.page_heard_at = effects.heard_at();
         self.waiting_stood_ms = waited_ms.min(self.waiting_ms);
         let allowed_desync_frames = input.allowed_desync_ms / 1000.0 * client_fps;
         let floor_ms = self.rtt_floor_ms.unwrap_or(0.0);
@@ -2491,6 +2538,84 @@ mod tests {
         let c = p.link.gate_counts;
         assert_eq!(c.reprobed_desync, 0, "{c:?}");
         assert!(c.reprobed_stall >= 1, "{c:?}");
+    }
+
+    /// Frames go out and none is answered: a path holding seconds of queue returns no round
+    /// trip, and the steer cuts once the oldest of them has waited past the bound, where a
+    /// still screen, which sends nothing, keeps its rate.
+    #[test]
+    fn frames_no_ack_answers_are_cut_for_as_a_queue() {
+        let mut s = Steer::new();
+        let mut t = s.flat(30.0, 0.0, 6.0, None);
+        let before = s.current();
+        let mut id = 1000u16;
+        for _ in 0..40 {
+            t = ((t + 0.05) * 1000.0).round() / 1000.0;
+            id = id.wrapping_add(1);
+            s.state.note_send(id, 25_000, t);
+            s.state.page_heard_at = Some(t);
+            if ((t * 2.0) - (t * 2.0).round()).abs() < 1e-6 {
+                s.steer(t);
+            }
+        }
+        assert!(s.current() < before * 0.8, "{} after {before}", s.current());
+        // A stream that offers far under its target (frames a relay leaves out) is held by the
+        // path all the same when nothing it sent is answered.
+        let mut sparse = Steer::new();
+        let mut t = sparse.flat(30.0, 0.0, 6.0, None);
+        let before = sparse.current();
+        for _ in 0..8 {
+            t = ((t + 0.5) * 1000.0).round() / 1000.0;
+            id = id.wrapping_add(1);
+            sparse.state.note_send(id, 2_000, t);
+            sparse.state.page_heard_at = Some(t);
+            sparse.steer(t);
+        }
+        assert!(
+            sparse.current() < before * 0.8,
+            "{} after {before}",
+            sparse.current()
+        );
+        // A page silent past two bounds while its acks are missing sits on a socket half-open:
+        // held.
+        let mut half_open = Steer::new();
+        let mut t = half_open.flat(30.0, 0.0, 6.0, None);
+        let before = half_open.current();
+        half_open.state.page_heard_at = Some(t - 1.0);
+        for _ in 0..8 {
+            t = ((t + 0.5) * 1000.0).round() / 1000.0;
+            id = id.wrapping_add(1);
+            half_open.state.note_send(id, 25_000, t);
+            half_open.steer(t);
+        }
+        assert_eq!(
+            half_open.current(),
+            before,
+            "a half-open socket's target is held"
+        );
+        // Nor is a display whose page is gone (none heard at all) steered for its silence.
+        let mut gone = Steer::new();
+        let mut t = gone.flat(30.0, 0.0, 6.0, None);
+        let before = gone.current();
+        gone.state.page_heard_at = None;
+        for _ in 0..8 {
+            t = ((t + 0.5) * 1000.0).round() / 1000.0;
+            id = id.wrapping_add(1);
+            gone.state.note_send(id, 25_000, t);
+            gone.steer(t);
+        }
+        assert_eq!(
+            gone.current(),
+            before,
+            "a display with no page keeps its target"
+        );
+        let mut still = Steer::new();
+        let t = still.flat(30.0, 0.0, 6.0, None);
+        let kept = still.current();
+        for k in 1..=4 {
+            still.steer(t + f64::from(k) * 0.5);
+        }
+        assert_eq!(still.current(), kept, "a still screen keeps its rate");
     }
 
     /// The capture's encoder, as far as the steer reaches it.

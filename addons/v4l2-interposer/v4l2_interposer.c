@@ -115,10 +115,10 @@ typedef int ioctl_request_t;
 
 /* Default virtual device and its backing socket's directory. The device index
  * is overridable with SELKIES_WEBCAM_DEVICE; the socket directory with
- * SELKIES_WEBCAM_SOCKET_PATH, else XDG_RUNTIME_DIR, else this one, matching the
- * backend. */
+ * SELKIES_WEBCAM_SOCKET_PATH, else XDG_RUNTIME_DIR, else this user's own under
+ * /tmp, matching the backend. */
 #define WC_DEFAULT_DEVICE_PATH "/dev/video0"
-#define WC_DEFAULT_SOCKET_DIR "/tmp"
+#define WC_FALLBACK_SOCKET_DIR "/tmp/selkies-%u"
 #define WC_VIDEO_MAJOR 81
 #define WC_CARD_NAME "Selkies Virtual Camera"
 
@@ -535,8 +535,11 @@ __attribute__((constructor)) static void swc_init_interposer(void) {
     const char *sock_dir = getenv("SELKIES_WEBCAM_SOCKET_PATH");
     if (!sock_dir || !sock_dir[0])
         sock_dir = getenv("XDG_RUNTIME_DIR");
-    if (!sock_dir || !sock_dir[0] || strlen(sock_dir) + 1 + strlen(name) >= sizeof(g_socket_path))
-        sock_dir = WC_DEFAULT_SOCKET_DIR;
+    char fallback[32];
+    if (!sock_dir || !sock_dir[0] || strlen(sock_dir) + 1 + strlen(name) >= sizeof(g_socket_path)) {
+        snprintf(fallback, sizeof(fallback), WC_FALLBACK_SOCKET_DIR, (unsigned)geteuid());
+        sock_dir = fallback;
+    }
     snprintf(g_socket_path, sizeof(g_socket_path), "%s/%s", sock_dir, name);
 
     sysfs_view_init(device_basename());

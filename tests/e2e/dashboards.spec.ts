@@ -7,8 +7,9 @@
 // Dashboard e2e: the dashboard in each of its layouts, the sidebar (default),
 // the toolbar (wish), and the edge button (edge), covering the settings loop,
 // the translucency knob, mode switching, and the admin UI gates in each; the
-// edge button's own fan, dock, and figures strip; and the layout toggle
-// stepping through all three.
+// edge button's own fan, dock, and figures strip; the layout toggle
+// stepping through all three; and the installed app's name apart from the
+// dashboard's text.
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -60,6 +61,7 @@ async function curl(url: string, path: string, method = 'GET', data?: unknown): 
 declare global {
     interface Window {
         __clipMsgs?: { text?: string }[];
+        __uiPosts?: string[];
         __clipImages?: number[];
         __clipRefusals?: string[];
         __gaming?: unknown[];
@@ -142,7 +144,33 @@ async function barClipboardSeedCheck(host: Host, page: Page, res: Checks): Promi
         }
     }
     res.check('clipboard panel opens with the text that arrived while closed', opened && shown === push, shown.slice(0, 80));
+    if (opened) await editedThenReplacedCheck(host, page, res);
     await barCloseMenus(page);
+}
+
+/**
+ * Text typed in the clipboard box that a session copy then replaces is not the
+ * user's any more: leaving the box posts nothing.
+ */
+async function editedThenReplacedCheck(host: Host, page: Page, res: Checks): Promise<void> {
+    const area = page.locator('#dashboardClipboardTextarea');
+    await within(page.evaluate(() => {
+        window.__uiPosts = [];
+        window.addEventListener('message', (e: MessageEvent<{ type?: string }>) => {
+            if (e.data?.type === 'clipboardUpdateFromUI') window.__uiPosts?.push(e.data.type);
+        });
+    }));
+    await area.click();
+    await area.pressSequentially(' typed');
+    const push = `e2e-bar-clip-newer-${Math.floor(Date.now() / 1000)}`;
+    const owner = await host.ownClipboard(push);
+    let shown = '';
+    for (const until = Date.now() + 8000; Date.now() < until && shown !== push; await page.waitForTimeout(250)) shown = await area.inputValue();
+    await owner.release();
+    await within(page.evaluate(() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }));
+    await page.waitForTimeout(500);
+    const posted = await within(page.evaluate(() => window.__uiPosts?.length ?? -1));
+    res.check('the clipboard box, edited and then replaced by a session copy, posts nothing when left', shown === push && posted === 0, `shown=${shown.slice(0, 40)} posted=${posted}`);
 }
 
 interface Measured {
@@ -2216,6 +2244,159 @@ async function edgeBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The installed app's name, with what the served page has to escape. */
+const APP_NAME = 'Desk <7> & "Co"';
+/** The dashboard's own text, apart from the app's name. */
+const DASH_TITLE = 'Desk Board';
+/** Records every name the tab shows from the document's start. */
+const TITLE_TAP = `
+  window.__titles = [];
+  new MutationObserver(() => {
+    const title = document.title;
+    if (title && window.__titles.at(-1) !== title) window.__titles.push(title);
+  }).observe(document, { subtree: true, childList: true, characterData: true });
+`;
+
+/**
+ * The installed app's name apart from the dashboard's text: `ui_app_name`
+ * set names the app, and unset or blank leaves it to `ui_title`. The served
+ * page names the tab, escaped, so the tab shows that name from its first
+ * paint and never "Selkies", and so does the manifest; the dashboard keeps
+ * `ui_title`, and its links to the project are named as the project's site,
+ * after the text they show: the sidebar's heading (set and blank) by that
+ * text first, the toolbar's logo (unset), which shows none, by the site
+ * alone. Over WebRTC the manifest's fetch fails, which leaves the page's own
+ * name. Under that name the layout's foot credits Selkies (`checkCredit`).
+ */
+async function appNameBlock(host: Host, mode: string, appName: string | undefined): Promise<Checks> {
+    const label = `${mode} ${appName === undefined ? 'unset' : appName ? 'set' : 'blank'}`;
+    const res = new Checks(`app-name ${label}`);
+    const env: Record<string, string> = { SELKIES_UI_TITLE: DASH_TITLE, ...(appName === undefined ? {} : { SELKIES_UI_APP_NAME: appName }) };
+    const layout = appName === undefined ? 'wish' : 'default';
+    const url = await dashboardServer(host, `app-name-${label.replace(' ', '-')}`, layout, mode, env);
+    const want = appName || DASH_TITLE;
+    try {
+        const escaped = want.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+        const shell = (await curl(url, '/'))[1];
+        res.check('the served page names the app', shell.includes(`<title>${escaped}</title>`), /<title>.*?<\/title>/s.exec(shell)?.[0] ?? shell.slice(0, 200));
+        const manifest: unknown = JSON.parse((await curl(url, '/manifest.json'))[1] || '{}');
+        const field = (k: string): unknown => (manifest !== null && typeof manifest === 'object' ? Reflect.get(manifest, k) : undefined);
+        res.check('the manifest names the installed app', field('name') === want && field('short_name') === want, [field('name'), field('short_name')]);
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, mode, { deviceScaleFactor: 1 });
+            await ctx.addInitScript({ content: TITLE_TAP });
+            if (mode === 'webrtc') await ctx.route('**/manifest.json', (route) => route.abort());
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            res.check('video streams', (await waitVideo(page, mode)) !== null);
+            await sleep(1000);
+            const titles = await ev<string[]>(page, 'window.__titles || []');
+            res.check('the tab shows the name from its first paint on, and nothing else', titles.length > 0 && titles.every((t) => t === want), titles);
+            if (layout === 'default') {
+                const header = await ev<{ text?: string; label?: string | null }>(page,
+                    "(() => { const a = document.querySelector('.sidebar-header a'); return { text: a?.querySelector('h2')?.textContent, label: a?.getAttribute('aria-label') }; })()");
+                res.check("the dashboard's header shows ui_title", header.text === DASH_TITLE, header);
+                res.check('its link is named by that text, then the project site', header.label === `${DASH_TITLE} (Selkies project on GitHub)`, header);
+            } else {
+                const logo = await ev<{ title?: string | null; label?: string | null; text?: string }>(page,
+                    "(() => { const a = document.querySelector('a[href=\"https://github.com/selkies-project/selkies\"]'); return { title: a?.getAttribute('title'), label: a?.getAttribute('aria-label'), text: a?.textContent }; })()");
+                res.check("the toolbar's logo is titled ui_title and shows no text", logo.title === DASH_TITLE && logo.text === '', logo);
+                res.check('its link is named as the project site', logo.label === 'Selkies project on GitHub', logo);
+            }
+            checkCredit(res, await creditAt(page, layout), true);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/** The project's site, where the dashboard's links to Selkies go. */
+const PROJECT_SITE = 'https://github.com/selkies-project/selkies';
+
+/** The credit to Selkies and the citation under it, as the layout's foot holds them. */
+interface Credit {
+    cite: boolean;
+    line: string | null;
+    link: string | null;
+    href: string | null;
+    above: boolean;
+    size: string | null;
+    linkSize: string | null;
+    citeSize: string | null;
+}
+
+/**
+ * The layout's foot: the sidebar's footer, the drawer opened first, or the
+ * toolbar menu's, the menu opened first.
+ */
+async function creditAt(page: Page, layout: string): Promise<Credit> {
+    let scope = '.sidebar-footer';
+    if (layout === 'default') {
+        await sidebarOpen(page);
+    } else {
+        scope = '[role="menu"]';
+        const menu = await barTool(page, BAR_MENU_TRIGGERS);
+        if (menu !== null) {
+            await menu.click();
+            await sleep(600);
+        }
+    }
+    return ev<Credit>(page, `(() => {
+        const root = document.querySelector('${scope}');
+        const cite = root?.querySelector('a.cite-link');
+        const line = root?.querySelector('.powered-by');
+        const a = line?.querySelector('a');
+        const size = (el) => (el ? getComputedStyle(el).fontSize : null);
+        return { cite: !!cite, line: line ? line.textContent : null, link: a ? a.textContent : null, href: a ? a.getAttribute('href') : null,
+            above: !!(line && cite) && line.nextElementSibling === cite && line.getBoundingClientRect().bottom <= cite.getBoundingClientRect().top,
+            size: size(line), linkSize: size(a), citeSize: size(cite) };
+    })()`);
+}
+
+/**
+ * "Powered by Selkies" right above the citation, in the citation's font size,
+ * its name linking to the project, where `shown`; else the citation alone.
+ */
+function checkCredit(res: Checks, credit: Credit, shown: boolean): void {
+    res.check("the citation is at the layout's foot", credit.cite, credit);
+    if (!shown) {
+        res.check('nothing credits Selkies over it', credit.line === null, credit);
+        return;
+    }
+    res.check('"Powered by Selkies" sits right above it', credit.line === 'Powered by Selkies' && credit.above, credit);
+    res.check('its name links to the project', credit.link === 'Selkies' && credit.href === PROJECT_SITE, credit);
+    res.check("in the citation's font size", credit.citeSize !== null && credit.size === credit.citeSize && credit.linkSize === credit.citeSize, credit);
+}
+
+/**
+ * The credit goes with a name of the deployment's own, the dashboard's or
+ * the installed app's: none on a stock setup or where both names are set to
+ * "Selkies", and there under `ui_app_name` alone, beside the stock heading.
+ */
+async function creditBlock(host: Host, mode: string, label: string, layout: string, env: Record<string, string>, shown: boolean): Promise<Checks> {
+    const res = new Checks(`credit ${mode} ${label}`);
+    const url = await dashboardServer(host, `credit-${mode}-${label}`, layout, mode, env);
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, mode, { deviceScaleFactor: 1 });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            res.check('video streams', (await waitVideo(page, mode)) !== null);
+            checkCredit(res, await creditAt(page, layout), shown);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 /** The layout the page shows, told by its chrome. */
 async function shownLayout(page: Page): Promise<string | null> {
     if (await isEdge(page)) return 'edge';
@@ -2323,6 +2504,16 @@ const RUNS: Record<string, Run> = {
     'dpi-resolution': perLayout(dpiForResolutionBlock),
     'second-screen': async (h) => [...await perLayout(secondScreenBlock)(h), await secondScreenAutoBlock(h, 'default')],
     layout: async (h) => [await layoutBlock(h)],
+    'app-name': async (h) => {
+        const out: Checks[] = [];
+        for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));
+        for (const mode of ['websockets', 'webrtc']) {
+            out.push(await creditBlock(h, mode, 'stock', 'default', {}, false));
+            out.push(await creditBlock(h, mode, 'named-selkies', 'wish', { SELKIES_UI_TITLE: 'Selkies', SELKIES_UI_APP_NAME: 'Selkies' }, false));
+            out.push(await creditBlock(h, mode, 'app-name-only', 'default', { SELKIES_UI_APP_NAME: APP_NAME }, true));
+        }
+        return out;
+    },
 };
 
 for (const [which, run] of Object.entries(RUNS)) {

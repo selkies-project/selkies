@@ -287,6 +287,11 @@ impl CongestionSteer {
         self.cruise_kbps
     }
 
+    /// Since when the ticks have read neither a queue nor loss; `None` after one that read either.
+    pub fn clean_since(&self) -> Option<f64> {
+        self.clean_since
+    }
+
     /// When the planned drain ends.
     pub fn drain_until(&self) -> f64 {
         self.drain_until

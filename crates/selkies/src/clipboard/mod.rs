@@ -26,13 +26,13 @@
 //!
 //! The readable targets are one set in one precedence order on every rung, since a target
 //! offered on one path must be readable on all of them: a password manager's hint first
-//! (`SECRET_HINTS`, a copy marked `secret` reads as its text alone), then the markup
-//! (`text/html`), the pictures (`image/png` first), a file manager's `text/uri-list` resolved
-//! to the picture it names, and the plain text. A copy whose markup carries text is text, and
-//! its picture is left out; one whose markup is only an `img` tag is the picture
-//! ([`flavors::markup_has_text`]). Markup travels with the plain text beneath it as one
-//! envelope under [`flavors::FLAVORS_MIME`], so a paste into a rich editor takes the markup
-//! and one into a plain field the text the source wrote.
+//! (`SECRET_HINTS`, a copy marked `secret`, or offering the hint with no value, reads as its
+//! text alone), then the markup (`text/html`), the pictures (`image/png` first), a file
+//! manager's `text/uri-list` resolved to the picture it names, and the plain text. A copy
+//! whose markup carries text is text, and its picture is left out; one whose markup is only
+//! an `img` tag is the picture ([`flavors::markup_has_text`]). Markup travels with the plain
+//! text beneath it as one envelope under [`flavors::FLAVORS_MIME`], so a paste into a rich
+//! editor takes the markup and one into a plain field the text the source wrote.
 //!
 //! Writes offer every flavor a copy carried. A client's picture in another format is offered
 //! as PNG as well, first, since that is what most applications paste ([`png::png_beside`]);
@@ -117,8 +117,8 @@ pub use paste::PasteKeys;
 pub use x11::X11Monitor;
 
 /// The target a password manager offers beside a secret it copies, valued `secret`
-/// (KeePassXC, KDE), in KDE's spelling and the prefixed ones a toolkit that validates mime
-/// types can see.
+/// (KeePassXC, KDE) or served as nothing (a GTK 4 program, `secret_hint`), in KDE's spelling
+/// and the prefixed ones a toolkit that validates mime types can see.
 pub const SECRET_HINTS: [&str; 3] = [
     "x-kde-passwordManagerHint",
     "text/x-kde-passwordManagerHint",
@@ -159,7 +159,8 @@ pub const PASTE_CHORDS: [(u32, [u32; 2]); 3] = [
 /// Backoff after a failed XFixes monitor build, so pollers do not hammer a dead display.
 const X11_MONITOR_RETRY: Duration = Duration::from_secs(10);
 
-/// Whether a hint target's value marks its copy secret.
+/// Whether a hint target's value marks its copy secret: `secret`, or nothing, since GTK 4 offers
+/// a hint its program sets but serves no value for it.
 pub fn secret_hint(value: &[u8]) -> bool {
     let trimmed: &[u8] = {
         let is_pad = |b: &u8| matches!(*b, 0 | b' ' | b'\t' | b'\r' | b'\n');
@@ -170,7 +171,7 @@ pub fn secret_hint(value: &[u8]) -> bool {
             .map_or(start, |i| i + 1);
         &value[start..end]
     };
-    trimmed == b"secret"
+    trimmed.is_empty() || trimmed == b"secret"
 }
 
 /// Text with LF line ends and no trailing line end: the form two clipboards holding the same
@@ -311,6 +312,11 @@ pub trait Session: Send + Sync + 'static {
     /// Whether the session runs on the Wayland backend.
     fn is_wayland(&self) -> bool;
 
+    /// Whether the session captures an external compositor rather than running pixelflux's own.
+    fn is_host_capture(&self) -> bool {
+        false
+    }
+
     /// Socket of the compositor applications run under, the target for the clipboard: the
     /// capture compositor's for a plain session, the nested session compositor's otherwise.
     fn app_display(&self) -> String;
@@ -353,6 +359,17 @@ pub trait Session: Send + Sync + 'static {
         Some(name)
     }
 
+    /// Display of the host compositor's own Xwayland under host capture, a live Xwayland on
+    /// `$DISPLAY`, whose selection bridge carries the host's Wayland clipboard to and from X11
+    /// clients. The probe's connection also starts an Xwayland the host launches on demand.
+    fn host_xwayland_display(&self) -> Option<String> {
+        if !self.is_wayland() || !self.is_host_capture() {
+            return None;
+        }
+        let name = self.x11_display()?;
+        (x11::display_live(&name) && x11::display_is_xwayland(&name)).then_some(name)
+    }
+
     /// The unbridged X server of a Wayland session is being watched from now on: the pages
     /// are told again what a second display can do.
     fn x11_session_adopted(&self) {}
@@ -370,6 +387,9 @@ pub trait CompositorClipboard: Send + Sync + 'static {
     ) -> Result<(), String>;
     /// Offer `entries` on the capture compositor's selection.
     fn set_clipboard(&self, entries: Vec<Entry>) -> Result<(), String>;
+    /// Whether the app compositor offers data-control, which every other `clipboard_*_app`
+    /// call needs; an error only when it could not be asked.
+    fn clipboard_data_control_app(&self, display: &str) -> Result<bool, String>;
     /// Mimes the app compositor's current selection offers, none for nothing copied.
     fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, String>;
     /// The app compositor selection's payload for `mime`, None when it offers no such target.
@@ -401,6 +421,19 @@ impl CompositorClipboard for pixelflux::ScreenCapture {
 
     fn set_clipboard(&self, entries: Vec<Entry>) -> Result<(), String> {
         pixelflux::ScreenCapture::set_clipboard(self, entries).map_err(|e| e.to_string())
+    }
+
+    fn clipboard_data_control_app(&self, display: &str) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        {
+            pixelflux::ScreenCapture::clipboard_data_control_app(self, display)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = display;
+            Ok(false)
+        }
     }
 
     fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, String> {
@@ -527,6 +560,21 @@ struct X11Rung {
     build_lock: tokio::sync::Mutex<()>,
 }
 
+/// What carries the host compositor's selection under host capture
+/// ([`Clipboard::host_xwayland_bridge`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+enum HostClipboard {
+    /// Not known: the host could not be asked yet.
+    #[default]
+    Unknown,
+    /// The host offers data-control, which serves it as any app compositor; settled.
+    DataControl,
+    /// The host offers no data-control and runs no Xwayland on `$DISPLAY` yet.
+    NoDataControl,
+    /// The host's own Xwayland on this display bridges its selection; settled.
+    Xwayland(String),
+}
+
 /// The clipboard handler both transports share: the verbs, the read and write ladders, the
 /// outbound monitor, and the paste-chord typing route.
 ///
@@ -551,6 +599,9 @@ pub struct Clipboard {
     /// Singleton guard; one monitor loop runs at a time.
     monitor_active: AtomicBool,
     monitor_task: Mutex<Option<JoinHandle<()>>>,
+    /// What carries the host compositor's selection under host capture, as far as probed, and
+    /// when an unsettled answer may be probed again.
+    host_clipboard: Mutex<(HostClipboard, Option<Instant>)>,
     /// Wakes the monitor loop when a separate app compositor is adopted so it arms its
     /// data-control watch without waiting out the current tick.
     app_compositor_notify: tokio::sync::Notify,
@@ -592,6 +643,7 @@ impl Clipboard {
             running: AtomicBool::new(false),
             monitor_active: AtomicBool::new(false),
             monitor_task: Mutex::new(None),
+            host_clipboard: Mutex::new((HostClipboard::Unknown, None)),
             app_compositor_notify: tokio::sync::Notify::new(),
             binary_lock: tokio::sync::Mutex::new(()),
             inject_lock: tokio::sync::Mutex::new(()),
@@ -618,6 +670,90 @@ impl Clipboard {
         self.session.has_separate_app_compositor()
     }
 
+    /// The display of the host's Xwayland where its selection bridge carries the clipboard:
+    /// under host capture of a compositor that offers no data-control (mutter), whose own
+    /// Xwayland mirrors its selection both ways. A host that offers data-control keeps that
+    /// path for good, since a host's bridge may carry a Wayland copy to X11 only while an X11
+    /// window is active (KWin's). The probes run on a blocking thread, a Wayland round trip and
+    /// a `/proc` scan, and both answers hold once given; until then they run again at most
+    /// every `X11_MONITOR_RETRY`, catching an Xwayland the host starts later.
+    async fn host_xwayland_bridge(&self) -> Option<String> {
+        if !self.is_wayland()
+            || !self.session.is_host_capture()
+            || !self.has_separate_app_compositor()
+        {
+            return None;
+        }
+        let known = {
+            let state = self.host_clipboard.lock();
+            match &state.0 {
+                HostClipboard::Xwayland(display) => return Some(display.clone()),
+                HostClipboard::DataControl => return None,
+                _ if state.1.is_some_and(|at| Instant::now() < at) => return None,
+                known => known.clone(),
+            }
+        };
+        let session = self.session.clone();
+        let compositor = self.compositor.clone();
+        let next = tokio::task::spawn_blocking(move || {
+            if known == HostClipboard::Unknown {
+                match compositor.map(|c| c.clipboard_data_control_app(&session.app_display())) {
+                    Some(Ok(true)) => return HostClipboard::DataControl,
+                    Some(Ok(false)) => {}
+                    _ => return HostClipboard::Unknown,
+                }
+            }
+            session
+                .host_xwayland_display()
+                .map_or(HostClipboard::NoDataControl, HostClipboard::Xwayland)
+        })
+        .await
+        .unwrap_or_default();
+        let mut state = self.host_clipboard.lock();
+        *state = (next, Some(Instant::now() + X11_MONITOR_RETRY));
+        match &state.0 {
+            HostClipboard::Xwayland(display) => Some(display.clone()),
+            _ => None,
+        }
+    }
+
+    /// The host's Xwayland display once [`Self::host_xwayland_bridge`] settled on it.
+    fn host_bridge_display(&self) -> Option<String> {
+        match &self.host_clipboard.lock().0 {
+            HostClipboard::Xwayland(display) => Some(display.clone()),
+            _ => None,
+        }
+    }
+
+    /// [`X11Monitor::read`] on a blocking thread.
+    async fn read_x11_monitor(
+        &self,
+        monitor: Arc<X11Monitor>,
+        use_binary: bool,
+    ) -> Result<Option<Payload>, String> {
+        tokio::task::spawn_blocking(move || monitor.read(use_binary))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    /// [`X11Monitor::offer`] on a blocking thread.
+    async fn offer_x11_monitor(
+        &self,
+        monitor: Arc<X11Monitor>,
+        entries: Vec<Entry>,
+    ) -> Result<bool, String> {
+        tokio::task::spawn_blocking(move || monitor.offer(entries))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    /// [`X11Monitor::clear`] on a blocking thread.
+    async fn clear_x11_monitor(&self, monitor: Arc<X11Monitor>) -> Result<bool, String> {
+        tokio::task::spawn_blocking(move || monitor.clear())
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
     /// The baseline, as the monitor and the request paths compare against it.
     fn baseline(&self) -> Option<Bytes> {
         self.state.lock().last_bytes.clone()
@@ -635,10 +771,12 @@ impl Clipboard {
     /// Wayland is fully native. A rootful Xwayland on the capture compositor bridges no
     /// selection of its own, so the X11 desktop's copies are read from it first (a selection
     /// still owned there is this server's own write, for which the compositor side is
-    /// authoritative); then the compositor sink's cache, which holds the capture compositor's
-    /// selection and is the wrong session under a separate app compositor, where the
-    /// data-control client reads whichever socket the apps use instead. X11 uses the XFixes
-    /// monitor with an `xclip` fallback.
+    /// authoritative); under host capture on a compositor without data-control (mutter), the
+    /// host's Xwayland bridge is the selection itself and is read even while this server owns
+    /// it. Then the compositor sink's cache, which holds the capture compositor's selection and
+    /// is the wrong session under a separate app compositor, where the data-control client
+    /// reads whichever socket the apps use instead. X11 uses the XFixes monitor with an `xclip`
+    /// fallback.
     ///
     /// Args:
     ///     use_binary: Prefer image targets (and file-manager uri-lists) before the text.
@@ -646,16 +784,23 @@ impl Clipboard {
     /// Returns the content, or None when nothing is readable.
     pub async fn read(&self, use_binary: bool) -> Option<Payload> {
         if self.is_wayland() {
+            if let Some(display) = self.host_xwayland_bridge().await {
+                if let Some(monitor) = self.ensure_x11_monitor().await {
+                    match self.read_x11_monitor(monitor, use_binary).await {
+                        Ok(payload) => return payload,
+                        Err(e) => {
+                            warn!(target: "input", "X11 clipboard read on the host Xwayland bridge failed: {e}");
+                        }
+                    }
+                }
+                return self.xclip.read(use_binary, Some(&display)).await;
+            }
             if let Some(monitor) = self.ensure_x11_monitor().await
                 && !monitor.owns_selection()
             {
-                let m = monitor.clone();
-                match tokio::task::spawn_blocking(move || m.read(use_binary)).await {
-                    Ok(Ok(Some(payload))) => return Some(payload),
-                    Ok(Ok(None)) => {}
-                    Ok(Err(e)) => {
-                        warn!(target: "input", "X11 clipboard read on the Wayland session failed: {e}")
-                    }
+                match self.read_x11_monitor(monitor, use_binary).await {
+                    Ok(Some(payload)) => return Some(payload),
+                    Ok(None) => {}
                     Err(e) => {
                         warn!(target: "input", "X11 clipboard read on the Wayland session failed: {e}")
                     }
@@ -674,11 +819,8 @@ impl Clipboard {
             return self.app_clipboard_read(use_binary).await;
         }
         if let Some(monitor) = self.ensure_x11_monitor().await {
-            match tokio::task::spawn_blocking(move || monitor.read(use_binary)).await {
-                Ok(Ok(payload)) => return payload,
-                Ok(Err(e)) => {
-                    warn!(target: "input", "native X11 clipboard read failed, using xclip: {e}")
-                }
+            match self.read_x11_monitor(monitor, use_binary).await {
+                Ok(payload) => return payload,
                 Err(e) => {
                     warn!(target: "input", "native X11 clipboard read failed, using xclip: {e}")
                 }
@@ -704,7 +846,7 @@ impl Clipboard {
             if let Some(hint) = SECRET_HINTS.iter().find(|h| has(h))
                 && comp
                     .clipboard_read_app(display, hint)?
-                    .is_some_and(|v| secret_hint(&v))
+                    .is_none_or(|v| secret_hint(&v))
             {
                 let Some(source) = APP_TEXT_MIMES.iter().find(|m| has(m)) else {
                     return Ok(Some(Payload::concealed("")));
@@ -994,6 +1136,18 @@ impl Clipboard {
             );
         }
         if self.is_wayland() {
+            if let Some(display) = self.host_xwayland_bridge().await {
+                if let Some(monitor) = self.ensure_x11_monitor().await {
+                    match self.offer_x11_monitor(monitor, entries).await {
+                        Ok(true) => return true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            warn!(target: "input", "X11 clipboard offer on the host Xwayland bridge failed: {e}");
+                        }
+                    }
+                }
+                return self.xclip.write(&payload, Some(&display)).await;
+            }
             if !self.has_separate_app_compositor() {
                 let mut ok = match self.compositor.as_ref() {
                     Some(comp) => match comp.set_clipboard(entries.clone()) {
@@ -1012,12 +1166,9 @@ impl Clipboard {
                     }
                 };
                 if let Some(monitor) = self.ensure_x11_monitor().await {
-                    match tokio::task::spawn_blocking(move || monitor.offer(entries)).await {
-                        Ok(Ok(true)) => ok = true,
-                        Ok(Ok(false)) => {}
-                        Ok(Err(e)) => {
-                            warn!(target: "input", "X11 clipboard offer on the Wayland session failed: {e}")
-                        }
+                    match self.offer_x11_monitor(monitor, entries).await {
+                        Ok(true) => ok = true,
+                        Ok(false) => {}
                         Err(e) => {
                             warn!(target: "input", "X11 clipboard offer on the Wayland session failed: {e}")
                         }
@@ -1053,13 +1204,9 @@ impl Clipboard {
             };
         }
         if let Some(monitor) = self.ensure_x11_monitor().await {
-            let offers = entries.clone();
-            match tokio::task::spawn_blocking(move || monitor.offer(offers)).await {
-                Ok(Ok(true)) => return true,
-                Ok(Ok(false)) => {}
-                Ok(Err(e)) => {
-                    warn!(target: "input", "native X11 clipboard offer failed, using xclip: {e}")
-                }
+            match self.offer_x11_monitor(monitor, entries.clone()).await {
+                Ok(true) => return true,
+                Ok(false) => {}
                 Err(e) => {
                     warn!(target: "input", "native X11 clipboard offer failed, using xclip: {e}")
                 }
@@ -1094,7 +1241,9 @@ impl Clipboard {
         if let Some(m) = self.x11.monitor.lock().clone() {
             return Some(m);
         }
-        let display = if self.is_wayland() {
+        let display = if let Some(display) = self.host_bridge_display() {
+            Some(display)
+        } else if self.is_wayland() {
             let session = self.session.clone();
             let probed = tokio::task::spawn_blocking(move || session.x11_session_display());
             Some(probed.await.ok().flatten()?)
@@ -1111,6 +1260,9 @@ impl Clipboard {
                 *self.x11.monitor.lock() = Some(monitor.clone());
                 self.x11.unavail_logged.store(false, Ordering::Relaxed);
                 let where_ = match (&display, self.is_wayland()) {
+                    (Some(d), true) if self.host_bridge_display().is_some() => {
+                        format!(" on {d} (host Xwayland clipboard bridge)")
+                    }
                     (Some(d), true) => {
                         format!(" on {d} (unbridged X server of the Wayland session)")
                     }

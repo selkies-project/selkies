@@ -417,13 +417,20 @@ impl SessionControl {
 }
 
 /// The lock that is held while anything the autostart started runs: in the session's runtime
-/// directory, else one per user under the temporary directory.
-fn autostart_lock_path(env: &SessionEnv) -> PathBuf {
-    match env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("selkies-autostart.lock"),
-        // SAFETY: getuid has no preconditions and cannot fail.
-        None => std::env::temp_dir().join(format!("selkies-autostart-{}.lock", unsafe { libc::getuid() })),
-    }
+/// directory, else in this user's own fallback directory.
+///
+/// # Errors
+/// The fallback directory cannot be made, or is refused ([`selkies_draw::style::private_dir`]).
+fn autostart_lock_path(env: &SessionEnv) -> std::io::Result<PathBuf> {
+    let dir = match env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let dir = selkies_draw::style::fallback_runtime_dir();
+            selkies_draw::style::private_dir(&dir)?;
+            dir
+        }
+    };
+    Ok(dir.join("selkies-autostart.lock"))
 }
 
 /// Open the autostart lock, creating it, for one holder.
@@ -527,7 +534,13 @@ pub fn start_autostart(env: Arc<Mutex<SessionEnv>>, backend: Backend, control: A
     let result = std::thread::Builder::new()
         .name("selkies-wm-autostart".to_string())
         .spawn(move || {
-            let lock_path = autostart_lock_path(&env.lock().unwrap_or_else(|p| p.into_inner()));
+            let lock_path = match autostart_lock_path(&env.lock().unwrap_or_else(|p| p.into_inner())) {
+                Ok(path) => path,
+                Err(e) => {
+                    log::error!(target: "wm", "no autostart lock: {e}");
+                    return;
+                }
+            };
             let mut first = true;
             let mut failures = 0;
             loop {

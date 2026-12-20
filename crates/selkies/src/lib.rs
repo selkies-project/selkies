@@ -30,6 +30,7 @@ pub mod gamepad;
 pub mod http;
 pub mod input;
 pub mod log;
+pub mod media;
 #[cfg(target_os = "linux")]
 pub mod pelorus;
 #[cfg(not(target_os = "linux"))]

@@ -978,6 +978,29 @@ mod tests {
         assert_eq!(report.info().encoder_reason, settled);
     }
 
+    /// A session whose encode node index is past every render node finds no engine there and
+    /// comes up in software.
+    #[test]
+    fn an_encode_node_past_every_render_node_comes_up_in_software() {
+        let mut settings = CaptureSettings {
+            width: 256,
+            height: 128,
+            codec: Codec::Vp8,
+            encode_node_index: i32::MAX,
+            ..Default::default()
+        };
+        let encoder = select_frame_encoder(
+            &mut settings,
+            FrameSource::Host { rgba: false },
+            None,
+            "test",
+        );
+        assert!(
+            encoder.is_some_and(|enc| !enc.is_hardware()),
+            "VP8 comes up in software"
+        );
+    }
+
     /// The software encoders that take a 4:4:4 session: x264 and x265, and libvpx for VP9 alone;
     /// AV1 and VP8 encode 4:2:0 whatever is asked.
     #[test]

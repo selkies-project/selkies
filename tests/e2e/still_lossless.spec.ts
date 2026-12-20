@@ -9,11 +9,11 @@
 // The server paints a pattern no 4:2:0 picture can carry, one-pixel stripes
 // and lines of saturated colors, as X11 windows on the test display or as
 // blocks of the Wayland observer's surface, and the page's screenshot is held
-// to those colors pixel for pixel: within a second of the pattern going still
-// (`video_lossless_still`), on the page reloaded, again after part of it
-// changed, where the changed part shows the new picture as soon as the video
-// does rather than the tiles laid over the old one, and on a second page
-// joining. With the setting off the same screenshot never matches, which is
+// to those colors pixel for pixel, with `video_lossless_still` on: within a
+// second of the pattern going still, on the page reloaded, again after part
+// of it changed, where the changed part shows the new picture as soon as the
+// video does rather than the tiles laid over the old one, and on a second
+// page joining. With the setting off the same screenshot never matches, which is
 // what shows the check reads the overlay and not a video that happens to be
 // exact. WebKit's WebRTC cells hold it to the 4:2:0 picture with no tiles,
 // which its Linux ports do not ask for there. A Wayland session encodes in
@@ -23,7 +23,9 @@
 // refresh. A -dpr2 suffix shows the stream on a page of two device pixels to
 // the CSS pixel, one stream pixel to each, on X11, whose screen a page's scale
 // leaves unscaled. The tiles' canvas is held to the box of the element showing
-// the video as well.
+// the video as well. A -toggled suffix leaves the server on its default (off)
+// and turns the setting on from the page, as the dashboard's switch does: the
+// display's capture restarts with the tiles.
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -165,7 +167,7 @@ async function colorAt(page: Page, place: Placement, dpr: number, x: number, y: 
     return rgbAt(shot, 0, 0);
 }
 
-async function drive(res: Checks, host: Host, url: string, tag: string, engine: Engine, mode: string, wayland: boolean, on: boolean, dpr: number): Promise<void> {
+async function drive(res: Checks, host: Host, url: string, tag: string, engine: Engine, mode: string, wayland: boolean, on: boolean, dpr: number, toggle: boolean): Promise<void> {
     const background = wayland ? WL_FILL : 0;
     // Firefox answers an H.264 m-line only from the profile carrying the OpenH264 plugin.
     const persistent = engine === 'firefox' && mode === 'webrtc';
@@ -190,6 +192,13 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         let place = await fitted(page, dpr);
         res.check(`[${tag}] the stream shows one pixel to each device pixel`, oneToOne(place, dpr), place);
         if (!oneToOne(place, dpr)) return;
+        if (toggle) {
+            const from = await host.mark();
+            await within(page.evaluate("window.postMessage({type: 'settings', settings: {video_lossless_still: true}}, window.location.origin)"));
+            const restart = mode === 'webrtc' ? 'video_lossless_still -> true; restarting screen capture' : 'Restarting its capture stream';
+            res.check(`[${tag}] the page's switch restarts the display's capture`, await host.saw(restart, 10, from), restart);
+            await sleep(2000);
+        }
 
         const first = pattern(false);
         held.push(await paint(host, wayland, first));
@@ -271,7 +280,8 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
 const SELECTORS = ['x11-ws-chromium', 'x11-ws-firefox', 'x11-ws-webkit', 'x11-wr-chromium', 'x11-wr-firefox', 'x11-wr-webkit',
     'wl-ws-chromium', 'wl-ws-firefox', 'wl-ws-webkit', 'wl-wr-chromium', 'wl-wr-firefox', 'wl-wr-webkit',
     'x11-ws-chromium-cpu', 'x11-wr-chromium-cpu', 'x11-ws-chromium-dpr2', 'x11-wr-firefox-dpr2', 'x11-ws-firefox-dpr2',
-    'x11-ws-webkit-dpr2', 'x11-wr-chromium-dpr2', 'x11-ws-chromium-off', 'wl-wr-chromium-off'];
+    'x11-ws-webkit-dpr2', 'x11-wr-chromium-dpr2', 'x11-ws-chromium-off', 'wl-wr-chromium-off',
+    'x11-ws-chromium-toggled', 'x11-wr-chromium-toggled'];
 
 for (const selector of SELECTORS) {
     test(selector, async () => {
@@ -282,13 +292,14 @@ for (const selector of SELECTORS) {
         const res = new Checks(`still-lossless-${selector}`);
         const env: Record<string, string> = { SELKIES_ENCODER: 'h264enc' };
         if (wayland || suffix === 'cpu') env.SELKIES_USE_CPU = 'true';
-        if (off) env.SELKIES_VIDEO_LOSSLESS_STILL = 'false';
+        const toggled = suffix === 'toggled';
+        if (!toggled) env.SELKIES_VIDEO_LOSSLESS_STILL = off ? 'false' : 'true';
         const host = new Host(suiteOf(import.meta.filename));
         try {
             const { url } = await host.start({ label: selector, mode, wayland, env });
             try {
                 const name: Engine = engine === 'firefox' ? 'firefox' : engine === 'webkit' ? 'webkit' : 'chromium';
-                await drive(res, host, url, selector, name, mode, wayland, !off, suffix === 'dpr2' ? 2 : 1);
+                await drive(res, host, url, selector, name, mode, wayland, !off, suffix === 'dpr2' ? 2 : 1, toggled);
             } finally {
                 await host.stop();
             }

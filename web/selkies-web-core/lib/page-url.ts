@@ -115,6 +115,7 @@ export function fragmentWithSessionToken(keyword: string): string {
  */
 export function sessionPageURL(keyword: string): string {
   const here = new URL(window.location.href);
+  for (const key of ['display', 'view', 'access']) here.searchParams.delete(key);
   return `${here.origin}${here.pathname}${here.search}${fragmentWithSessionToken(keyword)}`;
 }
 
@@ -128,6 +129,7 @@ export function shareablePageURL(): string {
   try {
     const url = new URL(window.location.href);
     url.searchParams.delete('token');
+    for (const key of ['display', 'view', 'access']) url.searchParams.delete(key);
     url.hash = '';
     return url.href;
   } catch (_) {
@@ -143,6 +145,7 @@ export function shareablePageURL(): string {
  */
 export function cleanSessionPageURL(): string {
   const here = new URL(window.location.href);
+  for (const key of ['display', 'view', 'access']) here.searchParams.delete(key);
   const { token } = readUrlFragment();
   here.hash = token ? `token=${encodeURIComponent(token)}` : '';
   return here.href;

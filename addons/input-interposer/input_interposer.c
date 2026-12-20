@@ -12,8 +12,9 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
     input forwarded from the browser reaches unmodified applications without a
     kernel device. Four js nodes and four evdev nodes (event1000..event1003,
     numbered clear of real devices) map to "selkies_<sysname>.sock" in the
-    socket directory (SELKIES_JS_SOCKET_PATH, default /tmp), which must match
-    the backend's js_socket_path.
+    socket directory (SELKIES_JS_SOCKET_PATH, else XDG_RUNTIME_DIR, else this
+    user's own /tmp/selkies-<euid>), which must match the backend's
+    js_socket_path.
 
     Every open() of a device gets its own socket connection, so each handle is
     a distinct fd as POSIX requires, O_NONBLOCK applies per handle, and every
@@ -118,24 +119,25 @@ typedef int ioctl_request_t;
 #define SOCKET_CONFIG_READ_TIMEOUT_MS 5000
 
 #define JS0_DEVICE_PATH "/dev/input/js0"
-#define JS0_SOCKET_PATH "/tmp/selkies_js0.sock"
+#define JS0_SOCKET_NAME "selkies_js0.sock"
 #define JS1_DEVICE_PATH "/dev/input/js1"
-#define JS1_SOCKET_PATH "/tmp/selkies_js1.sock"
+#define JS1_SOCKET_NAME "selkies_js1.sock"
 #define JS2_DEVICE_PATH "/dev/input/js2"
-#define JS2_SOCKET_PATH "/tmp/selkies_js2.sock"
+#define JS2_SOCKET_NAME "selkies_js2.sock"
 #define JS3_DEVICE_PATH "/dev/input/js3"
-#define JS3_SOCKET_PATH "/tmp/selkies_js3.sock"
+#define JS3_SOCKET_NAME "selkies_js3.sock"
 #define NUM_JS_INTERPOSERS 4
 
 #define EV0_DEVICE_PATH "/dev/input/event1000"
-#define EV0_SOCKET_PATH "/tmp/selkies_event1000.sock"
+#define EV0_SOCKET_NAME "selkies_event1000.sock"
 #define EV1_DEVICE_PATH "/dev/input/event1001"
-#define EV1_SOCKET_PATH "/tmp/selkies_event1001.sock"
+#define EV1_SOCKET_NAME "selkies_event1001.sock"
 #define EV2_DEVICE_PATH "/dev/input/event1002"
-#define EV2_SOCKET_PATH "/tmp/selkies_event1002.sock"
+#define EV2_SOCKET_NAME "selkies_event1002.sock"
 #define EV3_DEVICE_PATH "/dev/input/event1003"
-#define EV3_SOCKET_PATH "/tmp/selkies_event1003.sock"
+#define EV3_SOCKET_NAME "selkies_event1003.sock"
 #define NUM_EV_INTERPOSERS 4
+#define SOCKET_DIR_FALLBACK "/tmp/selkies-%u"
 
 #define NUM_INTERPOSERS() (NUM_JS_INTERPOSERS + NUM_EV_INTERPOSERS)
 
@@ -408,14 +410,14 @@ typedef struct {
 #define ABS_HAT_MAX_DEFAULT 1
 
 static js_interposer_t interposers[NUM_INTERPOSERS()] = {
-    { .type = DEV_TYPE_JS, .open_dev_name = JS0_DEVICE_PATH, .socket_path = JS0_SOCKET_PATH },
-    { .type = DEV_TYPE_JS, .open_dev_name = JS1_DEVICE_PATH, .socket_path = JS1_SOCKET_PATH },
-    { .type = DEV_TYPE_JS, .open_dev_name = JS2_DEVICE_PATH, .socket_path = JS2_SOCKET_PATH },
-    { .type = DEV_TYPE_JS, .open_dev_name = JS3_DEVICE_PATH, .socket_path = JS3_SOCKET_PATH },
-    { .type = DEV_TYPE_EV, .open_dev_name = EV0_DEVICE_PATH, .socket_path = EV0_SOCKET_PATH },
-    { .type = DEV_TYPE_EV, .open_dev_name = EV1_DEVICE_PATH, .socket_path = EV1_SOCKET_PATH },
-    { .type = DEV_TYPE_EV, .open_dev_name = EV2_DEVICE_PATH, .socket_path = EV2_SOCKET_PATH },
-    { .type = DEV_TYPE_EV, .open_dev_name = EV3_DEVICE_PATH, .socket_path = EV3_SOCKET_PATH },
+    { .type = DEV_TYPE_JS, .open_dev_name = JS0_DEVICE_PATH, .socket_path = JS0_SOCKET_NAME },
+    { .type = DEV_TYPE_JS, .open_dev_name = JS1_DEVICE_PATH, .socket_path = JS1_SOCKET_NAME },
+    { .type = DEV_TYPE_JS, .open_dev_name = JS2_DEVICE_PATH, .socket_path = JS2_SOCKET_NAME },
+    { .type = DEV_TYPE_JS, .open_dev_name = JS3_DEVICE_PATH, .socket_path = JS3_SOCKET_NAME },
+    { .type = DEV_TYPE_EV, .open_dev_name = EV0_DEVICE_PATH, .socket_path = EV0_SOCKET_NAME },
+    { .type = DEV_TYPE_EV, .open_dev_name = EV1_DEVICE_PATH, .socket_path = EV1_SOCKET_NAME },
+    { .type = DEV_TYPE_EV, .open_dev_name = EV2_DEVICE_PATH, .socket_path = EV2_SOCKET_NAME },
+    { .type = DEV_TYPE_EV, .open_dev_name = EV3_DEVICE_PATH, .socket_path = EV3_SOCKET_NAME },
 };
 
 /**
@@ -647,7 +649,7 @@ static ssize_t sji_ev_write(int fd, const void *buf, size_t count) {
 /* Defined with the inotify shadow watches below, and made recursive with the other. */
 static pthread_mutex_t inotify_mutex;
 
-/* Constructor: logging, recursive table locks, socket directory override, real libc
+/* Constructor: logging, recursive table locks, socket directory, real libc
  * entry points. The locks are made recursive here rather than declared so, because only
  * glibc has a static initializer for it; nothing can be open before this runs, so every
  * hook is on its lock-free path until it does. The constructors of the application's own
@@ -663,23 +665,21 @@ __attribute__((constructor)) void init_interposer() {
         pthread_mutexattr_destroy(&recursive);
     }
 
-    /* SELKIES_JS_SOCKET_PATH relocates the sockets (basename kept) to match the backend;
-     * unset, they are in XDG_RUNTIME_DIR where the backend binds them by default, and in
-     * /tmp only where that is unset too. */
+    /* The sockets are in SELKIES_JS_SOCKET_PATH, else XDG_RUNTIME_DIR, else this user's own
+     * directory under /tmp, where the backend binds them. */
     const char *sock_dir = getenv("SELKIES_JS_SOCKET_PATH");
     if (!sock_dir || !sock_dir[0])
         sock_dir = getenv("XDG_RUNTIME_DIR");
-    if (sock_dir && sock_dir[0]) {
-        for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
-            const char *slash = strrchr(interposers[i].socket_path, '/');
-            const char *base = slash ? slash + 1 : interposers[i].socket_path;
-            char newpath[sizeof(interposers[i].socket_path)];
-            int n = snprintf(newpath, sizeof(newpath), "%s/%s", sock_dir, base);
-            if (n > 0 && (size_t)n < sizeof(newpath)) {
-                strncpy(interposers[i].socket_path, newpath, sizeof(interposers[i].socket_path) - 1);
-                interposers[i].socket_path[sizeof(interposers[i].socket_path) - 1] = '\0';
-            }
-        }
+    char fallback[32];
+    if (!sock_dir || !sock_dir[0]) {
+        snprintf(fallback, sizeof(fallback), SOCKET_DIR_FALLBACK, (unsigned)geteuid());
+        sock_dir = fallback;
+    }
+    for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
+        char newpath[sizeof(interposers[i].socket_path)];
+        int n = snprintf(newpath, sizeof(newpath), "%s/%s", sock_dir, interposers[i].socket_path);
+        if (n > 0 && (size_t)n < sizeof(newpath))
+            memcpy(interposers[i].socket_path, newpath, (size_t)n + 1);
     }
 
     if (load_real_func(&real_open, "open") < 0) sji_log_error("CRITICAL: Failed to load real 'open'.");
@@ -712,7 +712,8 @@ __attribute__((constructor)) void init_interposer() {
 #endif
     load_real_func(&real_inotify_add_watch, "inotify_add_watch");
     load_real_func(&real_inotify_rm_watch, "inotify_rm_watch");
-    sji_log_info("Selkies Input Interposer initialized. Logging is %s.", g_sji_log_enabled ? "ENABLED" : "DISABLED");
+    sji_log_info("Selkies Input Interposer initialized, sockets in %s. Logging is %s.", sock_dir,
+                 g_sji_log_enabled ? "ENABLED" : "DISABLED");
 }
 
 static int make_socket_nonblocking(int sockfd) {
@@ -825,6 +826,20 @@ static void udyn_sock_dir(char *out, size_t n) {
         return;
     }
     snprintf(out, n, "%.*s", slash == path ? 1 : (int)(slash - path), path);
+}
+
+/* Whether the socket directory can be bound in or watched: the /tmp fallback
+ * is made mode 0700 where missing, as the backend makes it, and refused unless
+ * it is a directory of this user's alone; a directory the environment names is
+ * taken as it is. */
+static int sock_dir_ready(const char *dir) {
+    char fallback[32];
+    snprintf(fallback, sizeof(fallback), SOCKET_DIR_FALLBACK, (unsigned)geteuid());
+    if (strcmp(dir, fallback) != 0) return 1;
+    struct stat st;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return 0;
+    return lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+           (st.st_mode & 0777) == 0700;
 }
 
 static void udyn_sock_path(int num, char *out, size_t n) {
@@ -1972,6 +1987,13 @@ static int udyn_write_desc(int num, const udyn_desc_t *d) {
  * descriptor, and start the accept thread. Holds udyn_mutex. */
 static int udyn_create_device_locked(udyn_creator_t *c) {
     if (c->created) return 0;
+    char dir[sizeof(interposers[0].socket_path)];
+    udyn_sock_dir(dir, sizeof(dir));
+    if (!sock_dir_ready(dir)) {
+        sji_log_error("Refusing socket directory %s: not a directory of this user's alone.", dir);
+        errno = EACCES;
+        return -1;
+    }
     int listen_fd = -1, chosen = -1;
     for (int i = 0; i < UDYN_MAX; i++) {
         int num = UDYN_EVENT_BASE + i;
@@ -2743,12 +2765,15 @@ int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
     char dir[sizeof(interposers[0].socket_path)];
     udyn_sock_dir(dir, sizeof(dir));
     if (is_dev_input_dir(dir)) return wd;
-    int saved = errno;
-    int sock_wd = real_inotify_add_watch(fd, dir, wanted | IN_ONLYDIR);
+    int saved = errno, err = EACCES, sock_wd = -1;
+    if (sock_dir_ready(dir)) {
+        sock_wd = real_inotify_add_watch(fd, dir, wanted | IN_ONLYDIR);
+        err = errno;
+    }
     errno = saved;
     if (sock_wd < 0) {
         sji_log_error("inotify watch on %s failed: %s; no hotplug for the /dev/input watch on fd %d.",
-                      dir, strerror(errno), fd);
+                      dir, strerror(err), fd);
         return wd;
     }
     pthread_mutex_lock(&inotify_mutex);

@@ -56,7 +56,8 @@ row and the third below), and on a host with three or more outputs every output 
 stream at once, including two or more secondary displays in the grid. **Manage
 displays** opens a dialog listing the detected outputs with in-place switch,
 open-in-new-window (clean URL), view-only share links (`?view=1`, with `display=N`
-for a secondary), and access links (`?access=1`, with `display=N` for a secondary,
+for a secondary, opening a view-only dashboard with display switching and no display manager),
+and access links (`?access=1`, with `display=N` for a secondary,
 opening the controller dashboard on that display under the recipient's own credentials);
 a share link carries a session token only when it does not expand access (an access link from a
 controller page, or a view-only link from a viewer page); each display in the selector dropdown

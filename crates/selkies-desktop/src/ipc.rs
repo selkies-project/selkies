@@ -106,8 +106,12 @@ fn parse_bar_edges(text: &str) -> Vec<((i32, i32), bool)> {
 
 /// The socket path: under the runtime directory, named after the display so
 /// one desktop per session is reachable.
-pub fn socket_path() -> PathBuf {
-    selkies_draw::style::desktop_socket_path(|name| std::env::var(name).ok())
+///
+/// # Errors
+/// Without a runtime directory, this user's fallback directory cannot be made or is refused
+/// ([`selkies_draw::style::desktop_socket`]).
+pub fn socket_path() -> std::io::Result<PathBuf> {
+    selkies_draw::style::desktop_socket(|name| std::env::var(name).ok())
 }
 
 /// The listening side, owned by the running desktop.
@@ -120,10 +124,10 @@ impl Server {
     /// Binds the control socket, replacing a stale one left by an earlier run.
     ///
     /// # Returns
-    /// The server, or `None` when the socket cannot be created or its path is not absolute and
-    /// free of `..`.
+    /// The server, or `None` when the socket cannot be created, its directory is refused, or
+    /// its path is not absolute and free of `..`.
     pub fn bind() -> Option<Server> {
-        let path = socket_path();
+        let path = socket_path().ok()?;
         if !(path.is_absolute() && !path.components().any(|c| c == Component::ParentDir)) {
             return None;
         }
@@ -204,7 +208,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
 /// # Errors
 /// No desktop is listening, or the write failed.
 pub fn send(command: Command) -> Result<(), String> {
-    let path = socket_path();
+    let path = socket_path().map_err(|e| format!("no control socket: {e}"))?;
     let mut stream =
         UnixStream::connect(&path).map_err(|e| format!("no running desktop at {}: {e}", path.display()))?;
     stream
@@ -274,6 +278,6 @@ mod tests {
         let commands: Vec<Command> = server.drain().into_iter().map(|(c, _)| c).collect();
         assert_eq!(commands, vec![Command::ShowDesktop]);
         drop(server);
-        assert!(!socket_path().exists());
+        assert!(!socket_path().unwrap().exists());
     }
 }

@@ -43,7 +43,7 @@ export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName };
 const PER_DISPLAY_SETTINGS = [
   'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
   'video_streaming_mode', 'jpeg_quality', 'paint_over_jpeg_quality', 'use_cpu', 'cpu_encode_threading',
-  'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality',
+  'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
   'manual_resolution', 'manual_width', 'manual_height',
   'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
   'video_bitrate', 'force_aligned_resolution', 'scaling_dpi',
@@ -55,8 +55,8 @@ const queryDisplay = typeof window !== 'undefined' ? queryDisplayId() : null;
 const storedDisplay = urlHash === '' ? selectedDisplayId() : null;
 /** Which display this page streams; the core's `displayChanged` message updates it in place. */
 export let displayId: string =
-  queryDisplay ?? (hashDisplay ? `display${hashDisplay[1]}`
-    : storedDisplay && isDisplayId(storedDisplay) ? storedDisplay : 'primary');
+  hashDisplay ? `display${hashDisplay[1]}`
+    : queryDisplay ?? (storedDisplay && isDisplayId(storedDisplay) ? storedDisplay : 'primary');
 export let isSecondaryDisplay = displayId !== 'primary';
 
 /** Updates the display-scoped storage keys and visibility flags after an in-place switch. */
@@ -74,6 +74,9 @@ export function setPageDisplayId(next: string): void {
 export const isViewerUrlMode =
   urlHash.toLowerCase().startsWith('#shared') || /^#player[234]$/.test(urlHash.toLowerCase())
   || (typeof window !== 'undefined' && queryViewOnly());
+
+/** Whether the page is a `?view=1` share link, which keeps a display-only dashboard. */
+export const isViewOnlyShare = typeof window !== 'undefined' && queryViewOnly();
 
 const storageAppName = getStorageAppName();
 
@@ -248,6 +251,7 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.videoPaintoverCRF = isSettingRenderable(s.video_paintover_crf);
   r.videoPaintoverBurstFrames = isSettingRenderable(s.video_paintover_burst_frames);
   r.usePaintOverQuality = isSettingRenderable(s.use_paint_over_quality);
+  r.videoLosslessStill = isSettingRenderable(s.video_lossless_still);
   r.videoStreamingMode = isSettingRenderable(s.video_streaming_mode);
   r.videoFullColor = isSettingRenderable(s.video_fullcolor);
   r.video10Bit = isSettingRenderable(s.video_10bit);
@@ -269,6 +273,9 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.keyboardKeysOnly = isSettingRenderable(s.keyboard_keys_only);
   // Offered only where Option acts as level-3 shift instead of Alt.
   r.macOptionAsAlt = isSettingRenderable(s.mac_option_as_alt) && isMacDesktop();
+  r.media = shown('media_player');
+  r.mediaArtwork = r.media && isSettingRenderable(s.media_artwork);
+  r.mediaKeys = r.media && isSettingRenderable(s.media_keys) && 'mediaSession' in navigator;
   r.videoBitrate = isSettingRenderable(s.video_bitrate);
   r.audioBitrate = isSettingRenderable(s.audio_bitrate);
   // The HiDPI toggle drives use_css_scaling, inverted.

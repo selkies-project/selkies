@@ -77,6 +77,8 @@ FORWARD(pa_operation *, pa_context_get_server_info,
         (pa_context *c, pa_server_info_cb_t cb, void *userdata), (c, cb, userdata), NULL)
 FORWARD(pa_operation *, pa_context_get_sink_info_list,
         (pa_context *c, pa_sink_info_cb_t cb, void *userdata), (c, cb, userdata), NULL)
+FORWARD(pa_operation *, pa_context_get_sink_input_info_list,
+        (pa_context *c, pa_sink_input_info_cb_t cb, void *userdata), (c, cb, userdata), NULL)
 FORWARD(pa_operation *, pa_context_get_source_info_by_name,
         (pa_context *c, const char *name, pa_source_info_cb_t cb, void *userdata),
         (c, name, cb, userdata), NULL)

@@ -366,7 +366,7 @@ impl VirtualInputDevice {
             &self.uniq,
             &self.caps,
         );
-        if let Err(e) = tokio::fs::create_dir_all(&self.sock_dir).await {
+        if let Err(e) = pixelflux::runtime_dir::prepare(&self.sock_dir) {
             warn!(target: "gamepad", "{}: cannot create {}: {e}", self.name, self.sock_dir.display());
             return false;
         }

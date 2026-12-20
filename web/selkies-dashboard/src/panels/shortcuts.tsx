@@ -9,11 +9,13 @@ import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { SwitchRow } from "@/panels/controls";
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey } from "@/utils";
 import { t } from "@/i18n";
+import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 
 /**
  * The keyboard shortcuts: the core-owned chords as dense rows of keys and the
  * switch that hands them to the session instead; and the citation link the
- * layouts put at their foot.
+ * layouts put at their foot, with the line crediting Selkies above it where
+ * the dashboard or the installed app goes by another name.
  * @module
  */
 
@@ -32,6 +34,25 @@ export function CiteLink({ className }: { className?: string }) {
 			target="_blank" rel="noopener noreferrer" href="https://docs.selkies.io/citation/">
 			{t('sections.shortcuts.citeNotice')}{" ↗"}
 		</a>
+	);
+}
+
+/**
+ * "Powered by Selkies", the name linking to the project, where `ui_title` or
+ * `ui_app_name` names the deployment other than "Selkies"; nothing otherwise.
+ */
+export function PoweredBy() {
+	const d = useDashboard();
+	const renamed = [d.uiTitle, d.serverSettings?.ui_app_name?.value].some((name) => {
+		const text = String(name ?? "").trim();
+		return text !== "" && text !== "Selkies";
+	});
+	if (!renamed) return null;
+	const [before, after = ""] = t('poweredBy').split("{name}");
+	return (
+		<div className="powered-by text-xs text-muted-foreground">
+			{before}<a className="font-semibold text-(--primary-text) underline underline-offset-2" target="_blank" rel="noopener noreferrer" href={PROJECT_URL}>Selkies</a>{after}
+		</div>
 	);
 }
 

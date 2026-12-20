@@ -29,7 +29,7 @@
 //! and watched off the loop (`WsService::tell`), so a page that stops reading holds up no
 //! other page's loop and is still dropped at its own stall bound.
 //!
-//! Dispatch order: `_gz,1`, `_pad,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
+//! Dispatch order: `_gz,1`, `_pad,1`, `_frag,1`, `_still,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
 //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;
 //! `LOST_FRAME `; `REQUEST_KEYFRAME`; `START_AUDIO`; `STOP_AUDIO`;
 //! `SET_NATIVE_CURSOR_RENDERING,`; then the gamepad slot gate, the secure-input gate, the
@@ -548,15 +548,6 @@ impl Connection {
         if !handshake_says(&self.client, settings_message.to_string()).await {
             return self.handshake_failed();
         }
-        if !perms.is_viewer() {
-            for (kind, payload) in service.deps.supervisor.pending_announcements() {
-                let message = super::server::announcement(&kind, payload);
-                self.client
-                    .send_live(Frame::text(message), "Control message")
-                    .await
-                    .ok();
-            }
-        }
         service.deps.webcam.demand_sync(service.clone()).await;
 
         // The bounded connect keeps a missing sound server from stalling the handshake before
@@ -664,6 +655,11 @@ impl Connection {
         if message == "_pad,1" {
             // The page drops `0x07` padding unread: its stream may be padded.
             self.client.set_pad();
+            return Flow::Continue(());
+        }
+        if message == "_frag,1" {
+            // The page joins `0x09` pieces back into the message they cut.
+            self.client.set_frag();
             return Flow::Continue(());
         }
         if message == "_still,1" {
@@ -919,6 +915,13 @@ impl Connection {
             // Its tab hidden may hand the display to a page beside it; an older page ignores it.
             self.visibility_asked = true;
             self.client.reply(Frame::text("PAGE_VISIBILITY"));
+            // Its display was not known until now, and what waits is the primary's alone, as what
+            // is announced from here on is (`WsService::announce`).
+            self.client.set_renders_primary();
+            for (kind, payload) in service.deps.supervisor.pending_announcements() {
+                let message = super::server::announcement(&kind, payload);
+                self.client.reply(Frame::text(message));
+            }
         }
         if display_id == PRIMARY_DISPLAY && service.joins_beside_owner(id, self.tab_id.as_deref()) {
             self.join_beside_owner(&parsed).await;

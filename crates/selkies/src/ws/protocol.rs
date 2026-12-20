@@ -14,7 +14,11 @@
 //! webcam frame for the virtual camera, `0x05` gzip-wrapped control text, `0x07` padding
 //! toward a page that sent `_pad,1`, which drops it unread (`PathProbe`), and `0x08` the still
 //! screen's exact pixels toward a page that sent `_still,1` (`still_message`, which the WebRTC
-//! input channel carries too). A client that sends `_gz,1` can inflate gzip: control text at
+//! input channel carries too), and `0x09` a piece of a larger message toward a page that sent
+//! `_frag,1`: `[0x09, flags]` and the next bytes of that message, `PIECE_FIRST` on the first
+//! piece and `PIECE_LAST` on the one that completes it, which the page joins back into the
+//! message before reading it (`client::run_writer` cuts a video frame that would hold a narrow
+//! path past `PIECE_S`, so the audio goes between its pieces). A client that sends `_gz,1` can inflate gzip: control text at
 //! or above `WS_GZIP_MIN_BYTES` then goes out as `0x05` frames, small latency-critical messages
 //! stay raw, and the server echoes the verb so the client gzips its own large sends, which the
 //! handler inflates back into text before dispatch, bounded by the per-message ceiling.
@@ -39,6 +43,17 @@ pub const OPCODE_GZIP: u8 = 0x05;
 pub const OPCODE_WEBCAM: u8 = 0x06;
 pub const OPCODE_PADDING: u8 = 0x07;
 pub const OPCODE_STILL: u8 = 0x08;
+pub const OPCODE_PIECE: u8 = 0x09;
+/// A `0x09` piece's flags: the first of its message, and the one that completes it.
+pub const PIECE_FIRST: u8 = 0x02;
+pub const PIECE_LAST: u8 = 0x01;
+/// And whether its frame starves the page's audio, a paced path taking longer than
+/// `PIECE_STARVES_S` to carry it: the player holds more while pieces so marked arrive.
+pub const PIECE_STARVES: u8 = 0x04;
+/// And whether a paced path takes longer than `PIECE_NARROWED_S` to carry its frame (set
+/// with `PIECE_STARVES` too): once pieces so marked stop, the player goes back to the depth
+/// it held before the path narrowed.
+pub const PIECE_NARROWED: u8 = 0x08;
 
 /// Bytes of a `0x06` webcam frame ahead of its payload: opcode, codec, flags.
 pub const WEBCAM_HEADER_LEN: usize = 3;
@@ -58,17 +73,19 @@ pub const WS_BULK_BACKLOG_POLL_S: f64 = 0.002;
 pub const BULK_DRAIN_TIMEOUT_S: f64 = 15.0;
 
 /// A still screen's update as both transports carry it (`pixelflux::still`): `0x08`, the kind
-/// (0 a tile, 1 a clear, 2 a reset), the `u32` frame it is stamped with, the frame's `u16` width
-/// and height, then a tile's `u16` x, y, width, and height and its PNG, or a clear's rectangles
-/// as as many such quadruples; big-endian, as the video header is.
+/// (0 a tile that ends its refresh, 3 one that more of its refresh follow, 1 a clear, 2 a reset),
+/// the `u32` frame it is stamped with, the frame's `u16` width and height, then a tile's `u16`
+/// x, y, width, and height and its PNG, or a clear's rectangles as as many such quadruples;
+/// big-endian, as the video header is.
 pub fn still_message(update: &StillUpdate) -> Bytes {
     let (kind, stamp, width, height) = match update {
         StillUpdate::Tile {
             stamp,
             width,
             height,
+            more,
             ..
-        } => (0u8, stamp, width, height),
+        } => (if *more { 3u8 } else { 0 }, stamp, width, height),
         StillUpdate::Clear {
             stamp,
             width,
@@ -177,6 +194,7 @@ pub struct ClientSettings {
     pub video_paintover_crf: Option<i64>,
     pub video_paintover_burst_frames: Option<i64>,
     pub use_paint_over_quality: Option<bool>,
+    pub video_lossless_still: Option<bool>,
     pub scaling_dpi: Option<i64>,
     pub enable_binary_clipboard: Option<bool>,
     /// `primary` where the payload names none.
@@ -300,6 +318,7 @@ impl ClientSettings {
             video_paintover_crf: get_int("video_paintover_crf")?,
             video_paintover_burst_frames: get_int("video_paintover_burst_frames")?,
             use_paint_over_quality: get_bool("use_paint_over_quality"),
+            video_lossless_still: get_bool("video_lossless_still"),
             scaling_dpi: get_int("scaling_dpi")?,
             enable_binary_clipboard: get_bool("enable_binary_clipboard"),
             display_id: match get_str("displayId").filter(|d| !d.is_empty()) {
@@ -334,6 +353,7 @@ impl ClientSettings {
             "jpeg_quality" => self.jpeg_quality.map(Json::from),
             "paint_over_jpeg_quality" => self.paint_over_jpeg_quality.map(Json::from),
             "use_paint_over_quality" => self.use_paint_over_quality.map(Json::from),
+            "video_lossless_still" => self.video_lossless_still.map(Json::from),
             "video_paintover_crf" => self.video_paintover_crf.map(Json::from),
             "video_paintover_burst_frames" => self.video_paintover_burst_frames.map(Json::from),
             "video_bitrate" => self.video_bitrate.map(Json::from),
@@ -362,6 +382,7 @@ impl ClientSettings {
             "jpeg_quality" => self.jpeg_quality = None,
             "paint_over_jpeg_quality" => self.paint_over_jpeg_quality = None,
             "use_paint_over_quality" => self.use_paint_over_quality = None,
+            "video_lossless_still" => self.video_lossless_still = None,
             "video_paintover_crf" => self.video_paintover_crf = None,
             "video_paintover_burst_frames" => self.video_paintover_burst_frames = None,
             "video_bitrate" => self.video_bitrate = None,
@@ -395,6 +416,7 @@ impl ClientSettings {
                 "use_paint_over_quality" => {
                     out.use_paint_over_quality = self.use_paint_over_quality
                 }
+                "video_lossless_still" => out.video_lossless_still = self.video_lossless_still,
                 "video_paintover_crf" => out.video_paintover_crf = self.video_paintover_crf,
                 "video_paintover_burst_frames" => {
                     out.video_paintover_burst_frames = self.video_paintover_burst_frames
@@ -489,6 +511,7 @@ mod tests {
             height: 1080,
             rect: [16, 32, 64, 48],
             png: vec![0x89, b'P'],
+            more: false,
         });
         assert_eq!(
             &tile[..],
@@ -496,6 +519,15 @@ mod tests {
                 8, 0, 1, 2, 3, 4, 7, 128, 4, 56, 0, 16, 0, 32, 0, 64, 0, 48, 0x89, b'P'
             ]
         );
+        let more = still_message(&StillUpdate::Tile {
+            stamp: 1,
+            width: 2,
+            height: 3,
+            rect: [0, 0, 2, 3],
+            png: vec![0x89],
+            more: true,
+        });
+        assert_eq!(more[1], 3, "a tile more of its refresh follow");
         let clear = still_message(&StillUpdate::Clear {
             stamp: 9,
             width: 2,

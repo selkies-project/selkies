@@ -9,7 +9,9 @@
  *
  * The worker source the WebSockets core starts runs over a stand-in WebSocket,
  * so it is pinned that audio packets and the server's quiet mark go down the
- * decoder's port in the order they arrived, and that none is handed to the page.
+ * decoder's port in the order they arrived, and that none is handed to the page;
+ * and that each packet says what the server's newest marks on 0x09 pieces read
+ * of the path within the hold: starved (0x04), narrowed (0x08) or wide.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -52,5 +54,22 @@ const got = toDecoder.map((m) => (m.buffer instanceof ArrayBuffer ? Array.from(n
 const pageBuffers = toPage.filter((m) => m.type === 'message').length;
 check('audio and the quiet mark go down the decoder\'s port in arrival order', JSON.stringify(got) === JSON.stringify(sent), got);
 check('neither is handed to the page', pageBuffers === 0, pageBuffers);
+
+// The path: no marked piece yet, then a whole message in one piece marked
+// narrowed, then one marked starved too; a piece not marked says nothing of it.
+const pathOf = (): unknown[] => toDecoder.slice(-1).map((m) => m.path);
+const audio = (): void => socket.onmessage?.({ data: new Uint8Array([0x01, 0x00, 0xfc, 0x05]).buffer });
+audio();
+const before = pathOf();
+socket.onmessage({ data: new Uint8Array([0x09, 0x0b, 0x08, 0x00]).buffer });
+audio();
+const narrowed = pathOf();
+socket.onmessage({ data: new Uint8Array([0x09, 0x0f, 0x08, 0x00]).buffer });
+socket.onmessage({ data: new Uint8Array([0x09, 0x03, 0x08, 0x00]).buffer });
+audio();
+const starved = pathOf();
+check('audio before a marked piece says the path is wide', JSON.stringify(before) === '["wide"]', before);
+check('audio after a piece marked narrowed says so', JSON.stringify(narrowed) === '["narrowed"]', narrowed);
+check('audio after a piece marked starved says so, a piece unmarked after it changing nothing', JSON.stringify(starved) === '["starved"]', starved);
 console.log(`[socket-worker-audio] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

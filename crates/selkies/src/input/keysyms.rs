@@ -287,21 +287,17 @@ pub fn text_to_wayland_keysyms(text: &str) -> Vec<u32> {
     text.chars().filter_map(universal_text_keysym).collect()
 }
 
-/// `text`'s keysyms for a compositor that looks each up in its own keymap (KWin's fake input):
-/// a character's legacy keysym where one names it (`lstroke` for ł, `EuroSign` for €), which
-/// a keymap carries where it may lack the Unicode one, else as [`text_to_wayland_keysyms`].
-pub fn text_to_layout_keysyms(text: &str) -> Vec<u32> {
-    text.chars()
-        .filter_map(|ch| {
-            universal_text_keysym(ch).map(|keysym| {
-                if is_unicode_plane(keysym) {
-                    character_to_layout_keysym(ch)
-                } else {
-                    keysym
-                }
-            })
-        })
-        .collect()
+/// `ch`'s keysym for a compositor that looks each up in its own keymap (KWin's fake input):
+/// its legacy keysym where one names it (`lstroke` for ł, `EuroSign` for €), which a keymap
+/// carries where it may lack the Unicode one, else as [`universal_text_keysym`].
+pub fn layout_text_keysym(ch: char) -> Option<u32> {
+    universal_text_keysym(ch).map(|keysym| {
+        if is_unicode_plane(keysym) {
+            character_to_layout_keysym(ch)
+        } else {
+            keysym
+        }
+    })
 }
 
 /// The keysym of a letter keysym's lower case, where that is one other character.

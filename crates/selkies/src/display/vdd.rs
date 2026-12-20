@@ -393,61 +393,75 @@ fn pipe_bytes(command: &str) -> Vec<u8> {
 
 /// Send one UTF-16LE command and drain the pipe until the driver disconnects it. Keeping the
 /// client handle open while the driver handles a reload avoids the user-mode driver crash a
-/// closed handle triggers on older Virtual Display Driver builds.
+/// closed handle triggers on older Virtual Display Driver builds. The drain polls with
+/// `PeekNamedPipe` so a driver holding the pipe open cannot block the caller past `timeout`.
 #[cfg(target_os = "windows")]
-fn pipe_command(command: &str) -> Result<(), String> {
+fn pipe_exchange(command: &str, timeout: std::time::Duration) -> Result<(), String> {
     use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
 
     let mut pipe = open_pipe()?;
     pipe.write_all(&pipe_bytes(command))
         .map_err(|error| format!("Virtual Display Driver pipe write failed: {error}"))?;
     pipe.flush()
         .map_err(|error| format!("Virtual Display Driver pipe flush failed: {error}"))?;
+    let deadline = std::time::Instant::now() + timeout;
     let mut buf = [0u8; 1024];
     loop {
-        match pipe.read(&mut buf) {
-            Ok(0) => break,
-            Ok(_) => continue,
-            Err(error) if matches!(error.raw_os_error(), Some(109) | Some(232) | Some(233)) => {
-                break;
-            }
-            Err(_) => break,
+        let mut available = 0u32;
+        let peeked = unsafe {
+            PeekNamedPipe(
+                HANDLE(pipe.as_raw_handle().cast()),
+                None,
+                0,
+                None,
+                Some(&mut available),
+                None,
+            )
+        };
+        if peeked.is_err() {
+            return Ok(());
         }
-    }
-    Ok(())
-}
-
-/// Send a reload-triggering command while draining the pipe on a helper thread and wait for the
-/// driver to disconnect it, bounded so a hung driver cannot hold up the route forever.
-#[cfg(target_os = "windows")]
-fn pipe_reload_command(command: &str) -> Result<(), String> {
-    use std::io::{Read, Write};
-
-    let mut pipe = open_pipe()?;
-    pipe.write_all(&pipe_bytes(command))
-        .map_err(|error| format!("Virtual Display Driver pipe write failed: {error}"))?;
-    pipe.flush()
-        .map_err(|error| format!("Virtual Display Driver pipe flush failed: {error}"))?;
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 1024];
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) => break,
+        if available > 0 {
+            let want = usize::try_from(available)
+                .unwrap_or(buf.len())
+                .min(buf.len());
+            match pipe.read(&mut buf[..want]) {
+                Ok(0) => return Ok(()),
                 Ok(_) => continue,
                 Err(error) if matches!(error.raw_os_error(), Some(109) | Some(232) | Some(233)) => {
-                    break;
+                    return Ok(());
                 }
-                Err(_) => break,
+                Err(error) => {
+                    return Err(format!("Virtual Display Driver pipe read failed: {error}"));
+                }
             }
         }
-        drop(pipe);
-        let _ = done_tx.send(());
-    });
-    match done_rx.recv_timeout(std::time::Duration::from_secs(45)) {
-        Ok(()) => Ok(()),
-        Err(_) => Err("The Virtual Display Driver did not finish reloading in 45 s.".to_string()),
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "The Virtual Display Driver did not finish the pipe command in {} s.",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Send one command and drain the pipe until the driver disconnects it, bounded so a hung
+/// driver cannot block the display-manager route.
+#[cfg(target_os = "windows")]
+fn pipe_command(command: &str) -> Result<(), String> {
+    pipe_exchange(command, std::time::Duration::from_secs(2))
+}
+
+/// Send a reload-triggering command and wait for the driver to disconnect it, bounded so a
+/// hung driver cannot hold up the route forever.
+#[cfg(target_os = "windows")]
+fn pipe_reload_command(command: &str) -> Result<(), String> {
+    pipe_exchange(command, std::time::Duration::from_secs(45))
 }
 
 /// Find the installed Virtual Display Driver's PnP instance id through `pnputil`'s display list.
@@ -491,24 +505,34 @@ fn virtual_display_instance() -> Result<String, String> {
     reason = "fixed pnputil program restarts the installed Virtual Display Driver device"
 )]
 fn reload_driver(count: u32) -> Result<(), String> {
-    let instance = virtual_display_instance()?;
-    let output = std::process::Command::new("pnputil")
-        .args(["/restart-device", instance.as_str()])
-        .output()
-        .map_err(|error| format!("pnputil could not run: {error}"))?;
-    if output.status.success() {
-        return Ok(());
+    match virtual_display_instance() {
+        Ok(instance) => match std::process::Command::new("pnputil")
+            .args(["/restart-device", instance.as_str()])
+            .output()
+        {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => {
+                let detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let detail = if detail.is_empty() {
+                    String::from_utf8_lossy(&output.stderr).trim().to_string()
+                } else {
+                    detail
+                };
+                log::warn!(
+                    target: "display",
+                    "pnputil could not restart the Virtual Display Driver ({detail}); using SETDISPLAYCOUNT."
+                );
+            }
+            Err(error) => log::warn!(
+                target: "display",
+                "pnputil could not run ({error}); using SETDISPLAYCOUNT."
+            ),
+        },
+        Err(error) => log::warn!(
+            target: "display",
+            "pnputil could not enumerate the Virtual Display Driver ({error}); using SETDISPLAYCOUNT."
+        ),
     }
-    let detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let detail = if detail.is_empty() {
-        String::from_utf8_lossy(&output.stderr).trim().to_string()
-    } else {
-        detail
-    };
-    log::warn!(
-        target: "display",
-        "pnputil could not restart the Virtual Display Driver ({detail}); using SETDISPLAYCOUNT."
-    );
     pipe_reload_command(&format!("SETDISPLAYCOUNT {count}"))
 }
 
@@ -589,9 +613,15 @@ pub async fn snapshot() -> VddState {
 async fn wait_for_reload(expected_count: u32, timeout: std::time::Duration) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let online = tokio::task::spawn_blocking(pipe_online)
-            .await
-            .unwrap_or(false);
+        let online = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(pipe_online),
+        )
+        .await
+        {
+            Ok(Ok(online)) => online,
+            _ => false,
+        };
         if online {
             break;
         }
@@ -629,6 +659,8 @@ async fn wait_for_reload(expected_count: u32, timeout: std::time::Duration) -> R
 
 /// Apply a virtual monitor count and/or resolution list: back up and rewrite the settings file,
 /// send `SETDISPLAYCOUNT` so the driver reloads safely, then wait for the driver to return.
+/// Saves are serialized so concurrent controller tabs cannot race on the settings file or its
+/// temporary file.
 pub async fn apply(
     count: Option<u32>,
     resolutions: Option<Vec<VddResolution>>,
@@ -636,6 +668,8 @@ pub async fn apply(
     if count.is_none() && resolutions.is_none() {
         return Err("No Virtual Display Driver change was requested.".to_string());
     }
+    static APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = APPLY_LOCK.lock().await;
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (count, resolutions);
@@ -657,9 +691,11 @@ pub async fn apply(
         if let Err(error) =
             wait_for_reload(prepared.count, std::time::Duration::from_secs(30)).await
         {
-            let mut state = snapshot().await;
-            state.message = Some(error);
-            return Ok(state);
+            log::warn!(
+                target: "display",
+                "Virtual Display Driver reload did not finish cleanly: {error}"
+            );
+            return Err(error);
         }
         log::info!(
             target: "display",

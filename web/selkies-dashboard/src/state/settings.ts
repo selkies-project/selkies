@@ -43,9 +43,9 @@ import { BITRATE_STOPS, CRF_STOPS, FRAMERATE_STOPS, framerateStopIndex, stopInde
 import { FRAMERATE_DISPLAY, followsDisplay, framerateLabel, matchDisplay } from "../../../selkies-web-core/lib/display-refresh.ts";
 import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettingPinned, HIDPI_SPEC, RATE_CONTROL_SPEC,
     USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC, VIDEO_STREAMING_MODE_SPEC,
-    USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
+    USE_PAINT_OVER_QUALITY_SPEC, VIDEO_LOSSLESS_STILL_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
     tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
-    RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
+    MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
     KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
 import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
@@ -361,6 +361,7 @@ export function useStreamSettings() {
     });
     useEffect(() => { syncHidpi(); }, [serverSettings]);
     const [videoFullColor, setVideoFullColor] = useConditionalSetting(VIDEO_FULLCOLOR_SPEC, serverSettings, conditionalCtx, resolveBoolean);
+    const [videoLosslessStill, setVideoLosslessStill] = useConditionalSetting(VIDEO_LOSSLESS_STILL_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     // Full color is 4:4:4; where the decoder has no such profile the core
     // turns it off, so offering the switch would offer nothing.
     const [fullColorDecodable, setFullColorDecodable] = useState(true);
@@ -431,6 +432,8 @@ export function useStreamSettings() {
     const [macCmdAsCtrl, setMacCmdAsCtrl] = useConditionalSetting(MAC_CMD_AS_CTRL_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [macCtrlClickAsRightClick, setMacCtrlClickAsRightClick] = useConditionalSetting(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [keyboardKeysOnly, setKeyboardKeysOnly] = useConditionalSetting(KEYBOARD_KEYS_ONLY_SPEC, serverSettings, conditionalCtx, resolveBoolean);
+    const [mediaArtwork, setMediaArtwork] = useConditionalSetting(MEDIA_ARTWORK_SPEC, serverSettings, conditionalCtx, resolveBoolean);
+    const [mediaKeys, setMediaKeys] = useConditionalSetting(MEDIA_KEYS_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [macOptionAsAlt, setMacOptionAsAlt] = useConditionalSetting(MAC_OPTION_AS_ALT_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     /**
      * The cursor mode the core reports as actually in effect (multi-monitor
@@ -540,12 +543,26 @@ export function useStreamSettings() {
         if (!storedAllowed && !s_scaling_dpi.overridden && derived !== serverVal) debouncedPostSetting({ scaling_dpi: derived });
     }, [serverSettings, streamMode, debouncedPostSetting, isWebrtc]);
 
+    const microphone = serverSettings?.microphone_enabled;
+    const audioOff = serverSettings?.audio_enabled?.value === false;
+    /**
+     * Whether the session can never hear the browser's microphone: the server
+     * has audio off, or the microphone locked off. Null until its settings
+     * arrive.
+     */
+    const microphoneUnheard = serverSettings ? audioOff || (microphone?.value === false && !!microphone.locked) : null;
     const audioDevicesRequested = useRef(false);
+    const [audioOutputsUnnamed, setAudioOutputsUnnamed] = useState(false);
     /**
      * Populates the audio device lists once. Enumerating labeled devices
      * needs a getUserMedia grant, so this runs only when the audio panel is
      * actually shown: merely opening the settings must not raise a microphone
-     * permission prompt.
+     * permission prompt. Where the session can never hear the microphone it
+     * is not asked for, and the lists hold what the browser names without it;
+     * the speakers' names need the same grant, so where audio plays
+     * `askForAudioOutputs` asks for it when the user wants them, and again
+     * after a request that failed: a prompt the user dismissed is shown once
+     * more.
      *
      * Output selection is probed on the sink the active core plays through,
      * `HTMLMediaElement.setSinkId` for the WebRTC core's video element and
@@ -554,20 +571,23 @@ export function useStreamSettings() {
      * context through; probing the wrong one would render a picker that does
      * nothing.
      */
-    const ensureAudioDevices = useCallback(() => {
-        if (audioDevicesRequested.current) return;
+    const ensureAudioDevices = useCallback((ask = false) => {
+        if ((audioDevicesRequested.current && !ask) || microphoneUnheard === null) return;
         audioDevicesRequested.current = true;
         void (async () => {
             setIsLoadingAudioDevices(true);
             setAudioDeviceError(null);
             setAudioInputDevices([]);
             setAudioOutputDevices([]);
+            setAudioOutputsUnnamed(false);
             const supportsSinkId = 'setSinkId' in HTMLMediaElement.prototype
                 || (!isWebrtc && typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype);
             setIsOutputSelectionSupported(supportsSinkId);
             try {
-                const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                tempStream.getTracks().forEach(track => track.stop());
+                if (ask || !microphoneUnheard) {
+                    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    tempStream.getTracks().forEach(track => track.stop());
+                }
                 const devices = await navigator.mediaDevices.enumerateDevices();
                 const inputs: AudioDevice[] = [];
                 const outputs: AudioDevice[] = [];
@@ -580,6 +600,7 @@ export function useStreamSettings() {
                 });
                 setAudioInputDevices(inputs);
                 setAudioOutputDevices(outputs);
+                setAudioOutputsUnnamed(!ask && microphoneUnheard && !audioOff && supportsSinkId && outputs.length === 0);
             } catch (err) {
                 const error = err instanceof Error ? err : new Error(String(err));
                 console.error('Error getting media devices:', error);
@@ -587,11 +608,13 @@ export function useStreamSettings() {
                     : error.name === 'NotFoundError' ? 'sections.audio.deviceErrorNotFound'
                     : 'sections.audio.deviceErrorDefault';
                 setAudioDeviceError(t(messageKey, { errorName: error.name || 'unknown' }));
+                if (ask) setAudioOutputsUnnamed(true);
             } finally {
                 setIsLoadingAudioDevices(false);
             }
         })();
-    }, [isWebrtc]);
+    }, [isWebrtc, microphoneUnheard, audioOff]);
+    const askForAudioOutputs = useCallback(() => ensureAudioDevices(true), [ensureAudioDevices]);
 
     const selectAudioDevice = (context: "input" | "output", deviceId: string) => {
         if (context === "input") setSelectedInputDeviceId(deviceId);
@@ -771,6 +794,10 @@ export function useStreamSettings() {
     const turboForced = cbrVideo && cbrForcesTurbo(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor, video10Bit);
     const locked = (key: string) => !serverSettings || !!serverSettings[key]?.locked;
     const fixed = (key: string) => !serverSettings || serverSettings[key]?.min === serverSettings[key]?.max;
+    // The exact pixels go beside a 4:2:0 stream alone, and once they cover a still screen no
+    // paint-over quality shows.
+    const losslessStillOffered = isVideoEncoder && !videoFullColor && renderable.videoLosslessStill;
+    const lossless = losslessStillOffered && videoLosslessStill;
 
     const show = {
         streamMode: renderable.enableDualMode || !!window.__SELKIES_DUAL_MODE__,
@@ -785,8 +812,9 @@ export function useStreamSettings() {
         turbo: isVideoEncoder && renderable.videoStreamingMode && !turboForced,
         jpegQuality: showJpegOptions && renderable.jpegQuality,
         paintOver: ((isVideoEncoder && !cbrVideo) || encoder === 'jpeg') && renderable.usePaintOverQuality,
-        paintoverCrf: isVideoEncoder && (usePaintOverQuality || cbrVideo) && renderable.videoPaintoverCRF,
-        paintoverBurst: isVideoEncoder && (usePaintOverQuality || cbrVideo) && renderable.videoPaintoverBurstFrames,
+        losslessStill: losslessStillOffered,
+        paintoverCrf: isVideoEncoder && (usePaintOverQuality || cbrVideo) && !lossless && renderable.videoPaintoverCRF,
+        paintoverBurst: isVideoEncoder && (usePaintOverQuality || cbrVideo) && !lossless && renderable.videoPaintoverBurstFrames,
         paintOverJpeg: showJpegOptions && usePaintOverQuality && renderable.paintOverJpegQuality,
         cpu: softwareChoiceAvailable(encoder, conditionalCtx.encoderBackends) && renderable.useCpu,
         cpuThreading: cpuEncodeThreadingApplies(encoder, conditionalCtx.encoderBackends, useCpu, videoFullColor, video10Bit) && renderable.cpuEncodeThreading,
@@ -800,6 +828,8 @@ export function useStreamSettings() {
         macCtrlClickAsRightClick: renderable.macCtrlClickAsRightClick,
         keyboardKeysOnly: renderable.keyboardKeysOnly,
         macOptionAsAlt: renderable.macOptionAsAlt,
+        mediaArtwork: renderable.mediaArtwork,
+        mediaKeys: renderable.mediaKeys,
         resolutionControls: !serverSettings?.manual_resolution?.locked && (isSecondaryDisplay || serverSettings?.enable_resize?.value !== false),
         videoPanel: renderable.videoSettings,
         audioPanel: renderable.audioSettings,
@@ -834,6 +864,8 @@ export function useStreamSettings() {
         jpegQualityRange: { min: serverSettings?.jpeg_quality?.min || 1, max: serverSettings?.jpeg_quality?.max || 100 }, jpegQualityFixed: fixed('jpeg_quality'),
         usePaintOverQuality, togglePaintOver: () => writeConditional(USE_PAINT_OVER_QUALITY_SPEC, !usePaintOverQuality, setUsePaintOverQuality, { persist: true }),
         paintOverLocked: locked('use_paint_over_quality'),
+        videoLosslessStill, toggleLosslessStill: () => writeConditional(VIDEO_LOSSLESS_STILL_SPEC, !videoLosslessStill, setVideoLosslessStill, { persist: true }),
+        losslessStillLocked: locked('video_lossless_still'),
         videoPaintoverCRF, videoPaintoverCRFChoices, paintoverCrfIndex: stopIndex(videoPaintoverCRFChoices, videoPaintoverCRF) as number,
         setVideoPaintoverCRF: (value: number) => storeAndPost('video_paintover_crf', value, setVideoPaintoverCRF), paintoverCrfFixed: fixed('video_paintover_crf'),
         videoPaintoverBurstFrames, setVideoPaintoverBurstFrames: (value: number) => storeAndPost('video_paintover_burst_frames', value, setVideoPaintoverBurstFrames),
@@ -848,7 +880,7 @@ export function useStreamSettings() {
         audioBitRate, audioBitrateChoices,
         setAudioBitRate: (value: number) => storeAndPost('audio_bitrate', value, setAudioBitRate),
         audioInputDevices, audioOutputDevices, selectedInputDeviceId, selectedOutputDeviceId, isOutputSelectionSupported,
-        audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, selectAudioDevice,
+        audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, audioOutputsUnnamed, askForAudioOutputs, selectAudioDevice,
         antiAliasing, toggleAntiAliasing,
         useBrowserCursors: effectiveCursor !== null ? effectiveCursor : useBrowserCursors,
         /**
@@ -863,6 +895,8 @@ export function useStreamSettings() {
         macCmdAsCtrl, toggleMacCmdAsCtrl: () => writeConditional(MAC_CMD_AS_CTRL_SPEC, !macCmdAsCtrl, setMacCmdAsCtrl, { persist: false }),
         macCtrlClickAsRightClick, toggleMacCtrlClickAsRightClick: () => writeConditional(MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, !macCtrlClickAsRightClick, setMacCtrlClickAsRightClick, { persist: false }),
         keyboardKeysOnly, toggleKeyboardKeysOnly: () => writeConditional(KEYBOARD_KEYS_ONLY_SPEC, !keyboardKeysOnly, setKeyboardKeysOnly, { persist: false }),
+        mediaArtwork, toggleMediaArtwork: () => writeConditional(MEDIA_ARTWORK_SPEC, !mediaArtwork, setMediaArtwork, { persist: false }),
+        mediaKeys, toggleMediaKeys: () => writeConditional(MEDIA_KEYS_SPEC, !mediaKeys, setMediaKeys, { persist: false }),
         macOptionAsAlt, toggleMacOptionAsAlt: () => writeConditional(MAC_OPTION_AS_ALT_SPEC, !macOptionAsAlt, setMacOptionAsAlt, { persist: false }),
         hidpiEnabled, toggleHidpi,
         hidpiDisabledReason: serverSettings?.enable_resize?.value === false ? 'sections.screen.hidpiDisabledNoResizeTitle'

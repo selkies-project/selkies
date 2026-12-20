@@ -4,6 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#![cfg(target_os = "linux")]
+
 //! A capture on the in-process compositor streams from its start: its first frame is composited
 //! as the start lands, and its clients' frame callbacks come at its cadence from there, wherever
 //! the compositor's frame timer stood.

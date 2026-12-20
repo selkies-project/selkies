@@ -249,6 +249,10 @@ jobs:
         run: cargo test --locked -p pixelflux --test wayland_seam -- --include-ignored
       - name: A malformed client request ends that client, not the compositor
         run: cargo test --locked -p pixelflux --test wayland_shm_pool -- --include-ignored
+      - name: A client that dies under the pointer takes nothing down with it
+        run: cargo test --locked -p pixelflux --test wayland_client_teardown -- --include-ignored
+      - name: An output past the capture size bound is refused with an error
+        run: cargo test --locked -p pixelflux --test wayland_output_bounds -- --include-ignored
       - name: A display keeps its refresh under a thinner stream, on X11 and the compositor
         run: cargo test --locked -p pixelflux --test display_rate -- --include-ignored
       - name: Test the non-GPL pixelflux configuration

@@ -1282,7 +1282,8 @@ static WAYLAND_BACKEND: Mutex<Option<CuWaylandBackend>> = Mutex::new(None);
 #[derive(Deserialize, Default)]
 struct RecordStartRequest {
     /// Output file name inside `PIXELFLUX_RECORD_DIR`, an MP4's ([`mp4_name`]) (default:
-    /// `$PIXELFLUX_RECORD`, else `pixelflux-record-<unix_ts>.mp4` in that directory or `/tmp`).
+    /// `$PIXELFLUX_RECORD`, else `pixelflux-record-<unix_ts>.mp4` in that directory or
+    /// [`crate::runtime_dir::path`]).
     path: Option<String>,
     /// Wayland output id to record (default 0; ignored on X11).
     display: Option<u32>,
@@ -1348,21 +1349,29 @@ fn record_start_in(body: &str, record_dir: Option<&str>) -> Result<String, Inval
             Ok(path) => path,
             Err(e) => return Ok(error_json(&e)),
         },
-        None => std::env::var("PIXELFLUX_RECORD")
+        None => match std::env::var("PIXELFLUX_RECORD")
             .ok()
             .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| {
+        {
+            Some(path) => path,
+            None => {
                 let ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                // The session's runtime directory is its own; /tmp is shared.
-                let runtime = std::env::var("XDG_RUNTIME_DIR")
-                    .ok()
-                    .filter(|d| !d.is_empty());
-                let dir = record_dir.or(runtime.as_deref()).unwrap_or("/tmp");
+                let dir = match record_dir {
+                    Some(dir) => dir.to_string(),
+                    None => {
+                        let dir = crate::runtime_dir::path();
+                        if let Err(e) = crate::runtime_dir::prepare(std::path::Path::new(&dir)) {
+                            return Ok(error_json(&e.to_string()));
+                        }
+                        dir
+                    }
+                };
                 format!("{dir}/pixelflux-record-{ts}.mp4")
-            }),
+            }
+        },
     };
     Ok(match crate::recorder::start(record_options(&req, path)) {
         Ok(s) => crate::recorder::status_to_json(&s).to_string(),

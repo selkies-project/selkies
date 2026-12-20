@@ -614,11 +614,12 @@ pub struct OutputNode {
 }
 
 /// A host-capture layout request in flight for one display: the epoch of the apply it
-/// rode on, the size the capture was configured for, and the geometry readers parked
-/// behind it, answered once the host has decided so they report the size actually
-/// captured (the realized-geometry barrier).
+/// rode on, when it was issued, the size the capture was configured for, and the geometry
+/// readers parked behind it, answered once the host has decided so they report the size
+/// actually captured (the realized-geometry barrier).
 pub struct PendingHostLayout {
     pub epoch: u64,
+    pub issued: std::time::Instant,
     pub want: (i32, i32),
     pub geometry_waiters: Vec<std::sync::mpsc::Sender<(i32, i32, f64)>>,
 }
@@ -2699,7 +2700,7 @@ impl AppState {
         std::thread::spawn(move || {
             let entries: Vec<(String, Vec<u8>)> = pipes
                 .into_iter()
-                .filter_map(|(mime, reader)| read_selection(reader).map(|bytes| (mime, bytes)))
+                .filter_map(|(mime, reader)| staged_flavor(mime, read_selection(reader)))
                 .collect();
             if (entries.is_empty() && !cleared) || crate::SHUTDOWN.load(Ordering::Relaxed) {
                 return;
@@ -3039,6 +3040,14 @@ pub(crate) fn clipboard_flavors(offered: &[String]) -> Vec<String> {
     .chain(CLIPBOARD_SECRET_HINTS.iter().copied().filter(|m| has(m)))
     .map(str::to_string)
     .collect()
+}
+
+/// A staged flavor as the sink gets it: left out where nothing was read, except a password
+/// manager's hint, whose offer alone marks the copy secret.
+fn staged_flavor(mime: String, read: Option<Vec<u8>>) -> Option<(String, Vec<u8>)> {
+    let hint = CLIPBOARD_SECRET_HINTS.contains(&mime.as_str());
+    let bytes = read.or_else(|| hint.then(Vec::new))?;
+    Some((mime, bytes))
 }
 
 /// One staged clipboard flavor read to its end: the source's bytes, or nothing for a source
@@ -3848,6 +3857,28 @@ impl FocusTarget {
             _ => None,
         }
     }
+
+    /// Whether this target's surface belongs to a client being torn down, which no event may
+    /// name ([`client_torn_down`]).
+    fn client_torn_down(&self) -> bool {
+        self.wl_surface()
+            .is_some_and(|surface| client_torn_down(&surface))
+    }
+}
+
+/// Whether `surface` is alive while its client is being torn down.
+///
+/// libwayland destroys a disconnected client's objects one at a time, in id order, after it has
+/// unlinked the client, so a destructor that moves the seat's focus (a toplevel unmapping, which
+/// refocuses the pointer) runs while the client's later objects are still alive: a pointer, a
+/// keyboard, a text input, and the surface an event to them would name. wayland-backend panics
+/// on such an event rather than refuse it, inside libwayland's destructor callback, where the
+/// panic aborts the process. The client no longer resolves from its objects then, which tells
+/// this window apart, and an event naming such a surface is not sent: the seat's state for the
+/// client goes with it. A destroyed surface is not this window; an event to it is refused on its
+/// own, and the seat still clears what it held for it.
+pub(crate) fn client_torn_down(surface: &WlSurface) -> bool {
+    surface.is_alive() && surface.client().is_none()
 }
 
 /// Forward every keyboard event (enter / leave / key / modifiers) to the target that carries
@@ -3861,6 +3892,9 @@ impl FocusTarget {
 /// whichever window an X client last focused itself. A window the policy focuses as it maps has
 /// no `wl_surface` until Xwayland associates one, and the X11 surface holds that enter until it
 /// does, where the bare surface would drop it and leave Xwayland hearing no keys at all.
+///
+/// The enter and leave that name the surface are not sent to a client being torn down
+/// ([`client_torn_down`]).
 impl KeyboardTarget<AppState> for FocusTarget {
     fn enter(
         &self,
@@ -3869,6 +3903,9 @@ impl KeyboardTarget<AppState> for FocusTarget {
         keys: Vec<KeysymHandle<'_>>,
         serial: Serial,
     ) {
+        if self.owner().client_torn_down() {
+            return;
+        }
         if let Some(x11) = self.keyboard_x11() {
             KeyboardTarget::enter(x11, seat, data, keys, serial);
         } else if let Some(surface) = self.owner().wl_surface() {
@@ -3876,6 +3913,9 @@ impl KeyboardTarget<AppState> for FocusTarget {
         }
     }
     fn leave(&self, seat: &Seat<AppState>, data: &mut AppState, serial: Serial) {
+        if self.owner().client_torn_down() {
+            return;
+        }
         if let Some(x11) = self.keyboard_x11() {
             KeyboardTarget::leave(x11, seat, data, serial);
         } else if let Some(surface) = self.owner().wl_surface() {
@@ -3913,7 +3953,8 @@ impl KeyboardTarget<AppState> for FocusTarget {
 }
 
 /// Forward drag-and-drop focus events (enter / motion / leave / drop) to the wrapped
-/// target's underlying `wl_surface`, reusing the `WlSurface` offer-data type.
+/// target's underlying `wl_surface`, reusing the `WlSurface` offer-data type; the enter that
+/// names the surface is not sent to a client being torn down ([`client_torn_down`]).
 impl DndFocus<AppState> for FocusTarget {
     type OfferData<S: Source> = <WlSurface as DndFocus<AppState>>::OfferData<S>;
 
@@ -3926,6 +3967,9 @@ impl DndFocus<AppState> for FocusTarget {
         location: Point<f64, Logical>,
         serial: &Serial,
     ) -> Option<Self::OfferData<S>> {
+        if self.client_torn_down() {
+            return None;
+        }
         if let Some(surface) = self.wl_surface() {
             <WlSurface as DndFocus<AppState>>::enter(
                 surface.as_ref(),
@@ -3985,9 +4029,14 @@ impl DndFocus<AppState> for FocusTarget {
 }
 
 /// Forward every pointer event (motion, buttons, axis, and all swipe / pinch / hold gesture
-/// phases) to the wrapped target's underlying `wl_surface`.
+/// phases) to the wrapped target's underlying `wl_surface`; the enter, leave, and gesture
+/// beginnings that name the surface are not sent to a client being torn down
+/// ([`client_torn_down`]).
 impl PointerTarget<AppState> for FocusTarget {
     fn enter(&self, seat: &Seat<AppState>, data: &mut AppState, event: &MotionEvent) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::enter(surface.as_ref(), seat, data, event);
         }
@@ -4028,6 +4077,9 @@ impl PointerTarget<AppState> for FocusTarget {
         }
     }
     fn leave(&self, seat: &Seat<AppState>, data: &mut AppState, serial: Serial, time: InputTime) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::leave(
                 surface.as_ref(),
@@ -4044,6 +4096,9 @@ impl PointerTarget<AppState> for FocusTarget {
         data: &mut AppState,
         event: &GestureSwipeBeginEvent,
     ) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::gesture_swipe_begin(
                 surface.as_ref(),
@@ -4089,6 +4144,9 @@ impl PointerTarget<AppState> for FocusTarget {
         data: &mut AppState,
         event: &GesturePinchBeginEvent,
     ) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::gesture_pinch_begin(
                 surface.as_ref(),
@@ -4134,6 +4192,9 @@ impl PointerTarget<AppState> for FocusTarget {
         data: &mut AppState,
         event: &GestureHoldBeginEvent,
     ) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::gesture_hold_begin(
                 surface.as_ref(),
@@ -4161,9 +4222,13 @@ impl PointerTarget<AppState> for FocusTarget {
 }
 
 /// Forward every touch event (down / up / motion / frame / cancel / shape / orientation) to
-/// the wrapped target's underlying `wl_surface`.
+/// the wrapped target's underlying `wl_surface`; the down that names the surface is not sent
+/// to a client being torn down ([`client_torn_down`]).
 impl TouchTarget<AppState> for FocusTarget {
     fn down(&self, seat: &Seat<AppState>, data: &mut AppState, event: &DownEvent) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::touch::TouchTarget::down(surface.as_ref(), seat, data, event);
         }
@@ -5161,7 +5226,7 @@ mod stride_tests {
 
 #[cfg(test)]
 mod clipboard_flavor_tests {
-    use super::{CLIPBOARD_SECRET_HINTS, clipboard_flavors};
+    use super::{CLIPBOARD_SECRET_HINTS, clipboard_flavors, staged_flavor};
 
     fn offer(mimes: &[&str]) -> Vec<String> {
         clipboard_flavors(&mimes.iter().map(|m| m.to_string()).collect::<Vec<_>>())
@@ -5176,6 +5241,18 @@ mod clipboard_flavor_tests {
                 vec!["text/plain;charset=utf-8".to_string(), hint.to_string()]
             );
         }
+    }
+
+    /// A hint that reads as nothing is still handed on; any other flavor is left out.
+    #[test]
+    fn a_hint_that_reads_as_nothing_is_handed_on() {
+        for hint in CLIPBOARD_SECRET_HINTS {
+            assert_eq!(
+                staged_flavor(hint.to_string(), None),
+                Some((hint.to_string(), Vec::new()))
+            );
+        }
+        assert_eq!(staged_flavor("text/plain".to_string(), None), None);
     }
 
     /// An ordinary copy reads as before: the picture alone, or the markup and the text.

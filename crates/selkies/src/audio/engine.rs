@@ -70,6 +70,42 @@ const ROUTING_DELAY: Duration = Duration::from_millis(500);
 /// The RED depth RFC 2198 framing can carry.
 const RED_MAX_DISTANCE: i32 = 4;
 
+/// Audio shares the transport with the video it rides beside, and congestion control steers the
+/// video by what is left of the path: while the video target is cut and a client's audio takes
+/// more than `AUDIO_SHARE` of what the path carries, its RED redundancy drops a payload a tick,
+/// coming back one a tick once the deeper stream would take under half that share, or the target
+/// is back at its ceiling ([`red_step`]). RED's depth multiplies audio's rate, 128 kbit/s at a
+/// depth of two near 400: over a quarter of a 1.5 Mbit/s path, and over three quarters of a
+/// 0.5 Mbit/s one, where the video is left under its floor. WebRTC reads the path by
+/// transport-cc's delivery, WebSockets by the steer's target with the audio beside it.
+pub const AUDIO_SHARE: f64 = 0.25;
+
+/// A client's RED depth for one tick: `Some` with the depth it changes to (`None` the configured
+/// one, `configured`), where it changes. While the video target is `cut` and the audio takes more
+/// than `AUDIO_SHARE` of `goodput_bps`, a payload drops; one comes back once the deeper stream
+/// would take under half that share or the target is no longer cut.
+pub fn red_step(
+    depth: usize,
+    configured: usize,
+    audio_bps: f64,
+    goodput_bps: f64,
+    cut: bool,
+) -> Option<Option<usize>> {
+    if configured == 0 {
+        return None;
+    }
+    let shed = if cut && audio_bps > AUDIO_SHARE * goodput_bps {
+        depth.saturating_sub(1)
+    } else if !cut
+        || audio_bps * (depth + 2) as f64 / (depth + 1) as f64 <= AUDIO_SHARE / 2.0 * goodput_bps
+    {
+        configured.min(depth + 1)
+    } else {
+        return None;
+    };
+    (shed != depth).then_some((shed != configured).then_some(shed))
+}
+
 /// A connected page, as the transport names it to the engine.
 pub type ClientId = u64;
 
@@ -1173,5 +1209,73 @@ mod tests {
             "a stop asked for during the start lands after it"
         );
         assert!(!engine.is_capturing());
+    }
+
+    #[test]
+    fn red_depth_follows_audio_share_of_a_cut_path() {
+        let (mut depth, configured) = (2usize, 2usize);
+        let mut shed = |audio: f64, goodput: f64, cut: bool| {
+            if let Some(to) = red_step(depth, configured, audio, goodput, cut) {
+                depth = to.unwrap_or(configured);
+            }
+            depth
+        };
+        assert_eq!(
+            shed(400_000.0, 500_000.0, true),
+            1,
+            "a cut target with audio over AUDIO_SHARE of the delivery drops a payload"
+        );
+        shed(270_000.0, 500_000.0, true);
+        assert_eq!(
+            shed(140_000.0, 500_000.0, true),
+            0,
+            "a tick at a time, to depth 0 at the least"
+        );
+        assert_eq!(shed(140_000.0, 500_000.0, true), 0, "it stays there");
+        assert_eq!(
+            shed(140_000.0, 1_000_000.0, true),
+            0,
+            "one where the deeper stream would take more than half AUDIO_SHARE holds"
+        );
+        assert_eq!(
+            shed(140_000.0, 2_400_000.0, true),
+            1,
+            "one where it would take less brings a payload back"
+        );
+        assert_eq!(
+            shed(270_000.0, 1_200_000.0, false),
+            2,
+            "a target no longer cut brings the configured depth back"
+        );
+        assert_eq!(
+            shed(400_000.0, 500_000.0, false),
+            2,
+            "and nothing drops it while it is not cut"
+        );
+        assert_eq!(
+            red_step(2, 2, 270_000.0, 1_200_000.0, false),
+            None,
+            "at the configured depth, uncut, nothing changes"
+        );
+        assert_eq!(
+            red_step(0, 0, 400_000.0, 500_000.0, true),
+            None,
+            "depth 0 configured: kept"
+        );
+        assert_eq!(
+            red_step(2, 2, 400_000.0, 500_000.0, true),
+            Some(Some(1)),
+            "a depth under the configured one is set as itself"
+        );
+        assert_eq!(
+            red_step(2, 2, 390_000.0, 1_283_000.0, true),
+            Some(Some(1)),
+            "depth two's 390 kbit/s of a narrow path's 1.28 Mbit/s drops a payload"
+        );
+        assert_eq!(
+            red_step(1, 2, 0.0, 1_000_000.0, false),
+            Some(None),
+            "and the configured one as None"
+        );
     }
 }

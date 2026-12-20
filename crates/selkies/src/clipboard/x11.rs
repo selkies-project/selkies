@@ -327,6 +327,8 @@ struct Commands {
     pending_target: Option<(u64, Atom)>,
     /// Offers to stage and claim ownership for.
     pending_own: Option<Vec<(Atom, Vec<u8>)>>,
+    /// Drop CLIPBOARD/PRIMARY ownership and clear the served selection.
+    pending_clear: bool,
 }
 
 /// The conversion in flight and its answer.
@@ -568,6 +570,35 @@ impl X11Monitor {
         }
         Ok(own.ok)
     }
+
+    /// Blocking (call from a blocking thread): drop the CLIPBOARD and PRIMARY ownership the
+    /// monitor still holds, which empties a selection an Xwayland bridges. True when the clear
+    /// was performed.
+    pub fn clear(&self) -> Result<bool, String> {
+        if !self.alive() {
+            return Err("the X11 clipboard monitor thread has exited".into());
+        }
+        let shared = &self.shared;
+        let _read = shared.read_lock.lock();
+        {
+            let mut own = shared.own.lock();
+            own.done = false;
+            own.ok = false;
+            shared.commands.lock().pending_clear = true;
+        }
+        shared.wake();
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let mut own = shared.own.lock();
+        while !own.done {
+            let now = Instant::now();
+            if now >= deadline {
+                shared.commands.lock().pending_clear = false;
+                return Ok(false);
+            }
+            shared.own_cv.wait_for(&mut own, deadline - now);
+        }
+        Ok(own.ok)
+    }
 }
 
 impl Drop for X11Monitor {
@@ -607,7 +638,7 @@ pub fn read_selection(
         _ => None,
     };
     if let Some(hint) = atoms.secret_hints.iter().find(|a| has(**a))
-        && bytes(convert(*hint)).is_some_and(|v| secret_hint(&v))
+        && bytes(convert(*hint)).is_none_or(|v| secret_hint(&v))
     {
         let Some((atom, _)) = atoms.texts.iter().find(|(a, _)| has(*a)) else {
             return Some(Payload::concealed(""));
@@ -865,9 +896,13 @@ impl EventThread {
 
     /// Run what callers staged: a conversion request, an ownership claim.
     fn run_commands(&mut self) {
-        let (pending_target, pending_own) = {
+        let (pending_target, pending_own, pending_clear) = {
             let mut commands = self.shared.commands.lock();
-            (commands.pending_target.take(), commands.pending_own.take())
+            (
+                commands.pending_target.take(),
+                commands.pending_own.take(),
+                std::mem::take(&mut commands.pending_clear),
+            )
         };
         if let Some((generation, target)) = pending_target {
             self.prop_next = (self.prop_next + 1) % self.atoms.props.len();
@@ -889,6 +924,9 @@ impl EventThread {
         }
         if let Some(offers) = pending_own {
             self.take_ownership(offers);
+        }
+        if pending_clear {
+            self.clear_ownership();
         }
     }
 
@@ -964,6 +1002,27 @@ impl EventThread {
         self.shared.own_clipboard.store(ok, Ordering::Relaxed);
         let mut own = self.shared.own.lock();
         own.ok = ok;
+        own.done = true;
+        self.shared.own_cv.notify_all();
+    }
+
+    /// Drop CLIPBOARD and PRIMARY ownership, clearing each selection this window still owns: one
+    /// another client took since is left as it is.
+    fn clear_ownership(&mut self) {
+        self.own_offers.clear();
+        let cleared: XResult<()> = (|| {
+            for selection in [self.atoms.clipboard, self.atoms.primary] {
+                if self.conn.get_selection_owner(selection)?.reply()?.owner == self.win {
+                    self.conn
+                        .set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME)?;
+                }
+            }
+            self.conn.flush()?;
+            Ok(())
+        })();
+        self.shared.own_clipboard.store(false, Ordering::Relaxed);
+        let mut own = self.shared.own.lock();
+        own.ok = cleared.is_ok();
         own.done = true;
         self.shared.own_cv.notify_all();
     }

@@ -367,6 +367,28 @@ impl X11Monitor {
         Ok(None)
     }
 
+    /// Empty the clipboard if this server still owns its contents; false when another
+    /// application wrote to it since.
+    pub fn clear(&self) -> Result<bool, String> {
+        let own = *self
+            .shared
+            .own_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if own != Some(unsafe { GetClipboardSequenceNumber() }) {
+            return Ok(false);
+        }
+        let _open = Open::acquire()?;
+        unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard: {e:?}"))?;
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        *self
+            .shared
+            .own_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sequence);
+        Ok(true)
+    }
+
     /// Take the clipboard and serve `entries` until another application writes.
     pub fn offer(&self, entries: Vec<Entry>) -> Result<bool, String> {
         let open = Open::acquire()?;

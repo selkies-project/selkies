@@ -17,10 +17,11 @@
  * @module
  */
 import type * as React from "react";
-import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Printer, Share2, Volume2, Webcam,
+import { Bot, Clipboard as ClipboardIcon, FileText, Gamepad2, Joystick, Keyboard, LayoutGrid, Mic, Monitor, Music, Printer, Share2, Volume2, Webcam,
   type LucideIcon } from "lucide-react";
 import { FilesActions, GamepadsBody, PelorusBody, SharingBody } from "@/panels/catalog-bodies";
 import { Clipboard } from "@/panels/clipboard";
+import { MediaPlayer } from "@/panels/media";
 import { Printing } from "@/panels/printing";
 import { AudioDeviceSettings, AudioQualitySettings, DisplaySettings, FormatSettings, PerformanceSettings, ResolutionSettings } from "@/panels/settings";
 import { ShortcutsMenu } from "@/panels/shortcuts";
@@ -68,7 +69,8 @@ export interface PanelSpec {
   kind: "settings" | "stats" | "panel";
   shown: (ctx: PanelContext, place: PanelPlace) => boolean;
   cards?: PanelCard[];
-  Body?: React.ComponentType<{ place: PanelPlace }>;
+  /** `active` is whether the panel is on screen: a section stays mounted in a closed sidebar. */
+  Body?: React.ComponentType<{ place: PanelPlace; active: boolean }>;
   /**
    * A menu opens this dialog rather than drawing the body; a panel with the
    * dialog and no body is opened from its section's row as well.
@@ -78,12 +80,13 @@ export interface PanelSpec {
   dialogHint?: string;
   /** Classes of the menu popup that draws the body, where it needs a width of its own. */
   menuClass?: string;
-  /** A layout with a bar floats it beside the bar rather than listing it in a menu. */
-  floats?: boolean;}
+  /** A layout with a bar floats it beside the bar rather than listing it in a menu; its button's place among those, from 1. */
+  floats?: number;
+}
 
 export const PANELS: PanelSpec[] = [
   {
-    id: "pelorus", contentId: "pelorus-content", title: "sections.pelorus.title", icon: Bot, kind: "panel", floats: true,
+    id: "pelorus", contentId: "pelorus-content", title: "sections.pelorus.title", icon: Bot, kind: "panel", floats: 1,
     // First of all panels: a server that has Pelorus on has it on to be used. The server says at load
     // whether it serves Pelorus; a viewer has no dashboard and never reaches this.
     shown: ({ primary }) => primary && window.__SELKIES_PELORUS__ === true, Body: PelorusBody,
@@ -91,25 +94,29 @@ export const PANELS: PanelSpec[] = [
   },
   {
     id: "video", contentId: "settings-content", title: "sections.video.title", tab: "settingsTabs.video", kind: "settings",
-    shown: ({ panels }) => panels.video,
+    shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.video,
     cards: [
       { value: "format", title: "settingsSections.format", shown: ({ panels }) => panels.format, Body: FormatSettings },
       { value: "performance", title: "settingsSections.performance", shown: ({ panels }) => panels.performance, Body: PerformanceSettings },
     ],
   },
   {
-    id: "screen", contentId: "screen-settings-content", title: "sections.screen.title", tab: "settingsTabs.resolution", kind: "settings", shown: ({ panels }) => panels.screen,
+    id: "screen", contentId: "screen-settings-content", title: "sections.screen.title", tab: "settingsTabs.resolution", kind: "settings", shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.screen,
     cards: [
       { value: "display", title: "settingsSections.display", shown: () => true, Body: DisplaySettings },
       { value: "resolution", title: "settingsSections.resolution", shown: () => true, Body: ResolutionSettings },
     ],
   },
   {
-    id: "audio", contentId: "audio-settings-content", title: "sections.audio.title", tab: "settingsTabs.audio", kind: "settings", shown: ({ panels }) => panels.audio,
+    id: "audio", contentId: "audio-settings-content", title: "sections.audio.title", tab: "settingsTabs.audio", kind: "settings", shown: ({ d, panels }) => !d.isViewer && !d.isViewShare && panels.audio,
     cards: [
       { value: "quality", title: "settingsSections.quality", shown: ({ s }) => s.show.audioBitrate, Body: AudioQualitySettings },
       { value: "devices", title: "settingsSections.devices", shown: () => true, Body: AudioDeviceSettings },
     ],
+  },
+  {
+    id: "media", contentId: "media-content", title: "sections.media.title", icon: Music, kind: "panel", floats: 3,
+    shown: ({ d, primary }) => primary && d.renderable.media, Body: MediaPlayer,
   },
   {
     id: "stats", contentId: "stats-content", title: "sections.stats.title", kind: "stats",
@@ -138,21 +145,21 @@ export const PANELS: PanelSpec[] = [
     Body: SharingBody,
   },
   {
-    id: "gamepads", contentId: "gamepads-content", title: "sections.gamepads.title", icon: Joystick, kind: "panel", floats: true,
+    id: "gamepads", contentId: "gamepads-content", title: "sections.gamepads.title", icon: Joystick, kind: "panel", floats: 2,
     // Floating, the panel carries the gamepad input switch too, which a layout with sections has as a toggle of its own.
     shown: ({ d, primary }, place) => primary && (d.renderable.gamepads || (place === "float" && d.renderable.coreButtons && d.renderable.gamepadToggle)),
     Body: GamepadsBody,
   },
   {
     id: "shortcuts", contentId: "shortcuts-content", title: "sections.shortcuts.title", icon: Keyboard, kind: "panel",
-    shown: ({ d }) => d.renderable.shortcuts, Body: ShortcutsMenu,
+    shown: ({ d }) => !d.isViewer && !d.isViewShare && d.renderable.shortcuts, Body: ShortcutsMenu,
   },
 ];
 
 /** What every panel's `shown` reads, from the shared state. */
 export function usePanelContext(): PanelContext {
   const d = useDashboard();
-  return { d, panels: useSettingsPanels(), s: useSettings(), primary: !d.isSecondaryDisplay };
+  return { d, panels: useSettingsPanels(), s: useSettings(), primary: !d.isSecondaryDisplay && !d.isViewer && !d.isViewShare };
 }
 
 /** The cards of a settings panel the page shows. */
@@ -164,10 +171,10 @@ export function shownCards(panel: PanelSpec, ctx: PanelContext): PanelCard[] {
  * The panels that float beside a bar, which the page shows: each has a button
  * on the bar and a card the button opens.
  * @param ctx What decides whether a panel shows.
- * @returns The panels in catalog order.
+ * @returns The panels in the order of their buttons.
  */
 export function shownFloats(ctx: PanelContext): PanelSpec[] {
-  return PANELS.filter((panel) => panel.floats && panel.shown(ctx, "float"));
+  return PANELS.filter((panel) => panel.floats && panel.shown(ctx, "float")).sort((a, b) => (a.floats ?? 0) - (b.floats ?? 0));
 }
 
 /** One stream toggle of the catalog. */

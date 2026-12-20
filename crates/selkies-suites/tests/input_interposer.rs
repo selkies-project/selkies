@@ -153,3 +153,32 @@ fn the_hooks_survive_a_signal_handler_that_calls_them() {
     }
     checks.finish("");
 }
+
+/// Without `SELKIES_JS_SOCKET_PATH` or `XDG_RUNTIME_DIR`, the sockets are looked for in this
+/// user's own directory under /tmp, where the server binds them, not in /tmp itself.
+#[test]
+fn without_a_named_directory_the_sockets_are_in_the_users_own() {
+    let dir = scratch("input-interposer-fallback");
+    let lib = interposer(&dir);
+    let ran = run_within(
+        Command::new("true")
+            .env("LD_PRELOAD", &lib)
+            .env("JS_LOG", "1")
+            .env_remove("SELKIES_JS_SOCKET_PATH")
+            .env_remove("XDG_RUNTIME_DIR"),
+        Duration::from_secs(20),
+    );
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let expected = format!("/tmp/selkies-{}", unsafe { libc::geteuid() });
+    let mut checks = Checks::new("input-interposer-fallback");
+    checks.check(
+        &format!("the sockets are looked for in {expected}"),
+        ran.as_ref()
+            .is_ok_and(|r| r.stderr.contains(&format!("sockets in {expected}."))),
+        match &ran {
+            Ok(r) => r.stderr.trim().replace('\n', "; "),
+            Err(e) => e.clone(),
+        },
+    );
+    checks.finish("");
+}

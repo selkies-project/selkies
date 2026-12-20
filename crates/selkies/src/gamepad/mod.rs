@@ -283,12 +283,8 @@ impl GamepadSlots {
 
     /// Bring every slot's servers up. Pads already running (a transport switch) are kept.
     pub async fn start(&self) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the socket directory js_socket_path names, else the runtime directory"
-        )]
-        if let Err(e) = tokio::fs::create_dir_all(&self.socket_dir).await {
-            error!(target: "gamepad", "Failed to create directory {} for gamepad sockets: {e}", self.socket_dir.display());
+        if let Err(e) = pixelflux::runtime_dir::prepare(&self.socket_dir) {
+            error!(target: "gamepad", "No directory {} for gamepad sockets: {e}", self.socket_dir.display());
             return;
         }
         let mut ready = 0;

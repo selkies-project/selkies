@@ -33,7 +33,7 @@ import { showVirtualKeyboard as raiseVirtualKeyboard } from "../../../selkies-we
 import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKPAD_SPEED_KEY, USER_CHORDS_KEY, chordEvents,
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard,
-  displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, onCoreMessage, serverSettingsOf,
+  displayId as initialDisplayId, isMobileClient, isSecondaryDisplay, isViewerUrlMode, isViewOnlyShare, onCoreMessage, serverSettingsOf,
   setPageDisplayId, storedBool, type Renderable, type ServerSettings } from "@/utils";
 import { getStorageAppName, isDisplayId } from "../../../selkies-web-core/lib/util.ts";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
@@ -88,6 +88,8 @@ export interface DashboardState {
   uiShowLogo: boolean;
   /** The server demoted this page to a viewer, or its URL names one. */
   isViewer: boolean;
+  /** The URL is a `?view=1` share link: the dashboard keeps display switching but no manager. */
+  isViewShare: boolean;
   /** What this page holds as a viewer: a gamepad slot, the keyboard and pointer. */
   viewerGrants: ViewerGrants;
   /** This page is the `#display2` window. */
@@ -560,14 +562,21 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const switchDisplay = React.useCallback((displayId: string) => {
     if (!isDisplayId(displayId)) return;
     const secondary = displayId !== "primary";
+    if (displayId === currentDisplayId) return;
+    if (secondary && !renderable.secondScreen) return;
+    if (isViewOnlyShare) {
+      const url = new URL(window.location.href);
+      if (secondary) url.searchParams.set("display", displayId.replace(/^display/, ""));
+      else url.searchParams.delete("display");
+      window.location.assign(url.href);
+      return;
+    }
     if (gridView) {
       pendingGridView.current = false;
       setGridView(false);
       if (secondary) setTimeout(() => post({ type: "switchDisplay", displayId }), 80);
       return;
     }
-    if (displayId === currentDisplayId) return;
-    if (secondary && !renderable.secondScreen) return;
     post({ type: "switchDisplay", displayId });
   }, [currentDisplayId, gridView, renderable.secondScreen]);
 
@@ -627,6 +636,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     uiTitle: String(serverSettings?.ui_title?.value ?? "Selkies"),
     uiShowLogo: serverSettings?.ui_show_logo?.value !== false,
     isViewer,
+    isViewShare: isViewOnlyShare,
     viewerGrants,
     displayId: currentDisplayId,
     isSecondaryDisplay: secondaryDisplay,

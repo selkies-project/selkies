@@ -1796,7 +1796,10 @@ impl RtcEngine {
     }
 
     /// Tell the primary's controller pages, or one channel, `kind` with its `payload`
-    /// (`print_document`, `file_dialog`, ...); how many were told.
+    /// (`print_document`, `file_dialog`, ...); how many were told. A page whose connection reads
+    /// `disconnected` is among them, since its channel stays open and delivers once the connection
+    /// heals: an event, as a file dialog that closed, reaches it then, which the greeting of a
+    /// healed page ([`EngineHost::data_healed`]) does not repeat, as it does what is still pending.
     pub fn send_announcement(
         &self,
         kind: &str,
@@ -1809,8 +1812,18 @@ impl RtcEngine {
                 1
             }
             None => {
-                let channels = self.controller_channels(Some("primary"), false);
-                for (_, channel) in &channels {
+                let channels: Vec<ChannelTx> = self
+                    .peers
+                    .lock()
+                    .iter()
+                    .map(|(_, p)| p)
+                    .filter(|p| {
+                        p.client_type == ClientType::Controller && p.display_id == "primary"
+                    })
+                    .filter(|p| matches!(p.state, PeerState::Connected | PeerState::Disconnected))
+                    .filter_map(|p| p.channel.clone().filter(ChannelTx::is_open))
+                    .collect();
+                for channel in &channels {
                     channel.send_typed(kind, payload);
                 }
                 channels.len()

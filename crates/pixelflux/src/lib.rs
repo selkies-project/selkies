@@ -214,6 +214,8 @@ pub mod pipeline;
 /// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink and host capture.
 #[cfg(target_os = "linux")]
 pub mod pipewire;
+/// The session's runtime directory, or this user's own where none is set.
+pub mod runtime_dir;
 /// X11/XShm capture loop, stripe dispatch, and per-stripe change detection.
 #[cfg(target_os = "linux")]
 pub mod x11;
@@ -1190,10 +1192,13 @@ pub(crate) fn memfd_create(name: &std::ffi::CStr, flags: libc::c_uint) -> libc::
 ///
 /// Lowercased driver name, or an empty string if the node is unusable or has no driver link.
 pub(crate) fn get_gpu_driver(card_index: i32) -> String {
-    if !std::path::Path::new(&format!("/dev/dri/renderD{}", 128 + card_index)).exists() {
+    if !std::path::Path::new(&render_node_path(card_index)).exists() {
         return String::new();
     }
-    let path = format!("/sys/class/drm/renderD{}/device/driver", 128 + card_index);
+    let path = format!(
+        "/sys/class/drm/{}/device/driver",
+        render_node_name(card_index)
+    );
     match std::fs::read_link(&path) {
         Ok(link_path) => link_path.to_string_lossy().to_lowercase(),
         Err(_) => String::new(),
@@ -1357,9 +1362,22 @@ fn auto_render_node(auto_gpu: &str) -> Option<String> {
     auto_select_render_node(parse_auto_gpu(auto_gpu)?.as_deref())
 }
 
-/// The index `encode_node_index` counts a render node path by (`/dev/dri/renderD{128 + idx}`).
+/// The device name of render node `index`, `renderD{128 + index}`. The minor is counted in
+/// i64, so every index names a node, one the kernel never made as well, which then fails as
+/// missing.
+pub fn render_node_name(index: i32) -> String {
+    format!("renderD{}", 128 + i64::from(index))
+}
+
+/// The device path of render node `index` (`render_node_name`).
+pub fn render_node_path(index: i32) -> String {
+    format!("/dev/dri/{}", render_node_name(index))
+}
+
+/// The index `encode_node_index` counts a render node path by (`render_node_path`).
 fn render_node_index(path: &str) -> Option<i32> {
-    Some(path.strip_prefix("/dev/dri/renderD")?.parse::<i32>().ok()? - 128)
+    let minor = path.strip_prefix("/dev/dri/renderD")?.parse::<i64>().ok()?;
+    i32::try_from(minor.checked_sub(128)?).ok()
 }
 
 /// The index of the first render node present, which a capture that names none encodes on:
@@ -3338,6 +3356,16 @@ fn reconcile_host_layouts(state: &mut AppState) {
                 // Unanswered: the host has not ruled, so its announced mode may still be
                 // the one from before the request.
                 None => continue,
+                Some(_)
+                    if host.output_size_pending(id)
+                        && pending.issued.elapsed() < wayland::host::LAYOUT_DEADLINE =>
+                {
+                    // The portal session feeding this output is still opening, or its stream
+                    // has not negotiated a size: wait for that size, as long as a host may take
+                    // to rule, rather than settle on the output's own mode, which may be
+                    // another monitor's.
+                    continue;
+                }
                 Some(_) => host_layout_resolution(pending.want, host.current_output_size(id)),
             },
             None => None,
@@ -3922,7 +3950,7 @@ fn start_capture_on_display(
         if !state.render_node_path.is_empty()
             && !state
                 .render_node_path
-                .contains(&format!("renderD{}", 128 + encode_node_idx))
+                .contains(&render_node_name(encode_node_idx))
         {
             different_gpu = true;
         }
@@ -4011,6 +4039,7 @@ fn start_capture_on_display(
             display_id,
             wayland::frontend::PendingHostLayout {
                 epoch,
+                issued: Instant::now(),
                 want: (settings.width, settings.height),
                 geometry_waiters: std::mem::take(&mut geometry_waiters),
             },
@@ -7401,7 +7430,7 @@ fn node_gpu_name(node_index: i32) -> String {
     names
         .entry(node_index)
         .or_insert_with(|| {
-            let path = format!("/dev/dri/renderD{}", 128 + node_index);
+            let path = render_node_path(node_index);
             gpu_render_init(std::path::Path::new(&path))
                 .map(|(_gbm, mut renderer)| gl_renderer_name(&mut renderer))
                 .unwrap_or_default()
@@ -9539,7 +9568,8 @@ impl Compositor {
     /// False when the id is taken, the geometry/scale is invalid, the rectangle overlaps a
     /// live output, or the GPU render target cannot be allocated. Capture reconfigures
     /// (`start_capture` on an existing output) resize without this validation, so a
-    /// multi-step relayout must stay overlap-free at every step by caller ordering.
+    /// multi-step relayout must stay overlap-free at every step by caller ordering. A side
+    /// past `MAX_CAPTURE_DIM`, the bound capture settings are held to, is an error.
     pub fn create_output(
         &self,
         id: u32,
@@ -9549,6 +9579,11 @@ impl Compositor {
         y: i32,
         scale: f64,
     ) -> Result<bool, Error> {
+        if width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+            return Err(Error::Settings(format!(
+                "output {width}x{height} is past {MAX_CAPTURE_DIM} pixels a side"
+            )));
+        }
         let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
         self.send(ThreadCommand::CreateOutput {
             id,
@@ -10265,7 +10300,7 @@ mod gpu_bring_up_tests {
     #[ignore]
     fn gpu_bring_up_fails_whole_on_a_target_the_allocator_refuses() {
         let index = first_render_node_index().expect("needs a render node");
-        let node = format!("/dev/dri/renderD{}", 128 + index);
+        let node = render_node_path(index);
         let path = std::path::Path::new(&node);
         let err = gpu_bring_up(path, 0, 0)
             .err()
@@ -11807,6 +11842,21 @@ impl ScreenCapture {
             crate::wayland::outclient::hold_spare_screens(&path, keep, (width, height))
         }
         .map_err(Error::Capture)
+    }
+
+    /// Whether the app compositor advertises a data-control manager, which every other
+    /// `clipboard_*_app` call needs; an error only when it could not be asked.
+    pub fn clipboard_data_control_app(&self, display: &str) -> Result<bool, Error> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::wayland::dcclient::offers_data_control(&app_socket_path(display)?)
+                .map_err(Error::Capture)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = display;
+            Ok(false)
+        }
     }
 
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
@@ -13472,6 +13522,26 @@ mod encode_node_tests {
     fn auto_gpu_off_picks_nothing() {
         assert_eq!(auto_render_node("false"), None);
         assert_eq!(auto_render_node(""), None);
+    }
+
+    /// An index past every render node, which a Python caller may pass, names a node that
+    /// does not exist, and the probe answers for it as for any missing node.
+    #[test]
+    fn an_index_past_every_render_node_is_probed_as_a_missing_one() {
+        assert_eq!(
+            super::render_node_path(i32::MAX),
+            "/dev/dri/renderD2147483775"
+        );
+        assert_eq!(
+            render_node_index("/dev/dri/renderD2147483775"),
+            Some(i32::MAX)
+        );
+        assert_eq!(render_node_index("/dev/dri/renderD2147483776"), None);
+        assert_eq!(
+            render_node_index("/dev/dri/renderD-9223372036854775808"),
+            None
+        );
+        let _ = super::hardware_encoders(i32::MAX, "");
     }
 }
 

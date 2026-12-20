@@ -15,7 +15,8 @@
  * tiles under the header toggles the streams; a
  * touch client gets the soft keys under the tiles; every panel is a section
  * below, each folding on its own, but one that is only a dialog (the apps),
- * whose row opens it, and the footer carries the citation. The sections hold the
+ * whose row opens it, and the footer carries the citation, under the credit to
+ * Selkies where the deployment goes by another name. The sections hold the
  * same panels the toolbar carries, drawn in this layout's own skin
  * (`sidebar.css`), and the stats section's switch lays the strip over the
  * stream. Entering fullscreen or gaming mode folds the drawer, and the
@@ -38,7 +39,7 @@ import { CardList } from "@/panels/catalog-bodies";
 import { SwitchRow } from "@/panels/controls";
 import { useDisplayChoices } from "@/panels/tools";
 import { SoftKeys } from "@/panels/soft-keys";
-import { CiteLink } from "@/panels/shortcuts";
+import { CiteLink, PoweredBy } from "@/panels/shortcuts";
 import { StatsSection } from "@/panels/stats";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
@@ -141,8 +142,9 @@ export default function SidebarLayout() {
   const handleSize = React.useMemo(() => ({ width: 0, height: HANDLE_HEIGHT }), []);
   const handleTop = place({ x: 0, y: handleAt }, viewport, handleSize).y;
   const drag = React.useRef<{ startY: number; startTop: number; moved: boolean } | null>(null);
-  // Hidden for a viewer and in gaming mode; entering fullscreen folds the drawer.
-  const shown = open && !d.isViewer && !d.isGamingMode;
+  // Hidden for a plain viewer and in gaming mode; a view-only share keeps the display switcher.
+  const viewerShare = d.isViewer && d.isViewShare;
+  const shown = open && (!d.isViewer || viewerShare) && !d.isGamingMode;
   useChromeEvents({ open: shown, onToggle: () => setOpen((value) => !value), onFullscreen: () => setOpen(false) });
 
   const onHandleDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -177,7 +179,7 @@ export default function SidebarLayout() {
       );
     }
     const Body = panel.Body;
-    return Body ? <Body place="section" /> : null;
+    return Body ? <Body place="section" active={shown} /> : null;
   };
 
   const actions = useActions();
@@ -190,7 +192,7 @@ export default function SidebarLayout() {
 
   return (
     <>
-      {!d.isViewer && !d.isGamingMode && (
+      {(!d.isViewer || viewerShare) && !d.isGamingMode && (
         <div className="toggle-handle sidebar-skin fixed z-[2010]" style={{ top: handleTop }} role="button" aria-label={handleLabel} title={handleLabel}
           onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={onHandleUp}>
           <div className="toggle-indicator" />
@@ -198,7 +200,7 @@ export default function SidebarLayout() {
       )}
       <aside className={`sidebar z-[2000] ${shown ? "is-open" : ""}`} aria-hidden={!shown}>
         <header className="sidebar-header">
-          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer">
+          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t("projectLinkTitled", { title: d.uiTitle })}>
             {d.uiShowLogo && <SelkiesLogo width={30} height={30} />}
             <h2>{d.uiTitle}</h2>
           </a>
@@ -217,10 +219,11 @@ export default function SidebarLayout() {
           </div>
         )}
 
-        {(displayChoices.length > 0 || (d.renderable.secondScreen && d.renderable.secondScreenDuplicate)) && (() => {
+        {(displayChoices.length > 0 || (!d.isViewer && !d.isViewShare && d.renderable.secondScreen && d.renderable.secondScreenDuplicate)) && (() => {
           const current = displayChoices.find((choice) => choice.id === d.displayId) ?? displayChoices[0];
           const label = d.gridView ? t('sections.screen.displayGridButton') : current?.label;
-          const manager = d.renderable.secondScreen && d.renderable.secondScreenDuplicate;
+          const shareView = d.isViewer || d.isViewShare;
+          const manager = !shareView && d.renderable.secondScreen && d.renderable.secondScreenDuplicate;
           return (
             <div className="sidebar-action-buttons display-switcher">
               {displayChoices.length > 0 && (
@@ -243,18 +246,24 @@ export default function SidebarLayout() {
                             <Monitor className="size-4" />
                             <Clip>{choice.label}</Clip>
                           </MenuItem>
-                          <MenuItem className="display-switcher-item display-switcher-open-window size-(--menu-item-h) min-w-(--menu-item-h) justify-center p-0"
-                            aria-label={openLabel} title={openLabel} onClick={() => d.openDisplayWindow(choice.id)}>
-                            <ExternalLink className="size-4" />
-                          </MenuItem>
+                          {!shareView && (
+                            <MenuItem className="display-switcher-item display-switcher-open-window size-(--menu-item-h) min-w-(--menu-item-h) justify-center p-0"
+                              aria-label={openLabel} title={openLabel} onClick={() => d.openDisplayWindow(choice.id)}>
+                              <ExternalLink className="size-4" />
+                            </MenuItem>
+                          )}
                         </div>
                       );
                     })}
-                    <MenuSeparator />
-                    <MenuItem className="display-switcher-item display-switcher-grid" title={t('sections.screen.displayGridMenu')} onClick={d.toggleGridView}>
-                      <LayoutGrid className="size-4" />
-                      <Clip>{t('sections.screen.displayGridMenu')}</Clip>
-                    </MenuItem>
+                    {!shareView && (
+                      <>
+                        <MenuSeparator />
+                        <MenuItem className="display-switcher-item display-switcher-grid" title={t('sections.screen.displayGridMenu')} onClick={d.toggleGridView}>
+                          <LayoutGrid className="size-4" />
+                          <Clip>{t('sections.screen.displayGridMenu')}</Clip>
+                        </MenuItem>
+                      </>
+                    )}
                     {manager && (
                       <MenuItem className="display-switcher-item display-switcher-manager" title={t('sections.screen.displayManagerMenu')} onClick={() => d.openDialog("displays")}>
                         <Settings2 className="size-4" />
@@ -292,6 +301,7 @@ export default function SidebarLayout() {
 
         {actions.cite && (
           <footer className="sidebar-footer">
+            <PoweredBy />
             <CiteLink />
           </footer>
         )}

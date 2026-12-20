@@ -1695,6 +1695,9 @@ impl Desktop {
 
     /// The themed or self-published icon of a window at the current scale.
     ///
+    /// The application id is the client's own choice, so it is looked up as a name alone: one
+    /// with a path separator can match an installed entry, but names no icon or entry file.
+    ///
     /// # Arguments
     /// * `index` - Index into the window list.
     pub fn toplevel_icon(&mut self, index: usize) -> Option<Arc<Pixmap>> {
@@ -1706,19 +1709,24 @@ impl Desktop {
         }
         let size = (self.panel_icon_size() * scale) as u32;
         let app_id = self.toplevels[index].app_id.clone();
-        let mut icon = if app_id.is_empty() {
-            None
-        } else {
+        let is_name = !app_id.is_empty() && !app_id.contains('/');
+        let mut icon = if is_name {
             self.icons.get(&app_id, size)
+        } else {
+            None
         };
         if icon.is_none()
             && !app_id.is_empty()
-            && let Some(name) = entries::icon_for_app_id(&self.apps.entries, &app_id)
-                .or_else(|| entries::load_entry(&format!("{app_id}.desktop")).and_then(|e| e.icon))
+            && let Some(name) = entries::icon_for_app_id(&self.apps.entries, &app_id).or_else(|| {
+                is_name
+                    .then(|| entries::load_entry(&format!("{app_id}.desktop")))
+                    .flatten()
+                    .and_then(|e| e.icon)
+            })
         {
             icon = self.icons.get(&name, size);
         }
-        if icon.is_none() {
+        if icon.is_none() && is_name {
             let lower = app_id.to_lowercase();
             let short = lower.rsplit('.').next().unwrap_or("").to_string();
             if !short.is_empty() && short != lower {

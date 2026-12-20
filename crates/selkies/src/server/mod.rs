@@ -473,6 +473,24 @@ pub async fn run() -> Result<(), String> {
     files_state.set_hooks(hooks);
     files::dialogs::clear_earlier_runs();
     files::dialogs::attach(&files_state);
+    if settings().media_player().on {
+        let input = Arc::downgrade(&dispatcher);
+        let (pages, announce) = (files_state.clone(), files_state.clone());
+        crate::media::watch(
+            tokio::runtime::Handle::current(),
+            move || {
+                let input = input.upgrade();
+                async move { input?.session_bus().await }
+            },
+            crate::media::sound_server(),
+            move || pages.hooks().sessions.map_or(0, |s| s.controller_pages()),
+            move |kind, payload| {
+                if let Some(sessions) = announce.hooks().sessions {
+                    sessions.announce(kind, payload);
+                }
+            },
+        );
+    }
     if let Some(audit) = http::audit::current() {
         crate::webcam::demand::install_audit_sink(Arc::new(stack::DemandAudit(audit)));
     }
@@ -484,6 +502,7 @@ pub async fn run() -> Result<(), String> {
         files::routes().with_state(files_state.clone()),
         ws::routes().with_state(service.clone()),
         crate::webrtc::routes().with_state(rtc_service.clone()),
+        crate::media::routes(),
     ];
     if settings().pelorus().on {
         crate::pelorus::apps::install(apps);

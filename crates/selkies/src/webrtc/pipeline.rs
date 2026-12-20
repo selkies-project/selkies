@@ -71,6 +71,7 @@ pub struct PipelineConfig {
     pub cpu_encode_threading: bool,
     pub video_streaming_mode: bool,
     pub use_paint_over_quality: bool,
+    pub video_lossless_still: bool,
     pub video_paintover_crf: i64,
     pub video_paintover_burst_frames: i64,
     pub scale: f64,
@@ -320,6 +321,7 @@ impl PixelPipeline {
             ten_bit: c.video_10bit,
             streaming: c.video_streaming_mode,
             use_paint_over_quality: c.use_paint_over_quality,
+            lossless_still: c.video_lossless_still,
             capture_cursor: c.capture_cursor,
             cursor_size_cap_hint: cap,
             cpu_encode_threading: c.cpu_encode_threading,
@@ -811,6 +813,11 @@ impl MediaPipeline for Handle {
             "video_fullcolor" => p.store(|c| {
                 let changed = c.video_fullcolor != as_bool;
                 c.video_fullcolor = as_bool;
+                changed
+            }),
+            "video_lossless_still" => p.store(|c| {
+                let changed = c.video_lossless_still != as_bool;
+                c.video_lossless_still = as_bool;
                 changed
             }),
             "video_10bit" => p.store(|c| {

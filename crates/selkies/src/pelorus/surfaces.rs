@@ -67,7 +67,7 @@ pub fn read_shell() -> Option<Shell> {
 
     let deadline = Instant::now() + SHELL_TIMEOUT;
     let env = crate::wm::launch_env()?;
-    let path = selkies_draw::style::desktop_socket_path(|name| env.get(name).cloned());
+    let path = selkies_draw::style::desktop_socket(|name| env.get(name).cloned()).ok()?;
     let fd = socket::socket(
         AddressFamily::Unix,
         SockType::Stream,

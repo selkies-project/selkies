@@ -183,11 +183,12 @@ export type DataChannelMessage =
 	| { type: 'display_config_update'; data: DisplayConfig }
 	| { type: 'print_document'; data: PrintDocument }
 	| { type: 'file_dialog'; data: Record<string, unknown> }
+	| { type: 'media_player'; data: Record<string, unknown> }
 	| { type: 'cc_rate'; data?: { kbps: number } | null };
 
 /** The messages the server sends whose `data` is an object. */
 const DATA_MESSAGES: readonly string[] = ['pipeline', 'stream_info', 'stream_stats', 'latency_measurement', 'server_settings',
-	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'cursor'];
+	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'media_player', 'cursor'];
 /** The messages whose `data` is an object, null, or left out. */
 const OPTIONAL_DATA_MESSAGES: readonly string[] = ['connection', 'system', 'cc_rate', 'ping', 'display_owner', 'page_visibility'];
 /** The clipboard's messages. */
@@ -456,6 +457,7 @@ export class WebRTCClient {
     ondisplayconfig!: ((config: DisplayConfig) => void) | null;
     onprintdocument!: ((doc: PrintDocument) => void) | null;
     onfiledialog!: ((message: Record<string, unknown>) => void) | null;
+    onmediaplayer!: ((message: Record<string, unknown>) => void) | null;
     onccrate!: ((...args: [number]) => void) | null;
     streams!: [kind: string, streams: readonly MediaStream[]][];
 	/**
@@ -593,6 +595,7 @@ export class WebRTCClient {
 		
 		this.onprintdocument = null;
 		this.onfiledialog = null;
+		this.onmediaplayer = null;
 
 		
 		this.onccrate = null;
@@ -1095,16 +1098,17 @@ export class WebRTCClient {
 
 	/**
 	 * Whether a message rides the ordered queue: multipart clipboard sequences
-	 * must reassemble in sequence, and `server_settings` and
-	 * `display_settings` snapshots are last-wins, so a slow-inflating one must
-	 * not be overtaken by a newer plain one. Everything else (cursor, ping, stats, system actions) routes
+	 * must reassemble in sequence, and `server_settings`,
+	 * `display_settings`, and `media_player` snapshots are last-wins, so a
+	 * slow-inflating one must not be overtaken by a newer plain one. Everything else (cursor, ping, stats, system actions) routes
 	 * on arrival so a long clipboard decode cannot delay it.
 	 * @param msg
 	 * @returns
 	 */
 	_requiresOrderedDelivery(msg: DataChannelMessage): boolean {
 		return typeof msg.type === 'string' &&
-			(msg.type.startsWith('clipboard-msg') || msg.type === 'server_settings' || msg.type === 'display_settings');
+			(msg.type.startsWith('clipboard-msg') || msg.type === 'server_settings' || msg.type === 'display_settings'
+				|| msg.type === 'media_player');
 	}
 
 	/**
@@ -1218,6 +1222,10 @@ export class WebRTCClient {
 			if (this.onfiledialog !== null) {
 				this.onfiledialog(msg.data);
 			}
+		} else if (msg.type === 'media_player') {
+			if (this.onmediaplayer !== null) {
+				this.onmediaplayer(msg.data);
+			}
 		} else if (msg.type === 'cc_rate') {
 			if (this.onccrate !== null && msg.data) {
 				this.onccrate(msg.data.kbps);
@@ -1277,6 +1285,16 @@ export class WebRTCClient {
 	}
 
 	/**
+	 * Takes the data channel as it is now; the result tells whether sends
+	 * still go out on it, for a transfer that a later connection's channel
+	 * must not go on with.
+	 */
+	holdDataChannel(): () => boolean {
+		const ch = this._send_channel;
+		return (): boolean => ch === this._send_channel && this.dataChannelOpen();
+	}
+
+	/**
 	 * Resolves once queued sends (including the asynchronous gzip queue) have
 	 * reached the channel and its buffered amount is below `threshold`. Bulk
 	 * senders call this between chunks; without it a burst overflows the SCTP
@@ -1284,7 +1302,8 @@ export class WebRTCClient {
 	 * the session. It resumes on the `bufferedamountlow` event rather than a
 	 * poll: polling lets the buffer drain to empty between chunks, which
 	 * collapses throughput, while keeping about `threshold` bytes queued keeps
-	 * the pipe full and still yields the channel to input and stats.
+	 * the pipe full and still yields the channel to input and stats. A channel
+	 * that closes drains no more, so that ends the wait too.
 	 * @param threshold Bytes.
 	 */
 	async waitForDataChannelDrain(threshold: number = 1024 * 1024): Promise<void> {
@@ -1293,8 +1312,13 @@ export class WebRTCClient {
 		if (!ch || ch.readyState !== 'open' || ch.bufferedAmount <= threshold) return;
 		ch.bufferedAmountLowThreshold = threshold;
 		await new Promise((resolve: (value: void) => void): void => {
-			const done = (): void => { ch.removeEventListener('bufferedamountlow', done); resolve(); };
+			const done = (): void => {
+				ch.removeEventListener('bufferedamountlow', done);
+				ch.removeEventListener('close', done);
+				resolve();
+			};
 			ch.addEventListener('bufferedamountlow', done);
+			ch.addEventListener('close', done);
 			if (ch.readyState !== 'open' || ch.bufferedAmount <= threshold) done();
 		});
 	}

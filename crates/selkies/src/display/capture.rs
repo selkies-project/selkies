@@ -165,6 +165,8 @@ pub struct DisplayCapture {
     pub ten_bit: bool,
     pub streaming: bool,
     pub use_paint_over_quality: bool,
+    /// The still screen's exact pixels sent beside the video (`video_lossless_still`).
+    pub lossless_still: bool,
     pub capture_cursor: bool,
     /// The input handler's DPI-scaled cursor cap; 0 for none.
     pub cursor_size_cap_hint: i32,
@@ -240,7 +242,7 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     }
 
     cs.use_paint_over_quality = p.use_paint_over_quality;
-    cs.still_lossless = server.video_lossless_still().on;
+    cs.still_lossless = p.lossless_still;
     cs.paint_over_trigger_frames = 15;
     cs.damage_block_threshold = 10;
     cs.damage_block_duration = 20;
@@ -291,7 +293,9 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
 }
 
 /// Whether two capture settings agree on everything structural, so a running capture is kept
-/// across a reconfiguration: the codec, the encoder path, its threading, the chroma, the bit depth, the rate-control mode, and the capture source (a VNC URL change switches the backend). Everything else applies live.
+/// across a reconfiguration: the codec, the encoder path, its threading, the chroma, the bit depth,
+/// the rate-control mode, whether the still screen's exact pixels are sent, and the capture
+/// source (a VNC URL change switches the backend). Everything else applies live.
 pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
     a.codec == b.codec
         && a.use_cpu == b.use_cpu
@@ -300,6 +304,7 @@ pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
         && a.video_bit_depth == b.video_bit_depth
         && a.video_cbr_mode == b.video_cbr_mode
         && a.vnc_url == b.vnc_url
+        && a.still_lossless == b.still_lossless
 }
 
 /// The cursor payload a client is sent: the PNG as base64, the image's real pixel size (not
@@ -392,6 +397,14 @@ mod tests {
             ..CaptureSettings::default()
         };
         assert!(!structurally_same(&a, &d));
+        let tiles = CaptureSettings {
+            still_lossless: !a.still_lossless,
+            ..CaptureSettings::default()
+        };
+        assert!(
+            !structurally_same(&a, &tiles),
+            "the still tiles' sink is made as a capture starts"
+        );
         let e = CaptureSettings {
             video_crf: a.video_crf + 1,
             ..CaptureSettings::default()
@@ -424,6 +437,7 @@ mod tests {
             ten_bit: true,
             streaming: true,
             use_paint_over_quality: false,
+            lossless_still: true,
             capture_cursor: true,
             cursor_size_cap_hint: 0,
             cpu_encode_threading: false,
@@ -431,7 +445,9 @@ mod tests {
         populate_capture_settings(&mut cs, &server, &display);
         assert_eq!(cs.codec, Codec::Vp9);
         assert_eq!(cs.target_fps, 72.0);
-        assert!(cs.video_cbr_mode && cs.video_fullcolor && cs.video_streaming_mode);
+        assert!(
+            cs.video_cbr_mode && cs.video_fullcolor && cs.video_streaming_mode && cs.still_lossless
+        );
         assert_eq!(
             (cs.video_bit_depth, cs.video_bitrate_kbps, cs.video_crf),
             (10, 8000, 30)
@@ -509,6 +525,7 @@ mod tests {
                 ten_bit: false,
                 streaming: false,
                 use_paint_over_quality: true,
+                lossless_still: false,
                 capture_cursor: true,
                 cursor_size_cap_hint: 0,
                 cpu_encode_threading: true,
@@ -542,6 +559,7 @@ mod tests {
             ten_bit: false,
             streaming: false,
             use_paint_over_quality: true,
+            lossless_still: false,
             capture_cursor: true,
             cursor_size_cap_hint: 0,
             cpu_encode_threading: true,

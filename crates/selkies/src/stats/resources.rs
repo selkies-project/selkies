@@ -745,8 +745,9 @@ pub(crate) fn gpu_node_where(
     }
     if let Some(id) = gpu_id
         && id >= 0
+        && let Ok(id) = i32::try_from(id)
     {
-        let node = format!("/dev/dri/renderD{}", 128 + id);
+        let node = pixelflux::render_node_path(id);
         if exists(&node) {
             return node;
         }
@@ -2071,6 +2072,11 @@ mod tests {
         );
         assert_eq!(gpu_node_where(None, "", exists), "", "or no ID was given");
         assert_eq!(gpu_node_where(Some(-1), "", exists), "");
+        assert_eq!(
+            gpu_node_where(Some(i64::MAX), "", |_| true),
+            "",
+            "nor past every render node"
+        );
     }
 
     #[test]

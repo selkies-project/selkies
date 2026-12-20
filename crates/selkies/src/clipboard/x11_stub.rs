@@ -95,6 +95,11 @@ impl X11Monitor {
     pub fn offer(&self, _entries: Vec<Entry>) -> Result<bool, String> {
         Ok(false)
     }
+
+    /// No monitor runs to clear a selection through.
+    pub fn clear(&self) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// No X display has a socket off Linux.

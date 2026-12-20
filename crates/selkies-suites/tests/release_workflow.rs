@@ -291,10 +291,10 @@ fn a_release_version_is_one_every_packager_orders() {
         );
     }
 
-    // The draft names the commit the run built, which the tag is on; left to GitHub, a draft
-    // names the default branch's head by the time it is published
+    // The release names the commit the run built, which the tag is on, not the default branch's
+    // head by the time the run publishes it
     checks.check(
-        "the draft release names the commit the run built",
+        "the release names the commit the run built",
         text.contains("target_commitish: ${{ github.sha }}"),
         "",
     );
@@ -633,7 +633,7 @@ fn downloads(body: &str) -> Vec<Option<String>> {
 fn releases_download_their_files_and_no_other_artifact() {
     let mut checks = Checks::new("release-downloads");
     for (file, name, reference) in [
-        ("release.yaml", "draft-release", true),
+        ("release.yaml", "release", true),
         ("ci.yaml", "pre-release", false),
     ] {
         let takes = downloads(job(&workflow(file), name));
@@ -1194,7 +1194,7 @@ fn release_jobs_run_where_and_in_the_order_they_should() {
     }
 
     let published = workflow("release-published.yaml");
-    for name in ["latest", "pypi-pcmflux", "pypi-pixelflux", "pypi"] {
+    for name in ["read", "latest", "pypi-pcmflux", "pypi-pixelflux", "pypi"] {
         checks.check(
             &format!("published {name} is restricted to canonical Selkies"),
             job(&published, name).contains(&restricted),
@@ -1207,12 +1207,12 @@ fn release_jobs_run_where_and_in_the_order_they_should() {
         .collect();
     checks.check(
         "PCM wheels publish first",
-        order[1].1 == ["pypi-pcmflux"],
+        order[0].1 == ["read"] && order[1].1 == ["read", "pypi-pcmflux"],
         format!("{order:?}"),
     );
     checks.check(
         "Selkies publishes after PCM and PixelFlux",
-        order[2].1 == ["pypi-pixelflux"],
+        order[2].1 == ["read", "pypi-pixelflux"],
         format!("{order:?}"),
     );
 

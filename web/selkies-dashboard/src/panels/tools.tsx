@@ -73,7 +73,7 @@ export function useDisplayChoices(): DisplayChoice[] {
   const d = useDashboard();
   const reported = Number(d.serverSettings?.display_count?.value);
   const count = Number.isFinite(reported) && reported >= 1 ? Math.min(8, Math.trunc(reported)) : 2;
-  if (!d.renderable.secondScreen || !d.renderable.secondScreenDuplicate || d.isViewer || count < 2) return [];
+  if (!d.renderable.secondScreen || !d.renderable.secondScreenDuplicate || (d.isViewer && !d.isViewShare) || count < 2) return [];
   return Array.from({ length: count }, (_, index): DisplayChoice => {
     const number = index + 1;
     return {
@@ -94,28 +94,33 @@ export function useDisplayTools(): ToolSpec[] {
   const choices = useDisplayChoices();
   if (choices.length === 0) return [];
   const current = choices.find((choice) => choice.id === d.displayId) ?? choices[0];
+  const shareView = d.isViewer || d.isViewShare;
   const menu: NonNullable<ToolSpec["menu"]> = choices.map((choice) => ({
     key: `display-${choice.number}`,
     label: choice.label,
     run: () => d.switchDisplay(choice.id),
-    iconAction: {
-      label: t('sections.screen.displayOpenWindowTitle', { n: choice.number }),
-      icon: <ExternalLink className="size-4" />,
-      run: () => d.openDisplayWindow(choice.id),
-    },
+    ...(shareView ? {} : {
+      iconAction: {
+        label: t('sections.screen.displayOpenWindowTitle', { n: choice.number }),
+        icon: <ExternalLink className="size-4" />,
+        run: () => d.openDisplayWindow(choice.id),
+      },
+    }),
   }));
-  menu.push({
-    key: "display-grid",
-    label: t('sections.screen.displayGridMenu'),
-    run: d.toggleGridView,
-    separatorBefore: true,
-  });
-  if (d.renderable.secondScreenDuplicate) {
+  if (!shareView) {
     menu.push({
-      key: "display-manager",
-      label: t('sections.screen.displayManagerMenu'),
-      run: () => d.openDialog("displays"),
+      key: "display-grid",
+      label: t('sections.screen.displayGridMenu'),
+      run: d.toggleGridView,
+      separatorBefore: true,
     });
+    if (d.renderable.secondScreenDuplicate) {
+      menu.push({
+        key: "display-manager",
+        label: t('sections.screen.displayManagerMenu'),
+        run: () => d.openDialog("displays"),
+      });
+    }
   }
   const title = t('sections.screen.displaySwitcherTitle');
   return [{
@@ -156,13 +161,14 @@ export function useMainTools(bar: BarState): ToolSpec[] {
   const actions = useActions();
   const { barStrip, toggleBarStrip } = useBarPrefs();
   const displayTools = useDisplayTools();
+  const shareView = d.isViewer || d.isViewShare;
   const specs: ToolSpec[] = [
-    { key: "settings", label: t('topMenu.settings'), active: bar.settingsOpen, className: "settings-button", icon: <Settings2 className="size-4" />, run: bar.toggleSettings },
+    ...(shareView ? [] : [{ key: "settings", label: t('topMenu.settings'), active: bar.settingsOpen, className: "settings-button", icon: <Settings2 className="size-4" />, run: bar.toggleSettings }]),
     ...displayTools,
     ...shownFloats(ctx).map(({ id, title, icon: Icon }): ToolSpec => (
       { key: id, label: t(title), active: !!bar.floating[id], icon: Icon && <Icon className="size-4" />, run: () => bar.toggleFloating(id) })),
   ];
-  if (!d.isViewer && d.renderable.secondScreen && d.renderable.secondScreenDuplicate) {
+  if (!shareView && d.renderable.secondScreen && d.renderable.secondScreenDuplicate) {
     specs.push({
       key: "display-manager",
       label: t('sections.screen.displayManagerButton'),
@@ -173,7 +179,7 @@ export function useMainTools(bar: BarState): ToolSpec[] {
   }
   if (actions.stats) specs.push(actionSpec(actions.stats));
   if (actions.fullscreen) specs.push(actionSpec(actions.fullscreen));
-  if (d.layout.id === "edge") {
+  if (d.layout.id === "edge" && !shareView) {
     specs.push({ key: "figures-strip", label: t('topMenu.figuresStrip'), active: barStrip, className: "figures-strip-button", icon: <Activity className="size-4" />, run: toggleBarStrip });
   }
   return specs;
@@ -216,6 +222,7 @@ export function useToolboxHasItems(): boolean {
   const d = useDashboard();
   const ctx = usePanelContext();
   const { streams } = useActions();
+  if (d.isViewer || d.isViewShare) return false;
   const panels = PANELS.some((panel) => panel.kind === "panel" && !panel.floats && panel.shown(ctx, "menu"));
   // The gamepad's input switch is the floating gamepads panel's, not the menu's.
   return streams.some((stream) => !stream.input) || panels || (!d.isSecondaryDisplay && d.renderable.secondScreen);
