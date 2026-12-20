@@ -317,7 +317,8 @@ fn request_path(sender: &str, token: &str) -> zbus::Result<OwnedObjectPath> {
 }
 
 /// Send a dialog's `Response` to the application that asked, as the portal does: GTK listens for
-/// it with no match rule, so a broadcast never reaches it.
+/// it with no match rule, so a broadcast never reaches it. Its `uris` are there on every outcome,
+/// empty where nothing was picked, as the portal sends them: GTK 3 reads them unchecked.
 async fn respond(
     connection: &Connection,
     caller: Option<&UniqueName<'_>>,
@@ -329,11 +330,8 @@ async fn respond(
         Answer::Cancelled => (1, Vec::new()),
         Answer::Failed => (2, Vec::new()),
     };
-    let mut results: HashMap<&str, Variant<'_>> = HashMap::new();
-    if code == 0 {
-        let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
-        results.insert("uris", Variant::from(uris));
-    }
+    let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
+    let results = HashMap::from([("uris", Variant::from(uris))]);
     let sent = match SignalEmitter::new(connection, path.as_ref()) {
         Ok(emitter) => {
             let emitter = match caller {
@@ -1076,7 +1074,7 @@ mod tests {
             path.as_str().to_string()
         }
 
-        /// The next `Response` on `path`: its code and URIs.
+        /// The next `Response` on `path`: its code and URIs, which every `Response` carries.
         async fn response(&mut self, path: &str) -> (u32, Vec<String>) {
             use futures::StreamExt;
             loop {
@@ -1093,10 +1091,8 @@ mod tests {
                 }
                 let (code, results): (u32, HashMap<String, OwnedVariant>) =
                     message.body().deserialize().unwrap();
-                let uris = results
-                    .get("uris")
-                    .map(|v| <Vec<String>>::try_from(v.try_clone().unwrap()).unwrap())
-                    .unwrap_or_default();
+                let uris = results.get("uris").expect("a response carries its URIs");
+                let uris = <Vec<String>>::try_from(uris.try_clone().unwrap()).unwrap();
                 return (code, uris);
             }
         }
