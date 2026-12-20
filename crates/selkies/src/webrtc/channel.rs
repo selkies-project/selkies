@@ -18,7 +18,7 @@
 //! peer acknowledged everything the channel sent before it (`send_still`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -56,6 +56,8 @@ enum Sink {
 #[derive(Clone)]
 pub struct ChannelTx {
     tx: mpsc::UnboundedSender<ChannelOut>,
+    /// Messages queued for the writer or being handed over by it.
+    writing: Arc<AtomicUsize>,
     sink: Sink,
     gz: Arc<AtomicBool>,
     open: Arc<AtomicBool>,
@@ -82,6 +84,8 @@ impl ChannelTx {
         let open = Arc::new(AtomicBool::new(true));
         let writer_open = open.clone();
         let writer = channel.clone();
+        let writing = Arc::new(AtomicUsize::new(0));
+        let written = writing.clone();
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
                 let sent = match out {
@@ -98,10 +102,12 @@ impl ChannelTx {
                         writer_open.store(false, Ordering::Relaxed);
                     }
                 }
+                written.fetch_sub(1, Ordering::Release);
             }
         });
         ChannelTx {
             tx,
+            writing,
             sink: Sink::Channel(channel),
             gz: Arc::new(AtomicBool::new(false)),
             open,
@@ -116,12 +122,19 @@ impl ChannelTx {
             ChannelTx {
                 sink: Sink::Record,
                 tx,
+                writing: Arc::default(),
                 gz: Arc::new(AtomicBool::new(false)),
                 open: Arc::new(AtomicBool::new(true)),
                 still: Arc::default(),
             },
             rx,
         )
+    }
+
+    /// Queue a message for the writer.
+    fn write(&self, out: ChannelOut) {
+        self.writing.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(out);
     }
 
     /// Whether the channel still takes messages.
@@ -147,7 +160,7 @@ impl ChannelTx {
     /// Send a string as it is.
     pub fn send_text(&self, text: impl Into<String>) {
         if self.is_open() {
-            let _ = self.tx.send(ChannelOut::Text(text.into()));
+            self.write(ChannelOut::Text(text.into()));
         }
     }
 
@@ -165,17 +178,17 @@ impl ChannelTx {
         }
         if self.gz() {
             if let Some(bytes) = gz {
-                let _ = self.tx.send(ChannelOut::Binary(bytes));
+                self.write(ChannelOut::Binary(bytes));
                 return;
             }
             if payload.len() >= GZIP_MIN_BYTES
                 && let Some(bytes) = gzip(&payload)
             {
-                let _ = self.tx.send(ChannelOut::Binary(bytes));
+                self.write(ChannelOut::Binary(bytes));
                 return;
             }
         }
-        let _ = self.tx.send(ChannelOut::Text(payload));
+        self.write(ChannelOut::Text(payload));
     }
 
     /// Mark the page as laying still tiles over its video (`_still,1`) and start their writer,
@@ -201,7 +214,8 @@ impl ChannelTx {
             return;
         };
         let deadline = tokio::time::Instant::now() + timeout;
-        while channel.buffered_amount().await > 0
+        while (self.writing.load(Ordering::Acquire) > 0
+            || channel.unacknowledged_amount().await > 0)
             && self.is_open()
             && tokio::time::Instant::now() < deadline
         {
@@ -227,7 +241,7 @@ impl ChannelTx {
 
     fn send_binary(&self, bytes: Bytes) {
         if self.is_open() {
-            let _ = self.tx.send(ChannelOut::Binary(bytes));
+            self.write(ChannelOut::Binary(bytes));
         }
     }
 
