@@ -29,7 +29,8 @@
  * `0x05` a gzip-wrapped control text once the client
  * advertised `_gz,1`, `0x07` padding, dropped unread, once it advertised
  * `_pad,1` (the server probing a cut stream's path), `0x08` the still
- * screen's exact pixels once it advertised `_still,1` (lib/still-overlay.ts),
+ * screen's exact pixels once it advertised `_still,1`, in parts where it
+ * advertised `_stillparts,1` first (lib/still-overlay.ts),
  * and `0x09` a piece of a larger message once it advertised `_frag,1`
  * (`u8` flags: `0x02` its first piece, `0x01` the one that completes it,
  * `0x08` a frame a paced path takes longer to carry than the player holds,
@@ -8555,6 +8556,7 @@ class WorkerWebSocket {
     try { websocket!.send('_pad,1'); } catch (e) { /* handshake is best-effort */ }
     // Pieces (0x09) of a large message are joined back before anything reads them.
     try { websocket!.send('_frag,1'); } catch (e) { /* handshake is best-effort */ }
+    try { websocket!.send('_stillparts,1'); } catch (e) { /* handshake is best-effort */ }
     try { websocket!.send('_still,1'); } catch (e) { /* handshake is best-effort */ }
     window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
     if (!isSharedMode) {

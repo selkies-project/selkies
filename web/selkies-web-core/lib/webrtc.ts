@@ -1003,7 +1003,10 @@ export class WebRTCClient {
 			if (typeof CompressionStream !== 'undefined') {
 				channel.send('_gz,1');
 			}
-			if (this.onstill !== null) channel.send('_still,1');
+			if (this.onstill !== null) {
+				channel.send('_stillparts,1');
+				channel.send('_still,1');
+			}
 			if (this.ondatachannelopen !== null)
 				this.ondatachannelopen();
 		};

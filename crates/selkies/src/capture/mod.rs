@@ -20,9 +20,7 @@
 //! rate, tunables, reference reports) pass straight through to pixelflux, and what the
 //! capture runs on is read from pixelflux's report (`stream_info`) rather than inferred.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use log::debug;
@@ -31,6 +29,8 @@ use pixelflux::{CaptureSettings, Error, LiveTunables, ScreenCapture, StreamInfo,
 use tokio::sync::broadcast;
 
 use crate::core::DisplayId;
+
+pub mod still;
 
 /// Every stripe of one encoded frame, in capture order, as pixelflux delivered it, or the still
 /// screen's updates handed over ahead of one, in a batch with no frames.
@@ -98,40 +98,6 @@ impl FrameSink for Fanout {
             frames: Vec::new(),
             still,
         }));
-    }
-}
-
-/// A page's still tiles waiting for room on its path, which one writer per page takes in turn, so a
-/// frame waits behind one tile at most; both transports' writers share it.
-#[derive(Default)]
-pub struct StillTiles {
-    queue: parking_lot::Mutex<VecDeque<Bytes>>,
-    wake: tokio::sync::Notify,
-}
-
-impl StillTiles {
-    /// Queue a tile, or, `None`, drop every queued one (a reset made them stale).
-    pub fn push(&self, tile: Option<Bytes>) {
-        let mut queue = self.queue.lock();
-        match tile {
-            Some(tile) => queue.push_back(tile),
-            None => queue.clear(),
-        }
-        drop(queue);
-        self.wake.notify_one();
-    }
-
-    /// The next tile, waiting for one; `None` once `open` says the page's path closed.
-    pub async fn next(&self, open: impl Fn() -> bool) -> Option<Bytes> {
-        loop {
-            if let Some(tile) = self.queue.lock().pop_front() {
-                return Some(tile);
-            }
-            if !open() {
-                return None;
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(1), self.wake.notified()).await;
-        }
     }
 }
 

@@ -8,7 +8,8 @@
  * The still screen's tiles lie over the video only where nothing changed
  * since they were read (lib/still-overlay.ts): a tile lands where it says, a
  * refresh's tiles land together once the one that ends it decoded, or a tile
- * of another refresh came, a clear stamped later than a tile still decoding
+ * of another refresh came or the server ended it, refreshes land in their order however they decode, a
+ * tile sent in parts lands as one sent whole, a clear stamped later than a tile still decoding
  * clears its blocks again once it lands, a tile every block of which a later
  * clear reached is not decoded,
  * a reset drops a tile decoding across it, a server's that counts its stamps
@@ -154,6 +155,39 @@ overlay.receive(tile(8, 16, 0, 16, 16, 'e1', true));
 overlay.receive(tile(9, 32, 0, 16, 16, 'e2'));
 await land();
 check('a tile of another refresh ends the one whose last tile never came', at(16, 0) === 'e1' && at(32, 0) === 'e2', [at(16, 0), at(32, 0)]);
+
+overlay.receive(tile(10, 0, 0, 64, 16, 'old'));
+await new Promise((resolve) => setTimeout(resolve, 0));
+overlay.receive(clear(11, [0, 0, 16, 16]));
+overlay.receive(tile(12, 0, 0, 16, 16, 'new'));
+await new Promise((resolve) => setTimeout(resolve, 0));
+decodes.pop()?.settle();
+await new Promise((resolve) => setTimeout(resolve, 0));
+await land();
+check('a refresh decoded before the one ahead of it is drawn after it', at(0, 0) === 'new' && at(16, 0) === 'old', [at(0, 0), at(16, 0)]);
+
+/** The messages that carry `whole` in parts of `size` bytes. */
+const parts = (whole: ArrayBuffer, size: number): ArrayBuffer[] => {
+    const out: ArrayBuffer[] = [];
+    for (let o = 0; o < whole.byteLength; o += size) {
+        const body = new Uint8Array(whole.slice(o, o + size));
+        const part = new Uint8Array(3 + body.length);
+        part.set([8, 4, (o === 0 ? 1 : 0) | (o + size >= whole.byteLength ? 2 : 0)]);
+        part.set(body, 3);
+        out.push(part.buffer);
+    }
+    return out;
+};
+const asked0 = decoded;
+overlay.receive(parts(tile(13, 0, 0, 16, 16, 'cut'), 9)[0]);
+for (const p of parts(tile(13, 16, 0, 16, 16, 'p1', true), 9)) overlay.receive(p);
+await land();
+check('a tile in parts waits for the rest of its refresh, and a first part drops an unfinished message', decoded === asked0 + 1 && at(16, 0) === 'old', [decoded - asked0, at(16, 0)]);
+const end = new DataView(new ArrayBuffer(6));
+end.setUint8(0, 8); end.setUint8(1, 5); end.setUint32(2, 13);
+overlay.receive(end.buffer);
+await land();
+check('and is drawn once the server ends the refresh without its last tile', at(16, 0) === 'p1', at(16, 0));
 
 // A server started anew counts its stamps from the beginning again.
 overlay.receive(tile(6, 0, 16, 16, 16, 'c'));

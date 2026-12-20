@@ -14,12 +14,14 @@
 //! `a=max-message-size` is dropped and logged, which beats the peer hard-closing the channel; one
 //! that finds the channel no longer open is dropped like any not-ready channel's. A page that sent
 //! `_still,1` is sent the still screen's updates as binary messages (`ws::protocol::still_message`,
-//! which the WebSockets transport carries as they are): a clear or a reset at once, a tile once the
-//! peer acknowledged everything the channel sent before it (`send_still`).
+//! which the WebSockets transport carries as they are): a clear or a reset at once, a tile in
+//! parts that leave the path room where it sent `_stillparts,1` first, else once the peer
+//! acknowledged everything the channel sent before it (`send_still`).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use log::{debug, error};
@@ -28,7 +30,7 @@ use selkies_rtc::sctp::{DATA_CHANNEL_BULK_HIGH_WATER, DataChannel, Message, Send
 use serde_json::{Value as Json, json};
 use tokio::sync::mpsc;
 
-use crate::capture::StillTiles;
+use crate::capture::still::{StillTiles, StillWindow};
 
 /// The bytes a message must reach before it is worth compressing.
 pub const GZIP_MIN_BYTES: usize = 512;
@@ -37,11 +39,22 @@ pub const GZIP_MIN_BYTES: usize = 512;
 /// anyway.
 const STILL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How often what the peer acknowledged of the still tiles' parts is read while any is out.
+const STILL_POLL: Duration = Duration::from_millis(2);
+
 /// One message on its way out.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChannelOut {
     Text(String),
     Binary(Bytes),
+}
+
+/// The still tiles' parts toward one page.
+struct StillFlight {
+    window: StillWindow,
+    /// The length of each part the peer has not acknowledged, and when it went.
+    out: VecDeque<(usize, Instant)>,
+    since: Instant,
 }
 
 /// What sits behind a channel's writer.
@@ -191,20 +204,79 @@ impl ChannelTx {
         self.write(ChannelOut::Text(payload));
     }
 
+    /// Mark the page as joining the parts of a still tile's message (`_stillparts,1`).
+    pub fn join_still_parts(&self) {
+        self.still.1.set_parts();
+    }
+
     /// Mark the page as laying still tiles over its video (`_still,1`) and start their writer,
-    /// which sends one once the peer acknowledged everything the channel sent before it, so a
-    /// frame shares the path with one tile at most, until the channel closes; once.
+    /// until the channel closes; once. To a page that joins parts it sends them within a
+    /// `StillWindow`; to another it sends a tile once the peer acknowledged everything the
+    /// channel sent before it, so a frame shares the path with one at most.
     pub fn start_still(&self) {
         if self.still.0.swap(true, Ordering::Relaxed) {
             return;
         }
         let channel = self.clone();
         tokio::spawn(async move {
-            while let Some(tile) = channel.still.1.next(|| channel.is_open()).await {
+            let tiles = &channel.still.1;
+            let mut flight = StillFlight {
+                window: StillWindow::default(),
+                out: VecDeque::new(),
+                since: Instant::now(),
+            };
+            // What is out is watched with nothing queued too, or a tile that comes later would
+            // find its answer late.
+            while !flight.out.is_empty() || tiles.ready(|| channel.is_open()).await {
+                if tiles.parts() {
+                    if !channel.still_part(&mut flight).await {
+                        tokio::time::sleep(STILL_POLL).await;
+                    }
+                    if !channel.is_open() {
+                        return;
+                    }
+                    continue;
+                }
+                let Some(tile) = tiles.tile() else {
+                    continue;
+                };
                 channel.settle(STILL_DRAIN_TIMEOUT).await;
                 channel.send_binary(tile);
             }
         });
+    }
+
+    /// Read what the peer acknowledged of the still tiles' parts and send the next one the
+    /// window has room for; whether one went.
+    async fn still_part(&self, flight: &mut StillFlight) -> bool {
+        let StillFlight { window, out, since } = flight;
+        let held = match &self.sink {
+            // What the writer has not handed over is not counted as unacknowledged yet.
+            Sink::Channel(_) if self.writing.load(Ordering::Acquire) > 0 => usize::MAX,
+            Sink::Channel(channel) => channel.unacknowledged_amount().await,
+            Sink::Record => 0,
+        };
+        let now = since.elapsed().as_secs_f64();
+        // Parts arrive in order, so what is held back is the newest of them.
+        let mut behind: usize = out.iter().map(|(len, _)| len).sum();
+        while let Some(&(len, at)) = out.front() {
+            behind -= len;
+            if held > behind && at.elapsed() < STILL_DRAIN_TIMEOUT {
+                break;
+            }
+            out.pop_front();
+            window.answered(len, at.elapsed().as_secs_f64(), now);
+        }
+        if !window.room() {
+            return false;
+        }
+        let Some(part) = self.still.1.part(window.part()) else {
+            return false;
+        };
+        window.sent(part.len(), now);
+        out.push_back((part.len(), Instant::now()));
+        self.send_binary(part);
+        true
     }
 
     /// Wait until the peer acknowledged everything the channel sent, or `timeout` passed.
@@ -230,12 +302,17 @@ impl ChannelTx {
             return;
         }
         match update {
-            StillUpdate::Tile { .. } => self.still.1.push(Some(message)),
+            StillUpdate::Tile {
+                stamp, rect, more, ..
+            } => self.still.1.push(message, *stamp, *rect, *more),
             StillUpdate::Reset { .. } => {
-                self.still.1.push(None);
+                self.still.1.reset();
                 self.send_binary(message);
             }
-            StillUpdate::Clear { .. } => self.send_binary(message),
+            StillUpdate::Clear { stamp, rects, .. } => {
+                self.still.1.clear(*stamp, rects);
+                self.send_binary(message);
+            }
         }
     }
 

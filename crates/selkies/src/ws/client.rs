@@ -34,7 +34,7 @@ use serde_json::Value as Json;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_websockets::{CloseCode, Message};
 
-use crate::capture::StillTiles;
+use crate::capture::still::StillTiles;
 use crate::files::pacing::{SessionPing, UplinkClock};
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
 use crate::ws::audio::RedShed;

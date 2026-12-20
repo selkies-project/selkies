@@ -1602,6 +1602,12 @@ impl RtcEngine {
             }
             return;
         }
+        if msg == "_stillparts,1" {
+            if let Some(channel) = channel {
+                channel.join_still_parts();
+            }
+            return;
+        }
         if msg == "_still,1" {
             if let Some(channel) = channel {
                 channel.start_still();

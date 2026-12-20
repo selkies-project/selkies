@@ -1286,6 +1286,19 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
         ChannelOut::Binary(still_message(&tile)),
         "the tile once the channel drained"
     );
+
+    let (channel, mut rx) = ChannelTx::recording();
+    channel.join_still_parts();
+    channel.start_still();
+    channel.send_still(&tile, still_message(&tile));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut part = vec![0x08, 4, 3];
+    part.extend_from_slice(&still_message(&tile));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ChannelOut::Binary(part.into()),
+        "a page that joins parts is sent the tile as its first and last"
+    );
 }
 
 /// What a display sent while a page's path was cut never reaches it, and on a still screen nothing
