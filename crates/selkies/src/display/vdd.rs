@@ -73,6 +73,23 @@ static AUTO_RESOLUTIONS_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<auto_resolutions\b[^>]*>.*?</auto_resolutions>")
         .expect("valid auto resolutions block pattern")
 });
+#[cfg(any(target_os = "windows", test))]
+static MANUAL_RESOLUTIONS_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ms)^([ \t]*)<selkies_manual_resolutions\b[^>]*>(.*?)</selkies_manual_resolutions>",
+    )
+    .expect("valid manual resolution block pattern")
+});
+#[cfg(any(target_os = "windows", test))]
+static GLOBAL_REFRESH_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ms)^([ \t]*)<global\b[^>]*>.*?</global>")
+        .expect("valid global refresh block pattern")
+});
+#[cfg(any(target_os = "windows", test))]
+static PROFILE_MODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<MonitorMode\b[^>]*>.*?</MonitorMode>")
+        .expect("valid EDID profile mode pattern")
+});
 
 /// One advertised virtual display mode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,7 +203,10 @@ impl VddEdidConfig {
 #[derive(Clone, Debug, PartialEq)]
 struct VddConfig {
     count: u32,
+    /// The mode list currently written into `<resolutions>`, used by the driver.
     resolutions: Vec<VddResolution>,
+    /// The Selkies-maintained manual list, restored when switching back from EDID mode.
+    manual_resolutions: Vec<VddResolution>,
     edid: VddEdidConfig,
 }
 
@@ -253,8 +273,82 @@ fn parse_vdd_xml(xml: &str) -> Result<VddConfig, String> {
         .and_then(|captures| captures.get(0))
         .map(|value| value.as_str())
         .ok_or_else(|| "vdd_settings.xml has no <resolutions> block".to_string())?;
+    let resolutions = parse_resolution_list(inner)?;
+    let manual_resolutions = MANUAL_RESOLUTIONS_BLOCK
+        .captures(xml)
+        .and_then(|captures| captures.get(2))
+        .map(|value| decode_manual_resolutions(value.as_str()))
+        .transpose()?
+        .unwrap_or_else(|| resolutions.clone());
+    Ok(VddConfig {
+        count,
+        resolutions,
+        manual_resolutions,
+        edid,
+    })
+}
+
+/// Encode the saved manual list as text so the driver's XML reader does not mistake its
+/// entries for a second set of `<width>`/`<height>`/`<refresh_rate>` modes.
+#[cfg(any(target_os = "windows", test))]
+fn encode_manual_resolutions(list: &[VddResolution]) -> String {
+    list.iter()
+        .map(|entry| {
+            let rates = entry
+                .refresh_rates
+                .iter()
+                .map(|rate| format_rate(*rate))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{}x{}@{}", entry.width, entry.height, rates)
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn decode_manual_resolutions(text: &str) -> Result<Vec<VddResolution>, String> {
+    let mut list = Vec::new();
+    for entry in text
+        .trim()
+        .split(';')
+        .filter(|entry| !entry.trim().is_empty())
+    {
+        let (size, rates) = entry
+            .trim()
+            .split_once('@')
+            .ok_or_else(|| "selkies_manual_resolutions has an invalid entry".to_string())?;
+        let (width, height) = size
+            .split_once('x')
+            .ok_or_else(|| "selkies_manual_resolutions has an invalid size".to_string())?;
+        let width = width
+            .parse::<u32>()
+            .map_err(|_| "selkies_manual_resolutions has an invalid width".to_string())?;
+        let height = height
+            .parse::<u32>()
+            .map_err(|_| "selkies_manual_resolutions has an invalid height".to_string())?;
+        let refresh_rates = rates
+            .split(',')
+            .map(|rate| {
+                rate.trim().parse::<f64>().map_err(|_| {
+                    "selkies_manual_resolutions has an invalid refresh rate".to_string()
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        list.push(VddResolution {
+            width,
+            height,
+            refresh_rates,
+        });
+    }
+    Ok(list)
+}
+
+/// Parse the `<resolution>` entries inside one resolution-list block.
+#[cfg(any(target_os = "windows", test))]
+fn parse_resolution_list(block: &str) -> Result<Vec<VddResolution>, String> {
     let mut resolutions = Vec::new();
-    for captures in RESOLUTION.captures_iter(inner) {
+    for captures in RESOLUTION.captures_iter(block) {
         let width = captures
             .get(1)
             .and_then(|value| value.as_str().parse::<u32>().ok())
@@ -279,14 +373,12 @@ fn parse_vdd_xml(xml: &str) -> Result<VddConfig, String> {
             refresh_rates,
         });
     }
-    Ok(VddConfig {
-        count,
-        resolutions,
-        edid,
-    })
+    Ok(resolutions)
 }
 
-/// Read the EDID auto-resolution sections; settings from a driver without them report unsupported.
+/// Read the EDID mode-source sections; settings from a driver without them report unsupported.
+/// Selkies keeps the driver's own auto-resolution toggle off and stores its selected mode in
+/// `source_priority`, applying the generated list through the driver's working manual list.
 #[cfg(any(target_os = "windows", test))]
 fn parse_vdd_edid(xml: &str) -> VddEdidConfig {
     let Some(edid_block) = EDID_INTEGRATION_BLOCK.find(xml).map(|found| found.as_str()) else {
@@ -295,21 +387,11 @@ fn parse_vdd_edid(xml: &str) -> VddEdidConfig {
     let Some(auto_block) = AUTO_RESOLUTIONS_BLOCK.find(xml).map(|found| found.as_str()) else {
         return VddEdidConfig::unsupported();
     };
-    let enabled = |block: &str, tag: &str| {
-        element_text(block, tag).is_some_and(|value| value.eq_ignore_ascii_case("true"))
-    };
-    let edid_enabled = enabled(edid_block, "enabled");
-    let auto_configure = enabled(edid_block, "auto_configure_from_edid");
-    let auto_enabled = enabled(auto_block, "enabled");
     let priority = element_text(auto_block, "source_priority").unwrap_or_default();
-    let mode = if edid_enabled && auto_configure && auto_enabled {
-        match priority.as_str() {
-            "edid" => VddMode::Edid,
-            "combined" => VddMode::Combined,
-            _ => VddMode::Manual,
-        }
-    } else {
-        VddMode::Manual
+    let mode = match priority.as_str() {
+        "edid" => VddMode::Edid,
+        "combined" => VddMode::Combined,
+        _ => VddMode::Manual,
     };
     let profile_path = element_text(edid_block, "edid_profile_path")
         .unwrap_or_else(|| DEFAULT_EDID_PROFILE_PATH.to_string());
@@ -414,13 +496,47 @@ fn render_resolutions(resolutions: &[VddResolution], indent: &str, newline: &str
     out
 }
 
-/// Rewrite only the count and/or resolutions of a VDD settings document, leaving the rest of
-/// the user's configuration as it stands.
+/// Write Selkies' saved manual-list block before the settings document's closing tag.
+#[cfg(any(target_os = "windows", test))]
+fn set_manual_resolutions(
+    xml: &str,
+    list: &[VddResolution],
+    newline: &str,
+) -> Result<String, String> {
+    let encoded = encode_manual_resolutions(list);
+    let mut replaced = false;
+    let updated = MANUAL_RESOLUTIONS_BLOCK
+        .replacen(xml, 1, |captures: &regex::Captures<'_>| {
+            replaced = true;
+            let indent = captures.get(1).map_or("  ", |value| value.as_str());
+            format!("{indent}<selkies_manual_resolutions>{encoded}</selkies_manual_resolutions>")
+        })
+        .into_owned();
+    if replaced {
+        return Ok(updated);
+    }
+    let Some(closing) = updated.rfind("</vdd_settings>") else {
+        return Err("vdd_settings.xml has no closing </vdd_settings>".to_string());
+    };
+    let indent = "  ";
+    let block = format!(
+        "{indent}<selkies_manual_resolutions>{encoded}</selkies_manual_resolutions>{newline}"
+    );
+    let mut out = String::with_capacity(updated.len() + block.len());
+    out.push_str(&updated[..closing]);
+    out.push_str(&block);
+    out.push_str(&updated[closing..]);
+    Ok(out)
+}
+
+/// Rewrite the count, active resolution list, saved manual list, and mode marker of a VDD
+/// settings document, leaving the rest of the user's configuration as it stands.
 #[cfg(any(target_os = "windows", test))]
 fn rewrite_vdd_xml(
     xml: &str,
     count: Option<u32>,
     resolutions: Option<&[VddResolution]>,
+    manual_resolutions: Option<&[VddResolution]>,
     mode: Option<VddMode>,
 ) -> Result<String, String> {
     let current = parse_vdd_xml(xml)?;
@@ -431,6 +547,9 @@ fn rewrite_vdd_xml(
         ));
     }
     if let Some(list) = resolutions {
+        validate_resolutions(list)?;
+    }
+    if let Some(list) = manual_resolutions {
         validate_resolutions(list)?;
     }
     let newline = if xml.contains("\r\n") { "\r\n" } else { "\n" };
@@ -461,19 +580,17 @@ fn rewrite_vdd_xml(
             return Err("vdd_settings.xml has no <resolutions> block to update".to_string());
         }
     }
+    if let Some(list) = manual_resolutions {
+        updated = set_manual_resolutions(&updated, list, newline)?;
+    }
     if let Some(mode) = mode {
-        let (enabled, priority) = match mode {
-            VddMode::Manual => ("false", "manual"),
-            VddMode::Edid => ("true", "edid"),
-            VddMode::Combined => ("true", "combined"),
-        };
         updated = edit_section(
             &updated,
             &EDID_INTEGRATION_BLOCK,
             "edid_integration",
             |block| {
-                let block = set_element_text(block, "enabled", enabled)?;
-                set_element_text(&block, "auto_configure_from_edid", enabled)
+                let block = set_element_text(block, "enabled", "false")?;
+                set_element_text(&block, "auto_configure_from_edid", "false")
             },
         )?;
         updated = edit_section(
@@ -481,10 +598,18 @@ fn rewrite_vdd_xml(
             &AUTO_RESOLUTIONS_BLOCK,
             "auto_resolutions",
             |block| {
-                let block = set_element_text(block, "enabled", enabled)?;
-                set_element_text(&block, "source_priority", priority)
+                let block = set_element_text(block, "enabled", "false")?;
+                set_element_text(&block, "source_priority", mode.as_str())
             },
         )?;
+    }
+    if resolutions.is_some() || mode.is_some() {
+        updated = GLOBAL_REFRESH_BLOCK
+            .replacen(&updated, 1, |captures: &regex::Captures<'_>| {
+                let indent = captures.get(1).map_or("  ", |value| value.as_str());
+                format!("{indent}<global></global>")
+            })
+            .into_owned();
     }
     parse_vdd_xml(&updated)?;
     Ok(updated)
@@ -512,50 +637,80 @@ fn edid_profile_exists(settings_path: &Path, profile_path: &str) -> bool {
     edid_profile_file(settings_path, profile_path).is_some_and(|file| file.is_file())
 }
 
-/// The driver's EDID profile loader treats the mode tuple as VSync numerator/denominator,
-/// while the repository profile stores a multiplier and nominal rate; rewrite valid profile
-/// modes to the numerator/denominator the driver realizes, leaving malformed modes for its
-/// refresh filter. Returns whether the profile changed.
+/// Parse the modes an EDID profile describes into the driver's resolution-list model.
+/// Modes outside the supported range are skipped; the preferred 1920x1080 size leads the list
+/// so a new virtual display does not inherit a tiny default mode.
 #[cfg(any(target_os = "windows", test))]
-fn normalize_monitor_profile(xml: &str) -> Result<(bool, String), String> {
-    let block_expression = Regex::new(r"(?s)<MonitorMode\b[^>]*>.*?</MonitorMode>")
-        .map_err(|error| format!("invalid monitor profile mode pattern: {error}"))?;
-    let mut out = String::with_capacity(xml.len());
-    let mut last = 0;
-    for found in block_expression.find_iter(xml) {
-        out.push_str(&xml[last..found.start()]);
+fn parse_profile_resolutions(xml: &str) -> Result<Vec<VddResolution>, String> {
+    let mut grouped: Vec<(u32, u32, Vec<f64>)> = Vec::new();
+    for found in PROFILE_MODE.find_iter(xml) {
         let block = found.as_str();
-        let rewritten = match element_text(block, "RefreshRate")
-            .and_then(|rate| rate.parse::<f64>().ok())
-            .filter(|rate| rate.is_finite() && (24.0..=240.0).contains(rate))
-        {
-            Some(rate) => {
-                let numerator = format!("{:.0}", rate * 100.0);
-                let block =
-                    set_element_text(block, "RefreshRateMultiplier", &numerator).map_err(|_| {
-                        "the EDID profile's MonitorMode has no <RefreshRateMultiplier>".to_string()
-                    })?;
-                set_element_text(&block, "NominalRefreshRate", "100").map_err(|_| {
-                    "the EDID profile's MonitorMode has no <NominalRefreshRate>".to_string()
-                })?
-            }
-            None => block.to_string(),
+        let Some(width) = element_text(block, "Width").and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
         };
-        out.push_str(&rewritten);
-        last = found.end();
+        let Some(height) =
+            element_text(block, "Height").and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(rate) = element_text(block, "RefreshRate")
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|rate| rate.is_finite() && (24.0..=240.0).contains(rate))
+        else {
+            continue;
+        };
+        if !(320..=7680).contains(&width)
+            || !(240..=4320).contains(&height)
+            || width % 2 != 0
+            || height % 2 != 0
+        {
+            continue;
+        }
+        if let Some(entry) = grouped
+            .iter_mut()
+            .find(|(w, h, _)| *w == width && *h == height)
+        {
+            if !entry
+                .2
+                .iter()
+                .any(|existing| (existing - rate).abs() < 0.0005)
+            {
+                entry.2.push(rate);
+            }
+        } else {
+            grouped.push((width, height, vec![rate]));
+        }
     }
-    out.push_str(&xml[last..]);
-    Ok((out != xml, out))
+    if grouped.is_empty() {
+        return Err("The EDID profile has no usable display modes.".to_string());
+    }
+    grouped.sort_by_key(|(width, height, _)| {
+        let preferred = *width == 1920 && *height == 1080;
+        let area = u64::from(*width) * u64::from(*height);
+        (!preferred, std::cmp::Reverse(area), *width, *height)
+    });
+    let resolutions = grouped
+        .into_iter()
+        .map(|(width, height, mut refresh_rates)| {
+            refresh_rates.sort_by(|a, b| b.total_cmp(a));
+            VddResolution {
+                width,
+                height,
+                refresh_rates,
+            }
+        })
+        .collect::<Vec<_>>();
+    validate_resolutions(&resolutions)?;
+    Ok(resolutions)
 }
 
-/// Normalize an EDID profile in place before the driver reads it, backing it up on the first
-/// change.
+/// Read the configured EDID profile and return its generated mode list.
 #[cfg(any(target_os = "windows", test))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "fixed Virtual Display Driver settings folder, not a request-named path"
-)]
-fn normalize_edid_profile(settings_path: &Path, profile_path: &str) -> Result<(), String> {
+fn profile_resolutions(
+    settings_path: &Path,
+    profile_path: &str,
+) -> Result<Vec<VddResolution>, String> {
     let Some(path) = edid_profile_file(settings_path, profile_path) else {
         return Err(format!(
             "EDID profile path {profile_path} is outside the Virtual Display Driver settings folder."
@@ -567,26 +722,32 @@ fn normalize_edid_profile(settings_path: &Path, profile_path: &str) -> Result<()
             path.display()
         )
     })?;
-    let (changed, normalized) = normalize_monitor_profile(&xml)?;
-    if !changed {
-        return Ok(());
+    parse_profile_resolutions(&xml)
+}
+
+/// Combine a manual resolution list with the modes an EDID profile generates.
+#[cfg(any(target_os = "windows", test))]
+fn combine_resolutions(manual: &[VddResolution], profile: &[VddResolution]) -> Vec<VddResolution> {
+    let mut combined = manual.to_vec();
+    for mode in profile {
+        if let Some(existing) = combined
+            .iter_mut()
+            .find(|entry| entry.width == mode.width && entry.height == mode.height)
+        {
+            for rate in &mode.refresh_rates {
+                if !existing
+                    .refresh_rates
+                    .iter()
+                    .any(|current| (current - rate).abs() < 0.0005)
+                {
+                    existing.refresh_rates.push(*rate);
+                }
+            }
+        } else {
+            combined.push(mode.clone());
+        }
     }
-    let backup = path.with_extension("xml.before-selkies");
-    if !backup.exists() {
-        std::fs::copy(&path, &backup)
-            .map_err(|error| format!("Could not back up the EDID profile: {error}"))?;
-    }
-    let folder = path
-        .parent()
-        .ok_or_else(|| "the EDID profile has no parent folder".to_string())?;
-    let temporary = folder.join(format!("monitor_profile.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, normalized)
-        .map_err(|error| format!("Could not write the normalized EDID profile: {error}"))?;
-    if let Err(error) = std::fs::rename(&temporary, &path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("Could not replace the EDID profile: {error}"));
-    }
-    Ok(())
+    combined
 }
 
 /// A timestamped backup beside the settings file; older backups past the last ten are removed.
@@ -659,13 +820,41 @@ fn apply_settings_at(
     resolutions: Option<&[VddResolution]>,
     mode: Option<VddMode>,
 ) -> Result<VddConfig, String> {
-    let current = std::fs::read_to_string(path)
+    let current_xml = std::fs::read_to_string(path)
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    let rewritten = rewrite_vdd_xml(&current, count, resolutions, mode)?;
+    let current = parse_vdd_xml(&current_xml)?;
+    let target_mode = mode.unwrap_or(current.edid.mode);
+    let manual = resolutions
+        .map(<[VddResolution]>::to_vec)
+        .unwrap_or_else(|| current.manual_resolutions.clone());
+    validate_resolutions(&manual)?;
+    let effective = match target_mode {
+        VddMode::Manual => manual.clone(),
+        VddMode::Edid => {
+            if !current.edid.supported && mode.is_none() {
+                manual.clone()
+            } else {
+                profile_resolutions(path, &current.edid.profile_path)?
+            }
+        }
+        VddMode::Combined => {
+            let profile = profile_resolutions(path, &current.edid.profile_path)?;
+            combine_resolutions(&manual, &profile)
+        }
+    };
+    let mode_update = if current.edid.supported || mode.is_some() {
+        Some(target_mode)
+    } else {
+        None
+    };
+    let rewritten = rewrite_vdd_xml(
+        &current_xml,
+        count,
+        Some(&effective),
+        Some(&manual),
+        mode_update,
+    )?;
     let next = parse_vdd_xml(&rewritten)?;
-    if next.edid.supported && next.edid.mode != VddMode::Manual {
-        normalize_edid_profile(path, &next.edid.profile_path)?;
-    }
     write_settings_atomic(path, &rewritten)?;
     Ok(next)
 }
@@ -874,7 +1063,7 @@ fn read_state() -> VddState {
             Ok(xml) => match parse_vdd_xml(&xml) {
                 Ok(config) => {
                     state.count = config.count;
-                    state.resolutions = config.resolutions;
+                    state.resolutions = config.manual_resolutions;
                     state.edid = VddEdidState {
                         supported: config.edid.supported,
                         mode: config.edid.mode,
@@ -1091,29 +1280,28 @@ mod tests {
         assert!(initial.edid.supported);
         assert_eq!(initial.edid.mode, VddMode::Manual);
         assert_eq!(initial.edid.profile_path, "EDID/monitor_profile.xml");
-        let edid = rewrite_vdd_xml(EDID_SAMPLE, None, None, Some(VddMode::Edid))
+        let edid = rewrite_vdd_xml(EDID_SAMPLE, None, None, None, Some(VddMode::Edid))
             .expect("edid mode rewrites");
         let parsed = parse_vdd_xml(&edid).expect("still parses");
         assert_eq!(parsed.edid.mode, VddMode::Edid);
-        assert!(edid.contains("<auto_configure_from_edid>true</auto_configure_from_edid>"));
         assert!(edid.contains("<source_priority>edid</source_priority>"));
-        let combined = rewrite_vdd_xml(&edid, None, None, Some(VddMode::Combined))
+        assert!(edid.contains("<enabled>false</enabled>"));
+        let combined = rewrite_vdd_xml(&edid, None, None, None, Some(VddMode::Combined))
             .expect("combined mode rewrites");
         assert_eq!(
             parse_vdd_xml(&combined).expect("still parses").edid.mode,
             VddMode::Combined
         );
-        let manual = rewrite_vdd_xml(&combined, None, None, Some(VddMode::Manual))
+        let manual = rewrite_vdd_xml(&combined, None, None, None, Some(VddMode::Manual))
             .expect("manual mode rewrites");
         let parsed = parse_vdd_xml(&manual).expect("still parses");
         assert_eq!(parsed.edid.mode, VddMode::Manual);
-        assert!(manual.contains("<enabled>false</enabled>"));
         assert!(manual.contains("<source_priority>manual</source_priority>"));
     }
 
     #[test]
     fn edid_mode_is_refused_when_the_settings_have_no_edid_sections() {
-        assert!(rewrite_vdd_xml(SAMPLE, None, None, Some(VddMode::Edid)).is_err());
+        assert!(rewrite_vdd_xml(SAMPLE, None, None, None, Some(VddMode::Edid)).is_err());
     }
 
     #[test]
@@ -1122,7 +1310,7 @@ mod tests {
         let config = parse_vdd_xml(&zero).expect("zero-count settings parse");
         assert_eq!(config.count, MIN_DISPLAYS);
         assert_eq!(config.count, 1);
-        let rewritten = rewrite_vdd_xml(&zero, None, Some(&config.resolutions), None)
+        let rewritten = rewrite_vdd_xml(&zero, None, Some(&config.resolutions), None, None)
             .expect("resolutions-only save works with a stale zero count");
         assert_eq!(parse_vdd_xml(&rewritten).expect("still parses").count, 1);
     }
@@ -1137,6 +1325,7 @@ mod tests {
                 height: 900,
                 refresh_rates: vec![60.0],
             }]),
+            None,
             None,
         )
         .expect("rewrites");
@@ -1180,8 +1369,8 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(rewrite_vdd_xml(SAMPLE, Some(0), None, None).is_err());
-        assert!(rewrite_vdd_xml(SAMPLE, Some(99), None, None).is_err());
+        assert!(rewrite_vdd_xml(SAMPLE, Some(0), None, None, None).is_err());
+        assert!(rewrite_vdd_xml(SAMPLE, Some(99), None, None, None).is_err());
         assert!(
             rewrite_vdd_xml(
                 SAMPLE,
@@ -1191,6 +1380,7 @@ mod tests {
                     height: 800,
                     refresh_rates: vec![300.0],
                 }]),
+                None,
                 None,
             )
             .is_err()
@@ -1223,40 +1413,54 @@ mod tests {
     }
 
     #[test]
-    fn edid_profile_modes_are_normalized_before_the_driver_reads_them() {
+    fn edid_profile_modes_generate_the_driver_list_and_manual_list_is_kept() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("vdd_settings.xml");
         std::fs::write(&path, EDID_SAMPLE).expect("write settings");
         std::fs::create_dir_all(dir.path().join("EDID")).expect("create EDID folder");
         let profile = dir.path().join("EDID/monitor_profile.xml");
-        std::fs::write(
-            &profile,
-            r#"<?xml version="1.0" encoding="utf-8"?>
+        let original_profile = r#"<?xml version="1.0" encoding="utf-8"?>
 <IddCxMonitorConfig>
   <MonitorModes>
-    <MonitorMode>
-      <Width>1920</Width>
-      <Height>1080</Height>
-      <RefreshRate>59.940</RefreshRate>
-      <RefreshRateMultiplier>999</RefreshRateMultiplier>
-      <NominalRefreshRate>60</NominalRefreshRate>
-    </MonitorMode>
+    <MonitorMode><Width>640</Width><Height>480</Height><RefreshRate>60.000</RefreshRate><RefreshRateMultiplier>1000</RefreshRateMultiplier><NominalRefreshRate>60</NominalRefreshRate></MonitorMode>
+    <MonitorMode><Width>1600</Width><Height>900</Height><RefreshRate>60.000</RefreshRate><RefreshRateMultiplier>1000</RefreshRateMultiplier><NominalRefreshRate>60</NominalRefreshRate></MonitorMode>
+    <MonitorMode><Width>1920</Width><Height>1080</Height><RefreshRate>59.940</RefreshRate><RefreshRateMultiplier>999</RefreshRateMultiplier><NominalRefreshRate>60</NominalRefreshRate></MonitorMode>
+    <MonitorMode><Width>1920</Width><Height>1080</Height><RefreshRate>50.000</RefreshRate><RefreshRateMultiplier>1000</RefreshRateMultiplier><NominalRefreshRate>50</NominalRefreshRate></MonitorMode>
+    <MonitorMode><Width>3840</Width><Height>2160</Height><RefreshRate>7.000</RefreshRate><RefreshRateMultiplier>1000</RefreshRateMultiplier><NominalRefreshRate>7</NominalRefreshRate></MonitorMode>
   </MonitorModes>
 </IddCxMonitorConfig>
-"#,
-        )
-        .expect("write profile");
+"#;
+        std::fs::write(&profile, original_profile).expect("write profile");
         let next = apply_settings_at(&path, None, None, Some(VddMode::Edid))
-            .expect("enabling EDID normalizes the profile");
+            .expect("enabling EDID generates the driver list");
         assert_eq!(next.edid.mode, VddMode::Edid);
-        let normalized = std::fs::read_to_string(&profile).expect("read profile");
-        assert!(normalized.contains("<RefreshRateMultiplier>5994</RefreshRateMultiplier>"));
-        assert!(normalized.contains("<NominalRefreshRate>100</NominalRefreshRate>"));
-        assert!(
-            dir.path()
-                .join("EDID/monitor_profile.xml.before-selkies")
-                .is_file()
+        assert_eq!(next.resolutions[0].width, 1920);
+        assert_eq!(next.resolutions[0].height, 1080);
+        assert_eq!(next.resolutions[0].refresh_rates, vec![59.94, 50.0]);
+        assert_eq!(
+            next.resolutions
+                .iter()
+                .map(|entry| (entry.width, entry.height))
+                .collect::<Vec<_>>(),
+            vec![(1920, 1080), (1600, 900), (640, 480)]
         );
+        assert_eq!(next.manual_resolutions[0].width, 1280);
+        let written = std::fs::read_to_string(&path).expect("read settings");
+        assert!(
+            written
+                .contains("<selkies_manual_resolutions>1280x800@60</selkies_manual_resolutions>")
+        );
+        assert!(written.contains("<source_priority>edid</source_priority>"));
+        assert!(written.contains("<auto_configure_from_edid>false</auto_configure_from_edid>"));
+        assert_eq!(
+            std::fs::read_to_string(&profile).expect("read profile"),
+            original_profile
+        );
+        let manual = apply_settings_at(&path, None, None, Some(VddMode::Manual))
+            .expect("switching back restores the manual list");
+        assert_eq!(manual.edid.mode, VddMode::Manual);
+        assert_eq!(manual.resolutions.len(), 1);
+        assert_eq!(manual.resolutions[0].width, 1280);
     }
 
     #[test]

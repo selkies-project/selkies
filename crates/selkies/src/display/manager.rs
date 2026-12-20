@@ -94,5 +94,7 @@ pub async fn apply_vdd(
     mode: Option<vdd::VddMode>,
 ) -> Result<DisplayManagerState, String> {
     vdd::apply(count, resolutions, mode).await?;
+    #[cfg(target_os = "windows")]
+    let _ = tokio::task::spawn_blocking(super::win32_display::default_dynamic_outputs).await;
     Ok(snapshot().await)
 }

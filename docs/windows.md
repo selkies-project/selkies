@@ -75,15 +75,19 @@ its virtual monitor add/remove stepper beside the **Displays** heading above the
 table. The stepper ranges from one to eight virtual monitors, since the driver treats a
 configured count of zero as one monitor. When the installed driver's `vdd_settings.xml` has
 the `<edid_integration>` and `<auto_resolutions>` sections, the dialog also offers a mode
-source of **EDID profile** (the driver generates modes from the profile at
-`EDID/monitor_profile.xml`, the recommended default), **Manual + EDID**, or **Manual list**;
-in EDID-only mode the manual resolution editor is hidden, and the dialog reports whether the
+source of **EDID profile** (Selkies reads the mode list from `EDID/monitor_profile.xml` and
+writes it as the driver's resolution list, preferring 1920x1080 as the default mode),
+**Manual + EDID**, or **Manual list**; in EDID-only mode the manual resolution editor is
+hidden, the saved manual list is kept for switching back, and the dialog reports whether the
 profile file exists. Without those sections (an older driver's settings), the manual
 resolutions appear in a compact two-column list with add/apply controls. Changing the count,
-resolutions, or mode source
-backs up and rewrites `C:\VirtualDisplayDriver\vdd_settings.xml` and reloads the driver by
-restarting its device (falling back to `SETDISPLAYCOUNT`); the server then refreshes its
-display count and layout.
+resolutions, or mode source backs up and rewrites
+`C:\VirtualDisplayDriver\vdd_settings.xml` and reloads the driver by restarting its device
+(falling back to `SETDISPLAYCOUNT`); the server then refreshes its display count and layout.
+After a reload, every active Virtual Display Driver output gets the largest advertised mode
+that fits 1920x1080 (1920x1080 when listed) and is placed side by side, so a new virtual
+monitor never starts at Windows' 640x480 fallback, and a connected page then fits its own
+viewport.
 
 When a client connects on a host with an installed Virtual Display Driver, the server makes
 the driver's output the primary display automatically (the display agent snapshots the prior

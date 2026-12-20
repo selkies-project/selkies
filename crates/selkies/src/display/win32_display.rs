@@ -349,6 +349,55 @@ pub fn set_client_mode_transient(
     }
 }
 
+/// Give every active Virtual Display Driver output a sensible default mode after a driver
+/// reload, placing them left to right beside the non-dynamic outputs. Windows otherwise leaves
+/// a newly added virtual monitor on its 640x480 fallback or wherever it last appeared. Client
+/// layouts are applied afterwards by each transport.
+pub fn default_dynamic_outputs() {
+    let outputs = outputs();
+    let dynamic: Vec<&Output> = outputs
+        .iter()
+        .filter(|output| is_dynamic_output(&output.name))
+        .collect();
+    if dynamic.is_empty() {
+        return;
+    }
+    let Some((target_w, target_h)) = fit_mode(&dynamic[0].name, 1920, 1080, None)
+        .or_else(|| Some((dynamic[0].width, dynamic[0].height)))
+    else {
+        return;
+    };
+    if target_w <= 0 || target_h <= 0 {
+        return;
+    }
+    let base_x = outputs
+        .iter()
+        .filter(|output| !is_dynamic_output(&output.name))
+        .map(|output| output.x + output.width)
+        .max()
+        .unwrap_or(0);
+    let mut changed = false;
+    for (index, output) in dynamic.iter().enumerate() {
+        let slot = i32::try_from(index).unwrap_or(0);
+        let x = base_x + slot * target_w;
+        if layout_realized(output, target_w, target_h, x, 0) {
+            continue;
+        }
+        if set_mode_transient(&output.name, target_w, target_h, None, Some(x), Some(0)) {
+            changed = true;
+        } else {
+            debug!(
+                target: "display",
+                "Default mode {target_w}x{target_h} at ({x}, 0) for '{}' was not realized.",
+                output.name
+            );
+        }
+    }
+    if changed {
+        announce_change();
+    }
+}
+
 /// Apply one `WxH` mode, and optionally an x/y position, to a compatible dynamic display.
 /// Physical outputs are not changed implicitly by browser-driven refresh or layout operations.
 pub fn set_mode(

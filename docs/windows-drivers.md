@@ -134,9 +134,8 @@ from its control app after changing the list. Current releases (26.12.3 and late
 generate modes from an EDID profile: place the profile at
 `C:\VirtualDisplayDriver\EDID\monitor_profile.xml` (for example the repository's
 `monitor_profile.xml`) and choose **EDID profile** as the Display Manager's mode source; the
-dialog writes the `<edid_integration>` and `<auto_resolutions>` sections, normalizes the
-profile's mode refresh fields for the driver (backing up the original as
-`monitor_profile.xml.before-selkies`), and reloads the driver. Older settings without those
+dialog reads the profile's modes, writes them into the driver's resolution list (preferring
+1920x1080 as the default mode), and reloads the driver. Older settings without the EDID
 sections keep the manual resolution list. Set its
 monitor count (`<monitors><count>2</count>`) to expose a second monitor for the dashboard's
 **Add Screen +** button; the second page captures the second Windows monitor and places a
