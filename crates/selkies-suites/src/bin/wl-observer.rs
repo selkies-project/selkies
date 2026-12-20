@@ -33,8 +33,12 @@
 //! - `WLOBS_CURSOR` a cursor it sets on pointer enter, `SIZE` or `SIZExSCALE`: a black SIZE-pixel
 //!   square drawn from a buffer SCALE times as large, so the compositor shows this client's cursor
 //!   rather than its own (Mutter shows none over a surface that sets none).
+//! - `WLOBS_COPY` a text it copies at its first pointer press, as an application does, through
+//!   `wl_data_device` and so with the press's serial. It prints `copied`, and a `selection` with
+//!   the `text` of every plain-text selection it is offered, its own among them.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::path::Component;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -42,8 +46,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::fractional_scale::v1::client::{
@@ -67,6 +72,69 @@ struct Observer {
     cursor: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)>,
     /// Each tablet tool's type, by the tool's protocol id.
     tools: std::collections::HashMap<u32, u32>,
+    clipboard: Option<Clipboard>,
+}
+
+/// The seat's clipboard, and the text the first pointer press copies to it.
+struct Clipboard {
+    manager: wl_data_device_manager::WlDataDeviceManager,
+    device: wl_data_device::WlDataDevice,
+    text: String,
+    copied: bool,
+}
+
+const TEXT_MIME: &str = "text/plain;charset=utf-8";
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for Observer {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        conn: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_device::Event::Selection { id: Some(offer) } = event {
+            let Ok((mut read, write)) = std::io::pipe() else {
+                return;
+            };
+            offer.receive(TEXT_MIME.into(), write.as_fd());
+            let _ = conn.flush();
+            drop(write);
+            // Off this thread, which serves the text where the selection is the observer's own.
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                if read.read_to_string(&mut text).is_ok() && !text.is_empty() {
+                    emit("selection", &[("text", Value::from(text))]);
+                }
+            });
+        }
+    }
+
+    wayland_client::event_created_child!(Observer, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for Observer {
+    fn event(
+        state: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                if let Some(clipboard) = &state.clipboard {
+                    let _ = std::fs::File::from(fd).write_all(clipboard.text.as_bytes());
+                }
+            }
+            wl_data_source::Event::Cancelled => source.destroy(),
+            _ => {}
+        }
+    }
 }
 
 fn raw<T: Into<u32>>(value: WEnum<T>) -> u32 {
@@ -121,8 +189,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Observer {
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+            && let Some(clipboard) = state.clipboard.as_mut().filter(|c| !c.copied)
+        {
+            let source = clipboard.manager.create_data_source(qh, ());
+            source.offer(TEXT_MIME.into());
+            clipboard.device.set_selection(Some(&source), serial);
+            clipboard.copied = true;
+            emit("copied", &[]);
+        }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -300,6 +381,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Observer {
 }
 
 delegate_noop!(Observer: ignore wl_compositor::WlCompositor);
+delegate_noop!(Observer: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(Observer: ignore wl_data_offer::WlDataOffer);
 delegate_noop!(Observer: ignore wl_surface::WlSurface);
 delegate_noop!(Observer: ignore wl_shm::WlShm);
 delegate_noop!(Observer: ignore wl_shm_pool::WlShmPool);
@@ -455,6 +538,20 @@ fn run(socket: &str) -> Result<(), String> {
             globals.bind::<zwp_tablet_manager_v2::ZwpTabletManagerV2, _, _>(&qh, 1..=1, ())
     {
         tablets.get_tablet_seat(&seat, &qh, ());
+    }
+    if let Ok(text) = std::env::var("WLOBS_COPY")
+        && !text.is_empty()
+    {
+        let manager: wl_data_device_manager::WlDataDeviceManager = globals
+            .bind(&qh, 1..=3, ())
+            .map_err(|e| format!("wl_data_device_manager: {e}"))?;
+        let device = manager.get_data_device(&seat, &qh, ());
+        state.clipboard = Some(Clipboard {
+            manager,
+            device,
+            text,
+            copied: false,
+        });
     }
     let compositor: wl_compositor::WlCompositor = globals
         .bind(&qh, 1..=4, ())

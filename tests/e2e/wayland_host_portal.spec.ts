@@ -50,8 +50,13 @@
 // so host capture opens Mutter's own remote-desktop and screen-cast session
 // on a virtual monitor. The page must show the session's client, and a key
 // must reach it.
+//
+// `gnome-clipboard`, over either transport, runs Mutter with its Xwayland.
+// Mutter offers no data-control, so the clipboard goes through the selection
+// that Xwayland mirrors: what the session's Wayland client copies must reach
+// the browser, and what the browser copies must reach that client.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -71,6 +76,9 @@ const SIZE = [1280, 720] as const;
 const LONE = [1024, 768] as const;
 // Seconds `gnome-late`'s user takes over the dialog.
 const CONSENT_S = 12;
+// What `gnome-clipboard` copies on either side.
+const SESSION_COPY = 'copied in the session ✓';
+const BROWSER_COPY = 'copied in the browser ✓';
 // The box the page maps the pointer through, with the stream's size in
 // pixels: the stream element once that has a size, else the input overlay (a
 // WebRTC <video> has none before a frame).
@@ -385,15 +393,17 @@ class GnomeRig extends PortalRig {
     private readonly lone: boolean;
     private readonly late: boolean;
     private readonly monitor: boolean;
+    private readonly xwayland: boolean;
     private readonly mutter: string;
 
-    constructor(scale = 1, eis = true, grow = false, lone = false, monitor = true, late = false) {
+    constructor(scale = 1, eis = true, grow = false, lone = false, monitor = true, late = false, xwayland = false) {
         super('wayland-gnome', scale, { XDG_CURRENT_DESKTOP: 'GNOME', GSETTINGS_BACKEND: 'keyfile' }, lone ? { mode: [LONE[0], LONE[1]], output: 1 } : null);
         this.eis = eis;
         this.grow = grow;
         this.lone = lone;
         this.late = late;
         this.monitor = monitor;
+        this.xwayland = xwayland;
         const mutter = resolve(process.env.E2E_MUTTER || onPath('mutter') || '/nonexistent');
         let runnable: boolean;
         try {
@@ -427,7 +437,7 @@ class GnomeRig extends PortalRig {
         if (why) return why;
         // `lone` adds Meta-1 beside the first monitor, Meta-0, and shares it alone; with no monitor, none.
         const monitors = this.lone ? [`${SIZE[0]}x${SIZE[1]}`, `${LONE[0]}x${LONE[1]}`] : this.monitor ? [`${this.mode[0]}x${this.mode[1]}`] : [];
-        this.spawnLogged([this.mutter, '--wayland', '--no-x11', '--headless', '--wayland-display', this.socketName, ...monitors.flatMap((m) => ['--virtual-monitor', m])], 'mutter');
+        this.spawnLogged([this.mutter, '--wayland', ...(this.xwayland ? [] : ['--no-x11']), '--headless', '--wayland-display', this.socketName, ...monitors.flatMap((m) => ['--virtual-monitor', m])], 'mutter');
         why = await this.waitSocket();
         if (why) return why;
         if (!this.monitor) {
@@ -445,6 +455,64 @@ class GnomeRig extends PortalRig {
         this.spawnLogged([this.portal, '-r'], 'portal');
         await sleep(2000);
         return '';
+    }
+}
+
+/**
+ * Mutter with its Xwayland and no data-control: the clipboard crosses both
+ * ways between the session's Wayland client and the browser.
+ */
+async function runClipboard(host: Host, res: Checks, mode: string): Promise<void> {
+    const rig = new GnomeRig(1, true, false, false, true, false, true);
+    const why = await rig.start();
+    if (why) {
+        await rig.stop();
+        res.skip('the suite', `${rig.name} stack unavailable: ${why}`);
+        return;
+    }
+    let obs: Observer | null = null;
+    try {
+        // Mutter names its Xwayland's display in its log and keeps that display's
+        // authority in the runtime directory. A GNOME session exports both, and
+        // the server shares its runtime directory, where it finds the host.
+        const display = /public X11 display (:\d+)/.exec(readFileSync(rig.log('mutter'), 'utf8'))?.[1] ?? '';
+        const authority = readdirSync(rig.runtime).find((f) => f.startsWith('.mutter-Xwaylandauth.'));
+        if (!onPath('Xwayland') || display === '' || authority === undefined) {
+            res.skip('the suite', `${rig.name} has no Xwayland: ${tail(rig.log('mutter'), 3)}`);
+            return;
+        }
+        obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: PAINT_ARGB, WLOBS_CURSOR: '24x1', WLOBS_COPY: SESSION_COPY });
+        res.check(`the session's client maps inside ${rig.name}`, await obs.ready(15), tail(rig.log('mutter'), 3));
+        const { url } = await host.start({ label: res.block, mode, wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP, XDG_RUNTIME_DIR: rig.runtime, DISPLAY: display, XAUTHORITY: join(rig.runtime, authority) } });
+        const client = await launchClient(url, { mode });
+        const { page } = client;
+        const log = (): Promise<string> => host.log();
+        try {
+            res.check('the portal session opens', await host.saw('portal session open: 1 stream(s), devices keyboard pointer', 60), textTail(await log(), 8));
+            res.check('video reaches the browser', Boolean(mode === 'websockets' ? await waitWsVideo(page, 30) : await waitWrVideo(page, 30)), '');
+            res.check("the clipboard goes through the host's Xwayland", await host.saw('host Xwayland clipboard bridge', 20), textTail(await log(), 8));
+            // The pointer first, then the press: the client gets the pointer once the motion is handled.
+            await page.mouse.move(640, 360);
+            await sleep(300);
+            await page.mouse.click(640, 360);
+            res.check("the session's client copies on a click", (await obs.wait('copied', 8)) !== null, (await obs.lines()).slice(-4));
+            let landed: unknown = null;
+            for (const until = Date.now() + 10_000; Date.now() < until && landed !== SESSION_COPY; await sleep(250)) {
+                landed = await within(page.evaluate(() => navigator.clipboard.readText().catch((e: unknown) => `read failed: ${e instanceof Error ? e.name : String(e)}`)));
+            }
+            res.check("the session's copy reaches the browser", landed === SESSION_COPY, landed);
+            await within(page.evaluate((t) => navigator.clipboard.writeText(t), BROWSER_COPY));
+            await page.keyboard.press('Control+v');
+            res.check("the browser's copy reaches the session's client", (await obs.wait('selection', 10, { text: BROWSER_COPY })) !== null, (await obs.lines()).filter((l) => l.kind === 'selection'));
+            const real = realConsole(client.consoleErrors, client.notFound);
+            res.check('no browser console errors', real.errors.length === 0 && real.notFound.length === 0, [...real.errors, ...real.notFound].slice(0, 3));
+        } finally {
+            await client.browser.close();
+        }
+    } finally {
+        await obs?.release();
+        await host.stop();
+        await rig.stop();
     }
 }
 
@@ -789,6 +857,8 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     restart: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true, restart: true },
     'gnome-restart': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, restart: true },
     'gnome-headless': { mode: 'websockets', scale: 1, desktop: 'gnome-headless', eis: true },
+    'gnome-clipboard': { mode: 'websockets', scale: 1, desktop: 'gnome-clipboard', eis: true },
+    'gnome-clipboard-webrtc': { mode: 'webrtc', scale: 1, desktop: 'gnome-clipboard', eis: true },
     // The registry's `wayland` case runs the default block, as the suite runs with no selector.
     wayland: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
 };
@@ -799,7 +869,7 @@ for (const [which, run_] of Object.entries(RUNS)) {
         const res = new Checks(`wl-host-portal-${mode}${desktop.startsWith('gnome') ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${late ? '-late' : lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await (desktop === 'gnome-headless' ? runHeadless(host, res) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
+            await (desktop === 'gnome-headless' ? runHeadless(host, res) : desktop === 'gnome-clipboard' ? runClipboard(host, res, mode) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
         } finally {
             await host.close();
         }
