@@ -74,7 +74,7 @@ pub struct VirtualCameraSettings {
 impl Default for VirtualCameraSettings {
     fn default() -> Self {
         VirtualCameraSettings {
-            socket_path: format!("{}/selkies_webcam0.sock", crate::runtime_dir::path()),
+            socket_path: format!("{}/selkies_webcam0.sock", socket_dir()),
             width: 1280,
             height: 720,
             fps_num: 30,
@@ -89,21 +89,10 @@ impl Default for VirtualCameraSettings {
     }
 }
 
-/// Where the camera socket lives unless a caller names one: the session's private runtime
-/// directory, where no other account can take the name first, else the OS's temporary
-/// directory. The v4l2 interposer looks in the same place.
+/// Where the camera socket lives unless a caller names one: the session's runtime directory
+/// ([`crate::runtime_dir::path`]). The v4l2 interposer looks in the same place.
 pub fn socket_dir() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| "/tmp".into())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::env::temp_dir().to_string_lossy().into_owned()
-    }
+    crate::runtime_dir::path()
 }
 
 fn parse_pixel_format(name: &str) -> Option<u32> {
@@ -987,6 +976,7 @@ mod tests {
 
     /// A frame past what a decoder's C interface takes is refused at the push with a settings
     /// error, which Python raises as ValueError, rather than queued.
+    #[cfg(unix)]
     #[test]
     fn a_frame_past_what_a_decoder_takes_is_refused_at_the_push() {
         let scratch = tempfile::Builder::new()

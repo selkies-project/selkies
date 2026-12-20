@@ -43,7 +43,7 @@ use crate::fixtures::{Canvas, changed_blocks, paint_video};
 use crate::pipeline::X11Pipeline;
 use crate::webcam::decode::{Decoder, JpegDecoder, VideoDecoder};
 #[cfg(target_os = "linux")]
-use smithay::utils::{Physical, Rectangle};
+use smithay::utils::Rectangle;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Component;

@@ -4,6 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#![cfg(target_os = "linux")]
+
 //! An output asked for past the capture size bound (16384 a side, as the capture settings hold
 //! it) is refused with an error before the compositor sizes anything for it; one at the bound
 //! comes up.

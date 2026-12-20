@@ -471,9 +471,10 @@ pub fn main(_args: &[String]) -> i32 {
     1
 }
 
-/// The probe's sysfs and render-node fixtures exist on Linux.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    //! The probe's sysfs and render-node fixtures exist on Linux.
+    //!
     //! The reading of the helpers' answers, which is where a wrong fact would come from: a software
     //! renderer mistaken for a vendor's, a vendor listed twice, a Zink that initializes but cannot
     //! present reported as a working path.

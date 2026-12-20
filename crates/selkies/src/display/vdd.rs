@@ -10,9 +10,14 @@
 //! writing `vdd_settings.xml` and asking the driver to reload with `SETDISPLAYCOUNT`.
 //! Everything else in the driver's configuration stays untouched.
 
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "windows", test))]
+use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
+#[cfg(any(target_os = "windows", test))]
 use std::sync::LazyLock;
 
+#[cfg(any(target_os = "windows", test))]
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -29,22 +34,27 @@ pub const MIN_DISPLAYS: u32 = 0;
 pub const MAX_DISPLAYS: u32 = 8;
 
 /// The most resolution entries one settings save accepts.
+#[cfg(any(target_os = "windows", test))]
 const MAX_RESOLUTIONS: usize = 64;
 
+#[cfg(any(target_os = "windows", test))]
 static COUNT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)(<monitors\b[^>]*>.*?<count>)(\d+)(</count>)")
         .expect("valid virtual display count pattern")
 });
+#[cfg(any(target_os = "windows", test))]
 static RESOLUTION_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?ms)^([ \t]*)<resolutions\b[^>]*>.*?</resolutions>")
         .expect("valid virtual display resolution block pattern")
 });
+#[cfg(any(target_os = "windows", test))]
 static RESOLUTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?s)<resolution\b[^>]*>\s*<width>(\d+)</width>\s*<height>(\d+)</height>(.*?)</resolution>",
     )
     .expect("valid virtual display resolution pattern")
 });
+#[cfg(any(target_os = "windows", test))]
 static REFRESH_RATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<refresh_rate>([0-9]+(?:\.[0-9]+)?)</refresh_rate>")
         .expect("valid virtual display refresh rate pattern")
@@ -92,6 +102,7 @@ impl VddState {
 }
 
 /// The parsed parts of `vdd_settings.xml` this manager reads and writes.
+#[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Debug, PartialEq)]
 struct VddConfig {
     count: u32,
@@ -99,6 +110,7 @@ struct VddConfig {
 }
 
 /// Parse the virtual monitor count and advertised resolutions from a VDD settings document.
+#[cfg(any(target_os = "windows", test))]
 fn parse_vdd_xml(xml: &str) -> Result<VddConfig, String> {
     let count = COUNT
         .captures(xml)
@@ -140,6 +152,7 @@ fn parse_vdd_xml(xml: &str) -> Result<VddConfig, String> {
 }
 
 /// Validate a resolution list before it is written into the driver settings.
+#[cfg(any(target_os = "windows", test))]
 fn validate_resolutions(resolutions: &[VddResolution]) -> Result<(), String> {
     if resolutions.is_empty() {
         return Err("At least one resolution is required.".to_string());
@@ -188,6 +201,7 @@ fn validate_resolutions(resolutions: &[VddResolution]) -> Result<(), String> {
 }
 
 /// Format a refresh rate without a trailing `.0`.
+#[cfg(any(target_os = "windows", test))]
 fn format_rate(rate: f64) -> String {
     let rounded = (rate * 1000.0).round() / 1000.0;
     if (rounded - rounded.round()).abs() < f64::EPSILON {
@@ -202,6 +216,7 @@ fn format_rate(rate: f64) -> String {
 }
 
 /// Build the inner body of a `<resolutions>` block at `indent`.
+#[cfg(any(target_os = "windows", test))]
 fn render_resolutions(resolutions: &[VddResolution], indent: &str, newline: &str) -> String {
     let mut out = String::new();
     out.push_str(newline);
@@ -232,6 +247,7 @@ fn render_resolutions(resolutions: &[VddResolution], indent: &str, newline: &str
 
 /// Rewrite only the count and/or resolutions of a VDD settings document, leaving the rest of
 /// the user's configuration as it stands.
+#[cfg(any(target_os = "windows", test))]
 fn rewrite_vdd_xml(
     xml: &str,
     count: Option<u32>,
@@ -280,6 +296,7 @@ fn rewrite_vdd_xml(
 }
 
 /// A timestamped backup beside the settings file; older backups past the last ten are removed.
+#[cfg(any(target_os = "windows", test))]
 #[expect(
     clippy::disallowed_methods,
     reason = "fixed Virtual Display Driver settings folder, not a request-named path"
@@ -315,6 +332,7 @@ fn backup_settings(path: &Path, original: &str) -> Result<(), String> {
 
 /// Write `contents` to `path` through a same-folder temporary file, after backing up the
 /// current contents.
+#[cfg(any(target_os = "windows", test))]
 #[expect(
     clippy::disallowed_methods,
     reason = "fixed Virtual Display Driver settings file, not a request-named path"
@@ -340,6 +358,7 @@ fn write_settings_atomic(path: &Path, contents: &str) -> Result<(), String> {
 }
 
 /// Read and write the VDD settings at `path`; tests drive temporary copies of the XML.
+#[cfg(any(target_os = "windows", test))]
 fn apply_settings_at(
     path: &Path,
     count: Option<u32>,
@@ -536,37 +555,17 @@ fn reload_driver(count: u32) -> Result<(), String> {
     pipe_reload_command(&format!("SETDISPLAYCOUNT {count}"))
 }
 
-#[cfg(not(target_os = "windows"))]
-fn reload_driver(_count: u32) -> Result<(), String> {
-    Err("Virtual Display Driver control is only available on Windows.".to_string())
-}
-
 /// Whether the driver pipe answers.
 #[cfg(target_os = "windows")]
 fn pipe_online() -> bool {
     pipe_command("PING").is_ok()
 }
 
-#[cfg(not(target_os = "windows"))]
-fn pipe_online() -> bool {
-    false
-}
-
-#[cfg(not(target_os = "windows"))]
-fn pipe_command(_command: &str) -> Result<(), String> {
-    Err("Virtual Display Driver control is only available on Windows.".to_string())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn pipe_reload_command(_command: &str) -> Result<(), String> {
-    Err("Virtual Display Driver control is only available on Windows.".to_string())
-}
-
 /// The current VDD state, read from its settings file and a live pipe probe.
 fn read_state() -> VddState {
-    let mut state = VddState::unsupported();
     #[cfg(target_os = "windows")]
     {
+        let mut state = VddState::unsupported();
         state.supported = true;
         let path = Path::new(SETTINGS_PATH);
         let text = std::fs::read_to_string(path);
@@ -592,8 +591,12 @@ fn read_state() -> VddState {
                 }
             }
         }
+        state
     }
-    state
+    #[cfg(not(target_os = "windows"))]
+    {
+        VddState::unsupported()
+    }
 }
 
 /// The VDD state on a blocking thread, for the HTTP display-manager route.
@@ -610,6 +613,7 @@ pub async fn snapshot() -> VddState {
 
 /// Wait until the driver pipe answers again and the expected number of virtual outputs
 /// enumerates, up to `timeout`.
+#[cfg(target_os = "windows")]
 async fn wait_for_reload(expected_count: u32, timeout: std::time::Duration) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -630,7 +634,6 @@ async fn wait_for_reload(expected_count: u32, timeout: std::time::Duration) -> R
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    #[cfg(target_os = "windows")]
     loop {
         let count = tokio::task::spawn_blocking(|| {
             super::win32_display::outputs()
@@ -650,11 +653,6 @@ async fn wait_for_reload(expected_count: u32, timeout: std::time::Duration) -> R
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = expected_count;
-        Err("Virtual Display Driver control is only available on Windows.".to_string())
-    }
 }
 
 /// Apply a virtual monitor count and/or resolution list: back up and rewrite the settings file,
@@ -673,7 +671,7 @@ pub async fn apply(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (count, resolutions);
-        return Err("Virtual Display Driver control is only available on Windows.".to_string());
+        Err("Virtual Display Driver control is only available on Windows.".to_string())
     }
     #[cfg(target_os = "windows")]
     {

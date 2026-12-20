@@ -934,9 +934,10 @@ impl PrintQueue {
     pub async fn stop(&mut self) {}
 }
 
-/// CUPS, its PPD files, and its process protocol are Linux's print path.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    //! CUPS, its PPD files, and its process protocol are Linux's print path.
+    //!
     //! Names, the spool's place, the paper, pending documents, the watcher, the scheduler's
     //! discovery, and the state root's claim.
 

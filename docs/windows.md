@@ -124,7 +124,7 @@ Still absent or dependent on a deployment choice, stated honestly in the
 |---|---|---|
 | Virtual camera | Stub publish step | A DirectShow virtual-camera filter chosen at deployment |
 | USB forwarding | Incomplete: controller verbs and an experimental one-way VHF pipe are not raw USB forwarding | Selkies Device Link, a signed USB/IP host-backend integration, real transfer responses, clean release, and physical-device validation; no device class is claimed as working |
-| Pen pressure / tablet | User-mode client and VHF digitizer source implemented | Build and sign the [virtual pen driver](../addons/virtual-pen/README.md); without it the mouse path takes over |
+| Pen pressure / tablet | User-mode client and VHF digitizer source implemented | Build and sign the [virtual pen driver](https://github.com/selkies-project/selkies/tree/main/addons/virtual-pen); without it the mouse path takes over |
 
 ## VNC source
 

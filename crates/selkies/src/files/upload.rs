@@ -505,7 +505,7 @@ pub async fn upload_into(
                 let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
                 unsettled.disarm();
                 return failed(
-                    &state,
+                    state,
                     &rel,
                     &format!("finalize failed: {}", strerror(&e)),
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -572,11 +572,14 @@ pub async fn upload_into(
             #[cfg(target_os = "windows")]
             let active_parent = existing.map(|s| s.parent.clone());
             #[cfg(not(target_os = "windows"))]
-            let active_parent = Some(parent_fd.clone());
-            let staged = active_parent
-                .as_ref()
-                .zip(existing)
-                .and_then(|(parent, state)| staged_size(parent, &state.part));
+            let active_parent = parent_fd.clone();
+            let staged = existing.and_then(|state| {
+                #[cfg(target_os = "windows")]
+                let parent = active_parent.as_ref()?;
+                #[cfg(not(target_os = "windows"))]
+                let parent = &active_parent;
+                staged_size(parent, &state.part)
+            });
             let continues = matches!(existing, Some(s) if s.id == upload_id && s.offset == offset)
                 && staged == Some(offset);
             if !continues {
@@ -594,6 +597,7 @@ pub async fn upload_into(
                     StatusCode::CONFLICT,
                 );
             }
+            #[cfg(target_os = "windows")]
             let active_parent = active_parent.expect("a continuing transfer has a parent");
             let entry = table.get_mut(&dest).expect("checked above");
             entry.busy = true;
@@ -686,7 +690,7 @@ pub async fn upload_into(
             discard_chunked_upload(state, &dest, &active_parent_fd, &part_leaf);
             unsettled.disarm();
             return failed(
-                &state,
+                state,
                 &rel,
                 &format!("finalize failed: {}", strerror(&e)),
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -878,10 +882,10 @@ async fn stream_upload_body(
     Ok(written)
 }
 
-/// The upload's mode carry is a property of the Unix file mode; `tests/unit/test_upload_mode.py`.
-#[cfg(target_os = "linux")]
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
+    //! The upload's mode carry is a property of the Unix file mode; `tests/unit/test_upload_mode.py`.
+    //!
     //! An upload carries the mode of a file it replaces only from this user's own file, never its
     //! set-ID or sticky bits.
 

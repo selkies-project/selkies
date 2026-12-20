@@ -1410,9 +1410,10 @@ impl ResourceMonitor {
     }
 }
 
-/// The fabricated `/proc`, `/sys`, cgroup, and DRM trees are Linux resource sources.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    //! The fabricated `/proc`, `/sys`, cgroup, and DRM trees are Linux resource sources.
+    //!
     //! The host's CPU and memory under each cgroup layout, the DRM and NVIDIA GPU readers, and the
     //! monitor's sampling gate, driven against fabricated `/sys` and `/proc` trees with a clock the
     //! test advances itself; no GPU needed.
@@ -1473,7 +1474,7 @@ mod tests {
     }
 
     fn host_total() -> u64 {
-        let mut system = sysinfo::System::new().expect("sysinfo reads the host");
+        let mut system = sysinfo::System::new();
         system.refresh_memory();
         system.total_memory()
     }

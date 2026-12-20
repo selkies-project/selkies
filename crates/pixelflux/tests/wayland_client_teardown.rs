@@ -4,6 +4,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#![cfg(target_os = "linux")]
+
 //! A client that dies with the pointer over a subsurface of its window takes nothing down with
 //! it: the compositor goes on serving the next client.
 //!

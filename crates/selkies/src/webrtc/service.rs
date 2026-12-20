@@ -697,6 +697,11 @@ impl WebRtcService {
         } = start;
         let client_type = ClientType::parse(&client_type).unwrap_or(ClientType::Viewer);
         let (peer_id, display_id) = (peer_id.as_str(), display_id.as_str());
+        // Read the host's display count before this peer is greeted so its first
+        // settings carry the real count rather than the two-display fallback.
+        if self.refresh_second_screen_capacity().await {
+            self.broadcast_server_settings();
+        }
         let info = self.registry.read().as_ref().and_then(|r| r.peer(peer_id));
         let client_token = info.as_ref().map_or(token, |i| i.client_token.clone());
         let client_slot = info.as_ref().and_then(|i| i.client_slot);
@@ -730,7 +735,6 @@ impl WebRtcService {
             }
         }
         if display_id != "primary" && client_type == ClientType::Controller {
-            self.refresh_second_screen_capacity().await;
             let (available, reason) = self.second_screen_availability();
             if !available {
                 warn!(target: "webrtc", "Secondary display '{display_id}' refused: {reason}");
@@ -866,7 +870,10 @@ impl WebRtcService {
     pub(crate) async fn refresh_second_screen_capacity(&self) -> bool {
         if !self.wayland() {
             if let Some(count) = self.deps.display.host_display_count().await {
-                self.st.lock().host_display_count = Some(count);
+                let mut st = self.st.lock();
+                let changed = st.host_display_count != Some(count);
+                st.host_display_count = Some(count);
+                return changed;
             }
             return false;
         }

@@ -67,7 +67,7 @@ export function urlFragmentKeyword(): string {
  */
 export function queryDisplayId(): string | null {
   if (typeof window === 'undefined' || !window.location) return null;
-  let raw: string | null = null;
+  let raw: string | null;
   try {
     raw = new URLSearchParams(window.location.search).get('display');
   } catch (_) {

@@ -289,9 +289,8 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             symlink(folder.join("SHALAYER"), folder.join("metadata/img/out.svg")).unwrap();
-            assert_eq!(
-                icon_path(&source, "out.svg"),
-                None,
+            assert!(
+                icon_path(&source, "out.svg").is_none(),
                 "a link leading out of the image directory"
             );
         }

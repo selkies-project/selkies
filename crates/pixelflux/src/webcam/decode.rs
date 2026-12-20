@@ -938,10 +938,10 @@ impl Decoder for JpegDecoder {
 
 /// `len` zero bytes mapped without backing, so a frame past what memory would hold costs
 /// nothing until it is read.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) struct Zeros(*mut c_void, usize);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Zeros {
     pub(super) fn new(len: usize) -> Self {
         let ptr = unsafe {
@@ -963,7 +963,7 @@ impl Zeros {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for Zeros {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.0, self.1) };
@@ -976,6 +976,7 @@ mod tests {
 
     /// A frame whose length the decoder's C interface cannot carry is refused, not handed over
     /// at a truncated length.
+    #[cfg(unix)]
     fn refuses_past_its_length(codec: Codec, len: usize) {
         let zeros = Zeros::new(len);
         let mut decoder = VideoDecoder::new(codec).unwrap();
@@ -985,16 +986,19 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn openh264_refuses_a_frame_of_2_gib() {
         refuses_past_its_length(Codec::H264, 1 << 31);
     }
 
+    #[cfg(unix)]
     #[test]
     fn libde265_refuses_a_frame_of_2_gib() {
         refuses_past_its_length(Codec::H265, 1 << 31);
     }
 
+    #[cfg(unix)]
     #[test]
     fn libvpx_refuses_a_frame_past_4_gib() {
         refuses_past_its_length(Codec::Vp8, (1 << 32) + 16);

@@ -2079,7 +2079,7 @@ mod tests {
         }
         // Each pixel quad holds its row-major index in every byte but pad.
         let mut framebuffer = vec![0u8; 4 * 4 * 4];
-        for (i, px) in framebuffer.chunks_exact_mut(4).enumerate() {
+        for (i, px) in framebuffer.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = i as u8;
             px[1] = i as u8;
             px[2] = i as u8;

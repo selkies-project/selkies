@@ -1028,7 +1028,6 @@ pub(crate) mod testing {
             self.recorded.lock().unwrap().typed.clone()
         }
 
-        #[cfg(target_os = "linux")]
         pub fn presses(&self) -> Vec<(u8, bool)> {
             self.recorded
                 .lock()
@@ -1039,7 +1038,6 @@ pub(crate) mod testing {
                 .collect()
         }
 
-        #[cfg(target_os = "linux")]
         pub fn clear(&self) {
             let mut r = self.recorded.lock().unwrap();
             r.keys.clear();

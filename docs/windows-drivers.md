@@ -123,7 +123,7 @@ without a printer writing into the spool there is nothing to announce.
 A headless Windows host needs a virtual display driver to offer monitors. Install one that
 creates plug-and-play displays; the server then captures the outputs it finds. No driver is
 needed for a host with physical displays. An interface scaffold for a Selkies indirect display
-driver is in [`addons/virtual-monitor`](../addons/virtual-monitor/README.md); it is a design
+driver is in [`addons/virtual-monitor`](https://github.com/selkies-project/selkies/tree/main/addons/virtual-monitor); it is a design
 starting point, not a built or signed driver.
 
 The supported virtual-display driver is the open-source
@@ -142,7 +142,7 @@ the prior layout when the last client leaves), so the primary-resize path drives
 naming it primary by hand. Physical outputs are never browser-resized or repositioned, and
 displays from other drivers are captured but not mode-set.
 
-The display agent ([`crates/selkies-display-agent`](../crates/selkies-display-agent/src/lib.rs)) makes the
+The display agent ([`crates/selkies-display-agent`](https://github.com/selkies-project/selkies/blob/main/crates/selkies-display-agent/src/lib.rs)) makes the
 virtual display the session desktop and switches Windows between extend and duplicate
 topologies: `selkies-display-agent use-virtual` snapshots the layout once and promotes the
 `Root\MttVDD` output to primary (one CCD `SetDisplayConfig` apply shifting the other sources), `restore` puts
@@ -178,7 +178,7 @@ a fixed advertised mode list can only snap.
 ## Pen pressure and tablet
 
 A stylus' pressure, tilt and tool identity reach Windows applications through the optional
-[Selkies Virtual Pen](../addons/virtual-pen/README.md) driver, a Virtual HID Framework digitizer.
+[Selkies Virtual Pen](https://github.com/selkies-project/selkies/tree/main/addons/virtual-pen) driver, a Virtual HID Framework digitizer.
 The server's user-mode client publishes pen samples to it over a named pipe; with no driver
 installed, the pen falls back to the ordinary mouse path and pressure is ignored. The client
 sends the browser's normalized pressure and tilt. Proprietary tablet protocols, extra device
@@ -227,7 +227,7 @@ release hash and Authenticode signing certificate before use, and read its insta
 may briefly restart connected USB hubs and their devices. Another compatible, trusted backend may
 be selected by a deployment instead of silently replaced by Selkies.
 
-The VHF project under [`addons/virtual-usb`](../addons/virtual-usb/README.md) is a separate
+The VHF project under [`addons/virtual-usb`](https://github.com/selkies-project/selkies/tree/main/addons/virtual-usb) is a separate
 experimental scaffold, not the validated backend above and not a production driver. Its files are
 not shipped as signed binaries. Do not enable test signing or disable Secure Boot to treat it as
 working forwarding; custom kernel-driver development belongs only on a machine explicitly

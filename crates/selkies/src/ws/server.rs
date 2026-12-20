@@ -2147,7 +2147,10 @@ impl WsService {
     pub(crate) async fn refresh_second_screen_capacity(&self) -> bool {
         if !Self::is_wayland() {
             if let Some(count) = self.deps.display.host_display_count().await {
-                self.st.lock().host_display_count = Some(count);
+                let mut st = self.st.lock();
+                let changed = st.host_display_count != Some(count);
+                st.host_display_count = Some(count);
+                return changed;
             }
             return false;
         }
@@ -4437,14 +4440,12 @@ impl WsService {
             };
             (layout, false)
         } else {
-            let layout = self.st.lock().layouts.get(display_id).copied().or_else(|| {
-                #[cfg(target_os = "windows")]
-                {
-                    return crate::display::win32_display::output_layout(display_id);
-                }
-                #[allow(unreachable_code)]
-                None
-            });
+            let stored = self.st.lock().layouts.get(display_id).copied();
+            #[cfg(target_os = "windows")]
+            let layout =
+                stored.or_else(|| crate::display::win32_display::output_layout(display_id));
+            #[cfg(not(target_os = "windows"))]
+            let layout = stored;
             let Some(layout) = layout else {
                 warn!(target: "ws", "Viewer capture: display '{display_id}' has no realized rectangle.");
                 return false;

@@ -709,7 +709,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		try {
 			window.localStorage.setItem(key, value);
 		} catch (e) {
-			console.warn(`Selkies: could not persist '${key}' to localStorage:`, e);
+			console.warn("Selkies: could not persist '%s' to localStorage:", key, e);
 		}
 	};
 
@@ -2180,14 +2180,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				if (typeof target !== 'string' || !isDisplayId(target) || target === storageDisplayId) { break; }
 				if (target !== 'primary' && lastServerSettings?.second_screen?.value === false) { break; }
 				rememberSelectedDisplay(target);
-				if (/^#display\d+/.test(urlFragmentKeyword())) {
-					const { token } = readUrlFragment();
-					try {
-						const url = new URL(window.location.href);
+				try {
+					const url = new URL(window.location.href);
+					url.searchParams.delete('display');
+					if (/^#display\d+/.test(urlFragmentKeyword())) {
+						const { token } = readUrlFragment();
 						url.hash = token ? `token=${encodeURIComponent(token)}` : '';
-						window.history.replaceState(null, '', url.href);
-					} catch (e) { /* history unavailable */ }
-				}
+					}
+					window.history.replaceState(null, '', url.href);
+				} catch (e) { /* history unavailable */ }
 				window.location.reload();
 				break;
 			}

@@ -1241,7 +1241,7 @@ const safeSetItem = (key: string, value: string): void => {
   try {
     window.localStorage.setItem(key, value);
   } catch (e) {
-    console.warn(`Selkies: could not persist '${key}' to localStorage:`, e);
+    console.warn("Selkies: could not persist '%s' to localStorage:", key, e);
   }
 };
 
@@ -4241,13 +4241,15 @@ function switchDisplayInPlace(target: string, position?: string): void {
     displayPosition = 'right';
   }
   rememberSelectedDisplay(displayId);
-  // A page a display window opened with a display keyword clears it in place;
-  // a clean URL never gains one.
-  if (/^#display\d+/.test(urlFragmentKeyword())) {
+  // A page opened with a display keyword or query clears it in place; a clean
+  // URL never gains one, and a stored selection carries the switch across reloads.
+  const fragment = urlFragmentKeyword();
+  if (/^#display\d+/.test(fragment) || new URLSearchParams(window.location.search).has('display')) {
     const { token } = readUrlFragment();
     try {
       const url = new URL(window.location.href);
-      url.hash = token ? `token=${encodeURIComponent(token)}` : '';
+      url.searchParams.delete('display');
+      if (/^#display\d+/.test(fragment)) url.hash = token ? `token=${encodeURIComponent(token)}` : '';
       window.history.replaceState(null, '', url.href);
     } catch (e) { /* history unavailable */ }
   }

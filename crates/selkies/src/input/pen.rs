@@ -42,6 +42,7 @@ pub(crate) trait PenSink: Send + Sync {
 static SINK: OnceLock<Arc<dyn PenSink>> = OnceLock::new();
 
 /// Install the host's pen device; a second install leaves the first in place.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn install(sink: Arc<dyn PenSink>) {
     let _ = SINK.set(sink);
 }
