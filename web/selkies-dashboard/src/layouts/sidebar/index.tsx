@@ -15,7 +15,8 @@
  * tiles under the header toggles the streams; a
  * touch client gets the soft keys under the tiles; every panel is a section
  * below, each folding on its own, but one that is only a dialog (the apps),
- * whose row opens it, and the footer carries the citation. The sections hold the
+ * whose row opens it, and the footer carries the citation, under the credit to
+ * Selkies where the deployment goes by another name. The sections hold the
  * same panels the toolbar carries, drawn in this layout's own skin
  * (`sidebar.css`), and the stats section's switch lays the strip over the
  * stream. Entering fullscreen or gaming mode folds the drawer, and the
@@ -36,7 +37,7 @@ import { PANELS, shownCards, usePanelContext, type PanelSpec } from "@/panels/ca
 import { CardList } from "@/panels/catalog-bodies";
 import { SwitchRow } from "@/panels/controls";
 import { SoftKeys } from "@/panels/soft-keys";
-import { CiteLink } from "@/panels/shortcuts";
+import { CiteLink, PoweredBy } from "@/panels/shortcuts";
 import { StatsSection } from "@/panels/stats";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
@@ -232,6 +233,7 @@ export default function SidebarLayout() {
 
         {actions.cite && (
           <footer className="sidebar-footer">
+            <PoweredBy />
             <CiteLink />
           </footer>
         )}

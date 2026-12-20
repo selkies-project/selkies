@@ -2266,7 +2266,7 @@ const TITLE_TAP = `
  * after the text they show: the sidebar's heading (set and blank) by that
  * text first, the toolbar's logo (unset), which shows none, by the site
  * alone. Over WebRTC the manifest's fetch fails, which leaves the page's own
- * name.
+ * name. Under that name the layout's foot credits Selkies (`checkCredit`).
  */
 async function appNameBlock(host: Host, mode: string, appName: string | undefined): Promise<Checks> {
     const label = `${mode} ${appName === undefined ? 'unset' : appName ? 'set' : 'blank'}`;
@@ -2304,6 +2304,90 @@ async function appNameBlock(host: Host, mode: string, appName: string | undefine
                 res.check("the toolbar's logo is titled ui_title and shows no text", logo.title === DASH_TITLE && logo.text === '', logo);
                 res.check('its link is named as the project site', logo.label === 'Selkies project on GitHub', logo);
             }
+            checkCredit(res, await creditAt(page, layout), true);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
+/** The project's site, where the dashboard's links to Selkies go. */
+const PROJECT_SITE = 'https://github.com/selkies-project/selkies';
+
+/** The credit to Selkies and the citation under it, as the layout's foot holds them. */
+interface Credit {
+    cite: boolean;
+    line: string | null;
+    link: string | null;
+    href: string | null;
+    above: boolean;
+    size: string | null;
+    linkSize: string | null;
+    citeSize: string | null;
+}
+
+/**
+ * The layout's foot: the sidebar's footer, the drawer opened first, or the
+ * toolbar menu's, the menu opened first.
+ */
+async function creditAt(page: Page, layout: string): Promise<Credit> {
+    let scope = '.sidebar-footer';
+    if (layout === 'default') {
+        await sidebarOpen(page);
+    } else {
+        scope = '[role="menu"]';
+        const menu = await barTool(page, BAR_MENU_TRIGGERS);
+        if (menu !== null) {
+            await menu.click();
+            await sleep(600);
+        }
+    }
+    return ev<Credit>(page, `(() => {
+        const root = document.querySelector('${scope}');
+        const cite = root?.querySelector('a.cite-link');
+        const line = root?.querySelector('.powered-by');
+        const a = line?.querySelector('a');
+        const size = (el) => (el ? getComputedStyle(el).fontSize : null);
+        return { cite: !!cite, line: line ? line.textContent : null, link: a ? a.textContent : null, href: a ? a.getAttribute('href') : null,
+            above: !!(line && cite) && line.nextElementSibling === cite && line.getBoundingClientRect().bottom <= cite.getBoundingClientRect().top,
+            size: size(line), linkSize: size(a), citeSize: size(cite) };
+    })()`);
+}
+
+/**
+ * "Powered by Selkies" right above the citation, in the citation's font size,
+ * its name linking to the project, where `shown`; else the citation alone.
+ */
+function checkCredit(res: Checks, credit: Credit, shown: boolean): void {
+    res.check("the citation is at the layout's foot", credit.cite, credit);
+    if (!shown) {
+        res.check('nothing credits Selkies over it', credit.line === null, credit);
+        return;
+    }
+    res.check('"Powered by Selkies" sits right above it', credit.line === 'Powered by Selkies' && credit.above, credit);
+    res.check('its name links to the project', credit.link === 'Selkies' && credit.href === PROJECT_SITE, credit);
+    res.check("in the citation's font size", credit.citeSize !== null && credit.size === credit.citeSize && credit.linkSize === credit.citeSize, credit);
+}
+
+/**
+ * The credit goes with a name of the deployment's own, the dashboard's or
+ * the installed app's: none on a stock setup or where both names are set to
+ * "Selkies", and there under `ui_app_name` alone, beside the stock heading.
+ */
+async function creditBlock(host: Host, mode: string, label: string, layout: string, env: Record<string, string>, shown: boolean): Promise<Checks> {
+    const res = new Checks(`credit ${mode} ${label}`);
+    const url = await dashboardServer(host, `credit-${mode}-${label}`, layout, mode, env);
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, mode, { deviceScaleFactor: 1 });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            res.check('video streams', (await waitVideo(page, mode)) !== null);
+            checkCredit(res, await creditAt(page, layout), shown);
         } finally {
             await browser.close();
         }
@@ -2423,6 +2507,11 @@ const RUNS: Record<string, Run> = {
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));
+        for (const mode of ['websockets', 'webrtc']) {
+            out.push(await creditBlock(h, mode, 'stock', 'default', {}, false));
+            out.push(await creditBlock(h, mode, 'named-selkies', 'wish', { SELKIES_UI_TITLE: 'Selkies', SELKIES_UI_APP_NAME: 'Selkies' }, false));
+            out.push(await creditBlock(h, mode, 'app-name-only', 'default', { SELKIES_UI_APP_NAME: APP_NAME }, true));
+        }
         return out;
     },
 };

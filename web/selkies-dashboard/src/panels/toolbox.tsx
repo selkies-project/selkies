@@ -25,7 +25,7 @@
  * `ToolButton` is a spec as a `Tool`. `ToolboxMenu` is the overflow menu: the stream switches, then the catalog's
  * panels (`catalog.ts`) each in a submenu or as the item that opens its
  * dialog, a second screen, and a footer with the branding, the appearance
- * toggles, and the citation. `SettingsPopup` hangs the settings card where the
+ * toggles, and the citation with the credit to Selkies above it. `SettingsPopup` hangs the settings card where the
  * layout puts it and closes on a click outside it or Escape. `FloatingToolPanels`
  * draws the panels that float, as the buttons beside the settings open them.
  * @module
@@ -44,7 +44,7 @@ import { PANELS, shownFloats, usePanelContext } from "@/panels/catalog";
 import { Clip } from "@/panels/controls";
 import { FloatingPanel } from "@/panels/floating-panel";
 import { SettingsCard } from "@/panels/settings-card";
-import { CiteLink } from "@/panels/shortcuts";
+import { CiteLink, PoweredBy } from "@/panels/shortcuts";
 import { SoftKeys } from "@/panels/soft-keys";
 import { useGamingTool, useMainTools, useToolboxHasItems, useTouchTools, type ToolSpec } from "@/panels/tools";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
@@ -181,7 +181,7 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
           </a>
           <span className="ms-auto flex items-center gap-1"><LayoutToggle /><TranslucencyToggle /><ThemeToggle /></span>
         </div>
-        {actions.cite && <div className="px-2 pb-1.5"><CiteLink /></div>}
+        {actions.cite && <div className="px-2 pb-1.5"><PoweredBy /><CiteLink /></div>}
       </MenuPopup>
     </Menu>
   );

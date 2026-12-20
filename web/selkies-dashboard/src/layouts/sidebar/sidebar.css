@@ -568,10 +568,12 @@ html[data-translucency="3"] .stream-strip { background: rgba(0, 0, 0, 0.35); }
   color: var(--sk-violet);
   overflow-wrap: anywhere;
 }
-/* The citation at the drawer's foot, as far under the last section as the drawer's padding leaves below it. */
-.sidebar-footer { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 9px 0 2px; }
+/* The citation at the drawer's foot, under the credit to Selkies where it shows, as far under the last section as the drawer's padding leaves below it. */
+.sidebar-footer { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 9px 0 2px; }
 .sidebar .muted { color: var(--sk-text-muted); }
 .sidebar a.cite-link { color: var(--sk-violet); text-decoration: underline; text-underline-offset: 2px; font-size: 12px; }
+.sidebar .powered-by { color: var(--sk-text-muted); font-size: 12px; }
+.sidebar .powered-by a { color: var(--sk-violet); }
 .sidebar [data-slot="kbd"] { background-color: var(--sk-surface-inset); border: 1px solid var(--sk-border-soft); color: var(--sk-text); }
 
 /* --- Stats: the rows, graphs, tiles, and meters of the classic section --- */
