@@ -1331,7 +1331,7 @@ mod tests {
             parse_reply(&encoded),
             Ok(OpReply::Import(ImportReply::Success(parsed)))
         );
-        let mut interface_trailing = encoded.clone();
+        let mut interface_trailing = encoded;
         interface_trailing.extend_from_slice(&[3, 1, 1, 0]);
         assert_eq!(
             parse_reply(&interface_trailing),
@@ -1347,7 +1347,7 @@ mod tests {
             parse_reply(&refused),
             Ok(OpReply::Import(ImportReply::Failure(1)))
         );
-        let mut trailing = refused.clone();
+        let mut trailing = refused;
         trailing.push(0);
         assert_eq!(
             parse_reply(&trailing),
@@ -1606,10 +1606,7 @@ mod tests {
         };
         let base = encode_ret_submit(&outbound).expect("a return encodes");
         assert_eq!(base.len(), URB_HEADER);
-        assert_eq!(
-            parse_ret_submit(&base, Direction::Out, 64),
-            Ok(outbound.clone())
-        );
+        assert_eq!(parse_ret_submit(&base, Direction::Out, 64), Ok(outbound));
         assert_eq!(
             parse_ret_submit(&encoded, Direction::Out, 8),
             Err(CodecError::Trailing {
@@ -1627,11 +1624,12 @@ mod tests {
         );
 
         let incoherent = RetSubmit {
+            seqnum: 5,
             direction: Direction::In,
             transfer_buffer_length: 8,
+            status: 0,
             actual_length: 5,
             data: vec![1, 2, 3],
-            ..outbound.clone()
         };
         assert_eq!(
             encode_ret_submit(&incoherent),
@@ -1640,8 +1638,12 @@ mod tests {
             })
         );
         let negative = RetSubmit {
+            seqnum: 5,
+            direction: Direction::Out,
+            transfer_buffer_length: 64,
+            status: 0,
             actual_length: -1,
-            ..outbound.clone()
+            data: Vec::new(),
         };
         assert_eq!(
             encode_ret_submit(&negative),
@@ -1661,7 +1663,7 @@ mod tests {
             })
         );
 
-        let mut truncated = encoded.clone();
+        let mut truncated = encoded;
         truncated.truncate(URB_HEADER + 1);
         assert_eq!(
             parse_ret_submit(&truncated, Direction::In, 8),
