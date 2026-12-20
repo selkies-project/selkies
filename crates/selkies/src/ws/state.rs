@@ -411,6 +411,8 @@ pub struct Registry {
     pub clients: BTreeMap<ClientId, Arc<Client>>,
     /// Each display's owning socket, which may have just gone (the reconnect grace).
     pub owners: HashMap<DisplayId, ClientId>,
+    /// Each viewer socket's shared display, primary for viewers without a display query.
+    pub viewer_displays: HashMap<ClientId, DisplayId>,
     pub links: HashMap<DisplayId, Arc<Mutex<DisplayLink>>>,
     /// Controllers beside the primary's owner, oldest first, with their tab.
     pub co_controllers: Vec<(ClientId, Option<String>)>,
@@ -446,23 +448,55 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Whether `client` is a secondary display's owner or a viewer assigned to one.
+    pub fn is_secondary_consumer(&self, client: ClientId) -> bool {
+        self.owners
+            .iter()
+            .any(|(d, o)| d.as_str() != PRIMARY_DISPLAY && *o == client)
+            || self
+                .viewer_displays
+                .get(&client)
+                .is_some_and(|display| display.as_str() != PRIMARY_DISPLAY)
+    }
+
+    /// Whether `client` is a viewer whose shared display is `display_id`.
+    pub fn viewer_on(&self, client: ClientId, display_id: &str) -> bool {
+        self.viewer_displays
+            .get(&client)
+            .is_some_and(|display| display.as_str() == display_id)
+    }
+
     /// The clients a display streams to, sorted: for the primary every client but the secondary
-    /// owners and the paused, for a secondary its owner alone.
+    /// owners, secondary viewers, and the paused; for a secondary its owner and viewers assigned
+    /// to it.
     pub fn streams_to(&self, display_id: &str) -> Vec<ClientId> {
         let mut clients: Vec<ClientId> = if display_id == PRIMARY_DISPLAY {
-            let secondary = self.secondary_owners();
             self.clients
                 .keys()
                 .copied()
-                .filter(|c| !secondary.contains(c) && !self.video_paused.contains(c))
+                .filter(|c| !self.is_secondary_consumer(*c) && !self.video_paused.contains(c))
                 .collect()
         } else {
-            self.owners
+            let mut clients: Vec<ClientId> = self
+                .owners
                 .get(display_id)
                 .copied()
                 .into_iter()
                 .filter(|o| self.clients.contains_key(o))
-                .collect()
+                .chain(
+                    self.viewer_displays
+                        .iter()
+                        .filter(|(c, display)| {
+                            display.as_str() == display_id
+                                && self.clients.contains_key(c)
+                                && !self.video_paused.contains(c)
+                        })
+                        .map(|(c, _)| *c),
+                )
+                .collect();
+            clients.sort_unstable();
+            clients.dedup();
+            return clients;
         };
         clients.sort_unstable();
         clients
@@ -497,24 +531,22 @@ impl Registry {
 
     /// Sockets the audio fan-out serves, minus `exclude`.
     pub fn audio_listeners(&self, exclude: Option<ClientId>) -> Vec<ClientId> {
-        let secondary = self.secondary_owners();
         self.clients
             .keys()
             .copied()
-            .filter(|c| !secondary.contains(c) && Some(*c) != exclude)
+            .filter(|c| !self.is_secondary_consumer(*c) && Some(*c) != exclude)
             .collect()
     }
 
-    /// Sockets still consuming the primary broadcast: every client but the secondary owners
+    /// Sockets still consuming the primary broadcast: every client but the secondary consumers
     /// and the paused, a paused one with a rejoin pending counting as active, since it keeps
     /// the capture alive under a waking viewer.
     pub fn active_primary_consumers(&self, exclude: Option<ClientId>) -> Vec<ClientId> {
-        let secondary = self.secondary_owners();
         self.clients
             .keys()
             .copied()
             .filter(|c| {
-                !secondary.contains(c)
+                !self.is_secondary_consumer(*c)
                     && (!self.video_paused.contains(c) || self.waking.contains(c))
                     && Some(*c) != exclude
             })
@@ -555,6 +587,8 @@ pub struct ServerState {
     pub last_connections: VecDeque<(String, f64)>,
     pub last_cursor: Option<Json>,
     pub host_output_capacity: Option<i64>,
+    /// Number of host display outputs reported for the session, where the backend knows it.
+    pub host_display_count: Option<usize>,
     pub audio_started: bool,
     pub monitor_started: bool,
 }
@@ -585,6 +619,7 @@ impl ServerState {
             last_connections: VecDeque::new(),
             last_cursor: None,
             host_output_capacity: None,
+            host_display_count: None,
             audio_started: false,
             monitor_started: false,
         }

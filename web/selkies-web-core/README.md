@@ -14,7 +14,7 @@ Before interacting with the client via `postMessage`, it must first connect to t
 *   **URL Format:** `https://<server>/#<mode>` (e.g., `/#shared`, `/#player2`, `/#display2-right`)
 *   **Behavior:** Used if the page carries no token. 
     *   `#shared` or `#playerX`: Assigns a specific controller slot or viewer role.
-    *   `#display2-<position>`: Configures the client to act as a secondary monitor extending the primary display.
+    *   `#display2-<position>`: Configures the client to act as a secondary monitor placed on `<position>` (or `duplicate` to mirror the primary display on Windows).
 
 ### URL Query Parameters
 

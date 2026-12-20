@@ -19,6 +19,7 @@
 import * as React from "react";
 import { hint } from "@/utils";
 import { Input } from "@/components/ui/input";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/ui/menu";
 import { ActionButton, Field, NativeSelect, RangeSlider, SwitchRow, Clip } from "@/panels/controls";
 import { useDashboard } from "@/state/dashboard";
 import { RESOLUTION_PRESETS, STREAMING_MODES, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
@@ -196,10 +197,10 @@ export function AudioDeviceSettings() {
 export function DisplaySettings() {
   const s = useSettings();
   const hideOnBlur = useHideOnBlur();
-  const { addScreen, renderable, isSecondaryDisplay } = useDashboard();
+  const { addScreen, duplicateScreen, renderable, isSecondaryDisplay } = useDashboard();
   return (
     <>
-      {renderable.secondScreen && (
+      {renderable.secondScreen && !renderable.secondScreenDuplicate && (
         <div className="flex gap-2">
           <ActionButton className="flex-1" variant={isSecondaryDisplay ? "outline" : "secondary"} aria-pressed={!isSecondaryDisplay}
             onClick={() => { if (isSecondaryDisplay) window.location.href = sessionPageURL(""); }}>
@@ -211,11 +212,27 @@ export function DisplaySettings() {
           </ActionButton>
         </div>
       )}
-      {!isSecondaryDisplay && renderable.secondScreen && (
+      {!isSecondaryDisplay && renderable.secondScreen && (renderable.secondScreenDuplicate ? (
+        <Menu>
+          <MenuTrigger render={
+            <ActionButton className="w-full" title={hint(t('sections.screen.addScreenButton'), t('sections.screen.addScreenTitle'))}>
+              <Clip>{t('sections.screen.addScreenButton')}</Clip>
+            </ActionButton>
+          } />
+          <MenuPopup align="start" side="bottom">
+            <MenuItem className="screen-mode-item" onClick={duplicateScreen} title={t('sections.screen.duplicateScreenTitle')}>
+              <Clip>{t('sections.screen.duplicateScreenTitle')}</Clip>
+            </MenuItem>
+            <MenuItem className="screen-mode-item" onClick={addScreen} title={t('sections.screen.extendScreenTitle')}>
+              <Clip>{t('sections.screen.extendScreenTitle')}</Clip>
+            </MenuItem>
+          </MenuPopup>
+        </Menu>
+      ) : (
         <ActionButton className="w-full" onClick={addScreen} title={hint(t('sections.screen.addScreenButton'), t('sections.screen.addScreenTitle'))}>
           <Clip>{t('sections.screen.addScreenButton')}</Clip>
         </ActionButton>
-      )}
+      ))}
       <SwitchRow id="antiAliasingToggle" label={t('sections.screen.antiAliasingLabel')} checked={s.antiAliasing} onToggle={s.toggleAntiAliasing} />
       <SwitchRow id="hideOnBlurToggle" label={t('sections.screen.hideOnBlurLabel')} title={t('sections.screen.hideOnBlurTitle')}
         checked={hideOnBlur} onToggle={() => setHideOnBlur(!hideOnBlur)} />

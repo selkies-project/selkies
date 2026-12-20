@@ -46,6 +46,8 @@ pub trait StreamingService: Send + Sync {
     async fn diagnostics(&self) -> Json {
         Json::Object(serde_json::Map::new())
     }
+    /// Re-read the host's displays after a Virtual Display Driver change.
+    async fn refresh_displays(&self) {}
 }
 
 struct Active {
@@ -195,6 +197,12 @@ impl Supervisor for ModeSupervisor {
         match self.active_service() {
             Some(service) => service.diagnostics().await,
             None => Json::Object(serde_json::Map::new()),
+        }
+    }
+
+    async fn refresh_displays(&self) {
+        if let Some(service) = self.active_service() {
+            service.refresh_displays().await;
         }
     }
 }

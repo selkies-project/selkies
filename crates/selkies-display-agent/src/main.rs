@@ -12,8 +12,9 @@
 //! holds the same operations on the agent pipe for a caller in the session.
 //! Display operations need Windows; elsewhere every command but `send` says so.
 
-use std::io::{Read, Write};
 use std::path::PathBuf;
+
+use selkies_display_agent::default_state_path;
 
 const USAGE: &str = "usage: selkies-display-agent [--state <path>] <command>
 commands:
@@ -23,16 +24,6 @@ commands:
   serve        serve status/use-virtual/restore/quit on \\\\.\\pipe\\selkies-display-agent
   send <cmd>   send one command to a serving agent and print its reply
 --state <path>  snapshot file (default: %ProgramData%\\Selkies\\display-agent-state.txt)";
-
-fn default_state_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("SELKIES_DISPLAY_AGENT_STATE") {
-        return PathBuf::from(path);
-    }
-    let root = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    root.join("Selkies").join("display-agent-state.txt")
-}
 
 #[cfg(target_os = "windows")]
 fn run_display_command(command: &str, state_path: &std::path::Path) -> i32 {
@@ -64,37 +55,13 @@ fn run_display_command(_command: &str, _state_path: &std::path::Path) -> i32 {
 }
 
 fn send_to_agent(command: &str) -> i32 {
-    let path = selkies_display_agent::PIPE_NAME;
-    let mut pipe = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    {
-        Ok(pipe) => pipe,
-        Err(err) => {
-            eprintln!("selkies-display-agent: the agent pipe could not be opened: {err}");
-            return 1;
-        }
-    };
-    if let Err(err) = writeln!(pipe, "{command}") {
-        eprintln!("selkies-display-agent: the command could not be sent: {err}");
-        return 1;
-    }
-    // One reply fits one read in byte mode; the server holds the pipe open
-    // after it, so reading to EOF would wait on the server instead.
-    let mut buffer = [0u8; 16384];
-    match pipe.read(&mut buffer) {
-        Ok(0) => {
-            eprintln!("selkies-display-agent: the agent sent no reply");
-            1
-        }
-        Ok(read) => {
-            let reply = String::from_utf8_lossy(&buffer[..read]);
-            println!("{}", reply.trim_end_matches(['\r', '\n']));
-            if reply.starts_with("error:") { 1 } else { 0 }
+    match selkies_display_agent::send_command(command) {
+        Ok(reply) => {
+            println!("{reply}");
+            0
         }
         Err(err) => {
-            eprintln!("selkies-display-agent: the reply could not be read: {err}");
+            eprintln!("selkies-display-agent: {err}");
             1
         }
     }

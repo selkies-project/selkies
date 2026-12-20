@@ -190,13 +190,24 @@ pub async fn websocket_handler(
             query_param(parts.uri.query(), "slot"),
         )
     };
+    let query_display = query_param(parts.uri.query(), "display")
+        .filter(|display| selkies_rtc::signaling::valid_display_id(display));
     let peer = PeerInfo::of(&parts);
     crate::settings::encoder_probe::resolved().await;
     upgrade
         .protocols([SESSION_TOKEN_PROTOCOL])
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
-            run_socket(service, socket, peer, token, query_role, query_slot).await;
+            run_socket(
+                service,
+                socket,
+                peer,
+                token,
+                query_role,
+                query_slot,
+                query_display,
+            )
+            .await;
         })
 }
 
@@ -208,6 +219,7 @@ async fn run_socket(
     token: String,
     query_role: String,
     query_slot: Option<String>,
+    query_display: Option<String>,
 ) {
     // Off Linux no descriptor travels with the peer, so the socket is judged by what
     // stands in this process's own queue and by its pings.
@@ -243,7 +255,12 @@ async fn run_socket(
 
     let mut conn = Connection::new(service.clone(), client.clone());
     if conn
-        .handshake(&token, &query_role, query_slot.as_deref())
+        .handshake(
+            &token,
+            &query_role,
+            query_slot.as_deref(),
+            query_display.as_deref(),
+        )
         .await
     {
         let mut abort = abort;
@@ -378,6 +395,7 @@ impl Connection {
         token: &str,
         query_role: &str,
         query_slot: Option<&str>,
+        query_display: Option<&str>,
     ) -> bool {
         let service = self.service.clone();
         let secure = service.deps.tokens.is_secure();
@@ -477,11 +495,22 @@ impl Connection {
             return false;
         }
 
-        service
-            .reg
-            .lock()
-            .clients
-            .insert(self.client.id, self.client.clone());
+        let viewer_display = if perms.is_viewer() {
+            query_display.unwrap_or(PRIMARY_DISPLAY).to_string()
+        } else {
+            String::new()
+        };
+        if perms.is_viewer() && viewer_display != PRIMARY_DISPLAY {
+            self.display_id = Some(viewer_display.clone());
+        }
+        {
+            let mut reg = service.reg.lock();
+            reg.clients.insert(self.client.id, self.client.clone());
+            if perms.is_viewer() {
+                reg.viewer_displays
+                    .insert(self.client.id, viewer_display.clone());
+            }
+        }
         self.registered = true;
         info!(target: "ws", "Client {} connected ({}, role {}, slot {}).", self.client.remote,
             if secure { "token" } else { "legacy" }, perms.role, perms.slot);
@@ -543,7 +572,11 @@ impl Connection {
 
     fn handshake_failed(&mut self) -> bool {
         let service = &self.service;
-        service.reg.lock().clients.remove(&self.client.id);
+        {
+            let mut reg = service.reg.lock();
+            reg.clients.remove(&self.client.id);
+            reg.viewer_displays.remove(&self.client.id);
+        }
         self.registered = false;
         session_end(&self.client.perms());
         false
@@ -826,16 +859,32 @@ impl Connection {
             .audio
             .client_settings(id, parsed.audio_redundancy.unwrap_or(false));
         if self.client.is_viewer() {
-            info!(target: "ws", "Viewer {} joins the 'primary' stream.", self.client.remote);
+            let display_id = if parsed.display_id != PRIMARY_DISPLAY {
+                parsed.display_id.clone()
+            } else {
+                self.display_id
+                    .clone()
+                    .unwrap_or_else(|| PRIMARY_DISPLAY.to_string())
+            };
+            self.display_id = Some(display_id.clone());
+            service
+                .reg
+                .lock()
+                .viewer_displays
+                .insert(self.client.id, display_id.clone());
+            info!(target: "ws", "Viewer {} joins the '{display_id}' stream.", self.client.remote);
             self.initial_settings_processed = true;
-            if !service.reg.lock().running.contains(PRIMARY_DISPLAY) {
-                service.ensure_viewer_capture().await;
+            if !service.reg.lock().running.contains(&display_id) {
+                service.ensure_viewer_capture_for(&display_id).await;
             }
-            service.broadcast_stream_resolution().await;
+            if display_id == PRIMARY_DISPLAY {
+                service.broadcast_stream_resolution().await;
+            }
             // Only the joining viewer is reset; the IDR opens its key frame gate now, since an
             // infinite GOP schedules none.
-            self.client.reply(Frame::text("PIPELINE_RESETTING primary"));
-            service.schedule_idr_for_page(self.client.id, PRIMARY_DISPLAY);
+            self.client
+                .reply(Frame::text(format!("PIPELINE_RESETTING {display_id}")));
+            service.schedule_idr_for_page(self.client.id, &display_id);
             return Flow::Continue(());
         }
         let display_id = parsed.display_id.clone();
@@ -857,6 +906,12 @@ impl Connection {
                 }
                 return Flow::Break(());
             }
+        }
+        let previous = self.display_id.clone();
+        let switched =
+            self.initial_settings_processed && previous.as_deref().is_some_and(|p| p != display_id);
+        if switched && let Some(old) = previous.as_deref() {
+            service.release_display_page(old, id);
         }
         self.display_id = Some(display_id.clone());
         self.tab_id.clone_from(&parsed.tab_id);
@@ -881,6 +936,14 @@ impl Connection {
             self.deactivate_other_secondary(&display_id).await;
         }
         self.seat(&display_id, &parsed).await;
+        if switched {
+            // The socket starts fresh on its new display: its page supplies the geometry
+            // and the display streams as a page newly joining it would.
+            let active = service.video_start_state(id, &display_id);
+            if let Some(d) = service.st.lock().displays.get_mut(&display_id) {
+                d.video_active = active;
+            }
+        }
         if display_id == PRIMARY_DISPLAY {
             let mut reg = service.reg.lock();
             if let Some(audio) = reg.beside_audio.remove(&id) {
@@ -889,9 +952,10 @@ impl Connection {
             }
         }
         let initial = !self.initial_settings_processed;
+        let fresh_display = initial || switched;
         let applied = {
             let mut st = service.st.lock();
-            let applied = if initial {
+            let applied = if fresh_display {
                 parsed.clone()
             } else {
                 settings_changed_by(st.page_settings.get(&id), &parsed)
@@ -900,7 +964,7 @@ impl Connection {
             applied
         };
         service
-            .apply_client_settings(&self.client, applied, initial)
+            .apply_client_settings(&self.client, applied, fresh_display)
             .await;
         let beside: Vec<ClientId> = service
             .reg
@@ -912,6 +976,19 @@ impl Connection {
         if display_id == PRIMARY_DISPLAY {
             service.tell_display_settings(&display_id, &beside).await;
         }
+        if switched {
+            let old = previous.as_deref().unwrap_or(PRIMARY_DISPLAY);
+            info!(target: "ws", "Client {} switched display '{old}' -> '{display_id}'.", self.client.remote);
+            service.schedule_idr_for_page(id, &display_id);
+            self.client
+                .reply(Frame::text(format!("DISPLAY_SWITCHED {display_id}")));
+            let settings = json!({
+                "type": "server_settings",
+                "displayId": display_id,
+                "settings": service.settings_payload_for_display(&display_id),
+            });
+            self.client.reply(Frame::text(settings.to_string()));
+        }
         if initial {
             self.first_settings_applied(&display_id).await;
         }
@@ -921,6 +998,7 @@ impl Connection {
     /// Streamed as a viewer is, with its input taken as a controller's; the owner keeps the
     /// display, and the page starts on what it streams with.
     async fn join_beside_owner(&mut self, parsed: &ClientSettings) {
+        self.initial_settings_processed = true;
         let service = self.service.clone();
         let id = self.client.id;
         let tab = self.tab_id.clone();
@@ -966,7 +1044,11 @@ impl Connection {
     /// repointed before the close yields, so the superseded handler's teardown finds nothing it
     /// owns and does not stop the capture being taken over.
     async fn kill_superseded(&mut self, display_id: &str) {
-        if display_id != PRIMARY_DISPLAY && display_id != "display2" {
+        let managed = display_id == PRIMARY_DISPLAY
+            || display_id
+                .strip_prefix("display")
+                .is_some_and(|number| number.parse::<u32>().is_ok());
+        if !managed {
             return;
         }
         let service = self.service.clone();
@@ -1014,9 +1096,13 @@ impl Connection {
         }
     }
 
-    /// A new secondary deactivates an existing different one: exactly one secondary at a time.
+    /// A new secondary deactivates an existing different one: exactly one secondary at a time,
+    /// except on a Windows host with three or more outputs where every output can stream.
     async fn deactivate_other_secondary(&mut self, display_id: &str) {
         let service = self.service.clone();
+        if service.allows_parallel_secondaries() {
+            return;
+        }
         let id = self.client.id;
         let other = {
             let reg = service.reg.lock();
@@ -1175,7 +1261,8 @@ impl Connection {
             let reg = service.reg.lock();
             (reg.video_paused.contains(&id), reg.is_beside(id))
         };
-        if beside || self.client.is_viewer() {
+        let viewer = self.client.is_viewer();
+        if beside || viewer {
             let at = now();
             let last = service
                 .st
@@ -1203,12 +1290,20 @@ impl Connection {
             service.reg.lock().video_paused.remove(&id);
             info!(target: "ws", "START_VIDEO from resuming client ({}): rejoining its video feed.", self.client.remote);
         }
+        if viewer {
+            let display_id = self
+                .display_id
+                .clone()
+                .unwrap_or_else(|| PRIMARY_DISPLAY.to_string());
+            self.start_shared_video(&display_id).await;
+            return;
+        }
         let entry = self
             .display_id
             .clone()
             .filter(|d| !beside && service.st.lock().displays.contains_key(d));
         let Some(display_id) = entry else {
-            self.start_shared_video().await;
+            self.start_shared_video(PRIMARY_DISPLAY).await;
             return;
         };
         if !service.reg.lock().owns(id, &display_id) {
@@ -1256,21 +1351,26 @@ impl Connection {
         }
     }
 
-    async fn start_shared_video(&mut self) {
+    async fn start_shared_video(&mut self, display_id: &str) {
         let service = self.service.clone();
-        if service.reg.lock().running.contains(PRIMARY_DISPLAY) {
-            debug!(target: "ws", "START_VIDEO from shared client ({}): sending reset + IDR.", self.client.remote);
+        if service.reg.lock().running.contains(display_id) {
+            debug!(target: "ws", "START_VIDEO from shared client ({}): sending reset + IDR for '{display_id}'.", self.client.remote);
         } else {
-            info!(target: "ws", "START_VIDEO from shared client ({}) with no active capture. Starting primary capture.", self.client.remote);
-            if !service.ensure_viewer_capture().await {
-                // A no-op with zero display clients.
-                service.reconfigure_displays().await;
+            info!(target: "ws", "START_VIDEO from shared client ({}) with no active capture. Starting '{display_id}' capture.", self.client.remote);
+            if !service.ensure_viewer_capture_for(display_id).await {
+                if display_id == PRIMARY_DISPLAY {
+                    // A no-op with zero display clients.
+                    service.reconfigure_displays().await;
+                }
                 return;
             }
         }
-        self.client.reply(Frame::text("PIPELINE_RESETTING primary"));
-        service.schedule_idr_for_page(self.client.id, PRIMARY_DISPLAY);
-        service.send_current_cursor(&self.client).await;
+        self.client
+            .reply(Frame::text(format!("PIPELINE_RESETTING {display_id}")));
+        service.schedule_idr_for_page(self.client.id, display_id);
+        if display_id == PRIMARY_DISPLAY {
+            service.send_current_cursor(&self.client).await;
+        }
     }
 
     /// `STOP_VIDEO`: the controller hiding its tab must not stop an encoder shared viewers still
@@ -1279,6 +1379,29 @@ impl Connection {
         let service = self.service.clone();
         let id = self.client.id;
         let beside = service.reg.lock().is_beside(id);
+        if self.client.is_viewer() {
+            let display_id = self
+                .display_id
+                .clone()
+                .unwrap_or_else(|| PRIMARY_DISPLAY.to_string());
+            service.cancel_deferred_rejoin(id);
+            service.reg.lock().video_paused.insert(id);
+            if display_id == PRIMARY_DISPLAY {
+                info!(target: "ws", "STOP_VIDEO from shared client ({}): pausing its video feed.", self.client.remote);
+                service
+                    .stop_primary_if_unconsumed("Last unpaused consumer of 'primary' hid its tab.")
+                    .await;
+            } else {
+                service
+                    .stop_secondary_if_unconsumed(
+                        &display_id,
+                        "Last unpaused consumer of its secondary display hid its tab.",
+                    )
+                    .await;
+            }
+            self.client.reply(Frame::text("VIDEO_STOPPED"));
+            return;
+        }
         let entry = self
             .display_id
             .clone()
@@ -1415,9 +1538,10 @@ impl Connection {
         let perms = self.client.perms();
         debug!(target: "ws", "Cleaning up Data WS handler for {} (Display ID: {:?})...", self.client.remote, self.display_id);
         service.cancel_deferred_rejoin(id);
-        let (relays, had_own_audio, owned_display) = {
+        let (relays, had_own_audio, owned_display, viewer_display) = {
             let mut reg = service.reg.lock();
             reg.clients.remove(&id);
+            let viewer_display = reg.viewer_displays.remove(&id);
             reg.repair_times.remove(&(id, "keyframe"));
             reg.repair_times.remove(&(id, "lost"));
             reg.video_paused.remove(&id);
@@ -1435,7 +1559,7 @@ impl Connection {
                 .iter()
                 .find(|(_, o)| **o == id)
                 .map(|(d, _)| d.clone());
-            (relays, had_own_audio, owned)
+            (relays, had_own_audio, owned, viewer_display)
         };
         session_end(&perms);
         {
@@ -1506,6 +1630,14 @@ impl Connection {
             service
                 .stop_primary_if_unconsumed("Last unpaused consumer of 'primary' disconnected.")
                 .await;
+            if let Some(display_id) = viewer_display.filter(|display| display != PRIMARY_DISPLAY) {
+                service
+                    .stop_secondary_if_unconsumed(
+                        &display_id,
+                        "Last consumer of the shared secondary display disconnected.",
+                    )
+                    .await;
+            }
         }
         for task in [self.start_audio_task.take(), self.initial_audio_task.take()]
             .into_iter()
@@ -1577,6 +1709,7 @@ pub(crate) async fn teardown_if_unclaimed(
         reg.owners.remove(&display_id);
         reg.links.remove(&display_id);
     }
+    service.prune_dormant_displays();
     service.deps.webcam.demand_sync(service.clone()).await;
     info!(target: "ws", "Client for '{display_id}' did not return within the grace period. Removing and triggering full display reconfiguration.");
     service.reconfigure_displays().await;

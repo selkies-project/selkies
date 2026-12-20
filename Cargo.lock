@@ -4101,6 +4101,7 @@ dependencies = [
  "regex",
  "rmp-serde",
  "rustls",
+ "selkies-display-agent",
  "selkies-draw",
  "selkies-rtc",
  "selkies-wm",

@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 use log::{debug, error, info, warn};
 
 use crate::display::geometry::{
-    align_dims_16, clamp_primary_feedback, compute_dual_layout, parse_resize_dims,
+    align_dims_16, clamp_primary_feedback, compute_dual_layout, duplicate_layout, parse_resize_dims,
 };
 use crate::display::{Layout, Layouts, wayland_output_id};
 use crate::settings::settings;
@@ -343,6 +343,7 @@ impl WebRtcService {
     }
 
     async fn reconfigure_locked(&self) {
+        self.deps.display.ensure_virtual_primary().await;
         let wayland = self.wayland();
         let secondary = {
             let st = self.st.lock();
@@ -393,7 +394,15 @@ impl WebRtcService {
             clamp_primary_feedback(dims, Some(&st.layouts).filter(|l| !l.is_empty()), &position)
         };
         self.st.lock().primary_dims = Some(dims);
-        let (mut layouts, total_w, total_h) = compute_dual_layout(dims, (sec_w, sec_h), &position);
+        let duplicate = cfg!(target_os = "windows") && position == "duplicate";
+        if position == "duplicate" && !duplicate {
+            warn!(target: "webrtc", "Duplicate display layout is only supported on Windows; extending to the right instead.");
+        }
+        let (mut layouts, total_w, total_h) = if duplicate {
+            duplicate_layout(dims)
+        } else {
+            compute_dual_layout(dims, (sec_w, sec_h), &position)
+        };
         if let Some(rect) = layouts.remove("secondary") {
             layouts.insert(did.clone(), rect);
         }

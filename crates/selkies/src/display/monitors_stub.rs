@@ -37,7 +37,8 @@ pub async fn announce_monitor_change() {}
 /// there is no `selkies-*` monitor set to swap in and the call reports its success.
 #[cfg(target_os = "windows")]
 pub async fn replace_selkies_monitors(layouts: &Layouts, _screen_name: Option<&str>) -> bool {
-    super::win32_display::apply_layout(layouts, None)
+    let mut layouts = layouts.clone();
+    super::win32_display::apply_layout(&mut layouts, None)
 }
 
 #[cfg(not(target_os = "windows"))]

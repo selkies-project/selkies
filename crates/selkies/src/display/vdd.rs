@@ -1,0 +1,810 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The installed Virtual Display Driver control surface: its XML settings file and the
+//! `\\.\pipe\MTTVirtualDisplayPipe` command channel. Only the operations the display manager
+//! needs are exposed: virtual monitor count and the advertised resolution list, applied by
+//! writing `vdd_settings.xml` and asking the driver to reload with `SETDISPLAYCOUNT`.
+//! Everything else in the driver's configuration stays untouched.
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+/// The Windows settings path of the installed Virtual Display Driver.
+#[cfg(target_os = "windows")]
+pub const SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+
+/// The driver's control pipe.
+#[cfg(target_os = "windows")]
+const PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
+
+/// Bounds on the virtual monitor count the manager offers.
+pub const MIN_DISPLAYS: u32 = 0;
+pub const MAX_DISPLAYS: u32 = 8;
+
+/// The most resolution entries one settings save accepts.
+const MAX_RESOLUTIONS: usize = 64;
+
+static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)(<monitors\b[^>]*>.*?<count>)(\d+)(</count>)")
+        .expect("valid virtual display count pattern")
+});
+static RESOLUTION_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ms)^([ \t]*)<resolutions\b[^>]*>.*?</resolutions>")
+        .expect("valid virtual display resolution block pattern")
+});
+static RESOLUTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)<resolution\b[^>]*>\s*<width>(\d+)</width>\s*<height>(\d+)</height>(.*?)</resolution>",
+    )
+    .expect("valid virtual display resolution pattern")
+});
+static REFRESH_RATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<refresh_rate>([0-9]+(?:\.[0-9]+)?)</refresh_rate>")
+        .expect("valid virtual display refresh rate pattern")
+});
+
+/// One advertised virtual display mode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VddResolution {
+    pub width: u32,
+    pub height: u32,
+    /// One or more vertical refresh rates in Hz.
+    pub refresh_rates: Vec<f64>,
+}
+
+/// The Virtual Display Driver's state as the display manager shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VddState {
+    pub supported: bool,
+    pub installed: bool,
+    pub online: bool,
+    pub editable: bool,
+    pub count: u32,
+    pub min_count: u32,
+    pub max_count: u32,
+    pub resolutions: Vec<VddResolution>,
+    pub message: Option<String>,
+}
+
+impl VddState {
+    fn unsupported() -> VddState {
+        VddState {
+            supported: false,
+            installed: false,
+            online: false,
+            editable: false,
+            count: 0,
+            min_count: MIN_DISPLAYS,
+            max_count: MAX_DISPLAYS,
+            resolutions: Vec::new(),
+            message: None,
+        }
+    }
+}
+
+/// The parsed parts of `vdd_settings.xml` this manager reads and writes.
+#[derive(Clone, Debug, PartialEq)]
+struct VddConfig {
+    count: u32,
+    resolutions: Vec<VddResolution>,
+}
+
+/// Parse the virtual monitor count and advertised resolutions from a VDD settings document.
+fn parse_vdd_xml(xml: &str) -> Result<VddConfig, String> {
+    let count = COUNT
+        .captures(xml)
+        .and_then(|captures| captures.get(2))
+        .and_then(|value| value.as_str().parse::<u32>().ok())
+        .ok_or_else(|| "vdd_settings.xml has no valid <monitors><count>".to_string())?;
+    let inner = RESOLUTION_BLOCK
+        .captures(xml)
+        .and_then(|captures| captures.get(0))
+        .map(|value| value.as_str())
+        .ok_or_else(|| "vdd_settings.xml has no <resolutions> block".to_string())?;
+    let mut resolutions = Vec::new();
+    for captures in RESOLUTION.captures_iter(inner) {
+        let width = captures
+            .get(1)
+            .and_then(|value| value.as_str().parse::<u32>().ok())
+            .ok_or_else(|| "vdd_settings.xml has a resolution without a width".to_string())?;
+        let height = captures
+            .get(2)
+            .and_then(|value| value.as_str().parse::<u32>().ok())
+            .ok_or_else(|| "vdd_settings.xml has a resolution without a height".to_string())?;
+        let body = captures.get(3).map_or("", |value| value.as_str());
+        let mut refresh_rates: Vec<f64> = REFRESH_RATE
+            .captures_iter(body)
+            .filter_map(|capture| capture.get(1))
+            .filter_map(|value| value.as_str().parse::<f64>().ok())
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .collect();
+        if refresh_rates.is_empty() {
+            refresh_rates.push(60.0);
+        }
+        resolutions.push(VddResolution {
+            width,
+            height,
+            refresh_rates,
+        });
+    }
+    Ok(VddConfig { count, resolutions })
+}
+
+/// Validate a resolution list before it is written into the driver settings.
+fn validate_resolutions(resolutions: &[VddResolution]) -> Result<(), String> {
+    if resolutions.is_empty() {
+        return Err("At least one resolution is required.".to_string());
+    }
+    if resolutions.len() > MAX_RESOLUTIONS {
+        return Err(format!(
+            "At most {MAX_RESOLUTIONS} resolutions may be configured."
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for resolution in resolutions {
+        if resolution.width < 320
+            || resolution.width > 7680
+            || resolution.height < 240
+            || resolution.height > 4320
+            || resolution.width % 2 != 0
+            || resolution.height % 2 != 0
+        {
+            return Err(format!(
+                "Resolution {}x{} is out of range or not an even size.",
+                resolution.width, resolution.height
+            ));
+        }
+        if !seen.insert((resolution.width, resolution.height)) {
+            return Err(format!(
+                "Resolution {}x{} is listed twice.",
+                resolution.width, resolution.height
+            ));
+        }
+        if resolution.refresh_rates.is_empty() {
+            return Err(format!(
+                "Resolution {}x{} has no refresh rate.",
+                resolution.width, resolution.height
+            ));
+        }
+        for rate in &resolution.refresh_rates {
+            if !rate.is_finite() || *rate < 24.0 || *rate > 240.0 {
+                return Err(format!(
+                    "Refresh rate {rate} on {}x{} is outside 24-240 Hz.",
+                    resolution.width, resolution.height
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Format a refresh rate without a trailing `.0`.
+fn format_rate(rate: f64) -> String {
+    let rounded = (rate * 1000.0).round() / 1000.0;
+    if (rounded - rounded.round()).abs() < f64::EPSILON {
+        format!("{}", rounded.round() as i64)
+    } else {
+        let mut text = format!("{rounded:.3}");
+        while text.ends_with('0') {
+            text.pop();
+        }
+        text
+    }
+}
+
+/// Build the inner body of a `<resolutions>` block at `indent`.
+fn render_resolutions(resolutions: &[VddResolution], indent: &str, newline: &str) -> String {
+    let mut out = String::new();
+    out.push_str(newline);
+    for resolution in resolutions {
+        out.push_str(indent);
+        out.push_str("    <resolution>");
+        out.push_str(newline);
+        out.push_str(indent);
+        out.push_str(&format!("        <width>{}</width>", resolution.width));
+        out.push_str(newline);
+        out.push_str(indent);
+        out.push_str(&format!("        <height>{}</height>", resolution.height));
+        out.push_str(newline);
+        for rate in &resolution.refresh_rates {
+            out.push_str(indent);
+            out.push_str(&format!(
+                "        <refresh_rate>{}</refresh_rate>",
+                format_rate(*rate)
+            ));
+            out.push_str(newline);
+        }
+        out.push_str(indent);
+        out.push_str("    </resolution>");
+        out.push_str(newline);
+    }
+    out
+}
+
+/// Rewrite only the count and/or resolutions of a VDD settings document, leaving the rest of
+/// the user's configuration as it stands.
+fn rewrite_vdd_xml(
+    xml: &str,
+    count: Option<u32>,
+    resolutions: Option<&[VddResolution]>,
+) -> Result<String, String> {
+    let current = parse_vdd_xml(xml)?;
+    let new_count = count.unwrap_or(current.count);
+    if !(MIN_DISPLAYS..=MAX_DISPLAYS).contains(&new_count) {
+        return Err(format!(
+            "Virtual display count {new_count} is outside {MIN_DISPLAYS}-{MAX_DISPLAYS}."
+        ));
+    }
+    if let Some(list) = resolutions {
+        validate_resolutions(list)?;
+    }
+    let newline = if xml.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut updated = xml.to_string();
+    if let Some(count) = count {
+        let mut replaced = false;
+        updated = COUNT
+            .replacen(&updated, 1, |captures: &regex::Captures<'_>| {
+                replaced = true;
+                format!("{}{count}{}", &captures[1], &captures[3])
+            })
+            .into_owned();
+        if !replaced {
+            return Err("vdd_settings.xml has no <monitors><count> to update".to_string());
+        }
+    }
+    if let Some(list) = resolutions {
+        let mut replaced = false;
+        updated = RESOLUTION_BLOCK
+            .replacen(&updated, 1, |captures: &regex::Captures<'_>| {
+                replaced = true;
+                let indent = captures.get(1).map_or("", |value| value.as_str());
+                let body = render_resolutions(list, indent, newline);
+                format!("{indent}<resolutions>{body}{indent}</resolutions>")
+            })
+            .into_owned();
+        if !replaced {
+            return Err("vdd_settings.xml has no <resolutions> block to update".to_string());
+        }
+    }
+    parse_vdd_xml(&updated)?;
+    Ok(updated)
+}
+
+/// A timestamped backup beside the settings file; older backups past the last ten are removed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixed Virtual Display Driver settings folder, not a request-named path"
+)]
+fn backup_settings(path: &Path, original: &str) -> Result<(), String> {
+    let Some(folder) = path.parent() else {
+        return Ok(());
+    };
+    let backups = folder.join("Backups");
+    std::fs::create_dir_all(&backups)
+        .map_err(|error| format!("Could not create VDD backup folder: {error}"))?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let name = format!("vdd_settings_{millis}.xml");
+    std::fs::write(backups.join(&name), original)
+        .map_err(|error| format!("Could not back up vdd_settings.xml: {error}"))?;
+    if let Ok(entries) = std::fs::read_dir(&backups) {
+        let mut names: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with("vdd_settings_") && name.ends_with(".xml"))
+            .collect();
+        names.sort();
+        while names.len() > 10 {
+            let oldest = names.remove(0);
+            let _ = std::fs::remove_file(backups.join(oldest));
+        }
+    }
+    Ok(())
+}
+
+/// Write `contents` to `path` through a same-folder temporary file, after backing up the
+/// current contents.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixed Virtual Display Driver settings file, not a request-named path"
+)]
+fn write_settings_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    let original = std::fs::read_to_string(path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    backup_settings(path, &original)?;
+    let folder = path
+        .parent()
+        .ok_or_else(|| "vdd_settings.xml has no parent folder".to_string())?;
+    let temporary = folder.join(format!("vdd_settings.{}.tmp", std::process::id()));
+    std::fs::write(&temporary, contents)
+        .map_err(|error| format!("Could not write VDD settings: {error}"))?;
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!(
+            "Could not replace {} (is the driver settings file writable?): {error}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Read and write the VDD settings at `path`; tests drive temporary copies of the XML.
+fn apply_settings_at(
+    path: &Path,
+    count: Option<u32>,
+    resolutions: Option<&[VddResolution]>,
+) -> Result<VddConfig, String> {
+    let current = std::fs::read_to_string(path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let rewritten = rewrite_vdd_xml(&current, count, resolutions)?;
+    let next = parse_vdd_xml(&rewritten)?;
+    write_settings_atomic(path, &rewritten)?;
+    Ok(next)
+}
+
+/// Open the control pipe, retrying while the single-instance driver serves the previous command.
+#[cfg(target_os = "windows")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fixed Virtual Display Driver named pipe, not a request-named path"
+)]
+fn open_pipe() -> Result<std::fs::File, String> {
+    let mut last_error = None;
+    for attempt in 0..20u32 {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(PIPE_PATH)
+        {
+            Ok(pipe) => return Ok(pipe),
+            Err(error) if error.raw_os_error() == Some(231) && attempt < 19 => {
+                last_error = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(format!("Virtual Display Driver pipe unavailable: {error}")),
+        }
+    }
+    Err(format!(
+        "Virtual Display Driver pipe stayed busy: {}",
+        last_error.map_or_else(|| "unknown error".to_string(), |error| error.to_string())
+    ))
+}
+
+/// Encode a command as the UTF-16LE bytes the driver pipe reads.
+#[cfg(target_os = "windows")]
+fn pipe_bytes(command: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(command.len() * 2);
+    for unit in command.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// Send one UTF-16LE command and drain the pipe until the driver disconnects it. Keeping the
+/// client handle open while the driver handles a reload avoids the user-mode driver crash a
+/// closed handle triggers on older Virtual Display Driver builds.
+#[cfg(target_os = "windows")]
+fn pipe_command(command: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let mut pipe = open_pipe()?;
+    pipe.write_all(&pipe_bytes(command))
+        .map_err(|error| format!("Virtual Display Driver pipe write failed: {error}"))?;
+    pipe.flush()
+        .map_err(|error| format!("Virtual Display Driver pipe flush failed: {error}"))?;
+    let mut buf = [0u8; 1024];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(error) if matches!(error.raw_os_error(), Some(109) | Some(232) | Some(233)) => {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Send a reload-triggering command while draining the pipe on a helper thread and wait for the
+/// driver to disconnect it, bounded so a hung driver cannot hold up the route forever.
+#[cfg(target_os = "windows")]
+fn pipe_reload_command(command: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let mut pipe = open_pipe()?;
+    pipe.write_all(&pipe_bytes(command))
+        .map_err(|error| format!("Virtual Display Driver pipe write failed: {error}"))?;
+    pipe.flush()
+        .map_err(|error| format!("Virtual Display Driver pipe flush failed: {error}"))?;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(error) if matches!(error.raw_os_error(), Some(109) | Some(232) | Some(233)) => {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        drop(pipe);
+        let _ = done_tx.send(());
+    });
+    match done_rx.recv_timeout(std::time::Duration::from_secs(45)) {
+        Ok(()) => Ok(()),
+        Err(_) => Err("The Virtual Display Driver did not finish reloading in 45 s.".to_string()),
+    }
+}
+
+/// Find the installed Virtual Display Driver's PnP instance id through `pnputil`'s display list.
+#[cfg(target_os = "windows")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixed pnputil program reads the installed display devices"
+)]
+fn virtual_display_instance() -> Result<String, String> {
+    let output = std::process::Command::new("pnputil")
+        .args(["/enum-devices", "/class", "Display"])
+        .output()
+        .map_err(|error| format!("pnputil could not run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "pnputil enum-devices exited with {}",
+            output.status
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut id: Option<String> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Instance ID:") {
+            id = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Device Description:")
+            && rest.trim().eq_ignore_ascii_case("Virtual Display Driver")
+            && let Some(found) = id.take()
+        {
+            return Ok(found);
+        }
+    }
+    Err("no Virtual Display Driver device is installed".to_string())
+}
+
+/// Restart the installed Virtual Display Driver's device so it rereads `vdd_settings.xml`.
+/// `pnputil` restarts the device cleanly under an elevated server; where it cannot, the
+/// driver's `SETDISPLAYCOUNT` pipe command is the fallback.
+#[cfg(target_os = "windows")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixed pnputil program restarts the installed Virtual Display Driver device"
+)]
+fn reload_driver(count: u32) -> Result<(), String> {
+    let instance = virtual_display_instance()?;
+    let output = std::process::Command::new("pnputil")
+        .args(["/restart-device", instance.as_str()])
+        .output()
+        .map_err(|error| format!("pnputil could not run: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if detail.is_empty() {
+        String::from_utf8_lossy(&output.stderr).trim().to_string()
+    } else {
+        detail
+    };
+    log::warn!(
+        target: "display",
+        "pnputil could not restart the Virtual Display Driver ({detail}); using SETDISPLAYCOUNT."
+    );
+    pipe_reload_command(&format!("SETDISPLAYCOUNT {count}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn reload_driver(_count: u32) -> Result<(), String> {
+    Err("Virtual Display Driver control is only available on Windows.".to_string())
+}
+
+/// Whether the driver pipe answers.
+#[cfg(target_os = "windows")]
+fn pipe_online() -> bool {
+    pipe_command("PING").is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pipe_online() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pipe_command(_command: &str) -> Result<(), String> {
+    Err("Virtual Display Driver control is only available on Windows.".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pipe_reload_command(_command: &str) -> Result<(), String> {
+    Err("Virtual Display Driver control is only available on Windows.".to_string())
+}
+
+/// The current VDD state, read from its settings file and a live pipe probe.
+fn read_state() -> VddState {
+    let mut state = VddState::unsupported();
+    #[cfg(target_os = "windows")]
+    {
+        state.supported = true;
+        let path = Path::new(SETTINGS_PATH);
+        let text = std::fs::read_to_string(path);
+        let offline_or_missing = text.is_err();
+        state.online = pipe_online();
+        state.installed = state.online || !offline_or_missing;
+        match text {
+            Ok(xml) => match parse_vdd_xml(&xml) {
+                Ok(config) => {
+                    state.count = config.count;
+                    state.resolutions = config.resolutions;
+                    state.editable = true;
+                }
+                Err(error) => {
+                    state.editable = false;
+                    state.message = Some(error);
+                }
+            },
+            Err(error) => {
+                state.editable = false;
+                if state.online {
+                    state.message = Some(format!("Could not read {SETTINGS_PATH}: {error}"));
+                }
+            }
+        }
+    }
+    state
+}
+
+/// The VDD state on a blocking thread, for the HTTP display-manager route.
+pub async fn snapshot() -> VddState {
+    tokio::task::spawn_blocking(read_state)
+        .await
+        .unwrap_or_else(|error| VddState {
+            message: Some(format!(
+                "Virtual Display Driver state query failed: {error}"
+            )),
+            ..VddState::unsupported()
+        })
+}
+
+/// Wait until the driver pipe answers again and the expected number of virtual outputs
+/// enumerates, up to `timeout`.
+async fn wait_for_reload(expected_count: u32, timeout: std::time::Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let online = tokio::task::spawn_blocking(pipe_online)
+            .await
+            .unwrap_or(false);
+        if online {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("The Virtual Display Driver did not come back after reload.".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    #[cfg(target_os = "windows")]
+    loop {
+        let count = tokio::task::spawn_blocking(|| {
+            super::win32_display::outputs()
+                .iter()
+                .filter(|output| super::win32_display::is_dynamic_output(&output.name))
+                .count() as u32
+        })
+        .await
+        .unwrap_or(0);
+        if count == expected_count {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "The driver reloaded but Windows reports {count} virtual output(s), expected {expected_count}."
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = expected_count;
+        Err("Virtual Display Driver control is only available on Windows.".to_string())
+    }
+}
+
+/// Apply a virtual monitor count and/or resolution list: back up and rewrite the settings file,
+/// send `SETDISPLAYCOUNT` so the driver reloads safely, then wait for the driver to return.
+pub async fn apply(
+    count: Option<u32>,
+    resolutions: Option<Vec<VddResolution>>,
+) -> Result<VddState, String> {
+    if count.is_none() && resolutions.is_none() {
+        return Err("No Virtual Display Driver change was requested.".to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (count, resolutions);
+        return Err("Virtual Display Driver control is only available on Windows.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let path = PathBuf::from(SETTINGS_PATH);
+        let prepared = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let next = apply_settings_at(&path, count, resolutions.as_deref())?;
+                reload_driver(next.count)?;
+                Ok::<_, String>(next)
+            })
+            .await
+            .map_err(|error| format!("VDD settings task failed: {error}"))??
+        };
+        if let Err(error) =
+            wait_for_reload(prepared.count, std::time::Duration::from_secs(30)).await
+        {
+            let mut state = snapshot().await;
+            state.message = Some(error);
+            return Ok(state);
+        }
+        log::info!(
+            target: "display",
+            "Virtual Display Driver updated: {} virtual display(s), {} resolution(s).",
+            prepared.count,
+            prepared.resolutions.len()
+        );
+        let mut state = snapshot().await;
+        state.online = true;
+        state.editable = true;
+        state.count = prepared.count;
+        state.resolutions = prepared.resolutions;
+        Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<vdd_settings>
+  <monitors>
+    <count>2</count>
+  </monitors>
+  <gpu>
+    <friendlyname>default</friendlyname>
+  </gpu>
+  <resolutions>
+    <resolution>
+      <width>1280</width>
+      <height>800</height>
+      <refresh_rate>60</refresh_rate>
+    </resolution>
+    <resolution>
+      <width>1920</width>
+      <height>1080</height>
+      <refresh_rate>60</refresh_rate>
+      <refresh_rate>59.94</refresh_rate>
+    </resolution>
+  </resolutions>
+  <options>
+    <HardwareCursor>true</HardwareCursor>
+  </options>
+</vdd_settings>
+"#;
+
+    #[test]
+    fn parses_count_and_resolutions_preserving_multiple_refresh_rates() {
+        let config = parse_vdd_xml(SAMPLE).expect("sample parses");
+        assert_eq!(config.count, 2);
+        assert_eq!(config.resolutions.len(), 2);
+        assert_eq!(config.resolutions[0].width, 1280);
+        assert_eq!(config.resolutions[0].refresh_rates, vec![60.0]);
+        assert_eq!(config.resolutions[1].refresh_rates, vec![60.0, 59.94]);
+    }
+
+    #[test]
+    fn rewriting_changes_only_count_and_resolutions() {
+        let updated = rewrite_vdd_xml(
+            SAMPLE,
+            Some(3),
+            Some(&[VddResolution {
+                width: 1440,
+                height: 900,
+                refresh_rates: vec![60.0],
+            }]),
+        )
+        .expect("rewrites");
+        let config = parse_vdd_xml(&updated).expect("still parses");
+        assert_eq!(config.count, 3);
+        assert_eq!(
+            config.resolutions,
+            vec![VddResolution {
+                width: 1440,
+                height: 900,
+                refresh_rates: vec![60.0],
+            }]
+        );
+        assert!(updated.contains("<friendlyname>default</friendlyname>"));
+        assert!(updated.contains("<HardwareCursor>true</HardwareCursor>"));
+    }
+
+    #[test]
+    fn invalid_resolutions_and_counts_are_refused() {
+        assert!(validate_resolutions(&[]).is_err());
+        assert!(
+            validate_resolutions(&[VddResolution {
+                width: 1367,
+                height: 768,
+                refresh_rates: vec![60.0],
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_resolutions(&[
+                VddResolution {
+                    width: 1280,
+                    height: 800,
+                    refresh_rates: vec![60.0],
+                },
+                VddResolution {
+                    width: 1280,
+                    height: 800,
+                    refresh_rates: vec![90.0],
+                },
+            ])
+            .is_err()
+        );
+        assert!(rewrite_vdd_xml(SAMPLE, Some(99), None).is_err());
+        assert!(
+            rewrite_vdd_xml(
+                SAMPLE,
+                None,
+                Some(&[VddResolution {
+                    width: 1280,
+                    height: 800,
+                    refresh_rates: vec![300.0],
+                }]),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn settings_apply_backs_up_and_rewrites_a_temporary_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vdd_settings.xml");
+        std::fs::write(&path, SAMPLE).expect("write sample");
+        let next = apply_settings_at(
+            &path,
+            Some(1),
+            Some(&[VddResolution {
+                width: 1920,
+                height: 1080,
+                refresh_rates: vec![60.0],
+            }]),
+        )
+        .expect("apply");
+        assert_eq!(next.count, 1);
+        let written = std::fs::read_to_string(&path).expect("read rewritten");
+        assert_eq!(parse_vdd_xml(&written).expect("parse").count, 1);
+        let backups = std::fs::read_dir(dir.path().join("Backups"))
+            .expect("backup directory")
+            .count();
+        assert_eq!(backups, 1);
+    }
+}

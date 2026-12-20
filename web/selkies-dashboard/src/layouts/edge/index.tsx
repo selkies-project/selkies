@@ -86,7 +86,7 @@ import { FAB_FALLBACK, PLACEMENT_SPECS, arrowAngle, cardStyle, dockPoint, fabShi
 const FAN_BUTTON = "edge-glass size-full rounded-full border border-border shadow-lg data-[variant=secondary]:bg-background data-[variant=secondary]:hover:bg-background data-[variant=secondary]:hover:text-primary";
 
 /** The main group's buttons the fan puts first, before and after the toolbox menu, and those it puts last, by key; the rest of the group, the panels that float, sit between. */
-const LEAD = ["settings"];
+const LEAD = ["settings", "display-switcher"];
 const NEXT = ["stats-button", "fullscreen-button"];
 const CHROME = ["figures-strip"];
 
@@ -169,7 +169,14 @@ function Fan({ dock, fabSize, anchorRef, bar, page, onPage, onClose }: FanProps)
     icon: panel.icon && <panel.icon className="size-4" />, run: () => panel.dialog && d.openDialog(panel.dialog),
   }));
   const addScreen: ToolSpec[] = primary && r.secondScreen
-    ? [{ key: "add-screen", label: t('sections.screen.addScreenTitle'), className: "add-screen-button", icon: <ScreenShare className="size-4" />, run: d.addScreen }]
+    ? [{
+        key: "add-screen", label: t('sections.screen.addScreenTitle'), className: "add-screen-button",
+        icon: <ScreenShare className="size-4" />, run: d.addScreen,
+        menu: r.secondScreenDuplicate ? [
+          { key: "duplicate-screen", label: t('sections.screen.duplicateScreenTitle'), run: d.duplicateScreen },
+          { key: "extend-screen", label: t('sections.screen.extendScreenTitle'), run: d.addScreen },
+        ] : undefined,
+      }]
     : [];
   const named = (keys: string[]) => keys.map((key) => main.find((spec) => spec.key === key)).filter((spec): spec is ToolSpec => !!spec);
   const floats = main.filter((spec) => ![...LEAD, ...NEXT, ...CHROME].includes(spec.key));

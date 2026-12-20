@@ -2848,6 +2848,98 @@ async fn a_second_display_extends_the_layout() {
     assert_eq!(rig.service.st.lock().displays["display2"].position, "left");
 }
 
+/// On Windows a duplicate secondary shares the primary's rectangle and captures the primary
+/// monitor, since clone topology exposes one desktop.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn a_duplicate_second_display_mirrors_the_primary_layout() {
+    let rig = Rig::new();
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let mut second = rig.controller().await;
+    second
+        .say(&secondary_settings("display2", "duplicate"))
+        .await;
+    settle().await;
+    let primary = rig.layout(PRIMARY_DISPLAY).unwrap();
+    let duplicate = rig.layout("display2").unwrap();
+    assert_eq!(duplicate, primary);
+    assert_eq!(duplicate, crate::display::Layout::new(0, 0, 1280, 720));
+    let capture = rig.captures.of("display2").expect("display2 capture");
+    let starts = capture.starts.lock();
+    let last = starts.last().expect("display2 capture started");
+    assert_eq!(last.display_id, 0, "duplicate captures the primary monitor");
+    let config = rig.service.display_config_payload();
+    assert_eq!(config["displays"], json!(["primary", "display2"]));
+}
+
+/// A page switching to the second display leaves no primary page connected; the
+/// secondary still lays out beside the realized primary display so switching view
+/// in one window works.
+#[tokio::test]
+async fn a_lone_second_display_lays_out_against_the_realized_primary() {
+    let rig = Rig::new();
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let primary = rig.layout(PRIMARY_DISPLAY).unwrap();
+    let secondary = rig.layout("display2").unwrap();
+    assert_eq!((primary.w, primary.h), (1920, 1080));
+    assert_eq!(
+        (secondary.x, secondary.y, secondary.w, secondary.h),
+        (1920, 0, 800, 600)
+    );
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+}
+
+/// A Windows host with three outputs keeps both secondaries active and lays all three displays out
+/// side by side, and announces the display count the dashboard switcher lists.
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn three_outputs_stream_parallel_secondaries_and_lay_out_side_by_side() {
+    let rig = Rig::new();
+    *rig.display.host_display_count.lock() = Some(3);
+    rig.service.refresh_second_screen_capacity().await;
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    let mut third = rig.controller().await;
+    third.say(&secondary_settings("display3", "right")).await;
+    settle().await;
+    assert!(
+        !second.has("VIDEO_STOPPED").await,
+        "a third display leaves the second streaming"
+    );
+    assert!(rig.captures.of("display2").unwrap().is_capturing_now());
+    assert!(rig.captures.of("display3").unwrap().is_capturing_now());
+    let second_layout = rig.layout("display2").unwrap();
+    let third_layout = rig.layout("display3").unwrap();
+    assert_eq!(
+        (
+            second_layout.x,
+            second_layout.y,
+            second_layout.w,
+            second_layout.h
+        ),
+        (1280, 0, 800, 600)
+    );
+    assert_eq!(
+        (
+            third_layout.x,
+            third_layout.y,
+            third_layout.w,
+            third_layout.h
+        ),
+        (2080, 0, 800, 600)
+    );
+    assert_eq!(
+        rig.service.settings_payload_for_display(PRIMARY_DISPLAY)["display_count"]["value"],
+        json!(3)
+    );
+}
+
 #[tokio::test]
 async fn a_new_secondary_deactivates_the_old_one() {
     let rig = Rig::new();
@@ -3734,6 +3826,100 @@ fn a_request_during_a_pass_outlives_its_realized_read() {
     );
 }
 
+/// A controller switches the display its socket streams on the same connection: the old display
+/// is released, the new one seats the socket and starts its capture, and switching back restores
+/// the primary without a new page.
+#[tokio::test]
+async fn a_controller_switches_displays_in_place() {
+    let rig = Rig::new();
+    let mut page = rig.owner("a").await;
+    settle().await;
+    let id = page.id();
+    assert!(rig.service.reg.lock().owns(id, PRIMARY_DISPLAY));
+    assert!(rig.primary_capture().has("start 1280x720"));
+    page.clear().await;
+    page.say(
+        r#"SETTINGS,{"displayId":"display2","displayPosition":"right","initialClientWidth":800,"initialClientHeight":600,"tabId":"a"}"#,
+    )
+    .await;
+    settle().await;
+    {
+        let reg = rig.service.reg.lock();
+        assert!(reg.owns(id, "display2"));
+        assert!(!reg.owns(id, PRIMARY_DISPLAY));
+    }
+    assert!(rig.service.st.lock().displays.contains_key("display2"));
+    assert!(
+        !rig.service
+            .st
+            .lock()
+            .displays
+            .get(PRIMARY_DISPLAY)
+            .is_some_and(|d| d.video_active)
+    );
+    assert!(
+        rig.captures
+            .of("display2")
+            .is_some_and(|c| c.has("start 800x600"))
+    );
+    #[cfg(target_os = "windows")]
+    assert!(rig.service.st.lock().displays.contains_key(PRIMARY_DISPLAY));
+    #[cfg(not(target_os = "windows"))]
+    assert!(!rig.service.st.lock().displays.contains_key(PRIMARY_DISPLAY));
+    assert_eq!(
+        rig.layout("primary").map(|l| (l.w, l.h)),
+        if cfg!(target_os = "windows") {
+            Some((1280, 720))
+        } else {
+            Some((1920, 1080))
+        }
+    );
+    assert_eq!(rig.layout("display2").map(|l| (l.w, l.h)), Some((800, 600)));
+    assert!(
+        page.has("DISPLAY_SWITCHED display2").await,
+        "the switching page is told when the server has seated it on the new display"
+    );
+    let settings =
+        typed(&page.texts().await, "server_settings").expect("server settings for the new display");
+    assert_eq!(settings["displayId"], json!("display2"));
+    page.clear().await;
+    page.say(
+        r#"SETTINGS,{"displayId":"primary","initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#,
+    )
+    .await;
+    settle().await;
+    {
+        let reg = rig.service.reg.lock();
+        assert!(reg.owns(id, PRIMARY_DISPLAY));
+        assert!(!reg.owns(id, "display2"));
+    }
+    assert!(rig.service.st.lock().displays.contains_key(PRIMARY_DISPLAY));
+    assert!(
+        rig.service.reg.lock().owns(id, PRIMARY_DISPLAY),
+        "the primary is active again"
+    );
+    #[cfg(target_os = "windows")]
+    {
+        assert!(rig.service.st.lock().displays.contains_key("display2"));
+        assert!(!rig.service.st.lock().displays["display2"].video_active);
+        assert_eq!(rig.layout("display2").map(|l| (l.w, l.h)), Some((800, 600)));
+        // Once no socket owns the dormant monitor and nothing streams it, cleanup drops it.
+        rig.service.prune_dormant_displays();
+        assert!(!rig.service.st.lock().displays.contains_key("display2"));
+        assert_eq!(rig.layout("display2"), None);
+    }
+    #[cfg(not(target_os = "windows"))]
+    assert!(!rig.service.st.lock().displays.contains_key("display2"));
+    assert_eq!(rig.layout("primary").map(|l| (l.w, l.h)), Some((1280, 720)));
+    assert!(
+        page.has("DISPLAY_SWITCHED primary").await,
+        "the switching page is told when it is back on the primary"
+    );
+    let settings =
+        typed(&page.texts().await, "server_settings").expect("server settings for primary");
+    assert_eq!(settings["displayId"], json!("primary"));
+}
+
 /// The desktop follows the primary display's page alone, through the shared sanitizer: a
 /// secondary's page and a viewer's ask for nothing, and a value outside the list asks for the
 /// server's own.
@@ -3816,7 +4002,7 @@ async fn a_reply_the_socket_cannot_take_holds_up_no_input() {
     });
     let socket = FakeSocket::new(rig.service.next_client_id(), 0.0, 0, liveness);
     let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
-    assert!(conn.handshake("", "", None).await);
+    assert!(conn.handshake("", "", None, None).await);
     let _ = conn
         .handle_text(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc"}"#)
         .await;
@@ -3858,7 +4044,7 @@ async fn a_page_asking_faster_than_it_reads_is_dropped() {
         crate::ws::client::Liveness::default(),
     );
     let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
-    assert!(conn.handshake("", "", None).await);
+    assert!(conn.handshake("", "", None, None).await);
     settle().await;
     // A key frame the far side takes a kilobyte a second of.
     socket
@@ -3897,7 +4083,7 @@ async fn a_broadcast_to_a_page_that_stopped_reading_holds_up_no_other_page() {
     let mut dead_conn =
         crate::ws::handler::Connection::new(rig.service.clone(), dead.client.clone());
     rig.service.st.lock().last_connections.clear();
-    assert!(dead_conn.handshake("", "", None).await);
+    assert!(dead_conn.handshake("", "", None, None).await);
     // A key frame the far side never takes, ahead of everything queued after it.
     dead.client
         .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![

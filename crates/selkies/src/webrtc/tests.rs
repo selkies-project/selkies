@@ -303,6 +303,10 @@ impl DisplayPlane for FakePlane {
         self.retired.fetch_add(1, Ordering::Relaxed);
     }
 
+    async fn ensure_virtual_primary(&self) {}
+
+    async fn restore_virtual_primary(&self) {}
+
     async fn root_size(&self) -> Option<(i32, i32)> {
         Some(*self.root.lock())
     }
@@ -862,6 +866,7 @@ impl PipelineHost for FakePipelineHost {
 fn config(display: &str) -> PipelineConfig {
     PipelineConfig {
         display_id: display.to_string(),
+        duplicate: false,
         encoder: "h264enc".into(),
         framerate: 30.0,
         video_bitrate: 8000.0,

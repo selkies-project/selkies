@@ -87,6 +87,7 @@ pub mod dpi_stub;
 #[cfg(not(target_os = "linux"))]
 pub use dpi_stub as dpi;
 pub mod geometry;
+pub mod manager;
 pub mod modes;
 /// The RandR 1.5 logical-monitor layout, gated with the X server it lays out.
 #[cfg(target_os = "linux")]
@@ -104,6 +105,7 @@ pub mod resize;
 pub mod resize_stub;
 #[cfg(not(target_os = "linux"))]
 pub use resize_stub as resize;
+pub mod vdd;
 pub mod wayland;
 /// Win32 display enumeration and mode setting, the backend behind the Windows display twins.
 #[cfg(target_os = "windows")]
@@ -126,8 +128,9 @@ pub use capture::{
 pub use dpi::{applied_dpi, desktop_dpi, restore_dpi, set_cursor_size, set_dpi};
 pub use geometry::{
     DPI_FOLLOWS_PRIMARY, RealizedFit, accepts_dpi_sync, align_dims_16, clamp_primary_feedback,
-    compute_dual_layout, cursor_size_for_dpi, fit_res, layout_extent, layouts_literal,
-    output_layout_stage, parse_resize_dims, reconcile_realized_layout, window_moves,
+    compute_dual_layout, cursor_size_for_dpi, duplicate_layout, fit_res, is_duplicate_layout,
+    layout_extent, layout_union_extent, layouts_literal, output_layout_stage, parse_resize_dims,
+    reconcile_realized_layout, window_moves,
 };
 /// The X11 window bookkeeping -- a client-list snapshot and the moves that follow a layout
 /// -- has no counterpart where no X server runs, so the twin holds the rest of the surface.
@@ -147,6 +150,33 @@ pub use resize::{
     retire_displays,
 };
 pub use wayland::{WAYLAND_SCREEN_OUTPUT_ID, WaylandOutputs, wayland_output_id};
+
+/// The Win32 monitor index a display id names: `primary` is monitor 0 and `display2` is
+/// monitor 1 (and `displayN` monitor N-1), the order the Windows backend enumerates monitors in:
+/// the primary first, then the Virtual Display Driver outputs, then the remaining outputs.
+pub fn windows_monitor_index(display_id: &str) -> u32 {
+    wayland_output_id(Some(display_id)).saturating_sub(1)
+}
+
+/// Make the installed Virtual Display Driver output the primary display when it enumerates, so
+/// the session streams it and a browser resize drives it. The display agent snapshots the prior
+/// layout once; [`restore_virtual_primary`] puts it back when the session ends. A host without a
+/// Virtual Display Driver output is left alone.
+pub async fn ensure_virtual_primary() {
+    #[cfg(target_os = "windows")]
+    if let Err(error) = tokio::task::spawn_blocking(win32_display::ensure_virtual_primary).await {
+        log::warn!(target: "display", "Virtual display promotion failed to run: {error}");
+    }
+}
+
+/// Put back the layout [`ensure_virtual_primary`] snapshotted before promoting the Virtual
+/// Display Driver output.
+pub async fn restore_virtual_primary() {
+    #[cfg(target_os = "windows")]
+    if let Err(error) = tokio::task::spawn_blocking(win32_display::restore_virtual_primary).await {
+        log::warn!(target: "display", "Virtual display restore failed to run: {error}");
+    }
+}
 
 /// A display's rectangle, `(x, y, w, h)` in root coordinates.
 pub type Rect = (i32, i32, i32, i32);

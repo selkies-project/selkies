@@ -216,12 +216,11 @@ pub async fn grow_framebuffer(_w: i32, _h: i32) -> bool {
     false
 }
 
-/// The virtual desktop's realized size.
+/// Windows has no framebuffer root separate from its outputs: the layout pass already
+/// verified every output it moved or mode-set and reported each realized rectangle.
 #[cfg(target_os = "windows")]
 pub async fn read_realized_root(fallback: (i32, i32)) -> (i32, i32) {
-    tokio::task::spawn_blocking(move || super::win32_display::desktop_size(fallback))
-        .await
-        .unwrap_or(fallback)
+    fallback
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -250,8 +249,8 @@ pub async fn apply_output_layout(
     _total_h: i32,
     refresh: Option<f64>,
 ) -> bool {
-    let layouts = layouts.clone();
-    tokio::task::spawn_blocking(move || super::win32_display::apply_layout(&layouts, refresh))
+    let mut layouts = layouts.clone();
+    tokio::task::spawn_blocking(move || super::win32_display::apply_layout(&mut layouts, refresh))
         .await
         .unwrap_or(false)
 }
@@ -276,13 +275,30 @@ pub async fn apply_output_layout(
 #[cfg(target_os = "windows")]
 pub async fn apply_extended_layout(
     layouts: &mut Layouts,
-    total_w: i32,
-    total_h: i32,
+    _total_w: i32,
+    _total_h: i32,
     refresh: Option<f64>,
 ) -> bool {
+    if crate::display::is_duplicate_layout(layouts) {
+        let mut realized = layouts.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let applied = super::win32_display::apply_duplicate(&mut realized);
+            (applied, realized)
+        })
+        .await;
+        let Ok((applied, mut realized)) = result else {
+            return false;
+        };
+        if !applied {
+            realized.retain(|key, _| key == crate::core::PRIMARY_DISPLAY);
+        }
+        *layouts = realized;
+        return applied;
+    }
     if layouts.len() == 1
         && let Some(primary) = layouts.get("primary").copied()
     {
+        let _ = tokio::task::spawn_blocking(super::win32_display::leave_clone_topology).await;
         let request = format!("{}x{}", primary.w, primary.h);
         let Some((width, height)) = resize_display(&request, refresh, None).await else {
             return false;
@@ -294,9 +310,9 @@ pub async fn apply_extended_layout(
         return true;
     }
 
-    let realized = layouts.clone();
+    let mut realized = layouts.clone();
     let applied = tokio::task::spawn_blocking(move || {
-        let applied = super::win32_display::apply_layout(&realized, refresh);
+        let applied = super::win32_display::apply_layout(&mut realized, refresh);
         (applied, realized)
     })
     .await;
@@ -304,12 +320,7 @@ pub async fn apply_extended_layout(
         return false;
     };
     *layouts = realized;
-    if !applied {
-        return false;
-    }
-    tokio::task::spawn_blocking(move || super::win32_display::desktop_size((total_w, total_h)))
-        .await
-        .is_ok_and(|size| size == (total_w, total_h))
+    applied
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -323,10 +334,12 @@ pub async fn apply_extended_layout(
 }
 
 /// Retire dynamic resize ownership; ordinary Win32 and preexisting driver displays stay in place.
-/// Modes a resize set are transient, so Windows restores the prior mode itself and no
-/// engagement exists to retire.
+/// Modes a resize set are transient, so Windows restores the prior mode itself; a duplicate
+/// topology is left for the extend layout, since clone is the session's own arrangement.
 #[cfg(target_os = "windows")]
-pub async fn retire_displays() {}
+pub async fn retire_displays() {
+    let _ = tokio::task::spawn_blocking(super::win32_display::leave_clone_topology).await;
+}
 
 #[cfg(not(target_os = "windows"))]
 pub async fn retire_displays() {}

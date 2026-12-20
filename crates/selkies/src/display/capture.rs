@@ -143,6 +143,9 @@ impl<P: Hash + Eq> CommonFrames<P> {
 pub struct DisplayCapture {
     pub display_id: String,
     pub is_wayland: bool,
+    /// Whether the display duplicates the primary: Windows captures the primary monitor, since
+    /// clone topology exposes one desktop rather than a second monitor.
+    pub duplicate: bool,
     pub scale: f64,
     /// The rate frames are captured and encoded at.
     pub framerate: f64,
@@ -268,6 +271,15 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     if p.is_wayland {
         cs.scale = p.scale;
         cs.display_id = wayland_output_id(Some(&p.display_id));
+    } else {
+        #[cfg(target_os = "windows")]
+        {
+            cs.display_id = if p.duplicate {
+                0
+            } else {
+                super::windows_monitor_index(&p.display_id)
+            };
+        }
     }
 
     let watermark = server.watermark_path();
@@ -397,6 +409,7 @@ mod tests {
         let display = DisplayCapture {
             display_id: "display3".into(),
             is_wayland: true,
+            duplicate: false,
             scale: 1.5,
             framerate: 72.0,
             display_fps: 0.0,
@@ -452,6 +465,58 @@ mod tests {
         assert_eq!(cs.codec, Codec::H264);
         assert_eq!(cs.use_wayland, Some(false));
         assert_eq!(cs.cursor_size_cap, 96);
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            cs.display_id, 2,
+            "Windows maps display3 to the third monitor"
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(cs.display_id, 0, "X11 keeps the default output");
+    }
+
+    #[test]
+    fn windows_monitor_indexes_follow_display_ids() {
+        use super::super::windows_monitor_index;
+        assert_eq!(windows_monitor_index("primary"), 0);
+        assert_eq!(windows_monitor_index("display2"), 1);
+        assert_eq!(windows_monitor_index("display3"), 2);
+        assert_eq!(windows_monitor_index("secondary"), 1);
+    }
+
+    /// A duplicate secondary captures the primary monitor: clone topology exposes one desktop.
+    #[test]
+    fn a_duplicate_secondary_captures_the_primary_monitor() {
+        let server = Settings::parse(&[], &|_| None);
+        let mut cs = CaptureSettings::default();
+        populate_capture_settings(
+            &mut cs,
+            &server,
+            &DisplayCapture {
+                display_id: "display2".into(),
+                is_wayland: false,
+                duplicate: true,
+                scale: 1.0,
+                framerate: 60.0,
+                display_fps: 0.0,
+                encoder: "h264enc".into(),
+                use_cpu: true,
+                cbr: false,
+                bitrate_kbps: 4000.0,
+                crf: 25,
+                paintover_crf: 18,
+                paintover_burst: 5,
+                fullcolor: false,
+                ten_bit: false,
+                streaming: false,
+                use_paint_over_quality: true,
+                capture_cursor: true,
+                cursor_size_cap_hint: 0,
+                cpu_encode_threading: true,
+            },
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(cs.display_id, 0);
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(cs.display_id, 0, "X11 keeps the default output");
     }
 
@@ -462,6 +527,7 @@ mod tests {
         let display = DisplayCapture {
             display_id: "primary".into(),
             is_wayland: false,
+            duplicate: false,
             scale: 1.0,
             framerate: 60.0,
             display_fps: 0.0,

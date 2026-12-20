@@ -62,6 +62,20 @@ pub fn api_routes(config: &HttpConfig) -> Routes<AppState> {
                 "View-only credentials cannot read server diagnostics",
             )),
             handle_diagnostics,
+        )
+        .get(
+            "/api/displays",
+            Access::Controller(Refusal::Json(
+                "View-only credentials cannot manage displays",
+            )),
+            handle_displays,
+        )
+        .post(
+            "/api/displays/vdd",
+            Access::Controller(Refusal::Json(
+                "View-only credentials cannot manage displays",
+            )),
+            handle_displays_vdd,
         );
     if config.enable_metrics_http {
         routes = routes.get("/api/metrics", Access::Viewer, handle_metrics);
@@ -306,6 +320,78 @@ async fn handle_diagnostics(State(state): State<AppState>, grant: Grant) -> Resp
         body.to_string(),
     )
         .into_response()
+}
+
+/// `GET /api/displays`: the detected host outputs and the Virtual Display Driver state.
+async fn handle_displays() -> Response {
+    let snapshot = crate::display::manager::snapshot().await;
+    display_manager_response(snapshot)
+}
+
+/// Insert the `status` marker into a display-manager snapshot object.
+fn display_manager_response(snapshot: crate::display::manager::DisplayManagerState) -> Response {
+    let mut value = serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("status".into(), json!("ok"));
+    }
+    axum::Json(value).into_response()
+}
+
+/// `POST /api/displays/vdd`: change the Virtual Display Driver's virtual monitor count and/or
+/// resolution list. The body carries `count` and/or `resolutions` (`width`, `height`,
+/// `refreshRates`); the driver settings are backed up, rewritten, and reloaded.
+async fn handle_displays_vdd(
+    State(state): State<AppState>,
+    _grant: Grant,
+    body: Bytes,
+) -> Response {
+    let parsed = match json_body(&body) {
+        Ok(Json::Object(map)) => map,
+        Ok(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Request body must be a JSON object",
+            );
+        }
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let count = match parsed.get("count") {
+        None | Some(Json::Null) => None,
+        Some(value) => match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
+            Some(count) => Some(count),
+            None => {
+                return json_error(StatusCode::BAD_REQUEST, "count must be a whole number");
+            }
+        },
+    };
+    let resolutions = match parsed.get("resolutions") {
+        None | Some(Json::Null) => None,
+        Some(value) => {
+            match serde_json::from_value::<Vec<crate::display::vdd::VddResolution>>(value.clone()) {
+                Ok(list) => Some(list),
+                Err(error) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        &format!("resolutions is invalid: {error}"),
+                    );
+                }
+            }
+        }
+    };
+    if count.is_none() && resolutions.is_none() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Specify a virtual display count or resolution list",
+        );
+    }
+    match crate::display::manager::apply_vdd(count, resolutions).await {
+        Ok(_) => {
+            state.supervisor.refresh_displays().await;
+            let snapshot = crate::display::manager::snapshot().await;
+            display_manager_response(snapshot)
+        }
+        Err(message) => json_error(StatusCode::BAD_REQUEST, &message),
+    }
 }
 
 /// `GET /api/turn`: the WebRTC ICE configuration, by the verdict the service gives.

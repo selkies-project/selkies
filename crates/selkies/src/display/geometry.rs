@@ -121,6 +121,26 @@ pub fn compute_dual_layout(
     (layouts, (total_w + 7) & !7, total_h)
 }
 
+/// Duplicate-display layout: the secondary mirrors the primary's rectangle at the origin, so the
+/// desktop does not grow. The secondary's real id is filled in by the caller.
+pub fn duplicate_layout(primary_wh: (i32, i32)) -> (Layouts, i32, i32) {
+    let (w, h) = primary_wh;
+    let mut layouts = Layouts::new();
+    layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, 0, w, h));
+    layouts.insert("secondary".into(), Layout::new(0, 0, w, h));
+    (layouts, w, h)
+}
+
+/// Whether a layout set duplicates the primary: a secondary shares the primary's rectangle.
+pub fn is_duplicate_layout(layouts: &Layouts) -> bool {
+    let Some(primary) = layouts.get(PRIMARY_DISPLAY) else {
+        return false;
+    };
+    layouts
+        .iter()
+        .any(|(id, layout)| id != PRIMARY_DISPLAY && layout == primary)
+}
+
 /// Layouts as the log states them, a literal the suites read back: `{'primary': {'x': 0, 'y': 0,
 /// 'w': 1280, 'h': 720}}`.
 pub fn layouts_literal(layouts: &Layouts) -> String {
@@ -142,6 +162,23 @@ pub fn layout_extent(layouts: &Layouts) -> (i32, i32) {
     layouts
         .values()
         .fold((0, 0), |(w, h), l| (w.max(l.x + l.w), h.max(l.y + l.h)))
+}
+
+/// Size of the region the laid-out displays cover together, including layouts whose
+/// rectangles start at a negative offset.
+pub fn layout_union_extent(layouts: &Layouts) -> (i32, i32) {
+    let Some(first) = layouts.values().next() else {
+        return (0, 0);
+    };
+    let (mut min_x, mut min_y) = (first.x, first.y);
+    let (mut max_x, mut max_y) = (first.x + first.w, first.y + first.h);
+    for layout in layouts.values() {
+        min_x = min_x.min(layout.x);
+        min_y = min_y.min(layout.y);
+        max_x = max_x.max(layout.x + layout.w);
+        max_y = max_y.max(layout.y + layout.h);
+    }
+    (max_x - min_x, max_y - min_y)
 }
 
 /// Guard the extended-desktop layout against auto-resize feedback.
@@ -410,6 +447,21 @@ mod tests {
         assert_eq!((total_w, total_h), (1904, 700));
         let (_, stacked_w, stacked_h) = compute_dual_layout(primary, secondary, "down");
         assert_eq!((stacked_w, stacked_h), (1000, 1300));
+    }
+
+    #[test]
+    fn duplicate_layout_mirrors_the_primary_rectangle() {
+        let (l, w, h) = duplicate_layout((1280, 720));
+        assert_eq!((w, h), (1280, 720));
+        assert_eq!(l["primary"], rect(0, 0, 1280, 720));
+        assert_eq!(l["secondary"], l["primary"]);
+        assert!(is_duplicate_layout(&l));
+        let extended = layouts(&[
+            ("primary", rect(0, 0, 1280, 720)),
+            ("display2", rect(1280, 0, 800, 600)),
+        ]);
+        assert!(!is_duplicate_layout(&extended));
+        assert!(!is_duplicate_layout(&Layouts::new()));
     }
 
     #[test]

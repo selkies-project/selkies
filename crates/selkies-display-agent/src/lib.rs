@@ -9,13 +9,52 @@
 //!
 //! The agent exists because promoting a virtual display to primary is a privileged,
 //! machine-wide change, while Selkies capture must run inside the user's interactive
-//! session. The agent does only the promotion and its reversal: it snapshots every
+//! session. The agent does only the promotion and its reversal - it snapshots every
 //! output once, promotes the `Root\MttVDD` output, and later puts each output back
-//! exactly as saved. It never installs a driver and never changes a physical output's
-//! mode on its own initiative — only to restore the snapshot.
+//! exactly as saved - plus the extend and clone topologies the second-screen choices
+//! switch between. It never installs a driver and never changes a physical output's
+//! mode on its own initiative - only to restore the snapshot.
 
 /// The pipe a serving agent listens on.
 pub const PIPE_NAME: &str = r"\\.\pipe\selkies-display-agent";
+
+/// Send one command to a serving agent over its named pipe, returning the trimmed reply.
+/// A reply line starting with `error:` is returned as an error, as are pipe failures.
+pub fn send_command(command: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(PIPE_NAME)
+        .map_err(|err| format!("the agent pipe could not be opened: {err}"))?;
+    writeln!(pipe, "{command}").map_err(|err| format!("the command could not be sent: {err}"))?;
+    let mut buffer = [0u8; 16384];
+    match pipe.read(&mut buffer) {
+        Ok(0) => Err("the agent sent no reply".to_string()),
+        Ok(read) => {
+            let reply = String::from_utf8_lossy(&buffer[..read])
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if reply.starts_with("error:") {
+                Err(reply)
+            } else {
+                Ok(reply)
+            }
+        }
+        Err(err) => Err(format!("the reply could not be read: {err}")),
+    }
+}
+
+/// The default snapshot file path, overridable through `SELKIES_DISPLAY_AGENT_STATE`.
+pub fn default_state_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("SELKIES_DISPLAY_AGENT_STATE") {
+        return std::path::PathBuf::from(path);
+    }
+    let root = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    root.join("Selkies").join("display-agent-state.txt")
+}
 
 /// The agent's Win32 operations, on Windows only.
 #[cfg(target_os = "windows")]

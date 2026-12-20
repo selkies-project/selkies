@@ -77,6 +77,12 @@ impl StreamingService for LateService {
             None => Json::Object(serde_json::Map::new()),
         }
     }
+
+    async fn refresh_displays(&self) {
+        if let Some(service) = self.0.get() {
+            service.refresh_displays().await;
+        }
+    }
 }
 
 /// The WebSockets transport as the supervisor drives it: the input stack comes up with the
@@ -127,6 +133,10 @@ impl StreamingService for WsStreaming {
 
     async fn diagnostics(&self) -> Json {
         self.service.diagnostics().await
+    }
+
+    async fn refresh_displays(&self) {
+        self.service.refresh_after_display_change().await;
     }
 }
 

@@ -32,6 +32,8 @@ import { SettingsProvider } from "@/state/settings-context";
 import { DashboardProvider, useDashboard } from "@/state/dashboard";
 import { useBarPrefs } from "@/layouts/actions";
 import { DesktopColorScheme } from "@/panels/appearance";
+import { DisplayGrid } from "@/panels/display-grid";
+import { DisplayManagerDialog } from "@/panels/display-manager";
 import { HideOnBlur } from "@/panels/hide-on-blur";
 
 /** The layout and what sits beside it, read from the shared state. */
@@ -54,6 +56,7 @@ function Chrome() {
       {d.statsOpen && !d.isSecondaryDisplay && d.renderable.stats && <Stats />}
       {d.dialog === "apps" && <Apps isOpen onClose={d.closeDialog} />}
       {d.dialog === "files" && <FilesDialog open onOpenChange={(open) => { if (!open) d.closeDialog(); }} />}
+      {d.dialog === "displays" && <DisplayManagerDialog open onClose={d.closeDialog} />}
     </>
   );
 }
@@ -72,7 +75,7 @@ export default function App({ dashboardRoot }: AppProps) {
       <DashboardProvider>
         <SettingsProvider>
           <TooltipProvider>
-            {ReactDOM.createPortal(<Chrome />, dashboardRoot)}
+            {ReactDOM.createPortal(<><Chrome /><DisplayGrid /></>, dashboardRoot)}
             <ConnectionIndicator />
             <Notices />
             <FileDialogPrompt />

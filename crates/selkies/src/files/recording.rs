@@ -59,7 +59,14 @@ fn display_name(display_id: u32) -> String {
     if primary {
         "primary".to_string()
     } else {
-        format!("display{display_id}")
+        #[cfg(target_os = "windows")]
+        {
+            format!("display{}", display_id + 1)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            format!("display{display_id}")
+        }
     }
 }
 
@@ -88,6 +95,7 @@ fn windows_display_id(display: &str) -> Option<u32> {
     display
         .strip_prefix("display")
         .and_then(|id| id.parse::<u32>().ok())
+        .and_then(|id| id.checked_sub(1))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -553,10 +561,15 @@ mod tests {
     #[test]
     fn recording_display_names_resolve_to_native_monitor_ids() {
         assert_eq!(windows_display_id("primary"), Some(0));
-        assert_eq!(windows_display_id("display1"), Some(1));
-        assert_eq!(windows_display_id("display2"), Some(2));
+        assert_eq!(windows_display_id("display1"), Some(0));
+        assert_eq!(windows_display_id("display2"), Some(1));
+        assert_eq!(windows_display_id("display3"), Some(2));
+        assert_eq!(windows_display_id("display0"), None);
         assert_eq!(windows_display_id("display"), None);
         assert_eq!(windows_display_id("other"), None);
+        assert_eq!(display_name(0), "primary");
+        assert_eq!(display_name(1), "display2");
+        assert_eq!(display_name(2), "display3");
     }
 
     #[test]

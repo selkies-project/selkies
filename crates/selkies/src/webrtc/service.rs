@@ -406,6 +406,7 @@ impl WebRtcService {
         };
         PipelineConfig {
             display_id: display.to_string(),
+            duplicate: display != "primary" && d.is_some_and(|d| d.position == "duplicate"),
             encoder: d.map_or_else(|| seeds.encoder.clone(), |d| d.encoder.clone()),
             framerate: d.map_or(seeds.framerate, |d| d.framerate),
             video_bitrate,
@@ -1162,6 +1163,9 @@ impl WebRtcService {
                 info!(target: "webrtc", "Primary unclaimed after the grace; stopping its capture.");
                 pipeline.stop().await;
             }
+            #[cfg(target_os = "windows")]
+            service.deps.display.retire_displays().await;
+            service.deps.display.restore_virtual_primary().await;
         }));
     }
 
@@ -1662,6 +1666,7 @@ impl WebRtcService {
         }
         #[cfg(target_os = "windows")]
         self.deps.display.retire_displays().await;
+        self.deps.display.restore_virtual_primary().await;
         if let Some(registry) = self.registry.read().clone() {
             registry.close_clients();
         }

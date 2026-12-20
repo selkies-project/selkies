@@ -14,14 +14,15 @@
 //! Nothing here installs a driver or touches an output's mode except to promote
 //! the virtual display or to restore what the snapshot recorded.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
-    SetDisplayConfig,
+    QueryDisplayConfig, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, LUID};
 use windows::Win32::Graphics::Gdi::{
@@ -277,6 +278,47 @@ pub fn promote(name: &str) -> Result<(), String> {
     }
 }
 
+/// Whether the active display paths form a clone topology: one source drives several targets.
+pub fn is_cloned() -> bool {
+    let Ok(config) = query_ccd() else {
+        return false;
+    };
+    let mut sources = HashSet::new();
+    config.paths.iter().any(|path| {
+        let key = (
+            path.sourceInfo.adapterId.HighPart,
+            path.sourceInfo.adapterId.LowPart,
+            path.sourceInfo.id,
+        );
+        !sources.insert(key)
+    })
+}
+
+/// Switch Windows to the duplicate (clone) topology.
+pub fn clone_topology() -> Result<(), String> {
+    if is_cloned() {
+        return Ok(());
+    }
+    let ret = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_CLONE) };
+    if ret != 0 {
+        return Err(format!(
+            "SetDisplayConfig(clone) failed with WIN32_ERROR {ret:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Switch Windows to the extend topology.
+pub fn extend_topology() -> Result<(), String> {
+    let ret = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if ret != 0 {
+        return Err(format!(
+            "SetDisplayConfig(extend) failed with WIN32_ERROR {ret:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// One line per output, plus what snapshot state the agent holds.
 pub fn status(state_path: &Path) -> String {
     let mut lines: Vec<String> = enumerate()
@@ -320,7 +362,12 @@ pub fn status(state_path: &Path) -> String {
 /// Snapshot the layout once, then promote the Virtual Display Driver output.
 pub fn use_virtual(state_path: &Path) -> Result<String, String> {
     let outputs = enumerate();
-    let Some(virtual_output) = find_virtual_display(&outputs).cloned() else {
+    let Some(virtual_output) = outputs
+        .iter()
+        .find(|output| output.is_virtual_display_driver() && output.primary)
+        .or_else(|| find_virtual_display(&outputs))
+        .cloned()
+    else {
         return Err("no Virtual Display Driver output (Root\\MttVDD) enumerates".to_string());
     };
     if virtual_output.primary {
@@ -343,7 +390,8 @@ pub fn use_virtual(state_path: &Path) -> Result<String, String> {
 
 /// Put the saved layout back: saved primary first, then every dynamic output's
 /// saved position and mode. Physical outputs are never mode-set; the promotion
-/// already renormalized their positions.
+/// already renormalized their positions. A dynamic output the driver re-enumerated
+/// under a new name is skipped, and the snapshot is removed after the restore.
 pub fn restore(state_path: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(state_path)
         .map_err(|err| format!("snapshot could not be read: {err}"))?;
@@ -353,8 +401,14 @@ pub fn restore(state_path: &Path) -> Result<String, String> {
         .ok_or_else(|| "snapshot has no primary output".to_string())?
         .to_string();
     promote(&primary)?;
+    let available = enumerate();
     for rec in &snapshot.outputs {
-        if !rec.primary && rec.is_virtual_display_driver() {
+        if !rec.primary
+            && rec.is_virtual_display_driver()
+            && available
+                .iter()
+                .any(|output| same_device_name(&output.name, &rec.name))
+        {
             set_positions(&[(rec.name.clone(), rec.x, rec.y)])?;
             set_mode_transient(&rec.name, rec.width, rec.height, rec.refresh_hz)?;
         }

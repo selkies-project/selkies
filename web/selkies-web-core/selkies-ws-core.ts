@@ -142,13 +142,13 @@ import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
 import { installAuthGuard } from './lib/auth-guard.ts';
 import { workersBlocked } from './lib/worker-block.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders, sessionTokenProtocols } from './lib/session-token.ts';
-import { urlFragmentKeyword } from './lib/page-url.ts';
+import { queryDisplayId, queryViewOnly, readUrlFragment, urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, isEncoderBackends, tenBitStream, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, selectedDisplayId, rememberSelectedDisplay, isDisplayId, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -523,6 +523,8 @@ let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number
 let jpegStripeDecodesPending = 0;
 let isVideoPipelineActive = true;
 let isAudioPipelineActive = true;
+/** Audio paused only because this page streamed the second display; restored on primary. */
+let audioPausedForSecondary = false;
 let isMicrophoneActive = false;
 let isWebcamActive = false;
 let isGamepadEnabled: boolean;
@@ -584,6 +586,9 @@ let webcamMaxBitrate: number | undefined;
 let preferredWebcamDeviceId: string | null = null;
 let displayId = 'primary';
 let displayPosition = 'right';
+/** This page switched to the second display in the same window; it keeps its own density
+ * instead of the separate-window secondary's copy of the primary's published scale. */
+let sameWindowSecondary = false;
 /**
  * Stored settings sent to the server only beside the explicit-choice marker a
  * dashboard writes when the user picks them. The core stores every value it
@@ -644,6 +649,8 @@ let socketOpenedAt = 0;
 let entryPageValidators: string | null = null;
 /** Opens a new session socket with every handler bound; set by initWebsockets. */
 let reopenSessionSocket: (() => void) | null = null;
+/** Initializes the playback audio pipeline for a switch back to the primary display; set by initWebsockets. */
+let resumeAudioForPrimaryDisplay: (() => void) | null = null;
 /**
  * First in-place reconnect after a drop, doubled per attempt up to
  * RECONNECT_MAX_MS: an attempt is one GET while the server is away, so a
@@ -812,7 +819,8 @@ let serverGamepadMotion = false;
 /** Stream pixels per CSS pixel this page requests and draws at (lib/stream-density.ts). */
 function streamDensity(): number {
   return streamDensityOf({ useCssScaling, localScale: scalingDPI / 96, manual: window.manual_resolution,
-                           displayId, layouts: latestDisplayLayouts, shared: isSharedMode, wayland: serverWayland });
+                           displayId: sameWindowSecondary ? 'primary' : displayId, layouts: latestDisplayLayouts,
+                           shared: isSharedMode, wayland: serverWayland });
 }
 /** The density the last request was built on; a change re-requests on a secondary. */
 let appliedStreamDensity = 0;
@@ -963,7 +971,7 @@ let use_browser_cursors = true;
  */
 function applyEffectiveCursorSetting(): void {
     const userPreference = use_browser_cursors;
-    const isMultiMonitorActive = (displayId === 'display2' || (displayId === 'primary' && isSecondaryDisplayConnected));
+    const isMultiMonitorActive = (displayId !== 'primary' || (displayId === 'primary' && isSecondaryDisplayConnected));
     const finalSetting = isMultiMonitorActive ? true : userPreference;
     if (window.webrtcInput && typeof window.webrtcInput.setUseBrowserCursors === 'function') {
         console.log(`Applying effective cursor setting. Multi-monitor: ${isMultiMonitorActive}, User Pref: ${userPreference}, Final: ${finalSetting}`);
@@ -1114,22 +1122,36 @@ const authToken = getSessionToken();
  * roles. A session token riding the hash beside it is not part of the keyword.
  */
 const hash = urlFragmentKeyword();
-if (hash.startsWith('#display2')) {
-    displayId = 'display2';
-    const parts = hash.split('-');
-    if (parts.length > 1) {
-        const position = parts[1];
-        if (['left', 'right', 'up', 'down'].includes(position)) {
-            displayPosition = position;
-        }
+const hashDisplay = /^#display([2-9]\d*)(?:-(left|right|up|down|duplicate|shared))?/.exec(hash);
+const hashDisplayShared = hashDisplay?.[2] === 'shared';
+const queryDisplay = queryDisplayId();
+const viewOnlyQuery = queryViewOnly();
+if (queryDisplay) {
+    displayId = queryDisplay;
+} else if (hashDisplay) {
+    displayId = `display${hashDisplay[1]}`;
+    if (hashDisplay[2] && !hashDisplayShared) displayPosition = hashDisplay[2];
+} else if (hash === '') {
+    const stored = selectedDisplayId();
+    if (stored && isDisplayId(stored) && stored !== 'primary') {
+        // A tab that switched displays in place keeps its monitor on reload
+        // without carrying a display keyword in the URL.
+        displayId = stored;
+        displayPosition = 'right';
+        sameWindowSecondary = true;
     }
 }
+audioPausedForSecondary = displayId !== 'primary';
 
+if (viewOnlyQuery) {
+    detectedSharedModeType = 'shared';
+    playerInputTargetIndex = undefined;
+}
 if (authToken) {
     isTokenAuthMode = true;
     console.log("Client is running in Token Authentication mode.");
 } else {
-    if (hash === '#shared') {
+    if (hash === '#shared' || hashDisplayShared) {
         detectedSharedModeType = 'shared';
         playerInputTargetIndex = undefined;
     } else if (hash === '#player2') {
@@ -1161,8 +1183,8 @@ let serverCommandEnabled = true;
 if (isSharedMode) {
   console.log(`Client is running in ${detectedSharedModeType} mode.`);
 }
-if (displayId === 'display2') {
-    console.log("Client is running in Secondary Display mode.");
+if (displayId !== 'primary') {
+    console.log(`Client is running in Secondary Display mode (${displayId}).`);
 }
 window.onload = (): void => {
   'use strict';
@@ -1867,7 +1889,7 @@ let rateControlMode = 'cbr';
  */
 const prefixedStorageKey = (key: string): string => {
   const prefixedKey = `${storageAppName}_${key}`;
-  return screenScopedKey(key, (displayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+  return screenScopedKey(key, (displayId !== 'primary' && PER_DISPLAY_SETTINGS.includes(key))
     ? `${prefixedKey}_${displayId}` : prefixedKey);
 };
 /**
@@ -4099,6 +4121,107 @@ function sendFullSettingsUpdateToServer(reason: string, picked: string[] | null 
     }
 }
 
+/**
+ * Re-reads the per-display settings from storage after this page switches
+ * displays on the same socket, so the new display starts with its own stored
+ * picks (or fresh defaults) instead of keeping the old display's runtime values.
+ */
+function reloadDisplayScopedSettings(): void {
+  framerate = getFloatParam('framerate', 60);
+  video_crf = getIntParam('video_crf', 25);
+  video_fullcolor = getBoolParam('video_fullcolor', false);
+  video_10bit = getBoolParam('video_10bit', false);
+  video_streaming_mode = getBoolParam('video_streaming_mode', false);
+  jpeg_quality = getIntParam('jpeg_quality', 60);
+  paint_over_jpeg_quality = getIntParam('paint_over_jpeg_quality', 90);
+  use_cpu = getBoolParam('use_cpu', false);
+  cpu_encode_threading = getBoolParam('cpu_encode_threading', true);
+  video_paintover_crf = getIntParam('video_paintover_crf', 18);
+  video_paintover_burst_frames = getIntParam('video_paintover_burst_frames', 5);
+  use_paint_over_quality = getBoolParam('use_paint_over_quality', true);
+  currentEncoderMode = getStringParam('encoder', 'h264enc');
+  scaleLocallyManual = getBoolParam('scaleLocallyManual', true);
+  window.manual_resolution = getBoolParam('manual_resolution', false);
+  useCssScaling = getBoolParam('useCssScaling', false);
+  rateControlMode = getStringParam('rate_control_mode', 'cbr');
+  videoBitrate = getIntParam('video_bitrate', 8000);
+  use_browser_cursors = getBoolParam('use_browser_cursors', true);
+  force_aligned_resolution = getBoolParam('force_aligned_resolution', false);
+  manual_width = getIntParam('manual_width', null);
+  manual_height = getIntParam('manual_height', null);
+  scalingDPI = getStringParam('scaling_dpi', null) === null
+    ? autoDeriveDpi()
+    : getIntParam('scaling_dpi', 96);
+}
+
+/**
+ * Switches this page's stream to another display on the live session socket,
+ * without navigating or adding a display keyword to the URL. The socket keeps
+ * its connection; the server moves its display seat, rebuilds the desktop
+ * layout, and streams the new display from its next keyframe.
+ * @param target The display to render.
+ * @param position The second display's placement, where asked for.
+ */
+function switchDisplayInPlace(target: string, position?: string): void {
+  if (isSharedMode || clientRole === 'viewer' || target === displayId || !isDisplayId(target)) return;
+  if (target !== 'primary' && lastServerSettings?.second_screen?.value === false) return;
+  if (!initialSettingsSent || !websocket || websocket.readyState !== WebSocket.OPEN) {
+    console.warn('[websockets] Cannot switch display: the session socket is not open yet.');
+    return;
+  }
+  const previous = displayId;
+  displayId = target;
+  sameWindowSecondary = target !== 'primary';
+  if (target !== 'primary') {
+    displayPosition = position && ['left', 'right', 'up', 'down', 'duplicate'].includes(position)
+      ? position : 'right';
+  } else {
+    displayPosition = 'right';
+  }
+  rememberSelectedDisplay(displayId);
+  // A page a display window opened with a display keyword clears it in place;
+  // a clean URL never gains one.
+  if (/^#display\d+/.test(urlFragmentKeyword())) {
+    const { token } = readUrlFragment();
+    try {
+      const url = new URL(window.location.href);
+      url.hash = token ? `token=${encodeURIComponent(token)}` : '';
+      window.history.replaceState(null, '', url.href);
+    } catch (e) { /* history unavailable */ }
+  }
+  reloadDisplayScopedSettings();
+  performServerInitiatedVideoReset(`display switch '${previous}' -> '${displayId}'`);
+  const videoContainer = document.querySelector('.video-container');
+  videoContainer?.classList.add('display-switching');
+  setTimeout((): void => videoContainer?.classList.remove('display-switching'), 1500);
+  if (window.webrtcInput) {
+    window.webrtcInput.displayId = displayId;
+    window.webrtcInput.setDisplayLayouts(latestDisplayLayouts, displayId);
+  }
+  if (displayId !== 'primary') {
+    if (isAudioPipelineActive) {
+      audioPausedForSecondary = true;
+      isAudioPipelineActive = false;
+      window.postMessage({ type: 'pipelineStatusUpdate', audio: false }, window.location.origin);
+      if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: false } });
+      if (websocket.setAudioActive) websocket.setAudioActive(false);
+    }
+  } else if (audioPausedForSecondary && audioEnabled && !workersBlocked()) {
+    audioPausedForSecondary = false;
+    isAudioPipelineActive = true;
+    window.postMessage({ type: 'pipelineStatusUpdate', audio: true }, window.location.origin);
+    if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: true } });
+    if (websocket.setAudioActive) websocket.setAudioActive(true);
+    resumeAudioForPrimaryDisplay?.();
+  } else if (audioPausedForSecondary) {
+    audioPausedForSecondary = false;
+  }
+  sendFullSettingsUpdateToServer(`display switched to '${displayId}'`);
+  applyEffectiveCursorSetting();
+  followStreamDensity();
+  console.log(`[websockets] Display switched from '${previous}' to '${displayId}'.`);
+}
+
 // The desktop follows the page's color scheme as it changes (lib/color-scheme.ts).
 onColorSchemeChange((scheme: string): void => {
     sendFullSettingsUpdateToServer(`color scheme ${scheme}`);
@@ -4230,7 +4353,7 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
     const ccStart = recalledCcStart(displayId);
     if (ccStart !== null) settingsToSend['ccStartKbps'] = ccStart;
     settingsToSend['displayScale'] = currentDisplayScale(dpr);
-    if (displayId === 'display2') {
+    if (displayId !== 'primary') {
         settingsToSend['displayPosition'] = displayPosition;
     }
     settingsToSend['audioRedundancy'] = true;
@@ -5431,7 +5554,7 @@ const initializeInput = (): void => {
       console.log("handleResizeUI: Auto-resize skipped, manual resolution mode is active.");
       return;
     }
-    if (window.enable_resize === false && displayId !== 'display2') {
+    if (window.enable_resize === false && displayId === 'primary') {
       console.log("handleResizeUI: Auto-resize skipped, dynamic resizing is disabled.");
       return;
     }
@@ -5753,6 +5876,11 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
   }
   if (inputToggles.pick(message.type, message.value)) return;
   switch (message.type) {
+    case 'switchDisplay':
+      if (typeof message.displayId === 'string' && isDisplayId(message.displayId)) {
+        switchDisplayInPlace(message.displayId, typeof message.position === 'string' ? message.position : undefined);
+      }
+      break;
     case 'setVolume':
       if (typeof message.value === 'number' && audioGainNode) {
         currentVolume = Math.max(0, Math.min(1, message.value));
@@ -5825,7 +5953,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
             sendResolutionToServer(manual_width, manual_height);
             applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
           } else if (!isSharedMode) {
-            if (window.enable_resize !== false || displayId === 'display2') {
+            if (window.enable_resize !== false || displayId !== 'primary') {
               const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
               const autoWidth = alignResolution(currentWindowRes[0]);
               const autoHeight = alignResolution(currentWindowRes[1]);
@@ -5897,7 +6025,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         console.log("Shared mode: setManualResolution message ignored.");
         break;
       }
-      if (window.enable_resize === false && displayId !== 'display2') {
+      if (window.enable_resize === false && displayId === 'primary') {
         console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
         break;
       }
@@ -5945,7 +6073,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       setIntParam('manual_width', null);
       setIntParam('manual_height', null);
       setBoolParam('manual_resolution', false);
-      if (window.enable_resize !== false || displayId === 'display2') {
+      if (window.enable_resize !== false || displayId !== 'primary') {
         const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
         const autoWidth = alignResolution(currentWindowRes[0]);
         const autoHeight = alignResolution(currentWindowRes[1]);
@@ -8180,11 +8308,11 @@ class WorkerWebSocket {
   let websocketEndpointURL = new URL(`${ws_protocol}${window.location.host}${pathname}`);
   // A token from the page's fragment rides the subprotocols, never the URL.
   const tokenProtocols = sessionTokenProtocols();
+  const wsParams = new URLSearchParams();
   if (isTokenAuthMode) {
-      if (tokenProtocols.length === 0) websocketEndpointURL.search = `?token=${encodeURIComponent(authToken)}`;
+      if (tokenProtocols.length === 0) wsParams.set('token', authToken);
   } else if (isSharedMode) {
       // The role and slot ride as query parameters; a fragment never reaches the server.
-      const wsParams = new URLSearchParams();
       wsParams.set('role', 'viewer');
       if (detectedSharedModeType && detectedSharedModeType.startsWith('player')) {
           const playerSlot = detectedSharedModeType.replace('player', '');
@@ -8192,8 +8320,11 @@ class WorkerWebSocket {
               wsParams.set('slot', playerSlot);
           }
       }
-      websocketEndpointURL.search = wsParams.toString();
   }
+  if (displayId !== 'primary' && (isSharedMode || isTokenAuthMode)) {
+      wsParams.set('display', displayId);
+  }
+  if ([...wsParams.keys()].length > 0) websocketEndpointURL.search = wsParams.toString();
   // Under /api like the signaling socket, so one proxy rule covers everything.
   websocketEndpointURL.pathname += 'api/websockets';
 
@@ -8364,6 +8495,20 @@ class WorkerWebSocket {
    * automatic resolution the pick already divides the requested resolution,
    * so the desktop is asked for 96 rather than scaled a second time.
    */
+  resumeAudioForPrimaryDisplay = (): void => {
+    void initializeAudio().then((kept: true | undefined): void => {
+      if (!kept) void initializeDecoderAudio();
+      if (audioDecoderWorker) audioDecoderWorker.postMessage({ type: 'updatePipelineStatus', data: { isActive: true } });
+      if (websocket && websocket.readyState === WebSocket.OPEN) {
+        if (serverSettingsReceived) {
+          try { websocket.send('START_AUDIO'); } catch (e) { /* closed */ }
+        } else {
+          pendingInitialAudioStart = true;
+        }
+      }
+    });
+  };
+
   const onSocketOpen = async (): Promise<void> => {
     console.log('[websockets] Connection opened!');
     socketOpenedAt = performance.now();
@@ -8485,7 +8630,7 @@ class WorkerWebSocket {
       if (ccStart !== null) settingsToSend['ccStartKbps'] = ccStart;
       settingsToSend['displayScale'] = currentDisplayScale(dpr);
       reportedStreamDensity = dpr;
-      if (displayId === 'display2') {
+      if (displayId !== 'primary') {
           settingsToSend['displayPosition'] = displayPosition;
       }
       settingsToSend['audioRedundancy'] = true;
@@ -8916,6 +9061,13 @@ class WorkerWebSocket {
         streamStats.setConnection(event.data.substring(11) === 'poor');
         return;
       }
+      if (event.data.startsWith('DISPLAY_SWITCHED ')) {
+        const switched = event.data.substring('DISPLAY_SWITCHED '.length).trim();
+        if (!isSharedMode && switched === displayId) {
+          window.postMessage({ type: 'displayChanged', displayId }, window.location.origin);
+        }
+        return;
+      }
       if (event.data === 'PAGE_VISIBILITY') {
         pageVisibilityWanted = true;
         reportPageVisibility();
@@ -9071,7 +9223,7 @@ class WorkerWebSocket {
 
         if (!isTokenAuthMode) {
             const hash = urlFragmentKeyword();
-            if (hash === '#shared') {
+            if (hash === '#shared' || /^#display[2-9]\d*-shared$/.test(hash) || viewOnlyQuery) {
                 clientRole = 'viewer'; clientSlot = null;
             } else if (hash.startsWith('#player')) {
                 clientRole = 'viewer'; clientSlot = Number.parseInt(hash.substring(7), 10) || null;
@@ -9355,9 +9507,9 @@ class WorkerWebSocket {
             }
           } else if (obj.type === 'print_document') {
             // A second display page is the same browser as the primary one.
-            if (!urlFragmentKeyword().startsWith('#display2')) void printJobs.announce(obj.name, obj.size_bytes);
+            if (displayId === 'primary') void printJobs.announce(obj.name, obj.size_bytes);
           } else if (obj.type === 'file_dialog') {
-            if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(obj);
+            if (displayId === 'primary') fileDialogs.receive(obj);
           } else if (obj.type === 'pipeline_status') {
             let statusChanged = false;
             if (obj.video !== undefined && obj.video !== isVideoPipelineActive) {
@@ -9423,6 +9575,7 @@ class WorkerWebSocket {
                }
              }
            } else {
+             document.querySelector('.video-container')?.classList.remove('display-switching');
              const appliedWidth = Number.parseInt(String(obj.width), 10);
              const appliedHeight = Number.parseInt(String(obj.height), 10);
              if (appliedWidth > 0 && appliedHeight > 0) {
@@ -9547,11 +9700,11 @@ class WorkerWebSocket {
             const parts = event.data.split(' ');
             const resetDisplayId = parts.length > 1 ? parts[1] : 'primary';
             console.log(`[websockets] Received PIPELINE_RESETTING for display '${resetDisplayId}'.`);
-            if ((isSharedMode && resetDisplayId === 'primary') || (!isSharedMode && resetDisplayId === displayId)) {
+            if (resetDisplayId === displayId) {
                 performServerInitiatedVideoReset(`PIPELINE_RESETTING from server for display '${resetDisplayId}'`);
 
                 if (isSharedMode) {
-                    console.log(`Shared mode: Primary pipeline reset. Client remains in ready state.`);
+                    console.log(`Shared mode: Pipeline reset. Client remains in ready state.`);
                     sharedClientState = 'ready';
                 } else {
                     console.log(`Display '${displayId}': Video reset complete.`);
@@ -9581,7 +9734,7 @@ class WorkerWebSocket {
                 }
                 followStreamDensity();
                 if (displayId === 'primary') {
-                    const secondaryConnected = payload.displays!.includes('display2');
+                    const secondaryConnected = payload.displays!.some((d) => d !== 'primary');
                     if (isSecondaryDisplayConnected !== secondaryConnected) {
                         console.log(`Secondary display connection status changed to: ${secondaryConnected}`);
                         isSecondaryDisplayConnected = secondaryConnected;

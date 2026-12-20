@@ -291,6 +291,8 @@ pub struct FakeDisplay {
     pub whole_single_output: Mutex<bool>,
     /// Holds the next layout request, once it is taken, until notified: a pass in flight.
     pub hold_layout: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Host display outputs the backend reports, when a test needs a count greater than two.
+    pub host_display_count: Mutex<Option<usize>>,
 }
 
 #[async_trait]
@@ -299,6 +301,14 @@ impl Display for FakeDisplay {
 
     async fn retire_displays(&self) {
         self.calls.lock().push("retire".into());
+    }
+
+    async fn ensure_virtual_primary(&self) {}
+
+    async fn restore_virtual_primary(&self) {}
+
+    async fn host_display_count(&self) -> Option<usize> {
+        *self.host_display_count.lock()
     }
 
     async fn current_root_size(&self) -> Option<(i32, i32)> {
@@ -783,7 +793,7 @@ impl Rig {
         // Every page its own address: the reconnect debounce is per address.
         let _ = n;
         let mut conn = Connection::new(self.service.clone(), page.client.clone());
-        if !conn.handshake(token, role, slot).await {
+        if !conn.handshake(token, role, slot, None).await {
             return None;
         }
         Some(RigPage { page, conn })

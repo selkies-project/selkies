@@ -147,6 +147,10 @@ declare global {
     video?: boolean;
     microphone?: boolean;
     gamepad?: boolean;
+    /** The display a `switchDisplay` asks this page to stream in place. */
+    displayId?: string;
+    /** The second display's placement, where a switch asks for one. */
+    position?: string;
     /** A `pagePing`'s own name, posted back on its `pagePong` (`lib/page-ping.ts`). */
     id?: unknown;
   }

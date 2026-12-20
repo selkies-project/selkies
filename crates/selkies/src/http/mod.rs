@@ -302,6 +302,11 @@ pub trait Supervisor: Send + Sync {
     async fn diagnostics(&self) -> Json {
         Json::Object(serde_json::Map::new())
     }
+
+    /// Re-read the host's displays after a Virtual Display Driver change: the active transport
+    /// updates its display count, drops displays the host no longer offers, and re-announces
+    /// its settings so pages refresh their display choices.
+    async fn refresh_displays(&self) {}
 }
 
 /// The Prometheus registry `/api/metrics` renders: the body and its content type.

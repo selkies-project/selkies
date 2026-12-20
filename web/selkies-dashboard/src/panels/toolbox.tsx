@@ -92,6 +92,44 @@ export function Tool({ label, tip, active, onClick, className, side, passive, ch
  * @param props The button, the side its tooltip opens on, and classes the layout adds.
  */
 export function ToolButton({ spec, side, className, passive }: { spec: ToolSpec; side?: Side; className?: string; passive?: boolean }) {
+  if (spec.menu?.length) {
+    return (
+      <Menu>
+        <Tooltip disableHoverablePopup={passive}>
+          <TooltipTrigger render={
+            <MenuTrigger render={
+              <Button variant={spec.active ? "default" : "secondary"} size="icon-sm" className={cn("size-(--bar-button)", spec.className, className)} aria-label={spec.label} aria-pressed={spec.active} />
+            } />
+          }>
+            {spec.icon}
+          </TooltipTrigger>
+          <TooltipContent side={side}>{spec.tip ?? spec.label}</TooltipContent>
+        </Tooltip>
+        <MenuPopup align="center" side={side} sideOffset={15}>
+          {spec.menu.map((item) => (
+            <React.Fragment key={item.key}>
+              {item.separatorBefore && <MenuSeparator />}
+              {item.iconAction ? (
+                <div className="tool-menu-row">
+                  <MenuItem className="screen-mode-item" onClick={item.run} title={item.label}>
+                    <Clip>{item.label}</Clip>
+                  </MenuItem>
+                  <MenuItem className="screen-mode-item tool-menu-icon-action size-(--menu-item-h) min-w-(--menu-item-h) justify-center p-0"
+                    aria-label={item.iconAction.label} title={item.iconAction.label} onClick={item.iconAction.run}>
+                    {item.iconAction.icon}
+                  </MenuItem>
+                </div>
+              ) : (
+                <MenuItem className="screen-mode-item" onClick={item.run} title={item.label}>
+                  <Clip>{item.label}</Clip>
+                </MenuItem>
+              )}
+            </React.Fragment>
+          ))}
+        </MenuPopup>
+      </Menu>
+    );
+  }
   return (
     <Tool side={side} label={spec.label} tip={spec.tip} active={spec.active} className={cn(spec.className, className)} passive={passive} onClick={spec.run}>
       {spec.icon}
@@ -170,8 +208,23 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
         {primary && r.secondScreen && (
           <>
             <MenuSeparator />
-            <MenuItem onClick={d.addScreen} title={t('sections.screen.addScreenTitle')}><ScreenShare /><Clip>{t('sections.screen.addScreenTitle')}</Clip></MenuItem>
+            {r.secondScreenDuplicate ? (
+              <MenuSub>
+                <MenuSubTrigger title={t('sections.screen.addScreenTitle')}><ScreenShare /><Clip>{t('sections.screen.addScreenTitle')}</Clip></MenuSubTrigger>
+                <MenuSubPopup>
+                  <MenuItem className="screen-mode-item" onClick={d.duplicateScreen} title={t('sections.screen.duplicateScreenTitle')}><Clip>{t('sections.screen.duplicateScreenTitle')}</Clip></MenuItem>
+                  <MenuItem className="screen-mode-item" onClick={d.addScreen} title={t('sections.screen.extendScreenTitle')}><Clip>{t('sections.screen.extendScreenTitle')}</Clip></MenuItem>
+                </MenuSubPopup>
+              </MenuSub>
+            ) : (
+              <MenuItem onClick={d.addScreen} title={t('sections.screen.addScreenTitle')}><ScreenShare /><Clip>{t('sections.screen.addScreenTitle')}</Clip></MenuItem>
+            )}
           </>
+        )}
+        {primary && r.secondScreen && r.secondScreenDuplicate && (
+          <MenuItem className="display-manager-menu-item" onClick={() => d.openDialog("displays")} title={t('sections.screen.displayManagerMenu')}>
+            <ScreenShare /><Clip>{t('sections.screen.displayManagerMenu')}</Clip>
+          </MenuItem>
         )}
         <MenuSeparator />
         <div className="flex items-center gap-1 px-2 py-1.5">

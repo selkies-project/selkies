@@ -73,7 +73,8 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -82,7 +83,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::BOOL;
-use windows::core::{IInspectable, Interface, factory};
+use windows::core::{IInspectable, Interface, PCWSTR, factory};
 
 use crate::CaptureSettings;
 use crate::encoders::codec::{Codec, FRAME_DELTA, FRAME_INTRA, FRAME_KEY, push_video_header};
@@ -990,14 +991,41 @@ fn winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice, String> {
         .map_err(|e| format!("as IDirect3DDevice: {e}"))
 }
 
-/// One real desktop monitor, ordered primary first and then in the system's enumeration order.
-/// The display id is that position, stable for a recording's lifetime and accepted directly by
-/// `CaptureSettings::display_id`.
+/// One real desktop monitor, ordered primary first, then Virtual Display Driver outputs in
+/// enumeration order, then any other outputs. The display id is that position, stable for a
+/// recording's lifetime and accepted directly by `CaptureSettings::display_id`; this order
+/// matches the server's `display2` mapping, which picks the driver's second output for a second
+/// browser screen rather than a console or physical display enumerated ahead of it.
 #[derive(Clone, Copy)]
 struct Monitor {
     handle: HMONITOR,
     bounds: RECT,
     primary: bool,
+    virtual_display: bool,
+}
+
+/// Whether a GDI device name (`\\.\DISPLAY3`) belongs to a Virtual Display Driver output.
+fn is_virtual_display_driver_device(name: &str) -> bool {
+    for index in 0..16u32 {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
+            break;
+        }
+        let device_name = String::from_utf16_lossy(&device.DeviceName);
+        if device_name
+            .trim_end_matches('\0')
+            .eq_ignore_ascii_case(name.trim_end_matches('\0'))
+        {
+            return String::from_utf16_lossy(&device.DeviceID)
+                .trim_end_matches('\0')
+                .to_ascii_lowercase()
+                .starts_with("root\\mttvdd");
+        }
+    }
+    false
 }
 
 /// The number of live WGC sessions on each display, including independent recorder captures.
@@ -1041,22 +1069,28 @@ unsafe extern "system" fn collect_monitor(
     data: LPARAM,
 ) -> BOOL {
     let monitors = unsafe { &mut *(data.0 as *mut Vec<Monitor>) };
-    let mut info = MONITORINFO {
-        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or_default(),
-        ..Default::default()
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: u32::try_from(std::mem::size_of::<MONITORINFOEXW>()).unwrap_or_default(),
+            ..Default::default()
+        },
+        szDevice: [0; 32],
     };
-    if unsafe { GetMonitorInfoW(handle, &mut info) }.as_bool() {
+    if unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) }.as_bool() {
+        let device = String::from_utf16_lossy(&info.szDevice);
         monitors.push(Monitor {
             handle,
-            bounds: info.rcMonitor,
-            primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+            bounds: info.monitorInfo.rcMonitor,
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            virtual_display: is_virtual_display_driver_device(&device),
         });
     }
     true.into()
 }
 
-/// Real desktop monitors, primary first. WGC works in physical monitor pixels, so the output
-/// scale is one rather than a window manager's logical-coordinate scale.
+/// Real desktop monitors, primary first, then Virtual Display Driver outputs, then the rest.
+/// WGC works in physical monitor pixels, so the output scale is one rather than a window
+/// manager's logical-coordinate scale.
 fn monitors() -> Vec<Monitor> {
     let mut monitors: Vec<Monitor> = Vec::new();
     unsafe {
@@ -1067,11 +1101,12 @@ fn monitors() -> Vec<Monitor> {
             LPARAM((&mut monitors as *mut Vec<Monitor>) as isize),
         );
     }
-    monitors.sort_by_key(|monitor| !monitor.primary);
+    monitors.sort_by_key(|monitor| (!monitor.primary, !monitor.virtual_display));
     monitors
 }
 
-/// The real monitor list in the common output shape. Ids are primary first and then stable in
+/// The real monitor list in the common output shape. Ids follow [`monitors`], primary first,
+/// then the Virtual Display Driver outputs, then the remaining outputs, each group stable in
 /// enumeration order; the final flag is true while any stream or recorder captures the monitor.
 pub fn outputs() -> Vec<crate::OutputDesc> {
     let live = live_monitors().lock().unwrap_or_else(|e| e.into_inner());
@@ -1212,7 +1247,7 @@ where
 {
     let _com = ComApartment::init();
     let _report = crate::report::enter(&controls.report);
-    let (item, display_name) = capture_item(settings.display_id)?;
+    let (mut item, display_name) = capture_item(settings.display_id)?;
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
     let (adapter, adapter_desc, nvidia) = pick_adapter(&factory)?;
@@ -1222,14 +1257,14 @@ where
     let size = item.Size().map_err(|e| format!("capture item size: {e}"))?;
     let (mut width, mut height) = (size.Width as u32, size.Height as u32);
     let mut geometry = geometry::fit(&settings, Size::from_winrt(size));
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+    let mut pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &winrt,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
         3,
         size,
     )
     .map_err(|e| format!("CreateFreeThreaded: {e}"))?;
-    let session = pool
+    let mut session = pool
         .CreateCaptureSession(&item)
         .map_err(|e| format!("CreateCaptureSession: {e}"))?;
     if let Err(error) = session.SetIsCursorCaptureEnabled(false) {
@@ -1292,21 +1327,29 @@ where
     let mut period = Duration::from_secs_f64(1.0 / settings.target_fps.max(1.0));
     let mut pace = crate::pace::FramePace::windowed();
     let mut live = settings.clone();
+    // WGC delivers nothing while the desktop is still, so a keyframe requested by a
+    // joining page or relay re-encodes the last delivered frame. Keeping the frame open
+    // until the next arrives preserves its texture without copying it on every frame.
+    let mut last_frame: Option<Direct3D11CaptureFrame> = None;
     loop {
         apply_live_controls(&controls, &session, &mut encoder, &mut live, &mut period)?;
         if controls.stop.load(Ordering::Relaxed) {
             break;
         }
-        let frame = match pool.TryGetNextFrame() {
+        let next = match pool.TryGetNextFrame() {
             Ok(frame) => {
                 logged_pool_error = false;
-                frame
+                Some(frame)
             }
             // A null frame is how the projection reports the empty pool: nothing changed
             // on screen.
             Err(e) if e.code() == windows::core::HRESULT(0) => {
-                thread::sleep(IDLE_POLL);
-                continue;
+                if last_frame.is_some() && controls.force_idr.load(Ordering::Acquire) {
+                    None
+                } else {
+                    thread::sleep(IDLE_POLL);
+                    continue;
+                }
             }
             Err(e) => {
                 if !logged_pool_error {
@@ -1317,81 +1360,113 @@ where
                 continue;
             }
         };
-        let capture_ns = crate::clock::now_ns();
-        let content = frame
-            .ContentSize()
-            .map_err(|e| format!("ContentSize: {e}"))?;
-        if content.Width != width as i32 || content.Height != height as i32 {
-            eprintln!(
-                "[Windows] desktop mode changed to {}x{}; recreating capture at the new native size",
-                content.Width, content.Height
-            );
-            // Recreate every source-bound object before the pool replaces its textures.
-            // Dropping the encoder first unregisters those old textures while the old device
-            // is alive. The frame id and next-frame IDR keep this a fresh, continuous stream.
-            drop(frame);
-            drop(encoder);
-            session.Close().map_err(|e| format!("StopCapture: {e}"))?;
-            pool.Recreate(
-                &winrt,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                3,
-                content,
-            )
-            .map_err(|e| format!("Recreate the native frame pool: {e}"))?;
-            if let Err(error) = session.SetIsCursorCaptureEnabled(false) {
-                eprintln!("[Windows] cursor capture into frames could not be disabled: {error}");
+        let capture_ns;
+        let stripes;
+        if let Some(frame) = next {
+            capture_ns = crate::clock::now_ns();
+            let content = frame
+                .ContentSize()
+                .map_err(|e| format!("ContentSize: {e}"))?;
+            if content.Width != width as i32 || content.Height != height as i32 {
+                eprintln!(
+                    "[Windows] desktop mode changed to {}x{}; recreating capture at the new native size",
+                    content.Width, content.Height
+                );
+                // Recreate every source-bound object before the pool replaces its textures.
+                // Dropping the encoder first unregisters those old textures while the old device
+                // is alive. The frame id and next-frame IDR keep this a fresh, continuous stream.
+                last_frame = None;
+                drop(frame);
+                drop(encoder);
+                session.Close().map_err(|e| format!("StopCapture: {e}"))?;
+                drop(session);
+                drop(pool);
+                item = capture_item(settings.display_id)?.0;
+                let fresh_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &winrt,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    3,
+                    content,
+                )
+                .map_err(|e| format!("CreateFreeThreaded after a native mode change: {e}"))?;
+                let fresh_session = fresh_pool
+                    .CreateCaptureSession(&item)
+                    .map_err(|e| format!("CreateCaptureSession after a native mode change: {e}"))?;
+                if let Err(error) = fresh_session.SetIsCursorCaptureEnabled(false) {
+                    eprintln!(
+                        "[Windows] cursor capture into frames could not be disabled: {error}"
+                    );
+                }
+                fresh_session
+                    .StartCapture()
+                    .map_err(|e| format!("StartCapture after a native mode change: {e}"))?;
+                pool = fresh_pool;
+                session = fresh_session;
+                width = content.Width as u32;
+                height = content.Height as u32;
+                geometry = geometry::fit(&settings, Size::from_winrt(content));
+                let mut fresh_encoder =
+                    open_encoder(&device, width, height, &live, nvidia && hardware_device)?;
+                if let CaptureEncoder::Software(software) = &mut fresh_encoder {
+                    software.renumber_from(frame_id as u16);
+                }
+                encoder = fresh_encoder;
+                software_encoder = matches!(encoder, CaptureEncoder::Software(_));
+                record_encoder_path(&live, software_encoder, &adapter_desc);
+                controls.record_geometry(&geometry);
+                first = true;
+                frames_coded = 0;
+                report_window = std::time::Instant::now();
+                println!(
+                    "[Windows] Capture restarted at {}x{} -> {}x{} on {}",
+                    width, height, geometry.output.width, geometry.output.height, adapter_desc
+                );
+                continue;
             }
-            session
-                .StartCapture()
-                .map_err(|e| format!("StartCapture after a native mode change: {e}"))?;
-            width = content.Width as u32;
-            height = content.Height as u32;
-            geometry = geometry::fit(&settings, Size::from_winrt(content));
-            let mut fresh_encoder =
-                open_encoder(&device, width, height, &live, nvidia && hardware_device)?;
-            if let CaptureEncoder::Software(software) = &mut fresh_encoder {
-                software.renumber_from(frame_id as u16);
+            // A cap is a frame-admission budget, not an encoder average: WGC keeps the newest
+            // surface, so an early one is released rather than backing up old content behind it.
+            if !pace.due(
+                crate::pace::TickTrigger::HostFrame,
+                period,
+                std::time::Instant::now(),
+            ) {
+                last_frame = Some(frame);
+                thread::sleep(IDLE_POLL);
+                continue;
             }
-            encoder = fresh_encoder;
-            software_encoder = matches!(encoder, CaptureEncoder::Software(_));
-            record_encoder_path(&live, software_encoder, &adapter_desc);
-            controls.record_geometry(&geometry);
-            first = true;
-            frames_coded = 0;
-            report_window = std::time::Instant::now();
-            println!(
-                "[Windows] Capture restarted at {}x{} -> {}x{} on {}",
-                width, height, geometry.output.width, geometry.output.height, adapter_desc
-            );
-            continue;
+            let texture = frame_texture(&frame)?;
+            let force_idr = first || controls.force_idr.swap(false, Ordering::AcqRel);
+            let mut context = EncodeContext {
+                device: &device,
+                settings: &settings,
+                frame_id: &mut frame_id,
+            };
+            stripes = encoder.encode(
+                &mut context,
+                Size { width, height },
+                &texture,
+                force_idr,
+                capture_ns,
+            )?;
+            last_frame = Some(frame);
+        } else {
+            let frame = last_frame.as_ref().expect("checked before idling");
+            let texture = frame_texture(frame)?;
+            controls.force_idr.swap(false, Ordering::AcqRel);
+            capture_ns = crate::clock::now_ns();
+            let mut context = EncodeContext {
+                device: &device,
+                settings: &settings,
+                frame_id: &mut frame_id,
+            };
+            stripes = encoder.encode(
+                &mut context,
+                Size { width, height },
+                &texture,
+                true,
+                capture_ns,
+            )?;
         }
-        // A cap is a frame-admission budget, not an encoder average: WGC keeps the newest
-        // surface, so an early one is released rather than backing up old content behind it.
-        if !pace.due(
-            crate::pace::TickTrigger::HostFrame,
-            period,
-            std::time::Instant::now(),
-        ) {
-            drop(frame);
-            thread::sleep(IDLE_POLL);
-            continue;
-        }
-        let texture = frame_texture(&frame)?;
-        let force_idr = first || controls.force_idr.swap(false, Ordering::AcqRel);
-        let mut context = EncodeContext {
-            device: &device,
-            settings: &settings,
-            frame_id: &mut frame_id,
-        };
-        let stripes = encoder.encode(
-            &mut context,
-            Size { width, height },
-            &texture,
-            force_idr,
-            capture_ns,
-        )?;
-        drop(frame);
         let readback = matches!(encoder, CaptureEncoder::Software(_));
         if readback != software_encoder {
             software_encoder = readback;
@@ -1426,7 +1501,9 @@ where
     }
     // The capture ends as the session and pool drop at the end of this scope, before the
     // D3D11 device does; the encoder was declared after them, so its teardown runs while the
-    // device and every registered texture are still alive.
+    // device and every registered texture are still alive. The retained last frame drops
+    // before the session and pool it came from.
+    drop(last_frame);
     Ok(())
 }
 

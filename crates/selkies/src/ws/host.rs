@@ -199,6 +199,18 @@ pub trait Display: Send + Sync {
     /// X11: retire every display when no client is left (`retire_displays`).
     async fn retire_displays(&self);
 
+    /// Windows: make the installed Virtual Display Driver output the primary display while a
+    /// client session exists.
+    async fn ensure_virtual_primary(&self);
+
+    /// Windows: restore the layout saved before the primary promotion once no client is left.
+    async fn restore_virtual_primary(&self);
+
+    /// The number of host display outputs the session can address, where the backend knows it.
+    async fn host_display_count(&self) -> Option<usize> {
+        None
+    }
+
     /// X11: the root window's size as the server realizes it now, `None` where unread.
     async fn current_root_size(&self) -> Option<(i32, i32)>;
 

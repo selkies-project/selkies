@@ -110,6 +110,7 @@ xkbcommon = { version = "0.9", default-features = false }
 # file-manager confinement.
 [target.'cfg(target_os = "windows")'.dependencies]
 pcmflux.workspace = true
+selkies-display-agent = { path = "../selkies-display-agent" }
 windows = { version = '0.62', features = [
     'Wdk_Foundation',
     'Wdk_Storage_FileSystem',

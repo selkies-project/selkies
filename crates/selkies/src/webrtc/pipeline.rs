@@ -52,6 +52,8 @@ const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineConfig {
     pub display_id: String,
+    /// Whether this display duplicates the primary instead of extending the desktop.
+    pub duplicate: bool,
     pub encoder: String,
     pub framerate: f64,
     pub video_bitrate: f64,
@@ -303,6 +305,7 @@ impl PixelPipeline {
         let params = CaptureParams {
             display_id: c.display_id.clone(),
             is_wayland: s.wayland().on,
+            duplicate: c.duplicate && c.display_id != "primary",
             scale: c.scale,
             framerate: c.framerate,
             display_fps: c.framerate,

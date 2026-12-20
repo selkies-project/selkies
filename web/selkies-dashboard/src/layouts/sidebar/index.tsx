@@ -27,14 +27,16 @@
  * @module
  */
 import * as React from "react";
-import { ArrowUpRight, ChevronDown, ChevronUp, Menu as MenuIcon } from "lucide-react";
+import { ArrowUpRight, ChevronDown, ChevronUp, ExternalLink, LayoutGrid, Menu as MenuIcon, Monitor, Settings2 } from "lucide-react";
 import { SelkiesLogo } from "@/components/logo";
 import { Menu, MenuCheckboxItem, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
+import { Clip } from "@/panels/controls";
 import { LayoutToggle, ThemePill, TranslucencyToggle } from "@/panels/appearance";
 import { fractionOf, place, useViewport } from "@/panels/anchor";
 import { PANELS, shownCards, usePanelContext, type PanelSpec } from "@/panels/catalog";
 import { CardList } from "@/panels/catalog-bodies";
 import { SwitchRow } from "@/panels/controls";
+import { useDisplayChoices } from "@/panels/tools";
 import { SoftKeys } from "@/panels/soft-keys";
 import { CiteLink } from "@/panels/shortcuts";
 import { StatsSection } from "@/panels/stats";
@@ -179,6 +181,7 @@ export default function SidebarLayout() {
   };
 
   const actions = useActions();
+  const displayChoices = useDisplayChoices();
   // The touch gamepad's switch is in the gamepads section.
   const present = (list: (Action | null)[]) => list.filter((action): action is Action => action !== null);
   const modes = present([actions.fullscreen, actions.gamingMode]);
@@ -213,6 +216,63 @@ export default function SidebarLayout() {
             ))}
           </div>
         )}
+
+        {(displayChoices.length > 0 || (d.renderable.secondScreen && d.renderable.secondScreenDuplicate)) && (() => {
+          const current = displayChoices.find((choice) => choice.id === d.displayId) ?? displayChoices[0];
+          const label = d.gridView ? t('sections.screen.displayGridButton') : current?.label;
+          const manager = d.renderable.secondScreen && d.renderable.secondScreenDuplicate;
+          return (
+            <div className="sidebar-action-buttons display-switcher">
+              {displayChoices.length > 0 && (
+                <Menu>
+                  <MenuTrigger className="action-button display-switch-trigger" aria-label={t('sections.screen.displaySwitcherTitle')} title={t('sections.screen.displaySwitcherTitle')}>
+                    <span className="display-switch-content">
+                      {d.gridView ? <LayoutGrid className="size-4" /> : <Monitor className="size-4" />}
+                      <span>{label}</span>
+                    </span>
+                    <ChevronDown className="size-4 opacity-70" aria-hidden />
+                  </MenuTrigger>
+                  <MenuPopup align="start" className="sidebar-skin sidebar-menu-popup display-switcher-menu">
+                    {displayChoices.map((choice) => {
+                      const active = !d.gridView && choice.id === d.displayId;
+                      const openLabel = t('sections.screen.displayOpenWindowTitle', { n: choice.number });
+                      return (
+                        <div key={choice.id} className="display-switcher-row">
+                          <MenuItem className={active ? "display-switcher-item is-active" : "display-switcher-item"}
+                            title={choice.label} onClick={() => d.switchDisplay(choice.id)}>
+                            <Monitor className="size-4" />
+                            <Clip>{choice.label}</Clip>
+                          </MenuItem>
+                          <MenuItem className="display-switcher-item display-switcher-open-window size-(--menu-item-h) min-w-(--menu-item-h) justify-center p-0"
+                            aria-label={openLabel} title={openLabel} onClick={() => d.openDisplayWindow(choice.id)}>
+                            <ExternalLink className="size-4" />
+                          </MenuItem>
+                        </div>
+                      );
+                    })}
+                    <MenuSeparator />
+                    <MenuItem className="display-switcher-item display-switcher-grid" title={t('sections.screen.displayGridMenu')} onClick={d.toggleGridView}>
+                      <LayoutGrid className="size-4" />
+                      <Clip>{t('sections.screen.displayGridMenu')}</Clip>
+                    </MenuItem>
+                    {manager && (
+                      <MenuItem className="display-switcher-item display-switcher-manager" title={t('sections.screen.displayManagerMenu')} onClick={() => d.openDialog("displays")}>
+                        <Settings2 className="size-4" />
+                        <Clip>{t('sections.screen.displayManagerMenu')}</Clip>
+                      </MenuItem>
+                    )}
+                  </MenuPopup>
+                </Menu>
+              )}
+              {manager && (
+                <button type="button" className="action-button display-manager-trigger" aria-label={t('sections.screen.displayManagerButton')}
+                  title={t('sections.screen.displayManagerButton')} onClick={() => d.openDialog("displays")}>
+                  <Settings2 className="size-4" />
+                </button>
+              )}
+            </div>
+          );
+        })()}
 
         <div className="sidebar-mobile-key-actions">
           <SoftKeys showTrackpad={false} showKeyboardButton={false} palette="below" />

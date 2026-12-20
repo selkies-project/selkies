@@ -98,12 +98,12 @@ import { detectKeyboardLayout } from './lib/keyboard-layout.ts';
 import { currentColorScheme, onColorSchemeChange } from './lib/color-scheme.ts';
 import { installAuthGuard } from './lib/auth-guard.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
-import { urlFragmentKeyword } from './lib/page-url.ts';
+import { queryDisplayId, queryViewOnly, readUrlFragment, urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
 import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
 import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart, selectedDisplayId, rememberSelectedDisplay, isDisplayId } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
@@ -670,7 +670,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	});
 
 	const hash = urlFragmentKeyword();
-	if (hash === '#shared') {
+	const hashSharedDisplay = /^#display[2-9]\d*-shared$/.test(hash);
+	const viewOnlyQuery = queryViewOnly();
+	if (hash === '#shared' || hashSharedDisplay || viewOnlyQuery) {
         clientRole = CLIENT_VIEWER;
         clientSlot = -1;
         detectedSharedModeType = 'shared';
@@ -714,7 +716,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * two displays' picks never share a key; must match the dashboards'
 	 * `getPrefixedKey` and the WebSocket core.
 	 */
-	const storageDisplayId = urlFragmentKeyword().startsWith('#display2') ? 'display2' : 'primary';
+	const hashDisplay = /^#display([2-9]\d*)/.exec(hash);
+	const queryDisplay = queryDisplayId();
+	const storedDisplay = hash === '' ? selectedDisplayId() : null;
+	const storageDisplayId = queryDisplay ?? (hashDisplay ? `display${hashDisplay[1]}`
+		: storedDisplay && isDisplayId(storedDisplay) ? storedDisplay : 'primary');
 	/** Display rectangles (+ per-page scale) from the last display-config update. */
 	let latestDisplayLayouts: DisplayLayouts | null = null;
 	/** Whether the server runs on Wayland, as the last display-config update named it. */
@@ -774,7 +780,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	const storageKeyFor = (key: string): string => {
 		const prefixedKey = `${storageAppName}_${key}`;
-		return screenScopedKey(key, (storageDisplayId === 'display2' && PER_DISPLAY_SETTINGS.includes(key))
+		return screenScopedKey(key, (storageDisplayId !== 'primary' && PER_DISPLAY_SETTINGS.includes(key))
 			? `${prefixedKey}_${storageDisplayId}` : prefixedKey);
 	};
 	// A tab that holds nothing gets its picks back (lib/held-settings.ts).
@@ -852,7 +858,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function applyEffectiveCursorSetting(): void {
 		const userPreference = useBrowserCursors;
-		const isDisplay2 = urlFragmentKeyword().startsWith('#display2');
+		const isDisplay2 = storageDisplayId !== 'primary';
 		const isMultiMonitorActive = (isDisplay2 || isSecondaryDisplayConnected);
 		const finalSetting = isMultiMonitorActive ? true : userPreference;
 		if (input && typeof input.setUseBrowserCursors === 'function') {
@@ -1499,10 +1505,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			if (Object.hasOwnProperty.call(localStorage, key) && key.startsWith(settingsPrefix)) {
 				const unprefixedKey = key.substring(settingsPrefix.length);
 				let baseKey = unprefixedKey;
-				if (unprefixedKey.endsWith('_display2')) {
-					if (storageDisplayId !== 'display2') continue;
-					baseKey = unprefixedKey.slice(0, -'_display2'.length);
-				} else if (storageDisplayId === 'display2' && PER_DISPLAY_SETTINGS.includes(unprefixedKey)) {
+				const displaySuffix = /^(.*)_(display[2-9]\d*)$/.exec(unprefixedKey);
+				if (displaySuffix) {
+					if (storageDisplayId !== displaySuffix[2]) continue;
+					baseKey = displaySuffix[1];
+				} else if (storageDisplayId !== 'primary' && PER_DISPLAY_SETTINGS.includes(unprefixedKey)) {
 					continue;
 				}
 				if (knownSettings.includes(baseKey)) {
@@ -1920,7 +1927,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (window.manualResolution) {
 			return;
 		}
-		if (window.enable_resize === false && storageDisplayId !== 'display2') {
+		if (window.enable_resize === false && storageDisplayId === 'primary') {
 			return;
 		}
 		windowResolution = input!.getWindowResolution();
@@ -1990,14 +1997,14 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (window.manualResolution && manualWidth && manualHeight) {
 			console.log(`Applying manual resolution: ${manualWidth}x${manualHeight}`);
 			applyManualStyle(manualWidth, manualHeight, scaleLocal);
-			if (urlFragmentKeyword().startsWith('#display2')) {
+			if (storageDisplayId !== 'primary') {
 				sendResolutionToServer(manualWidth, manualHeight);
 			}
 		} else {
 			console.log("Applying window resolution");
 			const currentWindowRes = input!.getWindowResolution();
 			resetToWindowResolution(currentWindowRes[0], currentWindowRes[1]);
-			if (window.enable_resize !== false || storageDisplayId === 'display2') {
+			if (window.enable_resize !== false || storageDisplayId !== 'primary') {
 				sendResolutionToServer(currentWindowRes[0], currentWindowRes[1]);
 			}
 			enableAutoResize();
@@ -2131,6 +2138,23 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		let message = event.data;
 		if (inputToggles.pick(message.type, message.value)) return;
 		switch(message.type) {
+			case "switchDisplay": {
+				if (isSharedMode || clientRole === 'viewer') { break; }
+				const target = message.displayId;
+				if (typeof target !== 'string' || !isDisplayId(target) || target === storageDisplayId) { break; }
+				if (target !== 'primary' && lastServerSettings?.second_screen?.value === false) { break; }
+				rememberSelectedDisplay(target);
+				if (/^#display\d+/.test(urlFragmentKeyword())) {
+					const { token } = readUrlFragment();
+					try {
+						const url = new URL(window.location.href);
+						url.hash = token ? `token=${encodeURIComponent(token)}` : '';
+						window.history.replaceState(null, '', url.href);
+					} catch (e) { /* history unavailable */ }
+				}
+				window.location.reload();
+				break;
+			}
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
 				break;
@@ -2169,7 +2193,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				break;
 			case "setManualResolution": {
 				if (isSharedMode) { break; }
-				if (window.enable_resize === false && storageDisplayId !== 'display2') {
+				if (window.enable_resize === false && storageDisplayId === 'primary') {
 					console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
 					break;
 				}
@@ -2218,7 +2242,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 							sendResolutionToServer(manualWidth, manualHeight);
 							applyManualStyle(manualWidth, manualHeight, scaleLocal);
 						} else if (!isSharedMode && input &&
-							(window.enable_resize !== false || storageDisplayId === 'display2')) {
+							(window.enable_resize !== false || storageDisplayId !== 'primary')) {
 							// A pinned primary keeps its resolution; secondaries stay allowed.
 							const currentWindowRes = input.getWindowResolution();
 							const autoWidth = alignResolution(currentWindowRes[0]);
@@ -2615,7 +2639,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			if (window.manualResolution && manualWidth != null && manualHeight != null) {
 				sendResolutionToServer(manualWidth, manualHeight);
 			} else if (!isSharedMode && input &&
-				(window.enable_resize !== false || storageDisplayId === 'display2')) {
+				(window.enable_resize !== false || storageDisplayId !== 'primary')) {
 				const currentWindowRes = input.getWindowResolution();
 				sendResolutionToServer(currentWindowRes[0], currentWindowRes[1]);
 			}
@@ -3291,10 +3315,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			// Applies to every page, viewers included.
 			document.addEventListener('visibilitychange', handleVisibilityChange);
 
-			const displayId = hash.startsWith('#display2') ? 'display2' : 'primary';
+			const displayId = storageDisplayId;
 			let displayPosition = 'right';
-			if (displayId === 'display2') {
-				const posMatch = hash.match(/^#display2-(right|left|up|down)/);
+			if (displayId !== 'primary') {
+				const posMatch = hash.match(/^#display\d+-(right|left|up|down|duplicate)/);
 				if (posMatch) displayPosition = posMatch[1];
 			}
 			latestDisplayLayouts = null;
@@ -3318,7 +3342,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			// And the size its first resize will ask for, which a primary's capture starts at
 			// (`loadLastSessionSettings`); none where that resize is not sent.
 			signaling.pageSize = (): [number, number] | null => {
-				if (isSharedMode || window.manualResolution || storageDisplayId === 'display2' || !input) return null;
+				if (isSharedMode || window.manualResolution || storageDisplayId !== 'primary' || !input) return null;
 				const windowRes = input.getWindowResolution();
 				const [width, height] = streamResolution(windowRes[0], windowRes[1]);
 				return [width, height];
@@ -3730,10 +3754,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc.onccrate = (kbps: number): void => rememberCcStart(storageDisplayId, kbps);
 			webrtc.onprintdocument = (doc: PrintDocument): void => {
 				// A second display page is the same browser as the primary one.
-				if (printJobs && !urlFragmentKeyword().startsWith('#display2')) void printJobs.announce(doc.name, doc.size_bytes);
+				if (printJobs && storageDisplayId === 'primary') void printJobs.announce(doc.name, doc.size_bytes);
 			};
 			webrtc.onfiledialog = (message: Record<string, unknown>): void => {
-				if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(message);
+				if (storageDisplayId === 'primary') fileDialogs.receive(message);
 			};
 			webrtc.onsystemaction = (action: string): void => {
 				if (action.startsWith('rumble,')) {

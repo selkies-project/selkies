@@ -128,25 +128,31 @@ starting point, not a built or signed driver.
 
 The supported virtual-display driver is the open-source
 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (MIT,
-Microsoft-signed packages): install it separately — Selkies never installs or bundles a
-display driver — and configure its modes in its `vdd_settings.xml`, restarting the driver
-from its control app after changing the list. Selkies identifies its outputs by the adapter
+Microsoft-signed packages): install it separately - Selkies never installs or bundles a
+display driver - and configure its modes in its `vdd_settings.xml`, restarting the driver
+from its control app after changing the list. Set its monitor count (`<monitors><count>2</count>`)
+to expose a second monitor for the dashboard's **Add Screen +** button; the second page
+captures the second Windows monitor and places a dynamic VDD output at the requested side.
+Selkies identifies its outputs by the adapter
 hardware id `Root\MttVDD`; a browser resize on such an output applies an advertised mode
 transiently (Win32 verifies the realized size, and Windows restores the prior mode when the
-session exits), snapping to the nearest advertised mode the viewport fits. Make the virtual
-display the primary output in Windows display settings for the primary-resize path to drive
-it. Physical outputs are never browser-resized, and displays from other drivers are captured
-but not mode-set.
+session exits), snapping to the nearest advertised mode the viewport fits. When a client
+connects, the server makes the virtual display the primary output automatically (and restores
+the prior layout when the last client leaves), so the primary-resize path drives it without
+naming it primary by hand. Physical outputs are never browser-resized or repositioned, and
+displays from other drivers are captured but not mode-set.
 
-The display agent ([`crates/selkies-display-agent`](../crates/selkies-display-agent/src/lib.rs)) is the optional
-helper that makes the virtual display the session desktop, so the primary-resize path drives it without naming
-it primary by hand: `selkies-display-agent use-virtual` snapshots the layout once and promotes the
+The display agent ([`crates/selkies-display-agent`](../crates/selkies-display-agent/src/lib.rs)) makes the
+virtual display the session desktop and switches Windows between extend and duplicate
+topologies: `selkies-display-agent use-virtual` snapshots the layout once and promotes the
 `Root\MttVDD` output to primary (one CCD `SetDisplayConfig` apply shifting the other sources), `restore` puts
 the saved primary and positions back and reapplies each dynamic output's saved mode, and `serve` answers the
 same commands on `\\.\pipe\selkies-display-agent` (`send <cmd>` talks to it). The snapshot is one text file
-(`--state`, default under `%ProgramData%\Selkies`). Selkies does not call the agent yet; run it yourself,
-elevated where your policy requires it for display changes. On the development laptop the
-promote/restore/pipe cycle is validated against the installed driver below, physical layout restored exactly.
+(`--state`, default under `%ProgramData%\Selkies`). The server calls the agent automatically when a client
+connects and restores the saved layout when the last client leaves; where the server process itself lacks
+display-change rights, run `selkies-display-agent serve` elevated in the interactive session and the server
+falls back to its pipe. On the development laptop the promote/restore/pipe cycle is validated against the
+installed driver below, physical layout restored exactly.
 
 On the development laptop, driver 26.12.3.103 from the signed
 `VirtualDisplayDriver-x64.Driver.Only.zip` is installed: its output enumerates as

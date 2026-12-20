@@ -285,6 +285,36 @@ html[data-translucency="3"] .stream-strip { background: rgba(0, 0, 0, 0.35); }
   padding-bottom: 16px;
   border-bottom: 1px solid var(--sk-border-soft);
 }
+.sidebar-action-buttons.display-switcher .action-button {
+  flex: 1 1 0;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.sidebar-action-buttons.display-switcher .display-switch-trigger {
+  flex: 1 1 0;
+  min-width: 0;
+  justify-content: space-between;
+  padding: 0 12px;
+}
+.sidebar-action-buttons.display-switcher .display-manager-trigger {
+  flex: 0 0 40px;
+}
+.sidebar-action-buttons.display-switcher .display-manager-trigger:only-child {
+  flex: 1 1 0;
+}
+.display-switch-content { display: inline-flex; align-items: center; gap: 6px; }
+.display-switcher-item.is-active { color: var(--primary); font-weight: 600; }
+.display-switcher-row { display: flex; align-items: center; gap: 2px; }
+.display-switcher-row > .display-switcher-item:first-child { flex: 1 1 auto; min-width: 0; }
+.display-switcher-row > .display-switcher-open-window {
+  flex: 0 0 var(--menu-item-h);
+  width: var(--menu-item-h);
+  height: var(--menu-item-h);
+  min-width: var(--menu-item-h);
+  padding: 0;
+  justify-content: center;
+}
 /* A fifth of the row less its gaps, held fixed so a wrapped tile keeps the same footprint. */
 .sidebar .action-button {
   display: flex;

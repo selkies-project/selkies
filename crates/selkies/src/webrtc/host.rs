@@ -30,6 +30,11 @@ pub trait DisplayPlane: Send + Sync {
     async fn ensure_window_manager(&self, display_count: usize);
     /// X11: retire every display's output or monitor.
     async fn retire_displays(&self);
+    /// Windows: make the installed Virtual Display Driver output the primary display while a
+    /// client session exists.
+    async fn ensure_virtual_primary(&self);
+    /// Windows: restore the layout saved before the primary promotion once no client is left.
+    async fn restore_virtual_primary(&self);
     /// X11: the root's realized size.
     async fn root_size(&self) -> Option<(i32, i32)>;
     /// X11: grow the framebuffer without a mode change; whether it took.
@@ -96,6 +101,14 @@ impl DisplayPlane for ServerPlane {
 
     async fn retire_displays(&self) {
         self.0.retire_displays().await;
+    }
+
+    async fn ensure_virtual_primary(&self) {
+        self.0.ensure_virtual_primary().await;
+    }
+
+    async fn restore_virtual_primary(&self) {
+        self.0.restore_virtual_primary().await;
     }
 
     async fn root_size(&self) -> Option<(i32, i32)> {

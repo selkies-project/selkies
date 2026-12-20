@@ -35,6 +35,52 @@ selkies.exe --port 8080 --basic-auth-password-file C:\path\to\password.txt
 The flag and environment variable for every setting are in [Settings](settings.md). Without a
 password the server refuses to start unless authentication is explicitly disabled, as on Linux.
 
+## Second display
+
+The dashboard's **Add Screen +** control offers **Duplicate** and **Extend** on Windows.
+Extend opens a second page as `#display2-<side>` and streams the next monitor Windows
+enumerates (primary first, then Virtual Display Driver outputs). On a host using the
+Virtual Display Driver, configure the driver for enough monitors so Windows has the extra
+outputs; each extra VDD output takes the requested position and its nearest advertised mode,
+while physical outputs are captured as they are and never moved or mode-set. Duplicate switches
+Windows to duplicate (clone) topology and opens `#display2-duplicate`, whose page captures the
+mirrored primary desktop. Close the page to return to one display. The dashboard chrome also
+shows one display-selector button on Windows whose dropdown lists every display output detected
+on the host (for example Display 1, Display 2, Display 3), switching the current window's stream
+to that display in place without opening another window or adding a display fragment to the
+URL; switching keeps the session's layout and leaves monitors already at their rectangles
+untouched, so the desktop does not resize or reflow. The dropdown's footer entry,
+**All displays in grid**, tiles every detected display live in a grid over the same window, and
+pressing a tile opens that display alone; the grid wraps into rows (three displays show two cells in the first
+row and the third below), and on a host with three or more outputs every output can
+stream at once, including two or more secondary displays in the grid. **Manage
+displays** opens a dialog listing the detected outputs with in-place switch,
+open-in-new-window (clean URL), view-only share links (`?view=1`, with `display=N`
+for a secondary), and access links (`?access=1`, with `display=N` for a secondary,
+opening the controller dashboard on that display under the recipient's own credentials);
+a share link carries the page's session token when it has one; each display in the selector dropdown
+also carries a square icon-only open-in-new-window button beside it. Display rows in the
+manager are a table showing the Win32 device name, resolution, and position; outputs whose
+adapter is `Root\MttVDD` are marked **Virtual (VDD)**, Windows' fallback `Root\BasicDisplay`
+adapter is marked **Basic display** (as on a KubeVirt VM with no GPU driver), and any other
+adapter is **Other output**, all captured as they are. When the list exceeds four displays it
+paginates in four-row pages with numbered buttons only. A Virtual Display Driver settings save
+reloads the driver and Windows can return its primary to the Basic Display, so the server
+re-checks and promotes a Virtual Display Driver output again on the resulting reconfiguration.
+The dialog also shows the installed Virtual Display
+Driver's status, with its virtual monitor add/remove stepper beside the **Displays** heading
+above the displays table and its advertised resolutions in a compact two-column list with
+add/apply controls. Changing
+the count or resolutions backs up and rewrites `C:\VirtualDisplayDriver\vdd_settings.xml`
+and reloads the driver by restarting its device (falling back to `SETDISPLAYCOUNT`); the
+server then refreshes its display count and layout.
+
+When a client connects on a host with an installed Virtual Display Driver, the server makes
+the driver's output the primary display automatically (the display agent snapshots the prior
+layout first) and restores that layout when the last client leaves, so a headless or
+physically attached host streams the virtual display without changing Windows display
+settings by hand.
+
 ## Dynamic display resize
 
 Dynamic resize is on by default (`--enable-resize`, default `true`, `SELKIES_ENABLE_RESIZE`).

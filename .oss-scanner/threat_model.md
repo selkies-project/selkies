@@ -31,16 +31,22 @@
   every request it passes to a principal: anonymous where no credential was checked, a viewer, or a controller
   holding a grant nothing else makes; the access every route declares where it is registered in `access.rs`, which
   the gate reads a path's credentials from and every route checks the principal against again behind it; the token
-  endpoint and table in `tokens.rs`, the operator routes in `routes.rs` — including `GET /api/diagnostics`, which is
+  endpoint and table in `tokens.rs`, the operator routes in `routes.rs` - including `GET /api/diagnostics`, which is
   controller-only (`Access::Controller`), redacts all tokens, passwords, TURN credentials, and TURN/STUN addresses,
-  and gates the bounded server-log tail to the operator/master token when secure mode is active — the web client in `static_files.rs`: a
+  and gates the bounded server-log tail to the operator/master token when secure mode is active, and the
+  display-manager routes `GET /api/displays` and `POST /api/displays/vdd`, also controller-only: they read detected
+  Windows outputs and the Virtual Display Driver state, and accept only a bounded virtual monitor count and a
+  validated resolution list, backing up and rewriting the fixed local `C:\VirtualDisplayDriver\vdd_settings.xml`
+  and reloading the driver with fixed `pnputil` device commands, or the fixed `\\.\pipe\MTTVirtualDisplayPipe`
+  control pipe where device restart is refused; no request supplies a path or command - the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings, the one file `ui_icon` names served under the client's three fixed
   icon names alone, and the one file `ui_unfocused_image` names under `unfocused.svg` alone),
   `files` (upload, download, recording, screenshot, print, apps routes, and `GET /api/wait`: a viewer reads only
   whether the screen changed, a sequence number, and elapsed time, never pixels beyond what its stream and screenshot
   already show; the wait's idle and upper bounds are capped at 60 seconds), `ws` (data plane, binary opcodes in
-  `protocol.rs`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
+  `protocol.rs`; a viewer may name a shared display through the handshake's `display` query, which only selects
+  frames to watch and never grants input or a display seat), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),
   `input` (`Dispatcher::on_message`, the input authority in `authority.rs`: one table of every verb and the least
   role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused;

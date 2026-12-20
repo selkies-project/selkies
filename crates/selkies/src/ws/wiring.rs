@@ -335,6 +335,28 @@ impl Display for ServerDisplay {
         crate::display::resize::retire_displays().await;
     }
 
+    async fn ensure_virtual_primary(&self) {
+        crate::display::ensure_virtual_primary().await;
+    }
+
+    async fn restore_virtual_primary(&self) {
+        crate::display::restore_virtual_primary().await;
+    }
+
+    async fn host_display_count(&self) -> Option<usize> {
+        #[cfg(target_os = "windows")]
+        {
+            tokio::task::spawn_blocking(|| crate::display::win32_display::outputs().len())
+                .await
+                .ok()
+                .filter(|count| *count > 0)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
     async fn current_root_size(&self) -> Option<(i32, i32)> {
         let info = crate::display::resize::get_new_res("1x1").await;
         let (w, h) = info.current.split_once('x')?;
