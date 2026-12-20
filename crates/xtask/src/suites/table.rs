@@ -213,7 +213,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/text_caret.spec.ts",
         tier: "e2e",
         timeout: 300,
-        selectors: &["ws", "wr", "wm", "x11", "x11-wr"],
+        selectors: &["ws", "wr", "wm", "x11", "x11-wr", "x11-editor"],
         name: None,
     },
     Suite {
