@@ -178,10 +178,9 @@ abstract class PortalRig {
         return proc;
     }
 
-    /** Check for the stack's binaries, then start the bus, PipeWire, and WirePlumber; why it could not, or ''. */
+    /** Check for the stack's binaries, then start the bus, PipeWire, and WirePlumber; why it could not, or ''. A rig that starts xdg-desktop-portal checks for it itself. */
     protected async startBus(binaries: readonly string[]): Promise<string> {
         for (const binary of ['dbus-daemon', 'pipewire', 'wireplumber', ...binaries]) if (!onPath(binary)) return `${binary} not installed`;
-        if (!this.portal || !existsSync(this.portal)) return 'xdg-desktop-portal not installed';
         const printed = spawnSync('dbus-daemon', ['--session', '--print-address=1', '--print-pid=1', '--fork', '--address', `unix:path=${this.root}/bus`], { env: this.env, encoding: 'utf8' }).stdout ?? '';
         const words = printed.split(/\s+/).filter(Boolean);
         this.bus = words.find((w) => w.includes('=')) ?? '';
@@ -305,6 +304,7 @@ class KdeRig extends PortalRig {
 
     async start(): Promise<string> {
         if (!this.portalKde || !existsSync(this.portalKde)) return 'xdg-desktop-portal-kde not installed';
+        if (!this.portal || !existsSync(this.portal)) return 'xdg-desktop-portal not installed';
         let why = await this.startBus(['kwin_wayland', 'gdbus']);
         if (why) return why;
         // KWin runs from a copy: distributions give kwin_wayland CAP_SYS_NICE
@@ -413,6 +413,7 @@ class GnomeRig extends PortalRig {
 
     async start(): Promise<string> {
         if (!this.mutter) return 'mutter not installed';
+        if (this.monitor && (!this.portal || !existsSync(this.portal))) return 'xdg-desktop-portal not installed';
         const printed = spawnSync(this.mutter, ['--version'], { encoding: 'utf8' }).stdout ?? '';
         const found = /(\d+)\.(\d+)/.exec(printed);
         this.version = found ? [Number(found[1]), Number(found[2])] : [0, 0];

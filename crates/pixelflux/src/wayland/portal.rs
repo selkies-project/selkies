@@ -108,8 +108,9 @@ const MUTTER_METHODS: &[(&str, &[&str])] = &[
 /// the error names what is missing, or the step that refused.
 ///
 /// The session interfaces exist only on a session, so a remote-desktop session and a
-/// screen-cast session linked to it are created to be read and stopped unstarted: neither adds
-/// a device or a monitor before `Start`. Mutter refuses `CreateSession` while the shell inhibits
+/// screen-cast session linked to it are created to be read, on a connection of their own:
+/// neither adds a device or a monitor before `Start`, and Mutter, which refuses `Stop` to a
+/// session not started, removes both when that connection closes. Mutter refuses `CreateSession` while the shell inhibits
 /// remote access, as an ordinary desktop does, and that refusal is this answer.
 pub fn mutter_session_offered() -> Result<(), String> {
     zbus::block_on(async {
@@ -154,7 +155,6 @@ pub fn mutter_session_offered() -> Result<(), String> {
             )
         }
         .await;
-        let _ = session.call_noreply("Stop", &()).await;
         lacking(&sessions?, &MUTTER_METHODS[2..])
     })
 }
@@ -571,7 +571,8 @@ impl PortalSession {
     /// monitor where [`mutter_session_offered`]: a remote-desktop session where `devices`
     /// (`DEVICE_*` bits) asks for input, a screen-cast session linked to it, `RecordVirtual`,
     /// and `Start`, answered once Mutter names the stream's node. A session a later step failed
-    /// in is stopped before the error returns.
+    /// in ends with the session's own connection, which Mutter answers by removing it; one
+    /// already started is stopped first.
     pub fn open_mutter(devices: u32, cursor_mode: u32) -> Result<Self, String> {
         zbus::block_on(Self::connect_mutter(devices, cursor_mode))
     }
@@ -622,12 +623,8 @@ impl PortalSession {
                 Ok(this)
             }
             Err(e) => {
-                match (&this.direct, &this.remote) {
-                    (Some(_), _) => this.close().await,
-                    (None, Some(rd)) => {
-                        let _ = rd.call_noreply("Stop", &()).await;
-                    }
-                    (None, None) => {}
+                if this.direct.is_some() {
+                    this.close().await;
                 }
                 Err(e)
             }
