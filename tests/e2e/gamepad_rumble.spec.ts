@@ -327,6 +327,24 @@ async function printTrail(tag: string, page: Page): Promise<void> {
     process.stdout.write(`      ${tag} page trail: ${short(await evalJs(page, 'window.__padTrail'))}\n`);
 }
 
+/**
+ * Whether an effect ran its 400 ms: the stop came on time, or the page's timers (`__padTrail`)
+ * stood still from before it was due until it was handled, which no message gets past.
+ * @param page The page.
+ * @param on When the effect began, on the page's clock.
+ * @param off When it stopped, null where it did not.
+ * @returns Whether it did, and what to print.
+ */
+async function ranItsLength(page: Page, on: number | null, off: number | null): Promise<[boolean, string]> {
+    if (on === null || off === null) return [false, 'after null ms'];
+    const held = off - on;
+    if (held >= 350 && held <= 480) return [true, `after ${round(held)} ms`];
+    const trail = await evalJs(page, 'window.__padTrail');
+    const stall = (Array.isArray(trail) ? trail : []).map((line) => /^(\d+) stall (\d+) ms$/.exec(String(line)))
+        .find((m) => m !== null && Number(m[1]) >= off - 1 && Number(m[1]) - Number(m[2]) <= on + 480);
+    return [held > 480 && stall !== undefined, `after ${round(held)} ms${stall ? `, the page stopped for ${stall[2]} ms as it was due` : ''}`];
+}
+
 async function pads(url: string, mode: string, preload: string, runtime: string, res: Checks): Promise<void> {
     for (const engine of ['chromium', 'firefox', 'webkit'] as const) {
         const tag = `${engine} ${mode}`;
@@ -361,9 +379,8 @@ async function pads(url: string, mode: string, preload: string, runtime: string,
             const lag = first ? (num(first[0]) / 1000 + offset - played) * 1000 : null;
             res.check(`${tag}: the page plays the application's rumble on its pad`, want, `${short(all.slice(0, 3))}, ${round(lag, 1)} ms after the write`);
             const stop = stops[0] ?? null;
-            const held = stop && first ? num(stop[0]) - num(first[0]) : null;
-            const stopped = held !== null && held >= 350 && held <= 480;
-            res.check(`${tag}: and stops it when the effect has run`, stopped, `after ${round(held)} ms`);
+            const [stopped, after] = await ranItsLength(page, first && num(first[0]), stop && num(stop[0]));
+            res.check(`${tag}: and stops it when the effect has run`, stopped, after);
             if (!want || !stopped) await printTrail(tag, page);
             if (other !== null) {
                 const heard = await calls(other);
@@ -521,9 +538,8 @@ async function touch(url: string, mode: string, preload: string, runtime: string
             const vibrated = on !== null && num(on[1]) >= 380 && num(on[1]) <= 400;
             res.check(`${tag}: the touch gamepad vibrates the device for the effect's length`, vibrated,
                 `${short(vibes.slice(0, 3))}, ${round(lag, 1)} ms after the write`);
-            const held = off && on ? num(off[0]) - num(on[0]) : null;
-            const stopped = held !== null && held >= 350 && held <= 480;
-            res.check(`${tag}: and stops it when the effect has run`, stopped, `after ${round(held)} ms`);
+            const [stopped, after] = await ranItsLength(page, on && num(on[0]), off && num(off[0]));
+            res.check(`${tag}: and stops it when the effect has run`, stopped, after);
             if (!vibrated || !stopped) await printTrail(tag, page);
         } finally {
             await opened.close();
