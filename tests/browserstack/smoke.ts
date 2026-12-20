@@ -104,8 +104,14 @@ const CENTER_SLACK = 0.05;
 // handles this long after the touch comes after the long press's right click (#565)
 const LONG_PRESS_MS = 750;
 
-// A plain script, not a promise: Safari's driver returns one unresolved
-const STATE = `const v = document.querySelector('#videoStream') || document.querySelector('video');
+// A plain script, not a promise: Safari's driver returns one unresolved. The first read starts a
+// trail of what the player did, which a press of Play Stream that did not hold is read from.
+const STATE = `if (!window.__smokePlayer) { window.__smokePlayer = [];
+  for (const t of ['play', 'playing', 'pause', 'waiting', 'loadedmetadata'])
+    document.addEventListener(t, () => window.__smokePlayer.push(Math.round(performance.now()) + ' ' + t), true);
+  document.addEventListener('click', (e) => window.__smokePlayer.push(Math.round(performance.now()) + ' click '
+    + (e.target.id || e.target.tagName) + (e.isTrusted ? '' : ' untrusted')), true); }
+const v = document.querySelector('#videoStream') || document.querySelector('video');
 return { secure: window.isSecureContext, decoder: typeof VideoDecoder,
   chunks: typeof window.videoChunksReceived === 'number' ? window.videoChunksReceived : null,
   fps: window.fps || 0, video: v ? [v.readyState, v.videoWidth, v.videoHeight] : null,
@@ -121,7 +127,7 @@ if (v && !window.__smokePlay) { window.__smokePlay = 'pending';
 return { status: (document.querySelector('#status') || {}).textContent || null,
   playButton: b ? b.className || 'shown' : 'none', muted: v ? v.muted : null,
   tracks: v && v.srcObject ? v.srcObject.getTracks().map((t) => t.kind + ':' + t.readyState).join(' ') : null,
-  play: window.__smokePlay || null };`;
+  play: window.__smokePlay || null, player: (window.__smokePlayer || []).slice(-20) };`;
 
 const VIEWPORT_HEIGHT = 'return window.visualViewport ? window.visualViewport.height : window.innerHeight;';
 
@@ -138,6 +144,10 @@ button.style.cssText = 'position:fixed;left:16px;top:16px;width:120px;height:56p
 button.addEventListener('click', () => { field.focus({ preventScroll: true }); navigator.virtualKeyboard?.show(); });
 field.addEventListener('blur', () => navigator.virtualKeyboard?.hide());
 document.body.append(field, button);`;
+
+// How often a case presses Play Stream: Safari can pause a player again after the press that
+// started it, and the button is then up for the user to press again
+const PLAY_PRESSES = 3;
 
 // Counts of the events the page gets while the case presses, so a press that reaches the page
 // but not the display reads apart from one the driver never made
@@ -263,15 +273,15 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
     const deadline = Date.now() + STREAM_MS;
     let prev: State | undefined;
     let now: State | undefined;
-    let gesture = false;
+    let presses = 0;
     for (;;) {
       await pause(2000);
       prev = now;
       now = readState(await browser.execute(STATE));
       // Where the browser's autoplay policy holds playback for a gesture, the user's is a press
       // of the button the client shows for it
-      if (now.play && !gesture) {
-        gesture = true;
+      if (now.play && presses < PLAY_PRESSES) {
+        presses++;
         await (await browser.$('#playButton')).click();
         continue;
       }
@@ -288,7 +298,7 @@ async function runCase(mode: Mode, name: string, server: stack.Server, watcher: 
         return result;
       }
     }
-    result.stream = describe(now) + (gesture ? ', after the Play Stream gesture' : '');
+    result.stream = describe(now) + (presses ? `, after ${presses === 1 ? 'the Play Stream gesture' : `${presses} Play Stream gestures`}` : '');
 
     const offset = platform.nativeTap ? await screenOffset(browser) : null;
     const overlay = await browser.$('#overlayInput');
