@@ -273,12 +273,6 @@ export default function SidebarLayout() {
                   </MenuPopup>
                 </Menu>
               )}
-              {manager && (
-                <button type="button" className="action-button display-manager-trigger" aria-label={t('sections.screen.displayManagerButton')}
-                  title={t('sections.screen.displayManagerButton')} onClick={() => d.openDialog("displays")}>
-                  <Settings2 className="size-4" />
-                </button>
-              )}
             </div>
           );
         })()}

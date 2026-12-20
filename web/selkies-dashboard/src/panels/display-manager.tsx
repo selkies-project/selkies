@@ -30,6 +30,7 @@ interface ManagerDisplay {
   id: string;
   number: number;
   name: string;
+  adapter: string;
   virtualDisplay: boolean;
   basicDisplay: boolean;
   primary: boolean;
@@ -45,6 +46,15 @@ interface ManagerResolution {
   refreshRates: number[];
 }
 
+type ManagerMode = "manual" | "edid" | "combined";
+
+interface ManagerEdid {
+  supported: boolean;
+  mode: ManagerMode;
+  profilePath: string;
+  profileAvailable: boolean;
+}
+
 interface ManagerDriver {
   supported: boolean;
   installed: boolean;
@@ -54,6 +64,7 @@ interface ManagerDriver {
   minCount: number;
   maxCount: number;
   resolutions: ManagerResolution[];
+  edid: ManagerEdid;
   message?: string;
 }
 
@@ -83,6 +94,7 @@ function parseDisplays(value: unknown): ManagerDisplay[] {
     const id = stringOr(item.id);
     const number = numberOr(item.number);
     const name = stringOr(item.name);
+    const adapter = stringOr(item.adapter);
     const width = numberOr(item.width);
     const height = numberOr(item.height);
     const x = numberOr(item.x);
@@ -90,13 +102,27 @@ function parseDisplays(value: unknown): ManagerDisplay[] {
     if (id === undefined || number === undefined || name === undefined
       || width === undefined || height === undefined || x === undefined || y === undefined) continue;
     out.push({
-      id, number, name, width, height, x, y,
+      id, number, name, adapter: adapter ?? name, width, height, x, y,
       virtualDisplay: item.virtualDisplay === true,
       basicDisplay: item.basicDisplay === true,
       primary: item.primary === true,
     });
   }
   return out;
+}
+
+function parseMode(value: unknown): ManagerMode {
+  return value === "edid" || value === "combined" ? value : "manual";
+}
+
+function parseEdid(value: unknown): ManagerEdid {
+  const raw = isRecord(value) ? value : {};
+  return {
+    supported: raw.supported === true,
+    mode: parseMode(raw.mode),
+    profilePath: stringOr(raw.profilePath) ?? "",
+    profileAvailable: raw.profileAvailable === true,
+  };
 }
 
 function parseDriver(value: unknown): ManagerDriver | null {
@@ -117,6 +143,7 @@ function parseDriver(value: unknown): ManagerDriver | null {
     minCount,
     maxCount,
     resolutions: refreshRates,
+    edid: parseEdid(value.edid),
     message: stringOr(value.message),
   };
 }
@@ -158,6 +185,7 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
   const current = display.id === d.displayId && !d.gridView;
   const viewShareLabel = t("sections.screen.displayShareView");
   const accessShareLabel = t("sections.screen.displayShareAccess");
+  const adapter = display.adapter || display.name;
   const copyShareLink = async (kind: "view" | "access") => {
     const url = new URL(shareablePageURL());
     url.searchParams.delete("display");
@@ -192,12 +220,9 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
         </div>
       </td>
       <td>
-        <Badge variant={display.virtualDisplay ? "secondary" : "outline"}>
-          {display.virtualDisplay
-            ? t("sections.screen.displayVirtual")
-            : display.basicDisplay
-              ? t("sections.screen.displayBasic")
-              : t("sections.screen.displayOtherOutput")}
+        <Badge variant={display.virtualDisplay ? "secondary" : "outline"} className="display-manager-adapter"
+          title={adapter}>
+          {adapter}
         </Badge>
       </td>
       <td className="whitespace-nowrap tabular-nums">{display.width}×{display.height}</td>
@@ -241,7 +266,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
   const [state, setState] = React.useState<ManagerState | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
-  const [busy, setBusy] = React.useState<"count" | "resolutions" | null>(null);
+  const [busy, setBusy] = React.useState<"count" | "resolutions" | "edid" | null>(null);
   const [draft, setDraft] = React.useState<ManagerResolution[]>([]);
   const [dirty, setDirty] = React.useState(false);
   const [newWidth, setNewWidth] = React.useState("");
@@ -281,7 +306,7 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
     return () => window.clearTimeout(timer);
   }, [open, reload]);
 
-  const save = React.useCallback(async (payload: Record<string, unknown>, kind: "count" | "resolutions") => {
+  const save = React.useCallback(async (payload: Record<string, unknown>, kind: "count" | "resolutions" | "edid") => {
     setBusy(kind);
     setError(null);
     try {
@@ -301,6 +326,12 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
   const driver = state?.driver;
   const canEditDriver = !!driver && driver.supported && driver.online && driver.editable && busy === null;
   const canShare = d.renderable.enableSharing && d.renderable.enableShared;
+  const showManualResolutions = !driver?.edid.supported || driver.edid.mode !== "edid";
+  const modeOptions: Array<{ value: ManagerMode; label: string }> = [
+    { value: "edid", label: t("sections.screen.displayModeEdid") },
+    { value: "combined", label: t("sections.screen.displayModeCombined") },
+    { value: "manual", label: t("sections.screen.displayModeManual") },
+  ];
 
   const changeCount = (delta: number) => {
     if (!driver || !canEditDriver) return;
@@ -441,6 +472,39 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                   {!driver.online || !driver.editable ? (
                     <p className="display-manager-note">{t("sections.screen.displayOnlineRequired")}</p>
                   ) : null}
+                  {driver.edid.supported ? (
+                    <div className="display-manager-mode">
+                      <div className="display-manager-mode-row">
+                        <span className="display-manager-label">{t("sections.screen.displayModeSource")}</span>
+                        <div className="display-manager-mode-buttons" role="group"
+                          aria-label={t("sections.screen.displayModeSource")}>
+                          {modeOptions.map((option) => (
+                            <Button key={option.value} type="button" size="xs"
+                              variant={driver.edid.mode === option.value ? "default" : "outline"}
+                              aria-pressed={driver.edid.mode === option.value}
+                              disabled={!canEditDriver || driver.edid.mode === option.value}
+                              onClick={() => { void save({ edidMode: option.value }, "edid"); }}>
+                              {option.label}
+                            </Button>
+                          ))}
+                          {busy === "edid" ? <RefreshCw className="size-3.5 animate-spin text-muted-foreground" aria-hidden /> : null}
+                        </div>
+                      </div>
+                      {driver.edid.mode === "edid" ? (
+                        <p className="display-manager-note">{t("sections.screen.displayModeEdidNote")}</p>
+                      ) : null}
+                      {driver.edid.mode === "combined" ? (
+                        <p className="display-manager-note">{t("sections.screen.displayModeCombinedNote")}</p>
+                      ) : null}
+                      {driver.edid.mode !== "manual" && !driver.edid.profileAvailable ? (
+                        <p className="display-manager-error" role="alert">
+                          {t("sections.screen.displayModeEdidMissing", { path: driver.edid.profilePath })}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {showManualResolutions ? (
+                    <>
                   {draft.length === 0 ? (
                     <p className="display-manager-note">{t("sections.screen.displayNoResolutions")}</p>
                   ) : (
@@ -486,6 +550,12 @@ export function DisplayManagerDialog({ open, onClose }: { open: boolean; onClose
                       {t("sections.screen.displayRestartHint")}
                     </span>
                   </div>
+                    </>
+                  ) : (
+                    <span className="display-manager-note display-manager-restart-note">
+                      {t("sections.screen.displayRestartHint")}
+                    </span>
+                  )}
                 </section>
               ) : null}
             </div>

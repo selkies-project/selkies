@@ -130,9 +130,17 @@ The supported virtual-display driver is the open-source
 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (MIT,
 Microsoft-signed packages): install it separately - Selkies never installs or bundles a
 display driver - and configure its modes in its `vdd_settings.xml`, restarting the driver
-from its control app after changing the list. Set its monitor count (`<monitors><count>2</count>`)
-to expose a second monitor for the dashboard's **Add Screen +** button; the second page
-captures the second Windows monitor and places a dynamic VDD output at the requested side.
+from its control app after changing the list. Current releases (26.12.3 and later) can
+generate modes from an EDID profile: place the profile at
+`C:\VirtualDisplayDriver\EDID\monitor_profile.xml` (for example the repository's
+`monitor_profile.xml`) and choose **EDID profile** as the Display Manager's mode source; the
+dialog writes the `<edid_integration>` and `<auto_resolutions>` sections, normalizes the
+profile's mode refresh fields for the driver (backing up the original as
+`monitor_profile.xml.before-selkies`), and reloads the driver. Older settings without those
+sections keep the manual resolution list. Set its
+monitor count (`<monitors><count>2</count>`) to expose a second monitor for the dashboard's
+**Add Screen +** button; the second page captures the second Windows monitor and places a
+dynamic VDD output at the requested side.
 Selkies identifies its outputs by the adapter
 hardware id `Root\MttVDD`; a browser resize on such an output applies an advertised mode
 transiently (Win32 verifies the realized size, and Windows restores the prior mode when the

@@ -341,6 +341,10 @@ html[data-embed="1"] #playButton {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 .display-manager-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; white-space: nowrap; }
+.display-manager-adapter { display: inline-block; max-width: 11rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+.display-manager-mode { display: flex; flex-direction: column; gap: 0.35rem; }
+.display-manager-mode-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+.display-manager-mode-buttons { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; }
 .display-manager-status { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.72rem; color: var(--muted-foreground); }
 .display-manager-status-dot { width: 0.45rem; height: 0.45rem; border-radius: 999px; background: var(--muted-foreground); }
 .display-manager-status.is-online { color: var(--color-green-600, #16a34a); }

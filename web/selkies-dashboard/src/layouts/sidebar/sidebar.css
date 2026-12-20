@@ -297,12 +297,6 @@ html[data-translucency="3"] .stream-strip { background: rgba(0, 0, 0, 0.35); }
   justify-content: space-between;
   padding: 0 12px;
 }
-.sidebar-action-buttons.display-switcher .display-manager-trigger {
-  flex: 0 0 40px;
-}
-.sidebar-action-buttons.display-switcher .display-manager-trigger:only-child {
-  flex: 1 1 0;
-}
 .display-switch-content { display: inline-flex; align-items: center; gap: 6px; }
 .display-switcher-item.is-active { color: var(--primary); font-weight: 600; }
 .display-switcher-row { display: flex; align-items: center; gap: 2px; }

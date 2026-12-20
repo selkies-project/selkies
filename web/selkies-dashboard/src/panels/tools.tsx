@@ -168,15 +168,6 @@ export function useMainTools(bar: BarState): ToolSpec[] {
     ...shownFloats(ctx).map(({ id, title, icon: Icon }): ToolSpec => (
       { key: id, label: t(title), active: !!bar.floating[id], icon: Icon && <Icon className="size-4" />, run: () => bar.toggleFloating(id) })),
   ];
-  if (!shareView && d.renderable.secondScreen && d.renderable.secondScreenDuplicate) {
-    specs.push({
-      key: "display-manager",
-      label: t('sections.screen.displayManagerButton'),
-      className: "display-manager-button",
-      icon: <Settings2 className="size-4" />,
-      run: () => d.openDialog("displays"),
-    });
-  }
   if (actions.stats) specs.push(actionSpec(actions.stats));
   if (actions.fullscreen) specs.push(actionSpec(actions.fullscreen));
   if (d.layout.id === "edge" && !shareView) {

@@ -38,10 +38,12 @@ static APPLIED_DPI: AtomicI32 = AtomicI32::new(0);
 /// server's), so restoring it when the session ends puts the user's saved layout back.
 static VIRTUAL_SNAPSHOT_OWNED: AtomicBool = AtomicBool::new(false);
 
-/// One enumerated display: its Win32 device name and its current mode.
+/// One enumerated display: its Win32 device name and current mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
     pub name: String,
+    /// The adapter description Windows reports for this output (for example the driver name).
+    pub adapter: String,
     pub width: i32,
     pub height: i32,
     pub refresh: f64,
@@ -90,8 +92,12 @@ pub fn outputs() -> Vec<Output> {
         }
         let hardware_id = String::from_utf16_lossy(&device.DeviceID);
         let virtual_display = is_virtual_display_driver_id(hardware_id.trim_end_matches('\0'));
+        let adapter = String::from_utf16_lossy(&device.DeviceString)
+            .trim_end_matches('\0')
+            .to_string();
         out.push((
             Output {
+                adapter,
                 width: mode.dmPelsWidth as i32,
                 height: mode.dmPelsHeight as i32,
                 refresh: f64::from(mode.dmDisplayFrequency),
@@ -722,6 +728,7 @@ mod tests {
     fn an_output_already_at_the_layout_rectangle_is_left_alone() {
         let output = Output {
             name: "\\\\.\\DISPLAY12".into(),
+            adapter: "Virtual Display Driver".into(),
             width: 1280,
             height: 800,
             refresh: 60.0,
@@ -741,6 +748,7 @@ mod tests {
         let outputs = vec![
             Output {
                 name: "\\\\.\\DISPLAY1".into(),
+                adapter: "Virtual Display Driver".into(),
                 width: 1920,
                 height: 1080,
                 refresh: 60.0,
@@ -750,6 +758,7 @@ mod tests {
             },
             Output {
                 name: "\\\\.\\DISPLAY12".into(),
+                adapter: "Virtual Display Driver".into(),
                 width: 1280,
                 height: 720,
                 refresh: 60.0,

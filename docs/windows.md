@@ -62,21 +62,28 @@ opening the controller dashboard on that display under the recipient's own crede
 a share link carries a session token only when it does not expand access (an access link from a
 controller page, or a view-only link from a viewer page); each display in the selector dropdown
 also carries a square icon-only open-in-new-window button beside it. Display rows in the
-manager are a table showing the Win32 device name, resolution, and position; outputs whose
-adapter is `Root\MttVDD` are marked **Virtual (VDD)**, Windows' fallback `Root\BasicDisplay`
-adapter is marked **Basic display** (as on a KubeVirt VM with no GPU driver), and any other
-adapter is **Other output**, all captured as they are. When the list exceeds four displays it
-paginates in four-row pages with numbered buttons only. A Virtual Display Driver settings save
-reloads the driver and Windows can return its primary to the Basic Display, so the server
-re-checks and promotes a Virtual Display Driver output again on the resulting reconfiguration.
-The dialog also shows the installed Virtual Display
-Driver's status, with its virtual monitor add/remove stepper beside the **Displays** heading
-above the displays table and its advertised resolutions in a compact two-column list with
-add/apply controls. The stepper ranges from one to eight virtual monitors, since the driver
-treats a configured count of zero as one monitor. Changing
-the count or resolutions backs up and rewrites `C:\VirtualDisplayDriver\vdd_settings.xml`
-and reloads the driver by restarting its device (falling back to `SETDISPLAYCOUNT`); the
-server then refreshes its display count and layout.
+manager are a table showing the Win32 device name, the adapter description Windows reports,
+resolution, and position: the Virtual Display Driver's `Root\MttVDD` outputs report
+**Virtual Display Driver**, Windows' fallback `Root\BasicDisplay` adapter reports
+**Microsoft Basic Display Driver** (as on a KubeVirt VM with no GPU driver), and any other
+output reports its own adapter name, all captured as they are. When the list exceeds four
+displays it paginates in four-row pages with numbered buttons only. A Virtual Display Driver
+settings save reloads the driver and Windows can return its primary to the fallback adapter,
+so the server re-checks and promotes a Virtual Display Driver output again on the resulting
+reconfiguration. The dialog also shows the installed Virtual Display Driver's status, with
+its virtual monitor add/remove stepper beside the **Displays** heading above the displays
+table. The stepper ranges from one to eight virtual monitors, since the driver treats a
+configured count of zero as one monitor. When the installed driver's `vdd_settings.xml` has
+the `<edid_integration>` and `<auto_resolutions>` sections, the dialog also offers a mode
+source of **EDID profile** (the driver generates modes from the profile at
+`EDID/monitor_profile.xml`, the recommended default), **Manual + EDID**, or **Manual list**;
+in EDID-only mode the manual resolution editor is hidden, and the dialog reports whether the
+profile file exists. Without those sections (an older driver's settings), the manual
+resolutions appear in a compact two-column list with add/apply controls. Changing the count,
+resolutions, or mode source
+backs up and rewrites `C:\VirtualDisplayDriver\vdd_settings.xml` and reloads the driver by
+restarting its device (falling back to `SETDISPLAYCOUNT`); the server then refreshes its
+display count and layout.
 
 When a client connects on a host with an installed Virtual Display Driver, the server makes
 the driver's output the primary display automatically (the display agent snapshots the prior

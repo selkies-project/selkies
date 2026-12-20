@@ -337,9 +337,10 @@ fn display_manager_response(snapshot: crate::display::manager::DisplayManagerSta
     axum::Json(value).into_response()
 }
 
-/// `POST /api/displays/vdd`: change the Virtual Display Driver's virtual monitor count and/or
-/// resolution list. The body carries `count` and/or `resolutions` (`width`, `height`,
-/// `refreshRates`); the driver settings are backed up, rewritten, and reloaded.
+/// `POST /api/displays/vdd`: change the Virtual Display Driver's virtual monitor count,
+/// resolution list, and/or mode source. The body carries `count`, `resolutions` (`width`,
+/// `height`, `refreshRates`), and/or `edidMode` (`manual`, `edid`, `combined`); the driver
+/// settings are backed up, rewritten, and reloaded.
 async fn handle_displays_vdd(
     State(state): State<AppState>,
     _grant: Grant,
@@ -378,13 +379,27 @@ async fn handle_displays_vdd(
             }
         }
     };
-    if count.is_none() && resolutions.is_none() {
+    let edid_mode = match parsed.get("edidMode") {
+        None | Some(Json::Null) => None,
+        Some(value) => {
+            match serde_json::from_value::<crate::display::vdd::VddMode>(value.clone()) {
+                Ok(mode) => Some(mode),
+                Err(_) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "edidMode must be manual, edid, or combined",
+                    );
+                }
+            }
+        }
+    };
+    if count.is_none() && resolutions.is_none() && edid_mode.is_none() {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "Specify a virtual display count or resolution list",
+            "Specify a virtual display count, resolution list, or EDID mode",
         );
     }
-    match crate::display::manager::apply_vdd(count, resolutions).await {
+    match crate::display::manager::apply_vdd(count, resolutions, edid_mode).await {
         Ok(_) => {
             state.supervisor.refresh_displays().await;
             let snapshot = crate::display::manager::snapshot().await;

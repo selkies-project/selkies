@@ -20,6 +20,8 @@ pub struct ManagedDisplay {
     pub id: String,
     pub number: u32,
     pub name: String,
+    /// The adapter description Windows reports for this output.
+    pub adapter: String,
     pub virtual_display: bool,
     pub basic_display: bool,
     pub primary: bool,
@@ -65,6 +67,7 @@ fn detected_displays() -> Vec<ManagedDisplay> {
                     format!("display{number}")
                 },
                 number,
+                adapter: output.adapter,
                 virtual_display: super::win32_display::is_dynamic_output(&output.name),
                 basic_display: super::win32_display::is_basic_display_output(&output.name),
                 name: output.name,
@@ -88,7 +91,8 @@ fn detected_displays() -> Vec<ManagedDisplay> {
 pub async fn apply_vdd(
     count: Option<u32>,
     resolutions: Option<Vec<VddResolution>>,
+    mode: Option<vdd::VddMode>,
 ) -> Result<DisplayManagerState, String> {
-    vdd::apply(count, resolutions).await?;
+    vdd::apply(count, resolutions, mode).await?;
     Ok(snapshot().await)
 }
