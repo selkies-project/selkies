@@ -166,7 +166,8 @@ function DisplayRow({ display, shareAvailable }: { display: ManagerDisplay; shar
     if (display.id !== "primary") url.searchParams.set("display", String(display.number));
     url.searchParams.set(kind === "view" ? "view" : "access", "1");
     const token = getSessionToken();
-    if (token) {
+    const sharesToken = kind === "access" ? !d.isViewer : d.isViewer;
+    if (token && sharesToken) {
       if (sessionTokenInFragment()) url.hash = `token=${encodeURIComponent(token)}`;
       else url.searchParams.set("token", token);
     }

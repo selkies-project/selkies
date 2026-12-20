@@ -58,7 +58,8 @@ displays** opens a dialog listing the detected outputs with in-place switch,
 open-in-new-window (clean URL), view-only share links (`?view=1`, with `display=N`
 for a secondary), and access links (`?access=1`, with `display=N` for a secondary,
 opening the controller dashboard on that display under the recipient's own credentials);
-a share link carries the page's session token when it has one; each display in the selector dropdown
+a share link carries a session token only when it does not expand access (an access link from a
+controller page, or a view-only link from a viewer page); each display in the selector dropdown
 also carries a square icon-only open-in-new-window button beside it. Display rows in the
 manager are a table showing the Win32 device name, resolution, and position; outputs whose
 adapter is `Root\MttVDD` are marked **Virtual (VDD)**, Windows' fallback `Root\BasicDisplay`
