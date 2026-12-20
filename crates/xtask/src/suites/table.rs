@@ -719,6 +719,7 @@ pub static SUITES: &[Suite] = &[
             "gnome-notify",
             "gnome-grow",
             "gnome-lone",
+            "gnome-late",
             "restart",
             "gnome-restart",
             "gnome-headless",

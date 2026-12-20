@@ -1216,8 +1216,9 @@ impl PyScreenCapture {
     /// for, `zero_copy_available` (whether the display server offered the encoder a zero-copy
     /// path at all), `encoder` (`NVENC`, `VAAPI`, or the software library), `hardware` and the
     /// `encoder_reason` it is not, `codec`, `fullcolor`, `striped`, and for a hardware session
-    /// its `gpu`, kernel `driver`, and `encode_node`. A Wayland capture adds how its compositor
-    /// renders: `renderer` (`gl`, `pixman`), `render_node`, `render_gpu`, `renderer_reason`.
+    /// its `gpu`, kernel `driver`, and `encode_node`. A Wayland capture adds the `width` and
+    /// `height` it runs at and how its compositor renders: `renderer` (`gl`, `pixman`),
+    /// `render_node`, `render_gpu`, `renderer_reason`.
     /// The first read of a VA-API session brings a GL context up once to name its GPU, so a
     /// caller with an event loop reads this off it.
     fn stream_info(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
@@ -1248,6 +1249,8 @@ impl PyScreenCapture {
         };
         d.set_item("encode_node", encode_node)?;
         if let Some(r) = renderer {
+            d.set_item("width", info.width)?;
+            d.set_item("height", info.height)?;
             d.set_item("renderer", r.kind)?;
             d.set_item("render_node", &r.node)?;
             d.set_item("render_gpu", &r.gpu)?;

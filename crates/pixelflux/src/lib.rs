@@ -3125,6 +3125,7 @@ fn reap_dead_host(state: &mut AppState) {
     state.host = None;
     *crate::wayland::pwcapture::HOST_POINTER.lock().unwrap() = None;
     state.host_mode_refusals.clear();
+    state.host_size_late.clear();
     // Nothing will answer the requests still in flight: their geometry readers get
     // what the outputs show now.
     let pending: Vec<_> = state.host_layout_pending.drain().collect();
@@ -3153,6 +3154,7 @@ fn stop_capture_on_display(state: &mut AppState, display_id: u32) {
         .lock()
         .unwrap()
         .remove(&display_id);
+    state.host_size_late.remove(&display_id);
     if let Some(p) = state.host_layout_pending.remove(&display_id) {
         answer_geometry_waiters(state, display_id, p.geometry_waiters);
     }
@@ -3230,6 +3232,7 @@ const HOST_MODE_REFUSALS_BEFORE_HINT: u32 = 3;
 /// produce, and the mismatch becomes the capture's caveat. Geometry readers parked behind a
 /// request answer once it is settled, with the size actually captured.
 fn reconcile_host_layouts(state: &mut AppState) {
+    revisit_late_host_sizes(state);
     if state.host_layout_pending.is_empty() {
         return;
     }
@@ -3239,20 +3242,23 @@ fn reconcile_host_layouts(state: &mut AppState) {
         let Some(pending) = state.host_layout_pending.get(&id) else {
             continue;
         };
+        let mut late = false;
         let host_mode = match state.host.as_ref() {
             Some(host) => match host.layout_outcome(pending.epoch) {
                 // Unanswered: the host has not ruled, so its announced mode may still be
                 // the one from before the request.
                 None => continue,
-                Some(_)
-                    if host.output_size_pending(id)
-                        && pending.issued.elapsed() < wayland::host::LAYOUT_DEADLINE =>
-                {
+                Some(_) if host.output_size_pending(id) => {
                     // The portal session feeding this output is still opening, or its stream
                     // has not negotiated a size: wait for that size, as long as a host may take
                     // to rule, rather than settle on the output's own mode, which may be
-                    // another monitor's.
-                    continue;
+                    // another monitor's; past that, settle on it and revisit once the size
+                    // comes (`revisit_late_host_sizes`).
+                    if pending.issued.elapsed() < wayland::host::LAYOUT_DEADLINE {
+                        continue;
+                    }
+                    late = true;
+                    host_layout_resolution(pending.want, host.current_output_size(id))
                 }
                 Some(_) => host_layout_resolution(pending.want, host.current_output_size(id)),
             },
@@ -3261,6 +3267,9 @@ fn reconcile_host_layouts(state: &mut AppState) {
         let Some(pending) = state.host_layout_pending.remove(&id) else {
             continue;
         };
+        if late {
+            state.host_size_late.insert(id, pending.epoch);
+        }
         if host_mode.is_none() {
             state.host_mode_refusals.remove(&id);
         }
@@ -3316,6 +3325,48 @@ fn reconcile_host_layouts(state: &mut AppState) {
         // Settled either way: the restart, if any, runs at the size the host has, so the
         // readers need not wait for the host to acknowledge it again.
         answer_geometry_waiters(state, id, pending.geometry_waiters);
+    }
+}
+
+/// Settle again, against its stream's size, a request that settled on the output's own mode
+/// because the portal stream feeding it had not negotiated by `LAYOUT_DEADLINE` (a consent
+/// dialog still open, a slow backend): it goes back in as an answered request for the
+/// capture's current size, unless a newer request for the display is in flight.
+fn revisit_late_host_sizes(state: &mut AppState) {
+    if state.host_size_late.is_empty() {
+        return;
+    }
+    let Some(host) = state.host.as_ref() else {
+        state.host_size_late.clear();
+        return;
+    };
+    let ready: Vec<(u32, u64)> = state
+        .host_size_late
+        .iter()
+        .filter(|(id, _)| !host.output_size_pending(**id))
+        .map(|(id, epoch)| (*id, *epoch))
+        .collect();
+    for (id, epoch) in ready {
+        state.host_size_late.remove(&id);
+        if state.host_layout_pending.contains_key(&id) {
+            continue;
+        }
+        let Some(want) = state
+            .node_idx_for_id(id)
+            .and_then(|idx| state.output_nodes[idx].capture.as_ref())
+            .map(|cap| (cap.settings.width, cap.settings.height))
+        else {
+            continue;
+        };
+        state.host_layout_pending.insert(
+            id,
+            wayland::frontend::PendingHostLayout {
+                epoch,
+                issued: Instant::now(),
+                want,
+                geometry_waiters: Vec::new(),
+            },
+        );
     }
 }
 
@@ -3511,6 +3562,7 @@ fn start_capture_on_display(
         .unwrap()
         .insert(display_id, stream_report.clone());
     let _report = report::enter(&stream_report);
+    report::size(settings.width, settings.height);
     let mut node = state.output_nodes.remove(node_idx);
     // Geometry readers parked behind a layout request this start supersedes: they ride
     // on to this start's request, or answer at its end if no host is involved.
@@ -7578,6 +7630,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         keymap_policy: wayland::keymap::KeymapPolicy::seat(),
         host: None,
         host_layout_pending: std::collections::HashMap::new(),
+        host_size_late: std::collections::HashMap::new(),
         host_frame_tx,
         host_mode_refusals: std::collections::HashMap::new(),
         current_cursor_icon: None,
@@ -10670,8 +10723,9 @@ impl ScreenCapture {
     /// for, `zero_copy_available` (whether the display server offered the encoder a zero-copy
     /// path at all), `encoder` (`NVENC`, `VAAPI`, or the software library), `hardware` and the
     /// `encoder_reason` it is not, `codec`, `fullcolor`, `striped`, and for a hardware session
-    /// its `gpu`, kernel `driver`, and `encode_node`. A Wayland capture adds how its compositor
-    /// renders: `renderer` (`gl`, `pixman`), `render_node`, `render_gpu`, `renderer_reason`.
+    /// its `gpu`, kernel `driver`, and `encode_node`. A Wayland capture adds the `width` and
+    /// `height` it runs at and how its compositor renders: `renderer` (`gl`, `pixman`),
+    /// `render_node`, `render_gpu`, `renderer_reason`.
     /// The first read of a VA-API session brings a GL context up once to name its GPU, so a
     /// caller with an event loop reads this off it.
     pub fn stream_info(&self) -> Option<StreamInfo> {

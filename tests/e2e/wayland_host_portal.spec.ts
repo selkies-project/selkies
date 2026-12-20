@@ -39,6 +39,8 @@
 // share that one alone, as a user does who picks one monitor of several in
 // GNOME's dialog: the session's one display, which ranks at the first monitor,
 // captures the shared one at its mode, and the pointer lands on that monitor.
+// `gnome-late` answers that dialog only after `CONSENT_S`, past the wait for
+// a host's mode: the capture must still end up at the shared monitor's.
 // `restart` (KDE) and `gnome-restart` kill the session's PipeWire under the
 // running capture and start it again, as a crash and its restart do: the
 // session reopens, frames come again, and the pointer still reaches the client.
@@ -67,6 +69,8 @@ import { realConsole, waitWrVideo, waitWsVideo, within } from '../lib/stream.ts'
 const SIZE = [1280, 720] as const;
 // The mode of `gnome-lone`'s second monitor, the one the portal shares.
 const LONE = [1024, 768] as const;
+// Seconds `gnome-late`'s user takes over the dialog.
+const CONSENT_S = 12;
 // The box the page maps the pointer through, with the stream's size in
 // pixels: the stream element once that has a size, else the input overlay (a
 // WebRTC <video> has none before a frame).
@@ -379,14 +383,16 @@ class GnomeRig extends PortalRig {
     private readonly eis: boolean;
     private readonly grow: boolean;
     private readonly lone: boolean;
+    private readonly late: boolean;
     private readonly monitor: boolean;
     private readonly mutter: string;
 
-    constructor(scale = 1, eis = true, grow = false, lone = false, monitor = true) {
+    constructor(scale = 1, eis = true, grow = false, lone = false, monitor = true, late = false) {
         super('wayland-gnome', scale, { XDG_CURRENT_DESKTOP: 'GNOME', GSETTINGS_BACKEND: 'keyfile' }, lone ? { mode: [LONE[0], LONE[1]], output: 1 } : null);
         this.eis = eis;
         this.grow = grow;
         this.lone = lone;
+        this.late = late;
         this.monitor = monitor;
         const mutter = resolve(process.env.E2E_MUTTER || onPath('mutter') || '/nonexistent');
         let runnable: boolean;
@@ -430,7 +436,7 @@ class GnomeRig extends PortalRig {
             }
             return '';
         }
-        this.spawnLogged([suitesBin('mutter-portal'), ...(this.eis ? [] : ['--no-eis']), ...(this.scale !== 1 ? ['--scale', String(this.scale)] : []), ...(this.grow ? ['--virtual'] : []), ...(this.lone ? ['--monitor', 'Meta-1'] : [])], 'portal-gnome');
+        this.spawnLogged([suitesBin('mutter-portal'), ...(this.eis ? [] : ['--no-eis']), ...(this.scale !== 1 ? ['--scale', String(this.scale)] : []), ...(this.grow ? ['--virtual'] : []), ...(this.lone ? ['--monitor', 'Meta-1'] : []), ...(this.late ? ['--consent', String(CONSENT_S)] : [])], 'portal-gnome');
         // Up to the backend's own wait for Mutter's bus names, and some.
         for (const until = Date.now() + 40_000; !readFileSync(this.log('portal-gnome'), 'utf8').includes('ready');) {
             if (Date.now() > until) return `the Mutter portal backend never came up: ${tail(this.log('portal-gnome'), 3)}`;
@@ -563,9 +569,9 @@ async function restartPipeWire(host: Host, res: Checks, rig: PortalRig, page: Pa
     }
 }
 
-async function run(host: Host, res: Checks, mode: string, scale: number, desktop: string, eis: boolean, grow: boolean, lone: boolean, restart: boolean): Promise<void> {
+async function run(host: Host, res: Checks, mode: string, scale: number, desktop: string, eis: boolean, grow: boolean, lone: boolean, restart: boolean, late: boolean): Promise<void> {
     const gnome = desktop === 'gnome';
-    const rig: PortalRig = gnome ? new GnomeRig(scale, eis, grow, lone) : new KdeRig(scale);
+    const rig: PortalRig = gnome ? new GnomeRig(scale, eis, grow, lone, true, late) : new KdeRig(scale);
     const why = await rig.start();
     if (why) {
         await rig.stop();
@@ -594,6 +600,16 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
             res.check("the stream negotiates the host's mode", await host.saw(`portal stream: ${rig.mode[0]}x${rig.mode[1]}`, 30), textTail(await log(), 8));
             res.check('the stream reaches the streaming state', await host.saw('portal stream streaming', 30), textTail(await log(), 8));
             res.check('no host connect failure', !(await log()).includes('connect failed'), '');
+            if (late) {
+                // The capture opened at the page's size and moves to the shared monitor's once it streams.
+                const size = async (): Promise<unknown> => (await within(page.evaluate<{ px: unknown } | null>(SINK_JS)))?.px;
+                let shown: unknown = null;
+                for (const until = Date.now() + 10_000; Date.now() < until; await sleep(200)) {
+                    shown = await size();
+                    if (String(shown) === String(rig.mode)) break;
+                }
+                res.check("the page shows the shared monitor's mode once the user consented", String(shown) === String(rig.mode), r(shown));
+            }
 
             // Input from the browser: pointer motion, a click, a wheel notch,
             // and a key, each of which the session's client must report. It
@@ -760,7 +776,7 @@ async function runHeadless(host: Host, res: Checks): Promise<void> {
     }
 }
 
-const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean; lone?: boolean; restart?: boolean }> = {
+const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean; lone?: boolean; restart?: boolean; late?: boolean }> = {
     websockets: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
     webrtc: { mode: 'webrtc', scale: 1, desktop: 'kde', eis: true },
     scaled: { mode: 'websockets', scale: 2, desktop: 'kde', eis: true },
@@ -769,6 +785,7 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     'gnome-notify': { mode: 'websockets', scale: 2, desktop: 'gnome', eis: false },
     'gnome-grow': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, grow: true },
     'gnome-lone': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, lone: true },
+    'gnome-late': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, lone: true, late: true },
     restart: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true, restart: true },
     'gnome-restart': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, restart: true },
     'gnome-headless': { mode: 'websockets', scale: 1, desktop: 'gnome-headless', eis: true },
@@ -778,11 +795,11 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
 
 for (const [which, run_] of Object.entries(RUNS)) {
     test(which, async () => {
-        const { mode, scale, desktop, eis, grow = false, lone = false, restart = false } = run_;
-        const res = new Checks(`wl-host-portal-${mode}${desktop.startsWith('gnome') ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
+        const { mode, scale, desktop, eis, grow = false, lone = false, restart = false, late = false } = run_;
+        const res = new Checks(`wl-host-portal-${mode}${desktop.startsWith('gnome') ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${late ? '-late' : lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await (desktop === 'gnome-headless' ? runHeadless(host, res) : run(host, res, mode, scale, desktop, eis, grow, lone, restart));
+            await (desktop === 'gnome-headless' ? runHeadless(host, res) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
         } finally {
             await host.close();
         }

@@ -62,6 +62,10 @@ pub struct StreamInfo {
     /// (`RateSettings::capped`); false for a constant rate, an uncapped constant quality, and a
     /// session that has no capped mode, which leaves the peak unread.
     pub capped: bool,
+    /// The size a Wayland capture runs at, which under a host compositor is the host's and may
+    /// come late; 0 on X11, whose region the caller sets.
+    pub width: i32,
+    pub height: i32,
 }
 
 /// Cumulative counters of a capture since it started.
@@ -284,6 +288,11 @@ pub fn key_frame(cause: KeyFrameCause) {
 /// A tracked session answered a reported loss with `answer`.
 pub fn invalidation(answer: InvalidationAnswer) {
     count(|report| &report.invalidations[answer as usize]);
+}
+
+/// The size the capture starts at.
+pub fn size(width: i32, height: i32) {
+    record(|info| (info.width, info.height) = (width, height));
 }
 
 /// The capture path taken. A zero-copy path needs no reason, so the ones collected from the

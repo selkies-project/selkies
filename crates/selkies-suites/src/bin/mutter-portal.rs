@@ -20,12 +20,13 @@
 //! that selects one records a virtual monitor through Mutter's `RecordVirtual`, which Mutter
 //! creates for the session and removes when it stops. `--monitor CONNECTOR` records that monitor
 //! instead of the primary one, as a user who shares one monitor of several in GNOME's dialog
-//! does. Each Notify call it forwards goes to stdout with the time, as Mutter stamps its own log;
+//! does. `--consent N` answers a session's start only after N seconds, as that dialog does once
+//! the user chose. Each Notify call it forwards goes to stdout with the time, as Mutter stamps its own log;
 //! `mutter_portal: ready` once it owns its bus name. The portal frontend finds it through a
 //! `.portal` file naming [`BUS_NAME`].
 //!
 //! ```text
-//! mutter-portal [--no-eis] [--scale N] [--virtual] [--monitor CONNECTOR]
+//! mutter-portal [--no-eis] [--scale N] [--virtual] [--monitor CONNECTOR] [--consent N]
 //! ```
 
 use std::collections::HashMap;
@@ -282,6 +283,8 @@ struct Backend {
     eis: bool,
     virtual_sources: bool,
     monitor: String,
+    /// How long a session's start waits for the user's consent.
+    consent: Duration,
 }
 
 impl Backend {
@@ -335,6 +338,16 @@ impl Backend {
     /// Record the chosen monitor, or a virtual one where the session selected that, start,
     /// and answer once Mutter names the stream's node.
     async fn start(&self, handle: &str) -> Result<Reply, PortalError> {
+        if !self.consent.is_zero() {
+            // On zbus's own executor, which has no timer.
+            let (done, waited) = futures::channel::oneshot::channel::<()>();
+            let consent = self.consent;
+            std::thread::spawn(move || {
+                std::thread::sleep(consent);
+                drop(done);
+            });
+            let _ = waited.await;
+        }
         let s = session(&self.state, handle)?;
         let mut options = Dict::new();
         options.insert("cursor-mode".into(), variant(s.cursor_mode));
@@ -846,6 +859,12 @@ async fn run() -> Result<(), String> {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_default();
+    let consent = args
+        .iter()
+        .position(|a| a == "--consent")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(Duration::ZERO, Duration::from_secs);
     let conn = Connection::session().await.map_err(|e| e.to_string())?;
     wait_for_names(
         &conn,
@@ -864,6 +883,7 @@ async fn run() -> Result<(), String> {
         eis,
         virtual_sources,
         monitor,
+        consent,
     };
     conn.object_server()
         .at(PORTAL_PATH, ScreenCast(backend.clone()))

@@ -57,7 +57,7 @@ use crate::settings::{
     CODEC_LABELS, STREAM_SETTINGS, WS_MESSAGE_SIZE_HARD_CAP, codec_for_encoder, effective_use_cpu,
     encoder_for_codec, settings, settings_mut,
 };
-use crate::stats::StreamWatch;
+use crate::stats::{StreamWatch, described_size};
 use crate::webcam::demand::DemandTransport;
 use crate::ws::audio::AudioTargets;
 use crate::ws::client::{
@@ -4020,6 +4020,12 @@ impl WsService {
     /// Tell a display's controller what its capture streams and how.
     pub(crate) async fn publish_stream_info(&self, display_id: &str, info: Map<String, Json>) {
         let reconcile = info.get("encoder").and_then(Json::as_str).is_some();
+        let resized = described_size(&info).is_some_and(|size| {
+            let st = self.st.lock();
+            st.layouts
+                .get(display_id)
+                .is_some_and(|l| (l.w, l.h) != size)
+        });
         if let Some(client) = self.controller_socket(display_id) {
             self.send_stream_message(
                 client,
@@ -4029,6 +4035,12 @@ impl WsService {
         }
         if reconcile {
             self.schedule_reference_reconcile(display_id);
+        }
+        if resized {
+            // The capture moved to its host's size after the layout pass read it, as when a
+            // portal's dialog is answered late.
+            let (service, did) = (self.arc(), display_id.to_string());
+            tokio::spawn(async move { service.sync_wayland_realized_geometry(&did, true).await });
         }
     }
 
