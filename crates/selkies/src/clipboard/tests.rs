@@ -21,7 +21,7 @@ use parking_lot::{Condvar, Mutex};
 
 use super::flavors::{FLAVORS_MIME, envelope, flavors, markup_has_text};
 use super::outbound::{CHUNK_SIZE, ClientId, ClipboardHost};
-use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PasteKeys};
+use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PASTE_READ, PasteKeys};
 use super::x11::{Atoms, Reply, read_selection};
 use super::{
     Clipboard, CompositorClipboard, Entry, HostClipboard, PNG_WAIT, Payload, Policy, Session,
@@ -1376,16 +1376,13 @@ async fn xclip_reads_a_hint_that_reads_as_nothing_as_a_secret() {
             // A stand-in answering `xclip -selection clipboard -o -t TARGET`, one file per case
             // since a script rewritten in place can be busy when it is run.
             let script = dir.path().join(format!("xclip-{n}-{m}"));
-            std::fs::write(
+            crate::session_screens::testing::script(
                 &script,
-                format!(
-                    "#!/bin/sh\ncase \"$5\" in\nTARGETS) printf 'UTF8_STRING\\n{hint}\\n' ;;\n\
-                     UTF8_STRING) printf '{HIDDEN_TEXT}' ;;\n*) {serves} ;;\nesac\n"
+                &format!(
+                    "case \"$5\" in\nTARGETS) printf 'UTF8_STRING\\n{hint}\\n' ;;\n\
+                     UTF8_STRING) printf '{HIDDEN_TEXT}' ;;\n*) {serves} ;;\nesac"
                 ),
-            )
-            .expect("script");
-            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .expect("chmod");
+            );
             *h.xclip.program.lock() = script.to_str().expect("path").into();
             let p = h.read(true).await.expect("xclip reads the copy");
             assert!(
@@ -2224,13 +2221,13 @@ async fn the_restore_follows_the_paste_fetch_where_the_selection_reports_it() {
     let text = "text/plain;charset=utf-8";
     let took = restored_after(&[(300, text)], &[]).await;
     assert!(
-        took >= Duration::from_millis(300) && took > PASTE_FETCH,
+        took >= Duration::from_millis(300) + PASTE_READ && took > PASTE_FETCH,
         "a fetch slower than the fixed margin is waited for: {took:?}"
     );
     let took = restored_after(&[(30, text)], &[]).await;
     assert!(
-        took >= Duration::from_millis(30) && took < PASTE_FETCH - Duration::from_millis(50),
-        "a quick fetch is followed at once, sooner than the fixed margin: {took:?}"
+        took >= Duration::from_millis(30) + PASTE_READ && took < PASTE_FETCH_MAX,
+        "a quick fetch is followed once the app had time to read it: {took:?}"
     );
     let took = restored_after(
         &[(20, "application/x-kde-passwordManagerHint"), (250, text)],

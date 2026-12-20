@@ -193,6 +193,7 @@ const SECTIONS: &[Section] = &[
             "mac_cmd_as_ctrl",
             "mac_ctrl_click_as_right_click",
             "keyboard_keys_only",
+            "ime_preedit",
             "mac_option_as_alt",
             "media_player",
             "media_artwork",

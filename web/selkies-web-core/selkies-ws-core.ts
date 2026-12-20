@@ -85,7 +85,7 @@
  * handles `setVolume`, `setMute`, `setScaleLocally`, `setSynth`,
  * `showVirtualKeyboard`, `setUseCssScaling`, `setAntiAliasing`,
  * `setUseBrowserCursors`, `setRawPointerMotion`, `setMacCmdAsCtrl`,
- * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`,
+ * `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`,
  * `setGamepadRumble`, `setManualResolution`, `resetResolutionToWindow`,
  * `settings`, `getStats`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `pipelineStatusUpdate`, `pipelineControl`, `audioDeviceSelected`,
@@ -2102,7 +2102,7 @@ function resolvedCssScaling(serverSettings: Record<string, ServerSettingEntry>):
 const inputToggles = createInputToggles({
   handler: () => window.webrtcInput,
   readStored: (key: string): string | null => getStringParam(key, null),
-  store: setBoolParam,
+  store: (key: string, value: boolean | string): void => { if (typeof value === 'boolean') setBoolParam(key, value); else setStringParam(key, value); },
 });
 
 /** The client's media keys, held for the session's player (lib/media-keys.ts). */

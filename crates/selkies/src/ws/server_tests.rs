@@ -586,6 +586,57 @@ async fn the_last_unpaused_consumer_stops_the_capture_and_the_reset_is_sent_once
     assert!(rig.primary_capture().is_capturing_now());
 }
 
+/// A page that opens hidden pauses on the server's settings, which can reach it before it has
+/// sent its own.
+#[tokio::test]
+async fn a_page_paused_before_its_settings_starts_with_video_off() {
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say("STOP_VIDEO").await;
+    page.say(r#"SETTINGS,{"tabId":"a","initialClientWidth":640,"initialClientHeight":480}"#)
+        .await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(page.id(), PRIMARY_DISPLAY));
+    assert!(
+        !rig.service.st.lock().displays[PRIMARY_DISPLAY].video_active,
+        "the pause holds for the display the page now owns"
+    );
+    assert!(
+        !rig.service.reg.lock().running.contains(PRIMARY_DISPLAY),
+        "nothing is encoded for a page nobody sees"
+    );
+    page.clear().await;
+    page.say("START_VIDEO").await;
+    settle().await;
+    assert!(page.has("VIDEO_STARTED").await);
+    assert!(rig.primary_capture().is_capturing_now());
+}
+
+#[tokio::test]
+async fn a_page_paused_before_its_settings_stops_the_capture_it_takes_over() {
+    let rig = Rig::new();
+    let mut old = rig.owner("a").await;
+    settle().await;
+    old.client().set_closed(Some(1000));
+    old.conn.teardown().await;
+    assert!(
+        rig.primary_capture().is_capturing_now(),
+        "kept warm through the grace"
+    );
+    let mut page = rig.controller().await;
+    page.say("STOP_VIDEO").await;
+    page.say(r#"SETTINGS,{"tabId":"a","initialClientWidth":1280,"initialClientHeight":720,"encoder":"h264enc"}"#)
+        .await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(page.id(), PRIMARY_DISPLAY));
+    assert!(!rig.primary_capture().is_capturing_now());
+    page.clear().await;
+    page.say("START_VIDEO").await;
+    settle().await;
+    assert!(page.has("VIDEO_STARTED").await);
+    assert!(rig.primary_capture().is_capturing_now());
+}
+
 #[tokio::test]
 async fn a_viewers_start_video_is_throttled_and_a_resume_deferred() {
     let rig = Rig::new();

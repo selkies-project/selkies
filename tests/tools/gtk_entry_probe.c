@@ -11,7 +11,11 @@
  * zwp_text_input_v3 where the compositor offers it.
  *
  * With the argument `fixed` the window keeps its 640x360 size, so a window
- * manager places it rather than maximizing it.
+ * manager places it rather than maximizing it. With `complete=WORD` (given once
+ * for each word) the entry completes WORD inline, as a browser's address bar completes an address from
+ * its history: each letter typed that starts it is followed by the rest of
+ * WORD, selected, so the next letter replaces the selection and a BackSpace
+ * removes it rather than a letter.
  *
  * One JSON line per event on stdout, every position in the window's surface
  * coordinates (its GdkWindow's, the wl_surface's on Wayland):
@@ -24,6 +28,7 @@
  */
 #include <gtk/gtk.h>
 #include <stdio.h>
+#include <string.h>
 
 static GtkWidget *window;
 static GtkWidget *entry;
@@ -96,7 +101,16 @@ int main(int argc, char **argv) {
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "gtk-entry-probe");
     gtk_window_set_default_size(GTK_WINDOW(window), 640, 360);
-    gboolean fixed = argc > 1 && g_strcmp0(argv[1], "fixed") == 0;
+    gboolean fixed = FALSE;
+    GtkListStore *words = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (g_strcmp0(argv[i], "fixed") == 0) {
+            fixed = TRUE;
+        } else if (g_str_has_prefix(argv[i], "complete=")) {
+            if (!words) words = gtk_list_store_new(1, G_TYPE_STRING);
+            gtk_list_store_insert_with_values(words, NULL, -1, 0, argv[i] + strlen("complete="), -1);
+        }
+    }
     if (fixed) gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_margin_start(box, 120);
@@ -104,6 +118,16 @@ int main(int argc, char **argv) {
     gtk_widget_set_margin_end(box, 120);
     entry = gtk_entry_new();
     gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 0);
+    if (words) {
+        GtkEntryCompletion *completion = gtk_entry_completion_new();
+        gtk_entry_completion_set_model(completion, GTK_TREE_MODEL(words));
+        gtk_entry_completion_set_text_column(completion, 0);
+        gtk_entry_completion_set_inline_completion(completion, TRUE);
+        gtk_entry_completion_set_popup_completion(completion, FALSE);
+        gtk_entry_set_completion(GTK_ENTRY(entry), completion);
+        g_object_unref(completion);
+        g_object_unref(words);
+    }
     gtk_container_add(GTK_CONTAINER(window), box);
     g_signal_connect(entry, "changed", G_CALLBACK(on_changed), NULL);
     g_signal_connect(entry, "focus-in-event", G_CALLBACK(on_focus_in), NULL);

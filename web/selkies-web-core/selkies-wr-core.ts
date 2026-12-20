@@ -69,7 +69,7 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
  * `setColorScheme` (lib/color-scheme.ts, which takes it itself), `pagePing`, answered with
  * `pagePong` (lib/page-ping.ts), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
@@ -906,7 +906,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const inputToggles = createInputToggles({
 		handler: () => input,
 		readStored: (key: string): string | null => getStringParam(key, null),
-		store: setBoolParam,
+		store: (key: string, value: boolean | string): void => { if (typeof value === 'boolean') setBoolParam(key, value); else setStringParam(key, value); },
 	});
 
 	/** The client's media keys, held for the session's player (`lib/media-keys.ts`). */

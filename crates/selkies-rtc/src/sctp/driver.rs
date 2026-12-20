@@ -68,6 +68,7 @@ enum Command {
     Send(u16, Message, oneshot::Sender<Result<(), SendError>>),
     Close(u16),
     BufferedAmount(u16, oneshot::Sender<usize>),
+    Unacknowledged(u16, oneshot::Sender<usize>),
     LowThreshold(u16, usize),
     Drain(u16, usize, oneshot::Sender<bool>),
     Stop,
@@ -153,6 +154,9 @@ impl SctpTransport {
                         Some(Command::Close(id)) => sctp.close_channel(id, Instant::now()),
                         Some(Command::BufferedAmount(id, reply)) => {
                             let _ = reply.send(sctp.buffered_amount(id));
+                        }
+                        Some(Command::Unacknowledged(id, reply)) => {
+                            let _ = reply.send(sctp.unacknowledged_amount(id));
                         }
                         Some(Command::LowThreshold(id, threshold)) => {
                             sctp.set_buffered_amount_low_threshold(id, threshold);
@@ -263,13 +267,24 @@ impl DataChannel {
             .map_err(|_| SendError::Transport("the SCTP transport is closed".into()))?
     }
 
-    /// Bytes queued for the peer and not yet acknowledged.
+    /// Bytes queued for the peer and not yet transmitted (`Sctp::buffered_amount`).
     pub async fn buffered_amount(&self) -> usize {
+        self.ask(Command::BufferedAmount).await
+    }
+
+    /// Bytes queued for the peer or in flight and not yet acknowledged
+    /// (`Sctp::unacknowledged_amount`).
+    pub async fn unacknowledged_amount(&self) -> usize {
+        self.ask(Command::Unacknowledged).await
+    }
+
+    /// An amount of this channel's the association answers with, 0 once it ended.
+    async fn ask(&self, command: impl FnOnce(u16, oneshot::Sender<usize>) -> Command) -> usize {
         let (reply, answer) = oneshot::channel();
         if self
             .transport
             .commands
-            .send(Command::BufferedAmount(self.id, reply))
+            .send(command(self.id, reply))
             .is_err()
         {
             return 0;

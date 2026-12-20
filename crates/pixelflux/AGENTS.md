@@ -410,7 +410,9 @@ rung per capability from the host's registry, never by a setting: frames through
 `ext-image-copy-capture` or `wlr-screencopy` into pixelflux-allocated dmabufs, else through an
 xdg-desktop-portal RemoteDesktop/ScreenCast session whose PipeWire streams are imported where they lie
 (`wayland/portal.rs` over the pure-Rust zbus client, `wayland/pwcapture.rs` over the run-time
-libpipewire binding shared with the webcam sink in `pipewire.rs`); keyboard and pointer over libei
+libpipewire binding shared with the webcam sink in `pipewire.rs`), and on a Mutter host with no
+monitor, where introspection shows every method it calls, through Mutter's own remote-desktop and
+screen-cast session on a virtual monitor (`PortalSession::open_mutter`), which carries the input too; keyboard and pointer over libei
 (`wayland/eiclient.rs`, the pure-Rust `reis` client) where the backend answers `ConnectToEIS`, since
 it carries keyboard, pointer, and touch on one socket, else the virtual-keyboard and virtual-pointer
 protocols where the host offers them, else kernel uinput devices where `/dev/uinput` is writable, and

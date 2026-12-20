@@ -191,6 +191,18 @@ start; a display grown on a virtual monitor keeps its session's token in
 `portal-virtual-restore-token` beside it. `libpipewire-0.3` is loaded at run time as for the virtual camera; the bus client is pure
 Rust.
 
+A host with no monitor at all, as GNOME Shell and Mutter start `--headless`, has nothing for a
+portal session to share, and GNOME's backend would ask its consent on a screen nobody sees. Where
+Mutter's own `org.gnome.Mutter.RemoteDesktop` and `org.gnome.Mutter.ScreenCast` answer on the
+session bus with every method the session calls, read by introspection since Mutter keeps their
+`Version` while their methods change, and DisplayConfig answers, the one display opens Mutter's own
+session instead: a remote-desktop session carries the keyboard and pointer, and a screen-cast
+session linked to it records a virtual monitor at the display's size, read through the user's own
+PipeWire socket (`$PIPEWIRE_REMOTE`, else `pipewire-0` under `XDG_RUNTIME_DIR`). Mutter refuses
+that session while the shell inhibits remote access, as an ordinary desktop does, so such a host,
+and a Mutter that lacks a method, stays on the path it takes without it. A session Mutter ends, as
+GNOME's stop button does, is reopened as a lost portal session is.
+
 Displays map onto host outputs by rank, so multi-display capture needs the host to expose that
 many outputs: `ScreenCapture.output_capacity()` reports the host's output count (`-1` when
 self-compositing, where outputs are created on demand), and `create_output` refuses ids the

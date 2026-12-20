@@ -1265,7 +1265,10 @@ impl HostSession {
     /// Connect to `display`, bring up input devices, enumerate the host's
     /// outputs, and spawn one capture thread per output, and one more for a
     /// display grown on a portal virtual monitor where the host allows it (each
-    /// idle until [`start_capture`]), plus the layout-control thread. `gbm_path` (this
+    /// idle until [`start_capture`]), plus the layout-control thread. A host with no
+    /// `wl_output` is captured only where Mutter's own session is offered
+    /// ([`portal::mutter_session_offered`]): its grown display is then the only output, paired
+    /// with input as rank 0. `gbm_path` (this
     /// process's render node) enables the zero-copy path; `frame_wake` is told the
     /// output index every time a capture thread queues a frame.
     pub fn connect(
@@ -1288,11 +1291,19 @@ impl HostSession {
             .seat
             .clone()
             .ok_or("host compositor advertises no wl_seat")?;
-        if state.outputs.is_empty() {
-            return Err("host compositor has no wl_output".into());
-        }
         let native_capture =
             state.has_screencopy || (state.has_ext_capture && state.has_ext_source);
+        let direct_only = state.outputs.is_empty();
+        if direct_only {
+            if native_capture {
+                return Err("host compositor has no wl_output".into());
+            }
+            crate::wayland::mutterclient::available()
+                .then_some(())
+                .ok_or_else(|| "org.gnome.Mutter.DisplayConfig does not answer".to_string())
+                .and_then(|()| portal::mutter_session_offered())
+                .map_err(|why| format!("host compositor has no wl_output ({why})"))?;
+        }
         let portal_devices = if state.vk_mgr.is_none() {
             portal::DEVICE_KEYBOARD
         } else {
@@ -1302,7 +1313,9 @@ impl HostSession {
         } else {
             0
         };
-        let portal = if !native_capture || portal_devices != 0 {
+        let portal = if direct_only {
+            None
+        } else if !native_capture || portal_devices != 0 {
             match PortalSession::probe() {
                 Ok(()) => Some(PortalCtl::spawn(!native_capture, portal_devices)),
                 Err(_) if native_capture => None,
@@ -1315,7 +1328,11 @@ impl HostSession {
         } else {
             None
         };
-        if !native_capture {
+        if direct_only {
+            println!(
+                "[HostCapture] host has no monitor; one display grows on a virtual monitor through Mutter's own ScreenCast and RemoteDesktop API."
+            );
+        } else if !native_capture {
             println!(
                 "[HostCapture] host offers no capture protocol; frames come through the xdg-desktop-portal ScreenCast."
             );
@@ -1338,7 +1355,9 @@ impl HostSession {
             None => {
                 eprintln!(
                     "[HostCapture] no zwp_virtual_keyboard_manager_v1: keyboard {}.",
-                    if portal.is_some() {
+                    if direct_only {
+                        "goes through Mutter's remote-desktop session"
+                    } else if portal.is_some() {
                         "goes through the portal by keysym"
                     } else {
                         "injection disabled"
@@ -1352,7 +1371,9 @@ impl HostSession {
             None => {
                 eprintln!(
                     "[HostCapture] no zwlr_virtual_pointer_manager_v1: pointer {}.",
-                    if portal.is_some() {
+                    if direct_only {
+                        "goes through Mutter's remote-desktop session"
+                    } else if portal.is_some() {
                         "goes through the portal"
                     } else {
                         "injection disabled"
@@ -1396,11 +1417,11 @@ impl HostSession {
                 .join(", ")
         );
 
-        let grow = portal.is_some()
+        let grow = (portal.is_some() || direct_only)
             && !native_capture
             && host_capacity(
                 names.len(),
-                PortalSession::virtual_available(),
+                direct_only || PortalSession::virtual_available(),
                 crate::wayland::mutterclient::available(),
                 state.scales.iter().all(|s| *s <= 1),
             ) > names.len();
@@ -1432,7 +1453,11 @@ impl HostSession {
             let gbm_path = gbm_path.clone();
             let alive = alive.clone();
             let portal_ctl = if grown {
-                let ctl = PortalCtl::spawn_virtual();
+                let ctl = if direct_only {
+                    PortalCtl::spawn_mutter(portal_devices)
+                } else {
+                    PortalCtl::spawn_virtual()
+                };
                 grown_ctl = Some(ctl.clone());
                 Some(ctl)
             } else {
@@ -1508,6 +1533,11 @@ impl HostSession {
                 .map_err(|e| format!("spawn: {e}"))?;
         }
 
+        let (portal, geoms) = if direct_only {
+            (grown_ctl.clone(), vec![OutputGeom::default()])
+        } else {
+            (portal, geoms)
+        };
         let layout = Mutex::new(std::collections::BTreeMap::new());
         let mut keyboard = HostKeyboardState::default();
         let has_keyboard =
@@ -2786,20 +2816,29 @@ pub(crate) struct PortalCtl {
     devices: u32,
     /// The session selects one virtual monitor, which exists only while the session does.
     virtual_src: bool,
+    /// The session is Mutter's own, not the portal's (`PortalSession::open_mutter`): it takes
+    /// no restore token and every device it is asked for.
+    direct: bool,
 }
 
 impl PortalCtl {
     fn spawn(capture: bool, devices: u32) -> Arc<Self> {
-        Self::spawn_with(capture, devices, false)
+        Self::spawn_with(capture, devices, false, false)
     }
 
     /// A controller for a grown display: its session opens on the display's first Start and
     /// closes when the display goes idle, taking its virtual monitor with it.
     fn spawn_virtual() -> Arc<Self> {
-        Self::spawn_with(true, 0, true)
+        Self::spawn_with(true, 0, true, false)
     }
 
-    fn spawn_with(capture: bool, devices: u32, virtual_src: bool) -> Arc<Self> {
+    /// A grown display's controller on a host with no monitor, where Mutter's own session is
+    /// the only one: it carries `devices` as well as the picture.
+    fn spawn_mutter(devices: u32) -> Arc<Self> {
+        Self::spawn_with(true, devices, true, true)
+    }
+
+    fn spawn_with(capture: bool, devices: u32, virtual_src: bool, direct: bool) -> Arc<Self> {
         let ctl = Arc::new(PortalCtl {
             inner: Mutex::new(PortalInner {
                 wanted: !virtual_src,
@@ -2809,6 +2848,7 @@ impl PortalCtl {
             capture,
             devices,
             virtual_src,
+            direct,
         });
         let worker = ctl.clone();
         let _ = std::thread::Builder::new()
@@ -3033,7 +3073,12 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                             )
                         }))
                 {
-                    break (p, portal::saved_restore_token(ctl.virtual_src));
+                    break (
+                        p,
+                        (!ctl.direct)
+                            .then(|| portal::saved_restore_token(ctl.virtual_src))
+                            .flatten(),
+                    );
                 }
                 inner = ctl.changed.wait(inner).unwrap();
             }
@@ -3047,7 +3092,11 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
                     token: Option<&str>|
          -> Result<(PortalSession, Option<Arc<PwCore>>), OpenFailure> {
             let session = if ctl.virtual_src {
-                PortalSession::open_virtual(cursor_mode, token)
+                if ctl.direct {
+                    PortalSession::open_mutter(devices, cursor_mode)
+                } else {
+                    PortalSession::open_virtual(cursor_mode, token)
+                }
             } else {
                 PortalSession::open(ctl.capture, devices, cursor_mode, token)
             }
@@ -3091,6 +3140,7 @@ fn portal_thread(ctl: Arc<PortalCtl>) {
             // session with input is retried whole rather than replaced by one without it.
             if ctl.capture
                 && ctl.devices != 0
+                && !ctl.direct
                 && (!reopening || capture_only)
                 && let Err(OpenFailure::Portal(e)) = &opened
             {
@@ -3334,6 +3384,17 @@ fn portal_capture_loop(
             recovering = true;
             let why = format!("output {index}: {what}");
             if !ctl.lose_session(epoch, why.clone()) {
+                return Err(why);
+            }
+            continue;
+        }
+        if let Some(l) = ctl.live()
+            && l.session.ended()
+        {
+            stream = None;
+            recovering = true;
+            let why = format!("output {index}: Mutter ended the session");
+            if !ctl.lose_session(l.epoch, why.clone()) {
                 return Err(why);
             }
             continue;
@@ -5509,6 +5570,7 @@ mod tests {
             capture: true,
             devices: 0,
             virtual_src: true,
+            direct: false,
         };
         assert!(virtual_ctl.recovery_ended("stream failed".into()));
         let inner = virtual_ctl.inner.lock().unwrap();
@@ -5528,6 +5590,7 @@ mod tests {
             capture: true,
             devices: 0,
             virtual_src: false,
+            direct: false,
         };
         assert!(!host_ctl.recovery_ended("stream failed".into()));
         assert!(host_ctl.dead());
@@ -5550,6 +5613,7 @@ mod tests {
             capture: true,
             devices: 0,
             virtual_src: false,
+            direct: false,
         };
         assert!(ctl.session_lost(1, "stale".into()));
         ctl.stream_recovered(1);

@@ -34,15 +34,16 @@
  * shortcut's key whose keyup the OS swallowed is let go once its modifiers
  * are up and the autorepeat a held key would give is overdue; an Alt chord's
  * key goes at once while the session has shown no autorepeat of its kind. IME
- * composition streams the preedit as momentary presses diffed per codepoint;
- * a shortcut chord pressed mid-composition is held until the commit lands so
- * it applies after the text. A soft keyboard types into the off-screen assist
- * field, whose value is mirrored to the server by the same diff and emptied
- * once nothing composes in it. Chords on non-Latin layouts resolve from the
- * physical key position, and a chord whose modifier keydown never reached the
- * server is sent self-contained, wrapped in the missing modifiers. macOS
- * Command is remapped onto Control, and Windows defers a ControlLeft keydown
- * briefly to tell AltGr apart.
+ * composition streams the preedit as momentary presses diffed per codepoint,
+ * or, under `ime_preedit` `page`, shows it in a box on the page and sends
+ * only the commit; a shortcut chord pressed mid-composition is held until the
+ * commit lands so it applies after the text. A soft keyboard types into the
+ * off-screen assist field, whose value is mirrored to the server by the same
+ * diff and emptied once nothing composes in it. Chords on non-Latin layouts
+ * resolve from the physical key position, and a chord whose modifier keydown
+ * never reached the server is sent self-contained, wrapped in the missing
+ * modifiers. macOS Command is remapped onto Control, and Windows defers a
+ * ControlLeft keydown briefly to tell AltGr apart.
  *
  * Pointer: absolute positions map through the presenting sink (the canvas or
  * `<video>` box) where the stream has a fixed size, and through the element's
@@ -457,6 +458,9 @@ const FLICK_INTERVAL_MIN_MS = 16;
  * the caret, so they land under the remote text field clicked into.
  */
 const COMPOSITION_LINE_PX = 24;
+
+/** The smallest and the largest text, in CSS pixels, of the box a preedit is shown in (`_showCompositionBox`). */
+const COMPOSITION_FONT_PX = [13, 17] as const;
 
 /**
  * Slack, in milliseconds, past the time a held key's next autorepeat is due
@@ -2003,6 +2007,8 @@ export class Input {
     _altKeysymByCode!: Map<string, number | null>;
     isComposing!: boolean;
     compositionString!: string;
+    /** The box a preedit is shown in while `preeditOnPage` holds and there is one (`_showCompositionBox`). */
+    _compositionBox!: HTMLElement | null;
     _suppressDeadComposition!: boolean;
     _suppressDeadCompositionArmedAt!: number;
     _pendingChord!: PendingChord | null;
@@ -2224,6 +2230,7 @@ export class Input {
         this._altKeysymByCode = new Map();
         this.isComposing = false;
         this.compositionString = "";
+        this._compositionBox = null;
         /** True while suppressing a macOS Option dead-key composition under `macOptionAsAlt`. */
         this._suppressDeadComposition = false;
         /** Timestamp of a macOS Option dead-key keydown that may trigger a composition immediately after. */
@@ -2356,6 +2363,21 @@ export class Input {
      * method; a soft keyboard types into the assist field either way.
      */
     static keysOnly = false;
+
+    /**
+     * Whether a preedit is shown on the page rather than typed into the
+     * remote program: the `ime_preedit` setting at `page`, which the core
+     * pushes through `setPreeditOnPage`. Streamed as keys, the preedit is
+     * acted on there: a program that completes inline selects the rest of a
+     * word after each letter, so the BackSpace that takes the preedit back at
+     * the commit removes the completion and a letter stays in front of the
+     * commit, and an editor in a command mode or a game takes the letters and
+     * BackSpaces as commands. On the page the program meets only the commit.
+     * Off by default: the program draws the preedit at its own caret, where
+     * the page's box can stand only at a caret the session reports, or else
+     * at the last click. The assist field streams its text either way.
+     */
+    static preeditOnPage = false;
 
     /**
      * Whether an Apple client's Option keys reach the session as `Alt_L` and
@@ -3355,11 +3377,76 @@ export class Input {
      * Streams a preedit change as backspaces and momentary presses, diffed
      * per codepoint rather than UTF-16 unit: an astral character is one keysym
      * and one backspace on the server, and its surrogate halves are not
-     * keysyms.
-     * @param newText
+     * keysyms. Under `preeditOnPage` it is shown on the page instead and
+     * nothing is sent.
+     * @param newText The preedit as it stands; empty takes it back.
      */
     _updateCompositionText(newText: string): void {
+        if (Input.preeditOnPage) {
+            this.compositionString = newText || "";
+            this._showCompositionBox(this.compositionString);
+            return;
+        }
         this.compositionString = this._streamTextDiff(this.compositionString, newText || "", true);
+    }
+
+    /**
+     * Sends a composition's commit where the preedit stood: diffed against
+     * the streamed preedit, or, with the preedit on the page, whole, as the
+     * session holds none of it.
+     * @param text The commit.
+     */
+    _commitCompositionText(text: string): void {
+        if (!Input.preeditOnPage) {
+            this._updateCompositionText(text);
+            return;
+        }
+        this._updateCompositionText("");
+        this._streamTextDiff("", text, true);
+    }
+
+    /**
+     * Shows a preedit in a box over the stream, at the overlay's caret, where
+     * the input method's candidates open too (`_anchorComposition`): the
+     * caret the session reports, else the last click. Many programs report
+     * their caret one key late, terminals and GTK's among them, so beside a
+     * reported caret the box starts a little to its right and covers none of
+     * the text before it. It takes no pointer events and is hidden from
+     * assistive technology, which reads the input method's own window.
+     * @param text The preedit; empty removes the box.
+     */
+    _showCompositionBox(text: string): void {
+        let box = this._compositionBox;
+        if (!text) {
+            if (box) box.remove();
+            this._compositionBox = null;
+            return;
+        }
+        const el = this.element;
+        if (!el || typeof el.getBoundingClientRect !== 'function') return;
+        if (!box) {
+            box = this._compositionBox = document.createElement('div');
+            box.className = 'selkies-ime-preedit';
+            box.setAttribute('aria-hidden', 'true');
+            box.style.cssText = 'position: fixed; z-index: 2147483647; pointer-events: none; box-sizing: border-box; ' +
+                'padding: 0 4px; border-radius: 3px; white-space: pre; overflow: hidden; text-decoration: underline; ' +
+                'font-family: sans-serif; background-color: #fff; color: #000; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);';
+            document.body.appendChild(box);
+        }
+        box.textContent = text;
+        const rect = el.getBoundingClientRect();
+        const scale = rect.width / (el.offsetWidth || rect.width || 1) || 1;
+        const px = (value: string): number => (parseFloat(value) || 0) * scale;
+        const line = px(el.style.lineHeight) || COMPOSITION_LINE_PX;
+        const font = Math.min(Math.max(line * 2 / 3, COMPOSITION_FONT_PX[0]), COMPOSITION_FONT_PX[1]);
+        box.style.maxWidth = `${rect.width}px`;
+        box.style.lineHeight = `${font * 1.4}px`;
+        box.style.fontSize = `${font}px`;
+        const gap = this._serverCaret ? line * 0.45 : 0;
+        const left = Math.min(rect.left + px(el.style.paddingLeft) + gap, rect.right - box.offsetWidth);
+        const top = Math.min(rect.top + px(el.style.paddingTop) + (line - box.offsetHeight) / 2, rect.bottom - box.offsetHeight);
+        box.style.left = `${Math.max(left, rect.left)}px`;
+        box.style.top = `${Math.max(top, rect.top)}px`;
     }
 
     /**
@@ -3418,6 +3505,7 @@ export class Input {
         if (!this._guac_markEvent(event)) return;
         this.isComposing = true;
         this.compositionString = "";
+        this._showCompositionBox("");
         this._lastTextInputCommit = null;
         this._pendingChord = null;
         if (this._optionHeldAsAlt() || (this._suppressDeadCompositionArmedAt > 0 &&
@@ -3496,7 +3584,7 @@ export class Input {
             this._clearCompositionHostSoon();
             return;
         }
-        this._updateCompositionText(event.data);
+        this._commitCompositionText(event.data);
         this.isComposing = false;
         this.compositionString = "";
         this._clearCompositionHostSoon();
@@ -3592,7 +3680,8 @@ export class Input {
      * commit landing where it stood: WebKit commits a dead key's letter with
      * no update before it, so erasing after would take the letter and leave
      * the accent. A commit the composition's last update already streamed is
-     * the preedit as it stands, and is left there rather than typed twice.
+     * the preedit as it stands, and is left there rather than typed twice;
+     * with the preedit on the page nothing was streamed, so it is typed.
      */
     _handleTextInput(event: InputEvent): void {
         if (!event.data) return;
@@ -3601,7 +3690,7 @@ export class Input {
             return;
         }
         if (this._chordEchoPending()) return;
-        if (this.isComposing && this.compositionString === event.data) {
+        if (this.isComposing && this.compositionString === event.data && !Input.preeditOnPage) {
             // Blink's last update carried the commit, so the server holds it already.
             this.compositionString = "";
         } else {
@@ -5346,6 +5435,23 @@ export class Input {
     }
 
     /**
+     * Applies the `ime_preedit` setting at once. A composition under way in
+     * the overlay moves with it: its preedit is taken back from where it was
+     * shown and shown where the setting now says.
+     * @param enabled Whether the preedit is shown on the page.
+     */
+    setPreeditOnPage(enabled: boolean): void {
+        const want = !!enabled;
+        if (Input.preeditOnPage === want) return;
+        const moving = this.isComposing && !this._assistComposing && !this._suppressDeadComposition;
+        const preedit = this.compositionString;
+        if (moving) this._updateCompositionText("");
+        Input.preeditOnPage = want;
+        console.log(`Input: input method preedit shown ${want ? 'on the page' : 'in the remote program'}.`);
+        if (moving) this._updateCompositionText(preedit);
+    }
+
+    /**
      * Ends a composition under way in the overlay as a cancel: the preedit
      * streamed so far is erased and the state lowered. A field made read-only
      * mid-composition may never be sent its `compositionend`, and the keys
@@ -6477,8 +6583,13 @@ export class Input {
         }
     }
 
-    /** Derives the client-to-frame mapping of the element (letterbox offset and scale) into `this.m`, or null when it has no size. */
+    /**
+     * Derives the client-to-frame mapping of the element (letterbox offset and
+     * scale) into `this.m`, or null when it has no size. A preedit box shown
+     * on the page is placed again, as the element it sits over may have moved.
+     */
     _windowMath(): void {
+        if (this._compositionBox) this._showCompositionBox(this.compositionString);
         this._pointerScaleFrame = null;
         const elementRect = this.element.getBoundingClientRect();
         const windowW = elementRect.width; const windowH = elementRect.height;
@@ -6984,13 +7095,22 @@ export class Input {
         this.detach_context();
     }
 
-    /** Removes the input context listeners, releases every key and button, and exits pointer lock. */
+    /**
+     * Removes the input context listeners, releases every key and button, and
+     * exits pointer lock. A composition under way is dropped without a key:
+     * its end will not be heard, and the keys after a new attach would be
+     * taken for the input method's.
+     */
     detach_context(): void {
         this._stopKeyHeartbeat();
         removeListeners(this.listeners_context);
         this.listeners_context = [];
         this.element.style.cursor = 'auto';
         this.cursorDiv.style.display = 'none';
+        this._showCompositionBox("");
+        this.isComposing = false;
+        this.compositionString = "";
+        this._pendingChord = null;
         this.send("kr");
         this.resetKeyboard();
         this._activeTouches.clear();

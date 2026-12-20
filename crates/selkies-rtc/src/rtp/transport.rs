@@ -102,8 +102,8 @@ impl<S: PacketSink> PacedTransport<S> {
         next
     }
 
-    /// Send one SCTP packet through the pacer as the data class: ahead of queued video, behind
-    /// audio and RTCP. The driver holds its senders while `Pacer::data_blocked`.
+    /// Send one SCTP packet through the pacer as the data class: ahead of queued video for a
+    /// burst (`pacer::DATA_AHEAD_BYTES`), behind audio and RTCP. The driver holds its senders while `Pacer::data_blocked`.
     pub fn send_data(&mut self, data: Bytes, now: f64) -> Result<(), SinkError> {
         match self.pacer.as_mut() {
             None => self.sink.send_data(&data),

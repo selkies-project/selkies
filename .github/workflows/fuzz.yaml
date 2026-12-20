@@ -63,3 +63,5 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           sanitizer: address
           mode: prune
+          # Shared by every target; the sdp corpus alone outgrew its part of the default 600
+          fuzz-seconds: 3600

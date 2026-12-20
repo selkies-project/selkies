@@ -818,6 +818,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "ime_preedit",
+        kind: Kind::Enum,
+        default: "remote",
+        help: "Where the text a client input method is composing is shown before it is committed. remote: typed into the session's program as keys, replaced as it changes, and taken back with BackSpace at the commit, so it shows at the caret the program draws. page: shown in a box over the stream, at the caret the session reports or else where the page was last clicked, and only the commit is sent. Choose page where programs act on each key: one that completes inline, such as a browser's address bar, keeps a letter of the preedit in front of the commit, and an editor in a command mode or a game takes the letters as commands. The on-screen keyboard's text field sends its text as it changes in either mode. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &["remote", "page"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "mac_option_as_alt",
         kind: Kind::Bool,
         default: "False",
@@ -3193,6 +3207,10 @@ impl Settings {
 
     pub fn keyboard_keys_only(&self) -> BoolSetting {
         self.bool_setting("keyboard_keys_only")
+    }
+
+    pub fn ime_preedit(&self) -> &str {
+        self.str_value("ime_preedit")
     }
 
     pub fn mac_option_as_alt(&self) -> BoolSetting {

@@ -13,7 +13,8 @@
 //! cannot corrupt the paste, the write's baseline keeps the monitor from echoing the injected
 //! text back to the clients, and the text is offered as a secret so a clipboard history
 //! (Klipper) neither records nor re-offers each typed character. The restore waits for the
-//! paste's fetch where the app compositor's selection reports its sends, else a fixed margin.
+//! paste's fetch, and the app's read of it, where the app compositor's selection reports its
+//! sends, else a fixed margin.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -31,6 +32,9 @@ pub const PASTE_FETCH: Duration = Duration::from_millis(150);
 /// Where pixelflux's data-control source reports its sends, the restore follows the fetch
 /// itself, waiting this long at most for an app that never pastes.
 pub const PASTE_FETCH_MAX: Duration = Duration::from_millis(500);
+/// How long an app sent a text keeps the selection it is reading: the send ends as the text is
+/// in the pipe, and GTK drops a read still running when the selection changes.
+pub const PASTE_READ: Duration = Duration::from_millis(100);
 /// The focused app's margin to receive the new offer before the chord.
 const OFFER_SETTLE: Duration = Duration::from_millis(20);
 const SHIFT_L: u32 = 0xFFE1;
@@ -115,7 +119,9 @@ impl Clipboard {
         match sends {
             None => tokio::time::sleep(PASTE_FETCH).await,
             Some(comp) => {
-                self.paste_fetched(comp, seen).await?;
+                if self.paste_fetched(comp, seen).await? {
+                    tokio::time::sleep(PASTE_READ).await;
+                }
             }
         }
         match previous {

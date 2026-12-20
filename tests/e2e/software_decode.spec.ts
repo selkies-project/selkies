@@ -693,8 +693,13 @@ async function blockHidden({ res: r, host, url }: Block): Promise<void> {
     client = await openClient(url, { encoder: 'h264enc', query: 'offscreen_worker=false', hidden: true });
     try {
         const { page } = client;
-        const paused = "Received STOP_VIDEO for 'primary'";
-        const sawPause = await host.saw(paused, 20, mark);
+        // The page pauses on the server's settings, which can reach it while it still probes its
+        // decoders for its own: the display then starts with its video off.
+        const paused = ["Received STOP_VIDEO for 'primary'", "Display 'primary' starts with video off"];
+        let sawPause = false;
+        for (const until = Date.now() + 20_000; !sawPause && Date.now() < until;) {
+            for (const line of paused) sawPause ||= await host.saw(line, 0.25, mark);
+        }
         r.check('hidden on connect: the page pauses its video', sawPause);
         await sleep(2000);
         const chunks = await chunksOf(page);

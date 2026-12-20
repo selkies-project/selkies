@@ -46,7 +46,7 @@ import { resolveSpec, resolveBoolean, resolveString, isEncoderBackends, isSettin
     USE_PAINT_OVER_QUALITY_SPEC, VIDEO_LOSSLESS_STILL_SPEC, USE_CPU_SPEC, FORCE_ALIGNED_RESOLUTION_SPEC, softwareChoiceAvailable,
     tenBitStream, CPU_ENCODE_THREADING_SPEC, cpuEncodeThreadingApplies, cbrForcesTurbo,
     MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC, MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC,
-    KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
+    KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, IME_PREEDIT_MODES, MAC_OPTION_AS_ALT_SPEC,
     type SettingSpec } from "../../../selkies-web-core/lib/conditional-settings.ts";
 import { getPrefixedKey, computeRenderableSettings, getLastServerSettings,
     getLastEffectiveCursorState, getLastAudioDevices, isSecondaryDisplay, onCoreMessage, serverSettingsOf, type ServerSetting, type ServerSettings } from "@/utils";
@@ -288,6 +288,7 @@ export function useStreamSettings() {
         manualActive: !!readStored("manual_width") || serverSettings?.manual_resolution?.value === true,
         encoderBackends: isEncoderBackends(serverSettings?.encoder_backends?.value) ? serverSettings.encoder_backends.value : undefined,
         allowedRateControl: serverSettings?.rate_control_mode?.allowed || rateControlOptions,
+        allowedImePreedit: serverSettings?.ime_preedit?.allowed,
         macDesktop: isMacDesktop(),
     };
     /**
@@ -434,6 +435,8 @@ export function useStreamSettings() {
     const [keyboardKeysOnly, setKeyboardKeysOnly] = useConditionalSetting(KEYBOARD_KEYS_ONLY_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [mediaArtwork, setMediaArtwork] = useConditionalSetting(MEDIA_ARTWORK_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     const [mediaKeys, setMediaKeys] = useConditionalSetting(MEDIA_KEYS_SPEC, serverSettings, conditionalCtx, resolveBoolean);
+    const [imePreedit, setImePreedit] = useConditionalSetting(IME_PREEDIT_SPEC, serverSettings, conditionalCtx, resolveString);
+    const preeditOnPage = imePreedit === IME_PREEDIT_MODES[1];
     const [macOptionAsAlt, setMacOptionAsAlt] = useConditionalSetting(MAC_OPTION_AS_ALT_SPEC, serverSettings, conditionalCtx, resolveBoolean);
     /**
      * The cursor mode the core reports as actually in effect (multi-monitor
@@ -827,6 +830,7 @@ export function useStreamSettings() {
         macCmdAsCtrl: renderable.macCmdAsCtrl,
         macCtrlClickAsRightClick: renderable.macCtrlClickAsRightClick,
         keyboardKeysOnly: renderable.keyboardKeysOnly,
+        imePreedit: renderable.imePreedit,
         macOptionAsAlt: renderable.macOptionAsAlt,
         mediaArtwork: renderable.mediaArtwork,
         mediaKeys: renderable.mediaKeys,
@@ -897,6 +901,8 @@ export function useStreamSettings() {
         keyboardKeysOnly, toggleKeyboardKeysOnly: () => writeConditional(KEYBOARD_KEYS_ONLY_SPEC, !keyboardKeysOnly, setKeyboardKeysOnly, { persist: false }),
         mediaArtwork, toggleMediaArtwork: () => writeConditional(MEDIA_ARTWORK_SPEC, !mediaArtwork, setMediaArtwork, { persist: false }),
         mediaKeys, toggleMediaKeys: () => writeConditional(MEDIA_KEYS_SPEC, !mediaKeys, setMediaKeys, { persist: false }),
+        preeditOnPage, togglePreeditOnPage: () => writeConditional(IME_PREEDIT_SPEC,
+            IME_PREEDIT_MODES[preeditOnPage ? 0 : 1], setImePreedit, { persist: false }),
         macOptionAsAlt, toggleMacOptionAsAlt: () => writeConditional(MAC_OPTION_AS_ALT_SPEC, !macOptionAsAlt, setMacOptionAsAlt, { persist: false }),
         hidpiEnabled, toggleHidpi,
         hidpiDisabledReason: serverSettings?.enable_resize?.value === false ? 'sections.screen.hidpiDisabledNoResizeTitle'
