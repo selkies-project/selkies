@@ -72,7 +72,8 @@ re-checks and promotes a Virtual Display Driver output again on the resulting re
 The dialog also shows the installed Virtual Display
 Driver's status, with its virtual monitor add/remove stepper beside the **Displays** heading
 above the displays table and its advertised resolutions in a compact two-column list with
-add/apply controls. Changing
+add/apply controls. The stepper ranges from one to eight virtual monitors, since the driver
+treats a configured count of zero as one monitor. Changing
 the count or resolutions backs up and rewrites `C:\VirtualDisplayDriver\vdd_settings.xml`
 and reloads the driver by restarting its device (falling back to `SETDISPLAYCOUNT`); the
 server then refreshes its display count and layout.

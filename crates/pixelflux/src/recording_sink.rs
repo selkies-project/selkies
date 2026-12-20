@@ -466,7 +466,7 @@ mod cost_tests {
     //! The sink's isolation contract, measured: feeding a frame must cost nothing when no
     //! recorder is connected (empty-clients early return), microseconds when a healthy
     //! recorder drains its queue, and stay bounded (a lock + `try_send`, never a blocking
-    //! write) when a recorder stalls completely - until the bounded queue overflows and the
+    //! write) when a recorder stalls completely — until the bounded queue overflows and the
     //! client is dropped, returning the tap to idle cost.
 
     use super::*;
