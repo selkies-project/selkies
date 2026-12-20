@@ -1376,16 +1376,13 @@ async fn xclip_reads_a_hint_that_reads_as_nothing_as_a_secret() {
             // A stand-in answering `xclip -selection clipboard -o -t TARGET`, one file per case
             // since a script rewritten in place can be busy when it is run.
             let script = dir.path().join(format!("xclip-{n}-{m}"));
-            std::fs::write(
+            crate::session_screens::testing::script(
                 &script,
-                format!(
-                    "#!/bin/sh\ncase \"$5\" in\nTARGETS) printf 'UTF8_STRING\\n{hint}\\n' ;;\n\
-                     UTF8_STRING) printf '{HIDDEN_TEXT}' ;;\n*) {serves} ;;\nesac\n"
+                &format!(
+                    "case \"$5\" in\nTARGETS) printf 'UTF8_STRING\\n{hint}\\n' ;;\n\
+                     UTF8_STRING) printf '{HIDDEN_TEXT}' ;;\n*) {serves} ;;\nesac"
                 ),
-            )
-            .expect("script");
-            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .expect("chmod");
+            );
             *h.xclip.program.lock() = script.to_str().expect("path").into();
             let p = h.read(true).await.expect("xclip reads the copy");
             assert!(
