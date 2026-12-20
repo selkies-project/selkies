@@ -62,7 +62,7 @@ function isOn(toggle: InputToggle, value: unknown): boolean {
  * Whether a value is one a toggle's setting takes.
  * @param toggle The toggle.
  * @param value A dashboard pick.
- * @returns
+ * @returns True for a boolean where the setting is a boolean, or for one of the two names of a named setting.
  */
 function isValue(toggle: InputToggle, value: unknown): value is boolean | string {
   return toggle.named ? toggle.named.some((name) => name === value) : typeof value === 'boolean';
@@ -125,7 +125,8 @@ export function createInputToggles(io: {
     },
     resolve: (serverSettings) => {
       for (const toggle of INPUT_TOGGLES) {
-        const on = isOn(toggle, resolveSpec(toggle.spec, serverSettings, { macDesktop: isMacDesktop() }, io.readStored));
+        const on = isOn(toggle, resolveSpec(toggle.spec, serverSettings,
+          { macDesktop: isMacDesktop(), allowedImePreedit: serverSettings.ime_preedit?.allowed }, io.readStored));
         if (on !== values.get(toggle.spec.serverKey)) take(toggle, on);
       }
     },

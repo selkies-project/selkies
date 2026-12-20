@@ -6563,8 +6563,13 @@ export class Input {
         }
     }
 
-    /** Derives the client-to-frame mapping of the element (letterbox offset and scale) into `this.m`, or null when it has no size. */
+    /**
+     * Derives the client-to-frame mapping of the element (letterbox offset and
+     * scale) into `this.m`, or null when it has no size. A preedit box shown
+     * on the page is placed again, as the element it sits over may have moved.
+     */
     _windowMath(): void {
+        if (this._compositionBox) this._showCompositionBox(this.compositionString);
         this._pointerScaleFrame = null;
         const elementRect = this.element.getBoundingClientRect();
         const windowW = elementRect.width; const windowH = elementRect.height;
@@ -7061,7 +7066,12 @@ export class Input {
         this.detach_context();
     }
 
-    /** Removes the input context listeners, releases every key and button, and exits pointer lock. */
+    /**
+     * Removes the input context listeners, releases every key and button, and
+     * exits pointer lock. A composition under way is dropped without a key:
+     * its end will not be heard, and the keys after a new attach would be
+     * taken for the input method's.
+     */
     detach_context(): void {
         this._stopKeyHeartbeat();
         removeListeners(this.listeners_context);
@@ -7069,6 +7079,9 @@ export class Input {
         this.element.style.cursor = 'auto';
         this.cursorDiv.style.display = 'none';
         this._showCompositionBox("");
+        this.isComposing = false;
+        this.compositionString = "";
+        this._pendingChord = null;
         this.send("kr");
         this.resetKeyboard();
         this._activeTouches.clear();

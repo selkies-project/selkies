@@ -424,14 +424,16 @@ export const IME_PREEDIT_MODES = ["remote", "page"] as const;
 /**
  * Where the text an input method composes is shown: typed into the remote
  * program as keys (`remote`, unless chosen or set otherwise) or in a box on
- * the page, with only the commit sent (`page`). The core owns it, applying
- * and persisting it on the propagated message.
+ * the page, with only the commit sent (`page`). A stored choice counts only
+ * while the server allows it (`allowedImePreedit`). The core owns it,
+ * applying and persisting it on the propagated message.
  */
 export const IME_PREEDIT_SPEC: SettingSpec = {
     id: "ime_preedit",
     serverKey: "ime_preedit",
     storageKey: "ime_preedit",
-    isValid: (v) => IME_PREEDIT_MODES.some((mode) => mode === v),
+    isValid: (v, ctx) => IME_PREEDIT_MODES.some((mode) => mode === v)
+        && (!Array.isArray(ctx.allowedImePreedit) || ctx.allowedImePreedit.includes(v)),
     fallback: IME_PREEDIT_MODES[0],
     propagate: (value, _ctx, io) => io.postToCore({ type: "setImePreedit", value }),
 };
