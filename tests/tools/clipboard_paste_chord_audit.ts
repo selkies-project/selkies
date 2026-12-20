@@ -17,7 +17,8 @@
  * A newer send ends an older one still under way, also where it sends nothing,
  * as a copy of what the session holds and a dashboard push of it do. A payload that fits one message is sent only if its send is still the newest
  * once the worker has encoded it, since on the server it would end the newer
- * transfer. The bridge is loaded with the worker module Vite inlines left
+ * transfer. A read of the local clipboard that ends after a newer one found its
+ * copy sends nothing. The bridge is loaded with the worker module Vite inlines left
  * out, and encodes through a stand-in.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
@@ -79,9 +80,11 @@ Object.assign(globalThis, {
 let readPermission: PermissionState | null = null;
 /** What the local clipboard holds. */
 const COPIED = 'a large copy';
+/** Reads the local clipboard. */
+let readText = (): Promise<string> => Promise.resolve(COPIED);
 Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    get: () => (readPermission === null ? { clipboard: { readText: () => Promise.resolve(COPIED) } } : {
+    get: () => (readPermission === null ? { clipboard: { readText: (): Promise<string> => readText() } } : {
         permissions: {
             query: () => Promise.resolve({ state: readPermission, addEventListener: () => {} }),
         },
@@ -450,6 +453,34 @@ for (const isChromium of [true, false]) {
     encoded();
     await sending;
     check('a send that a newer one overtakes while its one message is encoded sends nothing', sent.length === 0, `sent=${JSON.stringify(sent)}`);
+}
+
+// A read of a large copy still under way when a newer copy is read: the older one lands nothing, whatever it ends on.
+{
+    const clipboardSync = createClipboardSync({ sendRequest: () => {} });
+    const sent: unknown[] = [];
+    const sendClipboardData = (data: string | ArrayBuffer): Promise<void> => { sent.push(data); return Promise.resolve(); };
+    const waiting: ((text: string) => void)[] = [];
+    readPermission = null;
+    readText = () => new Promise((r) => { waiting.push(r); });
+    const sender = createLocalClipboardSender({ isChromium: true, isSharedMode: () => false, canSync: () => true, canRead: () => true, binaryEnabled: () => false, sendClipboardData, clipboardSync });
+    const older = sender.readAndSend();
+    const newer = sender.readAndSend();
+    await settle();
+    waiting[1]('the newer copy');
+    await newer.catch(() => {});
+    waiting[0]('the older copy');
+    await older;
+    await settle();
+    check('a read that ends after a newer one has sent its copy sends nothing', sent.length === 1 && sent[0] === 'the newer copy', `sent=${JSON.stringify(sent)}`);
+    // Where the newer read finds nothing, the older one still counts.
+    const again = sender.readAndSend();
+    const empty = sender.readAndSend();
+    await settle();
+    waiting[3]('');
+    waiting[2]('a later copy');
+    await Promise.all([again, empty]);
+    check('... and one that ends after an empty read sends its copy', sent.length === 2 && sent[1] === 'a later copy', `sent=${JSON.stringify(sent)}`);
 }
 
 process.exit(failed ? 1 : 0);
