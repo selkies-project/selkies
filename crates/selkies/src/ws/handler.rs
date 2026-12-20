@@ -1050,6 +1050,10 @@ impl Connection {
                 if let Some(d) = service.st.lock().displays.get_mut(display_id) {
                     d.video_active = active;
                 }
+                if !active {
+                    // No pass may follow to stop what the last page left running.
+                    service.stop_capture_for_display(display_id).await;
+                }
                 if let Some(link) = service.link(display_id) {
                     link.lock().forget_path();
                 }

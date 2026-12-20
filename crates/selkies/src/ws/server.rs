@@ -2781,9 +2781,12 @@ impl WsService {
 
     /// The `video_active` a session owner's fresh page starts with: an off state pauses this
     /// socket, so a capture a shared viewer starts meanwhile is not delivered to it, and while
-    /// viewers consume the capture it keeps running for them.
+    /// viewers consume the capture it keeps running for them. A page that opened hidden can have
+    /// paused already: its `STOP_VIDEO` answers the server's settings, which wait on none of its
+    /// own.
     pub(crate) fn video_start_state(&self, client: ClientId, display_id: &str) -> bool {
-        if settings().pipeline_starts_on("video", display_id, false) {
+        let paused = self.reg.lock().video_paused.contains(&client);
+        if !paused && settings().pipeline_starts_on("video", display_id, false) {
             return true;
         }
         if display_id == PRIMARY_DISPLAY {
