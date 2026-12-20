@@ -116,8 +116,9 @@ struct Tracker {
     /// A caret move from another object of the focused field's application, which counts once
     /// a walk up its parents reaches the field.
     unconfirmed: Option<(Object, i32)>,
-    /// A field whose caret moved while no focus was known, which takes it where its state says
-    /// it is focused: the listener can start after the focus last moved.
+    /// An object whose caret moved while no focus was known: it, or the ancestor it reports
+    /// for, takes the focus where its state says it is focused, since the listener can start
+    /// after the focus last moved.
     candidate: Option<(Object, i32)>,
     dirty: bool,
 }
@@ -339,15 +340,30 @@ async fn listen(address: &str, tell: &mut impl FnMut(Option<TextCaret>)) -> zbus
         }
         if tracker.focus.is_none()
             && let Some((object, offset)) = tracker.candidate.take()
-            && focused(&conn, &object).await
         {
-            tracker.focus = Some(object);
-            tracker.offset = Some(offset);
-            tracker.dirty = true;
+            if focused(&conn, &object).await {
+                tracker.focus = Some(object);
+                tracker.moved(None, offset);
+            } else if let Some(field) = ancestor(
+                &object,
+                async |o| parent_of(&conn, o).await,
+                async |o| focused(&conn, o).await,
+            )
+            .await
+            {
+                tracker.focus = Some(field);
+                tracker.moved(Some(object), offset);
+            }
         }
         if let Some((object, offset)) = tracker.unconfirmed.take()
             && let Some(focus) = &tracker.focus
-            && descends(&conn, &object, focus).await
+            && ancestor(
+                &object,
+                async |o| parent_of(&conn, o).await,
+                async |o| o == focus,
+            )
+            .await
+            .is_some()
         {
             tracker.moved(Some(object), offset);
         }
@@ -414,18 +430,26 @@ async fn parent_of(conn: &Connection, object: &Object) -> Option<Object> {
     })
 }
 
-/// Whether `field` is among the first [`ANCESTRY`] ancestors of `object`, the walk stopping
-/// at the first parent another connection owns.
-async fn descends(conn: &Connection, object: &Object, field: &Object) -> bool {
-    let mut parent = parent_of(conn, object).await;
-    for _ in 1..ANCESTRY {
-        match parent {
-            Some(p) if p == *field => return true,
-            Some(p) if p.owner == field.owner => parent = parent_of(conn, &p).await,
-            _ => return false,
+/// The nearest of the first [`ANCESTRY`] ancestors of `object` that `wanted` takes, the walk
+/// stopping at the first parent another connection owns.
+async fn ancestor(
+    object: &Object,
+    parent: impl AsyncFn(&Object) -> Option<Object>,
+    wanted: impl AsyncFn(&Object) -> bool,
+) -> Option<Object> {
+    let mut at = parent(object).await?;
+    for level in 1..=ANCESTRY {
+        if at.owner != object.owner {
+            return None;
+        }
+        if wanted(&at).await {
+            return Some(at);
+        }
+        if level < ANCESTRY {
+            at = parent(&at).await?;
         }
     }
-    parent.as_ref() == Some(field)
+    None
 }
 
 /// Where a field's caret is: at the left of the character at its offset, else at the right of
@@ -589,5 +613,34 @@ mod tests {
             t.apply(Event::Caret(source.clone(), 2));
             assert_ne!(t.offset, Some(2), "a dropped source is walked again");
         }
+    }
+
+    /// The walk takes the nearest wanted ancestor within its limit and never leaves the
+    /// application.
+    #[test]
+    fn the_walk_ends_at_its_limit_and_at_another_application() {
+        let walk = |from: &str, wanted: &str, foreign: &str| {
+            ancestor(
+                &object(":1.5", from),
+                async |o| {
+                    let path = o.path.rsplit_once('/')?.0;
+                    let owner = if path == foreign { ":1.7" } else { ":1.5" };
+                    (!path.is_empty()).then(|| object(owner, path))
+                },
+                async |o| o.path.ends_with(wanted),
+            )
+            .now_or_never()
+            .unwrap()
+            .map(|o| o.path)
+        };
+        assert_eq!(walk("/e/1/2/3/4", "/e", ""), Some("/e".into()));
+        assert_eq!(walk("/e/1/2/3/4/5", "/e", ""), None, "past the limit");
+        assert_eq!(walk("/e/x/e/1", "/e", ""), Some("/e/x/e".into()));
+        assert_eq!(walk("/e/1/2", "/e", "/e/1"), None, "another application");
+        assert_eq!(
+            walk("/e", "/e", ""),
+            None,
+            "the object itself is no ancestor"
+        );
     }
 }

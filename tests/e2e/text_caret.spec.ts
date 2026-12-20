@@ -33,7 +33,9 @@
 // once, and places its overlay's caret there without a click. On X11 a window
 // that is no accessible application (GTK with its bridge off) then takes the
 // focus, and the caret is withdrawn (`caret,none`), so the page's clicks place
-// the composition again; it comes back where it was with the entry's focus.
+// the composition again; it comes back where it was with the entry's focus. Last,
+// a Chromium editor, whose caret moves come from a paragraph inside the focused
+// element, is followed as well (`runEditor`).
 import { spawn, spawnSync, type ChildProcess, type ChildProcessByStdio } from 'node:child_process';
 import { createWriteStream, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -41,10 +43,10 @@ import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
-import { test } from '@playwright/test';
+import { chromium, test } from '@playwright/test';
 
 import { fields, numberOr, stringOr } from '../../web/selkies-web-core/lib/narrow.ts';
-import { launchChromium } from '../lib/browsers.ts';
+import { BROWSER_ARGS, launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { sleep, suiteOf, WORKDIR } from '../lib/env.ts';
 import { Host, runtimeDir } from '../lib/host.ts';
@@ -395,14 +397,93 @@ async function run(res: Checks, host: Host, mode: string, wm: boolean, x11: bool
     }
 }
 
-for (const which of ['ws', 'wr', 'wm', 'x11', 'x11-wr']) {
+/**
+ * A Chromium `contenteditable` editor in an X11 session. The focus stays on the editable root
+ * and the caret moves come from the paragraph the caret is in, so the caret the page holds is
+ * compared with the one the editor draws in the first paragraph, on a line of its own, and in
+ * a second paragraph. A server started again under the editor hears of no focus, which the
+ * editor already has, and follows its caret as well.
+ * @param res The checks.
+ * @param host The server's host.
+ */
+async function runEditor(res: Checks, host: Host): Promise<void> {
+    const bus = await A11yBus.start('x11-editor');
+    if (typeof bus === 'string') {
+        res.check('the session runs an accessibility bus', false, bus);
+        return;
+    }
+    const env = { ...process.env, DISPLAY: bus.display, DBUS_SESSION_BUS_ADDRESS: bus.session };
+    spawnSync('dbus-send', ['--session', '--print-reply', '--dest=org.a11y.Bus', '/org/a11y/bus', 'org.freedesktop.DBus.Properties.Set',
+        'string:org.a11y.Status', 'string:IsEnabled', 'variant:boolean:true'], { env, timeout: 5000 });
+    const app = await chromium.launch({
+        headless: false, executablePath: process.env.E2E_CHROME || undefined, env,
+        args: [...BROWSER_ARGS, '--force-renderer-accessibility', '--ozone-platform=x11', '--window-position=40,60', '--window-size=800,500'],
+    });
+    let browser: Browser | null = null;
+    try {
+        const editor = await (await app.newContext({ viewport: null })).newPage();
+        await editor.setContent('<title>pn-editor</title><body style="margin:60px;font:20px monospace"><div contenteditable style="outline:0"><p>x</p></div>');
+        const found = spawnSync('xdotool', ['search', '--sync', '--onlyvisible', '--name', 'pn-editor'], { encoding: 'utf8', env, timeout: 10_000 }).stdout?.trim().split('\n').pop();
+        res.check('the editor is on the display', found);
+        spawnSync('xdotool', ['windowfocus', '--sync', found ?? ''], { env, timeout: 5000 });
+        await editor.click('p');
+        await sleep(500);
+
+        let page: Page | null = null;
+        for (const [where, keys, text, want] of [
+            ['in its first paragraph', [], 'abc', 'xabc'],
+            ['on a new line of it', ['Shift+Enter'], 'de', 'xabc\nde'],
+            ['in a second paragraph', ['Enter'], 'fgh', 'xabc\nde\n\nfgh'],
+            ['once the server started again', null, 'ij', 'xabc\nde\n\nfghij'],
+        ] as const) {
+            if (!page || !keys) {
+                await browser?.close();
+                await host.stop();
+                const { url } = await host.start({ label: 'x11-editor', env: { SELKIES_ATSPI_CARET: 'true', DBUS_SESSION_BUS_ADDRESS: bus.session } });
+                browser = await launchChromium();
+                const [, opened, flowing] = await openPage(browser, url, 'websockets');
+                res.check('video flowing', flowing);
+                page = opened;
+                await page.focus('#overlayInput');
+                await sleep(500);
+            }
+            for (const key of keys ?? []) await page.keyboard.press(key);
+            await page.keyboard.type(text, { delay: 60 });
+            let drawn: unknown = null;
+            let held: unknown = null;
+            let near = false;
+            for (const until = Date.now() + 5000; !near && Date.now() < until; await sleep(100)) {
+                drawn = await editor.evaluate((): number[] | null => {
+                    const range = getSelection()?.getRangeAt(0).cloneRange();
+                    if (!range || range.startOffset === 0) return null;
+                    range.setStart(range.startContainer, range.startOffset - 1);
+                    const box = range.getBoundingClientRect();
+                    return [screenX + (outerWidth - innerWidth) / 2 + box.right, screenY + outerHeight - innerHeight + box.top, box.height];
+                });
+                held = await serverCaret(page);
+                const caret = fields(held);
+                near = Array.isArray(drawn) && Math.abs((numberOr(caret.x) ?? -1e9) - Number(drawn[0])) <= 3 && Math.abs((numberOr(caret.y) ?? -1e9) - Number(drawn[1])) <= 4;
+            }
+            const typed = await editor.innerText('div');
+            res.check(`the page holds the editor's caret ${where}`, near && typed.trimEnd() === want, { held, drawn, typed });
+        }
+    } finally {
+        await app.close();
+        await browser?.close();
+        await host.stop();
+        bus.stop();
+    }
+}
+
+for (const which of ['ws', 'wr', 'wm', 'x11', 'x11-wr', 'x11-editor']) {
     test(which, async () => {
         const mode = which.endsWith('wr') ? 'webrtc' : 'websockets';
         const x11 = which.startsWith('x11');
         const res = new Checks(`${x11 ? 'x11' : 'wayland'}-text-caret-${which.replace(/^x11-?/, '') || 'ws'}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await run(res, host, mode, which === 'wm' || x11, x11);
+            if (which === 'x11-editor') await runEditor(res, host);
+            else await run(res, host, mode, which === 'wm' || x11, x11);
         } finally {
             await host.close();
         }
