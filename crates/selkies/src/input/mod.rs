@@ -76,7 +76,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::clipboard::{Clipboard, PasteKeys};
+use crate::clipboard::{Clipboard, PasteKeys, Pasted};
 use crate::core::DisplayId;
 pub use crate::gamepad::ConnId;
 use crate::gamepad::GamepadSlots;
@@ -193,9 +193,8 @@ pub trait ClipboardSink: Send + Sync {
     /// Hold a paste chord (Ctrl+V, Shift+Insert, its modifier held) until the PNG of a client's
     /// image is on the clipboard, bounded.
     async fn paste_hold(&self, keysym: u32);
-    /// Type `text` by pasting it through the session clipboard, the chord riding `keys`; true
-    /// once the chord is sent.
-    async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> bool;
+    /// Type `text` by pasting it through the session clipboard, the chord riding `keys`.
+    async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> Pasted;
     /// Wake the clipboard monitor when a separate app compositor is adopted so it arms its
     /// selection watch without waiting out the current tick.
     fn notify_app_compositor(&self) {}
@@ -212,7 +211,7 @@ impl ClipboardSink for Arc<Clipboard> {
         self.paste_waits_for_png(keysym, |_| true).await;
     }
 
-    async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> bool {
+    async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> Pasted {
         self.inject_text_via_clipboard(text, keys).await
     }
 
@@ -244,8 +243,8 @@ impl GamepadSink for NullSink {
 impl ClipboardSink for NullSink {
     async fn handle(&self, _conn: ConnId, _msg: &str) {}
     async fn paste_hold(&self, _keysym: u32) {}
-    async fn paste_text(&self, _text: &str, _keys: &dyn PasteKeys) -> bool {
-        false
+    async fn paste_text(&self, _text: &str, _keys: &dyn PasteKeys) -> Pasted {
+        Pasted::Failed
     }
 }
 

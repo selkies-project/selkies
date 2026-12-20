@@ -36,9 +36,10 @@ use super::command::{
 };
 use super::cursor::{CursorEncoder, CursorMessage, DEFAULT_MAX_CURSOR_SIZE};
 use super::keysyms::{
-    self, KEYSYM_CAPS_LOCK, cyrillic_to_qwerty, is_action_modifier, is_function_keysym,
-    is_level_modifier, is_modifier, is_printable, is_unicode_plane, keysym_to_character,
-    layout_text_keysym, lower_case_keysym, printable_codepoint, text_to_wayland_keysyms, xkey_name,
+    self, KEYSYM_CAPS_LOCK, cyrillic_to_qwerty, dead_key_keysyms, is_action_modifier,
+    is_function_keysym, is_level_modifier, is_modifier, is_printable, is_unicode_plane,
+    keysym_to_character, layout_text_keysym, lower_case_keysym, printable_codepoint,
+    text_to_wayland_keysyms, xkey_name,
 };
 use super::pointer::{PointerEcho, PointerTracker, caret_message};
 use super::seat::{CAPS_LOCKED, WaylandSeat};
@@ -46,7 +47,7 @@ use super::wayland_keymap::WaylandKeymapOwner;
 use super::x11_link::X11Link;
 use super::x11_worker::XWorker;
 use super::{ClipboardSink, GamepadSink, InputHost, NullSink, PointerSink, VirtualDeviceSink};
-use crate::clipboard::{PasteKeys, Session};
+use crate::clipboard::{PasteKeys, Pasted, Session};
 use crate::gamepad::ConnId;
 use crate::session_screens::app_jobs::{JobOp, Refused};
 use crate::session_screens::{AppCompositor, AppsRunner, JobHost};
@@ -792,7 +793,8 @@ impl Dispatcher {
     /// through its `org_kde_kwin_fake_input`, which every toolkit reads as keys
     /// ([`Self::fake_input_type`]), stretch by stretch ([`Self::fake_input_stretches`]), with
     /// only the characters its keymap cannot spell pasted via the clipboard in between, which
-    /// only a toolkit honoring the paste chord takes. Without the fake input the batch is one
+    /// only a toolkit honoring the paste chord takes; a lone one nothing took rides KWin's
+    /// temporary keymap after all. Without the fake input the batch is one
     /// paste. Never through the keymap overlay.
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
@@ -813,7 +815,15 @@ impl Dispatcher {
         let mut stretches = stretches.into_iter();
         while let Some(stretch) = stretches.next() {
             let Some(keysyms) = stretch.keysyms else {
-                self.paste_text_batch(&stretch.text).await;
+                let pasted = self.paste_text_batch(&stretch.text).await;
+                if pasted == Pasted::Ignored
+                    && let Some(keysym) = lone_keysym(&text)
+                {
+                    // For Qt, which reads KWin's temporary keymap, in a window that pastes nothing.
+                    if let Err(e) = self.fake_input_type(vec![keysym]).await {
+                        debug!(target: "input", "fake-input keysym not typed: {e}");
+                    }
+                }
                 continue;
             };
             match self.fake_input_type(keysyms).await {
@@ -836,10 +846,12 @@ impl Dispatcher {
     }
 
     /// Paste `text` via the clipboard, the last rung of [`Self::flush_text_buffer`].
-    async fn paste_text_batch(self: &Arc<Self>, text: &str) {
-        if !self.inject_text_via_clipboard(text).await {
+    async fn paste_text_batch(self: &Arc<Self>, text: &str) -> Pasted {
+        let pasted = self.inject_text_via_clipboard(text).await;
+        if pasted == Pasted::Failed {
             warn!(target: "input", "Batched text injection failed; {} chars dropped.", text.chars().count());
         }
+        pasted
     }
 
     async fn worker_item(self: &Arc<Self>, item: KeyItem, buffer: &mut String) {
@@ -1311,7 +1323,7 @@ impl Dispatcher {
             if let Some(ch) = keysym_to_character(keysym) {
                 let text = ch.to_string();
                 if let Err(e) = self.wl_type_text(&text).await
-                    && !self.inject_text_via_clipboard(&text).await
+                    && self.inject_text_via_clipboard(&text).await == Pasted::Failed
                 {
                     warn!(target: "input", "virtual-keyboard fallback failed: {e}");
                 }
@@ -1635,16 +1647,15 @@ impl Dispatcher {
     /// X11, and Xwayland's X clients read only after KWin put its own back, so they never see
     /// it, nor read the keys right behind it against the right keymap. So a letter the base
     /// keymap carries in lower case alone (Ä on `ch`) is that lower case between two Caps Lock
-    /// taps, as a keyboard of that layout types it. A lone keysym the base keymap cannot spell
-    /// at all still rides the fake input, for the toolkits that read it (Qt); among others (an
-    /// IME commit), each run of such characters is a stretch of its own for the paste, which
-    /// at least those take and Chromium sometimes does, and the rest is typed around it.
+    /// taps, and a character it carries a dead key for (ê) is that key and the one under it
+    /// ([`dead_key_keysyms`]), as a keyboard of that layout types them. Each run of characters
+    /// it cannot spell at all is a stretch of its own for the paste, and the rest is typed
+    /// around it.
     async fn fake_input_stretches(&self, text: &str) -> Vec<TextStretch> {
         let owned = self.ensure_wayland_keymap_owner().await;
         let st = self.state.lock();
         let owner = st.wl_keymap_owner.as_ref().filter(|_| owned);
         let resolves = |k: u32| owner.is_some_and(|o| o.resolves(k));
-        let lone = text.chars().filter_map(layout_text_keysym).count() <= 1;
         let mut stretches: Vec<TextStretch> = Vec::new();
         for ch in text.chars() {
             let keysyms = match layout_text_keysym(ch) {
@@ -1662,8 +1673,7 @@ impl Dispatcher {
                 Some(keysym) if resolves(keysym) => Some(vec![keysym]),
                 Some(keysym) => match lower_case_keysym(keysym).filter(|l| resolves(*l)) {
                     Some(lower) => Some(vec![KEYSYM_CAPS_LOCK, lower, KEYSYM_CAPS_LOCK]),
-                    None if lone => Some(vec![keysym]),
-                    None => None,
+                    None => dead_key_keysyms(ch, resolves).map(Vec::from),
                 },
             };
             match (keysyms, stretches.last_mut()) {
@@ -1752,7 +1762,7 @@ impl Dispatcher {
     /// `zwp_virtual_keyboard` nor KWin's keysym fake input, and between the stretches KWin's
     /// fake input types for what its keymap cannot spell. The chord rides this handler's own
     /// keys.
-    async fn inject_text_via_clipboard(self: &Arc<Self>, text: &str) -> bool {
+    async fn inject_text_via_clipboard(self: &Arc<Self>, text: &str) -> Pasted {
         let keys = PasteChord(self.clone());
         self.clipboard().paste_text(text, &keys).await
     }
@@ -2547,6 +2557,12 @@ impl Dispatcher {
     pub fn client_keyboard_layout(&self) -> Option<String> {
         self.state.lock().client_kb_layout.clone()
     }
+}
+
+/// The keysym of a text of one character.
+fn lone_keysym(text: &str) -> Option<u32> {
+    let mut keysyms = text.chars().filter_map(layout_text_keysym);
+    keysyms.next().filter(|_| keysyms.next().is_none())
 }
 
 /// A stretch of a text batch for KWin's fake input ([`Dispatcher::fake_input_stretches`]).

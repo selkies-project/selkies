@@ -21,7 +21,7 @@ use parking_lot::{Condvar, Mutex};
 
 use super::flavors::{FLAVORS_MIME, envelope, flavors, markup_has_text};
 use super::outbound::{CHUNK_SIZE, ClientId, ClipboardHost};
-use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PASTE_READ, PasteKeys};
+use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PASTE_READ, PasteKeys, Pasted};
 use super::x11::{Atoms, Reply, read_selection};
 use super::{
     Clipboard, CompositorClipboard, Entry, HostClipboard, PNG_WAIT, Payload, Policy, Session,
@@ -2097,7 +2097,10 @@ fn written(comp: &FakeCompositor) -> Vec<(Vec<u8>, bool)> {
 async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
     let (h, comp) = typing_handler(Some(("text/plain", b"before")), true);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("한국어", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("한국어", &keys).await,
+        Pasted::Ignored
+    );
     let writes = written(&comp);
     assert_eq!(
         writes[0],
@@ -2123,7 +2126,10 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
 
     let (h, comp) = typing_handler(None, true);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("組み合わせ", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("組み合わせ", &keys).await,
+        Pasted::Ignored
+    );
     assert_eq!(
         *comp.cleared.lock(),
         vec!["wayland-app"],
@@ -2133,7 +2139,10 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
 
     let (h, _comp) = typing_handler(Some(("text/plain", b"before")), true);
     let keys = FakeKeys::new(&[CTRL_L], None);
-    assert!(h.inject_text_via_clipboard("ㅎ", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("ㅎ", &keys).await,
+        Pasted::Ignored
+    );
     let sent = keys.keys.lock().clone();
     assert_eq!(
         sent[0],
@@ -2145,7 +2154,10 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
 
     let (h, comp) = typing_handler(Some(("image/png", b"\x89PNG")), true);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("text", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("text", &keys).await,
+        Pasted::Ignored
+    );
     let last = comp.app_writes.lock().last().unwrap().0.clone();
     assert_eq!(
         last,
@@ -2156,7 +2168,10 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
     let (h, comp) = typing_handler(Some(("text/plain", b"before")), true);
     *comp.app_write_ok.lock() = false;
     let keys = FakeKeys::new(&[], None);
-    assert!(!h.inject_text_via_clipboard("text", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("text", &keys).await,
+        Pasted::Failed
+    );
     assert!(
         keys.chord_of().is_empty(),
         "failed clipboard write sends no chord"
@@ -2165,15 +2180,19 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
     let (h, comp) = typing_handler(Some(("text/plain", b"before")), true);
     h.inject_active.store(true, Ordering::Relaxed);
     let keys = FakeKeys::new(&[], None);
-    assert!(
-        !h.inject_text_via_clipboard("text", &keys).await,
+    assert_eq!(
+        h.inject_text_via_clipboard("text", &keys).await,
+        Pasted::Failed,
         "reentry is refused while an injection is running"
     );
     assert!(comp.app_writes.lock().is_empty());
 
     let (h, comp) = typing_handler(Some(("text/plain", b"before")), false);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("direct", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("direct", &keys).await,
+        Pasted::Sent
+    );
     let offered: Vec<Vec<u8>> = comp
         .offers
         .lock()
@@ -2197,7 +2216,14 @@ async fn restored_after(fetches: &[(u64, &str)], early: &[&str]) -> Duration {
         .collect();
     *comp.served.lock() = early.iter().map(|m| m.to_string()).collect();
     let keys = FakeKeys::new(&[], Some(comp.clone()));
-    assert!(h.inject_text_via_clipboard("느린", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("느린", &keys).await,
+        if fetches.iter().any(|(_, m)| m.starts_with("text/")) {
+            Pasted::Sent
+        } else {
+            Pasted::Ignored
+        }
+    );
     let writes = comp.app_writes.lock();
     assert_eq!(
         writes.last().unwrap().0,
@@ -2375,7 +2401,10 @@ async fn a_writes_edge_is_spent_even_when_its_read_came_back_empty() {
 async fn typing_with_nothing_to_restore_leaves_no_cached_text() {
     let (h, comp) = typing_handler(None, false);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("typed", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("typed", &keys).await,
+        Pasted::Sent
+    );
     assert_eq!(
         comp.offers.lock().last().unwrap().0,
         text_entries(&[("text/plain", b"")]),
@@ -2393,7 +2422,10 @@ async fn a_rich_clipboard_is_restored_as_its_flavors() {
     let (h, comp) = typing_handler(None, true);
     comp.with_app(&[("text/html", b"<b>rich</b>"), ("text/plain", b"rich")]);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("typed", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("typed", &keys).await,
+        Pasted::Ignored
+    );
     let last = comp.app_writes.lock().last().unwrap().0.clone();
     let mimes: Vec<&str> = last.iter().map(|(m, _)| m.as_str()).collect();
     assert!(
@@ -3197,7 +3229,10 @@ async fn a_nested_compositor_moves_copies_through_the_real_data_control_client()
     let keys = FakeKeys::new(&[], None);
     assert!(h.write(Payload::text("before"), None).await);
     let start = Instant::now();
-    assert!(h.inject_text_via_clipboard("typed", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("typed", &keys).await,
+        Pasted::Sent
+    );
     assert!(
         start.elapsed() >= PASTE_FETCH_MAX,
         "an app that never fetches is waited for: {:?}",

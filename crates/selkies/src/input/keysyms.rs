@@ -290,6 +290,57 @@ pub fn lower_case_keysym(keysym: u32) -> Option<u32> {
     }
 }
 
+/// The dead keys a layout carries, each with the lower case letters it composes, every base
+/// ahead of its accented letter, as X's Compose tables have them.
+const DEAD_KEYS: [(u32, &str); 13] = [
+    (0xFE50, "aàeèiìnǹoòuùwẁyỳ"),
+    (0xFE51, "aácćeégǵiíkḱlĺmḿnńoópṕrŕsśuúwẃyýzź"),
+    (0xFE52, "aâcĉeêgĝhĥiîjĵoôsŝuûwŵyŷzẑ"),
+    (0xFE53, "aãeẽiĩnñoõuũvṽyỹ"),
+    (0xFE54, "aāeēgḡiīoōuūyȳ"),
+    (0xFE55, "aăeĕgğiĭoŏuŭ"),
+    (0xFE56, "aȧbḃcċdḋeėfḟgġhḣmṁnṅoȯpṗrṙsṡtṫwẇxẋyẏzż"),
+    (0xFE57, "aäeëhḧiïoötẗuüwẅxẍyÿ"),
+    (0xFE58, "aåuůwẘyẙ"),
+    (0xFE59, "oőuű"),
+    (0xFE5A, "aǎcčdďeěgǧhȟiǐjǰkǩlľnňoǒrřsštťuǔzž"),
+    (0xFE5B, "cçdḑeȩgģhḩkķlļnņrŗsştţ"),
+    (0xFE5C, "aąeęiįoǫuų"),
+];
+
+/// The keys that spell `ch` through a dead key, as a keyboard of a layout without a key for it
+/// types it: ê as `dead_circumflex` and `e`, ^ as `dead_circumflex` and the space bar. None
+/// where `resolves` misses either key, or no dead key spells it.
+pub fn dead_key_keysyms(ch: char, resolves: impl Fn(u32) -> bool) -> Option<[u32; 2]> {
+    let keys = match ch {
+        '`' => [0xFE50, 0x20],
+        '^' => [0xFE52, 0x20],
+        '~' => [0xFE53, 0x20],
+        _ => {
+            let mut lower = ch.to_lowercase();
+            let (Some(letter), None) = (lower.next(), lower.next()) else {
+                return None;
+            };
+            let (dead, base) = DEAD_KEYS.iter().find_map(|(dead, letters)| {
+                let mut pairs = letters.chars();
+                while let (Some(base), Some(accented)) = (pairs.next(), pairs.next()) {
+                    if accented == letter {
+                        return Some((*dead, base));
+                    }
+                }
+                None
+            })?;
+            let base = if letter == ch {
+                base
+            } else {
+                base.to_ascii_uppercase()
+            };
+            [dead, u32::from(base)]
+        }
+    };
+    keys.iter().all(|k| resolves(*k)).then_some(keys)
+}
+
 /// The X key name of a keysym the server-side table names (`KEYSYM_NAMES`): the spelling
 /// `xdotool key` accepts, and the set of keysyms the X11 injector treats as named keys.
 pub fn xkey_name(keysym: u32) -> Option<&'static str> {
@@ -409,6 +460,36 @@ mod tests {
             None,
             "Return decodes to a control code"
         );
+    }
+
+    /// Every accented letter of the table is its base and the dead key's mark, composed, and
+    /// X's Compose file spells the spacing accents with the space bar.
+    #[test]
+    fn a_dead_key_spells_what_the_keymap_has_no_key_for() {
+        let any = |_| true;
+        assert_eq!(dead_key_keysyms('ê', any), Some([0xFE52, 0x65]));
+        assert_eq!(dead_key_keysyms('Ê', any), Some([0xFE52, 0x45]));
+        assert_eq!(dead_key_keysyms('~', any), Some([0xFE53, 0x20]));
+        assert_eq!(dead_key_keysyms('ç', |k| k != 0xFE5B), None);
+        assert_eq!(dead_key_keysyms('e', any), None);
+        assert_eq!(dead_key_keysyms('漢', any), None);
+        for (dead, letters) in DEAD_KEYS {
+            let letters: Vec<char> = letters.chars().collect();
+            for pair in letters.chunks(2) {
+                let [base, accented] = pair else {
+                    panic!("{dead:x}: a base without its letter");
+                };
+                assert!(
+                    base.is_ascii_lowercase() && !accented.is_ascii(),
+                    "{pair:?}"
+                );
+                assert_eq!(
+                    dead_key_keysyms(*accented, any),
+                    Some([dead, u32::from(*base)]),
+                    "{pair:?}"
+                );
+            }
+        }
     }
 
     #[test]

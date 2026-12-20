@@ -92,7 +92,7 @@ use tokio::task::JoinHandle;
 
 pub use flavors::{Entry, FLAVORS_MIME};
 pub use outbound::{ClientId, ClipboardHost};
-pub use paste::PasteKeys;
+pub use paste::{PasteKeys, Pasted};
 pub use x11::X11Monitor;
 
 /// The target a password manager offers beside a secret it copies, valued `secret`
