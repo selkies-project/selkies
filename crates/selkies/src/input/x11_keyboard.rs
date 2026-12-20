@@ -87,6 +87,8 @@ pub struct XTestKeyboard<L: XLink> {
     /// Keysym to the keycode injected at press; release replays it and never re-resolves (the
     /// layout may shift mid-keystroke).
     pressed_kc: HashMap<u32, u8>,
+    /// Keysyms whose press no keycode could take, which the caller's fallback put down.
+    refused: HashSet<u32>,
 }
 
 impl<L: XLink> XTestKeyboard<L> {
@@ -117,6 +119,7 @@ impl<L: XLink> XTestKeyboard<L> {
             overlay_order: Vec::new(),
             settle_until: None,
             pressed_kc: HashMap::new(),
+            refused: HashSet::new(),
         }
     }
 
@@ -680,7 +683,14 @@ impl<L: XLink> XTestKeyboard<L> {
         neutralize: bool,
         held_keysyms: &[u32],
     ) -> Result<(), String> {
-        let (kc, mods, group) = self.resolve(keysym)?;
+        let (kc, mods, group) = match self.resolve(keysym) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                self.refused.insert(keysym);
+                return Err(e);
+            }
+        };
+        self.refused.remove(&keysym);
         self.settle();
         self.enter_group(keysym, group);
         let down = self.down_mod_keycodes(held_keysyms);
@@ -718,8 +728,10 @@ impl<L: XLink> XTestKeyboard<L> {
     /// re-resolved: the layout may have changed mid-keystroke, so a re-resolve of a tracked
     /// one could miss the key.
     ///
-    /// An untracked release is looked up without binding (`current_keycode`), and one that no
-    /// keycode carries is a no-op, as it is on Wayland: no key can be down for it. Binding it
+    /// The release of a press that failed fails as well, so it takes the caller's fallback as
+    /// the press did. Any other untracked release is looked up without binding
+    /// (`current_keycode`), and one that no keycode carries is a no-op, as it is on Wayland: no
+    /// key can be down for it. Binding it
     /// just to release it, as a keyboard reset does with every modifier the layout lacks
     /// (`Meta_R` and `Hyper_R` on a US layout), would put that keysym on a text spare that a
     /// character is later lent to, and Chromium on X11 keeps the keymap it read at startup
@@ -727,6 +739,9 @@ impl<L: XLink> XTestKeyboard<L> {
     /// on the latter), so an app started between the two reads that character's key as the
     /// modifier and drops it.
     pub fn release(&mut self, keysym: u32) -> Result<(), String> {
+        if self.refused.remove(&keysym) {
+            return Err(format!("no keycode took the press of keysym {keysym:#x}"));
+        }
         let kc = match self.pressed_kc.remove(&keysym) {
             Some(kc) => kc,
             None => match self.current_keycode(keysym) {
@@ -937,7 +952,8 @@ impl<L: XLink> XTestKeyboard<L> {
                 self.settle();
             }
             for ks in run {
-                if self.press(*ks, false, &[]).is_err() || self.release(*ks).is_err() {
+                let pressed = self.press(*ks, false, &[]);
+                if self.release(*ks).and(pressed).is_err() {
                     ok = false;
                     break;
                 }
@@ -1432,6 +1448,17 @@ mod tests {
             kb.link().recorded.lock().unwrap().changes.is_empty(),
             "without a bind"
         );
+    }
+
+    /// Where no keycode is left to bind, a press fails and goes to the caller's fallback, and
+    /// so does its release, once: the key is not left down.
+    #[test]
+    fn the_release_of_a_press_that_failed_fails_once() {
+        let mut kb = keyboard((8u8..=255).map(|kc| (kc, vec![0x61])).collect());
+        assert!(kb.press(HANGUL[0], true, &[]).is_err());
+        assert!(kb.release(HANGUL[0]).is_err(), "as its press did");
+        assert!(kb.release(HANGUL[0]).is_ok(), "nothing is down any more");
+        assert!(kb.link().presses().is_empty());
     }
 
     /// Each unbound letter waits out its bind's settle on the worker, never the runtime.
