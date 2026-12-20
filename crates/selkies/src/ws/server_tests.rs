@@ -3885,6 +3885,188 @@ fn a_request_during_a_pass_outlives_its_realized_read() {
     );
 }
 
+/// A compositor that realizes a size other than the one asked for, as Mutter does for a scaled
+/// virtual monitor, leaves the display asking for the page's size: a later `SETTINGS` without a
+/// size neither aligns what was realized again nor keeps the alignment it turns off, and the
+/// page asking for its size again is no new request.
+#[tokio::test]
+#[ignore = "run by a_cut_the_compositor_makes_is_not_asked_for_again, in a process of its own"]
+async fn a_cut_the_compositor_makes_in_its_process() {
+    if !crate::session_screens::testing::isolated() {
+        return;
+    }
+    crate::settings::install(crate::settings::Settings::parse(
+        &["--wayland=true".to_string()],
+        &|_| None,
+    ));
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(
+        r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"force_aligned_resolution":true,"tabId":"a"}"#,
+    )
+    .await;
+    let capture = rig.primary_capture();
+
+    // Aligned, 2254x1390 asks for 2240x1376; at scale 1.25 the compositor makes 2240x1370 of it.
+    *capture.geometry.lock() = Ok(Some((2240, 1370, 1.25)));
+    rig.service
+        .handle_resize("2254x1390", PRIMARY_DISPLAY)
+        .await;
+    sized(&rig);
+    page.say(r#"SETTINGS,{"scaling_dpi":120}"#).await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().all(|c| !c.contains("1360")),
+        "what the compositor realized is not aligned again: {asked:?}"
+    );
+    assert!(
+        asked.iter().any(|c| c.contains("(2240, 1376)")),
+        "the new density is applied at the size the page asked for: {asked:?}"
+    );
+
+    // Alignment off asks for the page's own size again.
+    *capture.geometry.lock() = Ok(Some((2250, 1390, 1.25)));
+    page.say(r#"SETTINGS,{"force_aligned_resolution":false}"#)
+        .await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().any(|c| c.contains("2254x1390")),
+        "alignment off is the page's size, not the aligned one kept: {asked:?}"
+    );
+
+    // The page asking for its size again, now realized as 2250x1390, changes nothing.
+    rig.service
+        .handle_resize("2254x1390", PRIMARY_DISPLAY)
+        .await;
+    let asked = sized(&rig);
+    assert!(
+        asked.is_empty(),
+        "a size the page already asked for is no new request: {asked:?}"
+    );
+}
+
+#[test]
+fn a_cut_the_compositor_makes_is_not_asked_for_again() {
+    crate::session_screens::testing::run_isolated(
+        "ws::server_tests::a_cut_the_compositor_makes_in_its_process",
+        &[],
+    );
+}
+
+/// A primary page that reports the whole extended screen is clamped to its own place in the
+/// layout, and the clamp ends its request: a later density change sizes the screen as it was laid
+/// out, never at the size the clamp refused.
+#[tokio::test]
+#[ignore = "run by a_density_change_keeps_a_clamped_primary_clamped, in a process of its own"]
+async fn a_density_change_keeps_a_clamped_primary_clamped_in_its_process() {
+    if !crate::session_screens::testing::isolated() {
+        return;
+    }
+    crate::settings::install(crate::settings::Settings::parse(
+        &["--wayland=true".to_string()],
+        &|_| None,
+    ));
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    settle().await;
+    *rig.primary_capture().geometry.lock() = Ok(Some((1280, 720, 1.0)));
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    rig.service.handle_resize("2080x720", PRIMARY_DISPLAY).await;
+    settle().await;
+    sized(&rig);
+    page.say(r#"SETTINGS,{"scaling_dpi":120}"#).await;
+    settle().await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().any(|c| c.starts_with("realize 120 primary")),
+        "the density reached the screen: {asked:?}"
+    );
+    assert!(
+        asked.iter().all(|c| !c.contains("2080")),
+        "the density is applied at the size the layout gave: {asked:?}"
+    );
+}
+
+#[test]
+fn a_density_change_keeps_a_clamped_primary_clamped() {
+    crate::session_screens::testing::run_isolated(
+        "ws::server_tests::a_density_change_keeps_a_clamped_primary_clamped_in_its_process",
+        &[],
+    );
+}
+
+/// Where the desktop keeps its own geometry no page asks for a size, so a density change sizes
+/// the screen at the size last read back from the desktop, not at the one it had at the start.
+#[tokio::test]
+#[ignore = "run by a_desktop_keeping_its_size_is_sized_as_read_back, in a process of its own"]
+async fn a_desktop_keeping_its_size_is_sized_as_read_back_in_its_process() {
+    if !crate::session_screens::testing::isolated() {
+        return;
+    }
+    crate::settings::install(crate::settings::Settings::parse(
+        &[
+            "--wayland=true".to_string(),
+            "--enable_resize=false".to_string(),
+        ],
+        &|_| None,
+    ));
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    settle().await;
+    *rig.primary_capture().geometry.lock() = Ok(Some((1600, 900, 1.0)));
+    rig.service
+        .sync_wayland_realized_geometry(PRIMARY_DISPLAY, false)
+        .await;
+    sized(&rig);
+    page.say(r#"SETTINGS,{"scaling_dpi":120}"#).await;
+    settle().await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().any(|c| c.contains("(1600, 900)")),
+        "the density is applied at the desktop's own size: {asked:?}"
+    );
+}
+
+#[test]
+fn a_desktop_keeping_its_size_is_sized_as_read_back() {
+    crate::session_screens::testing::run_isolated(
+        "ws::server_tests::a_desktop_keeping_its_size_is_sized_as_read_back_in_its_process",
+        &[],
+    );
+}
+
+/// A size an application sets ends the page's request, even one equal to what that request
+/// holds: turning alignment off then keeps the application's size.
+#[tokio::test]
+async fn a_size_an_application_sets_ends_the_pages_request() {
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(
+        r#"SETTINGS,{"initialClientWidth":1366,"initialClientHeight":768,"force_aligned_resolution":true,"tabId":"a"}"#,
+    )
+    .await;
+    settle().await;
+    rig.service
+        .set_stream_resolution(PRIMARY_DISPLAY, 1360, 768)
+        .await;
+    page.say(r#"SETTINGS,{"force_aligned_resolution":false}"#)
+        .await;
+    settle().await;
+    let st = rig.service.st.lock();
+    let d = &st.displays[PRIMARY_DISPLAY];
+    assert_eq!(
+        (d.width, d.height),
+        (1360, 768),
+        "the application's size is kept"
+    );
+}
+
 /// The desktop follows the primary display's page alone, through the shared sanitizer: a
 /// secondary's page and a viewer's ask for nothing, and a value outside the list asks for the
 /// server's own.
