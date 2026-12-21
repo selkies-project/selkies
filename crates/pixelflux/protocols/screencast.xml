@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="zkde_screencast_unstable_v1">
+  <copyright><![CDATA[
+    This Source Code Form is subject to the terms of the Mozilla Public
+    License, v. 2.0. If a copy of the MPL was not distributed with this
+    file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+    pixelflux's own description of the requests and events KWin serves on
+    zkde_screencast_unstable_v1 and the stream objects it creates, in their
+    opcode order.
+  ]]></copyright>
+  <interface name="zkde_screencast_unstable_v1" version="4">
+    <description summary="starts PipeWire streams of what the compositor shows">
+      A trusted client asks here for a stream of an output, a window, an area
+      of the desktop, or an output the compositor makes for the purpose. Each
+      request answers with a stream object that reports how the stream fared.
+    </description>
+
+    <enum name="pointer">
+      <description summary="where the stream shows the cursor"/>
+      <entry name="hidden" value="1" summary="left out"/>
+      <entry name="embedded" value="2" summary="drawn into the frames"/>
+      <entry name="metadata" value="4" summary="sent beside the frames"/>
+    </enum>
+
+    <request name="stream_output">
+      <description summary="stream one of the compositor's outputs"/>
+      <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
+      <arg name="output" type="object" interface="wl_output"/>
+      <arg name="pointer" type="uint" summary="a pointer value"/>
+    </request>
+
+    <request name="stream_window">
+      <description summary="stream one window, named by its identifier"/>
+      <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
+      <arg name="window_uuid" type="string"/>
+      <arg name="pointer" type="uint" summary="a pointer value"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="let the manager go; its streams stay"/>
+    </request>
+
+    <request name="stream_virtual_output" since="2">
+      <description summary="make an output of the given size and stream it">
+        The output carries the name given and lives as long as the stream
+        object does.
+      </description>
+      <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
+      <arg name="name" type="string"/>
+      <arg name="width" type="int" summary="in logical pixels"/>
+      <arg name="height" type="int" summary="in logical pixels"/>
+      <arg name="scale" type="fixed"/>
+      <arg name="pointer" type="uint" summary="a pointer value"/>
+    </request>
+
+    <request name="stream_region" since="3">
+      <description summary="stream a rectangle of the desktop"/>
+      <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="scale" type="fixed"/>
+      <arg name="pointer" type="uint" summary="a pointer value"/>
+    </request>
+
+    <request name="stream_virtual_output_with_description" since="4">
+      <description summary="stream_virtual_output with a description for the output"/>
+      <arg name="stream" type="new_id" interface="zkde_screencast_stream_unstable_v1"/>
+      <arg name="name" type="string"/>
+      <arg name="description" type="string"/>
+      <arg name="width" type="int" summary="in logical pixels"/>
+      <arg name="height" type="int" summary="in logical pixels"/>
+      <arg name="scale" type="fixed"/>
+      <arg name="pointer" type="uint" summary="a pointer value"/>
+    </request>
+  </interface>
+
+  <interface name="zkde_screencast_stream_unstable_v1" version="4">
+    <description summary="one stream a manager request started">
+      Reports the stream's PipeWire node once it runs, or why it could not
+      start or stopped.
+    </description>
+
+    <request name="close" type="destructor">
+      <description summary="stop the stream and let the object go"/>
+    </request>
+
+    <event name="closed">
+      <description summary="the compositor stopped the stream"/>
+    </event>
+
+    <event name="created">
+      <description summary="the stream runs"/>
+      <arg name="node" type="uint" summary="its PipeWire node id"/>
+    </event>
+
+    <event name="failed">
+      <description summary="the stream could not start"/>
+      <arg name="error" type="string" summary="why"/>
+    </event>
+  </interface>
+</protocol>

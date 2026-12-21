@@ -27,6 +27,17 @@
   is what keeps those out) and not on the others. A request is refused before its body is read, a body is at
   most 4 MiB, and a handler runs only on the grant the token check makes, so the routes mounted behind no check
   refuse everything.
+- Embedding (`crates/selkies/src/ws/app.rs`; pixelflux's `AppPipeline` and its GPU surface in `app_pipeline.rs` and
+  `app_surface.rs`; pcmflux's `PushAudioEncoder`): an application links the `selkies` crate as a library, pushes its
+  own frames and PCM, and mounts `WsService`'s WebSocket on its own router through `app_websocket_handler`. None of
+  this server's listeners, gate, or route declarations stand in front of that socket, so the application is the
+  gate: it authenticates every request before the handler, and the handshake is then the operator under an open
+  token policy (`DynamicTokens::open`, `Principal::of_embedding` in `http/auth.rs`, which alone makes that grant) or
+  the role its token names under a secure one, as on this server's own socket, behind the same input authority.
+  What the application pushes is its own and as trusted as it is, and is still read only as described: a host
+  frame's geometry is checked against the bytes that come with it before a row is read (`push_host_scaled`,
+  `AppSurface::draw`, VA-API's `check_host_frame`), and a dmabuf is imported (VA-API, EGL) as described and read by
+  the GPU alone.
 - Entry points, under `crates/selkies/src` unless named otherwise: `http` (the auth gate in `auth.rs`, which resolves
   every request it passes to a principal: anonymous where no credential was checked, a viewer, or a controller
   holding a grant nothing else makes; the access every route declares where it is registered in `access.rs`, which
@@ -35,13 +46,17 @@
   controller-only (`Access::Controller`), redacts all tokens, passwords, TURN credentials, and TURN/STUN addresses,
   and gates the bounded server-log tail to the operator/master token when secure mode is active — the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
-  with the manifest built from the settings and the one file `ui_icon` names served under the client's three fixed
-  icon names alone),
+  with the manifest built from the settings and the entry page's `<title>` set, escaped, to the name they give, the
+  one file `ui_icon` names served under the client's three fixed icon names alone, and the one file
+  `ui_unfocused_image` names under `unfocused.svg` alone),
   `files` (upload, download, recording, screenshot, print, apps routes), `ws` (data plane, binary opcodes in
   `protocol.rs`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),
   `input` (`Dispatcher::on_message`, the input authority in `authority.rs`: one table of every verb and the least
-  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused),
+  role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused;
+  ahead of it each transport echoes `_sent,<n>` to any role, and the data WebSocket takes from any role its own
+  socket's framing capabilities, `_gz,1`, `_pad,1`, `_frag,1` (video cut into `0x09` pieces the page joins) and
+  `_still,1`, which change only how that socket is sent to),
   `core` (`Role`), and on a Wayland session the display control socket (`display/control.rs`,
   `$XDG_RUNTIME_DIR/selkies-display-<the compositor's socket name>`, mode 0600, a peer of another uid closed
   unanswered), which takes one `resize WxH` line from `selkies resize` and sizes the primary's screen, fitted
@@ -53,6 +68,17 @@
   recording, webcam, and Ogg sockets. pixelflux's own token-gated HTTP server for those requests
   (`crates/pixelflux/src/computer_use/server.rs`, the `computer-use-server` feature) is built into its Python
   wheel alone (`PIXELFLUX_CU`); the `selkies` executable does not carry it.
+- The session's media players (`media_player`, on by default; `media/mod.rs`): what any application on the session
+  bus says of itself over MPRIS, which a web page fills in too through its browser (title, artist, album, artwork
+  address, position), is read, and told as bounded text to the primary display's controllers alone, over both
+  transports; a viewer and a second display's page are not told. The `media,<action>` verb (controller-only, held to
+  secure mode's input token like `cmd`) is a fixed set of actions with a checked value, called on a player found on
+  that bus, never on a bus name or a method the page gives; a pick is matched against the players there are. Once a
+  controller's page asks for the artwork (`media,artwork`, unless `media_artwork` is locked off), the server reads the
+  address the player named (`media/artwork.rs`): a `data:` URL, a regular file, or one GET with nothing of the session
+  in it, redirected to http(s) only, each within a size and a time. The bytes go to the `image` crate's decoders, one
+  picture at a time within a bound of its sides and memory, and `GET /api/media/artwork/{id}` (controller-only) serves
+  a new image of the decoded pixels. Serving bytes it did not encode, or a file through a redirect, is a defect.
 - Under `--wm` (`crates/selkies-wm`, installed in the compositor through `crates/pixelflux/src/wm.rs`): the
   openbox-format `rc.xml` and `menu.xml` the session user's configuration directory or `/etc/xdg` carries are
   parsed (`selkies-wm/src/config`), as is the user's key bind override file the desktop shell's shortcut editor
@@ -259,6 +285,9 @@
   listed from is the operator's (`--apps-catalog`): a URL the page and, for Pelorus, the server fetch, or a file
   the server serves under `/api/apps/` behind the session's login, icons only from the `img/` directory beside it
   (`files/apps.rs` `icon_path`).
+- The artwork of what plays is fetched from whatever host the player names, the local network's included: the
+  session's applications reach the same ones by themselves, and neither the address nor the outcome is told to
+  whoever named it (`media/artwork.rs`, under the entry points above).
 - With authentication turned off (no password, no tokens), any connector controls the desktop by design; operators
   front such deployments with their own proxy.
 - The documented placeholder container password (`mypasswd`), which the base image sets for its operator to

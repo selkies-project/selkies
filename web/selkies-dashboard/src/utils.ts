@@ -43,7 +43,7 @@ export { isMobileClient, hardwareKeyboard, getRoutePrefix, getStorageAppName };
 const PER_DISPLAY_SETTINGS = [
   'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
   'video_streaming_mode', 'jpeg_quality', 'paint_over_jpeg_quality', 'use_cpu', 'cpu_encode_threading',
-  'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality',
+  'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
   'manual_resolution', 'manual_width', 'manual_height',
   'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
   'video_bitrate', 'force_aligned_resolution', 'scaling_dpi',
@@ -235,6 +235,7 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.videoPaintoverCRF = isSettingRenderable(s.video_paintover_crf);
   r.videoPaintoverBurstFrames = isSettingRenderable(s.video_paintover_burst_frames);
   r.usePaintOverQuality = isSettingRenderable(s.use_paint_over_quality);
+  r.videoLosslessStill = isSettingRenderable(s.video_lossless_still);
   r.videoStreamingMode = isSettingRenderable(s.video_streaming_mode);
   r.videoFullColor = isSettingRenderable(s.video_fullcolor);
   r.video10Bit = isSettingRenderable(s.video_10bit);
@@ -242,9 +243,9 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   r.cpuEncodeThreading = isSettingRenderable(s.cpu_encode_threading);
   r.uiScaling = isSettingRenderable(s.scaling_dpi);
   r.binaryClipboard = isSettingRenderable(s.enable_binary_clipboard) && shown('clipboard_enabled');
-  // A direction the server refuses is not offered rather than offered dead.
-  r.clipboardUp = shown('clipboard_in_enabled');
-  r.clipboardDown = shown('clipboard_out_enabled');
+  // A direction the server refuses is not offered rather than offered dead, nor one whose default is locked.
+  r.clipboardUp = shown('clipboard_in_enabled') && isSettingRenderable(s.clipboard_send);
+  r.clipboardDown = shown('clipboard_out_enabled') && isSettingRenderable(s.clipboard_receive);
   r.clipboardSeamless = isSettingRenderable(s.clipboard_seamless) && shown('clipboard_enabled');
   r.keyboardShortcuts = isSettingRenderable(s.keyboard_shortcuts);
   r.useBrowserCursors = isSettingRenderable(s.use_browser_cursors);
@@ -254,8 +255,12 @@ export function computeRenderableSettings(serverSettings: ServerSettings | null)
   // Offered only where Control-click is the right click.
   r.macCtrlClickAsRightClick = isSettingRenderable(s.mac_ctrl_click_as_right_click) && isMacDesktop();
   r.keyboardKeysOnly = isSettingRenderable(s.keyboard_keys_only);
+  r.imePreedit = isSettingRenderable(s.ime_preedit);
   // Offered only where Option acts as level-3 shift instead of Alt.
   r.macOptionAsAlt = isSettingRenderable(s.mac_option_as_alt) && isMacDesktop();
+  r.media = shown('media_player');
+  r.mediaArtwork = r.media && isSettingRenderable(s.media_artwork);
+  r.mediaKeys = r.media && isSettingRenderable(s.media_keys) && 'mediaSession' in navigator;
   r.videoBitrate = isSettingRenderable(s.video_bitrate);
   r.audioBitrate = isSettingRenderable(s.audio_bitrate);
   // The HiDPI toggle drives use_css_scaling, inverted.

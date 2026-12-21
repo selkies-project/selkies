@@ -196,7 +196,9 @@ pub fn labwc_log(runtime: &Scratch) -> String {
 /// A Wayland client of a compositor, fullscreen on one of its outputs, recording the pointer
 /// events it is sent: what a desktop's application sees of the pointer. Its surface takes the
 /// configured size (1280x2160 where the compositor leaves the size to the client), so the
-/// surface-local coordinates it records are the compositor's logical ones.
+/// surface-local coordinates it records are the compositor's logical ones. It commits its one
+/// buffer and then stays idle, or draws on frame callbacks where asked to
+/// (`Observer::draw_on_frame_callbacks`), recording when each is answered.
 pub mod observer {
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
@@ -208,8 +210,8 @@ pub mod observer {
 
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
     use wayland_client::protocol::{
-        wl_buffer, wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
     };
     use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -229,6 +231,7 @@ pub mod observer {
     struct Shared {
         mapped: Option<Mapped>,
         events: Vec<Event>,
+        frames: Vec<Instant>,
     }
 
     struct State {
@@ -236,11 +239,31 @@ pub mod observer {
         configured: bool,
         asked: (i32, i32),
         pointer: Option<wl_pointer::WlPointer>,
+        /// The mapped surface, its buffer, and its size, which a frame is drawn from.
+        drawn: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer, i32, i32)>,
+        draws: Arc<AtomicBool>,
+        /// Whether a frame callback is requested and not answered yet.
+        awaiting: bool,
+    }
+
+    impl State {
+        /// One frame of a client drawing on frame callbacks: the buffer committed again, whole,
+        /// with the callback of the next frame requested.
+        fn draw(&mut self, qh: &QueueHandle<Self>) {
+            if let Some((surface, buffer, width, height)) = &self.drawn {
+                surface.frame(qh, ());
+                surface.attach(Some(buffer), 0, 0);
+                surface.damage(0, 0, *width, *height);
+                surface.commit();
+                self.awaiting = true;
+            }
+        }
     }
 
     pub struct Observer {
         shared: Arc<Mutex<Shared>>,
         stop: Arc<AtomicBool>,
+        draws: Arc<AtomicBool>,
         thread: Option<thread::JoinHandle<()>>,
     }
 
@@ -250,10 +273,11 @@ pub mod observer {
         pub fn start(socket: PathBuf, output: usize) -> Self {
             let shared = Arc::new(Mutex::new(Shared::default()));
             let stop = Arc::new(AtomicBool::new(false));
+            let draws = Arc::new(AtomicBool::new(false));
             let thread = {
-                let (shared, stop) = (shared.clone(), stop.clone());
+                let (shared, stop, draws) = (shared.clone(), stop.clone(), draws.clone());
                 thread::spawn(move || {
-                    if let Err(e) = run(&socket, output, shared, &stop) {
+                    if let Err(e) = run(&socket, output, shared, &stop, draws) {
                         eprintln!("observer: {e}");
                     }
                 })
@@ -261,8 +285,20 @@ pub mod observer {
             Self {
                 shared,
                 stop,
+                draws,
                 thread: Some(thread),
             }
+        }
+
+        /// Has the client draw on frame callbacks from here on: it commits a frame with the
+        /// next one's callback requested, and again each time one is answered.
+        pub fn draw_on_frame_callbacks(&self) {
+            self.draws.store(true, Ordering::Relaxed);
+        }
+
+        /// When each of the client's frame callbacks was answered.
+        pub fn frames(&self) -> Vec<Instant> {
+            self.shared.lock().expect("the observer").frames.clone()
         }
 
         /// The mapped surface once it is, waiting up to `timeout`.
@@ -318,6 +354,7 @@ pub mod observer {
         output: usize,
         shared: Arc<Mutex<Shared>>,
         stop: &AtomicBool,
+        draws: Arc<AtomicBool>,
     ) -> Result<(), String> {
         let stream =
             UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -361,6 +398,9 @@ pub mod observer {
             configured: false,
             asked: (0, 0),
             pointer: None,
+            drawn: None,
+            draws,
+            awaiting: false,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !state.configured && Instant::now() < deadline {
@@ -384,6 +424,7 @@ pub mod observer {
         surface.commit();
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         shared.lock().expect("the observer").mapped = Some((width, height, configured));
+        state.drawn = Some((surface, buffer, width, height));
         let fd = conn
             .backend()
             .poll_fd()
@@ -395,6 +436,9 @@ pub mod observer {
             revents: 0,
         }];
         while !stop.load(Ordering::Relaxed) {
+            if state.draws.load(Ordering::Relaxed) && !state.awaiting {
+                state.draw(&qh);
+            }
             conn.flush().map_err(|e| e.to_string())?;
             if let Some(guard) = queue.prepare_read() {
                 // SAFETY: one pollfd that outlives the call.
@@ -493,6 +537,30 @@ pub mod observer {
                     .expect("the observer")
                     .events
                     .push(event);
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { .. } = event {
+                state
+                    .shared
+                    .lock()
+                    .expect("the observer")
+                    .frames
+                    .push(Instant::now());
+                state.awaiting = false;
+                if state.draws.load(Ordering::Relaxed) {
+                    state.draw(qh);
+                }
             }
         }
     }

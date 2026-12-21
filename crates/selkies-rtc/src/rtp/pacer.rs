@@ -4,9 +4,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! Strict-priority packet pacer for the DTLS transport choke point.
+//! Priority packet pacer for the DTLS transport choke point.
 //!
-//! One `Pacer` per transport. Priority classes, highest first: RTCP and audio (which bypass
+//! One `Pacer` per transport. Classes, highest first: RTCP and audio (which bypass
 //! the token bucket entirely: they are protocol rate-limited, tiny, and latency-critical),
 //! data channel, video (with its RTX and FEC). Scheduling is an event-driven token bucket:
 //! a packet goes straight out when nothing is queued and credit covers it (`Verdict::SendNow`);
@@ -25,6 +25,10 @@
 //!   at twice the active target or more without loss, then what that link delivers in
 //!   `BURST_LINK_S` until it typically falls below 1.5 times the active target, loses a
 //!   packet, delivers less than the target, or goes unmeasured (`set_link_bps`).
+//! - Data goes ahead of queued video for `DATA_AHEAD_BYTES`, which covers input and its echoes;
+//!   past it, while video waits, `VIDEO_PER_DATA` bytes of video leave for each of data's. Either
+//!   class takes whatever the other leaves, so at `PACE_FACTOR` a transfer or a still screen's
+//!   tiles run on what the encoder does not use.
 //! - Video is the only droppable class; every other class is bounded by backpressure on
 //!   the sender instead (`data_blocked`).
 //! - The video queue budget is `max(CAP_MIN_MS of wire time at the configured pace,
@@ -171,6 +175,11 @@ pub const DC_LOW_WATER_BYTES: usize = 1_000_000;
 /// Cap on one backpressure wait.
 pub const DC_BLOCK_TIMEOUT_S: f64 = 1.0;
 
+/// Data-channel bytes that go ahead of waiting video before video takes its turns.
+pub const DATA_AHEAD_BYTES: usize = 8_000;
+/// Bytes of waiting video that leave for each of data's past `DATA_AHEAD_BYTES`.
+pub const VIDEO_PER_DATA: usize = 3;
+
 /// What `send` decided for a packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -310,6 +319,8 @@ pub struct Pacer {
     key_ends: VecDeque<u16>,
     data_queue: VecDeque<Queued>,
     video_queue: VecDeque<Queued>,
+    /// What data sent ahead of waiting video, in bytes, less what video made up since.
+    data_ahead: usize,
     bytes_queued: usize,
     video_bytes: usize,
     credit: f64,
@@ -369,6 +380,7 @@ impl Pacer {
             key_ends: VecDeque::with_capacity(FRAME_ENDS_MAX),
             data_queue: VecDeque::new(),
             video_queue: VecDeque::new(),
+            data_ahead: 0,
             bytes_queued: 0,
             video_bytes: 0,
             credit: 0.0,
@@ -894,9 +906,21 @@ impl Pacer {
         self.video_cap_bytes().saturating_sub(self.video_bytes)
     }
 
-    /// Seconds until what is queued now has left, at the current pace.
+    /// Bytes that leave before a video packet sent now: the video queued, and what of the data
+    /// `next_class` lets ahead of it.
+    fn ahead_of_video(&self) -> usize {
+        let data = self.bytes_queued - self.video_bytes;
+        let turns = if self.video_queue.is_empty() {
+            DATA_AHEAD_BYTES
+        } else {
+            DATA_AHEAD_BYTES.saturating_sub(self.data_ahead)
+        };
+        self.video_bytes + data.min(turns + self.video_bytes / VIDEO_PER_DATA)
+    }
+
+    /// Seconds until a video packet sent now leaves, at the current pace.
     pub fn drain_s(&self) -> f64 {
-        self.bytes_queued as f64 * 8.0 / self.pace_bps.max(1) as f64
+        self.ahead_of_video() as f64 * 8.0 / self.pace_bps.max(1) as f64
     }
 
     /// The part of a packet's wait to reach the peer that it spends here, counted with the queue
@@ -905,7 +929,7 @@ impl Pacer {
     /// together leave at that rate.
     pub fn backlog_s(&self) -> f64 {
         let pace = (self.pace_bps as f64).max(self.path_bps.unwrap_or(0.0));
-        self.bytes_queued as f64 * 8.0 / pace.max(1.0)
+        self.ahead_of_video() as f64 * 8.0 / pace.max(1.0)
     }
 
     /// The frames whose last packet waits in the queue.
@@ -1160,7 +1184,18 @@ impl Pacer {
         self.request_keyframe_once(now);
     }
 
-    /// Release what credit covers, highest class first, into `out`; the seconds until the
+    /// The class whose head leaves next: data, unless it is `DATA_AHEAD_BYTES` ahead of video
+    /// that waits. `None` with nothing queued.
+    fn next_class(&mut self) -> Option<Class> {
+        if self.video_queue.is_empty() {
+            self.data_ahead = 0;
+            return (!self.data_queue.is_empty()).then_some(Class::Data);
+        }
+        let data = !self.data_queue.is_empty() && self.data_ahead < DATA_AHEAD_BYTES;
+        Some(if data { Class::Data } else { Class::Video })
+    }
+
+    /// Release what credit covers, in `next_class`'s order, into `out`; the seconds until the
     /// next head is affordable, or `None` with nothing left queued. A packet wider than the
     /// whole burst budget can never be covered by credit, so it is released once the bucket
     /// is full so its class cannot wedge. The driver calls this again when the delay elapses
@@ -1171,65 +1206,54 @@ impl Pacer {
         }
         self.maybe_recover_pace(now);
         self.accrue(now);
-        for class in [Class::Data, Class::Video] {
-            loop {
-                let (size, head_tag) = {
-                    let queue = if class == Class::Video {
-                        &self.video_queue
-                    } else {
-                        &self.data_queue
-                    };
-                    match queue.front() {
-                        Some(q) => (q.data.len(), q.tag),
-                        None => break,
-                    }
-                };
-                if size as f64 > self.credit {
-                    if size as f64 <= self.debt_cap || self.credit < self.debt_cap {
-                        break;
-                    }
-                    if !self.oversize_warned {
-                        self.oversize_warned = true;
-                        log::warn!(
-                            target: "webrtc",
-                            "pacer: {size}-byte packet exceeds the {}-byte burst budget; releasing oversized packets on a full bucket",
-                            self.debt_cap as u64
-                        );
-                    }
+        while let Some(class) = self.next_class() {
+            let queue = if class == Class::Video {
+                &mut self.video_queue
+            } else {
+                &mut self.data_queue
+            };
+            let size = queue.front().expect("a head").data.len();
+            if size as f64 > self.credit {
+                if size as f64 <= self.debt_cap || self.credit < self.debt_cap {
+                    break;
                 }
-                let queue = if class == Class::Video {
-                    &mut self.video_queue
-                } else {
-                    &mut self.data_queue
-                };
-                let item = queue.pop_front().expect("a head");
-                self.bytes_queued -= size;
-                if class == Class::Video {
-                    self.video_bytes -= size;
-                }
-                self.credit -= size as f64;
-                self.stats.paced_bytes += size as u64;
-                if head_tag.is_some() {
-                    self.wire.add(size, now);
-                }
-                out.push(Outgoing {
-                    data: item.data,
-                    class,
-                    tag: item.tag,
-                });
-                if let (Class::Video, Some(tag)) = (class, head_tag) {
-                    self.left(tag, now);
+                if !self.oversize_warned {
+                    self.oversize_warned = true;
+                    log::warn!(
+                        target: "webrtc",
+                        "pacer: {size}-byte packet exceeds the {}-byte burst budget; releasing oversized packets on a full bucket",
+                        self.debt_cap as u64
+                    );
                 }
             }
+            let item = queue.pop_front().expect("a head");
+            self.bytes_queued -= size;
+            if class == Class::Video {
+                self.video_bytes -= size;
+                self.data_ahead = self.data_ahead.saturating_sub(size / VIDEO_PER_DATA);
+            } else {
+                self.data_ahead += size;
+            }
+            self.credit -= size as f64;
+            self.stats.paced_bytes += size as u64;
+            let tag = item.tag;
+            if tag.is_some() {
+                self.wire.add(size, now);
+            }
+            out.push(Outgoing {
+                data: item.data,
+                class,
+                tag,
+            });
+            if let (Class::Video, Some(tag)) = (class, tag) {
+                self.left(tag, now);
+            }
         }
-        if self.bytes_queued == 0 {
-            return None;
+        let head = match self.next_class()? {
+            Class::Video => self.video_queue.front(),
+            _ => self.data_queue.front(),
         }
-        let head = self
-            .data_queue
-            .front()
-            .or(self.video_queue.front())
-            .map(|q| q.data.len())?;
+        .map(|q| q.data.len())?;
         Some(
             ((head as f64 - self.credit) * 8.0 / self.pace_bps as f64)
                 .clamp(0.0005, DRAIN_MAX_SLEEP_S),
@@ -2506,6 +2530,43 @@ mod tests {
             }
         }
         assert!(pacer.stats().keyreqs == 1 && pacer.gop_dead());
+    }
+
+    #[test]
+    fn a_transfer_leaves_waiting_video_the_encoders_rate() {
+        let mut now = 5.0;
+        let mut pacer = Pacer::new(ENCODER_BPS, now);
+        for _ in 0..1_500 {
+            pacer.send(packet(), Class::Data, None, now);
+        }
+        let mut out = Vec::new();
+        let (mut video, mut tag, mut data, mut seconds) = (0.0, 0u16, 0usize, 0.0);
+        while seconds < 0.5 {
+            video += ENCODER_BPS as f64 / 8.0 * 0.001;
+            while video >= 1200.0 {
+                video -= 1200.0;
+                tag += 1;
+                assert_eq!(
+                    pacer.send(packet(), Class::Video, Some(tag), now),
+                    Verdict::Queued,
+                    "{seconds} s in"
+                );
+            }
+            pacer.drain(now, &mut out);
+            data += out
+                .drain(..)
+                .filter(|o| o.class == Class::Data)
+                .map(|o| o.data.len())
+                .sum::<usize>();
+            assert!(pacer.backlog_s() < 0.12, "{} s in", seconds);
+            now += 0.001;
+            seconds += 0.001;
+        }
+        assert!(pacer.data_queue_len() > 0, "data waited throughout");
+        assert_eq!(pacer.stats().gop_resets, 0);
+        let left = data as f64 * 8.0 / seconds;
+        let spare = pacer.pace_bps() as f64 - ENCODER_BPS as f64;
+        assert!(left > spare * 0.9, "{left} bit/s of the {spare} video left");
     }
 
     #[test]

@@ -102,6 +102,9 @@ pub struct Controls {
     pub bitrate_kbps: AtomicI32,
     pub vbv_mult_milli: AtomicI32,
     pub fps_bits: AtomicU64,
+    /// The display's own refresh as `f64` bits (`CaptureSettings::display_fps`), 0 for the
+    /// capture's rate: what the fake vblank runs at where it is faster ([`VblankRate`]).
+    pub display_bits: AtomicU64,
     pub link_kbps: AtomicI32,
     pub tunables_dirty: AtomicBool,
     pub tunables: Mutex<Option<crate::LiveTunables>>,
@@ -115,6 +118,12 @@ pub struct Controls {
     pub host_planes: AtomicU8,
     pub region_dirty: AtomicBool,
     pub region: Mutex<(i32, i32, i32, i32)>,
+    /// The still refresh waits for a frame's pixels (`StillRefresh::wants_pixels`): the capture
+    /// copies them rather than converting the shared framebuffer to planes.
+    pub still_pixels: AtomicBool,
+    /// Where the still refresh's updates go (`CaptureSettings::still_lossless`), which the encode
+    /// thread takes as it starts; the XShm path's shared framebuffer alone sends any.
+    pub still_sink: Mutex<Option<crate::still::StillSink>>,
     /// What this capture streams and how, for `ScreenCapture::stream_info`.
     pub report: Arc<crate::report::StreamReport>,
 }
@@ -132,6 +141,7 @@ impl Controls {
             bitrate_kbps: AtomicI32::new(s.video_bitrate_kbps),
             vbv_mult_milli: AtomicI32::new((s.video_vbv_multiplier * 1000.0).round() as i32),
             fps_bits: AtomicU64::new(s.target_fps.max(1.0).to_bits()),
+            display_bits: AtomicU64::new(s.display_fps.max(0.0).to_bits()),
             link_kbps: AtomicI32::new(s.video_link_kbps),
             tunables_dirty: AtomicBool::new(false),
             tunables: Mutex::new(None),
@@ -140,6 +150,8 @@ impl Controls {
             host_planes: AtomicU8::new(0),
             region_dirty: AtomicBool::new(false),
             region: Mutex::new((s.capture_x, s.capture_y, s.width, s.height)),
+            still_pixels: AtomicBool::new(false),
+            still_sink: Mutex::new(None),
             report: crate::report::StreamReport::new("x11"),
         }
     }
@@ -219,11 +231,14 @@ impl ShmSurface {
 
     /// Borrow the mapped segment as a mutable byte slice for the capture blit and overlays.
     fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `addr` maps `size` bytes from `create` until `destroy`, the surface's last use;
+        // the server writes them only while the capture waits on its `GetImage` reply.
         unsafe { std::slice::from_raw_parts_mut(self.addr, self.size) }
     }
 
     /// Borrow the mapped segment read-only, for the stability comparison.
     fn as_slice(&self) -> &[u8] {
+        // SAFETY: as `as_mut_slice`.
         unsafe { std::slice::from_raw_parts(self.addr, self.size) }
     }
 
@@ -1099,6 +1114,8 @@ fn encode_loop<F>(
 
     // The surface whose picture the session reads through its next encode, and that picture.
     let mut held: Option<(usize, *const u8)> = None;
+    let mut still = crate::still::StillRefresh::default();
+    let mut on_still = controls.still_sink.lock().unwrap().take();
 
     while let Some(frame) = pool.take(|| {
         if let Some(pl) = pipeline.as_mut() {
@@ -1179,7 +1196,8 @@ fn encode_loop<F>(
         for report in std::mem::take(&mut *controls.reference_reports.lock().unwrap()) {
             pl.take_report(report);
         }
-        if controls.force_idr.swap(false, Ordering::Relaxed) || sink_idr {
+        let requested = controls.force_idr.swap(false, Ordering::Relaxed);
+        if requested || sink_idr {
             pl.request_idr();
         }
         if controls.rate_dirty.swap(false, Ordering::Acquire) {
@@ -1195,6 +1213,8 @@ fn encode_loop<F>(
             pl.update_tunables(&t);
         }
 
+        // SAFETY: the frame's surface maps `len` bytes at `ptr`, held for this frame as its
+        // planes are below.
         let buf = unsafe { std::slice::from_raw_parts(frame.ptr, frame.len) };
         let encode_start_ns = crate::wayland::host::now_ns();
         pl.set_link_rate(controls.link_kbps.load(Ordering::Relaxed));
@@ -1214,6 +1234,23 @@ fn encode_loop<F>(
         };
         FrameTiming::stamp(&mut stripes, frame.captured_ns, encode_start_ns);
         controls.codec.store(pl.codec().id(), Ordering::Relaxed);
+        if let Some(on_still) = on_still.as_mut() {
+            // Only the shared framebuffer's watch reports every change (`still_lossless`).
+            let live = frame.complete && pl.subsamples();
+            let pixels = (live && frame.planes.is_none()).then_some(crate::still::StillPixels {
+                data: buf,
+                stride: frame.stride,
+                rgba: false,
+            });
+            let at = Instant::now();
+            let updates = still.frame(fw, fh, Some(&frame.changed), pixels, requested, at);
+            controls
+                .still_pixels
+                .store(live && still.wants_pixels(at), Ordering::Relaxed);
+            if !updates.is_empty() {
+                on_still(updates);
+            }
+        }
         let reading = pl.held_input();
         let keep = match reading {
             Some(id) if planes.map(HostPlanes::id) == Some(id) => Some((frame.idx, id)),
@@ -1257,7 +1294,8 @@ fn encode_loop<F>(
 }
 
 /// The rate the X server's fake vblank runs at while this process captures it: the fastest live
-/// capture's frame rate, published on the root window as `_FAKE_SCREEN_MILLIHZ` (CARDINAL,
+/// capture's display refresh (`CaptureSettings::display_rate`), its frame rate unless a stream
+/// thinner than its display names the display's own, published on the root window as `_FAKE_SCREEN_MILLIHZ` (CARDINAL,
 /// millihertz, 1000 to 1000000) and, rounded to whole frames for servers that read only that,
 /// `_FAKE_SCREEN_FPS` (1 to 1000), both deleted when the last capture ends. The Selkies Xvfb paces
 /// the clients that wait on Present by it, keeping the rate it started at as a floor unless the
@@ -1283,7 +1321,9 @@ impl VblankRate {
             .captures
             .iter()
             .map(|c| {
-                (f64::from_bits(c.fps_bits.load(Ordering::Relaxed)) * 1000.0)
+                let fps = f64::from_bits(c.fps_bits.load(Ordering::Relaxed));
+                let display = f64::from_bits(c.display_bits.load(Ordering::Relaxed));
+                (fps.max(display) * 1000.0)
                     .round()
                     .clamp(1000.0, 1_000_000.0) as u32
             })
@@ -1579,6 +1619,8 @@ where
     let mut planes_dims = (0u16, 0u16);
     let mut planes_layout = None;
     let mut planes_mode = false;
+    // Whether the session would take planes but for the still refresh reading the pixels.
+    let mut planes_but_still = false;
     // Frames between root-geometry polls (auto-adjust); ~0.5s at 60fps.
     const GEOMETRY_POLL_FRAMES: i32 = 30;
     let mut geometry_check = 0i32;
@@ -1735,16 +1777,21 @@ where
                 u32::from(cap_h),
             );
             // A session taking planes converts them straight from the shared framebuffer, unless
-            // the cursor or the watermark is drawn onto the pixels, or the region is one the
-            // conversion does not take and the session reads the copy as readily (any but
-            // x264's NV12); a switch either way leaves the other form stale, so it starts over
-            // from the whole screen.
+            // the cursor or the watermark is drawn onto the pixels, the still refresh reads them,
+            // or the region is one the conversion does not take and the session reads the copy
+            // as readily (any but x264's NV12); a switch either way leaves the other form stale,
+            // so it starts over from the whole screen. A switch for the still refresh alone
+            // changed nothing on the screen, so it reports no change.
             let converts = shared.as_ref().map(|grab| grab.converts(region));
+            let still_reads = controls.still_pixels.load(Ordering::Relaxed);
             let layout = PlaneLayout::of_code(controls.host_planes.load(Ordering::Relaxed))
                 .filter(|&layout| converts.is_some_and(|c| c || layout == PlaneLayout::Nv12))
                 .filter(|_| {
                     !controls.capture_cursor.load(Ordering::Relaxed) && !watermark.is_active()
                 });
+            let still_switch = layout.is_some() && (planes_but_still || still_reads);
+            planes_but_still = layout.is_some() && still_reads;
+            let layout = layout.filter(|_| !still_reads);
             let use_planes = layout.is_some();
             let fresh = layout.is_some()
                 && (planes_pool.len() != POOL_N
@@ -1760,7 +1807,11 @@ where
             if fresh || use_planes != planes_mode {
                 planes_mode = use_planes;
                 if let Some(grab) = shared.as_mut() {
-                    grab.invalidate();
+                    if still_switch && !fresh {
+                        grab.refill();
+                    } else {
+                        grab.invalidate();
+                    }
                 }
             }
             let grab_result = {

@@ -151,6 +151,30 @@ Dynamic resizing (`--enable-resize`, **on by default**) fits the remote resoluti
 selkies resize 1920x1080
 ```
 
+**UI scaling reaches the desktop through the X resources and its settings file.** On X11 the dashboard's UI scaling becomes `Xft.dpi` in the resource database and `~/.Xresources`, `Xft/DPI` in `~/.xsettingsd` (xsettingsd is told to reload), and the cursor size `Xcursor.size`. What a desktop needs besides comes from a YAML file in `selkies/desktops`, read from your `XDG_CONFIG_HOME` (`~/.config/selkies/desktops`), then each of `XDG_CONFIG_DIRS` (`/etc/xdg/selkies/desktops`) and `XDG_DATA_DIRS` (`/usr/share/selkies/desktops`), then the ones built in: XFCE (`20-xfce.yaml`, through `xfconf-query` and not the X resources), MATE (`30-mate.yaml`), GNOME's cursor size (`40-gnome.yaml`), LXQt's font (`50-lxqt.yaml`), and Openbox (`60-openbox.yaml`). The first valid file of a name wins, so a file of the same name replaces a built-in one (`{}` turns it off), and the files act in name order. A file that is not valid, is owned by another user, or is writable by its group or others is logged with the field at fault and skipped, and the next file of its name stands. Commands run without a shell, in the environment of the desktop's session process on this display so they reach its own bus, and only where the session's settings are its own (not under a targeted quarantine whose settings daemons are your desktop's). The fields, all optional:
+
+| Field | Meaning |
+|---|---|
+| `desktop` | Names the session declares in `XDG_CURRENT_DESKTOP` (else `DESKTOP_SESSION`) when it runs this desktop, matched case-insensitively within it; a session that declares nothing runs it when `process` is installed. The first such file with `dpi` commands, or `x_resources: false`, takes the density. |
+| `process` | The session process (its `comm`, as `pgrep -x` matches) whose environment the commands run in; required by `dpi`, `cursor`, and `qt_font`. A file without `desktop` acts wherever this process runs on the display. |
+| `x_resources` | `false` keeps the density out of the X resources where the desktop's own store would scale it a second time (XFCE). |
+| `dpi` | Commands, each a list of program and arguments, that give the desktop a density: `{dpi}`, `{scale}` (the whole scale where the density is one, else 1), `{ratio}` (the density over 96), `{cursor}` (32 at 96 DPI, scaled). They run in order and the first failure ends them, except a program written with a leading `-`, whose failure is passed over; they succeed when one did and none of the others failed. |
+| `cursor` | Commands that give it a cursor size, `{size}`. The first file whose commands succeed ends the search. |
+| `qt_font` | A Qt configuration under the session's configuration home whose `[Qt]` `font` is resolved to pixels at each density, so the platform theme repolishes running applications (`lxqt/lxqt.conf`); never written under a targeted quarantine. |
+| `dpi_file` | `path` under the session's configuration home and a `pattern` whose first group is the density the desktop persists, read at startup. |
+| `restart_for_monitors` | Window managers, by the name they advertise, that read the monitor set only as they start and are restarted once when a second display arrives on a server without outputs of its own. |
+
+Cinnamon, for example, has no file built in and takes this one as `/etc/xdg/selkies/desktops/70-cinnamon.yaml`:
+
+```yaml
+desktop: [Cinnamon]
+process: cinnamon-session
+dpi:
+  - [gsettings, set, org.cinnamon.desktop.interface, text-scaling-factor, "{ratio}"]
+cursor:
+  - [gsettings, set, org.cinnamon.desktop.interface, cursor-size, "{size}"]
+```
+
 **4. Check the [**Input Interposer**](components/input-interposer.md) section if you need to use joystick/gamepad devices from your web browser client, and the [**V4L2 Interposer**](components/v4l2-interposer.md) section for the webcam.**
 
 You can install `selkies_input_interposer.so` and `selkies_v4l2_interposer.so` to any non-root path of your choice and point `SELKIES_INTERPOSER` and `SELKIES_WEBCAM_INTERPOSER` at them.

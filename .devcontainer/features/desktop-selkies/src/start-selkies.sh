@@ -9,7 +9,7 @@ set -e
 # The X display is the session only on the X11 backend; on Wayland a DISPLAY
 # in the server's environment would be taken for an Xwayland hosting the
 # desktop, so none is exported there.
-if [ "${SELKIES_WAYLAND:-false}" != "true" ]; then
+if [[ "${SELKIES_WAYLAND:-false}" != "true" ]]; then
     export DISPLAY="${DISPLAY:-:20}"
     unset WAYLAND_DISPLAY
 else
@@ -30,13 +30,13 @@ function cleanup() {
 # SIGKILL cannot be trapped; SIGTERM is what a stopping container sends.
 trap cleanup SIGINT SIGTERM EXIT
 
-if [ "${SELKIES_WAYLAND:-false}" != "true" ]; then
+if [[ "${SELKIES_WAYLAND:-false}" != "true" ]]; then
     # Start Xvfb Xserver
-    if [ "${XSERVER}" = "XVFB" ]; then
+    if [[ "${XSERVER}" = "XVFB" ]]; then
         Xvfb "${DISPLAY}" -screen 0 8192x4096x24 -s 0 -dpms +extension "COMPOSITE" +extension "DAMAGE" +extension "GLX" +extension "RANDR" +extension "RENDER" +extension "MIT-SHM" +extension "XFIXES" +extension "XTEST" +iglx +render -nolisten "tcp" -ac -noreset -shmem >/tmp/Xvfb.log 2>&1 &
     fi
     # Wait for X server to start
-    echo 'Waiting for X Socket' && until [ -S "/tmp/.X11-unix/X${DISPLAY#*:}" ]; do sleep 0.5; done && echo 'X Server is ready'
+    echo 'Waiting for X Socket' && until [[ -S "/tmp/.X11-unix/X${DISPLAY#*:}" ]]; do sleep 0.5; done && echo 'X Server is ready'
     # Disable screen saver/blanking/power management
     xset s off && xset s noblank && xset -dpms
 fi
@@ -51,7 +51,7 @@ sudo /usr/bin/pulseaudio --system --verbose --log-target=file:/tmp/pulseaudio.lo
 sudo mkdir -pm1777 /dev/input
 
 # If installed, add the joystick interposer to LD_PRELOAD
-if [ -e "/usr/lib/x86_64-linux-gnu/selkies_input_interposer.so" ]; then
+if [[ -e "/usr/lib/x86_64-linux-gnu/selkies_input_interposer.so" ]]; then
     # $LIB is a dynamic-loader token; the backslash keeps the shell off it.
     export SELKIES_INTERPOSER="/usr/\$LIB/selkies_input_interposer.so"
     export LD_PRELOAD="${SELKIES_INTERPOSER}${LD_PRELOAD:+:${LD_PRELOAD}}"
@@ -61,7 +61,7 @@ if [ -e "/usr/lib/x86_64-linux-gnu/selkies_input_interposer.so" ]; then
 fi
 
 # Start the LXQt desktop session (X11 backend only)
-if [ "${SELKIES_WAYLAND:-false}" != "true" ]; then
+if [[ "${SELKIES_WAYLAND:-false}" != "true" ]]; then
     case ${DESKTOP:-LXQT} in
         LXQT)
             lxqt-session &
@@ -78,7 +78,7 @@ fi
 "${SCRIPT_DIR}/start-turnserver.sh" &
 
 # Preset the resolution (X11 backend only)
-[ "${SELKIES_WAYLAND:-false}" != "true" ] && selkies resize 1920x1080
+[[ "${SELKIES_WAYLAND:-false}" != "true" ]] && selkies resize 1920x1080
 
 # Start Selkies
 exec selkies \

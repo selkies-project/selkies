@@ -35,11 +35,12 @@ use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use pixelflux::CaptureSettings;
 use pixelflux::encoders::Codec;
-use pixelflux::sink::{CursorImage, CursorSink};
+use pixelflux::sink::{CursorImage, CursorSink, StillUpdate};
 use serde_json::{Map, Value as Json, json};
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, watch};
 
+use crate::capture::still::StillWindow;
 use crate::capture::{FrameBatch, frame_bytes};
 use crate::clipboard::outbound::ClipboardHost;
 use crate::core::{PRIMARY_DISPLAY, Role};
@@ -56,7 +57,7 @@ use crate::settings::{
     CODEC_LABELS, STREAM_SETTINGS, WS_MESSAGE_SIZE_HARD_CAP, codec_for_encoder, effective_use_cpu,
     encoder_for_codec, settings, settings_mut,
 };
-use crate::stats::StreamWatch;
+use crate::stats::{StreamWatch, described_size};
 use crate::webcam::demand::DemandTransport;
 use crate::ws::audio::AudioTargets;
 use crate::ws::client::{
@@ -69,6 +70,7 @@ use crate::ws::link::{
 };
 use crate::ws::protocol::{
     BULK_DRAIN_TIMEOUT_S, ClientSettings, WS_BULK_BACKLOG_BYTES, WS_BULK_BACKLOG_POLL_S, fps_label,
+    still_message,
 };
 use crate::ws::relay::{
     RelayHost, RelayItem, RunEvent, VIDEO_RELAY_BUDGET_MIN_BYTES, VIDEO_RELAY_BUDGET_SECONDS,
@@ -1017,25 +1019,27 @@ impl WsService {
 
     // ---- decode pace and live verbs ----------------------------------------------------------
 
-    /// Hold a display's capture to `pace`, the rate its client's decoder keeps up with, or lift
+    /// Hold a display's stream to `pace`, the rate its client's decoder keeps up with, or lift
     /// the hold (`None`), live where the capture runs. A new connection taking the entry over
-    /// starts without it, and the rate the client chose stays stored.
+    /// starts without it, and the rate the client chose stays stored and stays the display's
+    /// own refresh (`CaptureSettings::display_fps`): the stream is thinned, and the applications
+    /// on the display keep drawing at the chosen rate rather than slowing to the client's.
     pub(crate) fn apply_decode_pace(&self, display_id: &str, pace: Option<f64>) {
-        let (before, after) = {
+        let (before, after, chosen) = {
             let mut st = self.st.lock();
             let Some(d) = st.displays.get_mut(display_id) else {
                 return;
             };
             let before = d.capture_fps();
             d.decode_pace = pace;
-            (before, d.capture_fps())
+            (before, d.capture_fps(), d.framerate)
         };
         if after == before {
             return;
         }
         match pace {
             Some(p) => {
-                info!(target: "ws", "Display '{display_id}': its client's decoder keeps up with {} fps; capturing at that.", fps_label(p))
+                info!(target: "ws", "Display '{display_id}': its client's decoder keeps up with {} fps; streaming that while the display keeps {} fps.", fps_label(p), fps_label(chosen))
             }
             None => {
                 info!(target: "ws", "Display '{display_id}': capturing at the chosen {} fps again.", fps_label(after))
@@ -1141,9 +1145,15 @@ impl WsService {
             }
         };
         if let Some(capture) = self.capture_of(display_id) {
-            match capture.update_framerate(live) {
+            match capture
+                .update_framerate(live)
+                .and_then(|()| capture.update_display_rate(sanitized))
+            {
                 Ok(()) => {
-                    self.track_capture(display_id, |cs| cs.target_fps = live);
+                    self.track_capture(display_id, |cs| {
+                        cs.target_fps = live;
+                        cs.display_fps = sanitized;
+                    });
                     info!(target: "ws", "Applied framerate live via '_arg_fps': {} fps for '{display_id}'", fps_label(sanitized));
                 }
                 Err(e) => {
@@ -1812,10 +1822,14 @@ impl WsService {
 
     // ---- what the pages are told -------------------------------------------------------------
 
-    /// One text to `clients`, watched: the dead leave the registry.
+    /// One text to `clients`, queued on each before this returns and watched off the caller:
+    /// a page that stopped reading holds up neither the caller (a page's read loop among
+    /// them) nor the other pages, and leaves the registry once its watch drops it.
     pub(crate) async fn tell(&self, clients: &[Arc<Client>], text: &str) {
-        let dropped = broadcast_text(clients, text, true).await;
-        self.discard(&dropped);
+        let delivered = broadcast_text(clients, text).await;
+        let service = self.arc();
+        self.runtime
+            .spawn(async move { service.discard(&delivered.await) });
     }
 
     pub(crate) async fn tell_everyone(&self, text: &str) {
@@ -1824,11 +1838,13 @@ impl WsService {
     }
 
     /// The `DISPLAY_CONFIG_UPDATE` body: the roster, the backend and whether it takes a
-    /// touchpad's scroll as a finger's or a pen's pressure, tilt and eraser, and each laid-out display's rectangle, its client's
-    /// CSS-to-remote scale, and the desktop box that client draws it in.
+    /// touchpad's scroll as a finger's, a pen's pressure, tilt and eraser, or a gamepad's
+    /// motion, and each laid-out display's rectangle, its client's CSS-to-remote scale, and the
+    /// desktop box that client draws it in.
     pub(crate) fn display_config_payload(&self) -> Json {
         let finger_scroll = self.input().is_some_and(|i| i.finger_scroll_available());
         let pen = self.input().is_some_and(|i| i.pen_available());
+        let gamepad_motion = self.input().is_some_and(|i| i.gamepad_motion_available());
         let st = self.st.lock();
         let mut layouts = Map::new();
         for (did, rect) in &st.layouts {
@@ -1856,6 +1872,7 @@ impl WsService {
             "wayland": Self::is_wayland(),
             "finger_scroll": finger_scroll,
             "pen": pen,
+            "gamepad_motion": gamepad_motion,
         });
         if !layouts.is_empty() {
             payload["layouts"] = Json::Object(layouts);
@@ -1867,6 +1884,39 @@ impl WsService {
         let message = format!("DISPLAY_CONFIG_UPDATE,{}", self.display_config_payload());
         debug!(target: "ws", "Broadcasting display config update: {message}");
         self.tell_everyone(&message).await;
+    }
+
+    /// Update the realized stream resolution of `display_id` from an application-driven resize
+    /// (for example a renderer changing internal scale) and broadcast `stream_resolution` to
+    /// connected clients.
+    pub async fn set_stream_resolution(&self, display_id: &str, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let known = {
+            let mut st = self.st.lock();
+            let mut known = false;
+            if let Some(d) = st.displays.get_mut(display_id) {
+                d.width = width;
+                d.height = height;
+                known = true;
+            }
+            if let Some(layout) = st.layouts.get_mut(display_id) {
+                layout.w = width;
+                layout.h = height;
+                known = true;
+            }
+            if display_id == PRIMARY_DISPLAY {
+                st.seeds.display_width = width;
+                st.seeds.display_height = height;
+            }
+            known
+        };
+        // Before any page has opened the display there is nobody to tell: the seeds carry the
+        // size to the first one.
+        if known {
+            self.broadcast_stream_resolution().await;
+        }
     }
 
     /// Send each display's realized resolution to the socket rendering that display, and the
@@ -1895,7 +1945,21 @@ impl WsService {
                 .displays
                 .get(PRIMARY_DISPLAY)
                 .filter(|d| d.width > 0 && d.height > 0)
-                .map(|d| message_for(PRIMARY_DISPLAY, d));
+                .map(|d| message_for(PRIMARY_DISPLAY, d))
+                .or_else(|| {
+                    st.layouts
+                        .get(PRIMARY_DISPLAY)
+                        .filter(|l| l.w > 0 && l.h > 0)
+                        .map(|l| {
+                            json!({
+                                "type": "stream_resolution",
+                                "width": l.w,
+                                "height": l.h,
+                                "displayId": PRIMARY_DISPLAY
+                            })
+                            .to_string()
+                        })
+                });
             (per_socket, primary)
         };
         if per_socket.is_empty() && primary.is_none() {
@@ -2060,22 +2124,17 @@ impl WsService {
     pub(crate) async fn send_current_cursor(&self, client: &Client) {
         if let Some(cursor) = self.refresh_cursor_cache().await {
             debug!(target: "ws", "Sending current cursor to client {}", client.remote);
-            if let Err(e) = client.send(Frame::text(format!("cursor,{cursor}"))).await {
-                warn!(target: "ws", "Failed to send current cursor to client {}: {e}", client.remote);
-            }
+            client.reply(Frame::text(format!("cursor,{cursor}")));
         }
     }
 
     /// Tell one client where the focused text field's caret is, at connect, where the session
     /// reports a caret.
-    pub(crate) async fn send_current_caret(&self, client: &Client) {
+    pub(crate) fn send_current_caret(&self, client: &Client) {
         let Some(caret) = self.input().and_then(|input| input.current_caret()) else {
             return;
         };
-        let message = format!("system,{}", json!({"action": caret}));
-        if let Err(e) = client.send(Frame::text(message)).await {
-            warn!(target: "ws", "Failed to send the text caret to client {}: {e}", client.remote);
-        }
+        client.reply(Frame::text(format!("system,{}", json!({"action": caret}))));
     }
 
     /// Broadcast a cursor change from pixelflux's cursor thread, cached for late joiners.
@@ -2107,7 +2166,7 @@ impl WsService {
         });
     }
 
-    /// The primary display's controller pages.
+    /// The primary display's controller pages, and those that have yet to say their display.
     pub fn controller_targets(&self) -> Vec<Arc<Client>> {
         let reg = self.reg.lock();
         let secondary = reg.secondary_owners();
@@ -2119,10 +2178,13 @@ impl WsService {
     }
 
     /// Tell every controller page `kind` with its `payload` ([`announcement`]); how many were
-    /// told. Returns at once.
+    /// told. One that has yet to say its display counts, though it is told what still waits only
+    /// as it says the primary (`Connection::handle_settings`), so a second display's page learns
+    /// nothing and a file dialog waits for a page that is connecting. Returns at once.
     pub fn announce(&self, kind: &str, payload: Json) -> usize {
-        let targets = self.controller_targets();
+        let mut targets = self.controller_targets();
         let told = targets.len();
+        targets.retain(|c| c.renders_primary());
         let message = announcement(kind, payload);
         let service = self.arc();
         self.runtime
@@ -2697,6 +2759,7 @@ impl WsService {
                 .ok_or_else(|| "no display".to_string())
                 .and_then(|fresh| {
                     capture.update_framerate(fps)?;
+                    capture.update_display_rate(fresh.display_fps)?;
                     capture.update_video_bitrate(rate)?;
                     capture.update_tunables(&fresh)?;
                     Ok(fresh)
@@ -2766,9 +2829,12 @@ impl WsService {
 
     /// The `video_active` a session owner's fresh page starts with: an off state pauses this
     /// socket, so a capture a shared viewer starts meanwhile is not delivered to it, and while
-    /// viewers consume the capture it keeps running for them.
+    /// viewers consume the capture it keeps running for them. A page that opened hidden can have
+    /// paused already: its `STOP_VIDEO` answers the server's settings, which wait on none of its
+    /// own.
     pub(crate) fn video_start_state(&self, client: ClientId, display_id: &str) -> bool {
-        if settings().pipeline_starts_on("video", display_id, false) {
+        let paused = self.reg.lock().video_paused.contains(&client);
+        if !paused && settings().pipeline_starts_on("video", display_id, false) {
             return true;
         }
         if display_id == PRIMARY_DISPLAY {
@@ -2858,6 +2924,7 @@ impl WsService {
             is_wayland: Self::is_wayland(),
             scale: d.scale,
             framerate: d.capture_fps(),
+            display_fps: d.framerate,
             encoder: d.encoder.clone(),
             use_cpu: d.use_cpu,
             cbr: d.rate_control_mode == "cbr",
@@ -2869,6 +2936,7 @@ impl WsService {
             ten_bit: d.video_10bit,
             streaming: d.video_streaming_mode,
             use_paint_over_quality: d.use_paint_over_quality,
+            lossless_still: d.video_lossless_still,
             capture_cursor,
             cursor_size_cap_hint: cap,
             cpu_encode_threading: d.cpu_encode_threading,
@@ -3414,6 +3482,10 @@ impl WsService {
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             };
+            if !batch.still.is_empty() {
+                self.still_out(&display_id, &batch.still);
+                continue;
+            }
             self.reg.lock().framed.insert(display_id.clone());
             for frame in &batch.frames {
                 if frame.data.is_empty() {
@@ -3466,20 +3538,7 @@ impl WsService {
             budget = VIDEO_RELAY_BUDGET_MIN_BYTES
                 .max((kbps as f64 * 125.0 * VIDEO_RELAY_BUDGET_SECONDS) as usize);
             let owner = reg.owners.get(display_id).copied();
-            let mut keep: Vec<ClientId> = if display_id == PRIMARY_DISPLAY {
-                let secondary = reg.secondary_owners();
-                reg.clients
-                    .keys()
-                    .copied()
-                    .filter(|c| !secondary.contains(c) && !reg.video_paused.contains(c))
-                    .collect()
-            } else {
-                owner
-                    .into_iter()
-                    .filter(|o| reg.clients.contains_key(o))
-                    .collect()
-            };
-            keep.sort_unstable();
+            let keep = reg.streams_to(display_id);
             for id in &keep {
                 if Some(*id) == owner && !open {
                     gated_relay = group.get(id).cloned();
@@ -3540,6 +3599,101 @@ impl WsService {
         }
         if need_sync {
             self.schedule_idr(display_id, KeyFrameCause::Relay);
+        }
+    }
+
+    /// Hand a display's still screen updates to each page it streams to that lays them over its
+    /// video (`_still,1`): a clear or a reset at once, ahead of the frame it is stamped with, a
+    /// reset dropping the tiles still queued; a tile to the page's queue, which waits for the
+    /// page to take the one before (`run_still_tiles`).
+    fn still_out(&self, display_id: &str, updates: &[StillUpdate]) {
+        let clients: Vec<Arc<Client>> = {
+            let reg = self.reg.lock();
+            reg.streams_to(display_id)
+                .iter()
+                .filter_map(|id| reg.clients.get(id))
+                .filter(|c| c.still())
+                .cloned()
+                .collect()
+        };
+        if clients.is_empty() {
+            return;
+        }
+        for update in updates {
+            let message = still_message(update);
+            for client in &clients {
+                match update {
+                    StillUpdate::Tile {
+                        stamp, rect, more, ..
+                    } => client
+                        .still_tiles
+                        .push(message.clone(), *stamp, *rect, *more),
+                    _ => {
+                        match update {
+                            StillUpdate::Clear { stamp, rects, .. } => {
+                                client.still_tiles.clear(*stamp, rects);
+                            }
+                            _ => client.still_tiles.reset(),
+                        }
+                        let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write a page's still tiles until its socket closes: to one that joins parts, as parts
+    /// within a `StillWindow`, a ping behind each saying when it arrived; to another one tile
+    /// at a time, each once the page took the one before, so a frame waits behind one at most.
+    pub(crate) async fn run_still_tiles(self: Arc<Self>, client: Arc<Client>) {
+        let mut window = StillWindow::default();
+        let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel::<(usize, f64, f64)>();
+        while client.still_tiles.ready(|| !client.closed()).await {
+            if client.still_tiles.parts() {
+                while let Ok((len, rtt, at)) = answers.try_recv() {
+                    window.answered(len, rtt, at);
+                }
+                if !window.room() {
+                    let wait = Duration::from_secs_f64(BULK_DRAIN_TIMEOUT_S);
+                    match tokio::time::timeout(wait, answers.recv()).await {
+                        Ok(Some((len, rtt, at))) => window.answered(len, rtt, at),
+                        _ => window.lost(),
+                    }
+                    continue;
+                }
+                let Some(part) = client.still_tiles.part(window.part()) else {
+                    continue;
+                };
+                let len = part.len();
+                let sent = client.send_live(Frame::Binary(part), "Still part").await;
+                if sent.is_err() {
+                    return;
+                }
+                window.sent(len, now());
+                let answer = answer.clone();
+                client.ping_behind_answered(Box::new(move |rtt| {
+                    let _ = answer.send((len, rtt, now()));
+                }));
+                continue;
+            }
+            let Some(tile) = client.still_tiles.tile() else {
+                continue;
+            };
+            if client
+                .send_live(Frame::Binary(tile), "Still tile")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let sent = now();
+            client.ping_behind();
+            while client.uplink.lock().answered < sent
+                && now() - sent < BULK_DRAIN_TIMEOUT_S
+                && !client.closed()
+            {
+                tokio::time::sleep(Duration::from_secs_f64(WS_BULK_BACKLOG_POLL_S)).await;
+            }
         }
     }
 
@@ -3765,6 +3919,43 @@ impl WsService {
             let kbps = kbps as i32;
             self.track_capture(display_id, |cs| cs.video_bitrate_kbps = kbps);
         }
+        if display_id == PRIMARY_DISPLAY
+            && let Some(client) = &client
+        {
+            let steer = {
+                let link = link.lock();
+                let queued = link
+                    .link_steer
+                    .as_ref()
+                    .is_some_and(|s| s.clean_since().is_none());
+                // The relay leaving frames out, or the writer pacing them, is a path full too:
+                // one paced to its rate reads no queue.
+                let congested = queued
+                    || !link.backpressure_enabled
+                    || left_out > 0
+                    || client.paced_within(2.0 * self.timings.backpressure_check_s);
+                link.link_kbps
+                    .filter(|_| steered)
+                    .map(|kbps| (kbps, congested))
+            };
+            match steer {
+                Some((kbps, _)) => client.set_steered((kbps < ceiling.round()).then_some(kbps), at),
+                None => client.clear_steered(),
+            }
+            let configured = self.deps.audio.red_distance();
+            let step = client.red.lock().tick(
+                configured,
+                client.audio_written(),
+                steer,
+                client.narrow_bps().map(|bps| bps / 1000.0),
+                ceiling,
+                at,
+            );
+            if let Some((depth, audio_bps, budget_bps)) = step {
+                info!(target: "ws", "Congestion control[{display_id}]: audio redundancy at depth {depth} for {} ({:.0} kbit/s of {:.0})",
+                    client.remote, audio_bps / 1000.0, budget_bps / 1000.0);
+            }
+        }
         if let Some(client) = &client {
             // A capped CRF display is held below what its frames have asked for of late, within
             // its ceiling: the largest frame its peak reads stays a minute past a burst.
@@ -3876,6 +4067,12 @@ impl WsService {
     /// Tell a display's controller what its capture streams and how.
     pub(crate) async fn publish_stream_info(&self, display_id: &str, info: Map<String, Json>) {
         let reconcile = info.get("encoder").and_then(Json::as_str).is_some();
+        let resized = described_size(&info).is_some_and(|size| {
+            let st = self.st.lock();
+            st.layouts
+                .get(display_id)
+                .is_some_and(|l| (l.w, l.h) != size)
+        });
         if let Some(client) = self.controller_socket(display_id) {
             self.send_stream_message(
                 client,
@@ -3885,6 +4082,12 @@ impl WsService {
         }
         if reconcile {
             self.schedule_reference_reconcile(display_id);
+        }
+        if resized {
+            // The capture moved to its host's size after the layout pass read it, as when a
+            // portal's dialog is answered late.
+            let (service, did) = (self.arc(), display_id.to_string());
+            tokio::spawn(async move { service.sync_wayland_realized_geometry(&did, true).await });
         }
     }
 
@@ -4775,6 +4978,7 @@ impl WsService {
         } else {
             capture
                 .update_framerate(fresh.target_fps)
+                .and_then(|()| capture.update_display_rate(fresh.display_fps))
                 .and_then(|()| capture.update_video_bitrate(fresh.video_bitrate_kbps))
                 .and_then(|()| capture.update_tunables(&fresh))
         };
@@ -5035,6 +5239,12 @@ fn store_stream_settings(
         d.use_paint_over_quality = v;
     }
     if let Some(v) = s
+        .video_lossless_still
+        .and_then(|v| bool_of("video_lossless_still", v))
+    {
+        d.video_lossless_still = v;
+    }
+    if let Some(v) = s
         .video_paintover_crf
         .and_then(|v| i64_of("video_paintover_crf", json!(v)))
     {
@@ -5131,6 +5341,9 @@ fn seed_session(
     }
     if s.use_paint_over_quality.is_some() {
         seeds.use_paint_over_quality = d.use_paint_over_quality;
+    }
+    if s.video_lossless_still.is_some() {
+        seeds.video_lossless_still = d.video_lossless_still;
     }
     if s.video_paintover_crf.is_some() {
         seeds.video_paintover_crf = d.video_paintover_crf;

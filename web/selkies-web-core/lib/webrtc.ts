@@ -116,12 +116,13 @@ export function isCursorData(value: unknown): value is CursorData {
  */
 export function isDisplayConfig(value: unknown): value is DisplayConfig {
 	if (!isRecord(value)) return false;
-	const { displays, layouts, wayland, finger_scroll, pen } = value;
+	const { displays, layouts, wayland, finger_scroll, pen, gamepad_motion } = value;
 	return (displays === undefined || (Array.isArray(displays) && displays.every((d: unknown): boolean => typeof d === 'string')))
 		&& (layouts === undefined || layouts === null || isRecord(layouts))
 		&& (wayland === undefined || typeof wayland === 'boolean')
 		&& (finger_scroll === undefined || typeof finger_scroll === 'boolean')
-		&& (pen === undefined || typeof pen === 'boolean');
+		&& (pen === undefined || typeof pen === 'boolean')
+		&& (gamepad_motion === undefined || typeof gamepad_motion === 'boolean');
 }
 
 /**
@@ -155,6 +156,8 @@ export interface DisplayConfig {
 	finger_scroll?: boolean;
 	/** Whether the session takes a pen's pressure, tilt and eraser. */
 	pen?: boolean;
+	/** Whether the session's gamepad slots take a pad's motion. */
+	gamepad_motion?: boolean;
 }
 
 /** A document the session printed. */
@@ -180,11 +183,12 @@ export type DataChannelMessage =
 	| { type: 'display_config_update'; data: DisplayConfig }
 	| { type: 'print_document'; data: PrintDocument }
 	| { type: 'file_dialog'; data: Record<string, unknown> }
+	| { type: 'media_player'; data: Record<string, unknown> }
 	| { type: 'cc_rate'; data?: { kbps: number } | null };
 
 /** The messages the server sends whose `data` is an object. */
 const DATA_MESSAGES: readonly string[] = ['pipeline', 'stream_info', 'stream_stats', 'latency_measurement', 'server_settings',
-	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'cursor'];
+	'display_settings', 'display_config_update', 'print_document', 'file_dialog', 'media_player', 'cursor'];
 /** The messages whose `data` is an object, null, or left out. */
 const OPTIONAL_DATA_MESSAGES: readonly string[] = ['connection', 'system', 'cc_rate', 'ping', 'display_owner', 'page_visibility'];
 /** The clipboard's messages. */
@@ -381,6 +385,16 @@ export function takeMultiopus(offer: string, answer: string): string {
 }
 
 /**
+ * Sends a message on a data channel, whose overloads each take one of the
+ * message's types but not their union.
+ * @param channel The open channel.
+ * @param message The message.
+ */
+function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: string | ArrayBuffer): void {
+	channel.send(message);
+}
+
+/**
  * WebRTC client: one peer connection plus its data channel.
  *
  * Callbacks are assigned as properties: `onstatus`, `ondebug`, and `onerror`
@@ -391,8 +405,12 @@ export function takeMultiopus(offer: string, answer: string): string {
  * `onstreamstats`, `onlatencymeasurement`, `onserversettings`,
  * `ondisplaysettings`, `ondisplayconfig`, and `onccrate` receive the payload of the data channel
  * message of the same kind, `onconnection` the server's verdict on this
- * page's connection, true while it is poor, and `onpagevisibility` the
- * server's ask for this page's visibility (`page_visibility`).
+ * page's connection, true while it is poor, `onpagevisibility` the
+ * server's ask for this page's visibility (`page_visibility`), and `onstill`
+ * each of the still screen's updates (lib/still-overlay.ts), which the page
+ * asks for with `_still,1` as the channel opens where it is set, and
+ * `onsentecho` the number of each `_sent,<n>` the server echoed
+ * (lib/page-ping.ts).
  */
 export class WebRTCClient {
     signaling!: WebRTCSignaling;
@@ -413,6 +431,7 @@ export class WebRTCClient {
     onconnectionstatechange!: ((...args: [string]) => void) | null;
     ondatachannelopen!: (() => void) | null;
     ondatachannelclose!: (() => void) | null;
+    onstill!: ((data: ArrayBuffer) => void) | null;
     onstreaminfo!: ((info: StreamInfo) => void) | null;
     onlatencymeasurement!: ((...args: [number]) => void) | null;
     onplaystreamrequired!: (() => void) | null;
@@ -431,12 +450,14 @@ export class WebRTCClient {
     input!: Input | null;
     clipboardcontent!: string[];
     onserversettings!: ((payload: SettingsPayload) => void) | null;
+    onsentecho!: ((key: number) => void) | null;
     ondisplaysettings!: ((payload: DisplaySettingsPayload) => void) | null;
     ondisplayowner!: (() => void) | null;
     onpagevisibility!: (() => void) | null;
     ondisplayconfig!: ((config: DisplayConfig) => void) | null;
     onprintdocument!: ((doc: PrintDocument) => void) | null;
     onfiledialog!: ((message: Record<string, unknown>) => void) | null;
+    onmediaplayer!: ((message: Record<string, unknown>) => void) | null;
     onccrate!: ((...args: [number]) => void) | null;
     streams!: [kind: string, streams: readonly MediaStream[]][];
 	/**
@@ -504,6 +525,8 @@ export class WebRTCClient {
 		
 		this.ondatachannelclose = null;
 
+		this.onstill = null;
+
 		
 		this.onstreaminfo = null;
 
@@ -555,6 +578,7 @@ export class WebRTCClient {
 
 		
 		this.onserversettings = null;
+		this.onsentecho = null;
 
 		
 		this.ondisplaysettings = null;
@@ -571,6 +595,7 @@ export class WebRTCClient {
 		
 		this.onprintdocument = null;
 		this.onfiledialog = null;
+		this.onmediaplayer = null;
 
 		
 		this.onccrate = null;
@@ -669,7 +694,7 @@ export class WebRTCClient {
 						}
 					}
 					const ptimeMatch = sdp.sdp.match(/^a=ptime:(\d+)/m);
-					const minptime = Math.max(3, Math.min(10, ptimeMatch ? parseInt(ptimeMatch[1], 10) : 10));
+					const minptime = Math.max(3, Math.min(10, ptimeMatch ? Number.parseInt(ptimeMatch[1], 10) : 10));
 					if (!(new RegExp('[^-]minptime=' + minptime + '[^\\d]', 'gm').test(local_sdp.sdp!)) && (/[^-]useinbandfec=/gm.test(local_sdp.sdp!))) {
 						console.log("Overriding WebRTC SDP to allow low-latency audio packet (minptime=" + minptime + ")");
 						if (/[^-]minptime=\d+/gm.test(local_sdp.sdp!)) {
@@ -978,6 +1003,10 @@ export class WebRTCClient {
 			if (typeof CompressionStream !== 'undefined') {
 				channel.send('_gz,1');
 			}
+			if (this.onstill !== null) {
+				channel.send('_stillparts,1');
+				channel.send('_still,1');
+			}
 			if (this.ondatachannelopen !== null)
 				this.ondatachannelopen();
 		};
@@ -1019,6 +1048,10 @@ export class WebRTCClient {
 	_onPeerDataChannelMessage(event: MessageEvent<string | ArrayBuffer>): void {
 		if (event.data instanceof ArrayBuffer) {
 			const head = new Uint8Array(event.data, 0, Math.min(2, event.data.byteLength));
+			if (head[0] === 0x08 && this.onstill !== null) {
+				this.onstill(event.data);
+				return;
+			}
 			if (head[0] === 0x1f && head[1] === 0x8b) {
 				const routed = (async (): Promise<DataChannelMessage | null> => {
 					const text = await new Response(new Blob([event.data]).stream()
@@ -1027,7 +1060,7 @@ export class WebRTCClient {
 					if (msg === null || this._requiresOrderedDelivery(msg)) {
 						return msg;
 					}
-					this._routeDataChannelMessage(msg);
+					void this._routeDataChannelMessage(msg);
 					return null;
 				})().catch((e: unknown): null => {
 					this._setError("failed to decompress data channel message: " + e);
@@ -1046,13 +1079,17 @@ export class WebRTCClient {
 			this._gzTx = true;
 			return;
 		}
+		if (event.data.startsWith('_sent,')) {
+			if (this.onsentecho !== null) this.onsentecho(Number(event.data.slice(6)));
+			return;
+		}
 		const msg = this._parseDataChannelMessage(event.data);
 		if (msg === null) {
 			return;
 		}
 		if (!this._requiresOrderedDelivery(msg)) {
 			try {
-				this._routeDataChannelMessage(msg);
+				void this._routeDataChannelMessage(msg);
 			} catch (e) {
 				this._setError("failed to handle data channel message: " + e);
 			}
@@ -1064,16 +1101,17 @@ export class WebRTCClient {
 
 	/**
 	 * Whether a message rides the ordered queue: multipart clipboard sequences
-	 * must reassemble in sequence, and `server_settings` and
-	 * `display_settings` snapshots are last-wins, so a slow-inflating one must
-	 * not be overtaken by a newer plain one. Everything else (cursor, ping, stats, system actions) routes
+	 * must reassemble in sequence, and `server_settings`,
+	 * `display_settings`, and `media_player` snapshots are last-wins, so a
+	 * slow-inflating one must not be overtaken by a newer plain one. Everything else (cursor, ping, stats, system actions) routes
 	 * on arrival so a long clipboard decode cannot delay it.
 	 * @param msg
 	 * @returns
 	 */
 	_requiresOrderedDelivery(msg: DataChannelMessage): boolean {
 		return typeof msg.type === 'string' &&
-			(msg.type.startsWith('clipboard-msg') || msg.type === 'server_settings' || msg.type === 'display_settings');
+			(msg.type.startsWith('clipboard-msg') || msg.type === 'server_settings' || msg.type === 'display_settings'
+				|| msg.type === 'media_player');
 	}
 
 	/**
@@ -1187,6 +1225,10 @@ export class WebRTCClient {
 			if (this.onfiledialog !== null) {
 				this.onfiledialog(msg.data);
 			}
+		} else if (msg.type === 'media_player') {
+			if (this.onmediaplayer !== null) {
+				this.onmediaplayer(msg.data);
+			}
 		} else if (msg.type === 'cc_rate') {
 			if (this.onccrate !== null && msg.data) {
 				this.onccrate(msg.data.kbps);
@@ -1198,8 +1240,10 @@ export class WebRTCClient {
 
 	/**
 	 * Reacts to the peer connection state: `connected` marks the client up,
-	 * `disconnected` closes the data channel and unloads the element, `failed`
-	 * unloads it.
+	 * `disconnected` and `failed` unload the element. The data channels are
+	 * left to the SCTP association: the server opens them once per
+	 * association, so one closed here while the same connection heals from
+	 * `disconnected` would stay closed for the rest of the session.
 	 * @param state
 	 */
 	_handleConnectionStateChange(state: string): void {
@@ -1211,9 +1255,6 @@ export class WebRTCClient {
 
 			case "disconnected":
 				this._setError("Peer connection disconnected");
-				if (this._send_channel !== null && this._send_channel.readyState === 'open') {
-						this._send_channel.close();
-				}
 				this.element.load();
 				break;
 
@@ -1247,6 +1288,16 @@ export class WebRTCClient {
 	}
 
 	/**
+	 * Takes the data channel as it is now; the result tells whether sends
+	 * still go out on it, for a transfer that a later connection's channel
+	 * must not go on with.
+	 */
+	holdDataChannel(): () => boolean {
+		const ch = this._send_channel;
+		return (): boolean => ch === this._send_channel && this.dataChannelOpen();
+	}
+
+	/**
 	 * Resolves once queued sends (including the asynchronous gzip queue) have
 	 * reached the channel and its buffered amount is below `threshold`. Bulk
 	 * senders call this between chunks; without it a burst overflows the SCTP
@@ -1254,19 +1305,23 @@ export class WebRTCClient {
 	 * the session. It resumes on the `bufferedamountlow` event rather than a
 	 * poll: polling lets the buffer drain to empty between chunks, which
 	 * collapses throughput, while keeping about `threshold` bytes queued keeps
-	 * the pipe full and still yields the channel to input and stats.
+	 * the pipe full and still yields the channel to input and stats. A channel
+	 * that closes drains no more, so that ends the wait too.
 	 * @param threshold Bytes.
 	 */
 	async waitForDataChannelDrain(threshold: number = 1024 * 1024): Promise<void> {
-		if (this._sendQueue) {
-			try { await this._sendQueue; } catch (e) { /* queued send failed; proceed */ }
-		}
+		try { await this._sendQueue; } catch (e) { /* queued send failed; proceed */ }
 		const ch = this._send_channel;
 		if (!ch || ch.readyState !== 'open' || ch.bufferedAmount <= threshold) return;
 		ch.bufferedAmountLowThreshold = threshold;
 		await new Promise((resolve: (value: void) => void): void => {
-			const done = (): void => { ch.removeEventListener('bufferedamountlow', done); resolve(); };
+			const done = (): void => {
+				ch.removeEventListener('bufferedamountlow', done);
+				ch.removeEventListener('close', done);
+				resolve();
+			};
 			ch.addEventListener('bufferedamountlow', done);
+			ch.addEventListener('close', done);
 			if (ch.readyState !== 'open' || ch.bufferedAmount <= threshold) done();
 		});
 	}
@@ -1311,8 +1366,7 @@ export class WebRTCClient {
 			return;
 		}
 		if (!this._gzTx) {
-			if (typeof message === 'string') this._send_channel.send(message);
-			else this._send_channel.send(message);
+			sendOn(this._send_channel, message);
 			return;
 		}
 		if (typeof message === 'string' && message.length >= 512) {
@@ -1326,8 +1380,7 @@ export class WebRTCClient {
 		} else {
 			this._sendQueue = this._sendQueue.then((): void => {
 				if (this._send_channel && this._send_channel.readyState === 'open') {
-					if (typeof message === 'string') this._send_channel.send(message);
-					else this._send_channel.send(message);
+					sendOn(this._send_channel, message);
 				}
 			}).catch((): void => {});
 		}

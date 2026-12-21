@@ -51,8 +51,8 @@
  * A udev_monitor reports pad hotplug by watching the interposer's socket
  * directory with inotify: creation or deletion of "selkies_<sysname>.sock"
  * becomes an "add" or "remove" for that node. The directory is
- * SELKIES_JS_SOCKET_PATH, else XDG_RUNTIME_DIR, else /tmp, as the interposer
- * and the server resolve it. The
+ * SELKIES_JS_SOCKET_PATH, else XDG_RUNTIME_DIR, else this user's own
+ * /tmp/selkies-<euid>, as the interposer and the server resolve it. The
  * fd handed to consumers is an epoll set over the inotify fd, the real
  * monitor's fd, and an eventfd that stays armed while buffered inotify records
  * remain undispensed, so it polls readable exactly while
@@ -73,6 +73,7 @@
 #include <linux/uinput.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,9 +109,9 @@ static void fake_udev_logging_init_if_needed(void) {
 #define INPUT_MAJOR 13
 #define EVDEV_MINOR_BASE 64
 
+#define FAKE_UDEV_SOCKET_DIR_FALLBACK "/tmp/selkies-%u"
 /* The inotify read buffer must hold at least one max-length record or read()
  * fails with EINVAL. */
-#define FAKE_UDEV_SOCKET_DIR_DEFAULT "/tmp"
 #define FAKE_UDEV_INOTIFY_EVBUF_SIZE 4096
 
 /* Type magics opening every object this library allocates; see the module
@@ -258,7 +259,7 @@ static bool fake_udev_search_dir(const char *dir) {
     }
     bool found = false;
     struct dirent *entry;
-    while (!found && (entry = readdir(d)) != NULL) {
+    while ((entry = readdir(d)) != NULL) {
         if (strncmp(entry->d_name, "libudev.so.1", strlen("libudev.so.1")) != 0 || strstr(entry->d_name, "fake")) {
             continue;
         }
@@ -268,6 +269,9 @@ static bool fake_udev_search_dir(const char *dir) {
             continue;
         }
         found = fake_udev_try_real(path);
+        if (found) {
+            break;
+        }
     }
     closedir(d);
     return found;
@@ -314,10 +318,29 @@ static void fake_udev_load_real(void) {
 /* ------------------------------------------------------------------------ */
 
 static const char *fake_udev_socket_dir(void) {
+    static char fallback[32];
     const char *d = getenv("SELKIES_JS_SOCKET_PATH");
     if (!d || !d[0])
         d = getenv("XDG_RUNTIME_DIR");
-    return (d && d[0]) ? d : FAKE_UDEV_SOCKET_DIR_DEFAULT;
+    if (d && d[0])
+        return d;
+    snprintf(fallback, sizeof(fallback), FAKE_UDEV_SOCKET_DIR_FALLBACK, (unsigned)geteuid());
+    return fallback;
+}
+
+/* Whether `dir` can be watched: the /tmp fallback is made mode 0700 where
+ * missing, as the server makes it, and refused unless it is a directory of
+ * this user's alone; a directory the environment names is taken as it is. */
+static bool fake_udev_socket_dir_ready(const char *dir) {
+    char fallback[32];
+    snprintf(fallback, sizeof(fallback), FAKE_UDEV_SOCKET_DIR_FALLBACK, (unsigned)geteuid());
+    if (strcmp(dir, fallback) != 0)
+        return true;
+    struct stat st;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+        return false;
+    return lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+           (st.st_mode & 0777) == 0700;
 }
 
 /* Whether the interposer socket behind the node `sysname` is bound. Only a
@@ -468,6 +491,8 @@ typedef struct {
     uint8_t mscbits[UDYN_BYTES(MSC_MAX)];
     uint8_t propbits[UDYN_BYTES(INPUT_PROP_MAX)];
     struct input_absinfo absinfo[ABS_CNT];
+    uint32_t event_size;
+    char uniq[32];
 } udyn_desc_t;
 
 static virtual_gamepad_definition_t virtual_dyn[UDYN_MAX];
@@ -483,7 +508,8 @@ static int udyn_bit(const uint8_t *a, int b, int max) {
 
 /* Fills definition slot `idx` for dynamic device /dev/input/event<num> from its
  * descriptor: an event node and its input/usb parents, no joydev node, with the
- * ID_INPUT_* class derived from the capability bits. */
+ * ID_INPUT_* class derived from the capability bits (an accelerometer by its
+ * input property) and the uniq its descriptor names. */
 static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     virtual_gamepad_definition_t *def = &virtual_dyn[idx];
     memset(def, 0, sizeof(*def));
@@ -494,6 +520,7 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     int is_js = udyn_bit(d->keybits, BTN_GAMEPAD, KEY_MAX) || udyn_bit(d->keybits, BTN_JOYSTICK, KEY_MAX);
     int is_mouse = udyn_bit(d->evbits, EV_REL, EV_MAX) && udyn_bit(d->keybits, BTN_MOUSE, KEY_MAX);
     int is_key = udyn_bit(d->evbits, EV_KEY, EV_MAX) && udyn_bit(d->keybits, KEY_A, KEY_MAX);
+    int is_accel = udyn_bit(d->propbits, INPUT_PROP_ACCELEROMETER, INPUT_PROP_MAX);
 
     snprintf(dyn_name_buf[idx], sizeof(dyn_name_buf[idx]), "%.*s",
              (int)sizeof(dyn_name_buf[idx]) - 1, d->name[0] ? d->name : "Selkies Virtual Input");
@@ -501,7 +528,8 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     snprintf(dyn_pid_buf[idx], sizeof(dyn_pid_buf[idx]), "0x%04x", d->product);
     snprintf(dyn_ver_buf[idx], sizeof(dyn_ver_buf[idx]), "0x%04x", d->version_id);
     snprintf(dyn_phys_buf[idx], sizeof(dyn_phys_buf[idx]), "selkies/virtinput/event%d/input0", num);
-    snprintf(dyn_uniq_buf[idx], sizeof(dyn_uniq_buf[idx]), "SUIN%04d", num);
+    if (d->uniq[0]) snprintf(dyn_uniq_buf[idx], sizeof(dyn_uniq_buf[idx]), "%s", d->uniq);
+    else snprintf(dyn_uniq_buf[idx], sizeof(dyn_uniq_buf[idx]), "SUIN%04d", num);
 
     snprintf(def->input_parent_sysname, sizeof(def->input_parent_sysname), "input%d", num);
     snprintf(def->input_parent_syspath, sizeof(def->input_parent_syspath),
@@ -515,7 +543,8 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     def->input_parent_sysattrs[6] = (key_value_pair_t){"id/bustype", "0006"};
     def->input_parent_sysattrs[7] = (key_value_pair_t){NULL, NULL};
     def->input_parent_properties[0] = (key_value_pair_t){"ID_INPUT", "1"};
-    def->input_parent_properties[1] = is_js ? (key_value_pair_t){"ID_INPUT_JOYSTICK", "1"}
+    def->input_parent_properties[1] = is_accel ? (key_value_pair_t){"ID_INPUT_ACCELEROMETER", "1"}
+                                    : is_js ? (key_value_pair_t){"ID_INPUT_JOYSTICK", "1"}
                                     : is_mouse ? (key_value_pair_t){"ID_INPUT_MOUSE", "1"}
                                     : is_key ? (key_value_pair_t){"ID_INPUT_KEYBOARD", "1"}
                                     : (key_value_pair_t){NULL, NULL};
@@ -528,7 +557,9 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     def->event_properties[0] = (key_value_pair_t){"DEVNAME", def->event_devnode};
     def->event_properties[1] = (key_value_pair_t){"ID_INPUT", "1"};
     int k = 2;
-    if (is_js) {
+    if (is_accel) {
+        def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_ACCELEROMETER", "1"};
+    } else if (is_js) {
         def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_JOYSTICK", "1"};
         if (udyn_bit(d->keybits, BTN_GAMEPAD, KEY_MAX))
             def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_GAMEPAD", "1"};
@@ -559,10 +590,22 @@ static bool udyn_read_desc(int num, udyn_desc_t *out) {
     snprintf(path, sizeof(path), "%s/selkies_event%d.desc", dir, num);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    // A regular file reads whole in one call, short only at its end.
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (st.st_uid != geteuid() && st.st_uid != 0)) {
+        FAKE_UDEV_LOG_WARN("ignoring %s: another user wrote it", path);
+        close(fd);
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    // A regular file reads whole in one call, short only at its end. A
+    // descriptor before version 3 ends before uniq; one before version 2
+    // before event_size too.
     ssize_t got = read(fd, out, sizeof(*out));
     close(fd);
-    return got == (ssize_t)sizeof(*out) && out->magic == UDYN_DESC_MAGIC;
+    if (got < (ssize_t)offsetof(udyn_desc_t, event_size) || out->magic != UDYN_DESC_MAGIC) return false;
+    if (out->version < 3 || got < (ssize_t)sizeof(*out)) out->uniq[0] = '\0';
+    out->uniq[sizeof(out->uniq) - 1] = '\0';
+    return true;
 }
 
 /* The dynamic slot already holding event<num>, or -1. Holds dyn_mutex. */
@@ -1352,7 +1395,10 @@ static struct udev_device *parent_cache_put(struct udev_device *dev, const char 
         return NULL;
     }
     struct parent_cache *entry = (struct parent_cache *)calloc(1, sizeof(*entry));
-    if (!entry || !(entry->key = strdup(key))) {
+    if (entry) {
+        entry->key = strdup(key);
+    }
+    if (!entry || !entry->key) {
         free(entry);
         return parent; // uncached: the reference leaks rather than the lookup failing
     }
@@ -1947,8 +1993,9 @@ struct udev_monitor *udev_monitor_new_from_netlink(struct udev *udev, const char
     mon->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (mon->inotify_fd >= 0) {
         const char *sock_dir = fake_udev_socket_dir();
-        mon->watch_wd = inotify_add_watch(mon->inotify_fd, sock_dir, IN_CREATE | IN_DELETE);
-        if (mon->watch_wd < 0) {
+        if (!fake_udev_socket_dir_ready(sock_dir)) {
+            FAKE_UDEV_LOG_WARN("%s is not a directory of this user's alone; gamepad hotplug disabled", sock_dir);
+        } else if ((mon->watch_wd = inotify_add_watch(mon->inotify_fd, sock_dir, IN_CREATE | IN_DELETE)) < 0) {
             FAKE_UDEV_LOG_WARN("inotify_add_watch(%s) failed: %s", sock_dir, strerror(errno));
         }
     } else {

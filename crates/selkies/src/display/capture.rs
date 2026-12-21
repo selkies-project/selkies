@@ -144,7 +144,12 @@ pub struct DisplayCapture {
     pub display_id: String,
     pub is_wayland: bool,
     pub scale: f64,
+    /// The rate frames are captured and encoded at.
     pub framerate: f64,
+    /// The display's own refresh where it is faster than `framerate`, 0 otherwise: a client
+    /// that decodes fewer frames than the display shows thins its stream without slowing the
+    /// applications on the display (`CaptureSettings::display_fps`).
+    pub display_fps: f64,
     pub encoder: String,
     /// The caller's resolved choice (`settings::effective_use_cpu`).
     pub use_cpu: bool,
@@ -157,6 +162,8 @@ pub struct DisplayCapture {
     pub ten_bit: bool,
     pub streaming: bool,
     pub use_paint_over_quality: bool,
+    /// The still screen's exact pixels sent beside the video (`video_lossless_still`).
+    pub lossless_still: bool,
     pub capture_cursor: bool,
     /// The input handler's DPI-scaled cursor cap; 0 for none.
     pub cursor_size_cap_hint: i32,
@@ -190,6 +197,7 @@ pub struct DisplayCapture {
 /// under Turbo whatever the page asked (`Settings::cbr_streams`).
 pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p: &DisplayCapture) {
     cs.target_fps = p.framerate;
+    cs.display_fps = p.display_fps;
     cs.capture_cursor = p.capture_cursor;
     cs.debug_logging = server.debug().on;
 
@@ -231,6 +239,7 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     }
 
     cs.use_paint_over_quality = p.use_paint_over_quality;
+    cs.still_lossless = p.lossless_still;
     cs.paint_over_trigger_frames = 15;
     cs.damage_block_threshold = 10;
     cs.damage_block_duration = 20;
@@ -271,7 +280,9 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
 }
 
 /// Whether two capture settings agree on everything structural, so a running capture is kept
-/// across a reconfiguration: the codec, the encoder path, its threading, the chroma, the bit depth, and the rate-control mode. Everything else applies live.
+/// across a reconfiguration: the codec, the encoder path, its threading, the chroma, the bit depth,
+/// the rate-control mode, and whether the still screen's exact pixels are sent. Everything else
+/// applies live.
 pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
     a.codec == b.codec
         && a.use_cpu == b.use_cpu
@@ -279,6 +290,7 @@ pub fn structurally_same(a: &CaptureSettings, b: &CaptureSettings) -> bool {
         && a.video_fullcolor == b.video_fullcolor
         && a.video_bit_depth == b.video_bit_depth
         && a.video_cbr_mode == b.video_cbr_mode
+        && a.still_lossless == b.still_lossless
 }
 
 /// The cursor payload a client is sent: the PNG as base64, the image's real pixel size (not
@@ -371,6 +383,14 @@ mod tests {
             ..CaptureSettings::default()
         };
         assert!(!structurally_same(&a, &d));
+        let tiles = CaptureSettings {
+            still_lossless: !a.still_lossless,
+            ..CaptureSettings::default()
+        };
+        assert!(
+            !structurally_same(&a, &tiles),
+            "the still tiles' sink is made as a capture starts"
+        );
         let e = CaptureSettings {
             video_crf: a.video_crf + 1,
             ..CaptureSettings::default()
@@ -390,6 +410,7 @@ mod tests {
             is_wayland: true,
             scale: 1.5,
             framerate: 72.0,
+            display_fps: 0.0,
             encoder: "vp9enc".into(),
             use_cpu: false,
             cbr: true,
@@ -401,6 +422,7 @@ mod tests {
             ten_bit: true,
             streaming: true,
             use_paint_over_quality: false,
+            lossless_still: true,
             capture_cursor: true,
             cursor_size_cap_hint: 0,
             cpu_encode_threading: false,
@@ -408,7 +430,9 @@ mod tests {
         populate_capture_settings(&mut cs, &server, &display);
         assert_eq!(cs.codec, Codec::Vp9);
         assert_eq!(cs.target_fps, 72.0);
-        assert!(cs.video_cbr_mode && cs.video_fullcolor && cs.video_streaming_mode);
+        assert!(
+            cs.video_cbr_mode && cs.video_fullcolor && cs.video_streaming_mode && cs.still_lossless
+        );
         assert_eq!(
             (cs.video_bit_depth, cs.video_bitrate_kbps, cs.video_crf),
             (10, 8000, 30)
@@ -454,6 +478,7 @@ mod tests {
             is_wayland: false,
             scale: 1.0,
             framerate: 60.0,
+            display_fps: 0.0,
             encoder: "h264enc".into(),
             use_cpu: true,
             cbr: false,
@@ -465,6 +490,7 @@ mod tests {
             ten_bit: false,
             streaming: false,
             use_paint_over_quality: true,
+            lossless_still: false,
             capture_cursor: true,
             cursor_size_cap_hint: 0,
             cpu_encode_threading: true,

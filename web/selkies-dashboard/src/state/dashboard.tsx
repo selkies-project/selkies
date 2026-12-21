@@ -30,10 +30,10 @@
 import * as React from "react";
 import { sessionPageURL } from "../../../selkies-web-core/lib/page-url.ts";
 import { showVirtualKeyboard as raiseVirtualKeyboard } from "../../../selkies-web-core/lib/virtual-keyboard.ts";
-import { PALETTE_CHORDS, PALETTE_KEYS, TRACKPAD_SPEEDS, TRACKPAD_SPEED_KEY, USER_CHORDS_KEY, chordEvents,
+import { PALETTE_CHORDS, PALETTE_KEYS, TOUCH_SCROLL_KEY, TRACKPAD_SPEEDS, TRACKPAD_SPEED_KEY, USER_CHORDS_KEY, chordEvents,
   formatChord, parseChord, readUserChords, writeUserChords, type ChordEvent } from "../../../selkies-web-core/lib/touch-controls.ts";
 import { computeRenderableSettings, getLastServerSettings, getPrefixedKey, getPrintJobs, hardwareKeyboard,
-  isMobileClient, isSecondaryDisplay, isViewerUrlMode, onCoreMessage, serverSettingsOf, type Renderable, type ServerSettings } from "@/utils";
+  isMobileClient, isSecondaryDisplay, isViewerUrlMode, onCoreMessage, serverSettingsOf, storedBool, type Renderable, type ServerSettings } from "@/utils";
 import { LAYOUTS, layoutById, resolveLayout, storeLayout, type LayoutSpec } from "@/layouts";
 import { errorName, stringOr } from "../../../selkies-web-core/lib/narrow.ts";
 import { NO_GRANTS, isViewerGrants, type ViewerGrants } from "../../../selkies-web-core/lib/viewer-grants.ts";
@@ -117,6 +117,9 @@ export interface DashboardState {
   toggleTrackpad: () => void;
   trackpadSpeed: number;
   setTrackpadSpeed: (value: number) => void;
+  /** A one-finger drag in direct touch scrolls rather than drags. */
+  touchScroll: boolean;
+  toggleTouchScroll: () => void;
   /**
    * The floating on-screen keyboard button is wanted: on unless turned off,
    * and while a hardware keyboard is in use only where the user turned it on.
@@ -212,9 +215,10 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const touchGamepadSetup = React.useRef(false);
   const [trackpad, setTrackpad] = React.useState(false);
   const [trackpadSpeed, setTrackpadSpeedState] = React.useState<number>(() => {
-    const stored = parseFloat(localStorage.getItem(getPrefixedKey(TRACKPAD_SPEED_KEY)) ?? "");
+    const stored = Number.parseFloat(localStorage.getItem(getPrefixedKey(TRACKPAD_SPEED_KEY)) ?? "");
     return TRACKPAD_SPEEDS.includes(stored) ? stored : 1;
   });
+  const [touchScroll, setTouchScroll] = React.useState(() => storedBool(TOUCH_SCROLL_KEY, false));
   const [keyboardButton, setKeyboardButton] = React.useState(true);
   // Turned on by the user, which outranks a hardware keyboard's verdict.
   const [keyboardButtonPinned, setKeyboardButtonPinned] = React.useState(false);
@@ -361,6 +365,14 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const setTrackpadSpeed = React.useCallback((value: number) => {
     setTrackpadSpeedState(value);
     post({ type: "setTrackpadSpeed", value });
+  }, []);
+
+  /** One-finger scrolling is client-only; the core persists touch_scroll itself. */
+  const toggleTouchScroll = React.useCallback(() => {
+    setTouchScroll((active) => {
+      post({ type: "setTouchScroll", value: !active });
+      return !active;
+    });
   }, []);
 
   /** Turns the button off where it shows, else on and pinned against a hardware keyboard's verdict. */
@@ -536,6 +548,8 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     toggleTrackpad,
     trackpadSpeed,
     setTrackpadSpeed,
+    touchScroll,
+    toggleTouchScroll,
     keyboardButton: keyboardButtonShown,
     toggleKeyboardButton,
     showVirtualKeyboard,

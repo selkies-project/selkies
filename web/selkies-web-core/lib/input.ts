@@ -34,15 +34,16 @@
  * shortcut's key whose keyup the OS swallowed is let go once its modifiers
  * are up and the autorepeat a held key would give is overdue; an Alt chord's
  * key goes at once while the session has shown no autorepeat of its kind. IME
- * composition streams the preedit as momentary presses diffed per codepoint;
- * a shortcut chord pressed mid-composition is held until the commit lands so
- * it applies after the text. A soft keyboard types into the off-screen assist
- * field, whose value is mirrored to the server by the same diff and emptied
- * once nothing composes in it. Chords on non-Latin layouts resolve from the
- * physical key position, and a chord whose modifier keydown never reached the
- * server is sent self-contained, wrapped in the missing modifiers. macOS
- * Command is remapped onto Control, and Windows defers a ControlLeft keydown
- * briefly to tell AltGr apart.
+ * composition streams the preedit as momentary presses diffed per codepoint,
+ * or, under `ime_preedit` `page`, shows it in a box on the page and sends
+ * only the commit; a shortcut chord pressed mid-composition is held until the
+ * commit lands so it applies after the text. A soft keyboard types into the
+ * off-screen assist field, whose value is mirrored to the server by the same
+ * diff and emptied once nothing composes in it. Chords on non-Latin layouts
+ * resolve from the physical key position, and a chord whose modifier keydown
+ * never reached the server is sent self-contained, wrapped in the missing
+ * modifiers. macOS Command is remapped onto Control, and Windows defers a
+ * ControlLeft keydown briefly to tell AltGr apart.
  *
  * Pointer: absolute positions map through the presenting sink (the canvas or
  * `<video>` box) where the stream has a fixed size, and through the element's
@@ -306,6 +307,8 @@ const MOTION_SEND_INTERVAL_MS = 2;
  * each further message only queues behind what it holds.
  */
 const MOTION_BACKLOG_BYTES = 16 * 1024;
+/** The id the on-screen touch gamepad (web/universal-touch-gamepad) gives its pad, whose motion is the device's. */
+export const TOUCH_GAMEPAD_ID = 'Universal Touch Gamepad';
 
 /**
  * Animation frames gaming mode's pointer lock waits at most for the engine to
@@ -449,6 +452,9 @@ const FLICK_INTERVAL_MIN_MS = 16;
  * the caret, so they land under the remote text field clicked into.
  */
 const COMPOSITION_LINE_PX = 24;
+
+/** The smallest and the largest text, in CSS pixels, of the box a preedit is shown in (`_showCompositionBox`). */
+const COMPOSITION_FONT_PX = [13, 17] as const;
 
 /**
  * Slack, in milliseconds, past the time a held key's next autorepeat is due
@@ -1839,7 +1845,7 @@ const KeyboardUtil = {
         }
         const fkey = /^F([1-9]|1[0-2])$/.exec(code);
         if (fkey) {
-            return KeyTable.XK_F1 + (parseInt(fkey[1], 10) - 1);
+            return KeyTable.XK_F1 + (Number.parseInt(fkey[1], 10) - 1);
         }
         const punct: Record<string, number> = {
             'Minus': 0x2d, 'Equal': 0x3d, 'BracketLeft': 0x5b, 'BracketRight': 0x5d,
@@ -1913,6 +1919,10 @@ export class Input {
     _echoComposited!: boolean;
     fingerScroll!: boolean;
     pen!: boolean;
+    gamepadMotion!: boolean;
+    /** Whether the device has reported motion, which makes the touch gamepad's pad a pad with motion. */
+    _motionSeen!: boolean;
+    _motionListener!: ((event: DeviceMotionEvent) => void) | null;
     _fingerScrollTimer!: ReturnType<typeof setTimeout> | null;
     _fingerScrollAt!: number;
     _echoTimer!: ReturnType<typeof setTimeout> | null;
@@ -1991,6 +2001,8 @@ export class Input {
     _altKeysymByCode!: Map<string, number | null>;
     isComposing!: boolean;
     compositionString!: string;
+    /** The box a preedit is shown in while `preeditOnPage` holds and there is one (`_showCompositionBox`). */
+    _compositionBox!: HTMLElement | null;
     _suppressDeadComposition!: boolean;
     _suppressDeadCompositionArmedAt!: number;
     _pendingChord!: PendingChord | null;
@@ -2009,6 +2021,7 @@ export class Input {
     _twoFinger!: TwoFingerGesture | null;
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
     _TAP_MAX_DURATION!: number;
+    _touchScrollMode!: boolean;
     _trackpadMode!: boolean;
     _trackpadTouches!: Map<number, TrackpadTouch>;
     _trackpadGestureMode!: string | null;
@@ -2079,6 +2092,9 @@ export class Input {
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
         this.fingerScroll = false;
         this.pen = false;
+        this.gamepadMotion = false;
+        this._motionSeen = false;
+        this._motionListener = null;
         this._fingerScrollTimer = null;
         /** When the stroke under way sent its last travel (`_fingerEndMs`). */
         this._fingerScrollAt = 0;
@@ -2096,8 +2112,8 @@ export class Input {
         this._chromeInsetY = null;
         this._sampleClientX = -1e9;
         this._sampleClientY = -1e9;
-        this._sampleAnchorX = NaN;
-        this._sampleAnchorY = NaN;
+        this._sampleAnchorX = Number.NaN;
+        this._sampleAnchorY = Number.NaN;
         this._geometryTimer = null;
         this.buttonMask = 0;
         this.gamepadManager = null;
@@ -2129,7 +2145,7 @@ export class Input {
         /** Likewise the `pointermove`s no older than their pointer's last raw update. */
         this._frameEvents = [];
         /** The time of the last `pointermove` in a frame whose motion the frame-aligned events carried. */
-        this._frameSentTime = NaN;
+        this._frameSentTime = Number.NaN;
         this.onmenuhotkey = null;
         this.gamingMode = false;
         /** The browser holds the keys for this fullscreen (`_gamingFullscreenOptions`). */
@@ -2206,6 +2222,7 @@ export class Input {
         this._altKeysymByCode = new Map();
         this.isComposing = false;
         this.compositionString = "";
+        this._compositionBox = null;
         /** True while suppressing a macOS Option dead-key composition under `macOptionAsAlt`. */
         this._suppressDeadComposition = false;
         /** Timestamp of a macOS Option dead-key keydown that may trigger a composition immediately after. */
@@ -2236,11 +2253,13 @@ export class Input {
         this._activeTouches = new Map();
         this._activeTouchIdentifier = null;
         this._isTwoFingerGesture = false;
-        /** The two-finger gesture in progress in either touch mode (`_twoFingerStart`), or null. */
+        /** The scroll or pinch in progress (`_twoFingerStart`): two fingers in either touch mode, or one under `setTouchScrollMode`; else null. */
         this._twoFinger = null;
         this._TAP_THRESHOLD_DISTANCE_SQ = 10*10;
         /** How long a finger that shared the screen with another may stay down and still tap, in milliseconds. */
         this._TAP_MAX_DURATION = 250;
+        /** Whether a one-finger drag in direct touch scrolls rather than drags (`setTouchScrollMode`). */
+        this._touchScrollMode = false;
         this._trackpadMode = false;
         this._trackpadTouches = new Map();
         this._trackpadGestureMode = null;
@@ -2335,6 +2354,21 @@ export class Input {
      * method; a soft keyboard types into the assist field either way.
      */
     static keysOnly = false;
+
+    /**
+     * Whether a preedit is shown on the page rather than typed into the
+     * remote program: the `ime_preedit` setting at `page`, which the core
+     * pushes through `setPreeditOnPage`. Streamed as keys, the preedit is
+     * acted on there: a program that completes inline selects the rest of a
+     * word after each letter, so the BackSpace that takes the preedit back at
+     * the commit removes the completion and a letter stays in front of the
+     * commit, and an editor in a command mode or a game takes the letters and
+     * BackSpaces as commands. On the page the program meets only the commit.
+     * Off by default: the program draws the preedit at its own caret, where
+     * the page's box can stand only at a caret the session reports, or else
+     * at the last click. The assist field streams its text either way.
+     */
+    static preeditOnPage = false;
 
     /**
      * Whether an Apple client's Option keys reach the session as `Alt_L` and
@@ -2481,7 +2515,7 @@ export class Input {
      */
     async updateServerCursor(cursorData: { curdata: string; handle: string | number; hotx: string | number; hoty: string | number }): Promise<void> {
         if (!cursorData.curdata ||
-            parseInt(String(cursorData.handle), 10) === 0)
+            Number.parseInt(String(cursorData.handle), 10) === 0)
         {
             this._cursorImageBitmap = null;
             this._cursorBase64Data = null;
@@ -2491,8 +2525,8 @@ export class Input {
             }
             return;
         }
-        this._rawHotspotX = parseInt(String(cursorData.hotx)) || 0;
-        this._rawHotspotY = parseInt(String(cursorData.hoty)) || 0;
+        this._rawHotspotX = Number.parseInt(String(cursorData.hotx)) || 0;
+        this._rawHotspotY = Number.parseInt(String(cursorData.hoty)) || 0;
         this._cursorBase64Data = cursorData.curdata;
         this._cursorImageBitmap = null;
         if (!this.inputAttached) {
@@ -3048,15 +3082,15 @@ export class Input {
         }
         if (this.isComposing || event.isComposing || event.keyCode === 229) {
             const armedCtrl = this._altGrArmed;
-            const optionDeadChord = event.key === 'Dead' &&
-                this._macOptionAsAltActive(event) && _altPositionHeld(event);
-            // A dead key composes with the key after it: macOS Option+E is
-            // the acute accent's, never Alt+E, unless mac_option_as_alt is on.
-            if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl || optionDeadChord) &&
-                (event.key !== 'Dead' || optionDeadChord) && !this._composesText(event)) {
+            // A dead key composes with the key after it: macOS Option+E is the
+            // acute accent's, never Alt+E, unless mac_option_as_alt is on, which
+            // makes every Option chord Alt+key, whatever the layout composes.
+            const optionChord = this._macOptionAsAltActive(event) && _altPositionHeld(event);
+            if ((event.ctrlKey || event.altKey || event.metaKey || armedCtrl || optionChord) &&
+                (event.key !== 'Dead' || optionChord) && !this._composesText(event)) {
                 const chordKeysym = KeyboardUtil.getKeysymFromCode(event.code);
                 if (chordKeysym) {
-                    if ((this.isComposing || event.isComposing) && !optionDeadChord) {
+                    if ((this.isComposing || event.isComposing) && !optionChord) {
                         this._pendingChord = {
                             keysym: chordKeysym,
                             ctrl: event.ctrlKey || armedCtrl, alt: event.altKey,
@@ -3064,7 +3098,7 @@ export class Input {
                             at: performance.now(),
                         };
                     } else {
-                        if (optionDeadChord) {
+                        if (optionChord) {
                             if (this.isComposing) {
                                 // WebKit starts the dead-key composition and streams its
                                 // accent before keydown arrives: erase it and suppress the
@@ -3081,7 +3115,7 @@ export class Input {
                         }
                         const missingMods = this._missingChordModifiers({
                             ctrl: event.ctrlKey || armedCtrl,
-                            alt: event.altKey || optionDeadChord,
+                            alt: event.altKey || optionChord,
                             meta: event.metaKey && !this._commandIsControl(),
                             shift: event.shiftKey,
                         });
@@ -3100,8 +3134,10 @@ export class Input {
         let keysym = KeyboardUtil.getKeysym(event);
 
         // Gecko reports a macOS Option dead key outside the IME guard (keyCode 0,
-        // isComposing false) with key === 'Dead', which yields a null keysym.
-        if (keysym === null && event.key === 'Dead' &&
+        // isComposing false) with key === 'Dead', and an Option key a layout gives
+        // no character (Unicode Hex Input's non-hex keys) has none either: both
+        // yield a null keysym, which mac_option_as_alt reads by position.
+        if (keysym === null &&
             this._macOptionAsAltActive(event) && _altPositionHeld(event)) {
             keysym = KeyboardUtil.getKeysymFromCode(event.code);
             this._suppressDeadCompositionArmedAt = performance.now();
@@ -3332,11 +3368,76 @@ export class Input {
      * Streams a preedit change as backspaces and momentary presses, diffed
      * per codepoint rather than UTF-16 unit: an astral character is one keysym
      * and one backspace on the server, and its surrogate halves are not
-     * keysyms.
-     * @param newText
+     * keysyms. Under `preeditOnPage` it is shown on the page instead and
+     * nothing is sent.
+     * @param newText The preedit as it stands; empty takes it back.
      */
     _updateCompositionText(newText: string): void {
+        if (Input.preeditOnPage) {
+            this.compositionString = newText || "";
+            this._showCompositionBox(this.compositionString);
+            return;
+        }
         this.compositionString = this._streamTextDiff(this.compositionString, newText || "", true);
+    }
+
+    /**
+     * Sends a composition's commit where the preedit stood: diffed against
+     * the streamed preedit, or, with the preedit on the page, whole, as the
+     * session holds none of it.
+     * @param text The commit.
+     */
+    _commitCompositionText(text: string): void {
+        if (!Input.preeditOnPage) {
+            this._updateCompositionText(text);
+            return;
+        }
+        this._updateCompositionText("");
+        this._streamTextDiff("", text, true);
+    }
+
+    /**
+     * Shows a preedit in a box over the stream, at the overlay's caret, where
+     * the input method's candidates open too (`_anchorComposition`): the
+     * caret the session reports, else the last click. Many programs report
+     * their caret one key late, terminals and GTK's among them, so beside a
+     * reported caret the box starts a little to its right and covers none of
+     * the text before it. It takes no pointer events and is hidden from
+     * assistive technology, which reads the input method's own window.
+     * @param text The preedit; empty removes the box.
+     */
+    _showCompositionBox(text: string): void {
+        let box = this._compositionBox;
+        if (!text) {
+            if (box) box.remove();
+            this._compositionBox = null;
+            return;
+        }
+        const el = this.element;
+        if (!el || typeof el.getBoundingClientRect !== 'function') return;
+        if (!box) {
+            box = this._compositionBox = document.createElement('div');
+            box.className = 'selkies-ime-preedit';
+            box.setAttribute('aria-hidden', 'true');
+            box.style.cssText = 'position: fixed; z-index: 2147483647; pointer-events: none; box-sizing: border-box; ' +
+                'padding: 0 4px; border-radius: 3px; white-space: pre; overflow: hidden; text-decoration: underline; ' +
+                'font-family: sans-serif; background-color: #fff; color: #000; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);';
+            document.body.appendChild(box);
+        }
+        box.textContent = text;
+        const rect = el.getBoundingClientRect();
+        const scale = rect.width / (el.offsetWidth || rect.width || 1) || 1;
+        const px = (value: string): number => (parseFloat(value) || 0) * scale;
+        const line = px(el.style.lineHeight) || COMPOSITION_LINE_PX;
+        const font = Math.min(Math.max(line * 2 / 3, COMPOSITION_FONT_PX[0]), COMPOSITION_FONT_PX[1]);
+        box.style.maxWidth = `${rect.width}px`;
+        box.style.lineHeight = `${font * 1.4}px`;
+        box.style.fontSize = `${font}px`;
+        const gap = this._serverCaret ? line * 0.45 : 0;
+        const left = Math.min(rect.left + px(el.style.paddingLeft) + gap, rect.right - box.offsetWidth);
+        const top = Math.min(rect.top + px(el.style.paddingTop) + (line - box.offsetHeight) / 2, rect.bottom - box.offsetHeight);
+        box.style.left = `${Math.max(left, rect.left)}px`;
+        box.style.top = `${Math.max(top, rect.top)}px`;
     }
 
     /**
@@ -3395,10 +3496,11 @@ export class Input {
         if (!this._guac_markEvent(event)) return;
         this.isComposing = true;
         this.compositionString = "";
+        this._showCompositionBox("");
         this._lastTextInputCommit = null;
         this._pendingChord = null;
-        if (this._suppressDeadCompositionArmedAt > 0 &&
-            (performance.now() - this._suppressDeadCompositionArmedAt) < 150) {
+        if (this._optionHeldAsAlt() || (this._suppressDeadCompositionArmedAt > 0 &&
+            (performance.now() - this._suppressDeadCompositionArmedAt) < 150)) {
             this._suppressDeadComposition = true;
             this._suppressDeadCompositionArmedAt = 0;
         } else {
@@ -3473,7 +3575,7 @@ export class Input {
             this._clearCompositionHostSoon();
             return;
         }
-        this._updateCompositionText(event.data);
+        this._commitCompositionText(event.data);
         this.isComposing = false;
         this.compositionString = "";
         this._clearCompositionHostSoon();
@@ -3569,7 +3671,8 @@ export class Input {
      * commit landing where it stood: WebKit commits a dead key's letter with
      * no update before it, so erasing after would take the letter and leave
      * the accent. A commit the composition's last update already streamed is
-     * the preedit as it stands, and is left there rather than typed twice.
+     * the preedit as it stands, and is left there rather than typed twice;
+     * with the preedit on the page nothing was streamed, so it is typed.
      */
     _handleTextInput(event: InputEvent): void {
         if (!event.data) return;
@@ -3578,7 +3681,7 @@ export class Input {
             return;
         }
         if (this._chordEchoPending()) return;
-        if (this.isComposing && this.compositionString === event.data) {
+        if (this.isComposing && this.compositionString === event.data && !Input.preeditOnPage) {
             // Blink's last update carried the commit, so the server holds it already.
             this.compositionString = "";
         } else {
@@ -3683,6 +3786,17 @@ export class Input {
             return false;
         }
         return _altPositionHeld(event) && this._altShiftsLevel(event);
+    }
+
+    /**
+     * Whether an Option key is down as Alt under `mac_option_as_alt`: then no
+     * composition is the user's text, including one macOS chains after the
+     * dead accent it commits when another Option key follows.
+     * @returns
+     */
+    _optionHeldAsAlt(): boolean {
+        return (browser.isMac() || browser.isIOS()) && Input.macOptionAsAlt &&
+            ('AltLeft' in this._keyDownList || 'AltRight' in this._keyDownList);
     }
 
     /** Whether the current physical keyboard event runs with macOS Option mapped to Alt. */
@@ -3846,6 +3960,9 @@ export class Input {
      * the page-drawn cursor.
      * Ctrl+Shift+Click takes pointer lock, and in gaming mode a click re-arms
      * it after an Escape unlock while the click still goes to the server.
+     * A trusted primary press or release reporting Control or Shift that the
+     * session does not hold, its keydown having gone elsewhere, carries them
+     * around itself alone, as a key chord does (`_missingChordModifiers`).
      */
     _mouseButtonMovement(event: ButtonMotionEvent): void {
         const raw = event.type === 'pointerrawupdate';
@@ -3880,8 +3997,17 @@ export class Input {
         if (this._trackpadMode || sentRaw) return;
         const dpr_for_input_coords = this._inputDpr();
         const down = (event.type === 'mousedown' || event.type === 'pointerdown' ? 1 : 0);
+        // An engine without the AltGraph flag reports AltGr as Ctrl+Alt.
+        const altGraph = (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) ||
+            this._keysymHeld(KeyTable.XK_ISO_Level3_Shift);
         if (down) {
             this._releaseDesyncedModifiers(event);
+            // The press must not overtake the Control the Windows AltGr timer still holds back.
+            if (this._altGrArmed && event.ctrlKey && !altGraph) {
+                this._altGrArmed = false;
+                clearTimeout(this._altGrTimeout);
+                this._sendKeyEvent(KeyTable.XK_Control_L, "ControlLeft", true);
+            }
         }
         if (down && event.target === this.element && document.activeElement !== this.element) {
             this._focusCompositionHost();
@@ -3948,9 +4074,10 @@ export class Input {
         }
         // Pen pointer events drive the mask too: their preventDefault()
         // suppresses the compatibility mousedown.
+        let mask = 0;
         if (event.type === 'mousedown' || event.type === 'mouseup' ||
             ((event.type === 'pointerdown' || event.type === 'pointerup') && event.button >= 0)) {
-            var mask = 1 << this._pressedButton(event, down);
+            mask = 1 << this._pressedButton(event, down);
             if (down) {
                 this.buttonMask |= mask;
             } else {
@@ -3973,6 +4100,10 @@ export class Input {
             this._queueCoalescedMouseMove(pen === null ? mtype : "pn", outX, outY, this.buttonMask, pen ?? undefined);
         } else {
             this._flushCoalescedMouseMove();
+            const missingMods = pen === null && mask === 1 && event.isTrusted
+                ? this._missingChordModifiers({ ctrl: event.ctrlKey && !altGraph, alt: false, meta: false, shift: event.shiftKey })
+                : [];
+            for (const m of missingMods) this.send("kd," + m);
             if (pen !== null) {
                 this._sendPointer([ "pn", outX, outY, pen ], false);
             } else if (mtype === "m2") {
@@ -3981,6 +4112,7 @@ export class Input {
             } else {
                 this._sendPointer([ "m", outX, outY, this.buttonMask, 0 ], false);
             }
+            for (const m of missingMods.reverse()) this.send("ku," + m);
         }
     }
 
@@ -4167,7 +4299,7 @@ export class Input {
      * @param event
      * @param after The time up to which samples have been sent already, NaN for none.
      */
-    _sendCoalescedContact(event: PointerEvent, after: number = NaN): void {
+    _sendCoalescedContact(event: PointerEvent, after: number = Number.NaN): void {
         if (event.buttons === 0 || typeof event.getCoalescedEvents !== 'function' ||
             this._isStreamLocked()) {
             return;
@@ -4308,8 +4440,8 @@ export class Input {
                 if (!touch.moved) {
                     // A finger that reported nothing carries no client position, so its travel is NaN and it stays unmoved.
                     const reported = Array.from(changedTouches).find((t: Touch): boolean => t.identifier === touch.id);
-                    const dx = (reported ? reported.clientX : NaN) - touch.startX;
-                    const dy = (reported ? reported.clientY : NaN) - touch.startY;
+                    const dx = (reported ? reported.clientX : Number.NaN) - touch.startX;
+                    const dy = (reported ? reported.clientY : Number.NaN) - touch.startY;
                     if (dx * dx + dy * dy > this._TAP_THRESHOLD_DISTANCE_SQ) {
                         touch.moved = true;
                     }
@@ -5060,6 +5192,19 @@ export class Input {
     }
 
     /**
+     * Switches one-finger scrolling in direct touch: a drag scrolls as two
+     * fingers do (`_handleTouchEvent`) instead of holding the left button.
+     * Trackpad mode is left as it is. Clears touch state and any held button.
+     * @param enabled
+     */
+    setTouchScrollMode(enabled: boolean): void {
+        const newMode = !!enabled;
+        if (this._touchScrollMode === newMode) return;
+        this._touchScrollMode = newMode;
+        this._resetPointerState();
+    }
+
+    /**
      * The transport connected again: a trackpad page asks the new connection
      * for the pointer echo, since the last one's ended with it.
      */
@@ -5274,6 +5419,23 @@ export class Input {
     }
 
     /**
+     * Applies the `ime_preedit` setting at once. A composition under way in
+     * the overlay moves with it: its preedit is taken back from where it was
+     * shown and shown where the setting now says.
+     * @param enabled Whether the preedit is shown on the page.
+     */
+    setPreeditOnPage(enabled: boolean): void {
+        const want = !!enabled;
+        if (Input.preeditOnPage === want) return;
+        const moving = this.isComposing && !this._assistComposing && !this._suppressDeadComposition;
+        const preedit = this.compositionString;
+        if (moving) this._updateCompositionText("");
+        Input.preeditOnPage = want;
+        console.log(`Input: input method preedit shown ${want ? 'on the page' : 'in the remote program'}.`);
+        if (moving) this._updateCompositionText(preedit);
+    }
+
+    /**
      * Ends a composition under way in the overlay as a cancel: the preedit
      * streamed so far is erased and the state lowered. A field made read-only
      * mid-composition may never be sent its `compositionend`, and the keys
@@ -5348,10 +5510,18 @@ export class Input {
      * Direct touch: a tap clicks at the touch point, a drag beyond the tap
      * threshold holds the left button, a long press right-clicks, two fingers
      * scroll or pinch (`_twoFingerMove`), and a third finger releases
-     * everything. A stylus is left to the pen pointer path, which presses at
-     * contact and carries the barrel button: iPadOS reports an Apple Pencil
-     * as pen pointer events and as touches whose `touchType` is `stylus`,
-     * and taking both would click twice. In trackpad mode the pen pointer
+     * everything. Under `setTouchScrollMode` a drag scrolls instead: the
+     * pointer goes once to where the finger landed, for the scroll to reach
+     * the window there, and the finger's travel runs through the two-finger
+     * scroll with both points on it, which can never read as a pinch. A finger
+     * a two-finger gesture left on the glass scrolls from where it is rather
+     * than from where it landed. The finger that scrolls owns the gesture
+     * (`_activeTouchIdentifier`) as a dragging one does, `_twoFinger` set
+     * telling the two apart, so its lift clicks nothing. A stylus is left to
+     * the pen pointer path, which presses at contact and carries the barrel
+     * button: iPadOS reports an Apple Pencil as pen pointer events and as
+     * touches whose `touchType` is `stylus`, and taking both would click
+     * twice. In trackpad mode the pen pointer
      * path sends nothing, so there the stylus is a finger on the trackpad.
      */
     _handleTouchEvent(event: TouchEvent): void {
@@ -5449,7 +5619,11 @@ export class Input {
             const [singleTouchID] = this._activeTouches.keys();
             const touchData = this._activeTouches.get(singleTouchID)!;
             if (this._activeTouchIdentifier === singleTouchID) {
-                this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY }); this._sendMouseState();
+                if (this._twoFinger) {
+                    this._twoFingerMove(touchData.currentX, touchData.currentY, touchData.currentX, touchData.currentY);
+                } else {
+                    this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY }); this._sendMouseState();
+                }
                 activeTouchMoved = true; preventDefault = true;
             } else if (this._activeTouchIdentifier === null && !touchData.longPressCompleted) {
                 const dx = touchData.currentX - touchData.startX;
@@ -5458,8 +5632,17 @@ export class Input {
                 if (distSq >= TAP_THRESHOLD_DISTANCE_SQ_LOGICAL) {
                     if (this._longPressTimer && singleTouchID === this._longPressTouchIdentifier) { clearTimeout(this._longPressTimer); this._longPressTimer = null; }
                     this._activeTouchIdentifier = singleTouchID;
-                    this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY });
-                    this.buttonMask |= 1; this._sendMouseState();
+                    if (this._touchScrollMode) {
+                        const x = touchData.shared ? touchData.currentX : touchData.startX;
+                        const y = touchData.shared ? touchData.currentY : touchData.startY;
+                        this._calculateTouchCoordinates({ clientX: x, clientY: y }); this._sendMouseState();
+                        this._twoFingerStart(x, y, x, y);
+                        this._twoFingerMove(touchData.currentX, touchData.currentY, touchData.currentX, touchData.currentY);
+                    } else {
+                        this._twoFinger = null;
+                        this._calculateTouchCoordinates({ clientX: touchData.currentX, clientY: touchData.currentY });
+                        this.buttonMask |= 1; this._sendMouseState();
+                    }
                     activeTouchMoved = true; preventDefault = true;
                 } else { preventDefault = true; }
             }
@@ -5502,7 +5685,11 @@ export class Input {
                         this._calculateTouchCoordinates(endedTouch); this._longPressClick(); preventDefault = true;
                     }
                 } else if (!swipeDetected && identifier === this._activeTouchIdentifier) {
-                    this._calculateTouchCoordinates(endedTouch); this.buttonMask &= ~1; this._sendMouseState();
+                    if (this._twoFinger) {
+                        this._twoFinger = null;
+                    } else {
+                        this._calculateTouchCoordinates(endedTouch); this.buttonMask &= ~1; this._sendMouseState();
+                    }
                     this._activeTouchIdentifier = null; preventDefault = true;
                 }
                 this._activeTouches.delete(identifier);
@@ -6113,6 +6300,84 @@ export class Input {
     }
 
     /**
+     * Sets whether the session's gamepad slots take a pad's motion: the
+     * display config's `gamepad_motion`. There the device's motion drives the
+     * slot of the on-screen touch gamepad's pad, which is announced with
+     * motion (`js,c`'s `m`) once the device has reported any
+     * (`_gamepadMotionSample`), so a device without sensors, or a permission
+     * refused, announces none. iOS reports motion only once asked on a
+     * gesture, so the first touch after this asks.
+     * @param enabled
+     */
+    setGamepadMotion(enabled: boolean): void {
+        const want = !!enabled && typeof DeviceMotionEvent !== 'undefined';
+        if (want === this.gamepadMotion) return;
+        this.gamepadMotion = want;
+        if (!want) {
+            if (this._motionListener) window.removeEventListener('devicemotion', this._motionListener);
+            this._motionListener = null;
+            return;
+        }
+        this._motionListener = this._gamepadMotionSample.bind(this);
+        window.addEventListener('devicemotion', this._motionListener);
+        const ask: unknown = Reflect.get(DeviceMotionEvent, 'requestPermission');
+        if (typeof ask === 'function') {
+            const gesture = (): void => {
+                window.removeEventListener('touchend', gesture, true);
+                const asked: unknown = Reflect.apply(ask, DeviceMotionEvent, []);
+                if (asked instanceof Promise) asked.catch((e: unknown) => console.warn('Device motion permission:', e));
+            };
+            window.addEventListener('touchend', gesture, true);
+        }
+    }
+
+    /**
+     * Sends one sample of the device's motion (`js,m`) for the slot the
+     * touch gamepad's pad drives: acceleration including gravity in m/s² and
+     * rotation in degrees a second, turned from the device's own axes into
+     * the screen's as it is rotated, which are a held controller's (x right,
+     * y up, z toward the player), and the sample time in microseconds. The
+     * first sample announces the pad again, with motion.
+     * @param event
+     */
+    _gamepadMotionSample(event: DeviceMotionEvent): void {
+        const a = event.accelerationIncludingGravity, r = event.rotationRate;
+        if (!a || !r || a.x === null || a.y === null || a.z === null ||
+            r.alpha === null || r.beta === null || r.gamma === null) return;
+        if (!this._motionSeen) {
+            this._motionSeen = true;
+            if (this.gamepadManager) this.gamepadManager.reannounce();
+        }
+        const position = this._touchGamepadPosition();
+        const index = position === null ? null : this._gamepadIndex(position);
+        if (index === null) return;
+        const legacy: unknown = Reflect.get(window, 'orientation');
+        const turned = screen.orientation ? screen.orientation.angle : typeof legacy === 'number' ? legacy : 0;
+        const angle = turned * Math.PI / 180;
+        const cos = Math.cos(angle), sin = Math.sin(angle);
+        const turn = (x: number, y: number): [number, number] => [x * cos - y * sin, x * sin + y * cos];
+        const [ax, ay] = turn(a.x, a.y), [gx, gy] = turn(r.beta, r.gamma);
+        const fixed = (v: number, digits: number): string => (Math.round(v * 10 ** digits) / 10 ** digits).toString();
+        const us = Math.round(event.timeStamp * 1000) % 4294967296;
+        (this.sendMotion || this.send)(['js,m', index, fixed(ax, 4), fixed(ay, 4), fixed(a.z, 4),
+                                        fixed(gx, 3), fixed(gy, 3), fixed(r.alpha, 3), us].join(','));
+    }
+
+    /** The slot position the touch gamepad's pad drives, or null. */
+    _touchGamepadPosition(): number | null {
+        if (!this.gamepadManager) return null;
+        let pads: Array<Gamepad | null>;
+        try {
+            pads = navigator.getGamepads();
+        } catch {
+            return null;
+        }
+        const position = this.gamepadManager.drivers.findIndex((i: number | null): boolean =>
+            i !== null && !!pads[i] && pads[i]!.id === TOUCH_GAMEPAD_ID);
+        return position < 0 ? null : position;
+    }
+
+    /**
      * The fields a pen's event adds to its position on the wire: pressure
      * (0 to 1), tilt and twist in degrees, flags (1 contact, 2 eraser, 4 out
      * of range) and the barrel button; null where the session or the event
@@ -6298,8 +6563,13 @@ export class Input {
         }
     }
 
-    /** Derives the client-to-frame mapping of the element (letterbox offset and scale) into `this.m`, or null when it has no size. */
+    /**
+     * Derives the client-to-frame mapping of the element (letterbox offset and
+     * scale) into `this.m`, or null when it has no size. A preedit box shown
+     * on the page is placed again, as the element it sits over may have moved.
+     */
     _windowMath(): void {
+        if (this._compositionBox) this._showCompositionBox(this.compositionString);
         this._pointerScaleFrame = null;
         const elementRect = this.element.getBoundingClientRect();
         const windowW = elementRect.width; const windowH = elementRect.height;
@@ -6392,7 +6662,9 @@ export class Input {
      * slot drops what it held (`js,d`) first when another pad drove it, when
      * none drives it any more, or when the slot itself moved. The axis and
      * button counts are advisory: the server presents a fixed Xbox pad, and
-     * Firefox's non-standard axis layout is normalized on the way.
+     * Firefox's non-standard axis layout is normalized on the way. The touch
+     * gamepad's pad is a pad with motion where the device reports it
+     * (`setGamepadMotion`).
      * @param gamepad
      * @param switched
      * @param [position=0]
@@ -6405,7 +6677,8 @@ export class Input {
             this.send("js,d," + announced);
         }
         if (!gamepad || index === null) return;
-        this.send("js,c," + index + "," + this._encodeGamepadId(gamepad.id) + "," + gamepad.axes.length + "," + gamepad.buttons.length);
+        const motion = this.gamepadMotion && this._motionSeen && gamepad.id === TOUCH_GAMEPAD_ID ? ",m" : "";
+        this.send("js,c," + index + "," + this._encodeGamepadId(gamepad.id) + "," + gamepad.axes.length + "," + gamepad.buttons.length + motion);
         this._gamepadAnnounced[position] = index;
     }
 
@@ -6526,10 +6799,10 @@ export class Input {
      */
     _requestPointerLock(element: Element, again: () => void, onFailure: (err: Error) => void): void {
         const askRaw = Input._asksRawMotion();
-        const lockPromise = askRaw
+        const lockPromise: Promise<void> | undefined = askRaw
             ? element.requestPointerLock({ unadjustedMovement: true })
             : element.requestPointerLock();
-        if (!lockPromise || typeof lockPromise.catch !== 'function') return;
+        if (lockPromise === undefined) return;
         lockPromise.catch((err: DOMException): void => {
             if (err && err.name === 'NotSupportedError' && askRaw) {
                 Input._rawMotionRefused = true;
@@ -6615,7 +6888,7 @@ export class Input {
         const ratio = window.devicePixelRatio || 1;
         const offsetRatioWidth = bodyWidth * ratio;
         const offsetRatioHeight = bodyHeight * ratio;
-        return [ Math.max(1, parseInt(String(offsetRatioWidth - offsetRatioWidth % 2))), Math.max(1, parseInt(String(offsetRatioHeight - offsetRatioHeight % 2))) ];
+        return [ Math.max(1, Number.parseInt(String(offsetRatioWidth - offsetRatioWidth % 2))), Math.max(1, Number.parseInt(String(offsetRatioHeight - offsetRatioHeight % 2))) ];
     }
 
     /** Re-derives the window math after a layout change. */
@@ -6793,13 +7066,22 @@ export class Input {
         this.detach_context();
     }
 
-    /** Removes the input context listeners, releases every key and button, and exits pointer lock. */
+    /**
+     * Removes the input context listeners, releases every key and button, and
+     * exits pointer lock. A composition under way is dropped without a key:
+     * its end will not be heard, and the keys after a new attach would be
+     * taken for the input method's.
+     */
     detach_context(): void {
         this._stopKeyHeartbeat();
         removeListeners(this.listeners_context);
         this.listeners_context = [];
         this.element.style.cursor = 'auto';
         this.cursorDiv.style.display = 'none';
+        this._showCompositionBox("");
+        this.isComposing = false;
+        this.compositionString = "";
+        this._pendingChord = null;
         this.send("kr");
         this.resetKeyboard();
         this._activeTouches.clear();
@@ -6815,7 +7097,7 @@ export class Input {
         this._rawPositions = this._framed ? null : true;
         this._rawEvents = [];
         this._frameEvents = [];
-        this._frameSentTime = NaN;
+        this._frameSentTime = Number.NaN;
         this._endFingerScroll();
         this._relCarryX = 0;
         this._relCarryY = 0;
@@ -6942,15 +7224,18 @@ export class Input {
             go();
             return;
         }
+        // Older engines return nothing, or throw, where newer ones reject.
+        const lock = (raw: boolean): Promise<void> | undefined =>
+            raw ? el.requestPointerLock({ unadjustedMovement: true }) : el.requestPointerLock();
         const ask = (raw: boolean): void => {
-            let request: Promise<void>;
+            let request: Promise<void> | undefined;
             try {
-                request = raw ? el.requestPointerLock({ unadjustedMovement: true }) : el.requestPointerLock();
+                request = lock(raw);
             } catch (e) {
                 go();
                 return;
             }
-            if (!request || typeof request.then !== 'function') {
+            if (request === undefined) {
                 go();
                 return;
             }

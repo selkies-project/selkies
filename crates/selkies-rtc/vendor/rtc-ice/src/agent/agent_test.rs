@@ -4006,6 +4006,62 @@ fn test_remote_candidates_are_capped() -> Result<()> {
     Ok(())
 }
 
+/// Checks a peer sends from many source addresses fill no list when each is forgotten as the next
+/// arrives: a forgotten peer-reflexive candidate's slot goes to the next one learned, a forgotten
+/// source that checks again is learned again, and neither the selected pair's candidate nor a
+/// signaled one is forgotten.
+#[test]
+fn test_forgotten_peer_reflexive_slots_are_reused() -> Result<()> {
+    fn check(agent: &mut Agent, now: Instant, peer: &str) -> Result<()> {
+        let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
+        let check = request_to(
+            agent,
+            &pwd,
+            Box::new(crate::attributes::control::AttrControlled(1)),
+        )?;
+        agent.handle_read(datagram(now, LOCAL, peer, &check.raw))
+    }
+    let now = Instant::now();
+    let mut agent = agent_with_peer(now, true)?;
+    let source = |port: u16| -> SocketAddr { SocketAddr::from(([10, 2, 0, 1], port)) };
+
+    for port in 1..=2 * MAX_REMOTE_CANDIDATES as u16 {
+        check(&mut agent, now, &source(port).to_string())?;
+        assert!(agent.find_remote_candidate(source(port)).is_some());
+        if port > 1 {
+            assert!(agent.forget_peer_reflexive(source(port - 1)));
+        }
+    }
+    assert_eq!(agent.get_remote_candidates().len(), 3);
+    assert_eq!(agent.remote_candidate_count(), 2);
+    assert_eq!(agent.candidate_pairs.len(), 3);
+    assert_eq!(agent.get_remote_candidates_stats(now).len(), 2);
+    assert!(
+        agent
+            .pending_binding_requests
+            .iter()
+            .all(|r| r.destination == source(2 * MAX_REMOTE_CANDIDATES as u16)),
+        "only the source held has requests out"
+    );
+
+    assert!(agent.find_remote_candidate(source(1)).is_none());
+    check(&mut agent, now, &source(1).to_string())?;
+    assert!(agent.find_remote_candidate(source(1)).is_some());
+    assert_eq!(agent.get_remote_candidates().len(), 3);
+    assert_eq!(agent.remote_candidate_count(), 3);
+
+    let last = source(2 * MAX_REMOTE_CANDIDATES as u16);
+    let remote = agent.find_remote_candidate(last).unwrap();
+    let pair = agent.find_pair(0, remote).unwrap();
+    agent.set_selected_pair(Some(now), Some(pair));
+    assert!(!agent.forget_peer_reflexive(last), "the selected pair's is kept");
+    assert!(
+        !agent.forget_peer_reflexive("172.17.0.3:9999".parse().unwrap()),
+        "a signaled one is kept"
+    );
+    Ok(())
+}
+
 /// A `.local` name that never resolves is queried for as long as it is held, so their number is
 /// bounded too. Queries do not time out by default, so the bound must not be used up by the same
 /// candidate signaled again on each renegotiation, nor by names from before an ICE restart.

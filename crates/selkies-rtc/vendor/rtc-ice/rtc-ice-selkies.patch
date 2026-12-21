@@ -35,11 +35,100 @@ index b96fd7d..2d16892 100644
                  Box::new(Username::new(ATTR_USERNAME, username)),
                  Box::new(AttrControlled(self.tie_breaker)),
                  Box::new(PriorityAttr(self.local_candidates[local_index].priority())),
+diff --git a/src/agent/agent_stats.rs b/src/agent/agent_stats.rs
+index 94b0ddb..8da8b11 100644
+--- a/src/agent/agent_stats.rs
++++ b/src/agent/agent_stats.rs
+@@ -224,6 +224,9 @@ impl Agent {
+     pub fn get_candidate_pairs_stats(&self, now: Instant) -> Vec<CandidatePairStats> {
+         let mut res = Vec::with_capacity(self.candidate_pairs.len());
+         for cp in &self.candidate_pairs {
++            if self.forgotten_remotes.contains(&cp.remote_index) {
++                continue;
++            }
+             let stat = CandidatePairStats {
+                 timestamp: now,
+                 local_candidate_id: self.local_candidates[cp.local_index].id().to_string(),
+@@ -271,7 +274,10 @@ impl Agent {
+     /// Returns a list of remote candidates stats.
+     pub fn get_remote_candidates_stats(&self, now: Instant) -> Vec<CandidateStats> {
+         let mut res = Vec::with_capacity(self.remote_candidates.len());
+-        for c in &self.remote_candidates {
++        for (index, c) in self.remote_candidates.iter().enumerate() {
++            if self.forgotten_remotes.contains(&index) {
++                continue;
++            }
+             let stat = CandidateStats {
+                 timestamp: now,
+                 id: c.id().to_string(),
 diff --git a/src/agent/agent_test.rs b/src/agent/agent_test.rs
-index 5356f58..279730e 100644
+index 5356f58..9c3cc1d 100644
 --- a/src/agent/agent_test.rs
 +++ b/src/agent/agent_test.rs
-@@ -4044,3 +4044,172 @@ fn test_pending_mdns_queries_are_capped() -> Result<()> {
+@@ -4006,6 +4006,62 @@ fn test_remote_candidates_are_capped() -> Result<()> {
+     Ok(())
+ }
+ 
++/// Checks a peer sends from many source addresses fill no list when each is forgotten as the next
++/// arrives: a forgotten peer-reflexive candidate's slot goes to the next one learned, a forgotten
++/// source that checks again is learned again, and neither the selected pair's candidate nor a
++/// signaled one is forgotten.
++#[test]
++fn test_forgotten_peer_reflexive_slots_are_reused() -> Result<()> {
++    fn check(agent: &mut Agent, now: Instant, peer: &str) -> Result<()> {
++        let pwd = agent.ufrag_pwd.local_credentials.pwd.clone();
++        let check = request_to(
++            agent,
++            &pwd,
++            Box::new(crate::attributes::control::AttrControlled(1)),
++        )?;
++        agent.handle_read(datagram(now, LOCAL, peer, &check.raw))
++    }
++    let now = Instant::now();
++    let mut agent = agent_with_peer(now, true)?;
++    let source = |port: u16| -> SocketAddr { SocketAddr::from(([10, 2, 0, 1], port)) };
++
++    for port in 1..=2 * MAX_REMOTE_CANDIDATES as u16 {
++        check(&mut agent, now, &source(port).to_string())?;
++        assert!(agent.find_remote_candidate(source(port)).is_some());
++        if port > 1 {
++            assert!(agent.forget_peer_reflexive(source(port - 1)));
++        }
++    }
++    assert_eq!(agent.get_remote_candidates().len(), 3);
++    assert_eq!(agent.remote_candidate_count(), 2);
++    assert_eq!(agent.candidate_pairs.len(), 3);
++    assert_eq!(agent.get_remote_candidates_stats(now).len(), 2);
++    assert!(
++        agent
++            .pending_binding_requests
++            .iter()
++            .all(|r| r.destination == source(2 * MAX_REMOTE_CANDIDATES as u16)),
++        "only the source held has requests out"
++    );
++
++    assert!(agent.find_remote_candidate(source(1)).is_none());
++    check(&mut agent, now, &source(1).to_string())?;
++    assert!(agent.find_remote_candidate(source(1)).is_some());
++    assert_eq!(agent.get_remote_candidates().len(), 3);
++    assert_eq!(agent.remote_candidate_count(), 3);
++
++    let last = source(2 * MAX_REMOTE_CANDIDATES as u16);
++    let remote = agent.find_remote_candidate(last).unwrap();
++    let pair = agent.find_pair(0, remote).unwrap();
++    agent.set_selected_pair(Some(now), Some(pair));
++    assert!(!agent.forget_peer_reflexive(last), "the selected pair's is kept");
++    assert!(
++        !agent.forget_peer_reflexive("172.17.0.3:9999".parse().unwrap()),
++        "a signaled one is kept"
++    );
++    Ok(())
++}
++
+ /// A `.local` name that never resolves is queried for as long as it is held, so their number is
+ /// bounded too. Queries do not time out by default, so the bound must not be used up by the same
+ /// candidate signaled again on each renegotiation, nor by names from before an ICE restart.
+@@ -4044,3 +4100,172 @@ fn test_pending_mdns_queries_are_capped() -> Result<()> {
      assert!(agent.mdns_queries.is_empty());
      Ok(())
  }
@@ -213,10 +302,150 @@ index 5356f58..279730e 100644
 +    a.close()
 +}
 diff --git a/src/agent/mod.rs b/src/agent/mod.rs
-index bafec41..0920bed 100644
+index bafec41..255e8ca 100644
 --- a/src/agent/mod.rs
 +++ b/src/agent/mod.rs
-@@ -719,10 +719,7 @@ impl Agent {
+@@ -169,6 +169,9 @@ pub struct Agent {
+ 
+     pub(crate) local_candidates: Vec<Candidate>,
+     pub(crate) remote_candidates: Vec<Candidate>,
++    /// Slots in `remote_candidates` of peer-reflexive candidates forgotten by
++    /// [`Agent::forget_peer_reflexive`], each taken by the next remote candidate added.
++    pub(crate) forgotten_remotes: Vec<usize>,
+     pub(crate) candidate_pairs: Vec<CandidatePair>,
+     pub(crate) nominated_pair: Option<usize>,
+     pub(crate) selected_pair: Option<usize>,
+@@ -379,6 +382,7 @@ impl Agent {
+ 
+             local_candidates: vec![],
+             remote_candidates: vec![],
++            forgotten_remotes: vec![],
+ 
+             // LRU of outbound Binding request Transaction IDs
+             pending_binding_requests: vec![],
+@@ -543,7 +547,11 @@ impl Agent {
+         let mut all_added = true;
+         for c in remote_candidates {
+             if !self.remote_candidates.iter().any(|cand| cand.equal(&c)) {
+-                if self.remote_candidates.len() >= MAX_REMOTE_CANDIDATES {
++                let reused = self.forgotten_remotes.pop();
++                let remote_index = if let Some(index) = reused {
++                    self.remote_candidates[index].assign_in_place(c);
++                    index
++                } else if self.remote_candidates.len() >= MAX_REMOTE_CANDIDATES {
+                     warn!(
+                         "[{}]: ignoring remote candidate {}: already holding {}",
+                         self.get_name(),
+@@ -552,16 +560,30 @@ impl Agent {
+                     );
+                     all_added = false;
+                     continue;
+-                }
+-
+-                self.remote_candidates.push(c);
+-                let remote_index = self.remote_candidates.len() - 1;
++                } else {
++                    self.remote_candidates.push(c);
++                    self.remote_candidates.len() - 1
++                };
+ 
+                 for local_index in 0..self.local_candidates.len() {
+-                    if self.local_candidates[local_index]
++                    if !self.local_candidates[local_index]
+                         .can_pair_with(&self.remote_candidates[remote_index])
+                     {
+-                        self.add_pair(local_index, remote_index);
++                        continue;
++                    }
++                    // A forgotten candidate's slot keeps its pairs, failed; they start over for
++                    // the candidate taking it.
++                    match reused.and_then(|_| self.find_pair(local_index, remote_index)) {
++                        Some(pair_index) => {
++                            self.candidate_pairs[pair_index] = CandidatePair::new(
++                                local_index,
++                                remote_index,
++                                self.local_candidates[local_index].priority(),
++                                self.remote_candidates[remote_index].priority(),
++                                self.is_controlling,
++                            );
++                        }
++                        None => self.add_pair(local_index, remote_index),
+                     }
+                 }
+ 
+@@ -651,7 +673,54 @@ impl Agent {
+ 
+     /// How many remote candidates the agent holds, counting those still being resolved over mDNS.
+     pub fn remote_candidate_count(&self) -> usize {
+-        self.remote_candidates.len() + self.mdns_queries.len()
++        self.remote_candidates.len() - self.forgotten_remotes.len() + self.mdns_queries.len()
++    }
++
++    /// Forgets the peer-reflexive remote candidate at `addr`, unless the selected or the
++    /// nominated pair rides it, and returns whether it did.
++    ///
++    /// For a caller that stops trusting a source address, so the candidates learned from the
++    /// sources a peer checks from stay as few as the caller holds rather than filling
++    /// [`MAX_REMOTE_CANDIDATES`] and shutting out the next one. The candidate stays in its slot
++    /// under an address no datagram comes from, its pairs failed, until the next remote
++    /// candidate added takes the slot: indices into the candidate and pair lists never move,
++    /// and turning sources over allocates no more than learning them does. The requests still
++    /// out to `addr` are dropped with it, so they too stay as few as the sources held rather
++    /// than as many as reach the agent within `MAX_BINDING_REQUEST_TIMEOUT`. A later check
++    /// from `addr` learns it again.
++    pub fn forget_peer_reflexive(&mut self, addr: SocketAddr) -> bool {
++        let Some(index) = self
++            .remote_candidates
++            .iter()
++            .position(|c| c.candidate_type == CandidateType::PeerReflexive && c.addr() == addr)
++        else {
++            return false;
++        };
++        if [self.selected_pair, self.nominated_pair]
++            .into_iter()
++            .flatten()
++            .any(|p| self.candidate_pairs[p].remote_index == index)
++        {
++            return false;
++        }
++        let c = &mut self.remote_candidates[index];
++        c.resolved_addr = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 0);
++        c.port = 0;
++        c.last_sent = None;
++        c.last_received = None;
++        c.last_authenticated = None;
++        for p in self
++            .candidate_pairs
++            .iter_mut()
++            .filter(|p| p.remote_index == index)
++        {
++            p.state = CandidatePairState::Failed;
++            p.nominated = false;
++        }
++        self.pending_binding_requests
++            .retain(|request| request.destination != addr);
++        self.forgotten_remotes.push(index);
++        true
+     }
+ 
+     fn get_timeout_interval(&self) -> Duration {
+@@ -674,9 +743,14 @@ impl Agent {
+                 // While connecting, check candidates more frequently
+                 update_interval(check_interval);
+             }
+-            ConnectionState::Connected | ConnectionState::Disconnected => {
++            ConnectionState::Connected => {
+                 update_interval(keepalive_interval);
+             }
++            // Selkies: a disconnected path is checked as often as a connecting one, so it reads
++            // connected again within a check of healing rather than a consent interval later.
++            ConnectionState::Disconnected => {
++                update_interval(check_interval);
++            }
+             _ => {}
+         };
+         // Ensure we run our task loop as quickly as the minimum of our various configured timeouts
+@@ -719,10 +793,7 @@ impl Agent {
          remote_ufrag: String,
          remote_pwd: String,
      ) -> Result<()> {
@@ -228,6 +457,104 @@ index bafec41..0920bed 100644
          self.set_remote_credentials(remote_ufrag, remote_pwd)?;
          self.is_controlling = is_controlling;
          self.start(now);
+@@ -1052,7 +1123,12 @@ impl Agent {
+         if let (Some(local_index), Some(remote_index), Some(pair_index)) =
+             (local_index, remote_index, pair_index)
+             && self.keepalive_interval != Duration::from_secs(0)
+-            && now.saturating_duration_since(self.last_consent_sent) >= self.keepalive_interval
++            && now.saturating_duration_since(self.last_consent_sent)
++                >= if self.connection_state == ConnectionState::Disconnected {
++                    self.check_interval
++                } else {
++                    self.keepalive_interval
++                }
+         {
+             self.last_consent_sent = now;
+             self.candidate_pairs[pair_index].on_consent_request_sent();
+@@ -1078,6 +1154,7 @@ impl Agent {
+             self.local_candidates.clear();
+         }
+         self.remote_candidates.clear();
++        self.forgotten_remotes.clear();
+ 
+         // Candidates still being resolved belong to the session that is ending too.
+         for (query_id, _) in self.mdns_queries.drain() {
+@@ -1289,18 +1366,14 @@ impl Agent {
+         let pending_binding_requests = &mut self.pending_binding_requests;
+         let initial_size = pending_binding_requests.len();
+ 
+-        let mut temp = vec![];
+-        for binding_request in pending_binding_requests.drain(..) {
+-            if filter_time
++        // In place: this runs before every request sent.
++        pending_binding_requests.retain(|binding_request| {
++            filter_time
+                 .checked_duration_since(binding_request.timestamp)
+                 .map(|duration| duration < MAX_BINDING_REQUEST_TIMEOUT)
+                 .unwrap_or(true)
+-            {
+-                temp.push(binding_request);
+-            }
+-        }
++        });
+ 
+-        *pending_binding_requests = temp;
+         let bind_requests_remaining = pending_binding_requests.len();
+         let bind_requests_removed = initial_size - bind_requests_remaining;
+         if bind_requests_removed > 0 {
+diff --git a/src/candidate/mod.rs b/src/candidate/mod.rs
+index 3a75891..c10de4e 100644
+--- a/src/candidate/mod.rs
++++ b/src/candidate/mod.rs
+@@ -260,6 +260,48 @@ impl fmt::Display for Candidate {
+ }
+ 
+ impl Candidate {
++    /// Becomes `other`, copied into this candidate's own buffers.
++    ///
++    /// Replacing a candidate in place this way frees the buffers `other` was just built with
++    /// rather than this one's older ones, as dropping a candidate that is never taken does, so
++    /// turning candidates over leaves the heap as it was.
++    pub(crate) fn assign_in_place(&mut self, other: Candidate) {
++        let Candidate {
++            id,
++            network_type,
++            candidate_type,
++            component,
++            address,
++            port,
++            related_address,
++            tcp_type,
++            resolved_addr,
++            last_sent,
++            last_received,
++            last_authenticated,
++            foundation_override,
++            priority_override,
++            network,
++            url,
++        } = other;
++        self.id.clone_from(&id);
++        self.network_type = network_type;
++        self.candidate_type = candidate_type;
++        self.component = component;
++        self.address.clone_from(&address);
++        self.port = port;
++        self.related_address.clone_from(&related_address);
++        self.tcp_type = tcp_type;
++        self.resolved_addr = resolved_addr;
++        self.last_sent = last_sent;
++        self.last_received = last_received;
++        self.last_authenticated = last_authenticated;
++        self.foundation_override.clone_from(&foundation_override);
++        self.priority_override = priority_override;
++        self.network.clone_from(&network);
++        self.url.clone_from(&url);
++    }
++
+     /// The candidate's foundation, computed from its type, base address and transport.
+     ///
+     /// A foundation groups equivalent candidates; it is deterministic bookkeeping rather than a
 diff --git a/src/rand/mod.rs b/src/rand/mod.rs
 index 0b03b0b..03704e0 100644
 --- a/src/rand/mod.rs

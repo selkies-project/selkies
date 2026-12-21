@@ -335,7 +335,7 @@ where
         + wayland_client::Dispatch<wayland_client::protocol::wl_buffer::WlBuffer, ()>
         + 'static,
 {
-    painted_buffer(shm, qh, width, height, fill, None)
+    painted_buffer(shm, qh, width, height, fill, &[])
 }
 
 /// A rectangle painted over a buffer's fill: x, y, width, height and its ARGB8888 color.
@@ -349,6 +349,11 @@ pub struct Block {
 }
 
 impl Block {
+    /// The blocks of `x,y,w,h,argb` specs (`500,100,300,200,ffff0000`), `;` between them.
+    pub fn parse_all(specs: &str) -> Option<Vec<Block>> {
+        specs.split(';').map(Block::parse).collect()
+    }
+
     /// A block from `x,y,w,h,argb` (`500,100,300,200,ffff0000`).
     pub fn parse(spec: &str) -> Option<Block> {
         let parts: Vec<&str> = spec.trim().split(',').collect();
@@ -365,7 +370,7 @@ impl Block {
     }
 }
 
-/// [`solid_buffer`] with `block` painted over the fill.
+/// [`solid_buffer`] with `blocks` painted over the fill, in turn.
 ///
 /// # Errors
 ///
@@ -376,7 +381,7 @@ pub fn painted_buffer<S>(
     width: i32,
     height: i32,
     fill: u32,
-    block: Option<Block>,
+    blocks: &[Block],
 ) -> Result<wayland_client::protocol::wl_buffer::WlBuffer, String>
 where
     S: wayland_client::Dispatch<wayland_client::protocol::wl_shm_pool::WlShmPool, ()>
@@ -384,7 +389,7 @@ where
         + 'static,
 {
     let fd = pixels(width, height, fill)?;
-    if let Some(block) = block {
+    for block in blocks {
         use std::os::unix::fs::FileExt;
         let file = std::fs::File::from(fd.try_clone().map_err(|e| e.to_string())?);
         let x = block.x.clamp(0, width);

@@ -11,7 +11,7 @@ name: Build the Developer Reference
 # as the run's `selkies-reference` artifact.
 #
 # A caller builds the commit it checked out: release.yaml for every release
-# it cuts, whose draft takes the file with the run's other artifacts, under
+# it cuts, whose release takes the file with the run's other artifacts, under
 # its SHA256SUMS and attestation, and the per-commit pre-release of main,
 # whose newest file the site's main version links. Run from the Actions tab
 # with the tag of a release, it builds that tag with the site tooling of the

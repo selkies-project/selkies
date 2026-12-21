@@ -50,7 +50,7 @@ impl Server {
         if let Some(dir) = std::path::Path::new(path).parent()
             && !dir.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(dir)?;
+            crate::runtime_dir::prepare(dir)?;
         }
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.uid() != unsafe { libc::geteuid() } => {

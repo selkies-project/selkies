@@ -166,7 +166,6 @@ userdb=/tmp/turnserver.db
 # Prometheus statistics
 prometheus
 
-# Add `allow-loopback-peers` if coTURN and Selkies are on the same node
 no-software-attribute
 no-rfc5780
 no-stun-backward-compatibility

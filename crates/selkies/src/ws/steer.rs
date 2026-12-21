@@ -40,6 +40,9 @@ pub struct SteerTick {
     /// the target, where an overflow's brake or a target rising faster than the pace recovers
     /// leaves it, the wire carries the pace at most.
     pub pace_bps: Option<f64>,
+    /// How far the path's delay stood over its own through the tick, under the transport's
+    /// queue threshold too; `None` unmeasured.
+    pub standing_s: Option<f64>,
 }
 
 /// The steer of one display's rate over congestion ticks: a CBR display's target, and a CRF
@@ -73,10 +76,13 @@ pub struct SteerTick {
 /// capacity (or the current target where none is known), and so does a tick the transport's
 /// pacer dropped video in (`pacer_dropped`): the path was not asked to carry what the pacer
 /// dropped, so a clean reading of the rest shows no room for more. A still screen the
-/// transport padded up to the target ([`PathProbe`], `probed`) has nothing to show but the
-/// path, and climbs `PROBE_STEP` a second until the first queue ends the probe. Padding
-/// that left while the pacer paced under the target (`pace_bps`) shows the pace and not the
-/// path, and is not read as filling the tick.
+/// transport padded up to the target ([`PathProbe`], `probed`) fills its ticks as content does
+/// and climbs as content does as far as a capacity read under `FRESH_S` ago, and no further:
+/// padding asks the path for nothing it has just shown, and content that needs more probes past
+/// it. Past a capacity read longer ago it climbs `PROBE_STEP` a second, the probe of a path that
+/// may have grown while the screen stood still. Padding that left
+/// while the pacer paced under the target (`pace_bps`) shows the pace and not the path, and is
+/// not read as filling the tick.
 ///
 /// A stall is not a slower path, and interrupts a rate the path was carrying, one in force
 /// through `CARRIED_S` of ticks that read no queue: before any there is none to restore. A
@@ -105,11 +111,46 @@ pub struct SteerTick {
 /// `STEP_NEAR` a second for `CAP_GENTLE_S`, the longest a burst allowance hides so small an
 /// overshoot, and `PROBE_STEP` a second from there, since a path that queued nothing
 /// through that has grown. A queue backoff ends the landing.
+///
+/// A path's own rate is learned from the cuts the stream forces and ridden under, rather than
+/// climbed back into at `STEP_NEAR` a second until the next cut: that climb rebuilds, every few
+/// seconds, the queue the cut drained, and the queue stands through most of the cycle. A queue
+/// backoff the stream forced (it sent `MARK_OVER` past what the path delivered, no stall, under
+/// `MARK_CEILING` of the ceiling) leaves its delivery as a mark; a queue other traffic keeps
+/// stands under a stream the path carries whole, and marks nothing. A later forced cut, after
+/// the target climbed back to `NEAR` of the mark, whose delivery lies within `MARK_BAND` of it
+/// makes the lesser of the two a wall (the cuts of one congestion, a drain's second, are no
+/// second reading of the path). The target rides `WALL_CAP` of the wall, a cap that outlasts the
+/// queue backoffs after it, as a landing's does not, and a forced cut under the wall whose queue
+/// is short (`BACKLOG_S`) drains it through that margin rather than through `HEADROOM`. A cut at
+/// the cap lowers it to `WALL_CAP` of what it delivered; one delivering under `MARK_BAND` of the
+/// wall is a narrower path, whose delivery is the wall. Once content has filled the cap for
+/// `LIFT_WAIT_S` it lifts the target (`lift`): back to the wall at `STEP` (to the capacity, where
+/// that is less), then on at `STEP_NEAR` a second, judged by the standing delay against the
+/// delay the lift began at, held there: a reference that followed the delay would take a slow
+/// rise for the path's. Delay over it by `LIFT_OVER_S` (or `LIFT_OVER_SHARE` of it) on a tick,
+/// or rising `LIFT_RISE_S` a tick past it and the tick before through `LIFT_JUDGE_S`, refuses the
+/// lift: the wall is what the path delivered under the queue the lift built, and the target and
+/// cap `LIFT_KEEP` of that or of the rate before the delay rose, the lesser; a queue past the
+/// transport's threshold refuses it with the cut. A tick that delivered `WALL_GREW` of the wall
+/// the lift began under raises the wall to that delivery and the target to `LIFT_PROBE` of it,
+/// and such ticks through `LIFT_GROW_S`, ended by one the delay did not rise on, show the path
+/// grown (the probe a path that only carried the wall a few hundredths over could not carry shows
+/// in the delay first, rising on tick after tick; a lone rise is the frames' noise as often): the
+/// wall goes, and the climb runs on at `STEP`. A transport ticking once a `LIFT_GROW_S` lifts past
+/// the wall straight to `LIFT_PROBE` of it. A lift whose capacity reads under `MARK_BAND` of the
+/// wall takes it for the wall, a narrower path's. A restore after a stall, a landing, and a floor
+/// the transport moved (`forget_wall`) end the wall, and another flow's queue holds it off
+/// (`share_path`).
 #[derive(Clone, Debug, Default)]
 pub struct CongestionSteer {
     pub strikes: u32,
     pub hold_until: f64,
     pub capacity_kbps: Option<f64>,
+    /// When the capacity was read: a cut's delivery or a landing's.
+    capacity_at: f64,
+    /// Whether the still screen's probe after a landing's reading is still to be skipped.
+    probe_owed: bool,
     cruise_kbps: Option<f64>,
     drain_until: f64,
     tick_at: Option<f64>,
@@ -148,6 +189,42 @@ pub struct CongestionSteer {
     cap_wait_s: f64,
     /// Whether content is probing past the cap.
     pub cap_probing: bool,
+    /// The delivery the last queue backoff the stream forced read, in kbps.
+    mark_kbps: Option<f64>,
+    /// The rate two marks agreed on, under which the landing's cap holds the climb through
+    /// queue backoffs.
+    wall_kbps: Option<f64>,
+    /// The lift past the wall's cap in progress.
+    lift: Option<Lift>,
+    /// Another flow's queue raising the path's own delay, and the climb back after it
+    /// (`share_path`).
+    shared: Option<Shared>,
+}
+
+/// What the stream carried before another flow's queue raised the path's own delay, in kbps,
+/// and since when that delay stands back where it was.
+#[derive(Clone, Copy, Debug)]
+struct Shared {
+    kbps: Option<f64>,
+    back_at: Option<f64>,
+}
+
+/// A lift past a wall's cap, judged by the standing delay.
+#[derive(Clone, Copy, Debug)]
+struct Lift {
+    /// The standing delay the lift began at, held there.
+    reference_s: f64,
+    /// The standing delay the last tick read.
+    last_s: f64,
+    /// How long ticks in a row have stood over the reference by the bar, and risen.
+    over_s: f64,
+    rising_s: f64,
+    /// The target on the last tick that read neither.
+    clear_kbps: f64,
+    /// How long ticks in a row have delivered `WALL_GREW` of the wall the lift began under.
+    grew_s: f64,
+    /// The wall the lift began under.
+    wall_kbps: f64,
 }
 
 impl CongestionSteer {
@@ -168,6 +245,8 @@ impl CongestionSteer {
     pub const APP_LIMITED: f64 = 0.5;
     pub const APP_LIMITED_DELIVERED: f64 = 0.8;
     pub const PROBE_STEP: f64 = 1.3;
+    /// How long a capacity read stands against a still screen's probe (`holds_padding`).
+    pub const FRESH_S: f64 = 60.0;
     pub const STALL_QUEUE_S: f64 = 1.0;
     pub const STALL_DELIVERY: f64 = 0.25;
     pub const STALL_EPISODE_S: f64 = 5.0;
@@ -178,6 +257,20 @@ impl CongestionSteer {
     pub const CAP_GENTLE_S: f64 = 6.0;
     /// How long a provisional landing holds its capacity against a clean tick's delivery.
     pub const PROVISIONAL_S: f64 = 5.0;
+    pub const MARK_BAND: f64 = 0.2;
+    pub const MARK_OVER: f64 = 0.02;
+    pub const MARK_CEILING: f64 = 0.9;
+    pub const WALL_CAP: f64 = 0.9;
+    pub const WALL_GREW: f64 = 1.05;
+    pub const LIFT_PROBE: f64 = 1.08;
+    pub const LIFT_GROW_S: f64 = 1.0;
+    pub const LIFT_WAIT_S: f64 = 0.5;
+    pub const LIFT_JUDGE_S: f64 = 1.0;
+    pub const LIFT_OVER_S: f64 = 0.015;
+    pub const LIFT_OVER_SHARE: f64 = 0.25;
+    pub const LIFT_RISE_S: f64 = 0.003;
+    pub const LIFT_KEEP: f64 = 0.95;
+    pub const SHARED_BACK_S: f64 = 10.0;
 
     /// Whether the stream is held to its target past what its encoder meets it by (over WebRTC
     /// the bridge's budget, `PipelineBridge::set_budget`): until the path has carried it
@@ -192,6 +285,11 @@ impl CongestionSteer {
     /// The rate the steer cruises at once the drain ends, while one is pending.
     pub fn cruise_kbps(&self) -> Option<f64> {
         self.cruise_kbps
+    }
+
+    /// Since when the ticks have read neither a queue nor loss; `None` after one that read either.
+    pub fn clean_since(&self) -> Option<f64> {
+        self.clean_since
     }
 
     /// When the planned drain ends.
@@ -215,6 +313,7 @@ impl CongestionSteer {
             probed,
             pacer_dropped,
             pace_bps,
+            standing_s,
         } = tick;
         let dt = match self.tick_at {
             None => 1.0,
@@ -254,6 +353,7 @@ impl CongestionSteer {
             self.restore_kbps = None;
             self.cruise_kbps = None;
             self.capacity_kbps = None;
+            self.forget_wall();
             self.hold_until = now;
             self.drain_until = now;
             self.strikes = 0;
@@ -307,7 +407,44 @@ impl CongestionSteer {
                     self.restore_kbps = None;
                 }
                 self.backoff_from = Some((current, now));
-                current = self.queue_backoff(current, capacity / 1_000.0, queue, now);
+                // A cut the stream forced sent past what the path delivered; a queue other
+                // traffic keeps stands under a stream the path carries whole.
+                let forced = !stalled
+                    && capacity > 0.0
+                    && sent_bps.is_some_and(|sent| sent >= capacity * (1.0 + Self::MARK_OVER));
+                // A path that delivered under the wall's cap narrowed: the queue is not one the
+                // cap or a lift built.
+                let under_cap = self
+                    .wall_kbps
+                    .is_some_and(|wall| capacity / 1_000.0 < wall * Self::WALL_CAP);
+                if forced {
+                    log::debug!(
+                        "Congestion steer: a cut the stream forced at {current:.0} kbps, {:.0} delivered",
+                        capacity / 1_000.0
+                    );
+                    self.learn_wall(current, capacity / 1_000.0, ceiling);
+                }
+                if forced && under_cap {
+                    log::debug!(
+                        "Congestion steer: the path delivered under the wall's cap, the cut takes its queue"
+                    );
+                }
+                let cut = self.queue_backoff(current, capacity / 1_000.0, queue, now);
+                // Under a wall the queue a lift or the cap built is short: it drains through the
+                // margin the cap keeps under the wall.
+                current = match self
+                    .landed_cap
+                    .filter(|_| forced && !under_cap && self.wall_kbps.is_some())
+                {
+                    Some(cap) if queue <= Self::BACKLOG_S => {
+                        log::debug!(
+                            "Congestion steer: the cut drains through the cap {cap:.0} kbps"
+                        );
+                        self.cruise_kbps = self.cruise_kbps.map(|cruise| cruise.max(cap));
+                        cut.max(cap).min(current)
+                    }
+                    _ => cut,
+                };
                 self.restore_after = if stalled { now } else { self.hold_until };
             }
             return clamp(current);
@@ -351,11 +488,20 @@ impl CongestionSteer {
         let filled = !pacer_dropped
             && !(probed && pace_bps.is_some_and(|pace| pace < current * 1_000.0))
             && offered_bps.is_some_and(|o| o >= current * 1_000.0 * Self::APP_LIMITED);
-        if probed && filled {
-            raised = raised.max(current * Self::PROBE_STEP.powf(dt));
-        }
         if !filled {
             raised = raised.min(current.max(self.capacity_kbps.unwrap_or(current)));
+        } else if probed {
+            match self.fresh_capacity(now) {
+                Some(capacity) => {
+                    if raised > current.max(capacity) {
+                        log::debug!(
+                            "Congestion steer: a padded tick holds at the capacity {capacity:.0} kbps"
+                        );
+                    }
+                    raised = raised.min(current.max(capacity));
+                }
+                None => raised = raised.max(current * Self::PROBE_STEP.powf(dt)),
+            }
         }
         if landed {
             if !probed && let Some(cap) = self.landed_cap {
@@ -364,6 +510,9 @@ impl CongestionSteer {
                 // At the ceiling there is nothing past the cap to probe for.
                 self.cap_probing = past.is_some_and(|past| past >= 0.0) && current < ceiling;
                 match past {
+                    Some(_) if self.cap_probing && self.wall_kbps.is_some() => {
+                        raised = self.lift(current, cap, delivered, standing_s, dt);
+                    }
                     Some(past) if self.cap_probing => {
                         let step = if past < Self::CAP_GENTLE_S {
                             Self::STEP_NEAR
@@ -375,6 +524,7 @@ impl CongestionSteer {
                     Some(_) => raised = raised.min(cap.max(current)),
                     None => {
                         self.cap_fill_since = None;
+                        self.lift = None;
                         raised = raised.min(cap.max(current));
                     }
                 }
@@ -396,6 +546,7 @@ impl CongestionSteer {
         } else {
             (self.cap_wait_s * 2.0).min(Self::CAP_WAIT_MAX_S)
         };
+        self.forget_wall();
         self.landed_cap = Some(cap_kbps);
         self.landed_until = f64::INFINITY;
         self.settle(kbps, now);
@@ -413,6 +564,8 @@ impl CongestionSteer {
     /// The state both landings leave: the capacity, nothing held, drained or to restore.
     fn settle(&mut self, kbps: f64, now: f64) {
         self.capacity_kbps = Some(kbps);
+        self.capacity_at = now;
+        self.probe_owed = true;
         self.cruise_kbps = None;
         self.restore_kbps = None;
         self.hold_until = now;
@@ -449,16 +602,281 @@ impl CongestionSteer {
         now < self.hold_until
     }
 
+    /// The capacity, while it was read under `FRESH_S` ago.
+    pub fn fresh_capacity(&self, now: f64) -> Option<f64> {
+        self.capacity_kbps
+            .filter(|_| now - self.capacity_at < Self::FRESH_S)
+    }
+
+    /// Whether a still screen's padding waits at `target` (kbps): within `NEAR` of a capacity
+    /// read under `FRESH_S` ago. Padding there asks the path again for the rate it just
+    /// showed, at its whole rate where a cut's drain or a sounding read it, and queues the
+    /// stream's frames behind it; a path that grows meanwhile shows when content fills the
+    /// target, and to the next probe once the reading is old.
+    pub fn holds_padding(&self, target: f64, now: f64) -> bool {
+        self.fresh_capacity(now)
+            .is_some_and(|capacity| target >= capacity * Self::NEAR)
+    }
+
+    /// Whether the still screen's probe due now, the first since a landing read the path's
+    /// rate, is one a sounding skips: one due after the probe's shortest quiet
+    /// (`after_shortest_quiet`, `PathProbe::QUIET_S`) asks the path again, seconds on, for the
+    /// rate it has just shown, past it at the path's whole rate where a drain read it. One due
+    /// after a longer quiet runs, as do the probes after it; a cut's reading skips none, its
+    /// probe tests the path it cut on.
+    pub fn skip_probe(&mut self, after_shortest_quiet: bool) -> bool {
+        std::mem::take(&mut self.probe_owed) && after_shortest_quiet
+    }
+
+    /// The wall the cuts learned, in kbps, where one stands.
+    pub fn wall_kbps(&self) -> Option<f64> {
+        self.wall_kbps
+    }
+
+    /// Hold no wall while another flow's queue raises the path's own delay (`raised`): a wall
+    /// read there is the stream's share of the moment, and a cap on it gives the share up to the
+    /// other flow. Once the delay is back the climb wins back what the stream carried before as
+    /// free, past the capacities read beside the other flow and through its queue's drain, until
+    /// it delivers `WALL_CAP` of that (`delivered_kbps`) or `SHARED_BACK_S` passes (a path left
+    /// narrower is learned again).
+    pub fn share_path(&mut self, raised: bool, delivered_kbps: f64, now: f64) {
+        if raised {
+            let kbps = match (self.wall_kbps, self.clean_kbps) {
+                (Some(wall), Some(clean)) => Some(wall.max(clean)),
+                (wall, clean) => wall.or(clean),
+            };
+            if self.shared.is_none() {
+                log::debug!(
+                    "Congestion steer: another flow raises the path's delay ({kbps:?} kbps carried)"
+                );
+            }
+            let shared = self.shared.get_or_insert(Shared {
+                kbps,
+                back_at: None,
+            });
+            shared.back_at = None;
+        } else if let Some(shared) = self.shared.as_mut() {
+            // What the path delivered beside the other flow, or through its queue's drain, is no
+            // capacity of the path it left.
+            self.capacity_kbps = None;
+            let back_at = *shared.back_at.get_or_insert(now);
+            let carried = shared
+                .kbps
+                .is_none_or(|kbps| delivered_kbps >= kbps * Self::WALL_CAP);
+            if carried || now - back_at >= Self::SHARED_BACK_S {
+                log::debug!("Congestion steer: the path's own again ({delivered_kbps:.0} kbps)");
+                self.shared = None;
+            }
+        }
+        if self.shared.is_some() {
+            self.forget_wall();
+        }
+    }
+
+    /// Whether content lifts the target past a wall's cap: a queue the lift builds is read
+    /// from its first feedback.
+    pub fn lifting(&self) -> bool {
+        self.cap_probing && self.wall_kbps.is_some()
+    }
+
+    /// Forget the wall and the mark: the path they were read on is not the one the stream
+    /// meets now.
+    pub fn forget_wall(&mut self) {
+        if let Some(wall) = self.wall_kbps.take() {
+            log::debug!("Congestion steer: the wall at {wall:.0} kbps forgotten");
+            self.landed_until = 0.0;
+            self.landed_cap = None;
+            self.cap_probing = false;
+            self.cap_fill_since = None;
+        }
+        self.mark_kbps = None;
+        self.lift = None;
+    }
+
+    /// Learn from a queue backoff the stream forced at `current` kbps while the path delivered
+    /// `delivered_kbps`: a mark, a wall two marks agree on, a lift refused, or a cap the cut
+    /// shows over the path.
+    fn learn_wall(&mut self, current: f64, delivered_kbps: f64, ceiling: f64) {
+        if delivered_kbps >= ceiling * Self::MARK_CEILING {
+            return;
+        }
+        log::debug!(
+            "Congestion steer: learn from {delivered_kbps:.0} kbps (mark {:?}, wall {:?})",
+            self.mark_kbps,
+            self.wall_kbps
+        );
+        if let Some(wall) = self.wall_kbps {
+            if delivered_kbps < wall * (1.0 - Self::MARK_BAND) {
+                self.wall_kbps = Some(delivered_kbps);
+                self.landed_cap = Some(delivered_kbps * Self::WALL_CAP);
+                return;
+            }
+            match self.lift {
+                Some(lift) => {
+                    self.refuse(lift.clear_kbps, delivered_kbps);
+                }
+                None => {
+                    let cap = self.landed_cap.unwrap_or(wall * Self::WALL_CAP);
+                    self.wall_kbps = Some(wall.min(delivered_kbps));
+                    self.landed_cap = Some(cap.min(delivered_kbps * Self::WALL_CAP));
+                }
+            }
+            return;
+        }
+        match self.mark_kbps {
+            Some(mark)
+                if current >= mark * Self::NEAR
+                    && (mark - delivered_kbps).abs()
+                        <= mark.max(delivered_kbps) * Self::MARK_BAND =>
+            {
+                let wall = mark.min(delivered_kbps);
+                self.wall_kbps = Some(wall);
+                self.mark_kbps = None;
+                self.landed_cap = Some(wall * Self::WALL_CAP);
+                self.landed_until = f64::INFINITY;
+                self.cap_wait_s = Self::LIFT_WAIT_S;
+                self.cap_fill_since = None;
+            }
+            _ => self.mark_kbps = Some(delivered_kbps),
+        }
+    }
+
+    /// Refuse the lift: the path delivering `delivered_kbps` with the queue the lift built
+    /// standing is the wall, unless that reads more than `MARK_BAND` under the one learned, and
+    /// the cap is `LIFT_KEEP` of the lesser of the wall and `clear_kbps`, the rate before the
+    /// delay rose. The new cap.
+    fn refuse(&mut self, clear_kbps: f64, delivered_kbps: f64) -> f64 {
+        log::debug!("Congestion steer: lift refused ({delivered_kbps:.0} kbps delivered)");
+        let wall = self.wall_kbps.map_or(delivered_kbps, |wall| {
+            if delivered_kbps >= wall * (1.0 - Self::MARK_BAND) {
+                wall.min(delivered_kbps)
+            } else {
+                wall
+            }
+        });
+        self.wall_kbps = Some(wall);
+        let keep = clear_kbps.min(wall) * Self::LIFT_KEEP;
+        self.landed_cap = Some(keep);
+        self.lift = None;
+        self.cap_probing = false;
+        self.cap_fill_since = None;
+        keep
+    }
+
+    /// One tick of a lift past the wall's cap `cap`, with the path's delay standing
+    /// `standing_s`: the next target.
+    fn lift(
+        &mut self,
+        current: f64,
+        cap: f64,
+        delivered: f64,
+        standing_s: Option<f64>,
+        dt: f64,
+    ) -> f64 {
+        // A capacity read under `MARK_BAND` of the wall since is a narrower path's, as a cut
+        // delivering that is (`learn_wall`): growth is judged from it, not from the wider path's.
+        if self.lift.is_none()
+            && let (Some(wall), Some(capacity)) = (self.wall_kbps, self.capacity_kbps)
+            && capacity < wall * (1.0 - Self::MARK_BAND)
+        {
+            log::debug!(
+                "Congestion steer: a narrower path's capacity {capacity:.0} kbps is the wall"
+            );
+            self.wall_kbps = Some(capacity);
+        }
+        if self.lift.is_none() {
+            log::debug!("Congestion steer: lift from {current:.0} kbps past the cap {cap:.0}");
+        }
+        let lift = self.lift.get_or_insert(Lift {
+            reference_s: standing_s.unwrap_or(0.0),
+            last_s: standing_s.unwrap_or(0.0),
+            over_s: 0.0,
+            rising_s: 0.0,
+            clear_kbps: current,
+            grew_s: 0.0,
+            wall_kbps: self.wall_kbps.unwrap_or(cap),
+        });
+        let mut clear = true;
+        if let Some(stood) = standing_s {
+            let over = stood - lift.reference_s;
+            let bar = Self::LIFT_OVER_S.max(lift.reference_s * Self::LIFT_OVER_SHARE);
+            lift.over_s = if over > bar { lift.over_s + dt } else { 0.0 };
+            lift.rising_s = if over > Self::LIFT_RISE_S && stood > lift.last_s + Self::LIFT_RISE_S {
+                lift.rising_s + dt
+            } else {
+                0.0
+            };
+            lift.last_s = stood;
+            clear = lift.over_s <= 0.0 && lift.rising_s <= 0.0;
+            if clear {
+                lift.clear_kbps = current;
+            }
+            if lift.over_s > 0.0 || lift.rising_s >= Self::LIFT_JUDGE_S - 1e-6 {
+                let clear_kbps = lift.clear_kbps;
+                return self.refuse(clear_kbps, delivered).min(current);
+            }
+        }
+        let wall = self.wall_kbps.unwrap_or(cap);
+        // A rise of a few milliseconds a tick is the frames' noise as often as a queue: a tick
+        // that rose counts towards the growth but does not end its judgement, which the next
+        // clear one does; a queue the probe builds rises again, and that refuses the lift.
+        let grew = self
+            .lift
+            .is_some_and(|lift| delivered >= lift.wall_kbps * Self::WALL_GREW);
+        let grew_s = match self.lift.as_mut() {
+            Some(lift) => {
+                lift.grew_s = if grew { lift.grew_s + dt } else { 0.0 };
+                lift.grew_s
+            }
+            None => 0.0,
+        };
+        if clear && grew_s >= Self::LIFT_GROW_S - 1e-6 {
+            log::debug!("Congestion steer: the path grew ({delivered:.0} kbps delivered)");
+            self.forget_wall();
+            self.capacity_kbps = None;
+            return current * Self::STEP.powf(dt);
+        }
+        // A wall a few hundredths under the path reads as growth once the lift reaches the
+        // path: the wall rises to what was delivered and the target to `LIFT_PROBE` of it, which
+        // such a path shows in the delay before the growth's judgement is through.
+        if grew {
+            self.wall_kbps = Some(delivered);
+            return current.max(delivered * Self::LIFT_PROBE);
+        }
+        let below = self
+            .capacity_kbps
+            .map_or(wall, |capacity| capacity.min(wall));
+        // In whole kbps: the transports round the target, and a target a fraction under the
+        // wall would stand there.
+        if current + 1.0 < below {
+            return (current * Self::STEP.powf(dt)).min(below);
+        }
+        // A tick as long as the growth's judgement goes past the wall to `LIFT_PROBE` of it at
+        // once: a creep at `STEP_NEAR` would ask the path for no more than `WALL_GREW` of it, and
+        // a path that grew would show it only by its noise.
+        if dt >= Self::LIFT_GROW_S - 1e-6 {
+            return current.max(wall * Self::LIFT_PROBE);
+        }
+        current * Self::STEP_NEAR.powf(dt)
+    }
+
     fn queue_backoff(&mut self, current: f64, delivered_kbps: f64, queue_s: f64, now: f64) -> f64 {
         self.congested = true;
-        self.landed_until = 0.0;
+        if self.wall_kbps.is_none() {
+            self.landed_until = 0.0;
+        }
         self.cap_probing = false;
+        if self.cap_fill_since.take().is_some() {
+            log::debug!("Congestion steer: a queue backoff ends the cap's fill");
+        }
+        self.lift = None;
         if delivered_kbps <= 0.0 {
             self.cruise_kbps = None;
             self.hold_until = now + Self::HOLD_S;
             return current * Self::BACKOFF;
         }
         self.capacity_kbps = Some(delivered_kbps);
+        self.capacity_at = now;
         let backlog = (queue_s - Self::BACKLOG_S).max(0.0);
         let fraction = Self::DRAIN_FLOOR.max(Self::HEADROOM - backlog / Self::DRAIN_S);
         self.drain_until = now + (queue_s / (1.0 - fraction)).min(Self::DRAIN_MAX_S);
@@ -523,6 +941,16 @@ impl PathProbe {
         self.padding = false;
         self.quiet_until = now + self.quiet_s;
         self.quiet_s = (self.quiet_s * 2.0).min(Self::QUIET_MAX_S);
+    }
+
+    /// Whether the quiet the probe last waited out was its shortest, `QUIET_S`.
+    pub fn after_shortest_quiet(&self) -> bool {
+        self.quiet_s <= 2.0 * Self::QUIET_S
+    }
+
+    /// Whether a probe that met a queue still has its quiet to wait out at `now`.
+    pub fn quiet(&self, now: f64) -> bool {
+        now < self.quiet_until
     }
 
     /// The padding to send until the next tick, in bits per second.
@@ -960,6 +1388,7 @@ pub(crate) mod tests {
             probed: false,
             pacer_dropped: false,
             pace_bps: None,
+            standing_s: None,
         }
     }
 
@@ -981,6 +1410,35 @@ pub(crate) mod tests {
             [current, CEILING, FLOOR, goodput, loss, now],
             [queue, offered, None, None],
         ))
+    }
+
+    /// The first still-screen probe after a landing is skipped where it comes after the
+    /// probe's shortest quiet, once; a cut owes none.
+    #[test]
+    fn the_probe_after_a_landing_is_skipped_after_the_shortest_quiet() {
+        let mut probe = PathProbe::default();
+        probe.ended(0.0);
+        assert!(probe.after_shortest_quiet(), "a quiet of QUIET_S waited");
+        let mut steer = CongestionSteer::default();
+        steer.land(4000.0, 4100.0, 0.0);
+        assert!(steer.skip_probe(probe.after_shortest_quiet()), "skipped");
+        assert!(!steer.skip_probe(true), "once");
+        probe.ended(PathProbe::QUIET_S);
+        assert!(!probe.after_shortest_quiet(), "a longer quiet waited");
+        steer.land(4000.0, 4100.0, 40.0);
+        assert!(!steer.skip_probe(probe.after_shortest_quiet()), "runs");
+        assert!(!steer.skip_probe(true), "and owes no other");
+        let mut cut = CongestionSteer::default();
+        tick(
+            &mut cut,
+            8000.0,
+            4_000_000.0,
+            0.0,
+            0.0,
+            Some(0.2),
+            Some(8e6),
+        );
+        assert!(!cut.skip_probe(true), "a cut's reading owes none");
     }
 
     /// A capacity the transport read with a queue standing holds against a clean tick's
@@ -1062,6 +1520,342 @@ pub(crate) mod tests {
         assert_eq!(steer.cap_wait_s, CongestionSteer::CAP_WAIT_MAX_S);
         steer.land(6000.0, 6200.0, 200.0);
         assert_eq!(steer.cap_wait_s, CongestionSteer::CAP_WAIT_S);
+    }
+
+    /// A tick filling `current` over a path delivering `delivered` kbps whose delay stands
+    /// `standing_s` over its own, the queue reading clean.
+    fn filled(
+        steer: &mut CongestionSteer,
+        current: f64,
+        delivered: f64,
+        now: f64,
+        standing_s: f64,
+    ) -> f64 {
+        steer.target(SteerTick {
+            standing_s: Some(standing_s),
+            ..tick_of(
+                [current, CEILING, FLOOR, delivered * 1_000.0, 0.0, now],
+                [Some(0.0), Some(current * 1_000.0), None, None],
+            )
+        })
+    }
+
+    /// A steer that met a wall at 4900 kbps twice: cut from 8000 (5000 delivered), climbed
+    /// back past the first cut's delivery and cut again (4900 delivered), each time sending
+    /// past what the path delivered; the time after.
+    fn walled() -> (CongestionSteer, f64) {
+        let mut steer = CongestionSteer::default();
+        tick(
+            &mut steer,
+            8000.0,
+            DELIVERED,
+            0.0,
+            0.0,
+            Some(0.1),
+            Some(8e6),
+        );
+        assert_eq!(steer.wall_kbps(), None, "one cut is a mark");
+        tick(
+            &mut steer,
+            5200.0,
+            4_900_000.0,
+            0.0,
+            5.0,
+            Some(0.1),
+            Some(5.2e6),
+        );
+        assert_eq!(steer.wall_kbps(), Some(4900.0), "two that agree are a wall");
+        (steer, 5.0)
+    }
+
+    /// Two cuts the stream forced (sending past what the path delivered) that agree within
+    /// `MARK_BAND`, the second after the climb came back to `NEAR` of the first's delivery,
+    /// are a wall: the climb stops at `WALL_CAP` of it until content has filled that for
+    /// `LIFT_WAIT_S`, then lifts. Two cuts of one congestion, the second through the first's
+    /// drain, are no second reading, and a cut under a stream the path carried whole (a queue
+    /// other traffic keeps) is none at all.
+    #[test]
+    fn two_cuts_the_stream_forced_that_agree_are_a_wall_the_climb_rides_under() {
+        let (mut steer, mut now) = walled();
+        let cap = 4900.0 * CongestionSteer::WALL_CAP;
+        let mut current = 4165.0;
+        let mut lifted_at = None;
+        while now < 12.0 && lifted_at.is_none() {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.0);
+            if steer.lifting() {
+                lifted_at = Some(now);
+            } else {
+                assert!(current <= cap + 1.0, "held at the cap at {now}: {current}");
+            }
+        }
+        assert!(lifted_at.is_some(), "content lifts past the cap: {current}");
+
+        let mut steer = CongestionSteer::default();
+        tick(
+            &mut steer,
+            8000.0,
+            DELIVERED,
+            0.0,
+            0.0,
+            Some(0.1),
+            Some(8e6),
+        );
+        tick(
+            &mut steer,
+            4250.0,
+            4_800_000.0,
+            0.0,
+            1.0,
+            Some(0.3),
+            Some(4.25e6),
+        );
+        assert_eq!(
+            steer.wall_kbps(),
+            None,
+            "a cut through the drain is no second reading"
+        );
+
+        let mut steer = CongestionSteer::default();
+        tick(
+            &mut steer,
+            8000.0,
+            DELIVERED,
+            0.0,
+            0.0,
+            Some(0.1),
+            Some(5e6),
+        );
+        tick(
+            &mut steer,
+            5200.0,
+            5_100_000.0,
+            0.0,
+            5.0,
+            Some(0.1),
+            Some(5.1e6),
+        );
+        assert_eq!(
+            steer.wall_kbps(),
+            None,
+            "a stream the path carried whole forced nothing"
+        );
+    }
+
+    /// Past the cap a lift returns to the wall at `STEP` and climbs on at `STEP_NEAR`, judged
+    /// on the delay it started at, held there: delay that rose `LIFT_RISE_S` a tick through
+    /// `LIFT_JUDGE_S` refuses it, the wall becoming what the path delivered under the queue the
+    /// lift built and the target and cap `LIFT_KEEP` of that or of the rate before the delay
+    /// rose, the lesser; delay that stood where the lift began refuses nothing.
+    #[test]
+    fn a_lift_past_the_wall_is_refused_by_a_delay_rising_from_where_it_began() {
+        let (mut steer, mut now) = walled();
+        let mut current = 4165.0;
+        while !steer.lifting() {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.010);
+            assert!(now < 20.0);
+        }
+        while current < 4900.0 {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.010);
+        }
+        assert!(
+            (current - 4900.0).abs() < 1.0,
+            "back to the wall at STEP: {current}"
+        );
+        now += 0.5;
+        let before = filled(&mut steer, current, 4850.0, now, 0.011);
+        assert!(
+            (before - 4900.0 * CongestionSteer::STEP_NEAR.sqrt()).abs() < 1.0,
+            "{before}"
+        );
+        now += 0.5;
+        let up = filled(&mut steer, before, 4850.0, now, 0.016);
+        assert!(up > before, "one rise refuses nothing: {up}");
+        now += 0.5;
+        let back = filled(&mut steer, up, 4850.0, now, 0.021);
+        assert_eq!(steer.wall_kbps(), Some(4850.0));
+        assert!(
+            (back - 4850.0 * CongestionSteer::LIFT_KEEP).abs() < 1.0,
+            "{before} {up} {back}"
+        );
+        assert!(!steer.lifting());
+    }
+
+    /// A lift whose path delivers `WALL_GREW` of the wall through `LIFT_GROW_S` on ticks that
+    /// read the delay where it began shows the path grown: the first raises the wall to its
+    /// delivery, the judgement through forgets it and the climb runs on at `STEP`.
+    #[test]
+    fn a_lift_the_path_carries_past_the_wall_forgets_it() {
+        let (mut steer, mut now) = walled();
+        let mut current = 4165.0;
+        while steer.wall_kbps().is_some() {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.002);
+            assert!(now < 30.0, "{current}");
+        }
+        assert!(current >= 4900.0 * CongestionSteer::WALL_GREW, "{current}");
+        let next = filled(&mut steer, current, current, now + 0.5, 0.002);
+        let step = (current * CongestionSteer::STEP.sqrt()).min(CEILING);
+        assert!((next - step).abs() < 1.0, "{current} {next}");
+    }
+
+    /// Growth is judged on delivery through `LIFT_GROW_S`, ended by a tick the delay did not
+    /// rise on: delay that rises a tick and falls back, as the frames' noise does, holds no grown
+    /// path under the wall, and a path that carries the wall only a few hundredths over shows the
+    /// probe in a delay that rises on, which refuses the lift. The model reads the delay of the
+    /// queue halfway through each tick.
+    #[test]
+    fn a_lift_judges_growth_past_the_noise_and_refuses_a_probe_the_path_queues() {
+        let (mut steer, mut now) = walled();
+        let mut current = 4165.0;
+        let mut noisy = false;
+        while steer.wall_kbps().is_some() {
+            now += 0.5;
+            noisy = !noisy;
+            let stood = if noisy { 0.008 } else { 0.002 };
+            current = filled(&mut steer, current, current, now, stood);
+            assert!(now < 12.0, "held under the wall: {current}");
+        }
+
+        let (mut steer, mut now) = walled();
+        let path = 4900.0 * 1.07;
+        let (mut current, mut queue_s) = (4165.0_f64, 0.0_f64);
+        let mut refused = false;
+        for _ in 0..60 {
+            now += 0.5;
+            let grown = (queue_s + (current - path) / path * 0.5).max(0.0);
+            let stood = (queue_s + grown) / 2.0;
+            queue_s = grown;
+            let lifting = steer.lifting();
+            current = filled(&mut steer, current, current.min(path), now, stood);
+            refused |= lifting && !steer.lifting() && current < path;
+            assert!(steer.wall_kbps().is_some(), "{now}: {current}");
+            assert!(current < path * 1.2, "{now}: {current}");
+        }
+        assert!(refused);
+    }
+
+    /// A path that narrowed under a wall without a cut the stream forced (its capacity read
+    /// under `MARK_BAND` of the wall) has its lifts judged from that capacity: once it widens
+    /// again the growth shows within seconds, not after a creep back to the old wall.
+    #[test]
+    fn a_lift_after_the_path_narrowed_judges_growth_from_the_narrower_path() {
+        let (mut steer, mut now) = walled();
+        now += 5.0;
+        let mut current = tick(
+            &mut steer,
+            3500.0,
+            2_000_000.0,
+            0.0,
+            now,
+            Some(0.1),
+            Some(2e6),
+        );
+        assert_eq!(steer.wall_kbps(), Some(4900.0), "a cut it did not force");
+        let since = now;
+        while steer.wall_kbps().is_some() {
+            now += 0.5;
+            current = filled(&mut steer, current, current, now, 0.002);
+            assert!(
+                now - since < 6.0,
+                "{now}: {current} {:?}",
+                steer.wall_kbps()
+            );
+        }
+    }
+
+    /// While another flow's queue raises the path's delay the steer holds no wall; after it the
+    /// climb runs free of the wall and of the capacity read beside the other flow until the
+    /// stream delivers `WALL_CAP` of what it carried before, or `SHARED_BACK_S` passes on a path
+    /// left narrower.
+    #[test]
+    fn a_path_another_flow_shares_holds_no_wall_until_the_stream_carries_its_rate_again() {
+        let (mut steer, mut now) = walled();
+        steer.share_path(true, 1000.0, now);
+        assert_eq!(steer.wall_kbps(), None);
+        for back in [false, true] {
+            let (mut fresh, at) = walled();
+            fresh.share_path(true, 1000.0, at);
+            fresh.share_path(false, 2000.0, at + 1.0);
+            let after = if back { 4900.0 } else { 2000.0 };
+            fresh.share_path(false, after, at + 2.0);
+            assert_eq!(fresh.shared.is_none(), back, "{after}");
+        }
+        now += 1.0;
+        steer.capacity_kbps = Some(2000.0);
+        steer.share_path(false, 2000.0, now);
+        assert!(steer.shared.is_some() && steer.capacity_kbps.is_none());
+        steer.share_path(false, 2000.0, now + CongestionSteer::SHARED_BACK_S);
+        assert!(steer.shared.is_none());
+    }
+
+    /// A cut the stream forced under a wall, its queue short, drains through the cap rather
+    /// than down to `HEADROOM`; one at the cap lowers the cap to `WALL_CAP` of what it
+    /// delivered; one delivering under the cap is cut as any; one under `MARK_BAND` of the wall is a narrower path, whose
+    /// delivery is the wall. A cut over a queue other traffic keeps leaves the wall alone, and
+    /// a landing and a forgotten path end it.
+    #[test]
+    fn a_wall_outlasts_the_cuts_it_explains() {
+        let (mut steer, now) = walled();
+        let cut = tick(
+            &mut steer,
+            4410.0,
+            4_800_000.0,
+            0.0,
+            now + 5.0,
+            Some(0.1),
+            Some(4.9e6),
+        );
+        assert!(
+            (cut - 4800.0 * CongestionSteer::WALL_CAP).abs() < 1.0,
+            "drains through the cap, lowered to what the cut delivered: {cut}"
+        );
+        assert_eq!(steer.wall_kbps(), Some(4800.0));
+        let (mut steer, now) = walled();
+        let cut = tick(
+            &mut steer,
+            4410.0,
+            4_200_000.0,
+            0.0,
+            now + 5.0,
+            Some(0.1),
+            Some(4.41e6),
+        );
+        assert!(
+            (cut - 4200.0 * CongestionSteer::HEADROOM).abs() < 1.0,
+            "one delivering under the cap is the path's narrowing, cut as any: {cut}"
+        );
+        let (mut steer, now) = walled();
+        tick(
+            &mut steer,
+            4410.0,
+            2_000_000.0,
+            0.0,
+            now + 5.0,
+            Some(0.1),
+            Some(4.41e6),
+        );
+        assert_eq!(steer.wall_kbps(), Some(2000.0), "a narrower path");
+        let (mut steer, now) = walled();
+        let cut = tick(
+            &mut steer,
+            4410.0,
+            4_410_000.0,
+            0.0,
+            now + 5.0,
+            Some(0.1),
+            Some(4.41e6),
+        );
+        assert!(cut < 4000.0, "other traffic's queue cuts as before: {cut}");
+        assert_eq!(steer.wall_kbps(), Some(4900.0), "and leaves the wall");
+        let (mut steer, now) = walled();
+        steer.land(3000.0, 3100.0, now + 1.0);
+        assert_eq!(steer.wall_kbps(), None);
+        let (mut steer, _) = walled();
+        steer.forget_wall();
+        assert_eq!(steer.wall_kbps(), None);
     }
 
     /// A queue backoff ends a landing: the capacity is the tick's again, and a clean tick's
@@ -2739,10 +3533,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Past the capacity a filled stream climbs `STEP_NEAR` a second, where a still screen the
-    /// transport padded climbs `PROBE_STEP`, since nothing but the probe tests the path.
+    /// Past the capacity a filled stream climbs `STEP_NEAR` a second, and a still screen the
+    /// transport padded holds there while the capacity is fresh, and climbs `PROBE_STEP` past
+    /// it once it is old; under it the padding climbs to it as content does.
     #[test]
-    fn a_padded_still_screen_climbs_probe_step_a_second() {
+    fn a_padded_still_screen_climbs_to_the_capacity_and_no_further() {
         let mut steer = cut_at(1000.0);
         let got = at(
             &mut steer,
@@ -2753,8 +3548,40 @@ pub(crate) mod tests {
         );
         assert_eq!(
             got.round(),
-            1300.0,
-            "a clean probed tick filled to the target"
+            1000.0,
+            "a clean probed tick filled to the capacity"
+        );
+        assert!(steer.holds_padding(1000.0, 1.0) && !steer.holds_padding(800.0, 1.0));
+        let mut steer = cut_at(1000.0);
+        let old = CongestionSteer::FRESH_S + 1.0;
+        assert!(
+            !steer.holds_padding(1000.0, old),
+            "a capacity read a while ago"
+        );
+        let got = at(
+            &mut steer,
+            [1000.0, CEILING, 1_000_000.0, 0.0, old],
+            Some(0.0),
+            Some(1_000_000.0),
+            true,
+        );
+        assert_eq!(
+            got.round(),
+            (1000.0 * CongestionSteer::PROBE_STEP).round(),
+            "is probed past, `PROBE_STEP` a second"
+        );
+        let mut steer = cut_at(1000.0);
+        let got = at(
+            &mut steer,
+            [600.0, CEILING, 600_000.0, 0.0, 0.0],
+            Some(0.0),
+            Some(600_000.0),
+            true,
+        );
+        assert_eq!(
+            got.round(),
+            (600.0 * CongestionSteer::STEP).round(),
+            "a probed tick under the capacity steps toward it"
         );
         let mut steer = cut_at(1000.0);
         at(

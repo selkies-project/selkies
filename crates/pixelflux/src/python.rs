@@ -114,6 +114,12 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
         capture_x: settings.getattr("capture_x")?.extract()?,
         capture_y: settings.getattr("capture_y")?.extract()?,
         target_fps: sanitize_fps(settings.getattr("target_fps")?.extract()?),
+        display_fps: settings
+            .getattr("display_fps")
+            .ok()
+            .and_then(|v| v.extract::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.0, sanitize_fps),
         jpeg_quality: settings
             .getattr("jpeg_quality")?
             .extract::<i32>()?
@@ -204,6 +210,8 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
             .and_then(|v| v.extract::<f64>().ok())
             .unwrap_or(0.0),
         video_link_kbps: 0,
+        // The Python callback takes encoded frames alone.
+        still_lossless: false,
         keyframe_interval_s: settings
             .getattr("keyframe_interval_s")
             .ok()
@@ -562,7 +570,8 @@ impl PyWaylandBackend {
     /// False when the id is taken, the geometry/scale is invalid, the rectangle overlaps a
     /// live output, or the GPU render target cannot be allocated. Capture reconfigures
     /// (`start_capture` on an existing output) resize without this validation, so a
-    /// multi-step relayout must stay overlap-free at every step by caller ordering.
+    /// multi-step relayout must stay overlap-free at every step by caller ordering. Raises
+    /// ValueError for a side past 16384 pixels.
     #[pyo3(signature = (id, width, height, x = 0, y = 0, scale = 1.0))]
     // The parameter list is the Python signature; grouping it would change the ABI.
     #[allow(clippy::too_many_arguments)]
@@ -986,6 +995,9 @@ struct PyCaptureSettings {
     capture_y: i32,
     #[pyo3(get, set)]
     target_fps: f64,
+    /// The display's own refresh where it is faster than the stream, 0 for the stream's rate.
+    #[pyo3(get, set)]
+    display_fps: f64,
     #[pyo3(get, set)]
     jpeg_quality: i32,
     #[pyo3(get, set)]
@@ -1107,6 +1119,7 @@ impl PyCaptureSettings {
             capture_x: 0,
             capture_y: 0,
             target_fps: 60.0,
+            display_fps: 0.0,
             jpeg_quality: 85,
             paint_over_jpeg_quality: 95,
             use_paint_over_quality: false,
@@ -1203,8 +1216,9 @@ impl PyScreenCapture {
     /// for, `zero_copy_available` (whether the display server offered the encoder a zero-copy
     /// path at all), `encoder` (`NVENC`, `VAAPI`, or the software library), `hardware` and the
     /// `encoder_reason` it is not, `codec`, `fullcolor`, `striped`, and for a hardware session
-    /// its `gpu`, kernel `driver`, and `encode_node`. A Wayland capture adds how its compositor
-    /// renders: `renderer` (`gl`, `pixman`), `render_node`, `render_gpu`, `renderer_reason`.
+    /// its `gpu`, kernel `driver`, and `encode_node`. A Wayland capture adds the `width` and
+    /// `height` it runs at and how its compositor renders: `renderer` (`gl`, `pixman`),
+    /// `render_node`, `render_gpu`, `renderer_reason`.
     /// The first read of a VA-API session brings a GL context up once to name its GPU, so a
     /// caller with an event loop reads this off it.
     fn stream_info(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
@@ -1229,12 +1243,14 @@ impl PyScreenCapture {
         d.set_item("gpu", &info.gpu)?;
         d.set_item("driver", &info.driver)?;
         let encode_node = if info.hardware {
-            format!("/dev/dri/renderD{}", 128 + info.encode_node)
+            crate::render_node_path(info.encode_node)
         } else {
             String::new()
         };
         d.set_item("encode_node", encode_node)?;
         if let Some(r) = renderer {
+            d.set_item("width", info.width)?;
+            d.set_item("height", info.height)?;
             d.set_item("renderer", r.kind)?;
             d.set_item("render_node", &r.node)?;
             d.set_item("render_gpu", &r.gpu)?;
@@ -1334,6 +1350,13 @@ impl PyScreenCapture {
     fn update_framerate(&self, py: Python<'_>, fps: f64) -> PyResult<()> {
         let c = self.0.clone();
         py.detach(move || c.update_framerate(fps))
+            .map_err(PyErr::from)
+    }
+
+    /// Set the display's own refresh live, 0 for the stream's rate.
+    fn update_display_rate(&self, py: Python<'_>, fps: f64) -> PyResult<()> {
+        let c = self.0.clone();
+        py.detach(move || c.update_display_rate(fps))
             .map_err(PyErr::from)
     }
 
@@ -1567,6 +1590,14 @@ impl PyScreenCapture {
     ) -> PyResult<usize> {
         let c = self.0.clone();
         py.detach(move || c.hold_spare_app_screens(&display, keep, width, height))
+            .map_err(PyErr::from)
+    }
+
+    /// Whether the app compositor advertises a data-control manager, which every other
+    /// `clipboard_*_app` call needs; an error only when it could not be asked.
+    fn clipboard_data_control_app(&self, py: Python<'_>, display: String) -> PyResult<bool> {
+        let c = self.0.clone();
+        py.detach(move || c.clipboard_data_control_app(&display))
             .map_err(PyErr::from)
     }
 
@@ -2216,8 +2247,8 @@ impl PyVirtualCamera {
     /// (a horizontal mirror applied after the rotation) carry the frame's upright transform when
     /// the client's encoder left it as metadata instead of baking it into the pixels; the decoded
     /// picture is oriented before it is fitted. Returns a bit set (`KEYFRAME_WANTED`) the caller
-    /// relays to the client. Raises when the camera is not running, the codec id is unknown, or the
-    /// rotation is not a quarter turn.
+    /// relays to the client. Raises when the camera is not running, the codec id is unknown, the
+    /// rotation is not a quarter turn, or the frame is 2 GiB or more (ValueError).
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (data, codec, keyframe = false, offset = 0, rotation = 0, flip = false))]
     fn push(

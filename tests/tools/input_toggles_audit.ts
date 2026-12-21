@@ -11,7 +11,9 @@
  * and not persisted, a `server_settings` payload re-resolves every toggle off
  * the shared ladder and applies only the ones that changed, and a handler
  * made later is given every value at once. Each toggle answers the message
- * its setting posts to the core.
+ * its setting posts to the core. A setting of two named values (`ime_preedit`)
+ * is picked, pushed, stored and resolved by its names, and the handler told
+ * whether it holds the one that turns it on.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -44,21 +46,22 @@ function rig(attached = true): {
         setMacCtrlClickAsRightClick: log('setMacCtrlClickAsRightClick'),
         setKeysOnly: log('setKeysOnly'),
         setMacOptionAsAlt: log('setMacOptionAsAlt'),
+        setPreeditOnPage: log('setPreeditOnPage'),
     };
     const toggles = createInputToggles({
         handler: () => (attached ? handler : null),
         readStored: (key: string) => stored.get(key) ?? null,
-        store: (key: string, on: boolean) => { stored.set(key, String(on)); },
+        store: (key: string, value: boolean | string) => { stored.set(key, String(value)); },
     });
     return { toggles, calls, stored, attach: () => { attached = true; } };
 }
 
 /** A payload that gives every toggle `entry(toggle's default)`. */
-function payload(entry: (fallback: boolean) => ServerSettingEntry): Record<string, ServerSettingEntry> {
-    return Object.fromEntries(INPUT_TOGGLES.map((t) => [t.spec.serverKey, entry(t.spec.fallback === true)]));
+function payload(entry: (fallback: unknown) => ServerSettingEntry): Record<string, ServerSettingEntry> {
+    return Object.fromEntries(INPUT_TOGGLES.map((t) => [t.spec.serverKey, entry(t.spec.fallback)]));
 }
 
-const defaults = INPUT_TOGGLES.map((t) => `${t.setter}(${t.spec.fallback === true})`);
+const defaults = INPUT_TOGGLES.map((t) => `${t.setter}(${t.named ? t.spec.fallback === t.named[0] : t.spec.fallback === true})`);
 
 {
     const posted: unknown[] = [];
@@ -85,10 +88,11 @@ const defaults = INPUT_TOGGLES.map((t) => `${t.setter}(${t.spec.fallback === tru
 
 for (const toggle of INPUT_TOGGLES) {
     const { toggles, calls, stored } = rig();
-    const on = toggle.spec.fallback !== true;
-    const handled = toggles.pick(toggle.message, on);
+    const on = toggle.named ? toggle.spec.fallback !== toggle.named[0] : toggle.spec.fallback !== true;
+    const value = toggle.named ? toggle.named[on ? 0 : 1] : on;
+    const handled = toggles.pick(toggle.message, value);
     check(`${toggle.message}: a pick is persisted and applied`,
-          handled && stored.get(toggle.spec.storageKey) === String(on)
+          handled && stored.get(toggle.spec.storageKey) === String(value)
           && JSON.stringify(calls) === JSON.stringify([`${toggle.setter}(${on})`]), { handled, stored: [...stored], calls });
 }
 
@@ -148,7 +152,52 @@ for (const toggle of INPUT_TOGGLES) {
     check('without a handler the values are kept, and a handler made later is given them',
           JSON.stringify(calls) === JSON.stringify(['setRawPointerMotion(true)', 'setMacCmdAsCtrl(true)',
                                                     'setMacCtrlClickAsRightClick(true)', 'setKeysOnly(true)',
-                                                    'setMacOptionAsAlt(false)']), calls);
+                                                    'setPreeditOnPage(false)', 'setMacOptionAsAlt(false)']), calls);
+}
+
+{
+    const { toggles, calls, stored } = rig();
+    const warned: unknown[] = [];
+    const warn = console.warn;
+    console.warn = (...args: unknown[]): void => { warned.push(args); };
+    const handled = toggles.pick('setImePreedit', true);
+    toggles.pick('setImePreedit', 'box');
+    console.warn = warn;
+    check('ime_preedit: a pick that is none of its names is warned of, and neither stored nor applied',
+          handled && warned.length === 2 && stored.size === 0 && calls.length === 0, { warned, calls });
+    toggles.push({ ime_preedit: 'page' });
+    toggles.push({ ime_preedit: 'remote' });
+    check('ime_preedit: a settings message applies the name it carries',
+          JSON.stringify(calls) === '["setPreeditOnPage(true)","setPreeditOnPage(false)"]', calls);
+}
+
+{
+    const { toggles, calls, stored } = rig();
+    const base = payload((fallback) => ({ value: fallback }));
+    toggles.resolve({ ...base, ime_preedit: { value: 'page', overridden: true, allowed: ['remote', 'page'] } });
+    check('ime_preedit: an operator\'s page shows the preedit on the page', JSON.stringify(calls) === '["setPreeditOnPage(true)"]', calls);
+    calls.length = 0;
+    stored.set('ime_preedit', 'remote');
+    toggles.resolve({ ...base, ime_preedit: { value: 'page', overridden: true, allowed: ['remote', 'page'] } });
+    check('ime_preedit: a stored remote wins over a server value that is not locked', JSON.stringify(calls) === '["setPreeditOnPage(false)"]', calls);
+    calls.length = 0;
+    toggles.resolve({ ...base, ime_preedit: { value: 'page', locked: true, allowed: ['remote', 'page'] } });
+    check('ime_preedit: a locked page wins over a stored pick', JSON.stringify(calls) === '["setPreeditOnPage(true)"]', calls);
+    calls.length = 0;
+    stored.set('ime_preedit', 'box');
+    toggles.resolve({ ...base, ime_preedit: { value: 'page', overridden: true, allowed: ['remote', 'page'] } });
+    check('ime_preedit: a stored value that is none of its names is passed over', calls.length === 0, calls);
+}
+
+{
+    const { toggles, calls, stored } = rig();
+    const base = payload((fallback) => ({ value: fallback }));
+    stored.set('ime_preedit', 'page');
+    toggles.resolve({ ...base, ime_preedit: { value: 'remote', allowed: ['remote', 'page'] } });
+    calls.length = 0;
+    toggles.resolve({ ...base, ime_preedit: { value: 'remote', overridden: true, allowed: ['remote'] } });
+    check('ime_preedit: a stored page gives way once the operator allows remote alone',
+          JSON.stringify(calls) === '["setPreeditOnPage(false)"]', calls);
 }
 
 process.exit(failed ? 1 : 0);

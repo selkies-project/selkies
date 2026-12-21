@@ -12,8 +12,13 @@
 // page at the server's own size asks for no resize, and its capture still has
 // to find the screen sized, or applications lay out for the compositor's
 // first size while the stream shows the rest of the view empty. A fullscreen
-// Wayland client (the crate's wl-observer) reads the screen's size. Chromium,
-// both transports.
+// Wayland client (the crate's wl-observer) reads the screen's size. A page at
+// devicePixelRatio 2 then rescales a screen clients mapped on at scale 1,
+// and every fractional scale object they bound has to hear the new scale: a
+// subsurface's, as Firefox binds one, and a popup's over a window and over a
+// layer surface (the crate's wl-popup-client). A subsurface a window adds
+// once it shows on a second display, at scale 1 beside the primary's 2, hears
+// that display's scale. Chromium, both transports.
 import type { Browser, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -60,6 +65,73 @@ async function run(host: Host, res: Checks, browser: Browser, mode: string, size
     }
 }
 
+/** The preferred scale, in 120ths, the client's `surface` last heard. */
+async function preferred(obs: Observer, surface: string): Promise<number | null> {
+    const heard = (await obs.lines()).filter((e) => e.kind === 'preferred_scale' && e.surface === surface).at(-1);
+    return heard ? Number(heard.scale) : null;
+}
+
+async function rescale(host: Host, res: Checks, browser: Browser, mode: string): Promise<void> {
+    const { url } = await host.start({ label: `${mode}-rescale`, mode, wayland: true });
+    let obs: Observer | null = null;
+    let late: Observer | null = null;
+    const popups: Observer[] = [];
+    try {
+        const socket = await host.captureSocket();
+        obs = await host.observe(socket, { WLOBS_FRACTIONAL: '1' });
+        await obs.wait('mapped', 15);
+        for (const kind of ['window', 'layer']) {
+            const client = await host.observe(socket, { POPUP_MODE: kind, POPUP_FRACTIONAL: '1', POPUP_DURATION: '120' }, 'wl-popup-client');
+            popups.push(client);
+            await client.wait('mapped', 15, { surface: 'popup' });
+        }
+        const heard = async (): Promise<(number | null)[]> =>
+            Promise.all(popups.flatMap((client) => [preferred(client, 'parent'), preferred(client, 'popup')]));
+        const before = [await preferred(obs, 'toplevel'), await preferred(obs, 'subsurface')];
+        const popupsBefore = await heard();
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 2 });
+        await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
+        const page = await ctx.newPage();
+        await page.goto(url, { waitUntil: 'load' });
+        await streamSize(page, mode);
+        let after = before;
+        for (const until = Date.now() + 30_000; !(after[0] === 240 && after[1] === 240) && Date.now() < until;) {
+            await sleep(500);
+            after = [await preferred(obs, 'toplevel'), await preferred(obs, 'subsurface')];
+        }
+        res.check(`${mode}: a client mapped at scale 1 hears scale 2 on its window and its subsurface`,
+            before[0] === 120 && before[1] === 120 && after[0] === 240 && after[1] === 240,
+            `before ${JSON.stringify(before)}, after ${JSON.stringify(after)}`);
+        const popupsAfter = await heard();
+        res.check(`${mode}: popups over a window and over a layer surface hear it with their parents`,
+            popupsBefore.every((s) => s === 120) && popupsAfter.every((s) => s === 240),
+            `before ${JSON.stringify(popupsBefore)}, after ${JSON.stringify(popupsAfter)}`);
+
+        const second = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+        await second.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
+        const secondary = await second.newPage();
+        await secondary.goto(`${url}/#display2-right`, { waitUntil: 'load' });
+        await host.saw(mode === 'webrtc' ? "Secondary display 'display2' pipeline started" : "Capture started for 'display2'", 45);
+        await streamSize(secondary, mode);
+        late = await host.observe(socket, { WLOBS_FRACTIONAL: 'late', WLOBS_OUTPUT: '1' });
+        await late.wait('mapped', 15);
+        let pair: (number | null)[] = [null, null];
+        for (const until = Date.now() + 15_000; (pair[0] === null || pair[1] === null) && Date.now() < until;) {
+            await sleep(250);
+            pair = [await preferred(late, 'toplevel'), await preferred(late, 'subsurface')];
+        }
+        res.check(`${mode}: a subsurface added on the second display hears its scale, not the primary's`,
+            pair[0] === 120 && pair[1] === 120, `window ${pair[0]}, subsurface ${pair[1]}, primary 240`);
+        await second.close();
+        await ctx.close();
+    } finally {
+        await late?.release();
+        for (const client of popups) await client.release();
+        await obs?.release();
+        await host.stop();
+    }
+}
+
 for (const mode of ['websockets', 'webrtc']) {
     test(mode, async () => {
         const res = new Checks(`wl-screen-size-${mode}`);
@@ -68,6 +140,7 @@ for (const mode of ['websockets', 'webrtc']) {
             const browser = await launchChromium();
             try {
                 for (const size of SIZES) await run(host, res, browser, mode, size);
+                await rescale(host, res, browser, mode);
             } finally {
                 await browser.close();
             }

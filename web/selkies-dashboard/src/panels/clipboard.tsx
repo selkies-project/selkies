@@ -8,7 +8,7 @@ import { useState, useEffect, useRef } from "react";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { ActionButton, SwitchRow, Clip } from "@/panels/controls";
-import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf } from "@/utils";
+import { computeRenderableSettings, getLastClipboardContent, getLastServerSettings, getPrefixedKey, onCoreMessage, serverSettingsOf, storedBool, type ServerSetting } from "@/utils";
 import { t } from "@/i18n";
 
 /**
@@ -16,9 +16,10 @@ import { t } from "@/i18n";
  * editable, plus an image upload when the binary clipboard is on.
  *
  * Reads `clipboardContentUpdate` and `serverSettings` messages from the core
- * and posts `clipboardUpdateFromUI` (text, on blur), `clipboardImageUpdate`
- * (an image blob), `clipboardCopySecret` (the masked secret's copy button), and
- * `settings` (the `enable_binary_clipboard` toggle, which the core persists). A
+ * and posts `clipboardUpdateFromUI` (text the user edited, on blur),
+ * `clipboardImageUpdate` (an image blob), `clipboardCopySecret` (the masked
+ * secret's copy button), and `settings` (the `enable_binary_clipboard` toggle,
+ * which the core persists). A
  * rejected non-image file is reported through the `fileUpload` warning channel
  * core-emitted clipboard skips use.
  *
@@ -73,6 +74,12 @@ const PREVIEW_MAX_PX = 128;
 /** What the clipboard box shows for a secret, which the core never hands over. */
 const CLIPBOARD_SECRET_MASK = '\u2022'.repeat(8);
 
+/** A switch's state: a locked server value, else the stored preference, else
+ * the server's value. A direction switch's server value is the deployment's
+ * default for it (`clipboard_send`, `clipboard_receive`). */
+const resolvedBool = (key: string, server: ServerSetting | undefined) =>
+	server?.locked ? server.value === true : storedBool(key, server ? server.value === true : true);
+
 export function Clipboard() {
 	const [dashboardClipboardContent, setDashboardClipboardContent] = useState(
 		() => getLastClipboardContent()?.text ?? '');
@@ -83,21 +90,12 @@ export function Clipboard() {
 	const [clipboardImage, setClipboardImage] = useState<File | null>(() => lastPickedImage);
 	const previewRef = useRef<HTMLCanvasElement>(null);
 	const [renderableSettings, setRenderableSettings] = useState(() => computeRenderableSettings(getLastServerSettings()));
-	const storedBool = (key: string, fallback: boolean) => {
-		const saved = localStorage.getItem(getPrefixedKey(key));
-		return saved !== null ? saved === 'true' : fallback;
-	};
-	/** A switch's starting state: a locked server value, else the stored
-	 * preference, else the server's value. The panel mounts when it opens,
-	 * after the server settings arrived. */
-	const startingBool = (key: string) => {
-		const server = getLastServerSettings()?.[key];
-		if (server?.locked) return !!server.value;
-		return storedBool(key, server ? !!server.value : true);
-	};
+	/** A switch's starting state; the panel mounts when it opens, after the
+	 * server settings arrived. */
+	const startingBool = (key: string, serverKey = key) => resolvedBool(key, getLastServerSettings()?.[serverKey]);
 	const [enableBinaryClipboard, setEnableBinaryClipboard] = useState(() => startingBool("enable_binary_clipboard"));
-	const [clipboardUp, setClipboardUp] = useState(() => storedBool("clipboard_in_enabled", true));
-	const [clipboardDown, setClipboardDown] = useState(() => storedBool("clipboard_out_enabled", true));
+	const [clipboardUp, setClipboardUp] = useState(() => startingBool("clipboard_in_enabled", "clipboard_send"));
+	const [clipboardDown, setClipboardDown] = useState(() => startingBool("clipboard_out_enabled", "clipboard_receive"));
 	const [clipboardSeamless, setClipboardSeamless] = useState(() => startingBool("clipboard_seamless"));
 
 	/** One clipboard switch: optimistic, stored, then posted like any setting. */
@@ -117,9 +115,18 @@ export function Clipboard() {
 		);
 	};
 
+	/**
+	 * Whether the user typed in the box since it was last posted. The box can
+	 * show text older than the session's clipboard, which a copy made on this
+	 * computer does not update, and one left as it was posts nothing; nor
+	 * does one whose text a session copy replaced.
+	 */
+	const edited = useRef(false);
+
 	useEffect(() => onCoreMessage((message) => {
 		if (message.type === 'clipboardContentUpdate') {
 			if (typeof message.text === 'string') {
+				edited.current = false;
 				setDashboardClipboardContent(message.text);
 				setClipboardTruncated(message.truncated === true);
 				setClipboardSecret(message.secret === true);
@@ -129,26 +136,24 @@ export function Clipboard() {
 		if (message.type === 'serverSettings') {
 			const payload = serverSettingsOf(message.payload);
 			setRenderableSettings(computeRenderableSettings(payload));
-			const s = payload?.enable_binary_clipboard;
-			if (s) {
-				const saved = localStorage.getItem(getPrefixedKey('enable_binary_clipboard'));
-				const final = s.locked ? s.value : (saved !== null ? saved === 'true' : s.value);
-				setEnableBinaryClipboard(final === true);
-			}
-			const seamless = payload?.clipboard_seamless;
-			if (seamless) {
-				setClipboardSeamless(seamless.locked ? seamless.value === true
-					: storedBool('clipboard_seamless', seamless.value === true));
-			}
+			const follow = (key: string, server: ServerSetting | undefined, set: (v: boolean) => void) => {
+				if (server) set(resolvedBool(key, server));
+			};
+			follow('enable_binary_clipboard', payload?.enable_binary_clipboard, setEnableBinaryClipboard);
+			follow('clipboard_seamless', payload?.clipboard_seamless, setClipboardSeamless);
+			follow('clipboard_in_enabled', payload?.clipboard_send, setClipboardUp);
+			follow('clipboard_out_enabled', payload?.clipboard_receive, setClipboardDown);
 		}
 	}), []);
 
 	const handleClipboardChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+		edited.current = true;
 		setDashboardClipboardContent(event.target.value);
 	};
 
 	const handleClipboardBlur = (event: React.FocusEvent<HTMLTextAreaElement>) => {
-		if (clipboardTruncated || clipboardSecret) return;
+		if (clipboardTruncated || clipboardSecret || !edited.current) return;
+		edited.current = false;
 		window.postMessage({ type: 'clipboardUpdateFromUI', text: event.target.value }, window.location.origin);
 	};
 

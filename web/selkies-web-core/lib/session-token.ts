@@ -117,7 +117,7 @@ export function withSessionToken(url: string): string {
 function base64url(text: string): string {
     let binary = '';
     for (const byte of new TextEncoder().encode(text)) binary += String.fromCharCode(byte);
-    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/==?$/, '');
 }
 
 /**

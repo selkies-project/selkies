@@ -74,9 +74,10 @@ const MAX_EARLY_CHECKS: usize = 64;
 /// The most source addresses a connection holds as authenticated. A peer reaches it from a
 /// few: a host address per interface and family, a reflexive one, a relay, and each NAT
 /// rebinding. Past this the address checked least recently, other than the selected path's,
-/// is forgotten along with its route on a shared socket, so a peer (or a replayed check from
-/// spoofed sources) cannot grow the set for the connection's whole life.
-const MAX_AUTHENTICATED: usize = 64;
+/// is forgotten along with its route on a shared socket and what the agent holds for it, so a
+/// peer (or a replayed check from spoofed sources) cannot grow either for the connection's
+/// whole life.
+pub(super) const MAX_AUTHENTICATED: usize = 64;
 /// How long a request's transaction stays registered on a shared socket, past the longest
 /// retransmission schedule of a check.
 const TRANSACTION_MEMORY: Duration = Duration::from_secs(40);
@@ -828,7 +829,12 @@ impl IceConnection {
         Ok(())
     }
 
+    /// Hand an early check to the agent, unless its source was forgotten since it came: the
+    /// agent learns only the sources this connection holds.
     fn replay(&mut self, packet: Packet) {
+        if !self.authenticated.contains_key(&packet.peer) {
+            return;
+        }
         let Some(local_index) = self.point_index(packet.local, packet.protocol) else {
             return;
         };
@@ -1002,7 +1008,6 @@ impl IceConnection {
         }
     }
 
-    /// Advance the agent's clock.
     /// How many source addresses are held as authenticated, and whether `peer` is one.
     #[cfg(test)]
     pub(crate) fn authenticated_sources(&self, peer: SocketAddr) -> (usize, bool) {
@@ -1013,17 +1018,15 @@ impl IceConnection {
     }
 
     /// Hold `peer` as authenticated, checked at `now`, forgetting the address checked least
-    /// recently past `MAX_AUTHENTICATED`; the selected path's is never the one forgotten.
+    /// recently past `MAX_AUTHENTICATED`, in the agent too; the selected path's is never the one
+    /// forgotten.
     fn authenticate(&mut self, peer: SocketAddr, now: Instant) {
         if self.authenticated.insert(peer, now).is_some()
             || self.authenticated.len() <= MAX_AUTHENTICATED
         {
             return;
         }
-        let selected = self
-            .agent
-            .selected_pair()
-            .and_then(|(_, remote)| remote.addr());
+        let selected = self.agent.selected_peer();
         let stale = self
             .authenticated
             .iter()
@@ -1035,9 +1038,23 @@ impl IceConnection {
             for point in &self.points {
                 point.forget_peer(stale);
             }
+            self.agent.forget_peer(stale);
         }
     }
 
+    /// How many per-source entries the agent holds.
+    #[cfg(test)]
+    pub(crate) fn agent_peer_state(&self) -> usize {
+        self.agent.peer_state()
+    }
+
+    /// How many remote candidates the full agent's core holds; `None` for ICE-lite.
+    #[cfg(test)]
+    pub(crate) fn agent_core_remote_candidates(&self) -> Option<usize> {
+        self.agent.core_remote_candidates()
+    }
+
+    /// Advance the agent's clock.
     pub fn handle_timeout(&mut self, now: Instant) {
         if self.closed {
             return;

@@ -81,7 +81,7 @@ function persist(): void {
  * @returns The key.
  */
 export function listingKey(provider: string, endpoint: string): string {
-  return `${provider}|${endpoint.trim().replace(/\/+$/, "")}`;
+  return `${provider}|${endpoint.trim().replace(/(?<!\/)\/+$/, "")}`;
 }
 
 /**

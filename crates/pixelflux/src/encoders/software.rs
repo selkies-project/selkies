@@ -21,6 +21,8 @@ use super::codec::{
     push_video_header,
 };
 #[cfg(feature = "gpl")]
+use super::convert::{convert_to_nv12_mt, convert_to_yuv_mt, convert_to_yuv10_mt, sample_bytes};
+#[cfg(feature = "gpl")]
 use super::frame_rate::FrameRate;
 use super::reference::Reference;
 #[cfg(feature = "gpl")]
@@ -39,10 +41,6 @@ use std::ffi::CString;
 #[cfg(feature = "gpl")]
 use std::ptr;
 use std::sync::Arc;
-use yuv::{
-    BufferStoreMut, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImageMut, YuvRange,
-    YuvStandardMatrix,
-};
 
 /// Upper bound on the horizontal stripes the CPU encoder splits a frame into, so the
 /// persistent per-stripe state vector can be reserved to a fixed capacity once, up front.
@@ -51,408 +49,6 @@ use yuv::{
 /// stays a cheap in-place adjustment that preserves each stripe's reused encoder and scratch buffers,
 /// rather than a reallocation that would churn them whenever the count changes.
 pub const MAX_STRIPE_CAPACITY: usize = 64;
-
-/// Convert a packed BGRA/RGBA buffer to planar YUV (4:2:0 or 4:4:4) for the software H.264
-/// encoders, spreading the conversion across up to `bands` threads so it never bottlenecks a frame.
-///
-/// **Why the band split exists.** Color conversion is a non-trivial slice of per-frame CPU, and a
-/// whole-frame session (OpenH264, or a session of another codec) would otherwise convert its
-/// entire image on one thread and stall the frame there. Splitting into horizontal bands spreads
-/// that conversion over the rayon pool. The cut is horizontal because YUV planes are row-major, so
-/// a horizontal boundary yields contiguous, non-overlapping plane sub-slices with no per-row seam
-/// bookkeeping.
-///
-/// 1. **Plane strides**: `strides` gives the Y and chroma row pitches of the output planes
-///    (tightly packed for the session's own buffers, padded for an AVFrame); the chroma planes are
-///    `width` wide for 4:4:4 (`i444 == true`) or `width / 2` for 4:2:0. `rgba_input` selects
-///    the source byte order and `i444` the subsampling; `full_range` selects the signal range,
-///    **Full** for the 4:4:4 stream x264 and x265 declare and **Limited** for everything else.
-///    The matrix is **BT.709**, whose primaries and transfer the sRGB desktop source already
-///    carries, unless `bt601` marks a codec whose bitstream can name no other matrix (VP8).
-///    Every encoder declares the matrix it was fed. All four `yuv` crate routines run in the
-///    **Fast** conversion mode.
-/// 2. **Band split**: `band_h` is `height / bands` floored to an even number and at least 2 rows
-///    (a band under 2 rows is not worth a task). Keeping band boundaries even ensures a 4:2:0
-///    chroma pair never straddles a seam. When `bands <= 1` or the whole image fits one band, the
-///    conversion runs on the calling thread in place.
-/// 3. **Parallel bands**: otherwise `src` and the three output planes are carved into contiguous
-///    per-band sub-slices (chroma rows scaled by `uv_rows` — full height for 4:4:4, half for
-///    4:2:0) and converted on the pool of `bands` threads (`on_band_pool`), whose workers
-///    already exist, so a frame spawns no thread. The final band absorbs any leftover rows,
-///    taking all remaining rows whenever fewer than `band_h + 2` are left. The first error wins.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_to_yuv_mt(
-    src: &[u8],
-    src_stride: u32,
-    width: usize,
-    height: usize,
-    rgba_input: bool,
-    i444: bool,
-    full_range: bool,
-    bt601: bool,
-    y_buf: &mut [u8],
-    u_buf: &mut [u8],
-    v_buf: &mut [u8],
-    strides: (usize, usize),
-    bands: usize,
-) -> Result<(), yuv::YuvError> {
-    let (y_stride, uv_stride) = strides;
-    let range = if full_range {
-        YuvRange::Full
-    } else {
-        YuvRange::Limited
-    };
-    let matrix = if bt601 {
-        YuvStandardMatrix::Bt601
-    } else {
-        YuvStandardMatrix::Bt709
-    };
-
-    let convert_band = |src_band: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8], h: usize| {
-        let mut img = YuvPlanarImageMut {
-            y_plane: BufferStoreMut::Borrowed(y),
-            y_stride: y_stride as u32,
-            u_plane: BufferStoreMut::Borrowed(u),
-            u_stride: uv_stride as u32,
-            v_plane: BufferStoreMut::Borrowed(v),
-            v_stride: uv_stride as u32,
-            width: width as u32,
-            height: h as u32,
-        };
-        match (i444, rgba_input) {
-            (true, true) => yuv::rgba_to_yuv444(
-                &mut img,
-                src_band,
-                src_stride,
-                range,
-                matrix,
-                YuvConversionMode::Fast,
-            ),
-            (true, false) => yuv::bgra_to_yuv444(
-                &mut img,
-                src_band,
-                src_stride,
-                range,
-                matrix,
-                YuvConversionMode::Fast,
-            ),
-            (false, true) => yuv::rgba_to_yuv420(
-                &mut img,
-                src_band,
-                src_stride,
-                range,
-                matrix,
-                YuvConversionMode::Fast,
-            ),
-            (false, false) => yuv::bgra_to_yuv420(
-                &mut img,
-                src_band,
-                src_stride,
-                range,
-                matrix,
-                YuvConversionMode::Fast,
-            ),
-        }
-    };
-
-    let heights = band_heights(height, bands);
-    if heights.len() <= 1 {
-        return convert_band(src, y_buf, u_buf, v_buf, height);
-    }
-
-    let uv_rows = |rows: usize| if i444 { rows } else { rows / 2 };
-    let mut jobs = Vec::new();
-    let (mut src_rest, mut y_rest, mut u_rest, mut v_rest) = (src, y_buf, u_buf, v_buf);
-    for h in heights {
-        let (src_band, s_next) = src_rest.split_at(h * src_stride as usize);
-        let (y_band, y_next) = y_rest.split_at_mut(h * y_stride);
-        let (u_band, u_next) = u_rest.split_at_mut(uv_rows(h) * uv_stride);
-        let (v_band, v_next) = v_rest.split_at_mut(uv_rows(h) * uv_stride);
-        src_rest = s_next;
-        y_rest = y_next;
-        u_rest = u_next;
-        v_rest = v_next;
-        jobs.push((src_band, y_band, u_band, v_band, h));
-    }
-    on_band_pool(bands, || {
-        jobs.into_par_iter()
-            .map(|(src_band, y_band, u_band, v_band, h)| {
-                convert_band(src_band, y_band, u_band, v_band, h)
-            })
-            .collect::<Result<Vec<()>, _>>()
-            .map(|_| ())
-    })
-}
-
-/// The rows of each band a conversion of `height` rows splits into for up to `bands` threads
-/// (`convert_to_yuv_mt`): `height / bands` floored to an even number and at least 2, the last band
-/// taking the rest wherever fewer than a band and 2 rows would be left after it. One band where
-/// `bands <= 1` or the image fits one.
-pub(crate) fn band_heights(height: usize, bands: usize) -> Vec<usize> {
-    let band_h = ((height / bands.max(1)) & !1).max(2);
-    if bands <= 1 || height <= band_h {
-        return vec![height];
-    }
-    let mut heights = Vec::with_capacity(bands + 1);
-    let mut row = 0;
-    while row < height {
-        let h = if height - row < band_h + 2 {
-            height - row
-        } else {
-            band_h
-        };
-        heights.push(h);
-        row += h;
-    }
-    heights
-}
-
-/// The most bands a conversion keeps a pool for (`on_band_pool`); more run on rayon's global
-/// pool. A session converts in as many bands as its encode threads, eight at most
-/// (`session::threads_up_to`).
-const MAX_POOLED_BANDS: usize = 16;
-
-/// Run `convert`, a conversion's parallel bands, on a pool of `bands` threads: one a band
-/// count, built the first time a conversion asks for it and kept for the process.
-///
-/// rayon's global pool has a thread per CPU. Handed a frame's bands, it also wakes the threads
-/// it has no band for, and those spin before they sleep again, a cost that grows with the CPUs
-/// rather than the bands. On a pool of as many threads as bands, each thread takes a band.
-/// Where the pool cannot be built, or `bands` is over `MAX_POOLED_BANDS`, the bands run on the
-/// global pool.
-///
-/// A conversion called on a rayon pool's thread keeps to that pool: the forked child that
-/// `encodes_in_child` probes an encoder in installs one, since a pool built before the fork
-/// has no threads in the child.
-pub(crate) fn on_band_pool<R: Send>(bands: usize, convert: impl FnOnce() -> R + Send) -> R {
-    if rayon::current_thread_index().is_some() {
-        return convert();
-    }
-    static POOLS: [std::sync::OnceLock<Option<rayon::ThreadPool>>; MAX_POOLED_BANDS + 1] =
-        [const { std::sync::OnceLock::new() }; MAX_POOLED_BANDS + 1];
-    let pool = POOLS.get(bands).and_then(|pool| {
-        pool.get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(bands)
-                .thread_name(|_| "pixelflux-csc".into())
-                .build()
-                .map_err(|e| eprintln!("[software] no {bands}-thread conversion pool: {e}"))
-                .ok()
-        })
-        .as_ref()
-    });
-    match pool {
-        Some(pool) => pool.install(convert),
-        None => convert(),
-    }
-}
-
-/// Convert a packed buffer, B,G,R,A or with `rgba_input` R,G,B,A, to 8-bit 4:2:0 BT.709 limited
-/// range as NV12, a luma plane and an interleaved chroma one `strides` bytes a row, the picture
-/// x264 encodes in place (`Nv12Planes`), in the bands `convert_to_yuv_mt` splits it into. Its
-/// samples are the ones `convert_to_yuv_mt` writes to I420, the chroma interleaved.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_to_nv12_mt(
-    src: &[u8],
-    src_stride: u32,
-    width: usize,
-    height: usize,
-    rgba_input: bool,
-    y_buf: &mut [u8],
-    uv_buf: &mut [u8],
-    strides: (usize, usize),
-    bands: usize,
-) -> Result<(), yuv::YuvError> {
-    let (y_stride, uv_stride) = strides;
-    let convert_band = |src_band: &[u8], y: &mut [u8], uv: &mut [u8], h: usize| {
-        let mut img = YuvBiPlanarImageMut {
-            y_plane: BufferStoreMut::Borrowed(y),
-            y_stride: y_stride as u32,
-            uv_plane: BufferStoreMut::Borrowed(uv),
-            uv_stride: uv_stride as u32,
-            width: width as u32,
-            height: h as u32,
-        };
-        let convert = if rgba_input {
-            yuv::rgba_to_yuv_nv12
-        } else {
-            yuv::bgra_to_yuv_nv12
-        };
-        convert(
-            &mut img,
-            src_band,
-            src_stride,
-            YuvRange::Limited,
-            YuvStandardMatrix::Bt709,
-            YuvConversionMode::Fast,
-        )
-    };
-    let heights = band_heights(height, bands);
-    if heights.len() <= 1 {
-        return convert_band(src, y_buf, uv_buf, height);
-    }
-    let mut jobs = Vec::with_capacity(heights.len());
-    let (mut src_rest, mut y_rest, mut uv_rest) = (src, y_buf, uv_buf);
-    for h in heights {
-        let (src_band, s_next) = src_rest.split_at(h * src_stride as usize);
-        let (y_band, y_next) = y_rest.split_at_mut(h * y_stride);
-        let (uv_band, uv_next) = uv_rest.split_at_mut(h / 2 * uv_stride);
-        src_rest = s_next;
-        y_rest = y_next;
-        uv_rest = uv_next;
-        jobs.push((src_band, y_band, uv_band, h));
-    }
-    on_band_pool(bands, || {
-        jobs.into_par_iter()
-            .map(|(src_band, y_band, uv_band, h)| convert_band(src_band, y_band, uv_band, h))
-            .collect::<Result<Vec<()>, _>>()
-            .map(|_| ())
-    })
-}
-
-/// The fixed-point scale of the 10-bit conversion's coefficients.
-const YUV10_SHIFT: u32 = 14;
-
-/// The BT.709 coefficients that take 8-bit R, G, B to 10-bit Y, Cb, Cr at `full_range` or
-/// limited range, scaled by `1 << YUV10_SHIFT`: a row each for Y, Cb, and Cr, then the luma
-/// offset. The chroma offset is the 10-bit midpoint at either range.
-fn yuv10_coefficients(full_range: bool) -> ([[i32; 3]; 3], i32) {
-    const KR: f64 = 0.2126;
-    const KB: f64 = 0.0722;
-    const KG: f64 = 1.0 - KR - KB;
-    let (luma, chroma, offset) = if full_range {
-        (1023.0 / 255.0, 1023.0 / 255.0, 0)
-    } else {
-        (876.0 / 255.0, 896.0 / 255.0, 64)
-    };
-    let fixed = |k: f64| (k * f64::from(1 << YUV10_SHIFT)).round() as i32;
-    let (cb, cr) = (chroma / (2.0 * (1.0 - KB)), chroma / (2.0 * (1.0 - KR)));
-    (
-        [
-            [fixed(luma * KR), fixed(luma * KG), fixed(luma * KB)],
-            [fixed(-cb * KR), fixed(-cb * KG), fixed(cb * (1.0 - KB))],
-            [fixed(cr * (1.0 - KR)), fixed(-cr * KG), fixed(-cr * KB)],
-        ],
-        offset,
-    )
-}
-
-/// Convert a packed BGRA/RGBA buffer to planar 10-bit YUV (4:2:0 or 4:4:4) in 16-bit samples,
-/// for the software encoders' 10-bit sessions, across up to `bands` threads as
-/// `convert_to_yuv_mt` splits them.
-///
-/// The 10-bit samples are computed from the 8-bit source directly rather than widened from an
-/// 8-bit conversion, so the two bits the encoder gains carry the precision an 8-bit Y, Cb, Cr
-/// rounds away. The matrix is BT.709 at `full_range` or limited range, and a 4:2:0 chroma
-/// sample is the conversion of the mean of its 2x2 block, which sites it at the block's
-/// center as the 8-bit conversion does. `strides` are in samples.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_to_yuv10_mt(
-    src: &[u8],
-    src_stride: usize,
-    width: usize,
-    height: usize,
-    rgba_input: bool,
-    i444: bool,
-    full_range: bool,
-    y_buf: &mut [u16],
-    u_buf: &mut [u16],
-    v_buf: &mut [u16],
-    strides: (usize, usize),
-    bands: usize,
-) {
-    let (y_stride, uv_stride) = strides;
-    let (k, y_offset) = yuv10_coefficients(full_range);
-    let (ri, bi) = if rgba_input { (0, 2) } else { (2, 0) };
-    let half = 1 << (YUV10_SHIFT - 1);
-    let luma = move |r: i32, g: i32, b: i32| {
-        ((k[0][0] * r + k[0][1] * g + k[0][2] * b + half) >> YUV10_SHIFT) + y_offset
-    };
-    let chroma = move |row: &[i32; 3], r: i32, g: i32, b: i32, shift: u32| {
-        (((row[0] * r + row[1] * g + row[2] * b + (1 << (shift - 1))) >> shift) + 512)
-            .clamp(0, 1023) as u16
-    };
-
-    let convert_band = move |src: &[u8], y: &mut [u16], u: &mut [u16], v: &mut [u16], h: usize| {
-        for row in 0..h {
-            let line = &src[row * src_stride..row * src_stride + width * 4];
-            let out = &mut y[row * y_stride..row * y_stride + width];
-            for (px, y) in line.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
-                *y = luma(i32::from(px[ri]), i32::from(px[1]), i32::from(px[bi])) as u16;
-            }
-        }
-        if i444 {
-            for row in 0..h {
-                let line = &src[row * src_stride..row * src_stride + width * 4];
-                let cb = &mut u[row * uv_stride..row * uv_stride + width];
-                let cr = &mut v[row * uv_stride..row * uv_stride + width];
-                for ((px, cb), cr) in line
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(cb.iter_mut())
-                    .zip(cr.iter_mut())
-                {
-                    let (r, g, b) = (i32::from(px[ri]), i32::from(px[1]), i32::from(px[bi]));
-                    *cb = chroma(&k[1], r, g, b, YUV10_SHIFT);
-                    *cr = chroma(&k[2], r, g, b, YUV10_SHIFT);
-                }
-            }
-            return;
-        }
-        let cw = width.div_ceil(2);
-        for row in 0..h.div_ceil(2) {
-            let top = &src[2 * row * src_stride..2 * row * src_stride + width * 4];
-            let below = (2 * row + 1).min(h - 1);
-            let bottom = &src[below * src_stride..below * src_stride + width * 4];
-            let cb = &mut u[row * uv_stride..row * uv_stride + cw];
-            let cr = &mut v[row * uv_stride..row * uv_stride + cw];
-            for (col, (cb, cr)) in cb.iter_mut().zip(cr.iter_mut()).enumerate() {
-                let left = 8 * col;
-                let right = (left + 4).min(width * 4 - 4);
-                let sum = |i: usize| {
-                    i32::from(top[left + i])
-                        + i32::from(top[right + i])
-                        + i32::from(bottom[left + i])
-                        + i32::from(bottom[right + i])
-                };
-                let (r, g, b) = (sum(ri), sum(1), sum(bi));
-                *cb = chroma(&k[1], r, g, b, YUV10_SHIFT + 2);
-                *cr = chroma(&k[2], r, g, b, YUV10_SHIFT + 2);
-            }
-        }
-    };
-
-    let heights = band_heights(height, bands);
-    if heights.len() <= 1 {
-        convert_band(src, y_buf, u_buf, v_buf, height);
-        return;
-    }
-    let uv_rows = |rows: usize| if i444 { rows } else { rows.div_ceil(2) };
-    let mut jobs = Vec::new();
-    let (mut src_rest, mut y_rest, mut u_rest, mut v_rest) = (src, y_buf, u_buf, v_buf);
-    let mut row = 0;
-    for h in heights {
-        let last = row + h >= height;
-        let take = |len: usize, rows: usize, stride: usize| if last { len } else { rows * stride };
-        let (src_band, s_next) = src_rest.split_at(take(src_rest.len(), h, src_stride));
-        let (y_band, y_next) = y_rest.split_at_mut(take(y_rest.len(), h, y_stride));
-        let (u_band, u_next) = u_rest.split_at_mut(take(u_rest.len(), uv_rows(h), uv_stride));
-        let (v_band, v_next) = v_rest.split_at_mut(take(v_rest.len(), uv_rows(h), uv_stride));
-        src_rest = s_next;
-        y_rest = y_next;
-        u_rest = u_next;
-        v_rest = v_next;
-        row += h;
-        jobs.push((src_band, y_band, u_band, v_band, h));
-    }
-    on_band_pool(bands, || {
-        jobs.into_par_iter()
-            .for_each(|(src_band, y_band, u_band, v_band, h)| {
-                convert_band(src_band, y_band, u_band, v_band, h)
-            })
-    });
-}
 
 thread_local! {
     /// Reused libjpeg-turbo compressor kept per worker thread to avoid paying a
@@ -2043,6 +1639,16 @@ pub fn stripes_hold_quantizer(settings: &CaptureSettings) -> bool {
     cfg!(feature = "gpl") || !settings.video_cbr_mode
 }
 
+/// Whether a constant-rate x264 session has frames of a cleanup or a burst left to send
+/// (`StripeState::h264_burst_frames_remaining`), which code the blocks that held still as skips
+/// only on a frame hashed before it is encoded. OpenH264 takes no constant blocks, so its frames
+/// keep their hash beside the encode.
+pub fn stripes_in_burst(stripes: &[StripeState], settings: &CaptureSettings) -> bool {
+    cfg!(feature = "gpl")
+        && settings.video_cbr_mode
+        && stripes.iter().any(|st| st.h264_burst_frames_remaining > 0)
+}
+
 /// Whether a frame that holds still codes the software H.264 session at the paint-over quality
 /// instead of its own (`encode_cpu`): at a constant quality, where its cleanup falls due, its
 /// burst is held, or it keeps the quality it was cleaned up at. A constant rate holds none there.
@@ -2963,7 +2569,10 @@ pub fn encode_cpu_from(
                             wait,
                         );
                     }
-                    if hash_damage || !current {
+                    // A clean stripe the hash decided passes its still blocks at a constant
+                    // rate alone, whose cleanup ends only once its frames come out small; at a
+                    // constant quality x264 keeps refining them as without the hash.
+                    if (hash_damage && (is_dirty || !video_cbr)) || !current {
                         enc.constant_blocks(std::iter::empty());
                     } else {
                         enc.constant_blocks(stripe_state.ledger.unchanged());
@@ -3063,9 +2672,6 @@ pub fn encode_cpu_from(
                         return None;
                     }
 
-                    let bytes = |plane: &[u16]| unsafe {
-                        std::slice::from_raw_parts(plane.as_ptr().cast::<u8>(), plane.len() * 2)
-                    };
                     let coded = if let Some(p) = planes.or(own.map(|i| &stripe_state.nv12[i])) {
                         enc.encode_nv12_with_headers(
                             p,
@@ -3077,7 +2683,7 @@ pub fn encode_cpu_from(
                     } else {
                         let (y, u, v, scale) = if wide {
                             let [y16, u16, v16] = &stripe_state.yuv16;
-                            (bytes(y16), bytes(u16), bytes(v16), 2)
+                            (sample_bytes(y16), sample_bytes(u16), sample_bytes(v16), 2)
                         } else {
                             (
                                 stripe_state.y_buf.as_slice(),
@@ -4053,78 +3659,6 @@ mod tests {
         }
     }
 
-    /// A conversion's bands run on a pool of as many threads; a count past the pooled ones runs
-    /// on the global pool, and a conversion already on a pool, such as the forked encoder
-    /// probe's, stays on it.
-    #[test]
-    fn bands_convert_on_a_pool_of_as_many_threads() {
-        use super::{MAX_POOLED_BANDS, on_band_pool};
-        let on_pool = || {
-            (
-                rayon::current_num_threads(),
-                rayon::current_thread_index().is_some(),
-            )
-        };
-        for bands in [2usize, 4, 7] {
-            assert_eq!(on_band_pool(bands, on_pool), (bands, true), "{bands} bands");
-            let named = on_band_pool(bands, || std::thread::current().name().map(str::to_owned));
-            assert_eq!(named.as_deref(), Some("pixelflux-csc"));
-        }
-        let past = MAX_POOLED_BANDS + 1;
-        assert_eq!(
-            on_band_pool(past, on_pool),
-            (rayon::current_num_threads(), false),
-            "{past} bands run where they are called"
-        );
-        let own = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .expect("pool");
-        assert_eq!(
-            own.install(|| on_band_pool(4, on_pool)),
-            (1, true),
-            "a conversion on a pool keeps to it"
-        );
-    }
-
-    /// The host convert sites chroma at the center of the block on both its paths, the
-    /// single-threaded one and the banded one, and a band boundary never splits a chroma pair.
-    #[test]
-    fn the_host_convert_sites_chroma_at_the_block_center() {
-        use super::convert_to_yuv_mt;
-        let (w, h) = (64usize, 64usize);
-        let bgra = crate::encoders::chroma_siting::bgra(w, h);
-        for bands in [1usize, 4, 7] {
-            let (mut yp, mut up, mut vp) =
-                (vec![0u8; w * h], vec![0u8; w * h / 4], vec![0u8; w * h / 4]);
-            convert_to_yuv_mt(
-                &bgra,
-                (w * 4) as u32,
-                w,
-                h,
-                false,
-                false,
-                false,
-                false,
-                &mut yp,
-                &mut up,
-                &mut vp,
-                (w, w / 2),
-                bands,
-            )
-            .expect("convert");
-            let worst = up
-                .iter()
-                .zip(&vp)
-                .map(|(&u, &v)| (f64::from(u) - 128.0).hypot(f64::from(v) - 128.0))
-                .fold(0.0f64, f64::max);
-            assert!(
-                worst <= 2.0,
-                "{bands} bands: chroma sits {worst:.1} off neutral"
-            );
-        }
-    }
-
     /// The JPEG stripes a WebSockets session sends by default hand BGRA to libjpeg-turbo, which
     /// subsamples chroma itself, so the tile is held to the same neutral chroma there.
     #[test]
@@ -4150,101 +3684,6 @@ mod tests {
         );
         let worst = crate::encoders::chroma_siting::worst(&dec.frame().expect("frame"));
         assert!(worst <= 4.0, "JPEG chroma sits {worst:.1} off neutral");
-    }
-
-    /// The 10-bit conversion against the BT.709 arithmetic it implements, at both ranges and
-    /// both chroma formats: every sample within one code value, a 4:2:0 chroma sample being
-    /// the conversion of its block's mean, and the same picture whatever the band count.
-    #[test]
-    fn ten_bit_conversion_matches_bt709() {
-        use super::convert_to_yuv10_mt;
-        let (w, h) = (34usize, 18usize);
-        let mut bgra = vec![0u8; w * h * 4];
-        let mut seed = 0x2545_f491u32;
-        for px in bgra.as_chunks_mut::<4>().0 {
-            for c in px.iter_mut().take(3) {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                *c = (seed >> 11) as u8;
-            }
-            px[3] = 255;
-        }
-        let reference = |r: f64, g: f64, b: f64, full: bool| {
-            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            let (cb, cr) = ((b - y) / 1.8556, (r - y) / 1.5748);
-            if full {
-                (
-                    y * 1023.0 / 255.0,
-                    512.0 + cb * 1023.0 / 255.0,
-                    512.0 + cr * 1023.0 / 255.0,
-                )
-            } else {
-                (
-                    64.0 + y * 876.0 / 255.0,
-                    512.0 + cb * 896.0 / 255.0,
-                    512.0 + cr * 896.0 / 255.0,
-                )
-            }
-        };
-        let rgb = |x: usize, y: usize| {
-            let p = &bgra[(y * w + x) * 4..];
-            (f64::from(p[2]), f64::from(p[1]), f64::from(p[0]))
-        };
-        for full in [false, true] {
-            for i444 in [false, true] {
-                let (cw, ch) = if i444 { (w, h) } else { (w / 2, h / 2) };
-                let convert = |bands: usize| {
-                    let (mut y, mut u, mut v) =
-                        (vec![0u16; w * h], vec![0u16; cw * ch], vec![0u16; cw * ch]);
-                    convert_to_yuv10_mt(
-                        &bgra,
-                        w * 4,
-                        w,
-                        h,
-                        false,
-                        i444,
-                        full,
-                        &mut y,
-                        &mut u,
-                        &mut v,
-                        (w, cw),
-                        bands,
-                    );
-                    (y, u, v)
-                };
-                let (y, u, v) = convert(1);
-                assert_eq!(
-                    (y.clone(), u.clone(), v.clone()),
-                    convert(4),
-                    "bands change nothing"
-                );
-                for row in 0..h {
-                    for col in 0..w {
-                        let (r, g, b) = rgb(col, row);
-                        let want = reference(r, g, b, full).0;
-                        assert!((f64::from(y[row * w + col]) - want).abs() <= 1.0, "luma");
-                    }
-                }
-                for row in 0..ch {
-                    for col in 0..cw {
-                        let (r, g, b) = if i444 {
-                            rgb(col, row)
-                        } else {
-                            let mut sum = (0.0, 0.0, 0.0);
-                            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                                let p = rgb(2 * col + dx, 2 * row + dy);
-                                sum = (sum.0 + p.0 / 4.0, sum.1 + p.1 / 4.0, sum.2 + p.2 / 4.0);
-                            }
-                            sum
-                        };
-                        let (_, cb, cr) = reference(r, g, b, full);
-                        assert!((f64::from(u[row * cw + col]) - cb).abs() <= 1.0, "cb");
-                        assert!((f64::from(v[row * cw + col]) - cr).abs() <= 1.0, "cr");
-                    }
-                }
-            }
-        }
     }
 
     /// A 10-bit x264 session takes and reports quantizers on the scale an 8-bit one does: the
@@ -4344,15 +3783,12 @@ mod tests {
                 vec![512u16; cw * ch],
                 vec![600u16; cw * ch],
             ];
-            let bytes = |p: &[u16]| unsafe {
-                std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), p.len() * 2).to_vec()
-            };
-            let (y, u, v) = (bytes(&planes[0]), bytes(&planes[1]), bytes(&planes[2]));
+            let [y, u, v] = planes.each_ref().map(|p| super::sample_bytes(p));
             let mut out = Vec::new();
             assert!(enc.encode_with_headers(
-                &y,
-                &u,
-                &v,
+                y,
+                u,
+                v,
                 (w * 2) as i32,
                 (cw * 2) as i32,
                 (cw * 2) as i32,
@@ -4365,69 +3801,6 @@ mod tests {
                 .find(|n| n[0] & 0x1f == 7)
                 .expect("a sequence parameter set");
             assert_eq!(sps[1], profile, "the profile declared");
-        }
-    }
-
-    /// The NV12 conversion x264 encodes in place writes the samples the I420 one does, its
-    /// chroma interleaved, from either byte order, at any band count and into padded rows.
-    #[test]
-    fn the_nv12_convert_writes_the_i420_samples_interleaved() {
-        use super::{Nv12Planes, convert_to_nv12_mt, convert_to_yuv_mt};
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        for (w, h) in [(64usize, 64usize), (130, 66), (1920, 1080)] {
-            let pixels: Vec<u8> = (0..w * h * 4)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    seed as u8
-                })
-                .collect();
-            for rgba in [false, true] {
-                let (mut yp, mut up, mut vp) =
-                    (vec![0u8; w * h], vec![0u8; w * h / 4], vec![0u8; w * h / 4]);
-                convert_to_yuv_mt(
-                    &pixels,
-                    (w * 4) as u32,
-                    w,
-                    h,
-                    rgba,
-                    false,
-                    false,
-                    false,
-                    &mut yp,
-                    &mut up,
-                    &mut vp,
-                    (w, w / 2),
-                    1,
-                )
-                .expect("I420");
-                for bands in [1usize, 4, 7] {
-                    let mut nv12 = Nv12Planes::new(w, h);
-                    let strides = (nv12.stride[0], nv12.stride[1]);
-                    let (y, uv) = nv12.planes_mut();
-                    convert_to_nv12_mt(&pixels, (w * 4) as u32, w, h, rgba, y, uv, strides, bands)
-                        .expect("NV12");
-                    let (y, uv) = nv12.planes();
-                    for row in 0..h {
-                        assert_eq!(
-                            &y[row * strides.0..][..w],
-                            &yp[row * w..][..w],
-                            "{w}x{h} rgba {rgba}: luma row {row}"
-                        );
-                    }
-                    for row in 0..h / 2 {
-                        let line = &uv[row * strides.1..][..w];
-                        let (u, v) = (&up[row * w / 2..][..w / 2], &vp[row * w / 2..][..w / 2]);
-                        assert!(
-                            line.chunks(2)
-                                .zip(u.iter().zip(v))
-                                .all(|(c, (u, v))| c == [*u, *v]),
-                            "{w}x{h} rgba {rgba}, {bands} bands: chroma row {row}"
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -5235,6 +4608,57 @@ mod qp_bound_sweep {
             cleanup_vbv,
             "the cleanup's buffer reached the frame"
         );
+    }
+
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_refines_blocks_below_a_floor_it_opened_with() {
+        const KBPS: i32 = 100_000;
+        const FLOOR: i32 = 18;
+        const BELOW_FLOOR: f32 = -10.0;
+        let session_vbv =
+            (crate::encoders::vbv_bits(KBPS as u32 * 1000, 60.0, 0.0, 0.0) / 1000) as i32;
+        let mut enc = H264EncoderWrapper::new(
+            W as i32,
+            H as i32,
+            25,
+            false,
+            60.0,
+            4,
+            true,
+            KBPS,
+            session_vbv,
+            FLOOR,
+            0,
+        )
+        .expect("x264 init");
+        let (u, v) = (vec![128u8; W * H / 4], vec![128u8; W * H / 4]);
+        let mut ledger = crate::ledger::BlockLedger::new(W as i32, H as i32);
+        ledger.frame([]);
+        let plan = ledger.plan(0, usize::MAX, usize::MAX).expect("every block");
+        let mut dec = Decoder::new().expect("decoder");
+        for i in 0..FRAMES as u16 {
+            if i > 0 {
+                enc.refine_blocks(&plan, BELOW_FLOOR);
+            }
+            let mut out = Vec::new();
+            assert!(
+                enc.encode_with_headers(
+                    &text_luma(usize::from(i)),
+                    &u,
+                    &v,
+                    W as i32,
+                    (W / 2) as i32,
+                    (W / 2) as i32,
+                    i,
+                    i == 0,
+                    true,
+                    &mut out,
+                ),
+                "frame {i} coded nothing"
+            );
+            dec.decode(&out).expect("decode");
+        }
     }
 
     /// A capped CRF session under a peak its picture never reaches codes every frame as the

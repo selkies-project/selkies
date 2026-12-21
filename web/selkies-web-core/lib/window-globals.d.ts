@@ -105,6 +105,8 @@ declare global {
     displayRefreshRate?: number | null;
     streamResolutionDiverged?: boolean;
     videoChunksReceived: number;
+    /** Whether the sink still shows a frame from before a hidden tab's pause (lib/resumed-frame.ts). */
+    videoStale?: boolean;
     videoStripeRows?: Record<string, number>;
     videoDivertOn?: boolean;
     currentAudioBufferDuration: number;
@@ -145,6 +147,8 @@ declare global {
     video?: boolean;
     microphone?: boolean;
     gamepad?: boolean;
+    /** A `pagePing`'s own name, posted back on its `pagePong` (`lib/page-ping.ts`). */
+    id?: unknown;
   }
 
   interface Navigator {

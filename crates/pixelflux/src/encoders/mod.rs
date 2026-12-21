@@ -17,6 +17,11 @@ pub(crate) mod blit_semaphore;
 pub(crate) mod client_pins;
 /// Codec identities, wire framing, quantizer domains, level ladders, bitstream reads.
 pub mod codec;
+/// The color conversions of a frame into the planes the software sessions encode, banded over
+/// threads and vectorized for the CPU they run on.
+pub(crate) mod convert;
+/// Compositor-independent description of a Linux DRM PRIME DMA-BUF frame.
+pub mod dmabuf;
 /// The identity of a dmabuf behind an fd, for the sessions that keep an import of each buffer.
 pub(crate) mod dmabuf_identity;
 /// A frame rate as the fraction encoder parameters and bitstream timing take.
@@ -62,6 +67,10 @@ pub mod vaapi;
 pub mod vpx;
 
 pub use codec::*;
+pub use dmabuf::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DmabufDesc, DmabufPlane,
+};
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -925,6 +934,29 @@ mod tests {
         assert_eq!(report.info().encoder_reason, settled);
     }
 
+    /// A session whose encode node index is past every render node finds no engine there and
+    /// comes up in software.
+    #[test]
+    fn an_encode_node_past_every_render_node_comes_up_in_software() {
+        let mut settings = CaptureSettings {
+            width: 256,
+            height: 128,
+            codec: Codec::Vp8,
+            encode_node_index: i32::MAX,
+            ..Default::default()
+        };
+        let encoder = select_frame_encoder(
+            &mut settings,
+            FrameSource::Host { rgba: false },
+            None,
+            "test",
+        );
+        assert!(
+            encoder.is_some_and(|enc| !enc.is_hardware()),
+            "VP8 comes up in software"
+        );
+    }
+
     /// The software encoders that take a 4:4:4 session: x264 and x265, and libvpx for VP9 alone;
     /// AV1 and VP8 encode 4:2:0 whatever is asked.
     #[test]
@@ -1182,6 +1214,15 @@ impl FrameEncoder {
         match self {
             FrameEncoder::Vaapi(enc) => enc.imports_modifiers(),
             _ => true,
+        }
+    }
+
+    /// The dmabuf layouts the session reads as laid out ([`vaapi::DmabufReader`]): every one
+    /// but on a VA-API driver that misreads some.
+    pub fn dmabuf_reader(&self) -> vaapi::DmabufReader {
+        match self {
+            FrameEncoder::Vaapi(enc) => enc.dmabuf_reader(),
+            _ => vaapi::DmabufReader::Any,
         }
     }
 
@@ -1616,7 +1657,7 @@ impl FrameEncoder {
     }
 
     /// Whether a change of the session's constant quality re-opens it, so the frame it applies
-    /// to is a key frame: x265 and kvazaar take no new quality while they run, and SVT-AV1 none
+    /// to is a key frame: x265 takes no finer quality while it runs, kvazaar none, and SVT-AV1 none
     /// until a capped session's peak binds (`SvtAv1Encoder::reopens_on_quality`). The cleanup of a
     /// constant-quality session counts such a refresh as its key frame.
     pub fn reopens_on_quality(&self) -> bool {
@@ -1759,9 +1800,28 @@ impl FrameEncoder {
         qp: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let desc = DmabufDesc::from(dmabuf);
+        self.encode_dmabuf_desc(&desc, frame_number, qp, force_idr)
+    }
+
+    /// Whether this encoder can scale an imported DMA-BUF whose dimensions differ from the
+    /// encoder's negotiated output dimensions in hardware (currently VA-API VPP).
+    pub fn supports_dmabuf_scaling(&self) -> bool {
+        matches!(self, FrameEncoder::Vaapi(_))
+    }
+
+    /// Encode one Linux DRM PRIME DMA-BUF described by [`DmabufDesc`] in place (a zero-copy
+    /// session), without requiring a Wayland compositor buffer type.
+    pub fn encode_dmabuf_desc(
+        &mut self,
+        dmabuf: &DmabufDesc,
+        frame_number: u64,
+        qp: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         match self {
-            FrameEncoder::Nvenc(enc) => enc.encode(dmabuf, frame_number, qp, force_idr),
-            FrameEncoder::Vaapi(enc) => enc.encode_dmabuf(dmabuf, frame_number, qp, force_idr),
+            FrameEncoder::Nvenc(enc) => enc.encode_desc(dmabuf, frame_number, qp, force_idr),
+            FrameEncoder::Vaapi(enc) => enc.encode_dmabuf_desc(dmabuf, frame_number, qp, force_idr),
             _ => Err(format!(
                 "the {} session takes host frames",
                 self.backend_name()
@@ -1778,8 +1838,23 @@ impl FrameEncoder {
         qp: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let desc = DmabufDesc::from(dmabuf);
+        self.encode_dmabuf_desc_after_blit(&desc, frame_number, qp, force_idr)
+    }
+
+    /// [`Self::encode_dmabuf_desc`], waiting on the GPU blit semaphore returned by
+    /// [`Self::blit_semaphore_fd`] before reading the buffer.
+    pub fn encode_dmabuf_desc_after_blit(
+        &mut self,
+        dmabuf: &DmabufDesc,
+        frame_number: u64,
+        qp: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         match self {
-            FrameEncoder::Nvenc(enc) => enc.encode_after_blit(dmabuf, frame_number, qp, force_idr),
+            FrameEncoder::Nvenc(enc) => {
+                enc.encode_desc_after_blit(dmabuf, frame_number, qp, force_idr)
+            }
             _ => Err(format!(
                 "the {} session waits on no blit semaphore",
                 self.backend_name()
@@ -2001,9 +2076,11 @@ fn select_for_codec(
                 match tegra::TegraEncoder::new(codec, settings, rgba) {
                     Ok(enc) => {
                         println!(
-                            "[{tag}] Encoder: TEGRA {} {} on the vendor V4L2 encoder.",
+                            "[{tag}] Encoder: TEGRA {} {} at {}x{} on the vendor V4L2 encoder.",
                             codec.display(),
-                            chroma_name(enc.is_fullcolor())
+                            chroma_name(enc.is_fullcolor()),
+                            settings.width,
+                            settings.height
                         );
                         return Some(FrameEncoder::Tegra(enc));
                     }
@@ -2081,10 +2158,12 @@ fn select_for_codec(
             match NvencEncoder::new(settings, egl_display) {
                 Ok(enc) => {
                     println!(
-                        "[{tag}] Encoder: NVENC {} {} {}-bit on {} (render node {node}, {} driver), {}.",
+                        "[{tag}] Encoder: NVENC {} {} {}-bit at {}x{} on {} (render node {node}, {} driver), {}.",
                         codec.display(),
                         chroma_name(enc.is_fullcolor()),
                         enc.bit_depth(),
+                        settings.width,
+                        settings.height,
                         enc.device_name(),
                         driver_name(&driver),
                         enc.split_summary()
@@ -2112,10 +2191,12 @@ fn select_for_codec(
             match vaapi::VaapiEncoder::new(settings, codec, input) {
                 Ok(enc) => {
                     println!(
-                        "[{tag}] Encoder: VAAPI {} {} {}-bit on {} surfaces (render node {node}, {} driver).",
+                        "[{tag}] Encoder: VAAPI {} {} {}-bit at {}x{} on {} surfaces (render node {node}, {} driver).",
                         codec.display(),
                         chroma_name(enc.is_fullcolor()),
                         enc.bit_depth(),
+                        settings.width,
+                        settings.height,
                         enc.surface_format_name(),
                         driver_name(&driver)
                     );
@@ -2141,9 +2222,11 @@ fn select_for_codec(
             match v4l2m2m::V4l2M2mEncoder::new(codec, settings, rgba) {
                 Ok(enc) => {
                     println!(
-                        "[{tag}] Encoder: V4L2M2M {} {} on a stateful M2M node.",
+                        "[{tag}] Encoder: V4L2M2M {} {} at {}x{} on a stateful M2M node.",
                         codec.display(),
-                        chroma_name(enc.is_fullcolor())
+                        chroma_name(enc.is_fullcolor()),
+                        settings.width,
+                        settings.height
                     );
                     return Some(FrameEncoder::V4l2m2m(enc));
                 }
@@ -2171,11 +2254,13 @@ fn software_fallback(
     let codec = settings.codec;
     if codec == Codec::H264 {
         println!(
-            "[{tag}] Encoder: software {} ({}) {} {}-bit, {}.",
+            "[{tag}] Encoder: software {} ({}) {} {}-bit at {}x{}, {}.",
             codec.display(),
             software_library(Codec::H264),
             chroma_name(session_fullcolor(None, settings)),
             session_bit_depth(None, settings),
+            settings.width,
+            settings.height,
             threads_desc(session::h264_fullframe_threads(settings))
         );
         return None;
@@ -2191,11 +2276,13 @@ fn software_fallback(
     match session {
         Ok(enc) => {
             println!(
-                "[{tag}] Encoder: software {} ({}) {} {}-bit, {}.",
+                "[{tag}] Encoder: software {} ({}) {} {}-bit at {}x{}, {}.",
                 codec.display(),
                 enc.backend_name(),
                 chroma_name(enc.is_fullcolor()),
                 enc.bit_depth(),
+                settings.width,
+                settings.height,
                 threads_desc(session::encode_threads(settings))
             );
             Some(enc)
@@ -2411,12 +2498,14 @@ mod software_tests {
             .unwrap_or_else(|e| panic!("decode: {e:?}"))
     }
 
-    /// Whether the session takes a new bitrate without a key frame: libvpx, and SVT-AV1 where the
-    /// release takes one with a picture. A new quantizer reaches libvpx alone live.
+    /// Whether the session takes a new bitrate without a key frame: libvpx, SVT-AV1 where the
+    /// release takes one with a picture, and x265 where it retunes a running encoder. A finer
+    /// quantizer reaches libvpx alone live.
     fn takes_a_live_rate(enc: &FrameEncoder) -> bool {
         match enc.backend_name() {
             "libvpx" => true,
             "svt-av1" => codec_sys::svtav1::HAS_EVENTS,
+            "x265" => hevc::RETUNES,
             _ => false,
         }
     }

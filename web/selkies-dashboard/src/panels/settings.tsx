@@ -23,6 +23,7 @@ import { ActionButton, Field, NativeSelect, RangeSlider, SwitchRow, Clip } from 
 import { useDashboard } from "@/state/dashboard";
 import { RESOLUTION_PRESETS, STREAMING_MODES, WEBCAM_ENCODER_OPTIONS, canPlayEncoder, displayLabel, framerateLabel } from "@/state/settings";
 import { useSettings } from "@/state/settings-context";
+import { setHideOnBlur, useHideOnBlur } from "@/state/hide-on-blur";
 import { t, tl } from "@/i18n";
 
 /** Enlarges a native range on coarse pointers, where a finger is the thumb. */
@@ -115,6 +116,10 @@ export function PerformanceSettings() {
         <SwitchRow id="usePaintOverQualityToggle" label={t('sections.video.usePaintOverQualityLabel')}
           checked={s.usePaintOverQuality} onToggle={s.togglePaintOver} disabled={s.paintOverLocked} />
       )}
+      {s.show.losslessStill && (
+        <SwitchRow id="videoLosslessStillToggle" label={t('sections.video.losslessStillLabel')}
+          checked={s.videoLosslessStill} onToggle={s.toggleLosslessStill} disabled={s.losslessStillLocked} />
+      )}
       {s.show.paintoverCrf && (
         <Field htmlFor="videoPaintoverCRFSlider" label={tl('sections.video.paintoverCrfLabel', { crf: s.videoPaintoverCRF })}>
           <RangeSlider id="videoPaintoverCRFSlider" className={TOUCH_RANGE} min={0} max={s.videoPaintoverCRFChoices.length - 1} step={1}
@@ -184,6 +189,9 @@ export function AudioDeviceSettings() {
         <Field htmlFor="audioOutputSelect" label={tl('sections.audio.outputLabel')}>
           <NativeSelect id="audioOutputSelect" value={s.selectedOutputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
             onValueChange={(id) => s.selectAudioDevice("output", id)} options={deviceOptions(s.audioOutputDevices, s.selectedOutputDeviceId)} />
+          {s.audioOutputsUnnamed && (
+            <ActionButton id="audioOutputsAsk" className="w-full" onClick={s.askForAudioOutputs}><Clip>{t('sections.audio.showOutputs')}</Clip></ActionButton>
+          )}
         </Field>
       ) : (!s.isLoadingAudioDevices && !s.audioDeviceError && (
         <p className="text-xs text-muted-foreground">{t('sections.audio.outputNotSupported')}</p>
@@ -195,6 +203,7 @@ export function AudioDeviceSettings() {
 /** The display's own switches: anti-aliasing, cursors, pointer motion, HiDPI, alignment, and the UI scaling. */
 export function DisplaySettings() {
   const s = useSettings();
+  const hideOnBlur = useHideOnBlur();
   const { addScreen, renderable, isSecondaryDisplay } = useDashboard();
   return (
     <>
@@ -204,6 +213,8 @@ export function DisplaySettings() {
         </ActionButton>
       )}
       <SwitchRow id="antiAliasingToggle" label={t('sections.screen.antiAliasingLabel')} checked={s.antiAliasing} onToggle={s.toggleAntiAliasing} />
+      <SwitchRow id="hideOnBlurToggle" label={t('sections.screen.hideOnBlurLabel')} title={t('sections.screen.hideOnBlurTitle')}
+        checked={hideOnBlur} onToggle={() => setHideOnBlur(!hideOnBlur)} />
       {s.show.useBrowserCursors && (
         <SwitchRow id="useBrowserCursorsToggle" label={t('sections.screen.useNativeCursorStylesLabel')} checked={s.useBrowserCursors} onToggle={s.toggleBrowserCursors} />
       )}
@@ -226,6 +237,11 @@ export function DisplaySettings() {
         <SwitchRow id="keyboardKeysOnlyToggle" label={t('sections.screen.keyboardKeysOnlyLabel')}
           title={t(s.keyboardKeysOnly ? 'sections.screen.keyboardKeysOnlyDisableTitle' : 'sections.screen.keyboardKeysOnlyEnableTitle')}
           checked={s.keyboardKeysOnly} onToggle={s.toggleKeyboardKeysOnly} />
+      )}
+      {s.show.imePreedit && (
+        <SwitchRow id="preeditOnPageToggle" label={t('sections.screen.preeditOnPageLabel')}
+          title={t(s.preeditOnPage ? 'sections.screen.preeditOnPageDisableTitle' : 'sections.screen.preeditOnPageEnableTitle')}
+          checked={s.preeditOnPage} onToggle={s.togglePreeditOnPage} />
       )}
       {s.show.macOptionAsAlt && (
         <SwitchRow id="macOptionAsAltToggle" label={t('sections.screen.macOptionAsAltLabel')}

@@ -26,6 +26,7 @@
  */
 
 import type { ClipboardDecodeStream, ClipboardWorkerBridge, DecodedClipboard } from './clipboard-worker-bridge.ts';
+import { hashBytes } from './clipboard-codec.ts';
 import { errorName, fields, messageOf, stringOr } from './narrow.ts';
 
 export type LocalClipboardContent = { kind: 'text'; text: string } | { kind: 'image'; blob: Blob; mime: string } | { kind: 'flavours'; html: string; text: string };
@@ -454,24 +455,27 @@ export interface LocalClipboardSender {
   sendExplicit: (data: string|ArrayBuffer|Blob, mime?: string, onSkip?: ClipboardSkip) => Promise<void>;
   /** The connect-time send: once a page, */
   maybeInitial: () => Promise<void>;
-  /** The send the */
+  /** Settles with every send under way; `null` where there is none. */
   getSendInFlight: () => (Promise<void>|null);
 }
 
 /**
  * Focus and gesture driven local-to-server clipboard sync.
  *
- * `readAndSend` is serialized so the paste-ordering hold can hold Ctrl/Cmd+V
- * until the send settles. `maybeInitial` covers a focused Chromium tab, which
- * gets no `focus` event after connect and would otherwise leave the server on
- * its stale clipboard until the first alt-tab; it runs only when clipboard
- * read is already granted, since it must never raise a prompt at load.
+ * The paste-ordering hold holds Ctrl/Cmd+V until every send under way has
+ * settled, not only the last one started: the chord's own read finds nothing
+ * new and ends at once while the focus read's send is still on its way.
+ *
+ * `maybeInitial` covers a focused Chromium tab, which gets no `focus` event
+ * after connect and would otherwise leave the server on its stale clipboard
+ * until the first alt-tab; it runs only when clipboard read is already
+ * granted, since it must never raise a prompt at load.
  *
  * `sendExplicit` carries the dashboard's own pushes -- the clipboard box and
  * the image upload -- and outranks a read while it runs and briefly after:
  * choosing a file blurs the page and refocuses it, and the read that refocus
- * fires would put the local clipboard straight back over the upload. It reads
- * a Blob itself, so the push is on record from the call rather than from
+ * fires would put the local clipboard straight back over the upload; it ends
+ * a send still under way, as a copy does. It reads a Blob itself, so the push is on record from the call rather than from
  * whenever its bytes arrive; a copy made later reaches the session on the next
  * focus or paste.
  * @param hooks
@@ -503,6 +507,9 @@ export function createLocalClipboardSender({
     // A read whose push found no connection, or lost it mid-send, is made again
     // when the next connection's settings arrive (`maybeInitial`).
     let readAgainOnConnect = false;
+    // How many reads began, and the newest of them that found a copy.
+    let reads = 0;
+    let newestFound = 0;
     let explicitRunning = 0;
     let explicitSettledAt = -Infinity;
 
@@ -512,17 +519,13 @@ export function createLocalClipboardSender({
             || Date.now() - explicitSettledAt < EXPLICIT_PRECEDENCE_MS;
     }
 
-    /** Runs `work` as the send the paste-ordering hold waits on. */
+    /** Runs `work` as a send the paste-ordering hold waits on, beside those already under way. */
     async function asSendInFlight(work: Promise<void>): Promise<void> {
-        let settle!: () => void;
-        const tracker = new Promise((resolve: (value: void) => void): void => { settle = resolve; });
-        sendInFlight = tracker;
-        try {
-            await work;
-        } finally {
-            settle();
+        const tracker: Promise<void> = Promise.allSettled([sendInFlight, work]).then((): void => {
             if (sendInFlight === tracker) sendInFlight = null;
-        }
+        });
+        sendInFlight = tracker;
+        await work;
     }
 
     /**
@@ -535,6 +538,9 @@ export function createLocalClipboardSender({
      * newer one; only a change is the user's latest copy. A read while a push
      * the user asked for has precedence still records what it found, so the
      * clipboard the user had before the upload never counts as a change.
+     *
+     * A read that ends after one begun later found its copy is out of date,
+     * as a large image's is that is still being read when text is copied.
      *
      * A server push still settling through the deferred writer must land
      * before this read: reading around it returns the pre-push content, which
@@ -560,6 +566,7 @@ export function createLocalClipboardSender({
 
         const work = (async (): Promise<void> => {
             try {
+                const turn = ++reads;
                 const res = await readLocalClipboard(binaryEnabled());
                 if (!res) return;
                 let payload: string | ArrayBuffer | undefined = (res as typeof res & { text?: string }).text;
@@ -572,8 +579,11 @@ export function createLocalClipboardSender({
                     mime = CLIPBOARD_FLAVOURS_MIME;
                 }
                 const localSig = await clipboardSync.localSig(payload!, mime);
+                if (turn < newestFound) return;
+                newestFound = turn;
                 const changed = clipboardSync.noteLocal(localSig);
                 if (!changed || explicitHasPrecedence()) return;
+                clipboardSync.startSend();
                 if (res.kind !== 'image' && clipboardSync.echoes(res.text)) return;
                 let skipped = null as string | null;
                 await sendClipboardData(payload!, mime, (reason: string, code: string): void => { skipped = code || reason; });
@@ -602,6 +612,8 @@ export function createLocalClipboardSender({
     async function sendExplicit(data: string | ArrayBuffer | Blob, mime?: string, onSkip?: ClipboardSkip): Promise<void> {
         explicitRunning++;
         clipboardSync.noteExplicit();
+        // A send of the user's still under way is out of date, also where this one sends nothing.
+        clipboardSync.startSend();
         await asSendInFlight((async (): Promise<void> => {
             try {
                 const payload = typeof data === 'string' || data instanceof ArrayBuffer ? data : await data.arrayBuffer();
@@ -621,7 +633,7 @@ export function createLocalClipboardSender({
         if (!navigator.permissions || !navigator.permissions.query) return;
         try {
             const st = await navigator.permissions.query({ name: 'clipboard-read' });
-            if (st.state === 'granted') readAndSend();
+            if (st.state === 'granted') void readAndSend();
         } catch (_) { /* permission name unsupported (non-Chromium engines) */ }
     }
 
@@ -678,7 +690,7 @@ export function createDeferredClipboardWriter(): DeferredClipboardWriter {
         const entry = { promise, settled: !w.settled };
         if (w.settled) w.settled.then((): void => { entry.settled = true; }, (): void => { entry.settled = true; });
         inFlight = entry;
-        promise.finally((): void => { if (inFlight === entry) inFlight = null; });
+        void promise.finally((): void => { if (inFlight === entry) inFlight = null; });
     }
 
     /**
@@ -821,7 +833,7 @@ export function createSecretClipboardGuard({ isChromium, writer, onCleared }: { 
     }
 
     if (isChromium && typeof window !== 'undefined') {
-        window.addEventListener('focus', (): void => { if (secret && secret.due) takeBack(); });
+        window.addEventListener('focus', (): void => { if (secret && secret.due) void takeBack(); });
     }
 
     return {
@@ -992,7 +1004,7 @@ export function createIncomingClipboard({
         const settled = Promise.all(types.map((t: string): Promise<Blob> => landing.parts[t].promise));
         settled.then((): void => { landing.settled = true; }, (): void => {});
         lastLanding = landing;
-        writer.write(async (): Promise<void> => {
+        void writer.write(async (): Promise<void> => {
             const item: Record<string, Promise<Blob>> = {};
             for (const type of types) item[type] = landing.parts[type].promise;
             try {
@@ -1045,7 +1057,8 @@ export function createIncomingClipboard({
 
     /**
      * Caches a complete payload, shows its preview, and lands it locally
-     * through the write already issued for it or a new one.
+     * through the write already issued for it or a new one. New content
+     * copied in the session ends a send of this page's still under way.
      */
     function land(t: IncomingTransfer, decoded: DecodedClipboard): void {
         if (t.gen !== generation && t.landing && t.landing.withdrawn) return;
@@ -1084,6 +1097,7 @@ export function createIncomingClipboard({
                 content = { blob, mime: t.mime };
             }
         }
+        if (fresh && !t.cacheOnly) clipboardSync.startSend();
         if (!fresh || !wanted(t.kind, t.cacheOnly)) {
             withdraw(t.landing, 'unchanged');
             return;
@@ -1095,7 +1109,7 @@ export function createIncomingClipboard({
         } else if (t.kind === 'image') {
             onImageWriteFailed(new Error('the local clipboard takes no images here'));
         } else if (typeof navigator !== 'undefined' && navigator.clipboard) {
-            writeText((t.kind === 'text' ? content.text : (content.text || content.html))!, t.secret);
+            void writeText((t.kind === 'text' ? content.text : (content.text || content.html))!, t.secret);
         }
     }
 
@@ -1224,6 +1238,8 @@ export interface ClipboardSync {
   sig: (data: ClipboardPayload, mime?: string) => string;
   /** Change-only gate. */
   shouldSend: (data: ClipboardPayload, mime?: string) => boolean;
+  /** Makes a send the newest; the result tells whether it still is. */
+  startSend: () => () => boolean;
   /** Records content as synced, on transfer success. */
   markSynced: (data: ClipboardPayload, mime?: string) => void;
   /** Signature of content read from the local clipboard. */
@@ -1301,15 +1317,11 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
     // the same value come back in the engine's own form (its markup rewrapped, an image beside it), no copy.
     let lastSyncedText: string | null = null;
     let pending: ClipboardRequest[] = [];
+    let newestSend = 0;
     function noteSynced(s: string | null, text: string | null = null): void {
         lastSyncedSig = s;
         lastReencodeSig = null;
         lastSyncedText = typeof text === 'string' && text ? sameLines(text) : null;
-    }
-
-    function hashBytes(h: number, u8: Uint8Array): number {
-        for (let i = 0; i < u8.length; i++) h = ((h << 5) + h + u8[i]) | 0;
-        return h;
     }
 
     /**
@@ -1324,7 +1336,7 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
         if (typeof data === 'string') {
             const text = sameLines(data);
             let h = 5381;
-            for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+            for (let i = 0; i < text.length; i++) h = Math.imul(h, 33) + text.charCodeAt(i);
             return { full: `t:${text.length}:${h}`, legacy: null };
         }
         if ('__clipDigest' in data) {
@@ -1359,6 +1371,19 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
         const { full, legacy } = sigOf(data, mime);
         if (full === lastSyncedSig || full === lastReencodeSig) return false;
         return !(legacy !== null && (legacy === lastSyncedSig || legacy === lastReencodeSig));
+    }
+
+    /**
+     * Makes this send the newest and returns whether it still is. An older
+     * one stops: a small copy overtakes a transfer in chunks, which would
+     * otherwise end on top of it. A new local copy ends it as well where
+     * nothing is sent for it, the session holding the same content already,
+     * and so does new content copied in the session, over which the session
+     * lands nothing of the older send.
+     */
+    function startSend(): () => boolean {
+        const mine = ++newestSend;
+        return (): boolean => mine === newestSend;
     }
 
     /** Records content as synced; called on transfer success. */
@@ -1572,6 +1597,7 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
     return {
         sig,
         shouldSend,
+        startSend,
         markSynced,
         localSig,
         noteLocal,
@@ -1603,7 +1629,9 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
  *   held for the send its own paste event starts. In Chromium the chord
  *   starts a read of its own and is held for it, since the clipboard can
  *   change without the window losing focus: a copy in another tab or
- *   from a tool outside the page leaves the focus read's value stale.
+ *   from a tool outside the page leaves the focus read's value stale. Where
+ *   the page's clipboard-read permission is denied, that read is refused on
+ *   every chord, so Chromium falls back to the paste event as elsewhere.
  * - Non-Chromium Ctrl/Cmd+C: Safari and Firefox reject `navigator.clipboard`
  *   from focus and message handlers, which have no transient activation, so
  *   the server clipboard is written inside the copy gesture through a
@@ -1632,13 +1660,15 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
  * @param hooks.canWrite Server-to-local direction enabled.
  * @param hooks.binaryEnabled Whether images are sent.
  * @param hooks.getSendInFlight The local sender's
- *     pending send.
+ *     pending sends.
  * @param hooks.getDeferredWriteLanding The
  *     deferred writer's write whose data are complete, still landing.
  * @param hooks.hasPendingServerWrite Whether a session
  *     value has yet to land in the local clipboard.
  * @param hooks.readLocalClipboard Chromium's read
  *     and send of the local clipboard, which a paste chord starts.
+ * @param hooks.pasteHoldMaxMs How long a held V
+ *     waits at most; a test shortens it.
  * @returns Listener registration.
  */
 export function createClipboardGestures({
@@ -1653,7 +1683,8 @@ export function createClipboardGestures({
     getDeferredWriteLanding,
     hasPendingServerWrite,
     readLocalClipboard,
-}: { isChromium: boolean; clipboardSync: ClipboardSync; sendClipboardData: ClipboardSend; canSync: () => boolean; canRead: () => boolean; canWrite: () => boolean; binaryEnabled: () => boolean; getSendInFlight: () => Promise<void> | null; getDeferredWriteLanding?: () => Promise<boolean> | null; hasPendingServerWrite?: () => boolean; readLocalClipboard?: () => Promise<void> }): { wire: () => void; unwire: () => void } {
+    pasteHoldMaxMs = 10000,
+}: { isChromium: boolean; clipboardSync: ClipboardSync; sendClipboardData: ClipboardSend; canSync: () => boolean; canRead: () => boolean; canWrite: () => boolean; binaryEnabled: () => boolean; getSendInFlight: () => Promise<void> | null; getDeferredWriteLanding?: () => Promise<boolean> | null; hasPendingServerWrite?: () => boolean; readLocalClipboard?: () => Promise<void>; pasteHoldMaxMs?: number }): { wire: () => void; unwire: () => void } {
     function inPageFormField(): boolean {
         const ae = document.activeElement;
         return !!(ae && ae.id !== 'overlayInput' &&
@@ -1663,18 +1694,46 @@ export function createClipboardGestures({
 
     const heldPasteEvents: KeyboardEvent[] = [];
     let heldPasteReplayPending = false;
-    /** The send the last paste event started, which its chord's V waits on. */
+    /** The sends paste events started, which their chord's V waits on. */
     let pasteSendInFlight: Promise<void> | null = null;
     /** When the last paste event arrived. */
     let pasteSeenAt = -Infinity;
     /** The read and send the last Chromium paste chord started. */
     let chordReadInFlight: Promise<void> | null = null;
+    /** Whether Chromium has denied this page clipboard-read, which every chord read would then fail on. */
+    let readDenied = false;
+    /** Whether the permission is already followed, so wiring again adds no second listener. */
+    let readPermissionWatched = false;
+    /**
+     * Whether a paste chord reads the local clipboard itself rather than
+     * waiting for its paste event. Chromium's read needs clipboard-read: on
+     * `prompt` it asks, which the hold's bound outlasts, but on `denied` it
+     * rejects at once and the chord, its default action canceled, would paste
+     * nothing; the paste event carries the clipboard with no permission at all.
+     * @returns
+     */
+    function chordReads(): boolean {
+        return isChromium && !readDenied;
+    }
+    /**
+     * Follows the clipboard-read permission, so a change in the page's site
+     * settings takes effect on the next chord without a reload.
+     */
+    function watchReadPermission(): void {
+        if (readPermissionWatched || !isChromium || typeof navigator === 'undefined'
+            || !navigator.permissions || !navigator.permissions.query) return;
+        readPermissionWatched = true;
+        navigator.permissions.query({ name: 'clipboard-read' }).then((status: PermissionStatus): void => {
+            readDenied = status.state === 'denied';
+            status.addEventListener('change', (): void => { readDenied = status.state === 'denied'; });
+        }, (): void => { /* permission name unsupported */ });
+    }
     // How long a held chord waits for the paste event its keydown triggers,
     // which engines dispatch right after the keydown, in the same task.
     const PASTE_EVENT_WAIT_MS = 100;
     // Outlasts Chromium's first-use clipboard-read prompt, which keeps the read
     // pending well past 2s, yet bounds how long an abandoned prompt can hold V.
-    const PASTE_HOLD_MAX_MS = 10000;
+    const PASTE_HOLD_MAX_MS = pasteHoldMaxMs;
     function replayHeldPasteEvents(): void {
         heldPasteReplayPending = false;
         for (const ev of heldPasteEvents.splice(0)) {
@@ -1748,17 +1807,18 @@ export function createClipboardGestures({
         const writeInFlight = getDeferredWriteLanding ? getDeferredWriteLanding() : null;
         const readsClipboard = chord && ev.type === 'keydown' && !ev.isComposing
             && canSync() && canRead() && !inPageFormField();
-        const awaitsPasteEvent = !isChromium && readsClipboard;
-        if (isChromium && readsClipboard && !ev.repeat && readLocalClipboard) {
+        const reads = chordReads();
+        const awaitsPasteEvent = !reads && readsClipboard;
+        if (reads && readsClipboard && !ev.repeat && readLocalClipboard) {
             const read = readLocalClipboard().catch((): void => {});
             chordReadInFlight = read;
-            read.then((): void => { if (chordReadInFlight === read) chordReadInFlight = null; });
+            void read.then((): void => { if (chordReadInFlight === read) chordReadInFlight = null; });
         }
         const hold = modHold || (pasteV &&
             ((chord && (getSendInFlight() || writeInFlight || awaitsPasteEvent || chordReadInFlight))
                 || heldPasteReplayPending));
         if (!hold) return;
-        if (isChromium) ev.preventDefault();
+        if (reads) ev.preventDefault();
         ev.stopImmediatePropagation();
         heldPasteEvents.push(ev);
         if (!heldPasteReplayPending) {
@@ -1780,7 +1840,7 @@ export function createClipboardGestures({
                 if (inflight.length === 0) { replayHeldPasteEvents(); return; }
                 const remaining = PASTE_HOLD_MAX_MS - (performance.now() - holdStart);
                 if (remaining <= 0) { dropHeldPasteKeydowns(); return; }
-                Promise.race([
+                void Promise.race([
                     Promise.all(inflight).then((): string => 'settled', (): string => 'failed'),
                     new Promise((r: (value: unknown) => void): void => { setTimeout((): void => r('timeout'), remaining); }),
                 ]).then((outcome: unknown): void => {
@@ -1821,12 +1881,12 @@ export function createClipboardGestures({
                 writePromise = navigator.clipboard.write([new ClipboardItem(items)]);
             } catch (err) {
                 console.warn(`navigator.clipboard.write unavailable on Ctrl+C, using execCommand: ${String(err && errorName(err))}`);
-                clipboardSync.copyViaExecCommand(textPromise);
+                void clipboardSync.copyViaExecCommand(textPromise);
             }
             if (writePromise && writePromise.catch) {
                 writePromise.catch((err: Error | null): void => {
                     console.warn(`navigator.clipboard.write rejected on Ctrl+C, using execCommand: ${err && err.name} - ${err && err.message}`);
-                    clipboardSync.copyViaExecCommand(textPromise);
+                    void clipboardSync.copyViaExecCommand(textPromise);
                 });
             }
         }
@@ -1842,6 +1902,7 @@ export function createClipboardGestures({
      */
     function onPaste(event: ClipboardEvent): void {
         pasteSeenAt = performance.now();
+        if (chordReads()) return;
         if (!canSync() || !canRead()) return;
         if (inPageFormField()) return;
         // The input stack never saw the held V, so it would take the text this
@@ -1865,33 +1926,33 @@ export function createClipboardGestures({
             if (!text) return;
             content = Promise.resolve([text, 'text/plain']);
         }
+        const earlier = pasteSendInFlight;
         const sending = content.then(async ([data, mime]: [string | ArrayBuffer, string]): Promise<void> => {
             if (!clipboardSync.noteLocal(await clipboardSync.localSig(data, mime))) return;
+            clipboardSync.startSend();
             if (typeof data === 'string' && clipboardSync.echoes(data)) return;
             await sendClipboardData(data, mime);
-        }).catch((err: Error | null): void => console.warn(`Paste could not reach the session: ${err && err.name}`));
+        }).catch((err: Error | null): void => console.warn(`Paste could not reach the session: ${err && err.name}`))
+            .then(async (): Promise<void> => { await earlier; });
         pasteSendInFlight = sending;
-        sending.finally((): void => { if (pasteSendInFlight === sending) pasteSendInFlight = null; });
+        void sending.finally((): void => { if (pasteSendInFlight === sending) pasteSendInFlight = null; });
     }
 
     /** Registers the listeners; called before input attaches so the hold runs first. */
     function wire(): void {
         window.addEventListener('keydown', holdPasteWhileClipboardInFlight, true);
         window.addEventListener('keyup', holdPasteWhileClipboardInFlight, true);
-        if (!isChromium) {
-            window.addEventListener('keydown', onCopyKeydown, true);
-            window.addEventListener('paste', onPaste, true);
-        }
+        window.addEventListener('paste', onPaste, true);
+        if (!isChromium) window.addEventListener('keydown', onCopyKeydown, true);
+        watchReadPermission();
     }
 
     /** Removes the listeners `wire` registered. */
     function unwire(): void {
         window.removeEventListener('keydown', holdPasteWhileClipboardInFlight, true);
         window.removeEventListener('keyup', holdPasteWhileClipboardInFlight, true);
-        if (!isChromium) {
-            window.removeEventListener('keydown', onCopyKeydown, true);
-            window.removeEventListener('paste', onPaste, true);
-        }
+        window.removeEventListener('paste', onPaste, true);
+        if (!isChromium) window.removeEventListener('keydown', onCopyKeydown, true);
     }
 
     return { wire, unwire };

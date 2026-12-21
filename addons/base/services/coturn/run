@@ -7,7 +7,8 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
 until [ -d "${XDG_RUNTIME_DIR}" ]; do sleep 0.5; done
 # shellcheck disable=SC1091  # written by container-entrypoint.sh at startup
 [ -f "${XDG_RUNTIME_DIR}/container-env" ] && . "${XDG_RUNTIME_DIR}/container-env"
-# shellcheck disable=SC2086  # TURN_EXTRA_ARGS carries whole flags, split on purpose
+relay_ips="$(relay_ip_args "${TURN_EXTERNAL_IP:-127.0.0.1}")"
+# shellcheck disable=SC2086  # relay_ips and TURN_EXTRA_ARGS carry whole flags, split on purpose
 exec turnserver \
     --verbose \
     --listening-ip="0.0.0.0" \
@@ -24,5 +25,5 @@ exec turnserver \
     --userdb="${XDG_RUNTIME_DIR}/turnserver-turndb" \
     --pidfile="${XDG_RUNTIME_DIR}/turnserver.pid" \
     --log-file="stdout" \
-    --allow-loopback-peers \
+    ${relay_ips} \
     ${TURN_EXTRA_ARGS}

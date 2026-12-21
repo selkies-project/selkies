@@ -109,6 +109,34 @@ fn remove_quietly(dir_fd: &OwnedFd, leaf: &str) {
     let _ = unlinkat(dir_fd.as_fd(), leaf, UnlinkatFlags::NoRemoveDir);
 }
 
+/// What a request that is dropped before it settles (its connection closed mid-body) leaves to
+/// clean: its staging file and, for a chunked slice, the entry it holds busy. Dropped, it removes
+/// the staging file, and a chunked entry only while that entry is still busy on this file; the
+/// paths that settle leave nothing for it (a staging file finalized under its new name, an entry
+/// released, discarded or done), so it does nothing after them.
+struct Unsettled<'a> {
+    state: &'a FilesState,
+    dir_fd: &'a OwnedFd,
+    leaf: &'a str,
+    chunked: Option<&'a Path>,
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if let Some(dest) = self.chunked {
+            let mut table = self.state.chunked.lock();
+            if !table
+                .get(dest)
+                .is_some_and(|s| s.busy && s.part == self.leaf)
+            {
+                return;
+            }
+            table.remove(dest);
+        }
+        remove_quietly(self.dir_fd, self.leaf);
+    }
+}
+
 /// Refuse the transfer, recording the attempt and why it was refused.
 fn failed(state: &FilesState, rel: &str, message: &str, status: StatusCode) -> Response {
     state.audit(
@@ -287,6 +315,12 @@ pub async fn upload_into(
 
     let Some(upload_id) = upload_id else {
         let staging = staging_leaf_name();
+        let _unsettled = Unsettled {
+            state,
+            dir_fd: &parent_fd,
+            leaf: &staging,
+            chunked: None,
+        };
         let written = match stream_upload_body(
             state, &auth, socket, small, declared, body, &staging, &parent_fd, false,
         )
@@ -384,6 +418,12 @@ pub async fn upload_into(
         }
     };
 
+    let _unsettled = Unsettled {
+        state,
+        dir_fd: &parent_fd,
+        leaf: &part_leaf,
+        chunked: Some(&dest),
+    };
     let written = match stream_upload_body(
         state,
         &auth,

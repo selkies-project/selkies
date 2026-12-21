@@ -14,21 +14,25 @@
 //! symbolic link leading out of it is not followed: the name a request gives is checked to resolve
 //! inside it, the entry it resolved to is pinned by descriptor ([`FileRoot::pin`]), and `ServeDir`
 //! reads that entry ([`PinnedEntry`]) rather than looking the name up again, so a link swapped in
-//! after the check is not followed either. Nothing in `index.html` is rewritten or injected: the
-//! client derives its route prefix from its own URL. The entry page and every other file of the
-//! client's code whose name does not change with its content (`WEB_CODE` outside `assets/`) are
-//! sent with `Cache-Control: no-cache`, so a browser revalidates them on every load and never runs
-//! an old core under a new page after an upgrade; what the build names by content hash under
-//! `assets/`, and the icons and manifest, keep heuristic caching. The entry page is also where a
-//! browser that arrived on the IPv6 loopback is moved to the IPv4 one
-//! ([`super::listen::ipv6_loopback_redirect`]).
+//! after the check is not followed either. The client derives its route prefix from its own URL,
+//! so nothing in `index.html` is rewritten but the name a deployment gives it ([`titled`]). The
+//! entry page and every other file of the client's code whose name does not change with its
+//! content (`WEB_CODE` outside `assets/`) are sent with `Cache-Control: no-cache`, so a browser
+//! revalidates them on every load and never runs an old core under a new page after an upgrade;
+//! what the build names by content hash under `assets/`, and the icons and manifest, keep heuristic
+//! caching. The image that covers an unfocused page ([`UNFOCUSED_IMAGE`]) is revalidated too, so a
+//! deployment's change of it shows. The entry page is also where a browser that arrived on the IPv6
+//! loopback is moved to the IPv4 one ([`super::listen::ipv6_loopback_redirect`]).
 //!
 //! What a deployment brands is served from its settings rather than from a copy of the client
 //! it would otherwise have to keep: the manifest is the client's own with the installed app's
-//! name taken from `ui_title` where the operator set it ([`manifest`]), and an image `ui_icon`
-//! names is served as every
-//! icon the client links ([`ICONS`]), the manifest's included, so a single-application image
-//! needs no web server or client of its own to carry its name and icon.
+//! name taken from `ui_app_name`, else `ui_title`, where the operator set one ([`manifest`]), the
+//! entry page's `<title>` is that name too, so the tab shows it from the first paint and keeps it
+//! where the manifest cannot be fetched ([`titled_index`]), and an image `ui_icon` names is served
+//! as every icon the client links ([`ICONS`]), the manifest's included, so a single-application
+//! image needs no web server or client of its own to carry its name and icon. An image
+//! `ui_unfocused_image` names is served the same way, in place of [`UNFOCUSED_IMAGE`], and its
+//! `none` as an image with nothing in it, so the client asks for one name whatever is set.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -179,19 +183,32 @@ pub async fn fallback(
         )
             .into_response();
     }
+    if (decoded.is_empty() || decoded == INDEX)
+        && let Some(page) = titled_index(&state.config, client).await
+    {
+        return page;
+    }
     if decoded.is_empty() {
         return index(client, &parts).await;
     }
     if decoded == MANIFEST {
         return manifest(&state.config, client).await;
     }
-    if !state.config.ui_icon.is_empty() && ICONS.contains(&decoded.as_str()) {
-        let icon = Path::new(&state.config.ui_icon);
-        let response = serve(ServeFile::new(icon), &parts, &decoded).await;
+    if decoded == UNFOCUSED_IMAGE && state.config.ui_unfocused_image == "none" {
+        let kind = HeaderValue::from_static("image/svg+xml");
+        let mut response = ([(header::CONTENT_TYPE, kind)], EMPTY_IMAGE).into_response();
+        no_cache(&mut response);
+        return response;
+    }
+    if let Some((setting, image)) = deployment_image(&state.config, &decoded) {
+        let mut response = serve(ServeFile::new(image), &parts, &decoded).await;
         if response.status() != StatusCode::NOT_FOUND {
+            if decoded == UNFOCUSED_IMAGE {
+                no_cache(&mut response);
+            }
             return response;
         }
-        log::debug!(target: "http", "ui_icon {} cannot be read; serving the client's own icon", icon.display());
+        log::debug!(target: "http", "{setting} {image} cannot be read; serving the client's own image");
     }
     if decoded == PELORUS {
         return (
@@ -226,7 +243,7 @@ pub async fn fallback(
             .await
         }
     };
-    if revalidates(&decoded) || decoded == PELORUS_PAGE {
+    if revalidates(&decoded) || decoded == PELORUS_PAGE || decoded == UNFOCUSED_IMAGE {
         no_cache(&mut response);
     }
     response
@@ -237,12 +254,33 @@ const MANIFEST: &str = "manifest.json";
 /// The client's icons by the names its page and manifest link them under, each served from
 /// `ui_icon` where that is set.
 pub const ICONS: [&str; 3] = ["icon.png", "icon-512.png", "favicon.ico"];
+/// The image the dashboard covers an unfocused page with, the Selkies logo, by the name it asks
+/// for it under, served from the file `ui_unfocused_image` names, whatever type that is.
+pub const UNFOCUSED_IMAGE: &str = "unfocused.svg";
+/// The image `ui_unfocused_image`'s `none` is served as.
+const EMPTY_IMAGE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
 
-/// The client's manifest with the installed app named after `ui_title` where the operator set
-/// it and, where `ui_icon` is set, that image as its one icon, sized as the file is: an
-/// installed app takes the deployment's name and icon rather than Selkies'. Left to its
-/// default, `ui_title` names nothing, and the manifest keeps the name its web root gave it. A
-/// client without a readable manifest gets the fields the client's own carries.
+/// The setting that replaces the client's image `name`, and the file it gives; none where
+/// `name` is no such image or the setting leaves the client's own.
+fn deployment_image<'a>(
+    config: &'a super::HttpConfig,
+    name: &str,
+) -> Option<(&'static str, &'a str)> {
+    let (setting, file) = if ICONS.contains(&name) {
+        ("ui_icon", &config.ui_icon)
+    } else if name == UNFOCUSED_IMAGE && config.ui_unfocused_image != "logo" {
+        ("ui_unfocused_image", &config.ui_unfocused_image)
+    } else {
+        return None;
+    };
+    (!file.is_empty()).then_some((setting, file.as_str()))
+}
+
+/// The client's manifest with the installed app named after the deployment
+/// ([`super::HttpConfig::app_name`]) and, where `ui_icon` is set, that image as its one icon,
+/// sized as the file is: an installed app takes the deployment's name and icon rather than
+/// Selkies'. Where the operator named nothing, the manifest keeps the name its web root gave it.
+/// A client without a readable manifest gets the fields the client's own carries.
 pub async fn manifest(config: &super::HttpConfig, client: &WebClient) -> Response {
     let raw = match client {
         WebClient::Embedded(table) => table.read(MANIFEST).map(|b| b.to_vec()),
@@ -259,7 +297,7 @@ pub async fn manifest(config: &super::HttpConfig, client: &WebClient) -> Respons
                 "theme_color": "#000000",
             })
         });
-    let title = config.ui_title.trim();
+    let title = config.app_name();
     if !title.is_empty() {
         doc["name"] = title.into();
         doc["short_name"] = title.into();
@@ -360,16 +398,74 @@ pub async fn loopback_redirect(
     next.run(request).await
 }
 
+/// The client's entry page.
+const INDEX: &str = "index.html";
+
 /// The entry page, `index.html`.
 async fn index(client: &WebClient, parts: &Parts) -> Response {
     let mut response = match client {
-        WebClient::Embedded(table) => embedded::serve(table, parts, "index.html").await,
-        WebClient::Directory(root) => {
-            serve(ServeFile::new(root.join("index.html")), parts, "index.html").await
-        }
+        WebClient::Embedded(table) => embedded::serve(table, parts, INDEX).await,
+        WebClient::Directory(root) => serve(ServeFile::new(root.join(INDEX)), parts, INDEX).await,
     };
     no_cache(&mut response);
     response
+}
+
+/// The entry page named after the deployment ([`super::HttpConfig::app_name`]), as [`titled`]
+/// names it; `None` where the operator named nothing, or the page is no UTF-8 text with a
+/// `<title>` or `<head>` to name it in, which leaves the page to be served as it is.
+///
+/// The page is built anew for every request, uncompressed and with no validator of the file's:
+/// those describe the file as it is stored, so a browser holding them would keep a page named
+/// by an earlier start of the server.
+async fn titled_index(config: &super::HttpConfig, client: &WebClient) -> Option<Response> {
+    let name = config.app_name();
+    if name.is_empty() {
+        return None;
+    }
+    let raw = match client {
+        WebClient::Embedded(table) => table.read(INDEX)?.to_vec(),
+        WebClient::Directory(root) => tokio::fs::read(root.join(INDEX)).await.ok()?,
+    };
+    let page = titled(std::str::from_utf8(&raw).ok()?, name)?;
+    let kind = HeaderValue::from_static("text/html; charset=utf-8");
+    let mut response = ([(header::CONTENT_TYPE, kind)], page).into_response();
+    no_cache(&mut response);
+    Some(response)
+}
+
+/// `page` with `name`, escaped, as the text of its first `<title>`, or in a `<title>` put at the
+/// start of its `<head>` where it has none; `None` where it has neither, or a `<title>` that is
+/// never closed.
+fn titled(page: &str, name: &str) -> Option<String> {
+    // ASCII case folding keeps every byte where it was, so an offset in it is one in `page`.
+    let folded = page.to_ascii_lowercase();
+    let name = crate::files::index::html_escape(name);
+    if let Some(text) = after_start_tag(&folded, "title") {
+        let end = text + folded[text..].find("</title")?;
+        return Some(format!("{}{name}{}", &page[..text], &page[end..]));
+    }
+    let head = after_start_tag(&folded, "head")?;
+    Some(format!(
+        "{}<title>{name}</title>{}",
+        &page[..head],
+        &page[head..]
+    ))
+}
+
+/// Where the content after the first `<tag>` start tag of the lowercase `html` begins, its
+/// attributes included; a longer tag that `tag` begins (`<header>` for `head`) is passed over.
+fn after_start_tag(html: &str, tag: &str) -> Option<usize> {
+    let open = format!("<{tag}");
+    let mut from = 0;
+    while let Some(at) = html[from..].find(&open) {
+        let after = from + at + open.len();
+        if html[after..].starts_with(|c: char| c == '>' || c == '/' || c.is_ascii_whitespace()) {
+            return html[after..].find('>').map(|end| after + end + 1);
+        }
+        from = after;
+    }
+    None
 }
 
 /// Run a tower-http file service on a copy of the request whose path is `rel`, keeping the
@@ -402,6 +498,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name, escaped, is the text of the page's first `<title>` whatever the tag's case and
+    /// attributes, or of a `<title>` put first in its `<head>`; a page with neither, or with a
+    /// `<title>` never closed, is left to be served as it is.
+    #[test]
+    fn the_entry_page_takes_the_name_in_its_title() {
+        let name = r#"</title><script>alert("$1 & 'x'")</script>"#;
+        let escaped =
+            "&lt;/title&gt;&lt;script&gt;alert(&quot;$1 &amp; &#x27;x&#x27;&quot;)&lt;/script&gt;";
+        assert_eq!(
+            titled(
+                "<html lang=\"ä\"><head><TITLE id=t>Selkies</TITLE><title>2</title></head>",
+                name
+            ),
+            Some(format!(
+                "<html lang=\"ä\"><head><TITLE id=t>{escaped}</TITLE><title>2</title></head>"
+            ))
+        );
+        assert_eq!(
+            titled("<html><header></header><head lang=ä><meta></head>", "Ü"),
+            Some("<html><header></header><head lang=ä><title>Ü</title><meta></head>".into())
+        );
+        assert_eq!(titled("<html><header>x</header></html>", "Desk"), None);
+        assert_eq!(
+            titled("<head><titles></titles><title>Selkies", "Desk"),
+            None
+        );
+    }
 
     #[test]
     fn revalidation_rule() {

@@ -61,7 +61,7 @@ export const DPI_UNITY_ROWS = 1080;
 /** The stop nearest a density, clamped at both ends. */
 function snapDpi(target: number): number {
   return DPI_STOPS.reduce((prev: number, cur: number) =>
-    Math.abs(cur - target) < Math.abs(prev - target) ? cur : prev);
+    Math.abs(cur - target) < Math.abs(prev - target) ? cur : prev, DPI_STOPS[0]);
 }
 
 /**
@@ -111,6 +111,34 @@ export function capStreamSize(width: number, height: number, cap: number = STREA
   const scale = Math.min(1, cap / width, cap / height);
   if (!(scale < 1)) return [width, height];
   return [Math.floor(width * scale), Math.floor(height * scale)];
+}
+
+/**
+ * `width` x `height` scaled up by one factor until the shorter side reaches
+ * `floor`, the operator's `resize_min_short_side`; a size already there, or a
+ * floor of 0, comes back as it is. One floor on the shorter side holds in
+ * portrait and landscape alike, and one factor on both sides keeps the
+ * window's aspect ratio, so the stream fills the page's box as a capped one
+ * does, mapped through it. Each side is rounded up to `align`, so the
+ * alignment the request takes next cannot pull the shorter side back under
+ * the floor. The cap wins over the floor: an aspect ratio so extreme that the
+ * longer side would pass `cap` first stops there, the shorter side short of
+ * the floor.
+ * @param width
+ * @param height
+ * @param floor The smallest shorter side, in the same units as the size.
+ * @param align The step each side is rounded up to.
+ * @param cap The largest side, a multiple of `align`.
+ * @returns The width and the height.
+ */
+export function floorStreamSize(width: number, height: number, floor: number, align = 1,
+                                cap: number = STREAM_SIDE_CAP): [number, number] {
+  if (!(width > 0 && height > 0)) return [width, height];
+  const scale = Math.min(floor / Math.min(width, height), cap / width, cap / height);
+  if (!(scale > 1)) return [width, height];
+  // The epsilon keeps a product that lands a rounding error over a step from taking the next one.
+  const up = (side: number): number => Math.min(cap, Math.ceil(side * scale / align - 1e-9) * align);
+  return [up(width), up(height)];
 }
 
 /**

@@ -149,6 +149,43 @@ impl Drop for PwCore {
     }
 }
 
+/// Whether a PipeWire daemon currently accepts a client connection. A lost portal session waits
+/// for this before asking the portal for a new session, so a restore token is not spent while
+/// PipeWire is still restarting.
+pub fn daemon_reachable() -> bool {
+    let Ok(api) = crate::pipewire::api() else {
+        return false;
+    };
+    unsafe {
+        let thread_loop = (api.thread_loop_new)(c"pixelflux-portal-probe".as_ptr(), ptr::null());
+        if thread_loop.is_null() {
+            return false;
+        }
+        let context =
+            (api.context_new)((api.thread_loop_get_loop)(thread_loop), ptr::null_mut(), 0);
+        if context.is_null() {
+            (api.thread_loop_destroy)(thread_loop);
+            return false;
+        }
+        let started = (api.thread_loop_start)(thread_loop) >= 0;
+        if !started {
+            (api.context_destroy)(context);
+            (api.thread_loop_destroy)(thread_loop);
+            return false;
+        }
+        (api.thread_loop_lock)(thread_loop);
+        let core = (api.context_connect)(context, ptr::null_mut(), 0);
+        if !core.is_null() {
+            (api.core_disconnect)(core);
+        }
+        (api.thread_loop_unlock)(thread_loop);
+        (api.thread_loop_stop)(thread_loop);
+        (api.context_destroy)(context);
+        (api.thread_loop_destroy)(thread_loop);
+        !core.is_null()
+    }
+}
+
 /// What a stream asks the compositor for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamConfig {
@@ -311,6 +348,8 @@ struct Shared {
     generation: AtomicU64,
     state: AtomicI32,
     errored: AtomicBool,
+    /// Whether an established connection to the PipeWire server went away.
+    lost: AtomicBool,
     frames: AtomicU64,
     stamps: Mutex<Stamps>,
     cursor_pos: AtomicI64,
@@ -385,6 +424,11 @@ fn enum_format_pods(cfg: &StreamConfig) -> Vec<Vec<u8>> {
 /// Buffers and metadata asked for once the format is fixated: dmabuf or memfd blocks per the
 /// modifier's presence, three to eight buffers so one can be held retained while another is
 /// in flight and the compositor still has one to fill, plus header, damage, and cursor metas.
+///
+/// A dmabuf takes one block a plane of its modifier, one to the four a DRM buffer carries:
+/// KWin asks for exactly its buffer's plane count, two or three for AMD's DCC layouts and
+/// Intel's CCS ones, and PipeWire fails the stream's buffer allocation when the two sides name
+/// no count in common. A memfd frame is one block.
 fn negotiated_params(n: &Negotiated, dmabuf: bool) -> Vec<Vec<u8>> {
     let data_type = 1i32
         << if dmabuf {
@@ -396,7 +440,13 @@ fn negotiated_params(n: &Negotiated, dmabuf: bool) -> Vec<Vec<u8>> {
         prop(p, SPA_PARAM_BUFFERS_BUFFERS, |v| {
             pod_choice_int(v, SPA_CHOICE_RANGE, &[4, 3, 8])
         });
-        prop(p, SPA_PARAM_BUFFERS_BLOCKS, |v| pod_int(v, 1));
+        prop(p, SPA_PARAM_BUFFERS_BLOCKS, |v| {
+            if dmabuf {
+                pod_choice_int(v, SPA_CHOICE_RANGE, &[1, 1, 4])
+            } else {
+                pod_int(v, 1)
+            }
+        });
         prop(p, SPA_PARAM_BUFFERS_SIZE, |v| {
             pod_int(v, n.width * n.height * 4)
         });
@@ -469,9 +519,16 @@ fn parse_format(pod: &[u8]) -> Option<Negotiated> {
     })
 }
 
+/// Whether a stream state transition means an established connection to the PipeWire server
+/// ended. A stream starts `UNCONNECTED`; returning to it from any other state, or with an
+/// error reported, is a lost connection rather than a startup step.
+fn lost_connection(old: c_int, new: c_int, has_error: bool) -> bool {
+    new == PW_STREAM_STATE_UNCONNECTED && (old != PW_STREAM_STATE_UNCONNECTED || has_error)
+}
+
 unsafe extern "C" fn on_state_changed(
     data: *mut c_void,
-    _old: c_int,
+    old: c_int,
     new: c_int,
     error: *const c_char,
 ) {
@@ -498,6 +555,9 @@ unsafe extern "C" fn on_state_changed(
     if new == PW_STREAM_STATE_ERROR {
         shared.errored.store(true, Ordering::Release);
     }
+    if lost_connection(old, new, !error.is_null()) {
+        shared.lost.store(true, Ordering::Release);
+    }
 }
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const c_void) {
@@ -508,6 +568,7 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     shared.generation.fetch_add(1, Ordering::AcqRel);
     if param.is_null() {
         *shared.negotiated.lock().unwrap() = None;
+        shared.sink.set_stream_size(None);
         return;
     }
     let Some(negotiated) = parse_format(unsafe { pod_bytes(param) }) else {
@@ -530,6 +591,9 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     );
     let pods = negotiated_params(&negotiated, negotiated.modifier.is_some());
     *shared.negotiated.lock().unwrap() = Some(negotiated);
+    shared
+        .sink
+        .set_stream_size(Some((negotiated.width, negotiated.height)));
     let stream = shared.stream.load(Ordering::Acquire);
     if stream.is_null() {
         return;
@@ -1033,6 +1097,7 @@ impl PwStream {
             generation: AtomicU64::new(0),
             state: AtomicI32::new(0),
             errored: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             stamps: Mutex::new(Stamps::default()),
             cursor_pos: AtomicI64::new(i64::MIN),
@@ -1184,6 +1249,12 @@ impl PwStream {
             || self.shared.state.load(Ordering::Acquire) == PW_STREAM_STATE_ERROR
     }
 
+    /// Whether the stream's PipeWire connection went away after it had connected; the portal
+    /// session that owns it is no longer usable and has to be reopened.
+    pub fn lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Acquire)
+    }
+
     pub fn frames(&self) -> u64 {
         self.shared.frames.load(Ordering::Relaxed)
     }
@@ -1216,6 +1287,8 @@ impl Drop for PwStream {
                 (self.shared.api.stream_destroy)(self.stream);
             }
         });
+        // After the destroy, so no format callback can publish a size again.
+        self.shared.sink.set_stream_size(None);
     }
 }
 
@@ -1225,6 +1298,42 @@ mod tests {
 
     const PERIOD: i64 = 16_683_333;
     const NOW: i64 = 5_000_000_000_000;
+
+    /// A stream starts unconnected and connecting; only a transition back to unconnected from
+    /// a connected or connecting state, or an error while unconnected, is a lost connection.
+    #[test]
+    fn a_return_to_unconnected_is_a_lost_connection() {
+        assert!(!lost_connection(
+            PW_STREAM_STATE_UNCONNECTED,
+            PW_STREAM_STATE_UNCONNECTED,
+            false
+        ));
+        assert!(!lost_connection(
+            PW_STREAM_STATE_STREAMING,
+            PW_STREAM_STATE_PAUSED,
+            false
+        ));
+        assert!(lost_connection(
+            PW_STREAM_STATE_STREAMING,
+            PW_STREAM_STATE_UNCONNECTED,
+            true
+        ));
+        assert!(lost_connection(
+            PW_STREAM_STATE_PAUSED,
+            PW_STREAM_STATE_UNCONNECTED,
+            false
+        ));
+        assert!(lost_connection(
+            PW_STREAM_STATE_CONNECTING,
+            PW_STREAM_STATE_UNCONNECTED,
+            true
+        ));
+        assert!(lost_connection(
+            PW_STREAM_STATE_UNCONNECTED,
+            PW_STREAM_STATE_UNCONNECTED,
+            true
+        ));
+    }
 
     /// A cursor meta lands at the display's union-layout origin plus its stream position
     /// scaled to the capture size, whatever the host's own layout; without known sizes it is
@@ -1501,6 +1610,12 @@ mod tests {
                 .as_u32(),
             Some(4)
         );
+        let blocks = find_prop(&buffers, SPA_PARAM_BUFFERS_BLOCKS).unwrap();
+        let at = |off: usize| u32::from_ne_bytes(blocks.payload[off..off + 4].try_into().unwrap());
+        // A choice of one to four blocks, past the choice and child headers: a multi-plane
+        // layout's buffers are taken whole.
+        assert_eq!((blocks.ty, at(0)), (SPA_TYPE_CHOICE, SPA_CHOICE_RANGE));
+        assert_eq!((at(20), at(24)), (1, 4));
         let memfd = object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT, |p| {
             prop(p, SPA_FORMAT_VIDEO_FORMAT, |v| {
                 pod_id(v, SPA_VIDEO_FORMAT_RGBX)
@@ -1516,6 +1631,12 @@ mod tests {
                 .unwrap()
                 .as_u32(),
             Some(1 << SPA_DATA_MEMFD)
+        );
+        assert_eq!(
+            find_prop(&buffers, SPA_PARAM_BUFFERS_BLOCKS)
+                .unwrap()
+                .as_u32(),
+            Some(1)
         );
         assert_eq!(shm_code(FOURCC_XR24), 1);
         assert_eq!(shm_code(FOURCC_AR24), 0);

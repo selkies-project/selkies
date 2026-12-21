@@ -24,10 +24,15 @@ const docsDir = join(process.cwd(), '..', 'docs');
  *   are pointed at it (`remarkSiteImages` then gives them their address).
  * - The coTURN configuration blocks are tagged `conf`. Shiki knows that
  *   grammar as `ini`.
+ * - A release whose Developer Reference is a download (`REFERENCE_FROM`,
+ *   generate-reference.ts) has no rustdoc pages, so a link into them goes to
+ *   the page linking that download.
  */
 export function remarkDocsCompat(): Transformer<Root, Root> {
+  const referenceDownloaded = process.env.REFERENCE_FROM === 'release';
   return (tree, file) => {
     visit(tree, 'link', (node) => {
+      if (referenceDownloaded && node.url.startsWith('/rustdoc/')) node.url = '/reference/';
       if (PROTOCOL.test(node.url) || node.url.startsWith('/')) return;
       if (node.url.startsWith('./') || node.url.startsWith('../')) return;
       if (/\.mdx?($|#)/.test(node.url)) node.url = `./${node.url}`;

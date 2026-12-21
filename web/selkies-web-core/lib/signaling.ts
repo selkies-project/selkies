@@ -106,7 +106,7 @@ export class WebRTCSignaling {
      * Called instead of the page reload after repeated connect failures,
      * so the app may inspect the endpoint before reloading.
      */
-    onfatalretry: (() => void) | null = null;
+    onfatalretry: (() => void | Promise<void>) | null = null;
 
     onerror: ((message: string) => void) | null = null;
 
@@ -301,7 +301,7 @@ export class WebRTCSignaling {
             this._retry_timer = null;
             if (this.retry_count > 3) {
                 if (this.onfatalretry !== null) {
-                    this.onfatalretry();
+                    void this.onfatalretry();
                 } else {
                     window.location.reload();
                 }

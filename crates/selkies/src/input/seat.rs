@@ -19,6 +19,9 @@ use std::sync::Arc;
 use pixelflux::sink::TextCaretSink;
 use pixelflux::{Error, ScreenCapture};
 
+/// The bit of [`WaylandSeat::get_keyboard_state`]'s modifier mask that says Caps Lock is locked.
+pub const CAPS_LOCKED: u32 = 0x10;
+
 /// What the handler needs from the compositor seat, in pixelflux's own terms.
 pub trait WaylandSeat: Send + Sync {
     /// Press (`state` 1) or release (0) an XKB keycode on the seat.
@@ -39,11 +42,14 @@ pub trait WaylandSeat: Send + Sync {
         model: String,
         rules: String,
     ) -> Result<bool, Error>;
-    /// `(pressed keycodes, modifier mask)` with mask bit 16 Caps Lock.
+    /// `(pressed keycodes, modifier mask)` with [`CAPS_LOCKED`] in the mask.
     fn get_keyboard_state(&self) -> Result<(Vec<u32>, u32), Error>;
     /// Tap keysyms through `display`'s virtual keyboard; `Error::Unavailable` when the
     /// compositor lacks the protocol.
     fn type_keysyms_wayland(&self, display: String, keysyms: Vec<u32>) -> Result<(), Error>;
+    /// Tap keysyms through the app compositor's `org_kde_kwin_fake_input`; `Error::Unavailable`
+    /// when none at `keyboard_keysym`'s version serves it.
+    fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error>;
     /// Warp the pointer; the move's number, None without a running compositor.
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error>;
     /// Move the pointer by a delta; the move's number, None without a running compositor.
@@ -102,6 +108,10 @@ impl WaylandSeat for ScreenCapture {
 
     fn type_keysyms_wayland(&self, display: String, keysyms: Vec<u32>) -> Result<(), Error> {
         ScreenCapture::type_keysyms_wayland(self, &display, &keysyms)
+    }
+
+    fn type_keysyms_fake_input(&self, keysyms: Vec<u32>) -> Result<(), Error> {
+        ScreenCapture::type_keysyms_fake_input(self, &keysyms)
     }
 
     fn inject_mouse_move(&self, x: f64, y: f64) -> Result<Option<u64>, Error> {

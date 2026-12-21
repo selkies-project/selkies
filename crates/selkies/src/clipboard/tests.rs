@@ -21,10 +21,11 @@ use parking_lot::{Condvar, Mutex};
 
 use super::flavors::{FLAVORS_MIME, envelope, flavors, markup_has_text};
 use super::outbound::{CHUNK_SIZE, ClientId, ClipboardHost};
-use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PasteKeys};
+use super::paste::{PASTE_FETCH, PASTE_FETCH_MAX, PASTE_READ, PasteKeys, Pasted};
 use super::x11::{Atoms, Reply, read_selection};
 use super::{
-    Clipboard, CompositorClipboard, Entry, PNG_WAIT, Payload, Policy, Session, native_payload, png,
+    Clipboard, CompositorClipboard, Entry, HostClipboard, PNG_WAIT, Payload, Policy, Session,
+    native_payload, png,
 };
 use crate::core::Role;
 
@@ -218,6 +219,7 @@ impl ClipboardHost for FakeHost {
 /// The session's topology.
 struct FakeSession {
     wayland: bool,
+    host_capture: bool,
     separate: AtomicBool,
     app_display: String,
     x11_display: Option<String>,
@@ -231,6 +233,7 @@ impl FakeSession {
     fn x11(display: Option<&str>) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             wayland: false,
+            host_capture: false,
             separate: AtomicBool::new(false),
             app_display: String::new(),
             x11_display: display.map(str::to_string),
@@ -241,8 +244,17 @@ impl FakeSession {
     }
 
     fn wayland(separate: bool, app_display: &str) -> Arc<FakeSession> {
+        Self::wayland_session(separate, app_display, false)
+    }
+
+    fn host_wayland(separate: bool, app_display: &str) -> Arc<FakeSession> {
+        Self::wayland_session(separate, app_display, true)
+    }
+
+    fn wayland_session(separate: bool, app_display: &str, host_capture: bool) -> Arc<FakeSession> {
         Arc::new(FakeSession {
             wayland: true,
+            host_capture,
             separate: AtomicBool::new(separate),
             app_display: app_display.into(),
             x11_display: None,
@@ -256,6 +268,10 @@ impl FakeSession {
 impl Session for FakeSession {
     fn is_wayland(&self) -> bool {
         self.wayland
+    }
+
+    fn is_host_capture(&self) -> bool {
+        self.host_capture
     }
 
     fn app_display(&self) -> String {
@@ -278,6 +294,12 @@ impl Session for FakeSession {
     fn x11_session_display(&self) -> Option<String> {
         self.x11_session_display.lock().clone()
     }
+
+    fn host_xwayland_display(&self) -> Option<String> {
+        (self.wayland && self.host_capture)
+            .then(|| self.x11_session_display.lock().clone())
+            .flatten()
+    }
 }
 
 /// pixelflux's clipboard surface: the capture compositor's sink and offer, and an app
@@ -296,6 +318,8 @@ struct FakeCompositor {
     set_error: Mutex<Option<String>>,
     /// The app compositor's selection, served by mime.
     app: Mutex<HashMap<String, Vec<u8>>>,
+    /// Mimes the app compositor's selection lists and serves nothing for.
+    app_refused: Mutex<Vec<String>>,
     app_reads: Mutex<Vec<String>>,
     dc_error: Mutex<Option<String>>,
     /// What `clipboard_write_app` offered, per call.
@@ -355,6 +379,12 @@ impl FakeCompositor {
         self.clone()
     }
 
+    /// The app selection also lists `mimes`, and its owner serves nothing for them.
+    fn refusing_app(self: &Arc<Self>, mimes: &[&str]) -> Arc<Self> {
+        *self.app_refused.lock() = mimes.iter().map(|m| m.to_string()).collect();
+        self.clone()
+    }
+
     /// Start the fetches the chord triggers.
     fn chord(self: &Arc<Self>) {
         for (delay, mime) in self.fetches.lock().clone() {
@@ -393,11 +423,20 @@ impl CompositorClipboard for FakeCompositor {
         Ok(())
     }
 
+    fn clipboard_data_control_app(&self, _display: &str) -> Result<bool, String> {
+        match self.dc_error.lock().clone() {
+            Some(e) if e == NO_DC => Ok(false),
+            Some(e) => Err(e),
+            None => Ok(true),
+        }
+    }
+
     fn clipboard_types_app(&self, _display: &str) -> Result<Vec<String>, String> {
         if let Some(e) = self.dc_error.lock().clone() {
             return Err(e);
         }
         let mut types: Vec<String> = self.app.lock().keys().cloned().collect();
+        types.extend(self.app_refused.lock().iter().cloned());
         types.sort();
         Ok(types)
     }
@@ -681,7 +720,12 @@ fn markup_decides_whether_a_copy_is_text() {
 
 #[test]
 fn clipboard_settings_are_client_overridable_bools_on_by_default() {
-    for name in ["clipboard_seamless", "keyboard_shortcuts"] {
+    for name in [
+        "clipboard_seamless",
+        "clipboard_send",
+        "clipboard_receive",
+        "keyboard_shortcuts",
+    ] {
         let def = crate::settings::DEFINITIONS
             .iter()
             .find(|d| d.name == name)
@@ -1173,6 +1217,15 @@ async fn a_missing_xclip_warns_once() {
 
 /// The X11 monitor's read, its conversions answered by a table of what the owner offers.
 fn x11_table_read(offer: &[(&str, &[u8])], use_binary: bool) -> Option<Payload> {
+    x11_table_read_refusing(&[], offer, use_binary)
+}
+
+/// `x11_table_read` from an owner that refuses to convert the `refused` targets it offers.
+fn x11_table_read_refusing(
+    refused: &[&str],
+    offer: &[(&str, &[u8])],
+    use_binary: bool,
+) -> Option<Payload> {
     let names = [
         "TARGETS",
         "UTF8_STRING",
@@ -1223,7 +1276,7 @@ fn x11_table_read(offer: &[(&str, &[u8])], use_binary: bool) -> Option<Payload> 
         let name = names[(atom - 100) as usize];
         offer
             .iter()
-            .find(|(n, _)| *n == name)
+            .find(|(n, _)| *n == name && !refused.contains(n))
             .map(|(_, d)| Reply::Bytes(d.to_vec()))
     };
     read_selection(&atoms, &mut convert, use_binary)
@@ -1268,6 +1321,76 @@ fn x11_reads_a_password_managers_copy_as_a_secret() {
         !p.secret && p.text_lossy() == "hello",
         "an ordinary copy reads as before"
     );
+}
+
+/// A GTK 4 program's hint is offered, and reads as nothing on every backend.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hint_that_reads_as_nothing_marks_a_secret() {
+    for hint in HINTS {
+        let x11: &[(&str, &[u8])] = &[("UTF8_STRING", HIDDEN_TEXT.as_bytes()), (hint, b"")];
+        for refused in [&[][..], &[hint]] {
+            let p = x11_table_read_refusing(refused, x11, true).unwrap();
+            assert!(
+                is_secret(&p, HIDDEN_TEXT),
+                "x11 {hint}, refused {refused:?}"
+            );
+        }
+        let wayland: &[(&str, &[u8])] = &[("text/plain", HIDDEN_TEXT.as_bytes()), (hint, b"")];
+        let p = native_payload(&text_entries(wayland), true).unwrap();
+        assert!(is_secret(&p, HIDDEN_TEXT), "compositor {hint}");
+        let comp = FakeCompositor::new().with_app(wayland);
+        let h = nested_handler(controller(), comp, true);
+        let p = h.app_clipboard_read(true).await.unwrap();
+        assert!(is_secret(&p, HIDDEN_TEXT), "data-control {hint}");
+        let comp = FakeCompositor::new()
+            .with_app(&wayland[..1])
+            .refusing_app(&[hint]);
+        let h = nested_handler(controller(), comp, true);
+        let p = h.app_clipboard_read(true).await.unwrap();
+        assert!(is_secret(&p, HIDDEN_TEXT), "data-control {hint}, refused");
+    }
+}
+
+/// The `xclip` rung reads a copy whose hint it lists and reads as nothing as a secret, whether
+/// the owner serves the hint empty or refuses it; a hint saying anything else leaves it
+/// ordinary.
+#[tokio::test(flavor = "multi_thread")]
+async fn xclip_reads_a_hint_that_reads_as_nothing_as_a_secret() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::Builder::new()
+        .prefix("selkies-xclip-")
+        .tempdir()
+        .expect("tmpdir");
+    let h = Clipboard::new(
+        controller(),
+        FakeSession::x11(Some(":7777")),
+        None,
+        policy("true", true),
+    );
+    *h.x11.retry_at.lock() = Some(Instant::now() + Duration::from_secs(3600));
+    for (n, hint) in HINTS.iter().enumerate() {
+        for (m, (serves, secret)) in [("exit 1", true), (":", true), ("printf other", false)]
+            .into_iter()
+            .enumerate()
+        {
+            // A stand-in answering `xclip -selection clipboard -o -t TARGET`, one file per case
+            // since a script rewritten in place can be busy when it is run.
+            let script = dir.path().join(format!("xclip-{n}-{m}"));
+            crate::session_screens::testing::script(
+                &script,
+                &format!(
+                    "case \"$5\" in\nTARGETS) printf 'UTF8_STRING\\n{hint}\\n' ;;\n\
+                     UTF8_STRING) printf '{HIDDEN_TEXT}' ;;\n*) {serves} ;;\nesac"
+                ),
+            );
+            *h.xclip.program.lock() = script.to_str().expect("path").into();
+            let p = h.read(true).await.expect("xclip reads the copy");
+            assert!(
+                p.secret == secret && p.text_lossy() == HIDDEN_TEXT,
+                "{hint} served by `{serves}`: {p:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1974,7 +2097,10 @@ fn written(comp: &FakeCompositor) -> Vec<(Vec<u8>, bool)> {
 async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
     let (h, comp) = typing_handler(Some(("text/plain", b"before")), true);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("한국어", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("한국어", &keys).await,
+        Pasted::Ignored
+    );
     let writes = written(&comp);
     assert_eq!(
         writes[0],
@@ -2000,7 +2126,10 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
 
     let (h, comp) = typing_handler(None, true);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("組み合わせ", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("組み合わせ", &keys).await,
+        Pasted::Ignored
+    );
     assert_eq!(
         *comp.cleared.lock(),
         vec!["wayland-app"],
@@ -2010,7 +2139,10 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
 
     let (h, _comp) = typing_handler(Some(("text/plain", b"before")), true);
     let keys = FakeKeys::new(&[CTRL_L], None);
-    assert!(h.inject_text_via_clipboard("ㅎ", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("ㅎ", &keys).await,
+        Pasted::Ignored
+    );
     let sent = keys.keys.lock().clone();
     assert_eq!(
         sent[0],
@@ -2022,7 +2154,10 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
 
     let (h, comp) = typing_handler(Some(("image/png", b"\x89PNG")), true);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("text", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("text", &keys).await,
+        Pasted::Ignored
+    );
     let last = comp.app_writes.lock().last().unwrap().0.clone();
     assert_eq!(
         last,
@@ -2033,7 +2168,10 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
     let (h, comp) = typing_handler(Some(("text/plain", b"before")), true);
     *comp.app_write_ok.lock() = false;
     let keys = FakeKeys::new(&[], None);
-    assert!(!h.inject_text_via_clipboard("text", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("text", &keys).await,
+        Pasted::Failed
+    );
     assert!(
         keys.chord_of().is_empty(),
         "failed clipboard write sends no chord"
@@ -2042,15 +2180,19 @@ async fn text_is_typed_through_a_secret_paste_and_the_clipboard_restored() {
     let (h, comp) = typing_handler(Some(("text/plain", b"before")), true);
     h.inject_active.store(true, Ordering::Relaxed);
     let keys = FakeKeys::new(&[], None);
-    assert!(
-        !h.inject_text_via_clipboard("text", &keys).await,
+    assert_eq!(
+        h.inject_text_via_clipboard("text", &keys).await,
+        Pasted::Failed,
         "reentry is refused while an injection is running"
     );
     assert!(comp.app_writes.lock().is_empty());
 
     let (h, comp) = typing_handler(Some(("text/plain", b"before")), false);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("direct", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("direct", &keys).await,
+        Pasted::Sent
+    );
     let offered: Vec<Vec<u8>> = comp
         .offers
         .lock()
@@ -2074,7 +2216,14 @@ async fn restored_after(fetches: &[(u64, &str)], early: &[&str]) -> Duration {
         .collect();
     *comp.served.lock() = early.iter().map(|m| m.to_string()).collect();
     let keys = FakeKeys::new(&[], Some(comp.clone()));
-    assert!(h.inject_text_via_clipboard("느린", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("느린", &keys).await,
+        if fetches.iter().any(|(_, m)| m.starts_with("text/")) {
+            Pasted::Sent
+        } else {
+            Pasted::Ignored
+        }
+    );
     let writes = comp.app_writes.lock();
     assert_eq!(
         writes.last().unwrap().0,
@@ -2098,13 +2247,13 @@ async fn the_restore_follows_the_paste_fetch_where_the_selection_reports_it() {
     let text = "text/plain;charset=utf-8";
     let took = restored_after(&[(300, text)], &[]).await;
     assert!(
-        took >= Duration::from_millis(300) && took > PASTE_FETCH,
+        took >= Duration::from_millis(300) + PASTE_READ && took > PASTE_FETCH,
         "a fetch slower than the fixed margin is waited for: {took:?}"
     );
     let took = restored_after(&[(30, text)], &[]).await;
     assert!(
-        took >= Duration::from_millis(30) && took < PASTE_FETCH - Duration::from_millis(50),
-        "a quick fetch is followed at once, sooner than the fixed margin: {took:?}"
+        took >= Duration::from_millis(30) + PASTE_READ && took < PASTE_FETCH_MAX,
+        "a quick fetch is followed once the app had time to read it: {took:?}"
     );
     let took = restored_after(
         &[(20, "application/x-kde-passwordManagerHint"), (250, text)],
@@ -2252,7 +2401,10 @@ async fn a_writes_edge_is_spent_even_when_its_read_came_back_empty() {
 async fn typing_with_nothing_to_restore_leaves_no_cached_text() {
     let (h, comp) = typing_handler(None, false);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("typed", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("typed", &keys).await,
+        Pasted::Sent
+    );
     assert_eq!(
         comp.offers.lock().last().unwrap().0,
         text_entries(&[("text/plain", b"")]),
@@ -2270,7 +2422,10 @@ async fn a_rich_clipboard_is_restored_as_its_flavors() {
     let (h, comp) = typing_handler(None, true);
     comp.with_app(&[("text/html", b"<b>rich</b>"), ("text/plain", b"rich")]);
     let keys = FakeKeys::new(&[], None);
-    assert!(h.inject_text_via_clipboard("typed", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("typed", &keys).await,
+        Pasted::Ignored
+    );
     let last = comp.app_writes.lock().last().unwrap().0.clone();
     let mimes: Vec<&str> = last.iter().map(|(m, _)| m.as_str()).collect();
     assert!(
@@ -2324,6 +2479,95 @@ async fn a_reset_abandons_the_transfer_in_progress() {
         .await;
     h.on_message(1, "cwe,t1").await;
     assert!(comp.offers.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_in_one_message_ends_the_transfer_in_progress() {
+    let comp = FakeCompositor::new();
+    let h = wayland_handler(controller(), comp.clone(), true);
+    h.on_message(1, "cws,t1,5").await;
+    h.on_message(1, &format!("cwd,t1,{}", BASE64.encode(b"old")))
+        .await;
+    h.on_message(1, &format!("cw,{}", BASE64.encode(b"newer")))
+        .await;
+    h.on_message(1, &format!("cwd,t1,{}", BASE64.encode(b"er")))
+        .await;
+    h.on_message(1, "cwe,t1").await;
+    assert_eq!(
+        comp.offers
+            .lock()
+            .iter()
+            .map(|(e, _)| e.clone())
+            .collect::<Vec<_>>(),
+        vec![text_entries(&[("text/plain", b"newer")])],
+        "the older transfer's end lands nothing"
+    );
+    h.on_message(1, "cbs,t2,image/png,3").await;
+    assert!(
+        h.inbound.lock().in_progress(),
+        "a picture's transfer is open"
+    );
+    h.on_message(1, &format!("cb,image/png,{}", BASE64.encode(b"png")))
+        .await;
+    assert!(
+        !h.inbound.lock().in_progress(),
+        "a picture in one message ends it too"
+    );
+}
+
+/// A copy in one message the clipboard cannot take leaves the transfer to land.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_copy_in_one_message_leaves_the_transfer_in_progress() {
+    let comp = FakeCompositor::new();
+    let h = wayland_handler(controller(), comp.clone(), true);
+    h.on_message(1, "cws,t1,3").await;
+    h.on_message(1, &format!("cwd,t1,{}", BASE64.encode(b"old")))
+        .await;
+    h.on_message(1, &format!("cb,{FLAVORS_MIME},{}", BASE64.encode(b"{}")))
+        .await;
+    h.on_message(1, "cwe,t1").await;
+    assert_eq!(
+        comp.offers
+            .lock()
+            .iter()
+            .map(|(e, _)| e.clone())
+            .collect::<Vec<_>>(),
+        vec![text_entries(&[("text/plain", b"old")])],
+        "the transfer lands"
+    );
+}
+
+/// A copy made in the session while a transfer is under way outlasts the transfer's end; the
+/// same bytes handed over again, as a clipboard manager taking over does, leave it to land.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_made_in_the_session_outlasts_the_transfer_in_progress() {
+    let _serial = SERIAL.lock().await;
+    let comp = FakeCompositor::new();
+    let h = wayland_handler(controller(), comp.clone(), true);
+    let task = tokio::spawn(h.clone().run_monitor());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for (tid, newer) in [("t1", true), ("t2", false)] {
+        h.on_message(1, &format!("cws,{tid},3")).await;
+        h.on_message(1, &format!("cwd,{tid},{}", BASE64.encode(b"old")))
+            .await;
+        if newer {
+            comp.copy(text_entries(&[("text/plain", b"newer")]));
+        } else {
+            comp.deliver_current();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        h.on_message(1, &format!("cwe,{tid}")).await;
+    }
+    assert_eq!(
+        comp.offers
+            .lock()
+            .iter()
+            .map(|(e, _)| e.clone())
+            .collect::<Vec<_>>(),
+        vec![text_entries(&[("text/plain", b"old")])],
+        "only the transfer the same bytes handed over again left alone lands"
+    );
+    stop_monitor(&h, task).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2430,6 +2674,57 @@ impl LiveMonitor {
             .unwrap()
             .unwrap()
     }
+
+    async fn clear(&self) -> bool {
+        let m = self.0.clone();
+        tokio::task::spawn_blocking(move || m.clear())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// A clear drops what the monitor still owns and leaves a selection another client took since:
+/// a copy made after an injection outlives the injection's clear.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Xvfb and xclip"]
+async fn x11_monitor_clears_only_the_selections_it_still_owns() {
+    let x = PrivateX::start();
+    let monitor = LiveMonitor(Arc::new(
+        super::X11Monitor::new(Some(&x.display)).expect("monitor builds"),
+    ));
+    assert!(
+        monitor
+            .offer(text_entries(&[("text/plain", b"typed")]))
+            .await
+    );
+    assert!(monitor.clear().await, "the clear ran");
+    assert!(!monitor.0.owns_selection());
+    assert_eq!(
+        x.xclip_out(&["-selection", "clipboard", "-o"]).await,
+        b"",
+        "the injected text is gone from CLIPBOARD"
+    );
+    assert_eq!(x.xclip_out(&["-selection", "primary", "-o"]).await, b"");
+
+    assert!(
+        monitor
+            .offer(text_entries(&[("text/plain", b"typed")]))
+            .await
+    );
+    x.xclip_copy("primary", b"selected").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(monitor.clear().await);
+    assert_eq!(
+        x.xclip_out(&["-selection", "clipboard", "-o"]).await,
+        b"",
+        "CLIPBOARD, still the monitor's, is cleared"
+    );
+    assert_eq!(
+        x.xclip_out(&["-selection", "primary", "-o"]).await,
+        b"selected",
+        "PRIMARY, taken since, is left as it is"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2668,6 +2963,76 @@ async fn the_x11_session_moves_copies_both_ways_without_an_echo() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
 
+/// Under host capture the host's own Xwayland bridge carries the clipboard only where the host
+/// offers no data-control, and each answer holds: a host offering data-control keeps it while
+/// its Xwayland runs, a host that could not be asked is asked again, an Xwayland the host starts
+/// later is taken up, and a nested compositor without data-control never takes the bridge.
+#[tokio::test]
+async fn host_capture_takes_the_xwayland_bridge_only_without_data_control() {
+    let handler = |session: Arc<FakeSession>, dc_error: Option<&str>| {
+        let comp = FakeCompositor::new();
+        *comp.dc_error.lock() = dc_error.map(str::to_string);
+        let h = Clipboard::new(
+            controller(),
+            session,
+            Some(comp.clone()),
+            policy("true", false),
+        );
+        (h, comp)
+    };
+    let host = FakeSession::host_wayland(true, "wayland-0");
+    *host.x11_session_display.lock() = Some(":0".into());
+
+    let (h, comp) = handler(host.clone(), Some(NO_DC));
+    assert_eq!(
+        h.host_xwayland_bridge().await.as_deref(),
+        Some(":0"),
+        "no data-control and a live Xwayland: bridged"
+    );
+    *comp.dc_error.lock() = None;
+    assert_eq!(h.host_xwayland_bridge().await.as_deref(), Some(":0"));
+
+    let (h, _) = handler(host.clone(), None);
+    assert_eq!(
+        h.host_xwayland_bridge().await,
+        None,
+        "a host offering data-control keeps it"
+    );
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::DataControl);
+
+    let (h, comp) = handler(host.clone(), Some("connect wayland-0: Connection refused"));
+    assert_eq!(h.host_xwayland_bridge().await, None);
+    assert_eq!(
+        h.host_clipboard.lock().0,
+        HostClipboard::Unknown,
+        "a host that could not be asked is not settled"
+    );
+    *comp.dc_error.lock() = Some(NO_DC.into());
+    h.host_clipboard.lock().1 = None;
+    assert_eq!(h.host_xwayland_bridge().await.as_deref(), Some(":0"));
+
+    let late = FakeSession::host_wayland(true, "wayland-0");
+    let (h, _) = handler(late.clone(), Some(NO_DC));
+    assert_eq!(h.host_xwayland_bridge().await, None);
+    assert_eq!(h.host_clipboard.lock().0, HostClipboard::NoDataControl);
+    *late.x11_session_display.lock() = Some(":0".into());
+    h.host_clipboard.lock().1 = None;
+    assert_eq!(
+        h.host_xwayland_bridge().await.as_deref(),
+        Some(":0"),
+        "an Xwayland the host starts later is taken up on the next probe"
+    );
+
+    let nested = FakeSession::wayland(true, "wayland-9");
+    *nested.x11_session_display.lock() = Some(":0".into());
+    let (h, _) = handler(nested, Some(NO_DC));
+    assert_eq!(
+        h.host_xwayland_bridge().await,
+        None,
+        "a nested compositor without data-control stays off the bridge"
+    );
+}
+
 // --- a real compositor ----------------------------------------------------------------------
 
 /// Wait for `check`, five seconds at most: a real compositor answers in its own time.
@@ -2864,7 +3229,10 @@ async fn a_nested_compositor_moves_copies_through_the_real_data_control_client()
     let keys = FakeKeys::new(&[], None);
     assert!(h.write(Payload::text("before"), None).await);
     let start = Instant::now();
-    assert!(h.inject_text_via_clipboard("typed", &keys).await);
+    assert_eq!(
+        h.inject_text_via_clipboard("typed", &keys).await,
+        Pasted::Sent
+    );
     assert!(
         start.elapsed() >= PASTE_FETCH_MAX,
         "an app that never fetches is waited for: {:?}",

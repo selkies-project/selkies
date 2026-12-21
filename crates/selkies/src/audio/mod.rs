@@ -52,8 +52,9 @@ pub use control::{
     PulseNode, ensure_capture_sink, parse_pactl_list,
 };
 pub use engine::{
-    AUDIO_RED_DISTANCE, AudioEngine, AudioGuard, AudioPacket, ClientId, Framing, HEALTH_INTERVAL,
-    HealthCheck, HealthMonitor, PtsClock, RED_SETTLE, RESTART_FLOOR, RedCapability,
+    AUDIO_RED_DISTANCE, AUDIO_SHARE, AudioEngine, AudioGuard, AudioPacket, ClientId, Framing,
+    HEALTH_INTERVAL, HealthCheck, HealthMonitor, PtsClock, RED_SETTLE, RESTART_FLOOR,
+    RedCapability, red_step,
 };
 pub use microphone::{MicWrite, MicrophoneUplink, microphone_playback_settings};
 pub use pulse::PulseBackend;

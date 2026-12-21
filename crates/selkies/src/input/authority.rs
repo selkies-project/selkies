@@ -105,6 +105,7 @@ pub const VERBS: &[Verb] = &[
     drives("REQUEST_CLIPBOARD", Need::Collaborator),
     drives("cmd", Need::Controller),
     drives("apps", Need::Controller),
+    drives("media", Need::Controller),
     verb("_ebc", Need::Controller),
     verb("p", Need::Controller),
     verb("SET_NATIVE_CURSOR_RENDERING", Need::Controller),
@@ -431,7 +432,7 @@ mod tests {
         );
         assert_eq!(
             names(|v| v.need == Need::Controller && v.drives_session),
-            ["apps", "cmd"]
+            ["apps", "cmd", "media"]
         );
         let mut seen = std::collections::HashSet::new();
         assert!(

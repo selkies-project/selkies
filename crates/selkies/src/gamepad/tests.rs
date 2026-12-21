@@ -257,7 +257,8 @@ typedef struct { uint8_t kind; uint8_t reserved; int16_t id; uint16_t strong; ui
 typedef struct { uint32_t magic; uint32_t version; uint16_t bustype; uint16_t vendor; uint16_t product; uint16_t version_id;
   char name[UINPUT_MAX_NAME_SIZE]; uint8_t evbits[UDYN_BYTES(EV_MAX)]; uint8_t keybits[UDYN_BYTES(KEY_MAX)];
   uint8_t relbits[UDYN_BYTES(REL_MAX)]; uint8_t absbits[UDYN_BYTES(ABS_MAX)]; uint8_t mscbits[UDYN_BYTES(MSC_MAX)];
-  uint8_t propbits[UDYN_BYTES(INPUT_PROP_MAX)]; struct input_absinfo absinfo[ABS_CNT]; uint32_t event_size; } udyn_desc_t;
+  uint8_t propbits[UDYN_BYTES(INPUT_PROP_MAX)]; struct input_absinfo absinfo[ABS_CNT]; uint32_t event_size;
+  char uniq[32]; } udyn_desc_t;
 int main(void) {
   printf("sizeof_js_config %zu\n", sizeof(js_config_t));
   printf("off_vendor %zu\n", offsetof(js_config_t, vendor));
@@ -273,6 +274,11 @@ int main(void) {
   printf("off_udyn_propbits %zu\n", offsetof(udyn_desc_t, propbits));
   printf("off_udyn_absinfo %zu\n", offsetof(udyn_desc_t, absinfo));
   printf("off_udyn_event_size %zu\n", offsetof(udyn_desc_t, event_size));
+  printf("off_udyn_uniq %zu\n", offsetof(udyn_desc_t, uniq));
+  printf("off_absinfo_resolution %zu\n", offsetof(struct input_absinfo, resolution));
+  printf("sizeof_absinfo %zu\n", sizeof(struct input_absinfo));
+  printf("INPUT_PROP_ACCELEROMETER %d\n", INPUT_PROP_ACCELEROMETER);
+  printf("MSC_TIMESTAMP %d\n", MSC_TIMESTAMP);
   return 0; }
 "#,
     );
@@ -323,9 +329,45 @@ int main(void) {
     let caps = Capabilities {
         evbits: vec![EV_KEY],
         keybits: vec![30],
+        props: vec![INPUT_PROP_ACCELEROMETER],
+        absinfo: vec![(
+            ABS_RY,
+            AbsInfo {
+                minimum: -7,
+                maximum: 7,
+                fuzz: 0,
+                flat: 0,
+                resolution: 1024,
+            },
+        )],
         ..Capabilities::default()
     };
-    let desc = pack_udyn_desc("Selkies Virtual Keyboard", 0x1d6b, 1, 1, &caps);
+    let desc = pack_udyn_desc("Selkies Virtual Keyboard", 0x1d6b, 1, 1, "SGVP0001", &caps);
+    assert_eq!(
+        (
+            i64::from(INPUT_PROP_ACCELEROMETER),
+            i64::from(MSC_TIMESTAMP)
+        ),
+        (truth["INPUT_PROP_ACCELEROMETER"], truth["MSC_TIMESTAMP"])
+    );
+    assert_eq!(
+        &desc[want("off_udyn_uniq")..want("off_udyn_uniq") + 9],
+        b"SGVP0001\0",
+        "the uniq, NUL terminated"
+    );
+    assert_eq!(
+        desc[want("off_udyn_propbits")],
+        1 << INPUT_PROP_ACCELEROMETER
+    );
+    let ry = want("off_udyn_absinfo") + usize::from(ABS_RY) * want("sizeof_absinfo");
+    assert_eq!(
+        (
+            read_u32(&desc, ry + 8) as i32,
+            read_u32(&desc, ry + want("off_absinfo_resolution"))
+        ),
+        (7, 1024),
+        "an axis's range and resolution"
+    );
     assert_eq!(desc.len(), want("sizeof_udyn_desc"));
     assert_eq!(UDYN_DESC_SIZE, want("sizeof_udyn_desc"));
     assert_eq!(read_u32(&desc, 0), UDYN_DESC_MAGIC);
@@ -1328,8 +1370,8 @@ async fn a_published_device_on_the_interposer_pool() {
     assert_eq!(desc.len(), UDYN_DESC_SIZE);
     assert_eq!(
         read_u32(&desc, 4),
-        2,
-        "a version 2 descriptor names the event size"
+        3,
+        "a version 3 descriptor names the event size and the uniq"
     );
     let second = VirtualInputDevice::from_spec(&published_device_specs()[0], &dir);
     assert!(second.open(false).await);
@@ -1634,5 +1676,155 @@ fn shim_sysfs_child() {
         nodes,
         ["/dev/input/event42", "/dev/input/js3"],
         "kernel nodes resolved from sysfs"
+    );
+}
+
+#[test]
+fn motion_samples_land_in_hid_playstations_units() {
+    let events = motion::sample_events(&motion::MotionSample {
+        accel: [9.80665, -19.6133, f64::NAN],
+        gyro: [1.0, -90.0, 1e9],
+        time_us: u32::MAX,
+    });
+    assert_eq!(
+        events,
+        [
+            (EV_ABS, ABS_X, 8192),
+            (EV_ABS, ABS_Y, -16384),
+            (EV_ABS, ABS_Z, 0),
+            (EV_ABS, ABS_RX, 1024),
+            (EV_ABS, ABS_RY, -92160),
+            (EV_ABS, ABS_RZ, 2048 * 1024),
+            (EV_MSC, MSC_TIMESTAMP, -1),
+        ],
+        "a g is 8192, a degree a second 1024, a value past the range is held to it, and one \
+         that is no number rests"
+    );
+}
+
+/// The records an interposer reader of a dynamic node gets, read for `quiet`.
+async fn read_records(stream: &mut UnixStream, quiet: Duration) -> Vec<(u16, u16, i32)> {
+    let mut buf = vec![0u8; 65536];
+    let mut data = Vec::new();
+    while let Ok(Ok(n @ 1..)) = tokio::time::timeout(quiet, stream.read(&mut buf)).await {
+        data.extend_from_slice(&buf[..n]);
+    }
+    data.as_chunks::<LOCAL_INPUT_EVENT_SIZE>()
+        .0
+        .iter()
+        .filter_map(|record| unpack_local_input_event(record))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pad_with_motion_has_sensors_beside_it_and_is_replugged_for_them() {
+    install_default_settings();
+    let dir = scratch("motion");
+    let slots = GamepadSlots::new(&dir, false);
+    slots.start().await;
+    let host = Arc::new(RecordingHost::default());
+    for (conn, slot) in [(7, json!(1)), (8, json!(2))] {
+        host.authority.lock().unwrap().insert(
+            conn,
+            SlotAuthority {
+                role: Role::Viewer,
+                slot: Some(slot),
+                secure: false,
+            },
+        );
+    }
+    host.authority.lock().unwrap().insert(
+        9,
+        SlotAuthority {
+            role: Role::Controller,
+            slot: None,
+            secure: false,
+        },
+    );
+    slots.set_host(Some(host));
+    let pad = slots.pad(0).unwrap().clone();
+    let mut before = Handle::open(pad.evdev_path(), true).await;
+    assert!(slots.handle_message(7, "js,c,0,UFJPQkU=,4,17,m"));
+    for _ in 0..100 {
+        if pad.has_motion() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(pad.has_motion(), "a pad with motion gives its slot sensors");
+    assert!(slots.associations()[&0].motion);
+    let desc = std::fs::read(dir.join("selkies_event3000.desc")).unwrap();
+    assert_eq!(
+        &desc[UDYN_DESC_SIZE - 32..UDYN_DESC_SIZE - 23],
+        b"SGVP0000\0",
+        "the sensors carry the pad's uniq"
+    );
+    before.catch_up(Duration::from_millis(300)).await;
+    assert!(
+        before.eof,
+        "a handle opened before the sensors came is closed: the pad was replugged"
+    );
+    let mut after = Handle::open(pad.evdev_path(), true).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    slots.handle_message(7, "js,b,0,0,1");
+    after.catch_up(Duration::from_millis(200)).await;
+    assert_eq!(
+        after.state.get(&(EV_KEY, BTN_A)),
+        Some(&1),
+        "the replugged pad is served"
+    );
+
+    let mut sensors = UnixStream::connect(dir.join("selkies_event3000.sock"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    slots.handle_message(8, "js,m,0,0,9.80665,0,0,0,0,1");
+    slots.handle_message(9, "js,m,0,1,1,1,1,1,1,2");
+    slots.handle_message(7, "js,m,0,0,9.80665,0,10,0,0,1000");
+    slots.handle_message(7, "js,m,0,1,2");
+    let got = read_records(&mut sensors, Duration::from_millis(200)).await;
+    assert_eq!(
+        got,
+        [
+            (EV_ABS, ABS_X, 0),
+            (EV_ABS, ABS_Y, 8192),
+            (EV_ABS, ABS_Z, 0),
+            (EV_ABS, ABS_RX, 10240),
+            (EV_ABS, ABS_RY, 0),
+            (EV_ABS, ABS_RZ, 0),
+            (EV_MSC, MSC_TIMESTAMP, 1000),
+            (EV_SYN, SYN_REPORT, 0),
+        ],
+        "the slot's client's whole sample is one report; another connection's, even one that may \
+         drive the slot, and one short of its six values, are dropped"
+    );
+
+    assert!(slots.handle_message(7, "js,c,0,UFJPQkU=,4,17"));
+    for _ in 0..100 {
+        if !pad.has_motion() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !pad.has_motion(),
+        "a pad without motion takes the sensors away"
+    );
+    assert!(!dir.join("selkies_event3000.desc").exists());
+    after.catch_up(Duration::from_millis(300)).await;
+    assert!(after.eof, "and the pad is replugged again");
+
+    slots.handle_message(7, "js,c,0,UFJPQkU=,4,17,m");
+    slots.handle_message(7, "js,c,0,UFJPQkU=,4,17");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !pad.has_motion() && !dir.join("selkies_event3000.desc").exists(),
+        "pads swapped in quick succession leave the last one's sensors, none"
+    );
+    slots.close().await;
+
+    assert!(
+        !GamepadSlots::new(&scratch("motion-kernel"), true).motion_available(),
+        "kernel pads take no motion"
     );
 }

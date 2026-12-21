@@ -38,8 +38,11 @@
 //! path's jitter) over the floor, the stream that stood with the relay behind a paced path
 //! through two checks counted with it, or as `LINK_RISE_ACKS` round trips each longer than
 //! the last;
-//! a queue that outlasts the cuts it answers, sent well under what the path delivered, is a
-//! longer path's or other traffic's and becomes the floor (`settle_path_floor`).
+//! a queue that outlasts the cuts it answers, sent well under what the path delivered or under
+//! the wall the steer learned of it, is a longer path's or other traffic's and becomes the floor
+//! (`settle_path_floor`). Until the floor falls back near where it stood, and after it until the
+//! stream carries again what it did before, the steer learns no wall
+//! (`CongestionSteer::share_path`).
 //!
 //! Once a queue has cut the target, a still screen's trickle tests nothing of the path, so a
 //! page that sent `_pad,1` is padded by its relay up to the target while the display's
@@ -83,6 +86,16 @@ pub const PATH_HOLD_MAX_S: f64 = 1.5;
 /// How far past its floor, beyond half the path's jitter, a round trip stands before the
 /// steer reads a queue.
 pub const LINK_QUEUE_MS: f64 = 40.0;
+/// Frames that go unanswered for this many of the path's least round trips, and at least
+/// `LINK_UNANSWERED_MIN_S`, with no ack in a tick, are a queue the steer cuts for though no round
+/// trip reads it (`DisplayLink::unanswered_s`). The least is a frame's longest train of pieces
+/// (`client::PIECE_TRAIN_S`): a frame the writer still cuts is not yet the path's. A page silent
+/// past `LINK_SILENT_BOUNDS` of it, or none at all, is no queue, and its target is held.
+pub const LINK_UNANSWERED_FLOORS: f64 = 10.0;
+pub const LINK_UNANSWERED_MIN_S: f64 = 1.0;
+/// A page silent for this many of those bounds while its acks are missing sits on a socket
+/// half-open; one behind a queue of seconds can fall silent for a bound when nothing reaches it.
+pub const LINK_SILENT_BOUNDS: f64 = 2.0;
 /// Bytes a frame carries for its crossing time to tell what the path carries.
 pub const LINK_MEASURE_BYTES: u64 = 4096;
 /// How long the largest frame a link has sent is kept for a peak's ceiling, at least
@@ -157,6 +170,8 @@ pub struct DisplayLink {
     pub sent_timestamps: VecDeque<(u16, f64, u64)>,
     pub last_sent_frame_id: u16,
     pub has_sent_any_frame: bool,
+    /// When the owner's page was last heard on its socket, as of the last backpressure tick.
+    page_heard_at: Option<f64>,
     /// The first send after the newest ack, cleared by every ack, a repeated one too: how
     /// long the client has said nothing of what it is sent, the stall's clock. Whether a
     /// frame awaits its ack is `awaits_ack`.
@@ -203,6 +218,9 @@ pub struct DisplayLink {
     pub link_jitter_ms: Option<f64>,
     pub link_allowance: Option<LinkAllowance>,
     pub link_path_stand: Option<PathStand>,
+    /// The floor a queue other traffic keeps raised the round trip's from, while that queue
+    /// stands: the steer learns no wall under it (`CongestionSteer::share_path`).
+    pub link_shared_from_ms: Option<f64>,
     /// The bytes of the delta frame being sent, by its id, and of the largest sent over this
     /// `FRAME_WINDOW_S` and the one before, with when this one began (`note_frame`).
     frame_bytes: (u16, u64),
@@ -389,6 +407,17 @@ impl DisplayLink {
         }
     }
 
+    /// How long the oldest frame sent after the newest one the client acked has gone
+    /// unanswered at `now`; 0 where none awaits its ack.
+    pub fn unanswered_s(&self, now: f64) -> f64 {
+        let acked = self.acked_sent_at.unwrap_or(f64::NEG_INFINITY);
+        self.sent_timestamps
+            .iter()
+            .filter(|e| e.1 > acked)
+            .map(|e| now - e.1)
+            .fold(0.0, f64::max)
+    }
+
     /// Whether the key frame the client was last sent is still crossing its path, or the
     /// queue it put there still draining; `answered` is when the socket's newest answered
     /// ping was sent.
@@ -436,7 +465,23 @@ impl DisplayLink {
             self.rtt_samples.pop_front();
         }
         self.smoothed_rtt = self.rtt_samples.iter().sum::<f64>() / self.rtt_samples.len() as f64;
-        self.rtt_floor_ms = Some(self.rtt_floors.observe(rtt_ms, now));
+        let floor_ms = self.rtt_floors.observe(rtt_ms, now);
+        // A floor that falls by a queue's worth is a queue other traffic kept leaving: the
+        // path a wall was read on is not the one the stream meets now.
+        if self
+            .rtt_floor_ms
+            .is_some_and(|before| floor_ms < before - LINK_QUEUE_MS)
+            && let Some(steer) = self.link_steer.as_mut()
+        {
+            steer.forget_wall();
+        }
+        if self
+            .link_shared_from_ms
+            .is_some_and(|from| floor_ms <= from + LINK_QUEUE_MS)
+        {
+            self.link_shared_from_ms = None;
+        }
+        self.rtt_floor_ms = Some(floor_ms);
         self.sound_note(rtt_ms, sent_bytes, now);
         self.link_acks.push_back((now, rtt_ms, sent_bytes));
         while self.link_acks.len() > LINK_ACK_HISTORY {
@@ -468,6 +513,7 @@ impl DisplayLink {
         self.link_jitter_ms = None;
         self.link_allowance = None;
         self.link_path_stand = None;
+        self.link_shared_from_ms = None;
         self.link_probe = None;
         self.sounding = Sounding::default();
     }
@@ -648,7 +694,10 @@ impl DisplayLink {
     /// The floor the steer reads a queue from after a window whose least round trip was
     /// `least_ms` (`raw_least_ms` before the frames' crossing times came off): a round trip
     /// that stands past the allowance through `LINK_PATH_WINDOWS` windows sent under
-    /// `LINK_PATH_SENT` of what the path delivered is the path's and becomes the floor.
+    /// `LINK_PATH_SENT` of what the path delivered is the path's and becomes the floor. A window
+    /// sent under a wall's cap, the stream leaving its path room, is no quiet one: its own frames'
+    /// crossing stands in the least round trip read before they came off, and a floor settled on
+    /// it early takes the other flow's queue, as it grows, for the stream's.
     pub fn settle_path_floor(&mut self, window: PathWindow, now: f64) -> f64 {
         let PathWindow {
             least_ms,
@@ -820,7 +869,26 @@ impl DisplayLink {
             .copied()
             .collect();
         let gated = !self.backpressure_enabled;
-        if window.is_empty() && (!gated || self.link_carried.unwrap_or(true)) {
+        // Frames sent and none answered past many of the path's least round trips: the path
+        // holds them, a queue of seconds that returns no round trip to read, and the tick
+        // steers as on a queue.
+        let unanswered = self.unanswered_s(now);
+        let unanswered_bound = (LINK_UNANSWERED_FLOORS * self.rtt_floor_ms.unwrap_or(0.0) / 1000.0)
+            .max(LINK_UNANSWERED_MIN_S);
+        // A page that goes on talking while none of its acks come is behind a queue; one that
+        // fell silent with them sits on a socket half-open, and a display with no page has no
+        // path: neither says anything of it.
+        let silent_s = self
+            .page_heard_at
+            .map_or(f64::INFINITY, |heard| now - heard);
+        let unanswered_long = window.is_empty() && unanswered > unanswered_bound;
+        let held_unanswered = unanswered_long && silent_s < LINK_SILENT_BOUNDS * unanswered_bound;
+        if held_unanswered {
+            debug!(target: "ws", "Congestion control[{display_id}]: no ack for {unanswered:.2} s of frames sent (bound {unanswered_bound:.2} s): steering as on a queue");
+        } else if unanswered_long {
+            debug!(target: "ws", "Congestion control[{display_id}]: no ack for {unanswered:.2} s and the page silent for {silent_s:.2} s: its socket half-open, the target held");
+        }
+        if window.is_empty() && !held_unanswered && (!gated || self.link_carried.unwrap_or(true)) {
             // A screen that sends nothing acks nothing; with nothing in flight its path is
             // idle, which a cut target may pad to test.
             let mut outcome = SteerOutcome::default();
@@ -875,6 +943,7 @@ impl DisplayLink {
         let mut completed_bps = None;
         let delivered_bps;
         let queue_s;
+        let mut standing_s = None;
         if window.is_empty() {
             delivered_bps = 0.0;
             queue_s = LINK_QUEUE_MS / 1000.0;
@@ -921,7 +990,18 @@ impl DisplayLink {
             );
             if settled_ms != floor_ms {
                 info!(target: "ws", "Congestion control[{display_id}]: round trip floor {floor_ms:.0} -> {settled_ms:.0} ms (the rate cuts left it standing)");
+                if settled_ms > floor_ms && self.link_shared_from_ms.is_none() {
+                    debug!(target: "ws", "Congestion control[{display_id}]: another flow's queue raised the floor");
+                    self.link_shared_from_ms = Some(floor_ms);
+                }
                 floor_ms = settled_ms;
+                if let Some(steer) = self.link_steer.as_mut() {
+                    if self.link_shared_from_ms.is_some() {
+                        steer.share_path(true, delivered / 1_000.0, now);
+                    } else {
+                        steer.forget_wall();
+                    }
+                }
                 path_now = path_rate(&self.link_acks, floor_ms);
                 queued_ms = queued_round_trips(&self.link_acks, path_now);
                 stand = queued_ms
@@ -960,8 +1040,15 @@ impl DisplayLink {
             // with the relay (`ws::flight`): that stands queued as what is in the path does,
             // and is read with it, or a target a little over the path would go on until the
             // gate let the frames go.
-            let standing = least_ms - floor_ms + self.waiting_stood_ms > allowed_ms;
+            let stood_ms = least_ms - floor_ms + self.waiting_stood_ms;
+            let standing = stood_ms > allowed_ms;
             let queued = (standing || rising) && !catching_up;
+            // Past half the round trip's jitter, as the queue's allowance reads it: a window's
+            // least round trip on a jittery path wanders by that much with nothing queued.
+            if window.len() >= LINK_RISE_ACKS && !catching_up {
+                let wander_ms = jitter_ms.unwrap_or(0.0) / 2.0;
+                standing_s = Some((stood_ms - wander_ms).max(0.0) / 1000.0);
+            }
             if rising && !standing {
                 // A queue that only builds stood over the row's acks, not the window's: what
                 // the path delivered over them is its capacity.
@@ -1003,6 +1090,8 @@ impl DisplayLink {
             }
             delivered_bps = delivered;
         }
+        // Frames out past the bound with no ack in the tick stand queued for as long.
+        let queue_s = if held_unanswered { unanswered } else { queue_s };
         let current = self.video_bitrate_kbps(target);
         if let (Some(offered), Some(measured)) = (offered_bps, measured_bps)
             && !window.is_empty()
@@ -1026,6 +1115,11 @@ impl DisplayLink {
             }
         }
         let steer = self.link_steer.get_or_insert_with(CongestionSteer::default);
+        steer.share_path(
+            self.link_shared_from_ms.is_some(),
+            delivered_bps / 1_000.0,
+            now,
+        );
         // Delivery reads a narrowed link on the tick its queue stands; held to the drain of the
         // cut before, the target the faster path set would keep filling it until the hold ran
         // out.
@@ -1041,12 +1135,15 @@ impl DisplayLink {
                 loss: 0.0,
                 now,
                 queue_s: Some(queue_s),
-                offered_bps: steer_offered_bps,
-                acked_offered_bps: steer_acked_bps,
+                // Frames that go unanswered are the path's limit, not the stream's, however
+                // little of it the tick offered.
+                offered_bps: steer_offered_bps.filter(|_| !held_unanswered),
+                acked_offered_bps: steer_acked_bps.filter(|_| !held_unanswered),
                 capacity_bps,
                 probed: false,
                 pacer_dropped: false,
                 pace_bps: None,
+                standing_s,
             })
             .round();
         let restored = steer.restored;
@@ -1059,7 +1156,8 @@ impl DisplayLink {
         {
             self.peak_settled = false;
         }
-        if steer.cap_probing {
+        // A lift past a wall is judged on the steer's own ticks.
+        if steer.cap_probing && steer.wall_kbps().is_none() {
             self.sounding.armed_until = now + sounding::ARMED_CAP_S;
         }
         self.link_kbps = Some(rate);
@@ -1411,6 +1509,7 @@ impl DisplayLink {
             / client_fps.max(1.0)
             * 1000.0;
         self.paced_bps = effects.paced_bps();
+        self.page_heard_at = effects.heard_at();
         self.waiting_stood_ms = waited_ms.min(self.waiting_ms);
         let allowed_desync_frames = input.allowed_desync_ms / 1000.0 * client_fps;
         let floor_ms = self.rtt_floor_ms.unwrap_or(0.0);
@@ -2441,6 +2540,84 @@ mod tests {
         assert!(c.reprobed_stall >= 1, "{c:?}");
     }
 
+    /// Frames go out and none is answered: a path holding seconds of queue returns no round
+    /// trip, and the steer cuts once the oldest of them has waited past the bound, where a
+    /// still screen, which sends nothing, keeps its rate.
+    #[test]
+    fn frames_no_ack_answers_are_cut_for_as_a_queue() {
+        let mut s = Steer::new();
+        let mut t = s.flat(30.0, 0.0, 6.0, None);
+        let before = s.current();
+        let mut id = 1000u16;
+        for _ in 0..40 {
+            t = ((t + 0.05) * 1000.0).round() / 1000.0;
+            id = id.wrapping_add(1);
+            s.state.note_send(id, 25_000, t);
+            s.state.page_heard_at = Some(t);
+            if ((t * 2.0) - (t * 2.0).round()).abs() < 1e-6 {
+                s.steer(t);
+            }
+        }
+        assert!(s.current() < before * 0.8, "{} after {before}", s.current());
+        // A stream that offers far under its target (frames a relay leaves out) is held by the
+        // path all the same when nothing it sent is answered.
+        let mut sparse = Steer::new();
+        let mut t = sparse.flat(30.0, 0.0, 6.0, None);
+        let before = sparse.current();
+        for _ in 0..8 {
+            t = ((t + 0.5) * 1000.0).round() / 1000.0;
+            id = id.wrapping_add(1);
+            sparse.state.note_send(id, 2_000, t);
+            sparse.state.page_heard_at = Some(t);
+            sparse.steer(t);
+        }
+        assert!(
+            sparse.current() < before * 0.8,
+            "{} after {before}",
+            sparse.current()
+        );
+        // A page silent past two bounds while its acks are missing sits on a socket half-open:
+        // held.
+        let mut half_open = Steer::new();
+        let mut t = half_open.flat(30.0, 0.0, 6.0, None);
+        let before = half_open.current();
+        half_open.state.page_heard_at = Some(t - 1.0);
+        for _ in 0..8 {
+            t = ((t + 0.5) * 1000.0).round() / 1000.0;
+            id = id.wrapping_add(1);
+            half_open.state.note_send(id, 25_000, t);
+            half_open.steer(t);
+        }
+        assert_eq!(
+            half_open.current(),
+            before,
+            "a half-open socket's target is held"
+        );
+        // Nor is a display whose page is gone (none heard at all) steered for its silence.
+        let mut gone = Steer::new();
+        let mut t = gone.flat(30.0, 0.0, 6.0, None);
+        let before = gone.current();
+        gone.state.page_heard_at = None;
+        for _ in 0..8 {
+            t = ((t + 0.5) * 1000.0).round() / 1000.0;
+            id = id.wrapping_add(1);
+            gone.state.note_send(id, 25_000, t);
+            gone.steer(t);
+        }
+        assert_eq!(
+            gone.current(),
+            before,
+            "a display with no page keeps its target"
+        );
+        let mut still = Steer::new();
+        let t = still.flat(30.0, 0.0, 6.0, None);
+        let kept = still.current();
+        for k in 1..=4 {
+            still.steer(t + f64::from(k) * 0.5);
+        }
+        assert_eq!(still.current(), kept, "a still screen keeps its rate");
+    }
+
     /// The capture's encoder, as far as the steer reaches it.
     #[derive(Default)]
     struct Module {
@@ -2708,7 +2885,13 @@ mod tests {
             p.pad_bps == 0.0 && t - quiet_from < PathProbe::QUIET_S,
             "nothing pads again for QUIET_S"
         );
-        p.run(20.0, t, 6.0, Some(100.0), Some(2500.0));
+        let t = p.run(20.0, t, 6.0, Some(100.0), Some(2500.0));
+        assert!(
+            p.calls.iter().rev().take(8).all(|c| *c == 0.0),
+            "nor the probe due after it, the first since the rate it read, skipped: {:?}",
+            &p.calls[p.calls.len().saturating_sub(8)..]
+        );
+        p.run(20.0, t, 2.0 * PathProbe::QUIET_S, Some(100.0), Some(2500.0));
         assert!(
             p.calls.iter().rev().take(8).any(|c| *c > 0.0),
             "after which a probe pads again: {:?}",
@@ -3476,13 +3659,79 @@ mod tests {
         (t, floors)
     }
 
+    /// While a queue other traffic keeps holds the floor raised the steer learns no wall, as a
+    /// stream climbing for its share needs; once the floor falls back the share is over.
+    #[test]
+    fn a_floor_other_traffic_raised_holds_no_wall_until_it_falls() {
+        let mut s = Steer::new();
+        let mut q = 0.0;
+        let (mut t, _) = shared_path(&mut s, &mut q, 0.0, 30.0, 1000.0, 1500.0, 0.0);
+        let mut walled = 0;
+        let mut raised = false;
+        for _ in 0..60 {
+            let (next, floors) = shared_path(&mut s, &mut q, t, 1.0, 300.0, 1500.0, 65.0);
+            t = next;
+            if floors.last().is_some_and(|f| *f > 80.0) {
+                raised = true;
+                assert!(s.state.link_shared_from_ms.is_some_and(|from| from < 25.0));
+                walled += usize::from(
+                    s.state
+                        .link_steer
+                        .as_ref()
+                        .is_some_and(|steer| steer.wall_kbps().is_some()),
+                );
+            }
+        }
+        assert!(raised && walled == 0, "{raised} {walled}");
+        let (_, floors) = shared_path(&mut s, &mut q, t, 2.0, 300.0, 1500.0, 0.0);
+        assert!(
+            floors[0] < 25.0 && s.state.link_shared_from_ms.is_none(),
+            "{floors:?}"
+        );
+    }
+
+    /// A queue other traffic keeps standing becomes the floor of a stream it cut to under half
+    /// what the path delivered (the other flow took most of it), and the stream keeps its share;
+    /// one that learned its path's wall and keeps the path rides the wall through it, the floor
+    /// where it was.
     #[test]
     fn a_queue_other_traffic_keeps_standing_becomes_the_floor() {
+        let mut walled = Steer::new();
+        let mut walled_q = 0.0;
+        let (t, _) = shared_path(&mut walled, &mut walled_q, 0.0, 30.0, 1000.0, 1500.0, 0.0);
+        assert!(
+            walled
+                .state
+                .link_steer
+                .as_ref()
+                .is_some_and(|steer| steer.wall_kbps().is_some())
+        );
+        let cuts = walled.rates().len();
+        let (_, floors) = shared_path(&mut walled, &mut walled_q, t, 60.0, 1000.0, 1500.0, 65.0);
+        let late: Vec<i64> = walled.rates()[cuts..]
+            .iter()
+            .rev()
+            .take(10)
+            .copied()
+            .collect();
+        assert!(
+            floors.iter().all(|f| *f < 25.0)
+                && *late.iter().min().unwrap() >= 900
+                && walled.current() >= 900.0,
+            "{late:?} {} {floors:?}",
+            walled.current()
+        );
         let mut s = Steer::new();
         let mut q = 0.0;
         let (t, _) = shared_path(&mut s, &mut q, 0.0, 30.0, 1000.0, 1500.0, 0.0);
         let cuts = s.rates().len();
-        let (t, floors) = shared_path(&mut s, &mut q, t, 60.0, 1000.0, 1500.0, 65.0);
+        let (t, floors) = shared_path(&mut s, &mut q, t, 60.0, 300.0, 1500.0, 65.0);
+        eprintln!(
+            "RATES {:?} {} {:?}",
+            &s.rates()[cuts..],
+            s.current(),
+            floors
+        );
         let settled = floors.iter().position(|f| *f > 80.0);
         assert!(
             settled.is_some_and(|i| i <= 10) && (85.0..=90.0).contains(floors.last().unwrap()),
@@ -3491,11 +3740,11 @@ mod tests {
         let rates = s.rates();
         let late: Vec<i64> = rates[cuts..].iter().rev().take(10).copied().collect();
         assert!(
-            !late.is_empty() && *late.iter().min().unwrap() > 500 && s.current() > 700.0,
+            !late.is_empty() && *late.iter().min().unwrap() > 200 && s.current() > 250.0,
             "{late:?} {}",
             s.current()
         );
-        let (_, floors) = shared_path(&mut s, &mut q, t, 2.0, 1000.0, 1500.0, 0.0);
+        let (_, floors) = shared_path(&mut s, &mut q, t, 2.0, 300.0, 1500.0, 0.0);
         assert!(
             floors[0] < 25.0,
             "a lower round trip lowers the floor again at once: {floors:?}"

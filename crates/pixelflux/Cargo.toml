@@ -40,7 +40,6 @@ wayland-scanner = "0.31"
 wayland-backend = "0.3"
 bitflags = "2"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
-wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
 memmap2 = "0.9"
 turbojpeg = "1.3" 
@@ -93,12 +92,18 @@ features = ["cuda"]
 # Criterion under `cargo bench`.
 criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
 tempfile = "3"
+# The equivalence properties of the conversion kernels (src/encoders/convert.rs).
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "encode"
 harness = false
 # The encoders a release ships: libx264 is the software H.264 of a `gpl` build alone.
 required-features = ["gpl"]
+
+[[bench]]
+name = "convert"
+harness = false
 
 [features]
 default = ["gpl"]
@@ -125,7 +130,7 @@ openh264 = ["codec-sys/kvazaar"]
 # Selkies' fork: upstream 928d4a9b with the commits of its `selkies` branch on top.
 [dependencies.smithay]
 git = "https://github.com/selkies-project/smithay"
-rev = "e84120286a741eb7b2715b4fddf104067419f248"
+rev = "6012d9ac817dbb108064fc167b3ceb5b799227f4"
 default-features = false
 features = [
     "backend_drm",

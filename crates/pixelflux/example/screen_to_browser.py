@@ -239,6 +239,7 @@ async def send_stripes_task(websocket, queue):
     except asyncio.CancelledError:
         # This happens when the main handler cancels us during cleanup.
         print(f"Send task was canceled for {websocket.remote_address}.")
+        raise
 
     except Exception as e:
         # Catch any other unexpected errors.
@@ -380,8 +381,7 @@ async def websocket_handler(websocket):
 
         if send_task and not send_task.done():
             send_task.cancel()
-            try: await send_task
-            except asyncio.CancelledError: pass
+            await asyncio.wait([send_task])
 
         if client_module:
             loop = asyncio.get_running_loop()

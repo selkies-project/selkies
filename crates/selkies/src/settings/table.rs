@@ -622,6 +622,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "resize_min_short_side",
+        kind: Kind::Int,
+        default: "0",
+        help: "Smallest shorter side, in pixels, that dynamic resizing asks for, in portrait and landscape alike. A browser window whose resolution would fall under it, such as a phone's, is given a larger desktop scaled up on both sides by one factor, so the aspect ratio holds, and the browser draws it down to the window; the longer side still stops at 4080. 0 turns it off. A manual resolution is left as it is.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: Some(0.0),
+        max: Some(4080.0),
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "scaling_dpi",
         kind: Kind::Enum,
         default: "96",
@@ -682,6 +696,34 @@ pub static DEFINITIONS: &[SettingDef] = &[
         kind: Kind::Bool,
         default: "True",
         help: "Synchronize the clipboard as the session and the browser change it, so a copy on either side is ready to paste on the other without asking. Turn it off to move clipboard content only when the user asks for it, through the side menu's clipboard box, which suits a session whose content should not follow the user out of it by accident. The direction settings still bound what moves either way. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "clipboard_send",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Whether the page sends what the browser copies to the session, where the page holds no pick of its own: the dashboard's \"Send to session\" switch starts there. Clients may override per user unless the value is locked, which also hides the switch. `enable_clipboard` still bounds the direction: a direction it refuses stays closed whatever this says.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "clipboard_receive",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Whether the page puts what the session copies on the browser's clipboard, where the page holds no pick of its own: the dashboard's \"Receive from session\" switch starts there. Clients may override per user unless the value is locked, which also hides the switch. `enable_clipboard` still bounds the direction: a direction it refuses stays closed whatever this says.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -776,10 +818,66 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "ime_preedit",
+        kind: Kind::Enum,
+        default: "remote",
+        help: "Where the text a client input method is composing is shown before it is committed. remote: typed into the session's program as keys, replaced as it changes, and taken back with BackSpace at the commit, so it shows at the caret the program draws. page: shown in a box over the stream, at the caret the session reports or else where the page was last clicked, and only the commit is sent. Choose page where programs act on each key: one that completes inline, such as a browser's address bar, keeps a letter of the preedit in front of the commit, and an editor in a command mode or a game takes the letters as commands. The on-screen keyboard's text field sends its text as it changes in either mode. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &["remote", "page"],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "mac_option_as_alt",
         kind: Kind::Bool,
         default: "False",
         help: "Send an Apple client's Option keys as Alt_L and Alt_R so Alt shortcuts (such as M-f/M-b in a terminal or Alt+letter bindings) reach the session as Alt chords instead of macOS level-3 composition. Off, Option composes special characters and dead-key accents from the client layout. On, Option-composed characters and Option dead keys are no longer typed from the Mac, and with mac_cmd_as_ctrl on as well, Command+Option chords arrive as Super+Alt chords rather than Control+Alt. Only Apple clients read it. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "media_player",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Follow the session's media players and offer a Media Player panel for them: what plays, with its artwork, and play, pause, next, previous, seeking, shuffle, repeat, and the player's own volume, as far as the player takes them. Players are read off the session bus (MPRIS), which Spotify, VLC, and the browsers among others take part in. Only the primary display's controller pages are told what plays. Off, the session bus is not followed, and media_artwork and media_keys have nothing to act on.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "media_artwork",
+        kind: Kind::Bool,
+        default: "True",
+        help: "Show the artwork of what plays, in the Media Player panel and in the client system's media controls. The server reads the picture the player names, from a file or over the web, once a page with this on asks for it, and serves the page a new image of it. Off, the page shows the Selkies logo and asks for none; locked off, the server reads none. Needs media_player. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "media_keys",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Hand the client machine's media keys (play, pause, stop, next, and previous) to the session's current media player, whichever application has the focus there: the page presents itself to the browser as that player, with its title, artist, artwork, and position, so the system's own media controls show and drive it. With several players, the keys go to the one picked in the Media Player panel, else to the one that started playing last, as long as it has sound; a player that has yet to play never takes over on its own, and without one to go to the page leaves the keys alone. The page holds the keys by playing a tone below hearing, and asks for a click or a key first where the browser wants one before any sound. Needs media_player. Clients may override per user unless the value is locked.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -821,7 +919,21 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "ui_title",
         kind: Kind::Str,
         default: "Selkies",
-        help: "Title in the dashboard's header, and of the browser tab when set.",
+        help: "Title in the dashboard's header. When set, it also names the installed app and the browser tab, unless ui_app_name does.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
+        name: "ui_app_name",
+        kind: Kind::Str,
+        default: "",
+        help: "Name of the installed app and of the browser tab from the page's first paint, in place of ui_title, which then titles only the dashboard's header. Unset or blank, ui_title names them where it is set, else the web root's manifest and page do.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -836,6 +948,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         kind: Kind::Str,
         default: "",
         help: "Absolute path to an image served as the dashboard's icon, favicon, and installed-app icon in place of Selkies' own.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
+        name: "ui_unfocused_image",
+        kind: Kind::Str,
+        default: "logo",
+        help: "What covers the page while its window is unfocused, for users who turn on \"Hide when unfocused\" in the Screen settings: 'logo' for the Selkies logo on black, 'none' for plain black, or the absolute path to an image shown on black. An image that cannot be read leaves the logo.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -1644,6 +1770,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "video_lossless_still",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Send the exact pixels of a still screen beside a video stream whose chroma is subsampled (not full color), which the page lays over the video until that part of the screen changes: once the screen holds still for 300 ms, at most every 500 ms, lossless PNG tiles of what changed since, the whole screen first, a refresh past 4 MiB left to the video. Captures that hold their frames on the host and are told every change send them: Wayland's readback and shared-memory frames and an X server that shares its framebuffer (the images' Xvfb); a zero-copy session and an X server read through XShm and XDamage do not.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: true,
+    },
+    SettingDef {
         name: "second_screen",
         kind: Kind::Bool,
         default: "True",
@@ -2389,7 +2529,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "js_socket_path",
         kind: Kind::Str,
         default: "",
-        help: "Directory for the Selkies Input Interposer sockets (selkies_js{0-3}.sock, selkies_event{1000-1003}.sock). Empty uses XDG_RUNTIME_DIR, the session's private directory, and /tmp where that is unset; the interposer looks in the same place.",
+        help: "Directory for the Selkies Input Interposer sockets (selkies_js{0-3}.sock, selkies_event{1000-1003}.sock). Empty uses XDG_RUNTIME_DIR, the session's private directory, and where that is unset /tmp/selkies-<uid>, made for the user alone (mode 0700, refused otherwise); the interposer looks in the same place.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -2403,7 +2543,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "webcam_socket_path",
         kind: Kind::Str,
         default: "",
-        help: "Directory for the Selkies V4L2 Interposer webcam socket (selkies_webcam0.sock). Empty uses XDG_RUNTIME_DIR, the session's private directory, and /tmp where that is unset; the interposer looks in the same place.",
+        help: "Directory for the Selkies V4L2 Interposer webcam socket (selkies_webcam0.sock). Empty uses XDG_RUNTIME_DIR, the session's private directory, and where that is unset /tmp/selkies-<uid>, made for the user alone (mode 0700, refused otherwise); the interposer looks in the same place.",
         env_vars: &[],
         allowed: &[],
         value_range: None,
@@ -3011,6 +3151,10 @@ impl Settings {
         self.int_value("manual_height")
     }
 
+    pub fn resize_min_short_side(&self) -> i64 {
+        self.int_value("resize_min_short_side")
+    }
+
     pub fn scaling_dpi(&self) -> &str {
         self.str_value("scaling_dpi")
     }
@@ -3051,8 +3195,24 @@ impl Settings {
         self.bool_setting("keyboard_keys_only")
     }
 
+    pub fn ime_preedit(&self) -> &str {
+        self.str_value("ime_preedit")
+    }
+
     pub fn mac_option_as_alt(&self) -> BoolSetting {
         self.bool_setting("mac_option_as_alt")
+    }
+
+    pub fn media_player(&self) -> BoolSetting {
+        self.bool_setting("media_player")
+    }
+
+    pub fn media_artwork(&self) -> BoolSetting {
+        self.bool_setting("media_artwork")
+    }
+
+    pub fn media_keys(&self) -> BoolSetting {
+        self.bool_setting("media_keys")
     }
 
     pub fn atspi_caret(&self) -> BoolSetting {
@@ -3067,8 +3227,16 @@ impl Settings {
         self.str_value("ui_title")
     }
 
+    pub fn ui_app_name(&self) -> &str {
+        self.str_value("ui_app_name")
+    }
+
     pub fn ui_icon(&self) -> &str {
         self.str_value("ui_icon")
+    }
+
+    pub fn ui_unfocused_image(&self) -> &str {
+        self.str_value("ui_unfocused_image")
     }
 
     pub fn ui_show_logo(&self) -> BoolSetting {
@@ -3297,6 +3465,10 @@ impl Settings {
 
     pub fn video_paintover_burst_frames(&self) -> (Num, Num) {
         self.range_value("video_paintover_burst_frames")
+    }
+
+    pub fn video_lossless_still(&self) -> BoolSetting {
+        self.bool_setting("video_lossless_still")
     }
 
     pub fn second_screen(&self) -> BoolSetting {

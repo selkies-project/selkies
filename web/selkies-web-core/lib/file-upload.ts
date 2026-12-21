@@ -228,7 +228,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         }
         const detail = (event as CustomEvent<Record<string, unknown>> | undefined)?.detail as { directory?: unknown } | undefined;
         const directory = detail?.directory;
-        pickerDirectory = typeof directory === 'string' ? directory.replace(/^\/+|\/+$/g, '') : '';
+        pickerDirectory = typeof directory === 'string' ? directory.split('/').filter(Boolean).join('/') : '';
         const hiddenInput = elementByTag('globalFileInput', 'input');
         if (!hiddenInput) {
             console.error("Global file input not found!");

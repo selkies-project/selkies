@@ -1337,9 +1337,10 @@ fn copy_shm(
         if width == 0 || height == 0 || offset + stride * height > len || width * bpp > stride {
             return None;
         }
-        // SAFETY: the pool is mapped for `len` bytes and the rows read stay within it, as
-        // checked above; with_buffer_contents holds the pool for the duration.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), stride * height) };
+        // SAFETY: the pool is mapped for `len` bytes, which with_buffer_contents holds for the
+        // duration; the rows read lie within them, as checked above.
+        let bytes =
+            &unsafe { std::slice::from_raw_parts(ptr, len) }[offset..offset + stride * height];
         let mut tight = Vec::with_capacity(width * bpp * height);
         for row in bytes.chunks_exact(stride) {
             tight.extend_from_slice(&row[..width * bpp]);
@@ -1968,19 +1969,7 @@ fn move_to_output_under(state: &mut AppState, window: &Window, rect: Rect) {
         if let Some(old) = old_output {
             old.leave(&surface);
         }
-        new_output.enter(&surface);
-        let scale = new_output.current_scale().fractional_scale();
-        with_states(&surface, |states| {
-            smithay::wayland::compositor::send_surface_state(
-                &surface,
-                states,
-                scale.ceil() as i32,
-                OutputTransform::Normal,
-            );
-            smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                fs.set_preferred_scale(scale);
-            });
-        });
+        crate::wayland::frontend::show_on_output(&surface, &new_output);
     }
 }
 

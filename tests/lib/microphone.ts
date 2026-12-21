@@ -79,12 +79,14 @@ export const waitStatus = (page: Page, value: boolean, timeoutS = 20): Promise<b
 /**
  * The full Chromium build (new headless mode) or the system Chrome E2E_CHROME
  * names: the headless shell has no media capture. The fake device plays a
- * tone into getUserMedia.
+ * tone into getUserMedia. Without `granted` the page starts with no
+ * microphone permission, as one that has not asked yet: Chromium names no
+ * device to it.
  */
-export async function launchMic(url: string, mode: string): Promise<[Browser, Page, string[]]> {
+export async function launchMic(url: string, mode: string, granted = true): Promise<[Browser, Page, string[]]> {
     const executablePath = process.env.E2E_CHROME || undefined;
     const browser = await chromium.launch({ headless: true, args: [...BROWSER_ARGS, '--use-fake-device-for-media-stream'], ...(executablePath ? { executablePath } : { channel: 'chromium' }) });
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, permissions: ['microphone'] });
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, permissions: granted ? ['microphone'] : [] });
     await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
     await ctx.addInitScript({ content: MIC_JS });
     const page = await ctx.newPage();

@@ -69,8 +69,9 @@
  * `gamepadControl`, `clipboardUpdateFromUI`, `clipboardImageUpdate`,
  * `clipboardCopySecret`, `audioDeviceSelected`, `requestFullscreen`, `setSynth`,
  * `showVirtualKeyboard`, `setAntiAliasing`, `setUseBrowserCursors`, `setRawPointerMotion`,
- * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setMacOptionAsAlt`, `setTrackpadSpeed`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
- * `setColorScheme` (lib/color-scheme.ts, which takes it itself), plus the `requestFileUpload` DOM
+ * `setMacCmdAsCtrl`, `setMacCtrlClickAsRightClick`, `setKeyboardKeysOnly`, `setImePreedit`, `setMacOptionAsAlt`, `setMediaKeys`, `setMediaArtwork`, `mediaControl` and `mediaPanelOpen` (lib/media-player.ts), `setTrackpadSpeed`, `setTouchScroll`, `setGamepadRumble`, `touchinput:trackpad`, `touchinput:touch`, `statsOpen`,
+ * `setColorScheme` (lib/color-scheme.ts, which takes it itself), `pagePing`, answered with
+ * `pagePong` (lib/page-ping.ts), plus the `requestFileUpload` DOM
  * event. Window messages posted: `sidebarButtonStatusUpdate`,
  * `pipelineStatusUpdate`, `effectiveCursorState`, `scalingDpiFollowed`,
  * `screenScalingChanged` (lib/screen-scaling.ts),
@@ -89,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -99,12 +100,16 @@ import { installAuthGuard } from './lib/auth-guard.ts';
 import { getSessionToken, installSessionCookie, sessionAuthHeaders } from './lib/session-token.ts';
 import { urlFragmentKeyword } from './lib/page-url.ts';
 import { titleFromSettings } from './lib/page-title.ts';
-import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC } from './lib/conditional-settings.ts';
+import { storageKeyForServerKey, resolveSpec, HIDPI_SPEC, clipboardDirectionOpen } from './lib/conditional-settings.ts';
 import { createInputToggles } from './lib/input-toggles.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
+import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
+import { createMediaKeys } from './lib/media-keys.ts';
+import { createMediaPlayer } from './lib/media-player.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit, tenBitFormat, canReceiveEncoder, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, serverAnswers, rememberCcStart, forgetCcStart } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
+import { createPagePings } from './lib/page-ping.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
 import { forwardAppsEvent } from './lib/app-commands.ts';
@@ -126,7 +131,9 @@ import type { DisplayLayouts, RoleVerdict } from './lib/input.ts';
 import { isRoleVerdict } from './lib/input.ts';
 import type { FramerateSpan } from './lib/display-refresh.ts';
 import type { ServerSettingEntry } from './lib/conditional-settings.ts';
-import { errorName, messageOf, stringOr } from './lib/narrow.ts';
+import { createResumedFrame } from './lib/resumed-frame.ts';
+import { createStillOverlay } from './lib/still-overlay.ts';
+import { errorName, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 import { installConsoleDiagnostics } from './lib/diagnostics.ts';
 
 installAuthGuard();
@@ -143,7 +150,7 @@ let detectedKeyboardLayout: string | null = null;
 let persistentSettingsSent = false;
 /** The live WebRTCClient, mirrored here for module-scope consumers. */
 let activeWebrtcClient: WebRTCClient | null = null;
-detectKeyboardLayout().then((layout: string | null): void => {
+void detectKeyboardLayout().then((layout: string | null): void => {
     detectedKeyboardLayout = layout;
     if (layout && persistentSettingsSent && activeWebrtcClient) {
         try {
@@ -449,6 +456,19 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	var videoConnected = "";
 	var statWatchEnabled = false;
 	var webrtc: WebRTCClient | null = null;
+	const pagePings = createPagePings();
+	/**
+	 * Sends a page's ping on the input channel. A connection that `failed` does
+	 * not come back, though its channel can still read open; one that is
+	 * `disconnected` can, and its channel then carries the ping.
+	 * @param key The ping's number.
+	 * @returns Whether there was a connection to send it on.
+	 */
+	const sendPagePing = (key: number): boolean => {
+		if (!webrtc?.dataChannelOpen() || videoConnected === 'failed') return false;
+		webrtc.sendDataChannelMessage(`_sent,${key}`);
+		return true;
+	};
 	/** The cumulative counters of the last stats tick, null until one ran with the stats open. */
 	let statsBaseline: ({ pc: RTCPeerConnection; counts: Record<string, number>; opened: Record<string, number> } & Record<'at' | 'bytes' | 'framesDecoded' | 'totalDecodeTime' | 'jitterBufferDelay' | 'jitterBufferEmittedCount' | 'audioJitterBufferDelay' | 'audioJitterBufferEmittedCount' | 'micBytes' | 'webcamBytes', number>) | null = null;
 	/** `MediaCapabilities` on the stream's configuration, asked once per configuration. */
@@ -606,6 +626,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const isChromiumBrand = brands.some((b: { brand: string; version: string; }): boolean => /Chromium|Google Chrome/.test(b.brand));
 		return (isChromiumBrand || typeof window.chrome !== 'undefined') && !isIOS && !isFirefox && !isCriOS;
 	})();
+	/** The still screen's exact pixels over the stream's `<video>` (lib/still-overlay.ts). */
+	const stillOverlay = createStillOverlay(() => [videoElement], isChromium);
 
 	const clipboardSync = createClipboardSync({
 		isChromium,
@@ -651,7 +673,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
         playerInputTargetIndex = undefined;
     } else if (hash.startsWith('#player')) {
         clientRole = CLIENT_VIEWER;
-        const playerNum = parseInt(hash.substring(7), 10);
+        const playerNum = Number.parseInt(hash.substring(7), 10);
         clientSlot = playerNum || null;
         if (playerNum >= 2 && playerNum <= 4) {
             detectedSharedModeType = `player${playerNum}`;
@@ -697,6 +719,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let serverFingerScroll = false;
 	/** Whether the session takes a pen's pressure, tilt and eraser (the display config's `pen`). */
 	let serverPen = false;
+	/** Whether the session's gamepad slots take a pad's motion (the display config's `gamepad_motion`). */
+	let serverGamepadMotion = false;
 	/** Stream pixels per CSS pixel this page requests and draws at (lib/stream-density.ts). */
 	function streamDensity(): number {
 		return streamDensityOf({ useCssScaling, localScale: scalingDPI / 96, manual: window.manualResolution,
@@ -707,6 +731,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	let appliedStreamDensity = 0;
 	/** The density the last SETTINGS reported as the display scale. */
 	let reportedStreamDensity = 0;
+	/**
+	 * The operator's floor on the shorter side of an automatic request
+	 * (`resize_min_short_side`); 0 for none. Stored as it arrives and read back on
+	 * load, so a reload's first request is already floored rather than shrinking
+	 * the live desktop until the settings come.
+	 */
+	let resizeMinShortSide = 0;
 	/** The scale the last SETTINGS published, reconciled when the realized buffer settles. */
 	let reportedDisplayScale = 0;
 	/**
@@ -727,7 +758,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const PER_DISPLAY_SETTINGS = [
 		'framerate', 'video_crf', 'video_fullcolor', 'video_10bit',
 		'video_streaming_mode', 'use_cpu', 'cpu_encode_threading',
-		'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality',
+		'video_paintover_crf', 'video_paintover_burst_frames', 'use_paint_over_quality', 'video_lossless_still',
 		'manual_resolution', 'manual_width', 'manual_height',
 		'encoder', 'scaleLocallyManual', 'use_browser_cursors', 'rate_control_mode',
 		'video_bitrate', 'force_aligned_resolution', 'scaling_dpi'
@@ -748,14 +779,14 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const getIntParam = <D extends number | null>(key: string, default_value: D): number | D => {
 		const prefixedKey = storageKeyFor(key);
 		const value = window.localStorage.getItem(prefixedKey);
-		return (value === null || value === undefined) ? default_value : parseInt(value);
+		return (value === null || value === undefined) ? default_value : Number.parseInt(value);
 	};
 	/** Like getIntParam but keeps fractions: range-bounded settings can be floats. */
 	const getFloatParam = <D>(key: string, default_value: D): number | D => {
 		const prefixedKey = storageKeyFor(key);
 		const value = window.localStorage.getItem(prefixedKey);
-		const parsed = parseFloat(value ?? '');
-		return (value === null || value === undefined || isNaN(parsed)) ? default_value : parsed;
+		const parsed = Number.parseFloat(value ?? '');
+		return (value === null || value === undefined || Number.isNaN(parsed)) ? default_value : parsed;
 	};
 	const setIntParam = (key: string, value: number | null): void => {
 		const prefixedKey = storageKeyFor(key);
@@ -822,7 +853,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const finalSetting = isMultiMonitorActive ? true : userPreference;
 		if (input && typeof input.setUseBrowserCursors === 'function') {
 			console.log(`Applying effective cursor setting. Multi-monitor: ${isMultiMonitorActive}, User Pref: ${userPreference}, Final: ${finalSetting}`);
-			input.setUseBrowserCursors(finalSetting);
+			void input.setUseBrowserCursors(finalSetting);
 		}
 		try {
 			window.postMessage({ type: 'effectiveCursorState', value: finalSetting }, window.location.origin);
@@ -838,6 +869,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
+	/** Whether a one-finger drag in direct touch scrolls: the dashboards' toggle, persisted here. */
+	let touchScroll = false;
 	/** Whether pads play a game's rumble: the dashboards' toggle, persisted here. */
 	let gamepadRumble = true;
 	/** Applies the rumble toggle to the input handler. */
@@ -861,7 +894,24 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	const inputToggles = createInputToggles({
 		handler: () => input,
 		readStored: (key: string): string | null => getStringParam(key, null),
+		store: (key: string, value: boolean | string): void => { if (typeof value === 'boolean') setBoolParam(key, value); else setStringParam(key, value); },
+	});
+
+	/** The client's media keys, held for the session's player (`lib/media-keys.ts`). */
+	const mediaKeys = createMediaKeys({
+		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
+		readStored: (key: string): string | null => getStringParam(key, null),
 		store: setBoolParam,
+		turned: (): void => { mediaPlayer.ask(); },
+	});
+
+	/** The session's media player, for the dashboards and the media keys (lib/media-player.ts). */
+	const mediaPlayer = createMediaPlayer({
+		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
+		readStored: (key: string): string | null => getStringParam(key, null),
+		store: setBoolParam,
+		changed: mediaKeys.follow,
+		keysOn: mediaKeys.on,
 	});
 
 	/**
@@ -898,7 +948,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			try { webrtc!.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
 		}
 		armResumeWatchdog();
-		requestWakeLock();
+		void requestWakeLock();
 	}
 
 	/** Keeps the screen awake while streaming; a no-op when held or where the API is absent. */
@@ -930,6 +980,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	let hiddenVideoPauseTimer: number | null = null;
 	let videoPausedForHiddenTab = false;
+	/** The first frame after a hidden tab's pause (lib/resumed-frame.ts). */
+	const resumedFrame = createResumedFrame();
 	/** Whether the server asked this connection's page for its tab's visibility (`page_visibility`). */
 	let pageVisibilityWanted = false;
 	/**
@@ -1033,6 +1085,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					// A feed the user stopped from the dashboard must not be resurrected on show.
 					if (!isVideoPipelineActive) return;
 					videoPausedForHiddenTab = true;
+					resumedFrame.paused();
 					try { webrtc.sendDataChannelMessage('STOP_VIDEO'); } catch (_) {}
 					console.log("Tab hidden: sent STOP_VIDEO to pause this peer's feed.");
 				}, 250);
@@ -1045,6 +1098,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		if (videoPausedForHiddenTab) {
 			videoPausedForHiddenTab = false;
+			resumedFrame.resumed();
+			resumedFrame.watch(videoElement);
 			if (webrtc) {
 				try { webrtc.sendDataChannelMessage('START_VIDEO'); } catch (_) {}
 			}
@@ -1177,11 +1232,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				}
 			}
 			else if (setting.allowed !== undefined) {
-				const isNumericEnum = !isNaN(parseFloat(setting.allowed[0]));
+				const isNumericEnum = !Number.isNaN(Number.parseFloat(setting.allowed[0]));
 				const clientValueStr = isNumericEnum
-					? getIntParam(storeKey, parseInt(String(setting.value), 10))!.toString()
+					? getIntParam(storeKey, Number.parseInt(String(setting.value), 10))!.toString()
 					: getStringParam(storeKey, setting.value);
-				const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? parseInt(String(val), 10) : val; };
+				const applyRuntime = (val: unknown): void => { window[key] = isNumericEnum ? Number.parseInt(String(val), 10) : val; };
 				if (wasUnset) {
 					applyRuntime(setting.value);
 				} else if (!(typeof clientValueStr === 'string' && setting.allowed.includes(clientValueStr))) {
@@ -1191,7 +1246,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					changes[key] = setting.value;
 				} else {
 					applyRuntime(clientValueStr);
-					if (isNumericEnum) setIntParam(storeKey, parseInt(String(clientValueStr), 10));
+					if (isNumericEnum) setIntParam(storeKey, Number.parseInt(String(clientValueStr), 10));
 					else setStringParam(storeKey, clientValueStr);
 				}
 			}
@@ -1441,12 +1496,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			'audio_bitrate', 'video_bitrate', 'enable_binary_clipboard',
 			'rate_control_mode', 'video_crf', 'use_cpu', 'cpu_encode_threading', 'force_aligned_resolution',
 			'video_fullcolor', 'video_10bit', 'video_streaming_mode', 'use_paint_over_quality',
-			'video_paintover_crf', 'video_paintover_burst_frames'
+			'video_lossless_still', 'video_paintover_crf', 'video_paintover_burst_frames'
 		];
 		const booleanSettingKeys = [
 			'manual_resolution', 'enable_binary_clipboard', 'use_cpu', 'cpu_encode_threading',
 			'video_fullcolor', 'video_10bit', 'video_streaming_mode', 'use_paint_over_quality',
-			'force_aligned_resolution'
+			'video_lossless_still', 'force_aligned_resolution'
 		];
 		const integerSettingKeys = [
 			'audio_bitrate', 'video_crf',
@@ -1476,8 +1531,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					if (booleanSettingKeys.includes(baseKey)) {
 						value = (value === 'true');
 					} else if (integerSettingKeys.includes(baseKey)) {
-						value = parseInt(value!, 10);
-						if (isNaN(value)) continue;
+						value = Number.parseInt(value!, 10);
+						if (Number.isNaN(value)) continue;
 					}
 					settingsToSend[baseKey] = value;
 				}
@@ -1740,15 +1795,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/**
 	 * The stream resolution `sendResolutionToServer` asks for `width` x `height`,
-	 * with the density it multiplied them by.
+	 * with the density it multiplied them by; an automatic one is raised to the
+	 * operator's floor (`floorStreamSize`).
 	 * @param width
 	 * @param height
 	 * @returns The width, the height, and the density.
 	 */
 	function streamResolution(width: number, height: number): number[] {
 		const dpr = window.manualResolution ? 1 : streamDensity();
-		const [w, h] = capStreamSize(alignResolution(width * dpr), alignResolution(height * dpr));
-		return [alignResolution(w), alignResolution(h), dpr];
+		let [w, h] = capStreamSize(alignResolution(width * dpr), alignResolution(height * dpr)).map(alignResolution);
+		if (!window.manualResolution) [w, h] = floorStreamSize(w, h, resizeMinShortSide, force_aligned_resolution ? 16 : 2);
+		return [w, h, dpr];
 	}
 
 	/**
@@ -1759,7 +1816,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * an auto resolution is CSS pixels times dpr unless CSS scaling is on. Both
 	 * scaled down, both sides together, until neither exceeds STREAM_SIDE_CAP
 	 * (4080), so a dpr-2 4K fullscreen never asks for a 7680-wide framebuffer
-	 * and keeps its aspect ratio.
+	 * and keeps its aspect ratio; an auto resolution whose shorter side is under
+	 * the operator's floor is scaled up to it the same way.
 	 * @param width
 	 * @param height
 	 */
@@ -2045,16 +2103,20 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * manual resolution, which the server would refuse.
 	 * @param event
 	 */
-	function handleMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'>): void {
+	function handleMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | 'data'> & Partial<Pick<MessageEvent, 'source'>>): void {
 		if (event.origin !== window.location.origin) {
 			console.warn("Received message from unexpected origin");
 			return;
 		}
 		let message = event.data;
-		if (inputToggles.pick(message.type, message.value)) return;
+		if (inputToggles.pick(message.type, message.value) || mediaKeys.pick(message.type, message.value)
+			|| mediaPlayer.pick(message.type, message.value) || mediaPlayer.control(message)) return;
 		switch(message.type) {
 			case "statsOpen":
 				streamStats.setOpen(message.open!);
+				break;
+			case "pagePing":
+				pagePings.ask(message.id, event.source, sendPagePing);
 				break;
 			case "setScaleLocally":
 				if (isSharedMode) { break; }
@@ -2092,9 +2154,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					console.log("setManualResolution ignored: the server keeps this display's size (enable_resize=false).");
 					break;
 				}
-				const width = parseInt(String(message.width), 10);
-				const height = parseInt(String(message.height), 10);
-				if (isNaN(width) || width <= 0 || isNaN(height) || height <= 0) {
+				const width = Number.parseInt(String(message.width), 10);
+				const height = Number.parseInt(String(message.height), 10);
+				if (Number.isNaN(width) || width <= 0 || Number.isNaN(height) || height <= 0) {
 					console.error('Received invalid width/height for setManualResolution:', message);
 					break;
 				}
@@ -2224,7 +2286,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					pipelinesToggledByUser.add('webcam');
 					webcamDemandRefused = false;
 					if (message.enabled) {
-						startWebcamCapture();
+						void startWebcamCapture();
 					} else {
 						stopWebcamCapture();
 					}
@@ -2248,13 +2310,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					console.log("Shared mode: Clipboard write to server blocked.");
 					break;
 				}
-				localClipboardSender.sendExplicit(message.text!);
+				void localClipboardSender.sendExplicit(message.text!);
 				break;
 			case 'printRequest':
 				printDocument(message.url!);
 				break;
 			case 'clipboardCopySecret':
-				incomingClipboard.copySecret();
+				void incomingClipboard.copySecret();
 				break;
 			case 'clipboardImageUpdate': {
 				// Every skip surfaces a notification: a dead click reads as a bug.
@@ -2284,7 +2346,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			case 'audioDeviceSelected':
 				if (message.context === 'output' && message.deviceId) {
 					preferredOutputDeviceId = message.deviceId;
-					applyOutputDevice();
+					void applyOutputDevice();
 				} else if (message.context === 'input' && message.deviceId) {
 					preferredInputDeviceId = message.deviceId;
 					if (isMicrophoneActive && webrtc && typeof webrtc.setMicrophone === 'function') {
@@ -2354,6 +2416,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					console.warn("Invalid value received for setTrackpadSpeed:", message.value);
 				}
 				break;
+			case 'setTouchScroll':
+				if (typeof message.value === 'boolean') {
+					touchScroll = message.value;
+					setBoolParam(TOUCH_SCROLL_KEY, touchScroll);
+					input?.setTouchScrollMode(touchScroll);
+				}
+				break;
 			case 'setGamepadRumble':
 				if (typeof message.value === 'boolean') {
 					gamepadRumble = message.value;
@@ -2421,30 +2490,31 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (settings.video_10bit !== undefined) passthrough.video_10bit = !!settings.video_10bit;
 		if (settings.video_streaming_mode !== undefined) passthrough.video_streaming_mode = !!settings.video_streaming_mode;
 		if (settings.use_paint_over_quality !== undefined) passthrough.use_paint_over_quality = !!settings.use_paint_over_quality;
-		if (settings.video_paintover_crf !== undefined) passthrough.video_paintover_crf = parseInt(String(settings.video_paintover_crf), 10);
-		if (settings.video_paintover_burst_frames !== undefined) passthrough.video_paintover_burst_frames = parseInt(String(settings.video_paintover_burst_frames), 10);
+		if (settings.video_lossless_still !== undefined) passthrough.video_lossless_still = !!settings.video_lossless_still;
+		if (settings.video_paintover_crf !== undefined) passthrough.video_paintover_crf = Number.parseInt(String(settings.video_paintover_crf), 10);
+		if (settings.video_paintover_burst_frames !== undefined) passthrough.video_paintover_burst_frames = Number.parseInt(String(settings.video_paintover_burst_frames), 10);
 		if (settings.force_aligned_resolution !== undefined) passthrough.force_aligned_resolution = !!settings.force_aligned_resolution;
 		if (settings.use_cpu !== undefined) passthrough.use_cpu = !!settings.use_cpu;
 		if (settings.cpu_encode_threading !== undefined) passthrough.cpu_encode_threading = !!settings.cpu_encode_threading;
 		if (settings.encoder !== undefined) passthrough.encoder = settings.encoder;
 	if (settings.displayPosition !== undefined) passthrough.displayPosition = settings.displayPosition;
 		if (settings.video_bitrate !== undefined) {
-			videoBitRate = parseInt(String(settings.video_bitrate), 10);
+			videoBitRate = Number.parseInt(String(settings.video_bitrate), 10);
 			webrtc!.sendDataChannelMessage(`vb,${videoBitRate}`);
 			storeInt('video_bitrate', videoBitRate);
 			if (!fromServer) forgetCcStart(storageDisplayId);
 		}
 		if (settings.framerate !== undefined) {
 			const followsDisplay = settings.framerate === FRAMERATE_DISPLAY;
-			storeString('framerate', followsDisplay ? FRAMERATE_DISPLAY : String(parseFloat(String(settings.framerate))));
-			const rate = followsDisplay ? requestedStreamFramerate() : parseFloat(String(settings.framerate));
+			storeString('framerate', followsDisplay ? FRAMERATE_DISPLAY : String(Number.parseFloat(String(settings.framerate))));
+			const rate = followsDisplay ? requestedStreamFramerate() : Number.parseFloat(String(settings.framerate));
 			if (typeof rate === 'number' && Number.isFinite(rate)) {
 				videoFramerate = framerateAsked = rate;
 				webrtc!.sendDataChannelMessage(`_arg_fps,${rate}`);
 			}
 		}
 		if (settings.audio_bitrate !== undefined) {
-			audioBitRate = parseInt(String(settings.audio_bitrate));
+			audioBitRate = Number.parseInt(String(settings.audio_bitrate));
 			webrtc!.sendDataChannelMessage(`ab,${audioBitRate}`);
 			storeInt('audio_bitrate', audioBitRate);
 		}
@@ -2455,8 +2525,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			console.log("Encoder switched to:", encoder);
 		}
 		if (settings.scaling_dpi !== undefined) {
-			const dpi = parseInt(String(settings.scaling_dpi), 10);
-			if (!isNaN(dpi) && dpi > 0) {
+			const dpi = Number.parseInt(String(settings.scaling_dpi), 10);
+			if (!Number.isNaN(dpi) && dpi > 0) {
 				// Not persisted: the pin belongs to the dashboard's explicit slider pick; pinning
 				// every post would freeze the DPI across displays of different devicePixelRatio.
 				scalingDPI = dpi;
@@ -2486,12 +2556,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			storeBool('clipboard_seamless', clipboard_seamless);
 		}
 		if (settings.clipboard_in_enabled !== undefined) {
-			clipboard_in_enabled = !!settings.clipboard_in_enabled;
-			storeBool('clipboard_in_enabled', clipboard_in_enabled);
+			storeBool('clipboard_in_enabled', !!settings.clipboard_in_enabled);
+			clipboard_in_enabled = clipboardDirectionOpen(lastServerSettings, 'in', String(!!settings.clipboard_in_enabled));
 		}
 		if (settings.clipboard_out_enabled !== undefined) {
-			clipboard_out_enabled = !!settings.clipboard_out_enabled;
-			storeBool('clipboard_out_enabled', clipboard_out_enabled);
+			storeBool('clipboard_out_enabled', !!settings.clipboard_out_enabled);
+			clipboard_out_enabled = clipboardDirectionOpen(lastServerSettings, 'out', String(!!settings.clipboard_out_enabled));
 		}
 		if (settings.use_css_scaling !== undefined) {
 			// Routed through the dashboard toggle's flow so the value reaches every layer.
@@ -2507,6 +2577,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		// Never persisted: only a dashboard pick persists a toggle.
 		inputToggles.push(settings);
+		mediaKeys.push(settings);
+		mediaPlayer.push(settings);
 		if (settings.rate_control_mode !== undefined) {
 			rateControlMode = String(settings.rate_control_mode);
 			webrtc!.sendDataChannelMessage(`_rc,${rateControlMode}`);
@@ -2515,7 +2587,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			console.log(`Rate control mode set to ${rateControlMode}`);
 		}
 		if (settings.video_crf !== undefined) {
-			crf = parseInt(String(settings.video_crf), 10);
+			crf = Number.parseInt(String(settings.video_crf), 10);
 			webrtc!.sendDataChannelMessage(`_crf,${crf}`);
 			storeInt('video_crf', crf);
 			console.log(`Video CRF set to ${crf}`);
@@ -2563,11 +2635,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		console.log('[display] Streaming with what the display does:', changed);
 		for (const [name, value] of Object.entries(changed)) window[name] = value;
 		if (changed.encoder !== undefined) encoder = String(changed.encoder);
-		if (changed.video_crf !== undefined) crf = parseInt(String(changed.video_crf), 10);
-		if (changed.video_bitrate !== undefined) videoBitRate = parseInt(String(changed.video_bitrate), 10);
-		if (changed.audio_bitrate !== undefined) audioBitRate = parseInt(String(changed.audio_bitrate), 10);
+		if (changed.video_crf !== undefined) crf = Number.parseInt(String(changed.video_crf), 10);
+		if (changed.video_bitrate !== undefined) videoBitRate = Number.parseInt(String(changed.video_bitrate), 10);
+		if (changed.audio_bitrate !== undefined) audioBitRate = Number.parseInt(String(changed.audio_bitrate), 10);
 		if (changed.rate_control_mode !== undefined) rateControlMode = String(changed.rate_control_mode);
-		const rate = parseFloat(String(changed.framerate));
+		const rate = Number.parseFloat(String(changed.framerate));
 		if (Number.isFinite(rate)) videoFramerate = framerateAsked = rate;
 		if (lastServerSettings) {
 			window.postMessage({ type: 'serverSettings', payload: { ...lastServerSettings } }, window.location.origin);
@@ -2726,7 +2798,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				presentMeter.reset();
 				videoNotShown = 0;
 				presentWatch = watchVideo(videoElement, presentMeter,
-					(frame: VideoFrameCallbackMetadata): number => (typeof frame.receiveTime === 'number' ? frame.presentationTime - frame.receiveTime : NaN));
+					(frame: VideoFrameCallbackMetadata): number => (typeof frame.receiveTime === 'number' ? frame.presentationTime - frame.receiveTime : Number.NaN));
 			}
 			return;
 		}
@@ -2825,7 +2897,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				connectionStat.connectionStatType = stats.general.connectionType
 				connectionStat.connectionBytesReceived = (stats.general.bytesReceived * 1e-6).toFixed(2) + " MBytes";
 				connectionStat.connectionBytesSent = (stats.general.bytesSent * 1e-6).toFixed(2) + " MBytes";
-				connectionStat.connectionAvailableBandwidth = (parseInt(String(stats.general.availableReceiveBandwidth)) / 1e+6).toFixed(2) + " mbps";
+				connectionStat.connectionAvailableBandwidth = (Number.parseInt(String(stats.general.availableReceiveBandwidth)) / 1e+6).toFixed(2) + " mbps";
 
 				connectionStat.connectionCodec = stats.video.codecName;
 				connectionStat.connectionVideoDecoder = stats.video.decoder;
@@ -2843,10 +2915,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				connectionStat.connectionAudioPacketsDiscarded = stats.audio.packetsDiscarded;
 				statsStart = now;
 
-				connectionStat.connectionVideoLatency = parseInt(String(Math.round(rtt + (1000.0 * (stats.video.jitterBufferDelay - previousVideoJitterBufferDelay) / (stats.video.jitterBufferEmittedCount - previousVideoJitterBufferEmittedCount) || 0))));
+				connectionStat.connectionVideoLatency = Number.parseInt(String(Math.round(rtt + (1000.0 * (stats.video.jitterBufferDelay - previousVideoJitterBufferDelay) / (stats.video.jitterBufferEmittedCount - previousVideoJitterBufferEmittedCount) || 0))));
 				previousVideoJitterBufferDelay = stats.video.jitterBufferDelay;
 				previousVideoJitterBufferEmittedCount = stats.video.jitterBufferEmittedCount;
-				connectionStat.connectionAudioLatency = parseInt(String(Math.round(rtt + (1000.0 * (stats.audio.jitterBufferDelay - previousAudioJitterBufferDelay) / (stats.audio.jitterBufferEmittedCount - previousAudioJitterBufferEmittedCount) || 0))));
+				connectionStat.connectionAudioLatency = Number.parseInt(String(Math.round(rtt + (1000.0 * (stats.audio.jitterBufferDelay - previousAudioJitterBufferDelay) / (stats.audio.jitterBufferEmittedCount - previousAudioJitterBufferEmittedCount) || 0))));
 				const _audioJitterMs = 1000.0 * (stats.audio.jitterBufferDelay - previousAudioJitterBufferDelay) / (stats.audio.jitterBufferEmittedCount - previousAudioJitterBufferEmittedCount) || 0;
 				window.currentAudioBufferSize = Math.max(0, Math.round(_audioJitterMs / 20));
 				previousAudioJitterBufferDelay = stats.audio.jitterBufferDelay;
@@ -2883,7 +2955,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			clearTimeout(statsTimer);
 			statsTimer = null;
 		}
-		statsTick();
+		void statsTick();
 	}
 
 	/**
@@ -2928,7 +3000,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	async function handleWindowFocus(): Promise<void> {
 		webrtc!.sendDataChannelMessage("kr");
 		if (isChromium) {
-			readLocalClipboardAndSend();
+			void readLocalClipboardAndSend();
 		}
 	}
 
@@ -2979,7 +3051,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * gate: a multi-MB burst overflows the SCTP send buffer and Chromium closes
 	 * the channel, taking the session with it. Raw chunks are sized so their
 	 * base64 fits the data-channel message budget. Only a completed transfer
-	 * marks the content synced, so a failure leaves it re-sendable.
+	 * marks the content synced, so a failure leaves it re-sendable. A newer
+	 * send ends one still under way (`startSend`).
 	 * @param data Text or binary content.
 	 * @param [mimeType] Content type; text is always `text/plain`.
 	 * @param [onSkip] Called with reason and
@@ -3015,6 +3088,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			dataBytes = new TextEncoder().encode(data);
 			mimeType = 'text/plain';
 		}
+		// Taken before the digest, so an older copy still being digested cannot overtake a newer one.
+		const isNewest = clipboardSync.startSend();
 		// Binary content is compared by the digest the worker takes, so the page
 		// does not walk a payload of any size to decide whether to send it.
 		let subject: string | ArrayBuffer | Uint8Array<ArrayBufferLike> | ClipboardDigest = data;
@@ -3028,22 +3103,27 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			skip('already the current clipboard', 'clipboardSkipUnchanged');
 			return;
 		}
+		const onSameChannel = webrtc.holdDataChannel();
 		try {
 			await sendClipboardChunked(dataBytes, mimeType, {
 				worker: clipboardWorker!,
 				send: (m: string): void => webrtc!.sendDataChannelMessage(m),
-				waitDrain: async (): Promise<true> => {
+				waitDrain: async (): Promise<boolean> => {
 					if (typeof webrtc!.waitForDataChannelDrain === 'function') {
 						await webrtc!.waitForDataChannelDrain(CLIPBOARD_BACKLOG_BYTES);
 					}
-					return true;
+					return onSameChannel() && isNewest();
 				},
 				chunkRawBytes: Math.min(CLIPBOARD_CHUNK_SIZE,
 					Math.max(1, Math.floor(dcMessageBudget() * 3 / 4))),
 				nextTid: (): number => ++__clipboardTransferCounter,
 			});
+			if (!isNewest()) {
+				skip('replaced by a newer copy', 'clipboardSkipSendFailed');
+				return;
+			}
 			// A closed channel drops sends quietly, so a mid-transfer death throws nothing.
-			if (!webrtc.dataChannelOpen()) {
+			if (!onSameChannel()) {
 				skip('connection lost during send', 'clipboardSkipSendFailed');
 				return;
 			}
@@ -3181,6 +3261,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			inputToggles.seed('raw_pointer_motion', getBoolParam('raw_pointer_motion', Input.rawPointerMotion));
 			trackpadSpeed = getFloatParam('trackpad_speed', 1);
 			gamepadRumble = getBoolParam('gamepad_rumble', true);
+			touchScroll = getBoolParam(TOUCH_SCROLL_KEY, false);
+			resizeMinShortSide = getIntParam('resize_min_short_side', 0);
 			force_aligned_resolution = getBoolParam('force_aligned_resolution', false);
 
 			if (!isSharedMode) {
@@ -3261,6 +3343,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				location.reload();
 			};
 			webrtc = new WebRTCClient(signaling, videoElement, 1);
+			// WebKit's Linux ports ask for no still tiles over WebRTC: a refresh's draws there hold a change's clear back.
+			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
+			webrtc.ondatachannelclose = (): void => {
+				stillOverlay.reset();
+				pagePings.closed();
+			};
+			webrtc.onsentecho = (key: number): void => pagePings.answered(key);
 			pageVisibilityWanted = false;
 			activeWebrtcClient = webrtc;
 			/** Strict viewers send nothing until collaboration is granted. */
@@ -3272,6 +3361,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			input.displayId = displayId;
 			input.setFingerScroll(serverFingerScroll);
 			input.setPen(serverPen);
+			input.setGamepadMotion(serverGamepadMotion);
 			input.sendMotion = (data: string): void => {
 				if (isSharedMode && isStrictViewer && !collabInputGranted) return;
 				webrtc!.sendMotionMessage(data);
@@ -3325,6 +3415,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			applyEffectiveCursorSetting();
 			inputToggles.applyAll();
 			applyTrackpadSpeed();
+			input.setTouchScrollMode(touchScroll);
 			applyGamepadRumble();
 			window.postMessage({ type: 'trackpadModeUpdate', enabled: trackpadMode }, window.location.origin);
 			window.postMessage({ type: 'clientRoleUpdate', role: clientRole }, window.location.origin);
@@ -3345,7 +3436,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				}
 				videoElement!.style.cursor = "auto";
 				incomingClipboard.reset();
-				releaseWakeLock();
+				void releaseWakeLock();
+				mediaPlayer.disconnected();
 				// No renewal will come; a rumble playing stops now rather than at its lease.
 				if (input) input.stopRumble();
 				if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
@@ -3358,6 +3450,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					isVideoPipelineActive = true;
 					isAudioPipelineActive = true;
 					videoElement!.muted = false;
+					pagePings.closed();
 					webrtc!.reset();
 				} else {
 					status = 'disconnected';
@@ -3428,7 +3521,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 						window.postMessage({ type: 'transportAdvice', offer: null }, window.location.origin);
 					}
 					try { sessionStorage.removeItem('selkies_mode_flip'); } catch (e) { /* ignore */ }
-					entryPageTag(sessionAuthHeaders()).then((tag: string | null): void => {
+					void entryPageTag(sessionAuthHeaders()).then((tag: string | null): void => {
 						if (tag === null) return;
 						if (entryPageBaseline === null) entryPageBaseline = tag;
 						else if (tag !== entryPageBaseline) location.reload();
@@ -3440,10 +3533,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 					if (!statWatchEnabled) {
 						enableStatWatch();
 					}
-					requestWakeLock();
-					applyOutputDevice();
+					void requestWakeLock();
+					void applyOutputDevice();
 					armResumeWatchdog();
 				} else if (state === "failed" || state === "disconnected") {
+					if (state === "failed") pagePings.closed();
 					if (input) input.stopRumble();
 					if (state === "failed" && !fatalConnectionHalt && signaling.state === 'connected'
 							&& !window.__selkiesModeSwitching) {
@@ -3499,15 +3593,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				}
 
 				loadLastSessionSettings();
-				settleFullColorSupport().then(settleTenBitSupport).then(sendClientPersistedSettings);
+				void settleFullColorSupport().then(settleTenBitSupport).then(sendClientPersistedSettings);
 
 				// One loop per channel: a reopened channel restarts it.
 				if (metricsLoopId !== null) clearInterval(metricsLoopId);
 				metricsLoopId = setInterval(async (): Promise<void> => {
-					if (connectionStat.connectionFrameRate === parseInt(String(connectionStat.connectionFrameRate), 10)) {
+					if (connectionStat.connectionFrameRate === Number.parseInt(String(connectionStat.connectionFrameRate), 10)) {
 						webrtc!.sendDataChannelMessage(`_f,${connectionStat.connectionFrameRate}`);
 					}
-					if (connectionStat.connectionLatency === parseInt(String(connectionStat.connectionLatency), 10)) {
+					if (connectionStat.connectionLatency === Number.parseInt(String(connectionStat.connectionLatency), 10)) {
 						webrtc!.sendDataChannelMessage(`_l,${connectionStat.connectionLatency}`);
 					}
 				}, 5000)
@@ -3582,7 +3676,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			}
 
 			webrtc.oncursorchange = (cursorData: CursorData): void => {
-				input!.updateServerCursor(cursorData);
+				void input!.updateServerCursor(cursorData);
 			}
 
 			/** A secondary joining or leaving flips the multi-monitor cursor override. */
@@ -3594,6 +3688,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				if (input && input.setFingerScroll) input.setFingerScroll(serverFingerScroll);
 				serverPen = !!(config && config.pen);
 				if (input) input.setPen(serverPen);
+				serverGamepadMotion = !!(config && config.gamepad_motion);
+				if (input) input.setGamepadMotion(serverGamepadMotion);
 				if (input && input.setDisplayLayouts) {
 					input.setDisplayLayouts(latestDisplayLayouts, displayId);
 				}
@@ -3616,10 +3712,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			webrtc.onccrate = (kbps: number): void => rememberCcStart(storageDisplayId, kbps);
 			webrtc.onprintdocument = (doc: PrintDocument): void => {
 				// A second display page is the same browser as the primary one.
-				if (printJobs && !urlFragmentKeyword().startsWith('#display2')) printJobs.announce(doc.name, doc.size_bytes);
+				if (printJobs && !urlFragmentKeyword().startsWith('#display2')) void printJobs.announce(doc.name, doc.size_bytes);
 			};
 			webrtc.onfiledialog = (message: Record<string, unknown>): void => {
 				if (!urlFragmentKeyword().startsWith('#display2')) fileDialogs.receive(message);
+			};
+			webrtc.onmediaplayer = (message: Record<string, unknown>): void => {
+				if (!urlFragmentKeyword().startsWith('#display2')) mediaPlayer.receive(message);
 			};
 			webrtc.onsystemaction = (action: string): void => {
 				if (action.startsWith('rumble,')) {
@@ -3716,7 +3815,7 @@ perms = parsed;
 					const [subject, wanted] = action.slice('capture_demand,'.length).split(',');
 					if (subject === 'webcam' && !pipelinesToggledByUser.has('webcam')) {
 						if (wanted !== '1') stopWebcamCapture();
-						else if (!webcamDemandRefused) startWebcamCapture(true);
+						else if (!webcamDemandRefused) void startWebcamCapture(true);
 					} else if (subject === 'microphone' && !pipelinesToggledByUser.has('microphone')
 						&& webrtc && typeof webrtc.setMicrophone === 'function') {
 						if (wanted !== '1') setMicrophone(false);
@@ -3724,8 +3823,8 @@ perms = parsed;
 					}
 				} else if (action.startsWith('resolution,')) {
 					const dims = action.slice('resolution,'.length).split('x');
-					const rw = parseInt(dims[0], 10);
-					const rh = parseInt(dims[1], 10);
+					const rw = Number.parseInt(dims[0], 10);
+					const rh = Number.parseInt(dims[1], 10);
 					if (rw > 0 && rh > 0 && window.manualResolution &&
 						(manualWidth !== rw || manualHeight !== rh)) {
 						manualWidth = rw;
@@ -3787,7 +3886,7 @@ perms = parsed;
 				}
 				if (untouched('webcam') && !startsOn('webcam_on_demand', false) && startsOn('webcam_on_start', false)
 					&& !lockedOff('webcam_enabled')) {
-					startWebcamCapture();
+					void startWebcamCapture();
 				}
 				const gamepadStored = window.localStorage.getItem(storageKeyFor('isGamepadEnabled')) !== null;
 				if (untouched('gamepad') && !gamepadStored) {
@@ -3836,10 +3935,10 @@ perms = parsed;
 				followDisplayFramerate();
 				const fcEntry = obj.settings && obj.settings.video_fullcolor;
 				fullColorLocked = !!(fcEntry && fcEntry.locked);
-				if (fcEntry) declineUndecodableFullColor();
+				if (fcEntry) void declineUndecodableFullColor();
 				const tbEntry = obj.settings && obj.settings.video_10bit;
 				tenBitLocked = !!(tbEntry && tbEntry.locked);
-				if (tbEntry) declineUndecodableTenBit();
+				if (tbEntry) void declineUndecodableTenBit();
 				const wce = obj.settings && obj.settings.webcam_encoder;
 				const wceValue = wce ? stringOr(wce.value) : undefined;
 				if (wce && wceValue !== undefined && WEBCAM_ENCODER_PREFERENCES.includes(wceValue)) {
@@ -3855,20 +3954,24 @@ perms = parsed;
 				}
 				const er = obj.settings && obj.settings.enable_resize;
 				if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
-				const cin = obj.settings && obj.settings.clipboard_in_enabled;
-				if (cin && typeof cin.value === 'boolean') clipboard_in_enabled = cin.value;
-				const cout = obj.settings && obj.settings.clipboard_out_enabled;
-				if (cout && typeof cout.value === 'boolean') clipboard_out_enabled = cout.value;
+				const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
+				const floorMoved = floor !== resizeMinShortSide;
+				resizeMinShortSide = floor;
+				setIntParam('resize_min_short_side', floor);
+				clipboard_in_enabled = clipboardDirectionOpen(obj.settings, 'in', getStringParam('clipboard_in_enabled', null));
+				clipboard_out_enabled = clipboardDirectionOpen(obj.settings, 'out', getStringParam('clipboard_out_enabled', null));
 				const ebc = obj.settings && obj.settings.enable_binary_clipboard;
 				if (ebc && typeof ebc.value === 'boolean') {
 					enable_binary_clipboard = ebc.locked ? ebc.value : getBoolParam('enable_binary_clipboard', ebc.value);
 				}
 				inputToggles.resolve(obj.settings);
+				mediaKeys.resolve(obj.settings);
+				mediaPlayer.resolve(obj.settings);
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {
 					window.postMessage({ type: 'setUseCssScaling', value: cssScaling }, window.location.origin);
 				}
-				maybeSendInitialClipboard();
+				void maybeSendInitialClipboard();
 				titleFromSettings(obj.settings);
 				window.postMessage({ type: 'serverSettings', payload: obj.settings }, window.location.origin);
 				if (Object.keys(changes).length > 0) {
@@ -3877,8 +3980,8 @@ perms = parsed;
 				}
 				if (obj.settings.manual_resolution && obj.settings.manual_resolution.value === true) {
 					console.log("Server settings payload confirms manual mode. Switching to manual resize handlers.");
-					const serverWidth = obj.settings.manual_width ? parseInt(String(obj.settings.manual_width.value), 10) : 0;
-					const serverHeight = obj.settings.manual_height ? parseInt(String(obj.settings.manual_height.value), 10) : 0;
+					const serverWidth = obj.settings.manual_width ? Number.parseInt(String(obj.settings.manual_width.value), 10) : 0;
+					const serverHeight = obj.settings.manual_height ? Number.parseInt(String(obj.settings.manual_height.value), 10) : 0;
 					if (serverWidth > 0 && serverHeight > 0) {
 						console.log(`Applying server-enforced manual resolution: ${serverWidth}x${serverHeight}`);
 						window.manualResolution = true;
@@ -3899,6 +4002,8 @@ perms = parsed;
 					}
 					console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
 					enableAutoResize();
+					// The connect's request went out before the floor was known.
+					if (floorMoved && input) handleResizeUI();
 				}
 
 				if (obj.settings.enable_webrtc_statistics && obj.settings.enable_webrtc_statistics.value === true) {
@@ -3974,7 +4079,7 @@ perms = parsed;
 			window.removeEventListener("focus", handleWindowFocus);
 			window.removeEventListener("blur", handleWindowBlur);
 			document.removeEventListener('visibilitychange', handleVisibilityChange);
-			releaseWakeLock();
+			void releaseWakeLock();
 			preferredOutputDeviceId = null;
 			clipboardGestures.unwire();
 
@@ -4042,11 +4147,13 @@ perms = parsed;
 			videoConnected = "";
 			statWatchEnabled = false;
 			streamStats.disconnected();
+			mediaPlayer.disconnected();
 			statsBaseline = null;
 			statsTick = null;
 			if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
 			if (metricsLoopId !== null) { clearInterval(metricsLoopId); metricsLoopId = null; }
 			clearResumeWatchdog();
+			pagePings.closed();
 			webrtc = null;
 			activeWebrtcClient = null;
 			input = null;

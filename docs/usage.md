@@ -25,7 +25,7 @@ Locked movement is relayed to the remote desktop as-is, so the only acceleration
 
 The side menu is available by clicking the small button on the right side of the interface, or by using the shortcut `Control + Shift + M`; gaming mode is the one mode that hides both.
 
-`Control + Shift + G` toggles the on-screen touch gamepad overlay (the [Universal Touch Gamepad](components/web-client.md#universal-touch-gamepad)), which is also available from the side menu.
+`Control + Shift + G` toggles the on-screen touch gamepad overlay (the [Universal Touch Gamepad](components/web-client.md#universal-touch-gamepad)), which is also available from the side menu. Where the device reports its motion (a phone or tablet; iOS asks for the permission at the first touch), the touch gamepad's pad carries it as an accelerometer and a gyroscope, which games read through SDL or evdev the way they read a DualSense's: the device held in front of you is the controller, screen up. This needs the Input Interposer the container images preload; kernel gamepads (`--uinput-gamepad`) have no motion.
 
 These chords are taken by the client before the session sees them, which collides with an application inside the session that binds the same ones. The shortcuts section of the side menu has a switch that hands every one of them to the session instead; the side menu's own buttons still reach each function, and pressing Escape three times still leaves gaming mode. `--keyboard-shortcuts` sets the starting position for every client and can be locked.
 
@@ -33,7 +33,7 @@ These chords are taken by the client before the session sees them, which collide
 
 On a touch screen the stream takes the fingers in one of two modes, switched with the trackpad button in the side menu.
 
-**Direct touch**, the default, puts the pointer under the finger: a tap clicks there, a drag holds the left button, and a long press right-clicks. Two fingers scroll by the distance they travel, the content following them, and pinching them zooms, which reaches the session as `Control` with the scroll wheel, the way desktop applications take a zoom.
+**Direct touch**, the default, puts the pointer under the finger: a tap clicks there, a drag holds the left button, and a long press right-clicks. Two fingers scroll by the distance they travel, the content following them, and pinching them zooms, which reaches the session as `Control` with the scroll wheel, the way desktop applications take a zoom. The one-finger scroll switch beside the trackpad button makes a one-finger drag scroll instead, as two fingers do: the pointer goes to where the finger landed and the window under it scrolls, while a tap still clicks and a long press still right-clicks. The browser keeps the choice; trackpad mode is not affected by it.
 
 **Trackpad mode** turns the screen into a laptop touchpad. One finger moves the pointer from wherever it is, and a tap clicks as the finger lifts; touching again right after the tap turns that click into a drag, or, lifted again without moving, into a double click. Two fingers scroll and pinch as in direct touch, a two-finger tap right-clicks, as does a finger held still for three quarters of a second and then lifted, and a three-finger tap middle-clicks. When a gesture of several fingers ends with one of them still down, that finger goes on moving the pointer.
 
@@ -47,7 +47,7 @@ Beside the soft `Ctrl`, `Alt`, `Win`, `Tab`, and `Esc` keys, **More keys** opens
 
 ## Pen
 
-On a Wayland session a pen, such as a Surface Pen or an Apple Pencil, reaches the session as a graphics tablet: drawing applications get its pressure, tilt and twist, and its eraser end as an eraser, both natively and as X11 applications through Xwayland. Each browser's pen is a tool of its own, and an application that takes no tablet gets the pen as the mouse. On X11 sessions and captures of another compositor, a pen is the mouse, its tip the left button.
+On a Wayland session a pen, such as a Surface Pen or an Apple Pencil, reaches the session as a graphics tablet: drawing applications get its pressure, tilt and twist, and its eraser end as an eraser, both natively and as X11 applications through Xwayland. Each browser's pen is a tool of its own, and an application that takes no tablet gets the pen as the mouse. A capture of another compositor gets it as a kernel tablet where `/dev/uinput` is writable, with pressure and tilt. On X11 sessions, and captures without `/dev/uinput`, a pen is the mouse, its tip the left button.
 
 ## Clipboard
 
@@ -60,9 +60,9 @@ Image (binary) clipboard contents can also be transferred when binary clipboard 
 
 Formatted content keeps its formatting. A copy that carries markup travels with the plain text its source wrote for it, so pasting into a rich editor keeps the styling and pasting into a terminal or a plain field gets the text rather than a rendering of the markup. Content leaving the session keeps its formatting whatever else is set; sending formatted content from the browser reads the clipboard the same way images are read, so that direction follows `enable_binary_clipboard` and falls back to plain text when it is off.
 
-The side menu's clipboard section carries three switches. **Send to session** and **Receive from session** each turn one direction off for this browser, within whatever `--enable-clipboard` already allows; a direction the server refuses is not offered at all. **Seamless** is what makes the clipboard follow every copy on either side by itself. Turned off, nothing moves automatically and the clipboard box in that same section becomes the deliberate path in both directions, which suits a session whose content should not follow the user out of it by accident. `--clipboard-seamless` sets the starting position for every client and can be locked.
+The side menu's clipboard section carries three switches. **Send to session** and **Receive from session** each turn one direction off for this browser, within whatever `--enable-clipboard` already allows; a direction the server refuses is not offered at all. The browser keeps the pick across reloads, and `--clipboard-send` and `--clipboard-receive` set where the switches start for a browser that has made none; locked, they set the direction for every browser and hide its switch. **Seamless** is what makes the clipboard follow every copy on either side by itself. Turned off, nothing moves automatically and the clipboard box in that same section becomes the deliberate path in both directions, which suits a session whose content should not follow the user out of it by accident. `--clipboard-seamless` sets the starting position for every client and can be locked.
 
-Clipboard behavior is controlled by the server option `SELKIES_ENABLE_CLIPBOARD`/`--enable-clipboard`, which takes `true` (both directions), `in` (paste into session only), `out` (copy from session only), or `false`, plus `SELKIES_ENABLE_BINARY_CLIPBOARD`/`--enable-binary-clipboard` for the image clipboard. The client settings `clipboard_in_enabled` and `clipboard_out_enabled` are derived from that policy and can be toggled per browser within it.
+Clipboard behavior is controlled by the server option `SELKIES_ENABLE_CLIPBOARD`/`--enable-clipboard`, which takes `true` (both directions), `in` (paste into session only), `out` (copy from session only), or `false`, plus `SELKIES_ENABLE_BINARY_CLIPBOARD`/`--enable-binary-clipboard` for the image clipboard. The client settings `clipboard_in_enabled` and `clipboard_out_enabled` are derived from that policy and can be toggled per browser within it; the policy only ever closes a direction, never reopens one a browser turned off.
 
 ## File Transfers
 
@@ -180,6 +180,12 @@ Both send a local device into the session, are off by default, and need a secure
 
 - **Microphone** (`--microphone-enabled` / `SELKIES_MICROPHONE_ENABLED`) publishes the browser's microphone as an ordinary PulseAudio source in the session, so applications record it like any capture device. It rides the audio path, so `--audio-enabled=false` disables it as well.
 - **Webcam** (`--webcam-enabled` / `SELKIES_WEBCAM_ENABLED`) publishes the browser's camera as a V4L2 capture device. How applications reach it, and what each of its sinks needs, is in [V4L2 Interposer](components/v4l2-interposer.md).
+
+## Media Player
+
+The side menu's **Media Player** section, a button of its own in the toolbar, is for the media player that runs in the session (Spotify, VLC, a browser playing a video, or any other that speaks MPRIS on the session bus). It shows the track with its artwork and controls it: play, pause, stop, next, previous, the place in the track, and shuffle, repeat, and the player's own volume where the player has them. Which player it is can be picked there. The last pick is gone back to whenever that application runs, for as long as the server does. Under **Automatic**, the default, and while the one picked is not running, it is the player that last started playing with sound, through its pauses too; another that is paused, or that plays without a sound, is left alone until it is picked. Viewers of a shared session are not shown what plays. The server fetches the artwork, for a page that has **Fetch artwork** on (the default, `--media-artwork` / `SELKIES_MEDIA_ARTWORK`). `--media-player=false` (`SELKIES_MEDIA_PLAYER`) turns the feature off.
+
+**Control media with this device's media keys**, off by default (`--media-keys` / `SELKIES_MEDIA_KEYS`), hands the client's media keys to that player, whichever window has the focus, and shows its track in the client system's own media controls. The browser may ask for a click or a key on the page first. Media Session, the browser interface behind it, has no shuffle or repeat, so those stay in the section.
 
 ## What a Session Starts With
 

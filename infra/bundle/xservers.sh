@@ -74,7 +74,16 @@ export ACLOCAL_PATH="${DEPS}/share/aclocal"
 fetch() {
     name="$(basename "$1")"
     if [ ! -f "${CACHE}/${name}" ]; then
-        sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" || return 1
+        case "$1" in
+            # X.Org's CDN, and the host behind it, which answers GitHub's runners unevenly
+            https://www.x.org/releases/*)
+                FETCH_ATTEMPTS=3 sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" \
+                    || sh "${REPO}/scripts/ci/fetch.sh" \
+                        "https://xorg.freedesktop.org/archive/${1#https://www.x.org/releases/}" \
+                        "${CACHE}/${name}.part" || return 1
+                ;;
+            *) sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" || return 1 ;;
+        esac
         mv "${CACHE}/${name}.part" "${CACHE}/${name}" || return 1
     fi
     echo "$2  ${CACHE}/${name}" | sha256sum -c - >&2 || return 1
@@ -107,9 +116,11 @@ mesonbuild() {
 if ldd --version 2>&1 | grep -qi musl; then LIBC=musl; else LIBC=gnu; fi
 
 # The servers as an earlier run built them, where nothing they are built from
-# has changed since
-KEY="$(cat "$0" "${REPO}"/infra/bundle/*-loader.c "${REPO}"/infra/bundle/patches/*.patch \
-    "${REPO}"/addons/base/patches/xvfb-*.patch | sha256sum | cut -c1-16)"
+# has changed since. Only files the toolchain image is built from may count: one
+# more here, and no bundle build finds the servers that image holds.
+KEY="$(cat "$0" "${REPO}/infra/bundle/gbm-loader.c" "${REPO}/infra/bundle/gl-loader.c" \
+    "${REPO}"/infra/bundle/patches/*.patch "${REPO}"/addons/base/patches/xvfb-*.patch \
+    | sha256sum | cut -c1-16)"
 BUILT="${BUILD}/built-${KEY}"
 if [ -d "${BUILT}" ]; then
     mkdir -p "${TREE}/libexec/selkies" "${TREE}/share/selkies" "${TREE}/lib/selkies"
@@ -152,28 +163,28 @@ d="$(fetch https://github.com/openssl/openssl/releases/download/openssl-4.1.0/op
     no-gost no-argon2 no-ml-dsa no-ml-kem no-slh-dsa no-lms no-cmac no-ui-console \
     no-thread-pool > /dev/null && make -j"${JOBS}" build_libs > /dev/null \
     && make install_dev > /dev/null)
-d="$(fetch https://xorg.freedesktop.org/archive/individual/proto/xorgproto-2024.1.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/proto/xorgproto-2024.1.tar.xz \
     372225fd40815b8423547f5d890c5debc72e88b91088fbfb13158c20495ccb59)"
 mesonbuild "${d}"
-d="$(fetch https://xorg.freedesktop.org/archive/individual/proto/xcb-proto-1.17.0.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/proto/xcb-proto-1.17.0.tar.xz \
     2c1bacd2110f4799f74de6ebb714b94cf6f80fb112316b1219480fd22562148c)"
 (cd "${d}" && ./configure --prefix="${DEPS}" > /dev/null && make install > /dev/null)
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/xtrans-1.6.0.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/xtrans-1.6.0.tar.xz \
     faafea166bf2451a173d9d593352940ec6404145c5d1da5c213423ce4d359e92)"
 autotools "${d}" --disable-docs
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libXau-1.0.12.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libXau-1.0.12.tar.xz \
     74d0e4dfa3d39ad8939e99bda37f5967aba528211076828464d2777d477fc0fb)"
 autotools "${d}"
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libXdmcp-1.1.5.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libXdmcp-1.1.5.tar.xz \
     d8a5222828c3adab70adf69a5583f1d32eb5ece04304f7f8392b6a353aa2228c)"
 autotools "${d}" --disable-docs
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libxcb-1.17.0.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libxcb-1.17.0.tar.xz \
     599ebf9996710fea71622e6e184f3a8ad5b43d0e5fa8c4e407123c88a59a6d55)"
 autotools "${d}" --disable-devel-docs --without-doxygen
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libX11-1.8.12.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libX11-1.8.12.tar.xz \
     fa026f9bb0124f4d6c808f9aef4057aad65e7b35d8ff43951cef0abe06bb9a9a)"
 autotools "${d}" --disable-specs --disable-xf86bigfont --without-xmlto --without-fop
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libxshmfence-1.3.3.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libxshmfence-1.3.3.tar.xz \
     d4a4df096aba96fea02c029ee3a44e11a47eb7f7213c1a729be83e85ec3fde10)"
 autotools "${d}"
 # FreeType, through which libXfont2 opens the scalable core fonts (Type1, TrueType)
@@ -181,16 +192,16 @@ autotools "${d}"
 d="$(fetch https://downloads.sourceforge.net/project/freetype/freetype2/2.13.3/freetype-2.13.3.tar.xz \
     0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289)"
 autotools "${d}" --with-zlib=yes --with-bzip2=no --with-png=no --with-harfbuzz=no --with-brotli=no
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libfontenc-1.1.8.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libfontenc-1.1.8.tar.xz \
     7b02c3d405236e0d86806b1de9d6868fe60c313628b38350b032914aa4fd14c6)"
 autotools "${d}"
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libXfont2-2.0.7.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libXfont2-2.0.7.tar.xz \
     8b7b82fdeba48769b69433e8e3fbb984a5f6bf368b0d5f47abeec49de3e58efb)"
 autotools "${d}" --disable-devel-docs --disable-selective-werror
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libxkbfile-1.1.3.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libxkbfile-1.1.3.tar.xz \
     a9b63eea997abb9ee6a8b4fbb515831c841f471af845a09de443b28003874bec)"
 mesonbuild "${d}"
-d="$(fetch https://xorg.freedesktop.org/archive/individual/lib/libxcvt-0.1.3.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/lib/libxcvt-0.1.3.tar.xz \
     a929998a8767de7dfa36d6da4751cdbeef34ed630714f2f4a767b351f2442e01)"
 mesonbuild "${d}"
 # libxcvt's build makes a shared library alone, so its one file is archived here
@@ -352,7 +363,7 @@ sed "s|^dridriverdir=.*|dridriverdir=${DRI_DIRS}|" "$(pkg-config --variable=pcfi
 grep -qxF "dridriverdir=${DRI_DIRS}" "${BUILD}/dri-pc/dri.pc"
 export PKG_CONFIG_PATH="${BUILD}/dri-pc:${PKG_CONFIG_PATH}"
 
-d="$(fetch https://xorg.freedesktop.org/archive/individual/xserver/xwayland-24.1.15.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/xserver/xwayland-24.1.15.tar.xz \
     7311b4bcda22cfc19cb99680eb1c35cfc1ea885981310639f0429fe2948c122e)"
 patch -d "${d}" -p1 < "${REPO}/infra/bundle/patches/xwayland-relative-xkb.patch"
 # shellcheck disable=SC2086  # XKB_ARGS is a list of options
@@ -385,13 +396,13 @@ grep -q -- '-glamor' <<EOF
 ${usage}
 EOF
 
-d="$(fetch https://xorg.freedesktop.org/archive/individual/app/xkbcomp-1.4.7.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/app/xkbcomp-1.4.7.tar.xz \
     0a288114e5f44e31987042c79aecff1ffad53a8154b8ec971c24a69a80f81f77)"
 (cd "${d}" && ./configure --prefix="${DEPS}" PKG_CONFIG="pkg-config --static" > /dev/null \
     && make -j"${JOBS}" > /dev/null)
 install -Dm755 "${d}/xkbcomp" "${TREE}/libexec/selkies/xkbcomp"
 
-d="$(fetch https://xorg.freedesktop.org/archive/individual/data/xkeyboard-config/xkeyboard-config-2.44.tar.xz \
+d="$(fetch https://www.x.org/releases/individual/data/xkeyboard-config/xkeyboard-config-2.44.tar.xz \
     54d2c33eeebb031d48fa590c543e54c9bcbd0f00386ebc6489b2f47a0da4342a)"
 meson setup "${d}/build" "${d}" --prefix="${BUILD}/xkb" -Dxorg-rules-symlinks=true \
     -Dcompat-rules=true -Dnls=false

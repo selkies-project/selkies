@@ -33,6 +33,12 @@
 //! their own startup, and a transport switch tears one service down and starts the other,
 //! so the slot table (`GamepadSlots`) is kept for the process and only the client
 //! associations change hands.
+//!
+//! A slot driven by a client with motion has motion sensors beside it
+//! ([`crate::gamepad::motion`]). An
+//! application pairs them with the pad when it opens the pad, so their coming or going
+//! replugs the pad: its nodes are withdrawn and bound again, and applications reopen it as
+//! they would a controller unplugged and plugged back.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -55,7 +61,9 @@ use tokio_util::sync::CancellationToken;
 use crate::gamepad::abi::*;
 use crate::gamepad::ff::{FF_RECORD_SIZE, FfMixer, FfRecord, FfSource, Rumble};
 use crate::gamepad::mapper::{AXES_MAP, BTN_MAP, interposer_config, js_axis_rest, map_event};
+use crate::gamepad::motion::{MotionSample, motion_device, sample_events};
 use crate::gamepad::uinput::{UInputGamepad, pad_phys};
+use crate::gamepad::virtual_device::VirtualInputDevice;
 
 /// The kernel send buffer asked for on an interposer pad connection: Linux's stock
 /// `net.core.wmem_default`, which the kernel doubles from this request.
@@ -112,6 +120,13 @@ pub struct Pad {
     on_rumble: Mutex<Option<RumbleSink>>,
     ff_wake: Notify,
     cancel: CancellationToken,
+    /// The current plug's servers and handles, cancelled by a replug.
+    plug: Mutex<CancellationToken>,
+    motion: Mutex<Option<Arc<VirtualInputDevice>>>,
+    /// Whether the client driving the slot last asked for motion sensors.
+    motion_wanted: AtomicBool,
+    /// Serializes motion changes, each a replug.
+    motion_change: tokio::sync::Mutex<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     this: Weak<Pad>,
 }
@@ -120,6 +135,7 @@ impl Pad {
     /// A pad for slot `index` with its sockets under `socket_dir`; `uinput_enabled` mirrors
     /// it onto a kernel device on first use.
     pub fn new(index: usize, socket_dir: &Path, uinput_enabled: bool) -> Arc<Pad> {
+        let cancel = CancellationToken::new();
         Arc::new_cyclic(|this| Pad {
             index,
             js_path: socket_dir.join(js_socket_name(index)),
@@ -140,7 +156,11 @@ impl Pad {
             }),
             on_rumble: Mutex::new(None),
             ff_wake: Notify::new(),
-            cancel: CancellationToken::new(),
+            plug: Mutex::new(cancel.child_token()),
+            cancel,
+            motion: Mutex::new(None),
+            motion_wanted: AtomicBool::new(false),
+            motion_change: tokio::sync::Mutex::new(()),
             tasks: Mutex::new(Vec::new()),
             this: this.clone(),
         })
@@ -199,22 +219,106 @@ impl Pad {
         let Some(me) = self.this.upgrade() else {
             return false;
         };
-        let js = self.bind(&self.js_path).await;
-        let evdev = self.bind(&self.evdev_path).await;
-        if js.is_none() && evdev.is_none() {
+        if !self.plug_in(&me).await {
             error!(target: "gamepad", "Neither JS nor EVDEV interposer server could be started. Stopping.");
             return false;
         }
         self.running.store(true, Ordering::SeqCst);
-        let mut tasks = self.tasks.lock();
-        if let Some(listener) = js {
-            tasks.push(tokio::spawn(me.clone().accept_loop(listener, false)));
-        }
-        if let Some(listener) = evdev {
-            tasks.push(tokio::spawn(me.clone().accept_loop(listener, true)));
-        }
-        tasks.push(tokio::spawn(me.ff_timer()));
+        self.tasks.lock().push(tokio::spawn(me.ff_timer()));
         true
+    }
+
+    /// Bind both interposer servers under the current plug; false when neither could be.
+    async fn plug_in(&self, me: &Arc<Pad>) -> bool {
+        let js = self.bind(&self.js_path).await;
+        let evdev = self.bind(&self.evdev_path).await;
+        if js.is_none() && evdev.is_none() {
+            return false;
+        }
+        let plug = self.plug.lock().clone();
+        let mut tasks = self.tasks.lock();
+        for (listener, is_evdev) in [(js, false), (evdev, true)] {
+            if let Some(listener) = listener {
+                tasks.push(tokio::spawn(me.clone().accept_loop(
+                    listener,
+                    is_evdev,
+                    plug.clone(),
+                )));
+            }
+        }
+        true
+    }
+
+    /// Withdraw the pad's nodes, closing every handle, and bind them again: applications see
+    /// the controller unplugged and plugged back. Held controls, the kernel device, and the
+    /// effects other sources play are kept.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the slot's sockets in the gamepad socket directory, named for its index"
+    )]
+    async fn replug(&self) {
+        let Some(me) = self.this.upgrade().filter(|_| self.running()) else {
+            return;
+        };
+        let old = std::mem::replace(&mut *self.plug.lock(), self.cancel.child_token());
+        old.cancel();
+        {
+            let mut st = self.state.lock();
+            st.js_clients.clear();
+            st.evdev_clients.clear();
+        }
+        for path in [&self.js_path, &self.evdev_path] {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        if !self.plug_in(&me).await {
+            error!(target: "gamepad", "Gamepad {}: could not bind its nodes again after a replug.", self.js_path.display());
+        }
+    }
+
+    /// Ask for motion sensors beside the pad, or for none, as the client now driving the slot
+    /// reports; [`Pad::apply_motion`] makes it so.
+    pub fn want_motion(&self, on: bool) {
+        self.motion_wanted.store(on, Ordering::SeqCst);
+    }
+
+    /// Give the slot motion sensors, or take them away, as last asked, replugging the pad when
+    /// that changes anything; false when sensors were asked for and could not be published.
+    /// Changes asked for in quick succession settle on the last whatever order these run in.
+    pub async fn apply_motion(&self) -> bool {
+        let _change = self.motion_change.lock().await;
+        let on = self.motion_wanted.load(Ordering::SeqCst);
+        if on == self.has_motion() {
+            return true;
+        }
+        if on {
+            let sensors =
+                motion_device(self.index, self.js_path.parent().unwrap_or(Path::new(".")));
+            if !sensors.open(false).await {
+                warn!(target: "gamepad", "Gamepad {}: motion sensors could not be published.", self.js_path.display());
+                return false;
+            }
+            *self.motion.lock() = Some(sensors);
+        } else {
+            let sensors = self.motion.lock().take();
+            if let Some(sensors) = sensors {
+                sensors.close().await;
+                info!(target: "gamepad", "Gamepad {}: motion sensors withdrawn.", self.js_path.display());
+            }
+        }
+        self.replug().await;
+        true
+    }
+
+    /// Whether the slot has motion sensors.
+    pub fn has_motion(&self) -> bool {
+        self.motion.lock().is_some()
+    }
+
+    /// Hand one motion sample to the slot's sensors, if it has them.
+    pub fn send_motion(&self, sample: &MotionSample) {
+        if let Some(sensors) = self.motion.lock().as_ref() {
+            sensors.emit_report(&sample_events(sample));
+        }
     }
 
     /// Bind one interposer Unix server, unlinking a stale socket file first; `None` on
@@ -230,12 +334,12 @@ impl Pad {
     async fn bind(&self, path: &Path) -> Option<UnixListener> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
-            && let Err(e) = std::fs::create_dir_all(dir)
+            && let Err(e) = pixelflux::runtime_dir::prepare(dir)
         {
-            error!(target: "gamepad", "Failed to create directory {} for socket: {e}", dir.display());
+            error!(target: "gamepad", "No socket directory at {}: {e}", dir.display());
             return None;
         }
-        match std::fs::symlink_metadata(path) {
+        match tokio::fs::symlink_metadata(path).await {
             Ok(meta) => {
                 let owner = meta.uid();
                 let me = unsafe { libc::geteuid() };
@@ -245,7 +349,7 @@ impl Pad {
                          point js_socket_path at a directory of this user's own.", path.display());
                     return None;
                 }
-                if let Err(e) = std::fs::remove_file(path) {
+                if let Err(e) = tokio::fs::remove_file(path).await {
                     error!(target: "gamepad", "Could not remove the stale socket at {}: {e}", path.display());
                     return None;
                 }
@@ -269,16 +373,22 @@ impl Pad {
         }
     }
 
-    async fn accept_loop(self: Arc<Pad>, listener: UnixListener, is_evdev: bool) {
+    async fn accept_loop(
+        self: Arc<Pad>,
+        listener: UnixListener,
+        is_evdev: bool,
+        plug: CancellationToken,
+    ) {
         loop {
             let accepted = tokio::select! {
-                _ = self.cancel.cancelled() => return,
+                _ = plug.cancelled() => return,
                 accepted = listener.accept() => accepted,
             };
             match accepted {
                 Ok((stream, _)) => {
                     let pad = self.clone();
-                    tokio::spawn(async move { pad.serve_client(stream, is_evdev).await });
+                    let plug = plug.clone();
+                    tokio::spawn(async move { pad.serve_client(stream, is_evdev, plug).await });
                 }
                 Err(e) => {
                     debug!(target: "gamepad", "Gamepad {}: accept failed: {e}", self.js_path.display());
@@ -297,7 +407,12 @@ impl Pad {
     /// interposer's ioctl emulation. An evdev handle writes its force feedback back as
     /// records; a js one has none, and what it writes is dropped. Either way the read is
     /// what notices the application closing it.
-    async fn serve_client(self: Arc<Pad>, mut stream: UnixStream, is_evdev: bool) {
+    async fn serve_client(
+        self: Arc<Pad>,
+        mut stream: UnixStream,
+        is_evdev: bool,
+        plug: CancellationToken,
+    ) {
         let sock_path = if is_evdev {
             &self.evdev_path
         } else {
@@ -325,7 +440,7 @@ impl Pad {
             Ok::<u8, std::io::Error>(arch[0].saturating_mul(8))
         };
         let arch_bits = tokio::select! {
-            _ = self.cancel.cancelled() => return,
+            _ = plug.cancelled() => return,
             done = handshake => match done {
                 Ok(bits) => bits,
                 Err(e) => {
@@ -357,10 +472,14 @@ impl Pad {
             };
             id
         };
-        tokio::spawn(
-            self.clone()
-                .write_loop(writer, rx, shedding, is_evdev, arch_bits),
-        );
+        tokio::spawn(self.clone().write_loop(
+            writer,
+            rx,
+            shedding,
+            is_evdev,
+            arch_bits,
+            plug.clone(),
+        ));
         let read = async {
             let mut buf = vec![0u8; if is_evdev { FF_RECORD_SIZE } else { 4096 }];
             loop {
@@ -376,7 +495,7 @@ impl Pad {
             Ok::<(), std::io::Error>(())
         };
         tokio::select! {
-            _ = self.cancel.cancelled() => {}
+            _ = plug.cancelled() => {}
             _ = read => {}
         }
         self.ff_forget(FfSource::Conn(id));
@@ -403,10 +522,11 @@ impl Pad {
         shedding: Arc<AtomicBool>,
         is_evdev: bool,
         arch_bits: u8,
+        plug: CancellationToken,
     ) {
         loop {
             let first = tokio::select! {
-                _ = self.cancel.cancelled() => return,
+                _ = plug.cancelled() => return,
                 msg = rx.recv() => msg,
             };
             let Some(first) = first else {
@@ -686,12 +806,16 @@ impl Pad {
             st.evdev_clients.clear();
             self.drop_uinput_locked(&mut st);
         }
+        let sensors = self.motion.lock().take();
+        if let Some(sensors) = sensors {
+            sensors.close().await;
+        }
         #[expect(
             clippy::disallowed_methods,
             reason = "the slot's sockets in the gamepad socket directory, named for its index"
         )]
         for path in [&self.js_path, &self.evdev_path] {
-            match std::fs::remove_file(path) {
+            match tokio::fs::remove_file(path).await {
                 Ok(()) => debug!(target: "gamepad", "Removed socket file: {}", path.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {

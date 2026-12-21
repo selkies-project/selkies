@@ -169,6 +169,9 @@ pub struct Agent {
 
     pub(crate) local_candidates: Vec<Candidate>,
     pub(crate) remote_candidates: Vec<Candidate>,
+    /// Slots in `remote_candidates` of peer-reflexive candidates forgotten by
+    /// [`Agent::forget_peer_reflexive`], each taken by the next remote candidate added.
+    pub(crate) forgotten_remotes: Vec<usize>,
     pub(crate) candidate_pairs: Vec<CandidatePair>,
     pub(crate) nominated_pair: Option<usize>,
     pub(crate) selected_pair: Option<usize>,
@@ -379,6 +382,7 @@ impl Agent {
 
             local_candidates: vec![],
             remote_candidates: vec![],
+            forgotten_remotes: vec![],
 
             // LRU of outbound Binding request Transaction IDs
             pending_binding_requests: vec![],
@@ -543,7 +547,11 @@ impl Agent {
         let mut all_added = true;
         for c in remote_candidates {
             if !self.remote_candidates.iter().any(|cand| cand.equal(&c)) {
-                if self.remote_candidates.len() >= MAX_REMOTE_CANDIDATES {
+                let reused = self.forgotten_remotes.pop();
+                let remote_index = if let Some(index) = reused {
+                    self.remote_candidates[index].assign_in_place(c);
+                    index
+                } else if self.remote_candidates.len() >= MAX_REMOTE_CANDIDATES {
                     warn!(
                         "[{}]: ignoring remote candidate {}: already holding {}",
                         self.get_name(),
@@ -552,16 +560,30 @@ impl Agent {
                     );
                     all_added = false;
                     continue;
-                }
-
-                self.remote_candidates.push(c);
-                let remote_index = self.remote_candidates.len() - 1;
+                } else {
+                    self.remote_candidates.push(c);
+                    self.remote_candidates.len() - 1
+                };
 
                 for local_index in 0..self.local_candidates.len() {
-                    if self.local_candidates[local_index]
+                    if !self.local_candidates[local_index]
                         .can_pair_with(&self.remote_candidates[remote_index])
                     {
-                        self.add_pair(local_index, remote_index);
+                        continue;
+                    }
+                    // A forgotten candidate's slot keeps its pairs, failed; they start over for
+                    // the candidate taking it.
+                    match reused.and_then(|_| self.find_pair(local_index, remote_index)) {
+                        Some(pair_index) => {
+                            self.candidate_pairs[pair_index] = CandidatePair::new(
+                                local_index,
+                                remote_index,
+                                self.local_candidates[local_index].priority(),
+                                self.remote_candidates[remote_index].priority(),
+                                self.is_controlling,
+                            );
+                        }
+                        None => self.add_pair(local_index, remote_index),
                     }
                 }
 
@@ -651,7 +673,54 @@ impl Agent {
 
     /// How many remote candidates the agent holds, counting those still being resolved over mDNS.
     pub fn remote_candidate_count(&self) -> usize {
-        self.remote_candidates.len() + self.mdns_queries.len()
+        self.remote_candidates.len() - self.forgotten_remotes.len() + self.mdns_queries.len()
+    }
+
+    /// Forgets the peer-reflexive remote candidate at `addr`, unless the selected or the
+    /// nominated pair rides it, and returns whether it did.
+    ///
+    /// For a caller that stops trusting a source address, so the candidates learned from the
+    /// sources a peer checks from stay as few as the caller holds rather than filling
+    /// [`MAX_REMOTE_CANDIDATES`] and shutting out the next one. The candidate stays in its slot
+    /// under an address no datagram comes from, its pairs failed, until the next remote
+    /// candidate added takes the slot: indices into the candidate and pair lists never move,
+    /// and turning sources over allocates no more than learning them does. The requests still
+    /// out to `addr` are dropped with it, so they too stay as few as the sources held rather
+    /// than as many as reach the agent within `MAX_BINDING_REQUEST_TIMEOUT`. A later check
+    /// from `addr` learns it again.
+    pub fn forget_peer_reflexive(&mut self, addr: SocketAddr) -> bool {
+        let Some(index) = self
+            .remote_candidates
+            .iter()
+            .position(|c| c.candidate_type == CandidateType::PeerReflexive && c.addr() == addr)
+        else {
+            return false;
+        };
+        if [self.selected_pair, self.nominated_pair]
+            .into_iter()
+            .flatten()
+            .any(|p| self.candidate_pairs[p].remote_index == index)
+        {
+            return false;
+        }
+        let c = &mut self.remote_candidates[index];
+        c.resolved_addr = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 0);
+        c.port = 0;
+        c.last_sent = None;
+        c.last_received = None;
+        c.last_authenticated = None;
+        for p in self
+            .candidate_pairs
+            .iter_mut()
+            .filter(|p| p.remote_index == index)
+        {
+            p.state = CandidatePairState::Failed;
+            p.nominated = false;
+        }
+        self.pending_binding_requests
+            .retain(|request| request.destination != addr);
+        self.forgotten_remotes.push(index);
+        true
     }
 
     fn get_timeout_interval(&self) -> Duration {
@@ -674,8 +743,13 @@ impl Agent {
                 // While connecting, check candidates more frequently
                 update_interval(check_interval);
             }
-            ConnectionState::Connected | ConnectionState::Disconnected => {
+            ConnectionState::Connected => {
                 update_interval(keepalive_interval);
+            }
+            // Selkies: a disconnected path is checked as often as a connecting one, so it reads
+            // connected again within a check of healing rather than a consent interval later.
+            ConnectionState::Disconnected => {
+                update_interval(check_interval);
             }
             _ => {}
         };
@@ -1049,7 +1123,12 @@ impl Agent {
         if let (Some(local_index), Some(remote_index), Some(pair_index)) =
             (local_index, remote_index, pair_index)
             && self.keepalive_interval != Duration::from_secs(0)
-            && now.saturating_duration_since(self.last_consent_sent) >= self.keepalive_interval
+            && now.saturating_duration_since(self.last_consent_sent)
+                >= if self.connection_state == ConnectionState::Disconnected {
+                    self.check_interval
+                } else {
+                    self.keepalive_interval
+                }
         {
             self.last_consent_sent = now;
             self.candidate_pairs[pair_index].on_consent_request_sent();
@@ -1075,6 +1154,7 @@ impl Agent {
             self.local_candidates.clear();
         }
         self.remote_candidates.clear();
+        self.forgotten_remotes.clear();
 
         // Candidates still being resolved belong to the session that is ending too.
         for (query_id, _) in self.mdns_queries.drain() {
@@ -1286,18 +1366,14 @@ impl Agent {
         let pending_binding_requests = &mut self.pending_binding_requests;
         let initial_size = pending_binding_requests.len();
 
-        let mut temp = vec![];
-        for binding_request in pending_binding_requests.drain(..) {
-            if filter_time
+        // In place: this runs before every request sent.
+        pending_binding_requests.retain(|binding_request| {
+            filter_time
                 .checked_duration_since(binding_request.timestamp)
                 .map(|duration| duration < MAX_BINDING_REQUEST_TIMEOUT)
                 .unwrap_or(true)
-            {
-                temp.push(binding_request);
-            }
-        }
+        });
 
-        *pending_binding_requests = temp;
         let bind_requests_remaining = pending_binding_requests.len();
         let bind_requests_removed = initial_size - bind_requests_remaining;
         if bind_requests_removed > 0 {

@@ -13,7 +13,8 @@
 //! cannot corrupt the paste, the write's baseline keeps the monitor from echoing the injected
 //! text back to the clients, and the text is offered as a secret so a clipboard history
 //! (Klipper) neither records nor re-offers each typed character. The restore waits for the
-//! paste's fetch where the app compositor's selection reports its sends, else a fixed margin.
+//! paste's fetch, and the app's read of it, where the app compositor's selection reports its
+//! sends, else a fixed margin.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -31,10 +32,24 @@ pub const PASTE_FETCH: Duration = Duration::from_millis(150);
 /// Where pixelflux's data-control source reports its sends, the restore follows the fetch
 /// itself, waiting this long at most for an app that never pastes.
 pub const PASTE_FETCH_MAX: Duration = Duration::from_millis(500);
+/// How long an app sent a text keeps the selection it is reading: the send ends as the text is
+/// in the pipe, and GTK drops a read still running when the selection changes.
+pub const PASTE_READ: Duration = Duration::from_millis(100);
 /// The focused app's margin to receive the new offer before the chord.
 const OFFER_SETTLE: Duration = Duration::from_millis(20);
 const SHIFT_L: u32 = 0xFFE1;
 const INSERT: u32 = 0xFF63;
+
+/// What became of a text typed by pasting it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pasted {
+    /// Nothing was pasted: an injection was running, the write failed, or a step raised.
+    Failed,
+    /// The chord was sent, and the selection, whose sends are reported, was read by no app.
+    Ignored,
+    /// The chord was sent, and the text fetched, or nothing reports whether it was.
+    Sent,
+}
 
 /// The key injection the paste chord rides on; the input module implements it over its
 /// keyboard ladder.
@@ -52,15 +67,14 @@ pub trait PasteKeys: Send + Sync {
 
 impl Clipboard {
     /// Type `text` by replacing the clipboard with it, pasting via Shift+Insert, and
-    /// restoring what was copied before. True once the paste chord is sent; false when an
-    /// injection is already running, the write failed, or a step raised.
+    /// restoring what was copied before.
     pub async fn inject_text_via_clipboard(
         self: &Arc<Self>,
         text: &str,
         keys: &dyn PasteKeys,
-    ) -> bool {
+    ) -> Pasted {
         if self.inject_active.load(Ordering::Relaxed) {
-            return false;
+            return Pasted::Failed;
         }
         let _serial = self.inject_lock.lock().await;
         self.inject_active.store(true, Ordering::Relaxed);
@@ -76,10 +90,10 @@ impl Clipboard {
         }
         self.inject_active.store(false, Ordering::Relaxed);
         match outcome {
-            Ok(sent) => sent,
+            Ok(pasted) => pasted,
             Err(e) => {
                 error!(target: "input", "Clipboard text injection failed: {e}");
-                false
+                Pasted::Failed
             }
         }
     }
@@ -89,10 +103,10 @@ impl Clipboard {
         self: &Arc<Self>,
         text: &str,
         keys: &dyn PasteKeys,
-    ) -> Result<bool, String> {
+    ) -> Result<Pasted, String> {
         let previous = self.read(true).await;
         if !self.write(Payload::concealed(text), None).await {
-            return Ok(false);
+            return Ok(Pasted::Failed);
         }
         tokio::time::sleep(OFFER_SETTLE).await;
         let sends = self.paste_sends();
@@ -112,12 +126,20 @@ impl Clipboard {
         keys.key(INSERT, true, false).await;
         keys.key(INSERT, false, true).await;
         keys.key(SHIFT_L, false, true).await;
-        match sends {
-            None => tokio::time::sleep(PASTE_FETCH).await,
-            Some(comp) => {
-                self.paste_fetched(comp, seen).await?;
+        let pasted = match sends {
+            None => {
+                tokio::time::sleep(PASTE_FETCH).await;
+                Pasted::Sent
             }
-        }
+            Some(comp) => {
+                if self.paste_fetched(comp, seen).await? {
+                    tokio::time::sleep(PASTE_READ).await;
+                    Pasted::Sent
+                } else {
+                    Pasted::Ignored
+                }
+            }
+        };
         match previous {
             Some(old) => {
                 self.write(old, None).await;
@@ -125,13 +147,16 @@ impl Clipboard {
             None if self.is_wayland() => self.clear_selection().await,
             None => {}
         }
-        Ok(true)
+        Ok(pasted)
     }
 
     /// pixelflux's report of the mimes the app compositor's selection served, where a paste is
     /// served by it: on Wayland under a separate app compositor.
     fn paste_sends(&self) -> Option<Arc<dyn CompositorClipboard>> {
-        if !self.is_wayland() || !self.has_separate_app_compositor() {
+        if !self.is_wayland()
+            || !self.has_separate_app_compositor()
+            || self.host_bridge_display().is_some()
+        {
             return None;
         }
         self.compositor.clone()
@@ -171,8 +196,22 @@ impl Clipboard {
     /// Drop the session's selection: what an injection leaves behind when there was nothing to
     /// restore, since an empty clipboard stays empty for the user. The capture compositor does
     /// not echo its own selection back, so its cached copy goes too, or a later fetch would
-    /// read the typed text.
+    /// read the typed text. On the host's Xwayland bridge the X11 ownership goes.
     pub async fn clear_selection(&self) {
+        if self.host_xwayland_bridge().await.is_some() {
+            let outcome = match self.ensure_x11_monitor().await {
+                Some(monitor) => match self.clear_x11_monitor(monitor).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("the X11 clipboard clear timed out".to_string()),
+                    Err(e) => Err(e),
+                },
+                None => Err("no X11 clipboard monitor".to_string()),
+            };
+            if let Err(e) = outcome {
+                debug!(target: "input", "post-injection clipboard clear failed: {e}");
+            }
+            return;
+        }
         let Some(comp) = self.compositor.clone() else {
             return;
         };

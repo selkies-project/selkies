@@ -247,6 +247,7 @@ pub const STREAM_SETTINGS: &[&str] = &[
     "jpeg_quality",
     "paint_over_jpeg_quality",
     "use_paint_over_quality",
+    "video_lossless_still",
     "video_paintover_crf",
     "video_paintover_burst_frames",
     "video_bitrate",
@@ -407,16 +408,14 @@ pub fn effective_use_cpu(encoder: &str, requested: Option<bool>, default: bool) 
     requested.unwrap_or(default)
 }
 
-/// The directory the interposer sockets live in: the operator's, else the session's private
-/// runtime directory, else `/tmp`.
+/// The directory the interposer sockets live in: the operator's, else
+/// [`pixelflux::runtime_dir::path`].
 pub fn socket_dir(configured: &str) -> String {
-    if !configured.is_empty() {
-        return configured.to_string();
+    if configured.is_empty() {
+        pixelflux::runtime_dir::path()
+    } else {
+        configured.to_string()
     }
-    std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| "/tmp".to_string())
 }
 
 /// Parse the `gpu_id` setting: `None` for empty or invalid (no explicit pick), `-1` for the

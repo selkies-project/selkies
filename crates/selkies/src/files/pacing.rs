@@ -63,12 +63,12 @@
 //! path's from before it.
 //!
 //! An allowance is raised only while the transfers fill four fifths of it
-//! (`TransferPacer::FILLED`). A clear verdict says the path carried what was sent, and of an
+//! (`Allowance::FILLED`). A clear verdict says the path carried what was sent, and of an
 //! allowance several times that it says nothing: doubled on each such verdict it stood at a
 //! gigabit a second before the first congested one, on a 6 Mbit/s uplink, and took half a
 //! minute of cuts to mean anything again. One they leave a fifth of unfilled while a queue
 //! deeper than its chunk budget stands behind a clear verdict is over the path's rate, and
-//! comes down to what they move over four fifths (`TransferPacer::STANDING_US`).
+//! comes down to what they move over four fifths (`Allowance::STANDING_US`).
 //!
 //! An upload is read against the uplink alone where the session's socket tells that apart
 //! ([`UplinkGauge::for_upload`], [`SessionPing::way_back`]): the round trip of a ping is the
@@ -101,10 +101,12 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-/// A gauged transfer moves in chunks sized to what its current rate drains in this fraction
-/// of a second, so each chunk's burst onto the link stays under the gauge's own inflation
-/// threshold at any rate ([`gauged_chunk_size`]).
-pub const TRANSFER_CHUNK_DELAY_BUDGET: f64 = 0.0125;
+pub use super::allowance::{Allowance, TRANSFER_CHUNK_DELAY_BUDGET, Verdict};
+pub use super::gauge::{BESIDE_SHARE, BESIDE_WINDOW, upload_window};
+use super::gauge::{
+    BesideShare, PingCadence, Reading, SmallHold, follow_round_trip, verdict_of, window_step,
+};
+
 /// The smallest chunk a gauged transfer moves.
 pub const TRANSFER_CHUNK_MIN_BYTES: usize = 8 * 1024;
 /// The largest chunk a gauged transfer moves.
@@ -119,30 +121,6 @@ pub const TRANSFER_MIN_GAUGED_BYTES: u64 = 4 * 1024 * 1024;
 /// verdict in seven and under 240 ms at its peaks. Past it the path has gone late and not
 /// come back, and the download yields to the stream as to anything else.
 pub const BESIDE_INFLATION_US: u32 = 250_000;
-/// The share of an even split a download beside its session's stream backs off to at the
-/// least: under the whole of it, so that the backoff leaves the queue room to drain.
-pub const BESIDE_SHARE: f64 = 0.9;
-/// How far back a download reads what it and the stream beside it moved: a few of the
-/// steer's ticks and of its own verdicts, and short of the seconds a backoff's hold lasts.
-pub const BESIDE_WINDOW: f64 = 1.0;
-
-/// The receive window an upload's socket advertises while the pacer allows `rate_bps`
-/// (bytes a second) over a path whose least round trip is `floor_s`, its segments `mss`
-/// bytes: what the allowance sends in that round trip, which a sender needs on its way to
-/// keep the rate, and in [`TRANSFER_CHUNK_DELAY_BUDGET`] more, the burst a gauged transfer
-/// may put on its path, and never under two segments.
-///
-/// A receiver holds a sender only by its window. Reads paused behind megabytes of receive
-/// buffer close nothing for megabytes, and reads at the path's rate or over leave the whole
-/// buffer advertised, which the sender fills the client's first hop with: a megabyte of
-/// modem buffer at 6 Mbit/s is 1.4 s for everything else the client sends, whatever the
-/// pacer does next. With the window at this, what the upload can stand in that hop is the
-/// chunk budget's worth of its allowance, before the first verdict and whatever the
-/// verdicts say.
-pub fn upload_window(rate_bps: f64, floor_s: f64, mss: u32) -> u32 {
-    let window = rate_bps * (floor_s.max(0.0) + TRANSFER_CHUNK_DELAY_BUDGET);
-    (window.min(f64::from(i32::MAX)) as u32).max(mss.saturating_mul(2))
-}
 
 /// The receive window of an upload's socket, held to its allowance at each piece and given
 /// back as it was when the upload ends ([`UplinkGauge::release_window`]): the connection
@@ -250,11 +228,7 @@ impl Window {
     /// the window set by an eighth or more, and no more than the most the kernel sizes a
     /// buffer for once it has refused one.
     fn hold(&mut self, window: u32) {
-        let window = if self.set > 0 && window.abs_diff(self.set) < self.set / 8 {
-            self.set
-        } else {
-            window
-        };
+        let window = window_step(self.set, window);
         let mut wanted = libc::c_int::try_from(window).unwrap_or(libc::c_int::MAX);
         wanted = self.most.map_or(wanted, |most| wanted.min(most));
         if wanted > 0 && (window != self.set || !self.held) {
@@ -537,7 +511,7 @@ impl SmallPath {
             (session, window) => {
                 if let Some(mut window) = window {
                     window.release();
-                    if declared > TransferPacer::WATCHED_BYTES {
+                    if declared > Allowance::WATCHED_BYTES {
                         return (None, session.map(TransferWatch::new));
                     }
                 }
@@ -797,19 +771,12 @@ struct Gauged {
 /// own session socket(s) (module docs).
 pub struct UplinkGauge {
     conns: Vec<Gauged>,
-    last_ping: f64,
+    cadence: PingCadence,
     inflation_us: u32,
-    /// Where the gauge is a download's ([`UplinkGauge::beside_stream`]): when, with what the
-    /// download had moved by then and what the gauged sockets' streams had written.
-    beside: Option<VecDeque<(f64, u64, u64)>>,
-    /// What the gauged sockets' streams have written while gauged, each socket's counted
-    /// from its first reading: a socket that leaves the gauge takes nothing it wrote out.
-    streamed: u64,
-    /// The bytes the transfer has moved under this gauge.
-    moved: u64,
-    /// Whether a download's share is yet to be read, its split having been counted for
-    /// less than half of [`BESIDE_WINDOW`] ([`UplinkGauge::share_unread`]).
-    unread: bool,
+    /// What the gauged sockets' streams wrote beside the transfer, each socket's counted from
+    /// its first reading, so a socket that leaves the gauge takes nothing it wrote out, and a
+    /// download's share of the path ([`UplinkGauge::beside_stream`]).
+    share: BesideShare,
     /// Whether the gauge is an upload's ([`UplinkGauge::for_upload`]).
     upload: bool,
     /// Where the gauge is an upload's on a TCP socket ([`UplinkGauge::windowed`]): that
@@ -818,20 +785,18 @@ pub struct UplinkGauge {
     /// Whether the gauge is a small upload's, paced at a rate learned from earlier ones
     /// ([`UplinkGauge::past_old_window`]).
     settles: bool,
-    /// Until when a small upload's queue may be of the window offered before its hold.
-    stale: Option<f64>,
+    /// A small upload's hold on the verdicts its old window explains.
+    small: SmallHold,
 }
 
 impl UplinkGauge {
     /// Seconds between pings on each gauged socket.
-    pub const PING_INTERVAL: f64 = 0.2;
+    pub const PING_INTERVAL: f64 = super::gauge::PING_INTERVAL;
     /// Seconds between the pings that keep a socket's floor while no transfer is gauged
     /// ([`UplinkClock::keep_floor`]): several to each of the floor's buckets.
     pub const FLOOR_PING_INTERVAL: f64 = 10.0;
     /// The excess over the floor that reads as congestion.
-    pub const INFLATION_US: u32 = 25_000;
-    /// The longest a small upload's queue is taken for the old window's once that is used up.
-    const DRAIN_SECONDS: f64 = 2.0;
+    pub const INFLATION_US: u32 = super::gauge::INFLATION_US;
     /// The width of one floor bucket.
     pub const FLOOR_BUCKET_SECONDS: f64 = 60.0;
     /// How many buckets the floor remembers.
@@ -850,16 +815,13 @@ impl UplinkGauge {
                     streamed: None,
                 })
                 .collect(),
-            last_ping: f64::NEG_INFINITY,
+            cadence: PingCadence::default(),
             inflation_us: 0,
-            beside: None,
-            streamed: 0,
-            moved: 0,
-            unread: false,
+            share: BesideShare::default(),
             upload: false,
             window: None,
             settles: false,
-            stale: None,
+            small: SmallHold::default(),
         }
     }
 
@@ -896,15 +858,12 @@ impl UplinkGauge {
         let Some(window) = self.window.as_mut() else {
             return;
         };
-        let round_trip = self
-            .conns
-            .iter()
-            .filter_map(|gauged| gauged.clock.floor_s())
-            .reduce(f64::min)
-            .into_iter()
-            .chain(window.least_round_trip())
-            .reduce(f64::max)
-            .unwrap_or(0.0);
+        let round_trip = follow_round_trip(
+            self.conns
+                .iter()
+                .filter_map(|gauged| gauged.clock.floor_s()),
+            window.least_round_trip(),
+        );
         window.hold(upload_window(rate_bps, round_trip, window.mss));
     }
 
@@ -916,27 +875,18 @@ impl UplinkGauge {
         self
     }
 
-    /// A small upload's verdict, congested only where a cut can help. While more than twice
-    /// the held window is still offered, and for up to [`UplinkGauge::DRAIN_SECONDS`] until
-    /// a clear verdict follows, the queue is of bytes sent under the old window, which a cut
-    /// does not call back. And the held window bounds its own queue: an allowance a fifth
-    /// over the path's rate stands about [`UplinkGauge::INFLATION_US`] there, so a small
-    /// upload is cut from twice that.
+    /// A small upload's verdict, congested only where a cut can help ([`SmallHold`]).
     fn past_old_window(&mut self, verdict: Option<bool>) -> Option<bool> {
         let Some(window) = self.window.as_ref().filter(|w| self.settles && w.held) else {
             return verdict;
         };
-        let now = monotonic();
-        if window
-            .offered()
-            .is_some_and(|o| o > window.set.saturating_mul(2))
-        {
-            self.stale = Some(now + Self::DRAIN_SECONDS);
-        } else if verdict == Some(false) || self.stale.is_some_and(|until| now > until) {
-            self.stale = None;
-        }
-        let mild = self.inflation_us < 2 * Self::INFLATION_US;
-        verdict.filter(|congested| !congested || (self.stale.is_none() && !mild))
+        self.small.verdict(
+            verdict,
+            self.inflation_us,
+            window.offered(),
+            window.set,
+            monotonic(),
+        )
     }
 
     /// Give the upload's socket its window back as it was found, the upload over or no
@@ -953,7 +903,7 @@ impl UplinkGauge {
     /// sends its acks alone ([`UplinkGauge::for_upload`]).
     #[must_use]
     pub fn beside_stream(mut self) -> Self {
-        self.beside = Some(VecDeque::new());
+        self.share = BesideShare::beside();
         self
     }
 
@@ -968,53 +918,23 @@ impl UplinkGauge {
 
     /// [`UplinkGauge::share_bps`] at `now` on the [`monotonic`] clock.
     fn share_bps_at(&mut self, nbytes: usize, now: f64) -> Option<f64> {
-        let mut counted = false;
+        let mut streamed: Option<u64> = None;
         for gauged in &mut self.conns {
             let Some(written) = gauged.clock.stream_bytes() else {
                 continue;
             };
-            counted = true;
             let since = written.saturating_sub(gauged.streamed.unwrap_or(written));
-            self.streamed += since;
+            streamed = Some(streamed.unwrap_or(0) + since);
             gauged.streamed = Some(written);
         }
-        let stream = counted.then_some(self.streamed);
-        // What has moved by now: the piece counted here moves after it.
-        let so_far = self.moved;
-        self.moved += nbytes as u64;
-        self.unread = false;
-        let history = self.beside.as_mut()?;
-        let Some(stream) = stream else {
-            history.clear();
-            return None;
-        };
-        if history
-            .back()
-            .is_none_or(|(at, _, _)| now - at >= BESIDE_WINDOW / 10.0)
-        {
-            history.push_back((now, so_far, stream));
-        }
-        while history
-            .get(1)
-            .is_some_and(|(at, _, _)| now - at >= BESIDE_WINDOW)
-        {
-            history.pop_front();
-        }
-        let (at, moved, streamed) = *history.front()?;
-        let span = now - at;
-        if span < BESIDE_WINDOW / 2.0 {
-            self.unread = true;
-            return None;
-        }
-        let both = (so_far - moved) + stream.saturating_sub(streamed);
-        Some(BESIDE_SHARE * both as f64 / span / 2.0)
+        self.share.note(nbytes, streamed, now)
     }
 
     /// Whether the last [`UplinkGauge::share_bps`] had a stream to split the path with and
     /// too little of the split counted to say the share: a congested verdict at such a
     /// moment is on the path before the download, and the caller does not act on it.
     pub fn share_unread(&self) -> bool {
-        self.unread
+        self.share.unread()
     }
 
     /// Whether any session socket is left to gauge.
@@ -1037,34 +957,27 @@ impl UplinkGauge {
     /// excess, where the socket tells it and it is the lesser
     /// ([`UplinkGauge::for_upload`]).
     pub fn sample(&mut self) -> Option<bool> {
-        let now = monotonic();
-        if now - self.last_ping >= Self::PING_INTERVAL {
-            self.last_ping = now;
+        if self.cadence.due(monotonic()) {
             self.conns.retain(|gauged| gauged.clock.ping_behind());
         }
-        let mut verdict: Option<bool> = None;
-        let mut inflation = 0u32;
-        for gauged in &mut self.conns {
-            let Some((rtt, floor, seq)) = gauged.clock.fresh(gauged.seq) else {
-                continue;
-            };
+        let upload = self.upload;
+        let readings = self.conns.iter_mut().filter_map(|gauged| {
+            let (rtt_us, floor_us, seq) = gauged.clock.fresh(gauged.seq)?;
             gauged.seq = seq;
-            let held = if self.upload {
+            let way_back_s = if upload {
                 gauged.clock.way_back()
             } else {
                 None
             };
-            let over = held.map_or(rtt.saturating_sub(floor), |held| {
-                let held = (held.max(0.0) * 1e6).min(f64::from(u32::MAX)) as u32;
-                held.min(rtt.saturating_sub(floor))
-            });
-            inflation = inflation.max(over);
-            verdict = Some(verdict.unwrap_or(false) || over > Self::INFLATION_US);
-        }
-        if verdict.is_some() {
-            self.inflation_us = inflation;
-        }
-        verdict
+            Some(Reading {
+                rtt_us,
+                floor_us,
+                way_back_s,
+            })
+        });
+        let (congested, inflation) = verdict_of(readings)?;
+        self.inflation_us = inflation;
+        Some(congested)
     }
 }
 
@@ -1076,32 +989,6 @@ impl UplinkGauge {
 /// congestion is on a client uplink those sockets share rather than on any one of them.
 pub fn socket_gauge(clock: Arc<UplinkClock>) -> UplinkGauge {
     UplinkGauge::new([clock])
-}
-
-/// The allowance's bucket and congestion state.
-struct PacerState {
-    rate_bps: f64,
-    tokens: f64,
-    ts: f64,
-    congested: bool,
-    probe_ceiling: Option<f64>,
-    slow_start: bool,
-    hold_until: f64,
-    last_inflation_us: Option<u32>,
-    /// Whether the hold in force has brought the allowance down to what the transfers moved.
-    aligned: bool,
-    /// What the transfers have drained in all, when and how much of it they had within the
-    /// last [`TransferPacer::USED_SECONDS`] (oldest first), and the rate that shows.
-    drained: f64,
-    drains: VecDeque<(f64, f64)>,
-    used_bps: Option<f64>,
-    /// `used_bps` at the verdict before.
-    last_used_bps: Option<f64>,
-    /// A queue was read behind the transfers since their last restart.
-    queued: bool,
-    /// Whether the transfers paused for longer than that window since the last reading: they
-    /// have not shown the allowance filled, whatever they showed before the pause.
-    paused: bool,
 }
 
 /// Rate pacing for bulk traffic, one instance per allowance.
@@ -1118,70 +1005,19 @@ struct PacerState {
 pub struct TransferPacer {
     static_bps: u64,
     adaptive: bool,
-    inner: Mutex<PacerState>,
+    inner: Mutex<Allowance>,
 }
 
 impl TransferPacer {
     /// The chunk the pacer's own tests move.
     pub const CHUNK: usize = 256 * 1024;
-    /// The rate no cut goes under.
-    pub const RATE_FLOOR: f64 = 48.0 * 1024.0;
-    /// The seconds a cut holds growth and further cuts while the queue it cut for drains.
-    const HOLD_SECONDS: f64 = 1.5;
-    /// The seconds back the transfers' own rate is read over, and the share of the allowance
-    /// they must have moved in them for a clear verdict to raise it: an allowance the
-    /// transfers leave unfilled was not what the path carried, and a clear verdict says
-    /// nothing of it. The seconds are a verdict's and a quarter more, read up to the verdict
-    /// itself: an allowance just doubled is found nine tenths filled by the next verdict
-    /// where the sender keeps up, so the ramp toward an unknown link is as steep as it was,
-    /// and one the path already holds under is not doubled again. An allowance over the
-    /// path's rate is a queue in the path, the longer the further over: four fifths keeps
-    /// it within a quarter of that rate.
-    const USED_SECONDS: f64 = 0.25;
-    const FILLED: f64 = 0.8;
-    const CLIMBING: f64 = 1.1;
-    /// The rate a path is slow under, in bytes a second: a small transfer fills it for
-    /// seconds, and everything else sent over it waits meanwhile.
-    const SLOW_BPS: f64 = 2_500_000.0;
-    /// The least a watched transfer moves, and the least it takes, for its rate to count.
-    pub const WATCHED_BYTES: u64 = 512 * 1024;
-    const WATCHED_SECONDS: f64 = 0.5;
-    /// The queue an allowance at the path's rate stands, in microseconds: the chunk budget
-    /// its window and its bursts carry over the round trip ([`TRANSFER_CHUNK_DELAY_BUDGET`]).
-    /// An unfilled allowance with a deeper one behind a clear verdict is over the path's rate,
-    /// and comes down to its transfers' use ([`TransferPacer::gauge_backoff_beside`]).
-    const STANDING_US: u32 = (TRANSFER_CHUNK_DELAY_BUDGET * 1e6) as u32;
-    /// The idle seconds after which the allowance is stale and the multiplicative ramp is
-    /// re-entered (TCP's restart after idle), and the transfers' rate is read afresh.
-    const RESTART_SECONDS: f64 = 10.0;
 
     /// A pacer: `static_bps` caps it (0 for none) and `adaptive` lets verdicts steer it.
     pub fn new(static_bps: u64, adaptive: bool) -> Self {
-        let rate = if static_bps > 0 {
-            static_bps as f64
-        } else {
-            256.0 * 1024.0
-        };
         TransferPacer {
             static_bps,
             adaptive,
-            inner: Mutex::new(PacerState {
-                rate_bps: rate,
-                tokens: rate * 0.5,
-                ts: monotonic(),
-                congested: false,
-                probe_ceiling: None,
-                slow_start: true,
-                hold_until: 0.0,
-                last_inflation_us: None,
-                aligned: false,
-                drained: 0.0,
-                drains: VecDeque::new(),
-                used_bps: None,
-                last_used_bps: None,
-                queued: false,
-                paused: false,
-            }),
+            inner: Mutex::new(Allowance::new(static_bps, adaptive, monotonic())),
         }
     }
 
@@ -1207,16 +1043,7 @@ impl TransferPacer {
 
     /// The allowance in force, in bytes per second.
     pub fn rate_bps(&self) -> f64 {
-        self.inner.lock().rate_bps
-    }
-
-    /// The static cap, or effectively unbounded when purely adaptive.
-    fn ceiling(&self) -> f64 {
-        if self.static_bps > 0 {
-            self.static_bps as f64
-        } else {
-            64.0 * 1024.0 * 1024.0 * 1024.0
-        }
+        self.inner.lock().rate_bps()
     }
 
     /// Sleep off what `nbytes` overdraws from the allowance as it stands.
@@ -1276,7 +1103,7 @@ impl TransferPacer {
         {
             // A pause since the last piece is read before the verdict is: the reading from
             // before it is no longer what the transfers fill.
-            Self::note_pause(&mut self.inner.lock(), monotonic());
+            self.inner.lock().note_pause(monotonic());
             let step = (8.0 * 1024.0f64).max((self.rate_bps() * 0.03).floor());
             let share =
                 share_bps.filter(|_| inflation_us.is_some_and(|i| i <= BESIDE_INFLATION_US));
@@ -1287,162 +1114,36 @@ impl TransferPacer {
         }
     }
 
-    /// Fold the transfers' pause since the last piece, if they took one, into the reading at
-    /// `now`: one longer than [`TransferPacer::USED_SECONDS`] is no rate of theirs, and the
-    /// reading starts over, the allowance not shown filled until it is read again where the
-    /// transfers had shown it a rate before; one as long as
-    /// [`TransferPacer::RESTART_SECONDS`] ends the transfers, and the next start afresh, as
-    /// the allowance's ramp does. A pacer that never read a rate starts as a new transfer
-    /// does: held there, the first transfer's ramp ends a doubling short of the overshoot
-    /// whose cuts find the path's rate, at an allowance over it whose window keeps a queue
-    /// just under what a verdict cuts for. Called before a verdict and again as the piece
-    /// drains, so the second call finds nothing left to discard.
-    fn note_pause(s: &mut PacerState, now: f64) {
-        let idle = now - s.ts;
-        if idle > Self::RESTART_SECONDS {
-            s.slow_start = true;
-            s.queued = false;
-        }
-        if idle > Self::USED_SECONDS && (s.used_bps.is_some() || !s.drains.is_empty()) {
-            s.paused = idle < Self::RESTART_SECONDS && s.used_bps.is_some();
-            s.drains.clear();
-            s.used_bps = None;
-        }
-    }
-
     /// Whether a transfer too small to find the path's rate is paced at the allowance in
-    /// force: the transfers of the last [`TransferPacer::RESTART_SECONDS`] read a queue on a
-    /// slow path, so the allowance is near its rate and needs no ramp.
+    /// force ([`Allowance::paces_small`]).
     pub fn paces_small(&self) -> bool {
         let s = self.inner.lock();
-        self.adaptive
-            && s.queued
-            && s.rate_bps < Self::SLOW_BPS
-            && monotonic() - s.ts < Self::RESTART_SECONDS
+        self.adaptive && s.paces_small(monotonic())
     }
 
-    /// Hold the allowance as a cut does, for a small transfer about to be paced. What its
-    /// sender has out before its first piece is held is a queue from before the pacing, over
-    /// in the hold; cut for it, the transfer would end before its allowance was back.
+    /// Hold the allowance as a cut does, for a small transfer about to be paced
+    /// ([`Allowance::settle`]).
     pub fn settle(&self) {
         let mut s = self.inner.lock();
-        if !s.congested {
-            s.congested = true;
-            s.probe_ceiling = Some(s.rate_bps.max(2.0 * Self::RATE_FLOOR));
-        }
-        s.hold_until = monotonic() + Self::HOLD_SECONDS;
-        s.aligned = true;
+        s.settle(monotonic());
     }
 
-    /// Take the path's rate from a transfer nothing paced, `moved` bytes in `seconds`, where
-    /// it read a queue (`queued`). Without one the sender may be what was slow, and a paced
-    /// transfer of the last [`TransferPacer::RESTART_SECONDS`] knows the path better.
+    /// Take the path's rate from a transfer nothing paced ([`Allowance::learn`]).
     fn learn(&self, moved: u64, seconds: f64, queued: bool) {
-        if !queued || moved < Self::WATCHED_BYTES || seconds < Self::WATCHED_SECONDS {
-            return;
-        }
-        let rate = moved as f64 / seconds;
         let now = monotonic();
-        let mut s = self.inner.lock();
-        if rate >= Self::SLOW_BPS * Self::FILLED
-            || (s.drained > 0.0 && now - s.ts < Self::RESTART_SECONDS)
-        {
-            return;
-        }
-        Self::note_pause(&mut s, now);
-        s.rate_bps = (rate / Self::FILLED).max(Self::RATE_FLOOR);
-        s.slow_start = false;
-        s.queued = true;
-        s.congested = false;
-        s.probe_ceiling = None;
-        s.tokens = 0.0;
-        s.ts = now;
+        self.inner.lock().learn(moved, seconds, queued, now);
     }
 
     /// Drain `nbytes` from the token bucket; the overdraw to sleep off, if any.
     fn bucket(&self, nbytes: usize) -> Option<Duration> {
         let now = monotonic();
-        let mut s = self.inner.lock();
-        // What the transfers moved up to now, the piece drained here moving after it.
-        if self.adaptive {
-            Self::note_pause(&mut s, now);
-        }
-        if s.drains
-            .back()
-            .is_none_or(|(at, _)| now - at >= Self::USED_SECONDS / 10.0)
-        {
-            let so_far = s.drained;
-            s.drains.push_back((now, so_far));
-        }
-        while s
-            .drains
-            .get(1)
-            .is_some_and(|(at, _)| now - at >= Self::USED_SECONDS)
-        {
-            s.drains.pop_front();
-        }
-        if let Some(&(at, before)) = s.drains.front()
-            && now - at >= Self::USED_SECONDS / 2.0
-        {
-            s.used_bps = Some((s.drained - before) / (now - at));
-            s.paused = false;
-        }
-        s.drained += nbytes as f64;
-        let limit = s.rate_bps.min(self.ceiling());
-        s.tokens = (limit * 0.5).min(s.tokens + (now - s.ts) * limit);
-        s.ts = now;
-        s.tokens -= nbytes as f64;
-        if s.tokens < 0.0 {
-            Some(Duration::from_secs_f64(-s.tokens / limit))
-        } else {
-            None
-        }
+        self.inner
+            .lock()
+            .drain(nbytes, now)
+            .map(Duration::from_secs_f64)
     }
 
-    /// One congestion-control step on the shared allowance: a congested sample multiplies
-    /// the rate down; a clear one probes upward, multiplicatively while no congestion has
-    /// ever been seen (the initial ramp toward an unknown link rate), additively by `step`
-    /// after (fine-grained probing near the working point, TCP's post-ssthresh split; the
-    /// caller sizes the step to its sample cadence).
-    ///
-    /// The recovery ceiling arms once per congestion epoch, from the rate at the epoch's
-    /// first congested sample (ssthresh semantics): arming it per chunk lets a sustained
-    /// spike ratchet the ceiling toward the floor, and computing it from the post-backoff
-    /// rate pins recovery below the rate itself. Reaching the ceiling releases it so clear
-    /// stretches keep probing past the last congested rate; that sawtooth is what keeps a
-    /// link that gets faster later reachable.
-    ///
-    /// A cut also pauses growth and further cuts for a drain window: a sample inside it,
-    /// clear or congested, still reflects the queue that cut is draining. Resuming on a clear
-    /// would keep the bottleneck queue standing, and the cut never relieves the stream
-    /// sharing the link; cutting again on each congested sample would take a fat buffer's
-    /// worth of samples to the floor before it empties, and the recovery from there is
-    /// additive. Past the window a queue still standing draws another full cut, but one the
-    /// gauge measures as shrinking is already draining at the rate in force and gets a
-    /// quarter of it: the full cut would only trade the drain's last seconds for a recovery
-    /// that takes many times longer. The epoch closes only on a clear sample past that
-    /// window: ending it on one inside would let an oscillating gauge re-arm the ceiling from
-    /// each freshly cut rate, the same ratchet one flap at a time.
-    ///
-    /// An allowance its transfers left a fifth or more of unfilled was over what the path
-    /// carried, and a cut takes it down to what they moved where that is the lower, no
-    /// further than a second cut would; the hold after brings it down to that once more. A
-    /// slow start ends a doubling or two past the path's rate, and that excess stands in the
-    /// path for as long as the allowance keeps it: on a round trip of 80 ms the cuts alone
-    /// took six seconds to bring it under 6 Mbit/s from 16.8, with 110 ms of queue standing
-    /// meanwhile. A clear verdict brings such an allowance down to what they moved over four
-    /// fifths where the round trip stands more than [`TransferPacer::STANDING_US`] over its
-    /// floor, and ends slow start: the path holds them under the allowance, and the excess
-    /// stands in it under what a verdict cuts for, 22.6 kB behind a 6 Mbit/s uplink where slow
-    /// start left 16.8 Mbit/s. A reading more than [`TransferPacer::CLIMBING`] times the
-    /// verdict before's is of transfers still filling the last doubling, not of what the path
-    /// carries, and the allowance holds until it levels off: brought down on one, the first
-    /// cut after starts that much lower. With less standing it is the sender that fell short, as in a
-    /// transfer's first moments, and the allowance holds.
-    ///
-    /// `share_bps` is what a congested verdict takes the allowance to, where there is one
-    /// ([`UplinkGauge::share_bps`]): toward it a step a verdict from under it, and down to
-    /// it from over it.
+    /// One congestion-control step on the shared allowance ([`Allowance::verdict`]).
     fn gauge_backoff_beside(
         &self,
         congested: bool,
@@ -1453,94 +1154,16 @@ impl TransferPacer {
         share_bps: Option<f64>,
     ) {
         let mut s = self.inner.lock();
-        let used = s.used_bps;
-        let last_used = std::mem::replace(&mut s.last_used_bps, used);
-        if congested {
-            s.slow_start = false;
-            s.queued = true;
-            let now = monotonic();
-            let draining =
-                matches!((inflation_us, s.last_inflation_us), (Some(i), Some(l)) if i < l);
-            s.last_inflation_us = inflation_us;
-            // Under its share beside its session's stream, the queue is the steer's, which
-            // keeps one standing as it works: the verdict on it holds the download nowhere,
-            // and it takes its share a step at a time, as on a clear path.
-            if let Some(share) = share_bps.filter(|share| s.rate_bps < *share) {
-                if s.used_bps
-                    .is_none_or(|used| used >= Self::FILLED * s.rate_bps)
-                {
-                    s.rate_bps = (s.rate_bps + step).min(share).min(self.ceiling());
-                }
-                return;
-            }
-            // Over its share, the same verdict takes it down to the share: what a slow start
-            // or a clear stretch added over it is the stream's again once the steer's queue
-            // stands. The share is the split the two are measured at, not a cut for a queue,
-            // and is followed down through a hold too.
-            if let Some(share) = share_bps.filter(|share| s.rate_bps > *share) {
-                if !s.congested {
-                    s.congested = true;
-                    s.probe_ceiling = Some(s.rate_bps.max(2.0 * Self::RATE_FLOOR));
-                }
-                s.rate_bps = share.max(Self::RATE_FLOOR);
-                if now >= s.hold_until {
-                    s.hold_until = now + Self::HOLD_SECONDS;
-                    s.aligned = false;
-                }
-                return;
-            }
-            // What the transfers moved, where they left a fifth of the allowance or more
-            // unfilled: the path did not carry the allowance, and the excess stands in it
-            // as a queue until the allowance comes down.
-            let moved = s.used_bps.filter(|used| *used < Self::FILLED * s.rate_bps);
-            let least = share_bps.map_or(Self::RATE_FLOOR, |share| share.min(s.rate_bps));
-            let mut eased = cut;
-            if !s.congested {
-                s.congested = true;
-                s.probe_ceiling = Some(s.rate_bps.max(2.0 * Self::RATE_FLOOR));
-            } else if now < s.hold_until {
-                if let Some(moved) = moved.filter(|_| !s.aligned) {
-                    s.rate_bps = moved.max(s.rate_bps * cut).max(Self::RATE_FLOOR).max(least);
-                    s.aligned = true;
-                }
-                return;
-            } else if draining {
-                eased = 1.0 - (1.0 - cut) / 4.0;
-            }
-            let to = s.rate_bps * eased;
-            let to = moved.map_or(to, |moved| to.min(moved.max(to * cut)));
-            s.rate_bps = to.max(Self::RATE_FLOOR).max(least);
-            s.hold_until = now + Self::HOLD_SECONDS;
-            s.aligned = false;
-            return;
-        }
-        s.last_inflation_us = None;
-        if !clear || monotonic() < s.hold_until {
-            return;
-        }
-        s.congested = false;
-        let mut ceiling = s.probe_ceiling;
-        if matches!(ceiling, Some(c) if s.rate_bps >= c) {
-            s.probe_ceiling = None;
-            ceiling = None;
-        }
-        let bound = ceiling.unwrap_or(s.rate_bps * 4.0).min(self.ceiling());
-        if s.paused {
-            return;
-        }
-        if let Some(used) = s.used_bps.filter(|used| *used < Self::FILLED * s.rate_bps) {
-            let level = last_used.is_some_and(|last| used <= last * Self::CLIMBING);
-            if level && inflation_us.is_some_and(|i| i > Self::STANDING_US) {
-                s.rate_bps = (used / Self::FILLED).max(Self::RATE_FLOOR);
-                s.slow_start = false;
-            }
-            return;
-        }
-        s.rate_bps = if s.slow_start {
-            (s.rate_bps * 2.0).min(bound)
-        } else {
-            (s.rate_bps + step).min(bound)
+        let now = monotonic();
+        let verdict = Verdict {
+            congested,
+            clear,
+            cut,
+            step,
+            inflation_us,
+            share_bps,
         };
+        s.verdict(verdict, now);
     }
 
     /// [`TransferPacer::gauge_backoff_beside`] with no share to keep.
@@ -1626,7 +1249,7 @@ mod tests {
         let armed = probe_ceiling(&pacer).expect("ceiling armed");
         let cut_rate = pacer.rate_bps();
         pacer.gauge_backoff(true, false, 0.6, DEFAULT_STEP, None);
-        assert_eq!(armed, r_at_cong.max(2.0 * TransferPacer::RATE_FLOOR));
+        assert_eq!(armed, r_at_cong.max(2.0 * Allowance::RATE_FLOOR));
         assert_eq!(
             probe_ceiling(&pacer),
             Some(armed),
@@ -1785,7 +1408,7 @@ mod tests {
             .expect("a ping went out");
         clock.note_pong(&last);
         assert_eq!(gauge.sample(), Some(false), "a prompt pong reads clear");
-        gauge.last_ping = f64::NEG_INFINITY;
+        gauge.cadence = PingCadence::default();
         gauge.sample();
         let late = socket.pings.lock().last().cloned().expect("a second ping");
         clock.backdate_pending(
@@ -1807,7 +1430,7 @@ mod tests {
             "a pong the clock never sent is ignored"
         );
         socket.fail.store(true, Ordering::Relaxed);
-        gauge.last_ping = f64::NEG_INFINITY;
+        gauge.cadence = PingCadence::default();
         gauge.sample();
         assert!(
             !gauge.alive(),
@@ -1993,7 +1616,7 @@ mod tests {
         // allowance holds, as one a sender leaves unfilled.
         set_rate(&pacer, 2_000_000.0);
         set_used(&pacer, carried);
-        for inflation in [Some(TransferPacer::STANDING_US), None] {
+        for inflation in [Some(Allowance::STANDING_US), None] {
             pacer.gauge_backoff(false, true, 0.65, DEFAULT_STEP, inflation);
             assert_eq!(pacer.rate_bps(), 2_000_000.0, "{inflation:?}");
         }
@@ -2052,7 +1675,7 @@ mod tests {
         assert!(!locked(fd), "another protocol's connection");
         hold();
         let path = uploads.begin(&tokens("a"), true).expect("small");
-        path.pacer.inner.lock().ts -= TransferPacer::RESTART_SECONDS;
+        path.pacer.inner.lock().ts -= Allowance::RESTART_SECONDS;
         uploads.keep(path);
         uploads.begin(&tokens("a"), true);
         assert!(!locked(fd), "a path found slow too long ago");
@@ -2122,7 +1745,7 @@ mod tests {
         let found = pacer.rate_bps();
         pacer.learn(3_000_000, 4.0, true);
         assert_eq!(pacer.rate_bps(), found);
-        pacer.inner.lock().ts -= TransferPacer::RESTART_SECONDS;
+        pacer.inner.lock().ts -= Allowance::RESTART_SECONDS;
         assert!(!pacer.paces_small());
         // The queue a small transfer starts behind is not cut for; one still there past the
         // hold is.
@@ -2169,7 +1792,7 @@ mod tests {
             "nothing to read a rate over yet"
         );
         // Half the window on, what was drained before now is read over the time it took.
-        let half = TransferPacer::USED_SECONDS / 2.0;
+        let half = Allowance::USED_SECONDS / 2.0;
         tokio::time::sleep(Duration::from_secs_f64(half + 0.05)).await;
         pacer.pace(8192).await;
         let used = pacer
@@ -2181,7 +1804,7 @@ mod tests {
         assert!(used > 0.5 * most && used <= most, "{used} of {most}");
         // A pause longer than the window is no rate of the transfers': the reading starts
         // over, the allowance not shown filled until it is read again.
-        tokio::time::sleep(Duration::from_secs_f64(TransferPacer::USED_SECONDS + 0.05)).await;
+        tokio::time::sleep(Duration::from_secs_f64(Allowance::USED_SECONDS + 0.05)).await;
         pacer.pace(8192).await;
         let state = |pacer: &TransferPacer| {
             let s = pacer.inner.lock();
@@ -2192,7 +1815,7 @@ mod tests {
         pacer.pace(8192).await;
         assert!(matches!(state(&pacer), (Some(_), false)), "read again");
         // One as long as the restart's ends the transfers: the next start afresh.
-        pacer.inner.lock().ts -= TransferPacer::RESTART_SECONDS;
+        pacer.inner.lock().ts -= Allowance::RESTART_SECONDS;
         pacer.pace(8192).await;
         assert_eq!(state(&pacer), (None, false), "a new transfer");
     }
@@ -2206,7 +1829,7 @@ mod tests {
         // with the next pieces, the first of them included, find it not shown filled.
         pacer.pace(8192).await;
         set_used(&pacer, 1_000_000.0);
-        tokio::time::sleep(Duration::from_secs_f64(TransferPacer::USED_SECONDS + 0.05)).await;
+        tokio::time::sleep(Duration::from_secs_f64(Allowance::USED_SECONDS + 0.05)).await;
         for _ in 0..4 {
             pacer.pace_verdict(8192, Some(false), None).await;
         }
@@ -2383,7 +2006,7 @@ mod tests {
         clock.note_pong(&first);
         // The next pong of each gauge comes back `late` seconds over that floor.
         let pong = |gauge: &mut UplinkGauge, late: f64| {
-            gauge.last_ping = f64::NEG_INFINITY;
+            gauge.cadence = PingCadence::default();
             // Its ping goes out, and what another gauge's pong left it to read is read.
             let _ = gauge.sample();
             let ping = socket.pings.lock().last().cloned().expect("a ping");

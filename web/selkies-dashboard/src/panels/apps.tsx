@@ -383,7 +383,7 @@ export function Apps({ isOpen = false, onClose }: AppsProps = {}) {
         const timeoutId = window.setTimeout(() => controller.abort(), METADATA_FETCH_TIMEOUT_MS);
         // Suppresses any setState landing after cleanup.
         let active = true;
-        (async () => {
+        void (async () => {
             try {
                 const response = await fetch(catalog.metadata, { signal: controller.signal });
                 if (!response.ok) {

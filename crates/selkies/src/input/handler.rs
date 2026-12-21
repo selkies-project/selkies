@@ -11,8 +11,8 @@
 //!
 //! Keyboard injection follows the module-level ladders. On Wayland all key work is serialized
 //! through one queue and a single worker task so key ordering holds across the seat,
-//! virtual-keyboard, and clipboard rungs; on X11 injection goes straight to the X thread
-//! (XTEST first, xdotool fallback) with stale-key sweeping and server-side auto-repeat
+//! virtual-keyboard, fake-input, and clipboard rungs; on X11 injection goes straight to the X
+//! thread (XTEST first, xdotool fallback) with stale-key sweeping and server-side auto-repeat
 //! emulation, since XTEST presses do not trigger the server's native repeat. Clients heartbeat
 //! held keys every 100 ms (`kh`) but hidden tabs throttle to a second or more, so the stale
 //! window is two seconds; the repeat loop lets a key go once its heartbeats are 0.3 s stale,
@@ -36,17 +36,18 @@ use super::command::{
 };
 use super::cursor::{CursorEncoder, CursorMessage, DEFAULT_MAX_CURSOR_SIZE};
 use super::keysyms::{
-    self, KEYSYM_CAPS_LOCK, cyrillic_to_qwerty, is_action_modifier, is_function_keysym,
-    is_level_modifier, is_modifier, is_printable, is_unicode_plane, keysym_to_character,
-    printable_codepoint, text_to_wayland_keysyms, xkey_name,
+    self, KEYSYM_CAPS_LOCK, cyrillic_to_qwerty, dead_key_keysyms, is_action_modifier,
+    is_function_keysym, is_level_modifier, is_modifier, is_printable, is_unicode_plane,
+    keysym_to_character, layout_text_keysym, lower_case_keysym, printable_codepoint,
+    text_to_wayland_keysyms, xkey_name,
 };
 use super::pointer::{PointerEcho, PointerTracker, caret_message};
-use super::seat::WaylandSeat;
+use super::seat::{CAPS_LOCKED, WaylandSeat};
 use super::wayland_keymap::WaylandKeymapOwner;
 use super::x11_link::X11Link;
 use super::x11_worker::XWorker;
 use super::{ClipboardSink, GamepadSink, InputHost, NullSink, PointerSink, VirtualDeviceSink};
-use crate::clipboard::{PasteKeys, Session};
+use crate::clipboard::{PasteKeys, Pasted, Session};
 use crate::gamepad::ConnId;
 use crate::session_screens::app_jobs::{JobOp, Refused};
 use crate::session_screens::{AppCompositor, AppsRunner, JobHost};
@@ -81,8 +82,11 @@ const LAUNCH_FAILURE_WINDOW: Duration = Duration::from_secs(15);
 pub struct InputConfig {
     /// Whether the session is the pixelflux Wayland compositor rather than an X server.
     pub is_wayland: bool,
-    /// Whether that compositor captures a host session (`Settings::wayland_host_display`).
+    /// Whether the session captures an external compositor (`wayland_host_display`).
     pub host_capture: bool,
+    /// Whether a pen has a tablet to reach: the capture compositor's own, or, where it captures
+    /// a host session (`Settings::wayland_host_display`), a uinput tablet `/dev/uinput` serves.
+    pub pen_tablet: bool,
     /// The X display to inject on; None for `$DISPLAY`.
     pub x_display: Option<String>,
     pub enable_cursors: bool,
@@ -115,6 +119,7 @@ impl Default for InputConfig {
         Self {
             is_wayland: false,
             host_capture: false,
+            pen_tablet: true,
             x_display: None,
             enable_cursors: true,
             cursor_size: -1,
@@ -139,6 +144,8 @@ impl InputConfig {
         Self {
             is_wayland: s.wayland().on,
             host_capture: !s.wayland_host_display().trim().is_empty(),
+            pen_tablet: s.wayland_host_display().trim().is_empty()
+                || pixelflux::uinput::available(),
             x_display: None,
             enable_cursors: s.enable_cursors().on,
             cursor_size: s.cursor_size(),
@@ -163,6 +170,9 @@ pub(crate) enum KeyItem {
     Ku(u32),
     Scroll(f64, f64),
     FingerScroll(Option<(f64, f64)>),
+    /// An evdev button code, pressed (1) or released (0), at the position its message put the
+    /// pointer (None for a delta).
+    Button(Option<(f64, f64)>, u32, u32),
     Chord(Vec<(u32, bool)>),
     /// A reset; the sender is a server-side reset awaiting it, None from a client.
     Kr(Option<oneshot::Sender<()>>),
@@ -645,8 +655,12 @@ impl Dispatcher {
         for conn in conns {
             self.drop_pointer_echo(conn);
         }
-        // Before the pointer backends go away, or a held button stays pressed for good.
+        // Before the pointer backends go away, or a held button stays pressed for good; the
+        // Wayland reset drains a release still queued behind keys in the worker.
         self.release_mouse_buttons().await;
+        if self.cfg.is_wayland {
+            self.reset_keyboard().await;
+        }
         if let Some(x) = self.x() {
             x.send(|s| s.keyboard.release_group_lock());
             x.drain().await;
@@ -686,7 +700,8 @@ impl Dispatcher {
     /// Enqueue input for the Wayland keyboard worker, evicting the oldest entry on overflow so
     /// a message flood cannot grow the queue without bound. A held key orphaned by an evicted
     /// release is recovered by the stale sweep, which only covers keysyms tracked in
-    /// `pressed_keys`; server-generated sequences go through `enqueue_chord` instead.
+    /// `pressed_keys`; server-generated sequences go through `enqueue_chord` instead. A button
+    /// whose release is evicted stays down until that button's next click.
     pub(crate) fn enqueue(&self, item: KeyItem) {
         {
             let mut st = self.state.lock();
@@ -729,14 +744,15 @@ impl Dispatcher {
 
     /// One step of Wayland's single serialized key-injection loop.
     ///
-    /// Drains the queue so every rung (seat keymap, virtual-keyboard batch, clipboard paste)
-    /// sees keys in client order. Character-bearing keysyms the seat cannot deliver, Unicode
-    /// plane keysyms off the seat, and legacy-plane keysyms the base layout lacks when a nested
-    /// app compositor would re-translate a seat overlay bind, accumulate in a text buffer that
-    /// flushes as one batch to the app compositor; the flush happens before any directly
-    /// injected key so ordering still holds. Chord-translated Cyrillic stays on the seat, where
-    /// its QWERTY keysym resolves under any latin-based keymap; control and navigation keysyms
-    /// spell no character, so the owner is never consulted for them. A modifier-held Unicode
+    /// Drains the queue so every rung (seat keymap, virtual-keyboard batch, fake-input
+    /// keysyms, clipboard paste) sees keys in client order. Character-bearing keysyms the seat
+    /// cannot deliver, Unicode plane keysyms off the seat, and legacy-plane keysyms the base
+    /// layout lacks when a nested app compositor would re-translate a seat overlay bind,
+    /// accumulate in a text buffer that flushes as one batch to the app compositor; the flush
+    /// happens before any directly injected key so ordering still holds. Chord-translated
+    /// Cyrillic stays on the seat, where its QWERTY keysym resolves under any latin-based
+    /// keymap; control and navigation keysyms spell no character, so the owner is never
+    /// consulted for them. A modifier-held Unicode
     /// keysym normally goes through the seat so the app sees the chord, but under a nested app
     /// compositor, which never resolves seat-overlay keysyms, the text is typed plain rather
     /// than vanishing.
@@ -773,8 +789,13 @@ impl Dispatcher {
     }
 
     /// Type the buffered text (non-layout keysyms and IME strings) through
-    /// `zwp_virtual_keyboard`, or paste it via the clipboard on a compositor without that
-    /// protocol (KWin); never through the keymap overlay.
+    /// `zwp_virtual_keyboard`; on a compositor without that protocol (KWin), as keysyms
+    /// through its `org_kde_kwin_fake_input`, which every toolkit reads as keys
+    /// ([`Self::fake_input_type`]), stretch by stretch ([`Self::fake_input_stretches`]), with
+    /// only the characters its keymap cannot spell pasted via the clipboard in between, which
+    /// only a toolkit honoring the paste chord takes; a lone one nothing took rides KWin's
+    /// temporary keymap after all. Without the fake input the batch is one
+    /// paste. Never through the keymap overlay.
     async fn flush_text_buffer(self: &Arc<Self>, buffer: &mut String) {
         if buffer.is_empty() {
             return;
@@ -782,13 +803,55 @@ impl Dispatcher {
         let text = std::mem::take(buffer);
         match self.wl_type_text(&text).await {
             Ok(()) => return,
-            Err(e) => {
-                debug!(target: "input", "virtual-keyboard batch failed ({e}); pasting via clipboard")
+            Err(e) => debug!(target: "input", "virtual-keyboard batch failed ({e})"),
+        }
+        let stretches = self.fake_input_stretches(&text).await;
+        // A paste ahead of the first typed stretch would split a batch a missing fake input pastes whole.
+        if stretches.len() > 1 && stretches[0].keysyms.is_none() && !self.fake_input_ready().await {
+            debug!(target: "input", "fake-input keysyms unavailable; pasting via clipboard");
+            self.paste_text_batch(&text).await;
+            return;
+        }
+        let mut stretches = stretches.into_iter();
+        while let Some(stretch) = stretches.next() {
+            let Some(keysyms) = stretch.keysyms else {
+                let pasted = self.paste_text_batch(&stretch.text).await;
+                if pasted == Pasted::Ignored
+                    && let Some(keysym) = lone_keysym(&text)
+                {
+                    // For Qt, which reads KWin's temporary keymap, in a window that pastes nothing.
+                    if let Err(e) = self.fake_input_type(vec![keysym]).await {
+                        debug!(target: "input", "fake-input keysym not typed: {e}");
+                    }
+                }
+                continue;
+            };
+            match self.fake_input_type(keysyms).await {
+                Ok(()) => {}
+                Err(pixelflux::Error::Unavailable(e)) => {
+                    debug!(target: "input", "fake-input keysyms unavailable ({e}); pasting via clipboard");
+                    let rest: String = std::iter::once(stretch.text)
+                        .chain(stretches.map(|s| s.text))
+                        .collect();
+                    self.paste_text_batch(&rest).await;
+                    return;
+                }
+                Err(e) => {
+                    // KWin may have typed some of it: a paste would type that twice.
+                    warn!(target: "input", "Fake-input keysyms failed once sent ({e}); {} chars may be lost.", text.chars().count());
+                    return;
+                }
             }
         }
-        if !self.inject_text_via_clipboard(&text).await {
+    }
+
+    /// Paste `text` via the clipboard, the last rung of [`Self::flush_text_buffer`].
+    async fn paste_text_batch(self: &Arc<Self>, text: &str) -> Pasted {
+        let pasted = self.inject_text_via_clipboard(text).await;
+        if pasted == Pasted::Failed {
             warn!(target: "input", "Batched text injection failed; {} chars dropped.", text.chars().count());
         }
+        pasted
     }
 
     async fn worker_item(self: &Arc<Self>, item: KeyItem, buffer: &mut String) {
@@ -876,6 +939,10 @@ impl Dispatcher {
                 self.flush_text_buffer(buffer).await;
                 self.inject_finger_scroll(delta);
             }
+            KeyItem::Button(at, button, state) => {
+                self.flush_text_buffer(buffer).await;
+                self.inject_held_button(at, button, state);
+            }
             KeyItem::Chord(keys) => {
                 // Back-to-back, so no other queued key lands inside the chord.
                 self.flush_text_buffer(buffer).await;
@@ -934,22 +1001,69 @@ impl Dispatcher {
         }
     }
 
-    /// Scroll the Wayland seat, behind any key still waiting in the keyboard worker: keys
-    /// reach the seat through the worker and pointer events straight from the message, so a
-    /// modifier and a wheel click sent back to back (a pinch, which arrives as Ctrl+wheel) would
-    /// otherwise scroll before the modifier is down. With nothing queued the click goes out at
-    /// once.
+    /// Whether a key is still waiting in the Wayland keyboard worker. Keys reach the seat
+    /// through the worker and pointer events straight from the message, so a pointer event sent
+    /// right behind a key waits in the worker too while this holds: a modifier and a click or a
+    /// wheel click sent back to back (a Ctrl-click; a pinch, which arrives as Ctrl+wheel) would
+    /// otherwise land before the modifier is down, or after its release.
+    fn behind_keys(&self) -> bool {
+        let st = self.state.lock();
+        !st.wl_queue.is_empty() || st.keyboard_busy
+    }
+
+    /// Scroll the Wayland seat, behind any key still waiting in the keyboard worker
+    /// (`behind_keys`); with nothing queued the click goes out at once.
     pub(crate) fn wl_scroll(&self, dx: f64, dy: f64) {
-        let queued = {
-            let st = self.state.lock();
-            !st.wl_queue.is_empty() || st.keyboard_busy
-        };
-        if queued {
+        if self.behind_keys() {
             self.enqueue(KeyItem::Scroll(dx, dy));
         } else if let Some(seat) = &self.seat
             && let Err(e) = seat.inject_mouse_scroll(dx, dy)
         {
             debug!(target: "input", "scroll injection failed: {e}");
+        }
+    }
+
+    /// Press or release a button on the Wayland seat, behind any key still waiting in the
+    /// keyboard worker (`behind_keys`); `at` is where its message put the pointer, None for a
+    /// delta.
+    pub(crate) fn wl_button(&self, at: Option<(f64, f64)>, button: u32, state: u32) {
+        if self.behind_keys() {
+            self.enqueue(KeyItem::Button(at, button, state));
+        } else {
+            self.inject_button(button, state);
+        }
+    }
+
+    /// A button the keyboard worker held back. The motion behind it went to the seat at once,
+    /// so the pointer goes back where the button's own message put it, and returns to where
+    /// that motion left it: a drag begun behind a key still starts where it was pressed.
+    fn inject_held_button(&self, at: Option<(f64, f64)>, button: u32, state: u32) {
+        let Some(seat) = &self.seat else { return };
+        let latest = {
+            let st = self.state.lock();
+            (!st.pointer.stale)
+                .then(|| (f64::from(st.pointer.last_x), f64::from(st.pointer.last_y)))
+        };
+        let away = at.filter(|_| at != latest);
+        let warp = |(x, y): (f64, f64)| {
+            if let Ok(Some(n)) = seat.inject_mouse_move(x, y) {
+                self.state.lock().wl_motion = Some(n);
+            }
+        };
+        if let Some(at) = away {
+            warp(at);
+        }
+        self.inject_button(button, state);
+        if let (Some(_), Some(latest)) = (away, latest) {
+            warp(latest);
+        }
+    }
+
+    fn inject_button(&self, button: u32, state: u32) {
+        if let Some(seat) = &self.seat
+            && let Err(e) = seat.inject_mouse_button(button, state)
+        {
+            debug!(target: "input", "button injection failed: {e}");
         }
     }
 
@@ -960,21 +1074,23 @@ impl Dispatcher {
         self.cfg.is_wayland && self.seat.is_some()
     }
 
+    /// Whether a gamepad slot takes a pad's motion (`js,m`); the display config tells the page
+    /// (`gamepad_motion`).
+    pub fn gamepad_motion_available(&self) -> bool {
+        self.gamepads.motion_available()
+    }
+
     /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
-    /// has a tablet, other than a host session's, which none of its injection paths gives one.
+    /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`).
     /// The display config tells the page (`pen`); elsewhere a pen is the mouse.
     pub fn pen_available(&self) -> bool {
-        self.finger_scroll_available() && !self.cfg.host_capture
+        self.finger_scroll_available() && self.cfg.pen_tablet
     }
 
     /// A touchpad's scroll on the Wayland seat, or its end with None, behind any key still
-    /// waiting in the keyboard worker, as `wl_scroll` is.
+    /// waiting in the keyboard worker (`behind_keys`).
     pub(crate) fn wl_finger_scroll(&self, delta: Option<(f64, f64)>) {
-        let queued = {
-            let st = self.state.lock();
-            !st.wl_queue.is_empty() || st.keyboard_busy
-        };
-        if queued {
+        if self.behind_keys() {
             self.enqueue(KeyItem::FingerScroll(delta));
         } else {
             self.inject_finger_scroll(delta);
@@ -1207,7 +1323,7 @@ impl Dispatcher {
             if let Some(ch) = keysym_to_character(keysym) {
                 let text = ch.to_string();
                 if let Err(e) = self.wl_type_text(&text).await
-                    && !self.inject_text_via_clipboard(&text).await
+                    && self.inject_text_via_clipboard(&text).await == Pasted::Failed
                 {
                     warn!(target: "input", "virtual-keyboard fallback failed: {e}");
                 }
@@ -1524,9 +1640,129 @@ impl Dispatcher {
         }
     }
 
-    /// The paste rung, through the clipboard: the route for compositors with no
-    /// `zwp_virtual_keyboard` (KWin), whose chord rides this handler's own keys.
-    async fn inject_text_via_clipboard(self: &Arc<Self>, text: &str) -> bool {
+    /// `text` cut into the stretches the fake-input rung types and the ones it leaves to the
+    /// paste. KWin looks each keysym up in its own keymap, which is `text`'s layout's, so a
+    /// character is its legacy keysym where one names it (`lstroke` for ł, `EuroSign` for €). A
+    /// keysym KWin's keymap lacks rides a temporary keymap that Chromium, on Wayland and on
+    /// X11, and Xwayland's X clients read only after KWin put its own back, so they never see
+    /// it, nor read the keys right behind it against the right keymap. So a letter the base
+    /// keymap carries in lower case alone (Ä on `ch`) is that lower case between two Caps Lock
+    /// taps, and a character it carries a dead key for (ê) is that key and the one under it
+    /// ([`dead_key_keysyms`]), as a keyboard of that layout types them. Each run of characters
+    /// it cannot spell at all is a stretch of its own for the paste, and the rest is typed
+    /// around it.
+    async fn fake_input_stretches(&self, text: &str) -> Vec<TextStretch> {
+        let owned = self.ensure_wayland_keymap_owner().await;
+        let st = self.state.lock();
+        let owner = st.wl_keymap_owner.as_ref().filter(|_| owned);
+        let resolves = |k: u32| owner.is_some_and(|o| o.resolves(k));
+        let mut stretches: Vec<TextStretch> = Vec::new();
+        for ch in text.chars() {
+            let keysyms = match layout_text_keysym(ch) {
+                // Typed as nothing, in whichever stretch it falls.
+                None => {
+                    match stretches.last_mut() {
+                        Some(last) => last.text.push(ch),
+                        None => stretches.push(TextStretch {
+                            text: ch.to_string(),
+                            keysyms: Some(Vec::new()),
+                        }),
+                    }
+                    continue;
+                }
+                Some(keysym) if resolves(keysym) => Some(vec![keysym]),
+                Some(keysym) => match lower_case_keysym(keysym).filter(|l| resolves(*l)) {
+                    Some(lower) => Some(vec![KEYSYM_CAPS_LOCK, lower, KEYSYM_CAPS_LOCK]),
+                    None => dead_key_keysyms(ch, resolves).map(Vec::from),
+                },
+            };
+            match (keysyms, stretches.last_mut()) {
+                (
+                    Some(keys),
+                    Some(TextStretch {
+                        text,
+                        keysyms: Some(run),
+                    }),
+                ) => {
+                    text.push(ch);
+                    run.extend(keys);
+                }
+                (
+                    None,
+                    Some(TextStretch {
+                        text,
+                        keysyms: None,
+                    }),
+                ) => text.push(ch),
+                (keysyms, _) => stretches.push(TextStretch {
+                    text: ch.to_string(),
+                    keysyms,
+                }),
+            }
+        }
+        stretches
+    }
+
+    /// Whether KWin's fake input types keysyms right now: an empty batch through it, which
+    /// presses nothing.
+    async fn fake_input_ready(&self) -> bool {
+        let Some(seat) = self.seat.clone() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || seat.type_keysyms_fake_input(Vec::new()))
+            .await
+            .is_ok_and(|typed| typed.is_ok())
+    }
+
+    /// The fake-input rung: `keysyms` through the app compositor's `org_kde_kwin_fake_input`
+    /// (KWin from version 6), with the Shift and AltGr the client holds released around them,
+    /// since KWin gives each keysym the level it needs and a held Shift would move the lower
+    /// case of a Caps Lock letter onto another level. A Caps Lock the seat holds locked already
+    /// gives that lower case its capital alone. `Error::Unavailable` when nothing was typed
+    /// and the next rung should run.
+    async fn fake_input_type(&self, mut keysyms: Vec<u32>) -> Result<(), pixelflux::Error> {
+        let Some(seat) = self.seat.clone() else {
+            return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
+        };
+        let lifted = if self.ensure_wayland_keymap_owner().await {
+            let mut st = self.state.lock();
+            st.wl_keymap_owner
+                .as_mut()
+                .and_then(|o| o.lift_level_mods().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let typed = tokio::task::spawn_blocking(move || {
+            if keysyms.contains(&KEYSYM_CAPS_LOCK)
+                && seat
+                    .get_keyboard_state()
+                    .is_ok_and(|(_, mods)| mods & CAPS_LOCKED != 0)
+            {
+                keysyms.retain(|k| *k != KEYSYM_CAPS_LOCK);
+            }
+            seat.type_keysyms_fake_input(keysyms)
+        })
+        .await
+        .unwrap_or_else(|e| Err(pixelflux::Error::Capture(e.to_string())));
+        if !lifted.is_empty()
+            && let Some(Err(e)) = self
+                .state
+                .lock()
+                .wl_keymap_owner
+                .as_mut()
+                .map(|o| o.restore_level_mods(&lifted))
+        {
+            debug!(target: "input", "held modifiers not restored after fake-input keysyms: {e}");
+        }
+        typed
+    }
+
+    /// The paste rung, through the clipboard: the last resort on a compositor with neither
+    /// `zwp_virtual_keyboard` nor KWin's keysym fake input, and between the stretches KWin's
+    /// fake input types for what its keymap cannot spell. The chord rides this handler's own
+    /// keys.
+    async fn inject_text_via_clipboard(self: &Arc<Self>, text: &str) -> Pasted {
         let keys = PasteChord(self.clone());
         self.clipboard().paste_text(text, &keys).await
     }
@@ -1823,8 +2059,7 @@ impl Dispatcher {
         if let Some(seat) = self.seat.clone() {
             let state = tokio::task::spawn_blocking(move || seat.get_keyboard_state()).await;
             match state {
-                // Modifier mask bit 16 is Caps Lock.
-                Ok(Ok((_, mods))) if mods & 0x10 != 0 => {
+                Ok(Ok((_, mods))) if mods & CAPS_LOCKED != 0 => {
                     if self.ensure_wayland_keymap_owner().await {
                         if let Some(owner) = self.state.lock().wl_keymap_owner.as_mut() {
                             let _ = owner.press(KEYSYM_CAPS_LOCK, false);
@@ -2225,6 +2460,15 @@ impl Dispatcher {
         }
     }
 
+    /// The session bus the session's applications are on, found as a command's is
+    /// ([`Self::session_launch_env`]).
+    pub(crate) async fn session_bus(&self) -> Option<String> {
+        self.session_launch_env()
+            .await?
+            .remove("DBUS_SESSION_BUS_ADDRESS")
+            .filter(|address| !address.is_empty())
+    }
+
     /// `apps,<json>`: the apps panel's request, `{"op": ..., "app"?: ..., "id"?: ...}`.
     ///
     /// `install`, `remove`, and `update` queue a job (`app_jobs`) and `cancel` and `clear` act
@@ -2315,6 +2559,19 @@ impl Dispatcher {
     }
 }
 
+/// The keysym of a text of one character.
+fn lone_keysym(text: &str) -> Option<u32> {
+    let mut keysyms = text.chars().filter_map(layout_text_keysym);
+    keysyms.next().filter(|_| keysyms.next().is_none())
+}
+
+/// A stretch of a text batch for KWin's fake input ([`Dispatcher::fake_input_stretches`]).
+struct TextStretch {
+    text: String,
+    /// The keysyms the fake input types `text` with; None where only the paste can.
+    keysyms: Option<Vec<u32>>,
+}
+
 /// The paste chord's keys, on the handler's own injector.
 struct PasteChord(Arc<Dispatcher>);
 
@@ -2374,6 +2631,10 @@ impl AppCompositor for Dispatcher {
 impl Session for Dispatcher {
     fn is_wayland(&self) -> bool {
         self.cfg.is_wayland
+    }
+
+    fn is_host_capture(&self) -> bool {
+        self.cfg.host_capture
     }
 
     fn app_display(&self) -> String {

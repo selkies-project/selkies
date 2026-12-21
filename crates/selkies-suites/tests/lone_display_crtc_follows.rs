@@ -24,15 +24,28 @@
 //! that finds them apart is the panel laid out for a mode the screen no longer has, and a Qt
 //! desktop, which announces a monitor's new geometry only where it is exactly its CRTC, kept at
 //! the old one.
+//!
+//! Mutter's X11 backend re-reads the screen resources on every screen change too, and takes a
+//! configuration timestamp newer than the time of the last set for an output plugged in, which
+//! it answers by applying a configuration of its own (`meta_monitor_manager_xrandr_handle_xevent`
+//! in meta-monitor-manager-xrandr.c). Attaching a new mode to the output moves the configuration
+//! timestamp, so a mode attached ahead of the grab that sets it has GNOME put the screen back to
+//! its own size after the session found the mode set. A second client reads as Mutter does,
+//! through the resizes and a frame-rate change that takes a mode at a new refresh, and no read
+//! may find the configuration newer than the last set.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use x11rb::connection::Connection;
-use x11rb::protocol::randr::ConnectionExt as _;
-use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::Event;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, WindowClass,
+};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -178,6 +191,115 @@ async fn settle(display: &str, log: &Path, size: (u16, u16)) -> (Option<(u16, u1
     (x11::root_size(display), reads(log))
 }
 
+/// A client that re-reads the screen resources on every screen change, as Mutter's X11 backend
+/// does, counting the reads that find the configuration newer than the last set.
+struct Hotplugs {
+    display: String,
+    window: u32,
+    thread: JoinHandle<(u32, u32, bool)>,
+}
+
+impl Hotplugs {
+    /// Starts reading the screen resources of `display` on every screen change.
+    ///
+    /// # Panics
+    ///
+    /// When the private X server cannot be asked.
+    fn watch(display: &str) -> Hotplugs {
+        const ASKED: &str = "the private X server answers";
+        let (conn, screen) = RustConnection::connect(Some(display)).expect(ASKED);
+        let root = conn.setup().roots[screen].root;
+        let window = conn.generate_id().expect(ASKED);
+        let aux = CreateWindowAux::new();
+        conn.create_window(
+            0,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &aux,
+        )
+        .expect(ASKED);
+        conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE)
+            .expect(ASKED);
+        conn.sync().expect(ASKED);
+        let thread = std::thread::spawn(move || {
+            let (mut changes, mut hotplugs, mut ended) = (0, 0, false);
+            while let Ok(event) = conn.wait_for_event() {
+                match event {
+                    Event::RandrScreenChangeNotify(_) => {
+                        changes += 1;
+                        let Ok(Ok(res)) = conn
+                            .randr_get_screen_resources_current(root)
+                            .map(|cookie| cookie.reply())
+                        else {
+                            break;
+                        };
+                        if res.timestamp < res.config_timestamp {
+                            hotplugs += 1;
+                        }
+                    }
+                    Event::ClientMessage(e) if e.window == window => {
+                        ended = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            (changes, hotplugs, ended)
+        });
+        Hotplugs {
+            display: display.to_owned(),
+            window,
+            thread,
+        }
+    }
+
+    /// Ends the watch once every screen change the server sent before now is read; the screen
+    /// changes seen, the reads among them that found the configuration newer than the set, and
+    /// whether the watch reached its end rather than stopping early.
+    ///
+    /// # Panics
+    ///
+    /// When the private X server does not take the message that ends the watch.
+    fn stop(self) -> (u32, u32, bool) {
+        const ASKED: &str = "the private X server takes the end of the watch";
+        let (conn, _) = RustConnection::connect(Some(&self.display)).expect(ASKED);
+        let done = ClientMessageEvent::new(32, self.window, AtomEnum::STRING, [0u32; 5]);
+        conn.send_event(false, self.window, EventMask::NO_EVENT, done)
+            .expect(ASKED)
+            .check()
+            .expect(ASKED);
+        self.thread.join().unwrap_or((0, 0, false))
+    }
+}
+
+/// The refresh of the mode the first lit CRTC shows, in Hz.
+fn crtc_refresh(display: &str) -> Option<f64> {
+    let (conn, screen) = RustConnection::connect(Some(display)).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let res = conn
+        .randr_get_screen_resources_current(root)
+        .ok()?
+        .reply()
+        .ok()?;
+    res.crtcs.iter().find_map(|&crtc| {
+        let info = conn
+            .randr_get_crtc_info(crtc, res.config_timestamp)
+            .ok()?
+            .reply()
+            .ok()?;
+        let mode = res.modes.iter().find(|m| m.id == info.mode)?;
+        let dots = f64::from(mode.htotal) * f64::from(mode.vtotal);
+        (dots > 0.0).then(|| f64::from(mode.dot_clock) / dots)
+    })
+}
+
 /// Kills and reaps the probe when it goes out of scope.
 struct Probe(Child);
 
@@ -202,6 +324,7 @@ async fn a_desktop_reading_the_crtc_finds_the_final_mode() {
         let _ = std::fs::remove_file(path);
     }
     unplug_spare_outputs(&display);
+    let watcher = Hotplugs::watch(&display);
     let running = Command::new(&probe)
         .arg(&ready)
         .arg(&log)
@@ -277,6 +400,27 @@ async fn a_desktop_reading_the_crtc_finds_the_final_mode() {
         );
         done = seen.len();
     }
+    // A frame-rate change keeps the size and takes a mode at the new refresh, made and set as
+    // a resize's is: its reads may not find the configuration newer than the set either.
+    page.send("_arg_fps,120");
+    let at_rate = |rate: Option<f64>| rate.is_some_and(|r| (r - 120.0).abs() < 2.0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut rate = crtc_refresh(&display);
+    while !at_rate(rate) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rate = crtc_refresh(&display);
+    }
+    checks.check(
+        "a frame-rate change sets the mode at its refresh",
+        at_rate(rate),
+        format!("{rate:?} Hz"),
+    );
+    let (changes, hotplugs, ended) = watcher.stop();
+    checks.check(
+        "no read took a new mode for an output plugged in",
+        ended && changes > 0 && hotplugs == 0,
+        format!("{hotplugs} of {changes} screen changes looked like a hotplug (ended: {ended})"),
+    );
     let log_text = server.stop().await;
     drop(running);
     drop(xvfb);

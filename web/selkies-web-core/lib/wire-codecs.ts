@@ -291,7 +291,7 @@ export const parseVp9BitDepth = (bytes: Uint8Array): number => {
   if (profile < 2 || !bytes || bytes.length < 5) return 8;
   const r = rbspReader(bytes, 0, 8);
   r.skip(profile === 3 ? 5 : 4);
-  if (r.u(1) || r.u(1)) return 10;
+  if (r.u(2)) return 10;
   r.skip(2 + 24);
   return r.u(1) ? 12 : 10;
 };

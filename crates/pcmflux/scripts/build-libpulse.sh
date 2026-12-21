@@ -51,8 +51,11 @@ fetch() {
 
 fetch "https://github.com/libsndfile/libsndfile/releases/download/${SNDFILE}/libsndfile-${SNDFILE}.tar.xz" \
     "${SNDFILE_SHA256}" "${work}/sndfile.tar.xz"
+# Alpine's distfiles keep the release tarball byte for byte, for when freedesktop.org is unreachable.
 fetch "https://freedesktop.org/software/pulseaudio/releases/pulseaudio-${PULSE}.tar.xz" \
-    "${PULSE_SHA256}" "${work}/pulse.tar.xz"
+    "${PULSE_SHA256}" "${work}/pulse.tar.xz" \
+    || fetch "https://distfiles.alpinelinux.org/distfiles/v3.23/pulseaudio-${PULSE}.tar.xz" \
+        "${PULSE_SHA256}" "${work}/pulse.tar.xz"
 mkdir -p "${work}/sndfile-src" "${work}/pulse-src"
 tar -xJf "${work}/sndfile.tar.xz" -C "${work}/sndfile-src" --strip-components=1
 tar -xJf "${work}/pulse.tar.xz" -C "${work}/pulse-src" --strip-components=1

@@ -187,7 +187,7 @@ export function screenScopedKey(name: string, key: string): string {
 export function operatorScalingDpi(serverSettings: Record<string, ServerSettingEntry> | null): number | null {
   const entry = serverSettings?.scaling_dpi;
   if (!entry || !(entry.locked || entry.overridden)) return null;
-  const value = parseInt(String(entry.value), 10);
+  const value = Number.parseInt(String(entry.value), 10);
   return Number.isFinite(value) ? value : null;
 }
 

@@ -22,7 +22,8 @@
 //! That plate belongs to the installed-app icon alone: a browser tab draws its icon on its own
 //! strip, where the bare mark is the one that reads, so the dashboards keep both and point
 //! each consumer at the right one. The desktop image's start button and default wallpaper are
-//! the bare mark too, at a size a wallpaper can center.
+//! the bare mark too, at a size a wallpaper can center. The artwork the page shows in the
+//! system's media controls is the mark on a black square, the shape an album cover has.
 //!
 //! Rasterizing is `rsvg-convert`'s (librsvg), which has to be on `PATH`. `--check` regenerates
 //! into a scratch directory and reports which committed images are stale, without writing
@@ -74,6 +75,11 @@ const LOCKUPS: [Lockup; 2] = [
 /// The mark verbatim, wherever a dashboard serves it.
 const COPIES: [&str; 1] = ["web/selkies-dashboard/public/selkies.svg"];
 
+/// The mark without the margins of its canvas, which the dashboard covers an unfocused page with.
+const CROPPED: &str = "web/selkies-dashboard/public/unfocused.svg";
+/// The artwork's own bounds in the mark's canvas: left, top, width, and height.
+const MARK_BOUNDS: [&str; 4] = ["4.9", "50.1", "451.1", "342.9"];
+
 /// Bare renders: the source, the width, the height, and the destination.
 const RENDERS: [(&str, u32, u32, &str); 5] = [
     (HORIZONTAL, 1024, 296, "docs/assets/logo/horizontal.png"),
@@ -96,6 +102,11 @@ const PLATED: [(u32, &str); 3] = [
     (512, "docs/assets/logo/icon-512x512.png"),
     (512, "web/selkies-dashboard/public/icon-512.png"),
 ];
+/// The mark on a black square, the artwork of the media the page stands in for.
+const ARTWORK: &str = "web/selkies-dashboard/public/media-artwork.png";
+const ARTWORK_SIZE: u32 = 512;
+const ARTWORK_CENTER: (f64, f64) = (0.5, 0.5);
+
 // The plate's proportions, of the icon's side.
 const PLATE_RADIUS: f64 = 0.4900;
 const MARK_WIDTH: f64 = 0.7400;
@@ -124,6 +135,19 @@ fn find<'a>(pattern: &str, text: &'a str, what: &str) -> Result<&'a str, String>
         .find(text)
         .map(|found| found.as_str())
         .ok_or_else(|| format!("the artwork has no {what}"))
+}
+
+/// The mark with its canvas reduced to `MARK_BOUNDS`.
+fn cropped(mark: &str) -> Result<String, String> {
+    let [left, top, width, height] = MARK_BOUNDS;
+    let canvas = find(
+        r#"width="\d+" height="\d+" viewBox="[^"]+""#,
+        mark,
+        "canvas",
+    )?;
+    let bounds =
+        format!(r#"width="{width}" height="{height}" viewBox="{left} {top} {width} {height}""#);
+    Ok(mark.replacen(canvas, &bounds, 1))
 }
 
 /// Rasterize an SVG to a PNG at the given size with `rsvg-convert`.
@@ -240,20 +264,36 @@ fn inner(svg: &str) -> Result<&str, String> {
 
 /// A wrapper placing the mark, at the plate's proportions, on a white disc of `size`.
 fn plated_svg(mark: &str, extent: (f64, f64, f64, f64), size: u32) -> Result<String, String> {
-    let viewbox = find(r#"viewBox="[^"]+""#, mark, "viewBox")?;
-    let (mx, my, mw, mh) = extent;
     let side = f64::from(size);
-    // The ink, not the canvas, is MARK_WIDTH wide and centered on MARK_CENTER.
-    let canvas = side * MARK_WIDTH / mw;
-    let x = side * MARK_CENTER.0 - (mx + mw / 2.0) * canvas;
-    let y = side * MARK_CENTER.1 - (my + mh / 2.0) * canvas;
-    Ok(format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 {size} {size}\">\n  \
-         <circle cx=\"{:?}\" cy=\"{:?}\" r=\"{:?}\" fill=\"#ffffff\"/>\n  \
-         <svg x=\"{x:.3}\" y=\"{y:.3}\" width=\"{canvas:.3}\" height=\"{canvas:.3}\" {viewbox}>{}</svg>\n</svg>\n",
+    let disc = format!(
+        "<circle cx=\"{:?}\" cy=\"{:?}\" r=\"{:?}\" fill=\"#ffffff\"/>",
         side / 2.0,
         side / 2.0,
         side * PLATE_RADIUS,
+    );
+    set_on(&disc, mark, extent, size, MARK_CENTER)
+}
+
+/// A wrapper of `size` placing the mark over `ground`, its ink `MARK_WIDTH` of the side wide
+/// and centered on `center`.
+fn set_on(
+    ground: &str,
+    mark: &str,
+    extent: (f64, f64, f64, f64),
+    size: u32,
+    center: (f64, f64),
+) -> Result<String, String> {
+    let viewbox = find(r#"viewBox="[^"]+""#, mark, "viewBox")?;
+    let (mx, my, mw, mh) = extent;
+    let side = f64::from(size);
+    // The ink, not the canvas, is what is sized and centered.
+    let canvas = side * MARK_WIDTH / mw;
+    let x = side * center.0 - (mx + mw / 2.0) * canvas;
+    let y = side * center.1 - (my + mh / 2.0) * canvas;
+    Ok(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 {size} {size}\">\n  \
+         {ground}\n  \
+         <svg x=\"{x:.3}\" y=\"{y:.3}\" width=\"{canvas:.3}\" height=\"{canvas:.3}\" {viewbox}>{}</svg>\n</svg>\n",
         inner(mark)?
     ))
 }
@@ -307,6 +347,8 @@ fn generate(into: &Path, scratch: &Path) -> Result<Vec<&'static str>, String> {
         write(&into.join(dest), &mark)?;
         produced.push(dest);
     }
+    write(&into.join(CROPPED), cropped(&mark)?)?;
+    produced.push(CROPPED);
     for (svg, width, height, dest) in RENDERS {
         // The lockups are the ones just written under `into`, or a check would grade fresh
         // images against stale artwork and always call them clean.
@@ -328,6 +370,14 @@ fn generate(into: &Path, scratch: &Path) -> Result<Vec<&'static str>, String> {
         rasterize(&wrapper, size, size, &into.join(dest))?;
         produced.push(dest);
     }
+    let wrapper = scratch.join("artwork.svg");
+    let square = "<rect width=\"100%\" height=\"100%\" fill=\"#000000\"/>";
+    write(
+        &wrapper,
+        set_on(square, &mark, extent, ARTWORK_SIZE, ARTWORK_CENTER)?,
+    )?;
+    rasterize(&wrapper, ARTWORK_SIZE, ARTWORK_SIZE, &into.join(ARTWORK))?;
+    produced.push(ARTWORK);
     Ok(produced)
 }
 

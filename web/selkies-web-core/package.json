@@ -17,9 +17,9 @@
   "author": "Selkies",
   "license": "MPL-2.0",
   "dependencies": {
-    "html-minifier-next": "^9.1.2",
+    "html-minifier-next": "^9.1.4",
     "libopus-wasm": "^0.5.1",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   },
   "devDependencies": {
     "@codecov/rollup-plugin": "^2.0.1",

@@ -9,13 +9,14 @@
  * handle there or by Ctrl+Shift+M. Its header carries the wordmark and one
  * menu button, so a long title keeps the row: the menu holds what changes how
  * the session is shown and taken (fullscreen, gaming mode, and a touch
- * client's keyboard button and trackpad switches), and under them the
- * appearance controls (the layout toggle, the translucency knob, the theme
- * pill) in the row the toolbar's menu ends with; a row of tiles under the
- * header toggles the streams; a
+ * client's keyboard button, trackpad and one-finger scroll switches), and
+ * under them the appearance controls (the layout toggle, the translucency
+ * knob, the theme pill) in the row the toolbar's menu ends with; a row of
+ * tiles under the header toggles the streams; a
  * touch client gets the soft keys under the tiles; every panel is a section
  * below, each folding on its own, but one that is only a dialog (the apps),
- * whose row opens it, and the footer carries the citation. The sections hold the
+ * whose row opens it, and the footer carries the citation, under the credit to
+ * Selkies where the deployment goes by another name. The sections hold the
  * same panels the toolbar carries, drawn in this layout's own skin
  * (`sidebar.css`), and the stats section's switch lays the strip over the
  * stream. Entering fullscreen or gaming mode folds the drawer, and the
@@ -36,7 +37,7 @@ import { PANELS, shownCards, usePanelContext, type PanelSpec } from "@/panels/ca
 import { CardList } from "@/panels/catalog-bodies";
 import { SwitchRow } from "@/panels/controls";
 import { SoftKeys } from "@/panels/soft-keys";
-import { CiteLink } from "@/panels/shortcuts";
+import { CiteLink, PoweredBy } from "@/panels/shortcuts";
 import { StatsSection } from "@/panels/stats";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
@@ -175,14 +176,14 @@ export default function SidebarLayout() {
       );
     }
     const Body = panel.Body;
-    return Body ? <Body place="section" /> : null;
+    return Body ? <Body place="section" active={shown} /> : null;
   };
 
   const actions = useActions();
   // The touch gamepad's switch is in the gamepads section.
   const present = (list: (Action | null)[]) => list.filter((action): action is Action => action !== null);
   const modes = present([actions.fullscreen, actions.gamingMode]);
-  const touchModes = present([actions.keyboardButton, actions.trackpad]);
+  const touchModes = present([actions.keyboardButton, actions.trackpad, actions.touchScroll]);
   const handleLabel = t(shown ? "topMenu.hideToolbar" : "topMenu.showToolbar");
 
   return (
@@ -195,7 +196,7 @@ export default function SidebarLayout() {
       )}
       <aside className={`sidebar z-[2000] ${shown ? "is-open" : ""}`} aria-hidden={!shown}>
         <header className="sidebar-header">
-          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer">
+          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t("projectLinkTitled", { title: d.uiTitle })}>
             {d.uiShowLogo && <SelkiesLogo width={30} height={30} />}
             <h2>{d.uiTitle}</h2>
           </a>
@@ -232,6 +233,7 @@ export default function SidebarLayout() {
 
         {actions.cite && (
           <footer className="sidebar-footer">
+            <PoweredBy />
             <CiteLink />
           </footer>
         )}

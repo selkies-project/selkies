@@ -54,7 +54,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use smithay::backend::allocator::{Buffer, dmabuf::Dmabuf};
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use va_sys::*;
 
 use super::codec::{
@@ -396,7 +396,7 @@ impl Device {
     /// Open the render node behind `encode_node_index` (`renderD128` when none is named) and
     /// initialize the driver on it.
     pub(crate) fn open(api: &VaApi, encode_node_index: i32) -> Result<Self, String> {
-        let render_node = format!("/dev/dri/renderD{}", 128 + encode_node_index.max(0));
+        let render_node = crate::render_node_path(encode_node_index.max(0));
         // NVIDIA's VA driver only decodes, and its constructor calls cuInit under the loader's
         // lock, while a cuInit in another thread loads libraries under CUDA's: each would wait
         // for the other.
@@ -2382,7 +2382,8 @@ impl VaapiEncoder {
             }
         }
         let surface = host.surface;
-        self.encode_surface(surface, frame_number, crf, force_idr)
+        let size = (self.negotiated.width, self.negotiated.height);
+        self.encode_surface(surface, size, frame_number, crf, force_idr)
     }
 
     /// Encode one Wayland DRM-PRIME dmabuf: imported as a VA surface in place for the frame and
@@ -2394,11 +2395,30 @@ impl VaapiEncoder {
         crf: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let desc = super::dmabuf::DmabufDesc::from(dmabuf);
+        self.encode_dmabuf_desc(&desc, frame_number, crf, force_idr)
+    }
+
+    /// Encode one Linux DRM-PRIME DMA-BUF described by [`super::DmabufDesc`]: imported as a VA
+    /// surface in place and converted on the GPU.
+    pub fn encode_dmabuf_desc(
+        &mut self,
+        dmabuf: &super::dmabuf::DmabufDesc,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         if self.input != Input::Dmabuf {
             return Err("this session takes host frames".into());
         }
         let surface = self.dmabuf_surface(dmabuf)?;
-        let result = self.encode_surface(surface, frame_number, crf, force_idr);
+        let result = self.encode_surface(
+            surface,
+            (dmabuf.width, dmabuf.height),
+            frame_number,
+            crf,
+            force_idr,
+        );
         if result.is_err() {
             self.forget_import(surface);
         }
@@ -2411,18 +2431,16 @@ impl VaapiEncoder {
     /// submission: on a discrete Arc at 1080p and 240 fps, a quarter of the capture thread's CPU
     /// and 0.3 ms of each encode. The surface holds its own reference to the buffer, so a dropped
     /// capture buffer is released once its entry is evicted or the session ends.
-    fn dmabuf_surface(&mut self, dmabuf: &Dmabuf) -> Result<VASurfaceID, String> {
+    fn dmabuf_surface(
+        &mut self,
+        dmabuf: &super::dmabuf::DmabufDesc,
+    ) -> Result<VASurfaceID, String> {
         let fd = dmabuf
-            .handles()
-            .next()
-            .map(|h| h.as_raw_fd())
+            .planes()
+            .first()
+            .map(|p| p.fd)
             .ok_or("the dmabuf carries no object")?;
-        let identity = DmaBufIdentity::probe(
-            fd,
-            u64::from(dmabuf.format().modifier),
-            dmabuf.width(),
-            dmabuf.height(),
-        );
+        let identity = DmaBufIdentity::probe(fd, dmabuf.modifier, dmabuf.width, dmabuf.height);
         if let Some(at) = self.imports.iter().position(|i| i.0 == fd) {
             if self.imports[at].1 == identity {
                 return Ok(self.imports[at].2);
@@ -2455,22 +2473,31 @@ impl VaapiEncoder {
         self.imports_prime2
     }
 
+    /// The layouts the session's driver reads as laid out.
+    pub fn dmabuf_reader(&self) -> DmabufReader {
+        DmabufReader::of_vaapi(&self.device.vendor)
+    }
+
     /// A VA surface over a dmabuf: through the PRIME 2 descriptor, which carries the format
     /// modifier, else the older external-buffer one where it reads the buffer as laid out
-    /// (`legacy_descriptor_reads`). The PRIME 2 descriptor is tried only where the driver lists
-    /// it (`imports_prime2`): Intel's i965 lists it for no configuration, yet answers an import
-    /// through it with a new blank surface rather than an error, which a Haswell session encodes
-    /// as black frames; the older descriptor reads the buffer's tiling from the kernel there.
-    fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> Result<VASurfaceID, String> {
+    /// (`legacy_descriptor_reads`). Modifiers the active driver accepts yet misreads are refused
+    /// ahead of `vaCreateSurfaces` ([`DmabufReader`]). The PRIME 2 descriptor is tried
+    /// only where the driver lists it (`imports_prime2`): Intel's i965 lists it for no
+    /// configuration, yet answers an import through it with a new blank surface rather than an
+    /// error, which a Haswell session encodes as black frames; the older descriptor reads the
+    /// buffer's tiling from the kernel there. The surface has the buffer's own size, which the
+    /// convert scales to the session's where the two differ.
+    fn import_dmabuf(&mut self, dmabuf: &super::dmabuf::DmabufDesc) -> Result<VASurfaceID, String> {
         let api = self.device.api;
         let display = self.device.display;
-        let (width, height) = (self.negotiated.width, self.negotiated.height);
+        let (width, height) = (dmabuf.width, dmabuf.height);
         // One fd a plane; the planes of one buffer (a compressed layout's metadata beside its
         // pixels, as radeonsi's DCC modifiers make) come as fds of the same object, which the
         // descriptor names once.
         let mut objects: Vec<(i32, (u64, u64), u32)> = Vec::new();
         let mut plane_object: Vec<u32> = Vec::new();
-        for fd in dmabuf.handles().map(|h| h.as_raw_fd()) {
+        for plane in dmabuf.planes() {
+            let fd = plane.fd;
             let id = object_identity(fd).ok_or("a dmabuf plane's object cannot be read")?;
             let at = match objects.iter().position(|o| o.1 == id) {
                 Some(at) => at,
@@ -2491,7 +2518,7 @@ impl VaapiEncoder {
                 plane_object.len()
             ));
         }
-        let drm_format = dmabuf.format().code as u32;
+        let drm_format = dmabuf.drm_format;
         let fourcc = match drm_format {
             0x34325241 => VA_FOURCC_BGRA,
             0x34325258 => VA_FOURCC_BGRX,
@@ -2499,8 +2526,17 @@ impl VaapiEncoder {
             0x34324258 => VA_FOURCC_RGBX,
             other => return Err(format!("DRM format {other:#x} is not one VA-API maps")),
         };
-        let planes: Vec<(u32, u32)> = dmabuf.strides().zip(dmabuf.offsets()).collect();
-        let modifier = u64::from(dmabuf.format().modifier);
+        let planes: Vec<(u32, u32)> = dmabuf
+            .planes()
+            .iter()
+            .map(|p| (p.stride, p.offset))
+            .collect();
+        let modifier = dmabuf.modifier;
+        if !self.dmabuf_reader().reads(modifier) {
+            return Err(format!(
+                "this VA-API driver does not read a dmabuf of modifier {modifier:#x} as laid out"
+            ));
+        }
         if modifier == DRM_FORMAT_MOD_LINEAR
             && !self.negotiated.fullcolor
             && self.device.rounds_linear_pitch()
@@ -2604,26 +2640,51 @@ impl VaapiEncoder {
         Ok(surface)
     }
 
-    /// Convert `source` onto the encoder's surface: BT.709 primaries and transfer in, full
-    /// range, the declared matrix out at limited range, chroma sited at the center of each
-    /// block, which is where the software convert puts it. The picture lands unscaled at the
-    /// origin of the aligned surface, whose margin past it the stream crops.
-    fn convert(&mut self, source: VASurfaceID) -> Result<(), String> {
+    /// Convert `source` (`src_size`) onto the encoder's surface: BT.709 primaries and transfer in,
+    /// full range, the declared matrix out at limited range, chroma sited at the center of each
+    /// block, which is where the software convert puts it. The picture lands at the origin of the
+    /// aligned surface, whose margin past it the stream crops. A source one pixel wider or taller
+    /// than the session, the odd column or row an even-sized session leaves of a display's mode,
+    /// is cropped to it as the import at the session's size once did; a source of another size
+    /// (an application's frame at its own size) is scaled onto it in the same pass,
+    /// with the driver's fast scaler for an upscale of 2x or more on either axis and its
+    /// high-quality one otherwise.
+    fn convert(&mut self, source: VASurfaceID, src_size: (u32, u32)) -> Result<(), String> {
         let api = self.device.api;
         let display = self.device.display;
-        let region = VARectangle {
+        let (neg_w, neg_h) = (self.negotiated.width, self.negotiated.height);
+        let trimmed = (src_size.0.saturating_sub(neg_w) <= 1 && src_size.0 >= neg_w)
+            && (src_size.1.saturating_sub(neg_h) <= 1 && src_size.1 >= neg_h);
+        let src_size = if trimmed { (neg_w, neg_h) } else { src_size };
+        let src_region = VARectangle {
+            x: 0,
+            y: 0,
+            width: src_size.0 as u16,
+            height: src_size.1 as u16,
+        };
+        let dst_region = VARectangle {
             x: 0,
             y: 0,
             width: self.negotiated.width as u16,
             height: self.negotiated.height as u16,
         };
+        let scaling = src_size.0 != self.negotiated.width || src_size.1 != self.negotiated.height;
+        let doubled = scaling
+            && (self.negotiated.width >= src_size.0.saturating_mul(2)
+                || self.negotiated.height >= src_size.1.saturating_mul(2));
         let mut params: VAProcPipelineParameterBuffer = unsafe { std::mem::zeroed() };
         params.surface = source;
-        params.surface_region = &region;
-        params.output_region = &region;
+        params.surface_region = &src_region;
+        params.output_region = &dst_region;
         params.output_background_color = 0xff00_0000;
         params.pipeline_flags = 0;
-        params.filter_flags = VA_FRAME_PICTURE;
+        params.filter_flags = if doubled {
+            VA_FRAME_PICTURE | VA_FILTER_SCALING_FAST
+        } else if scaling {
+            VA_FRAME_PICTURE | VA_FILTER_SCALING_HQ
+        } else {
+            VA_FRAME_PICTURE
+        };
         params.rotation_state = VA_ROTATION_NONE;
         params.mirror_state = VA_MIRROR_NONE;
         params.surface_color_standard = self.vpp_standards.0;
@@ -2667,6 +2728,7 @@ impl VaapiEncoder {
     fn encode_surface(
         &mut self,
         source: VASurfaceID,
+        src_size: (u32, u32),
         frame_number: u64,
         crf: u32,
         force_idr: bool,
@@ -2677,7 +2739,7 @@ impl VaapiEncoder {
                 .hardware_quantizer(self.device.hardware(), crf as i32);
         }
         let held_qp = self.held.take();
-        self.convert(source)?;
+        self.convert(source, src_size)?;
         let frame_id = frame_number as u16;
         let has_reference = match &self.references {
             Some(References::Window(w)) => w.has_reference(),
@@ -3161,6 +3223,110 @@ const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// The DRM format modifier of rows packed one after another.
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
+/// Intel Gen 9-11 Yf-tiled layout (4 KB tile swizzle distinct from legacy Y-tiling).
+const I915_FORMAT_MOD_YF_TILED: u64 = 0x0100_0000_0000_0003;
+/// Intel Gen 12 render-compressed Y-tiled layout (2 planes, software aux table).
+const I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS: u64 = 0x0100_0000_0000_0006;
+/// Intel Gen 12 media-compressed Y-tiled layout (2 planes, software aux table).
+const I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS: u64 = 0x0100_0000_0000_0007;
+/// Intel Meteor Lake / Arrow Lake render-compressed Tile 4 layout (2 planes, software aux table).
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS: u64 = 0x0100_0000_0000_000d;
+/// Intel Meteor Lake / Arrow Lake media-compressed Tile 4 layout (2 planes, software aux table).
+const I915_FORMAT_MOD_4_TILED_MTL_MC_CCS: u64 = 0x0100_0000_0000_000e;
+/// Intel Meteor Lake / Arrow Lake render-compressed Tile 4 layout with a clear-color plane
+/// (3 planes, software aux table).
+const I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC: u64 = 0x0100_0000_0000_000f;
+
+/// `DRM_FORMAT_MOD_VENDOR_AMD`, the top byte of every AMD modifier.
+const DRM_FORMAT_MOD_VENDOR_AMD: u64 = 0x02;
+/// `AMD_FMT_MOD_DCC_SHIFT`: the bit of an AMD modifier that says its layout is DCC-compressed,
+/// the same bit on every generation from GFX8 on.
+const AMD_FMT_MOD_DCC_SHIFT: u32 = 13;
+
+/// Whether `modifier` is one of AMD's with Delta Color Compression, its fields read as
+/// `drm_fourcc.h` lays them out: AMD's vendor byte in bits 63:56 and the DCC bit set.
+fn amd_dcc(modifier: u64) -> bool {
+    modifier >> 56 == DRM_FORMAT_MOD_VENDOR_AMD && (modifier >> AMD_FMT_MOD_DCC_SHIFT) & 1 == 1
+}
+
+/// Which dmabuf layouts a hardware session reads as they are laid out, by the driver behind
+/// it: the modifiers a host compositor is offered for the session's frames, and those its
+/// import refuses ahead of `vaCreateSurfaces` rather than accept and misread.
+///
+/// Intel's iHD refuses Gen 9's CCS modifiers (`I915_FORMAT_MOD_Y_TILED_CCS`,
+/// `I915_FORMAT_MOD_Yf_TILED_CCS`), Gen 12's clear-color modifier
+/// (`I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC`), and all three Arc DG2 CCS modifiers
+/// (`I915_FORMAT_MOD_4_TILED_DG2_RC_CCS`, `I915_FORMAT_MOD_4_TILED_DG2_MC_CCS`,
+/// `I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC`) via `SetSurfaceParameterFromModifier`'s default case
+/// (`VA_STATUS_ERROR_INVALID_PARAMETER`), so `legacy_descriptor_reads` already keeps them off
+/// direct scanout. For Meteor Lake / Arrow Lake's `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC` and the
+/// multi-plane software-aux-table CCS modifiers, iHD's `SetSurfaceParameterFromModifier` returns
+/// success, yet its external-surface GMM setup drops the third clear-color plane, leaves
+/// `Surf.MmcMode` disabled (`GMM_MMC_DISABLED`), and leaves `BaseHeight` unaligned, so VPP
+/// converts the buffer into striped corruption (or hangs on 10-bit surfaces). The same switch
+/// also collapses `I915_FORMAT_MOD_Yf_TILED` onto plain `TILING_Y` without setting
+/// `Flags.Info.TiledYf`, reading Yf tiles with the wrong swizzle.
+///
+/// Mesa's radeonsi imports AMD's DCC modifiers, then reads the compressed bytes as plain pixels
+/// where it converts the frame off the shader cores: on VCN's own converter (EFC, VCN 2 and
+/// later but Renoir's) from Mesa 22.1 through 24.2.0, and on the VPE block of the APUs that have
+/// one from 24.0 through 24.3. Later Mesa tells DCC by its metadata plane (`meta_offset`) and
+/// converts on the shader cores instead, but a GFX12 buffer compresses without one, which no
+/// check of Mesa's sees.
+///
+/// A buffer of a refused layout reaches the encoder through the GLES renderer, whose Mesa
+/// importers (`iris`, `radeonsi`) read every plane into an uncompressed target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DmabufReader {
+    /// Every layout the import takes is read as laid out (NVENC, and other VA-API drivers).
+    #[default]
+    Any,
+    /// Intel's iHD: no Yf tiling and no multi-plane software-aux-table CCS.
+    IntelIhd,
+    /// Mesa's radeonsi: no DCC.
+    Radeonsi,
+}
+
+impl DmabufReader {
+    /// The reader of the VA-API driver libva names `vendor`.
+    pub fn of_vaapi(vendor: &str) -> Self {
+        if vendor.contains("iHD") {
+            Self::IntelIhd
+        } else if vendor.contains("radeonsi") {
+            Self::Radeonsi
+        } else {
+            Self::Any
+        }
+    }
+
+    /// The reader `byte` carries, as `self as u8` gives it to an atomic.
+    pub fn from_byte(byte: u8) -> Self {
+        match byte {
+            1 => Self::IntelIhd,
+            2 => Self::Radeonsi,
+            _ => Self::Any,
+        }
+    }
+
+    /// Whether the driver reads a DRM PRIME 2 dmabuf of `modifier` as it is laid out.
+    pub fn reads(self, modifier: u64) -> bool {
+        match self {
+            Self::Any => true,
+            Self::IntelIhd => !matches!(
+                modifier,
+                I915_FORMAT_MOD_YF_TILED
+                    | I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS
+                    | I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS
+                    | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS
+                    | I915_FORMAT_MOD_4_TILED_MTL_MC_CCS
+                    | I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC
+            ),
+            Self::Radeonsi => !amd_dcc(modifier),
+        }
+    }
+}
+
 /// Whether the external-buffer descriptor reads a dmabuf of `modifier` as it is laid out, once
 /// the PRIME 2 descriptor answered `prime2` (None where it was not tried).
 ///
@@ -3206,6 +3372,98 @@ mod tests {
         assert!(legacy_descriptor_reads(DRM_FORMAT_MOD_LINEAR, refused));
         assert!(legacy_descriptor_reads(DRM_FORMAT_MOD_INVALID, None));
         assert!(legacy_descriptor_reads(dg2_rc_ccs_cc, unknown));
+    }
+
+    /// The VA-API vendor strings of the drivers whose readers differ.
+    const IHD: &str = "Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()";
+    const RADEONSI: &str = "Mesa Gallium driver 26.0.8-1ubuntu0.3 for AMD Radeon Pro VII (radeonsi, vega20, ACO, DRM 3.57, 6.8.0-142-generic)";
+
+    /// AMD modifiers as `drm_fourcc.h` composes them: GFX9 64K_S_X, alone and with DCC, retile and
+    /// independent 64-byte blocks; GFX10.3 64K_R_X with pipe-aligned DCC of 128-byte blocks; GFX12
+    /// 256K_2D, alone and with DCC of 256-byte blocks.
+    const GFX9: u64 = 0x0200_0000_0000_1901;
+    const GFX9_DCC_RETILE: u64 = 0x0200_0000_0001_7901;
+    const GFX10_3_DCC: u64 = 0x0200_0000_0006_bb03;
+    const GFX12: u64 = 0x0200_0000_0000_0405;
+    const GFX12_DCC: u64 = 0x0200_0000_0008_2405;
+    /// NVIDIA's block-linear layout of page kind 0xfe, whose kind sets bit 13 too.
+    const NVIDIA_BLOCK_LINEAR: u64 = 0x0300_0000_006f_e014;
+
+    /// DCC is AMD's vendor byte with bit 13 set, on every tile version; bit 13 of another vendor's
+    /// modifier, linear and the unnamed layout are not DCC.
+    #[test]
+    fn amd_dcc_is_the_dcc_bit_of_an_amd_modifier() {
+        for dcc in [GFX9_DCC_RETILE, GFX10_3_DCC, GFX12_DCC] {
+            assert!(amd_dcc(dcc), "{dcc:#x}");
+        }
+        for plain in [
+            GFX9,
+            GFX12,
+            NVIDIA_BLOCK_LINEAR,
+            DRM_FORMAT_MOD_LINEAR,
+            DRM_FORMAT_MOD_INVALID,
+        ] {
+            assert!(!amd_dcc(plain), "{plain:#x}");
+        }
+    }
+
+    /// radeonsi refuses AMD's DCC layouts and reads its uncompressed tiled ones, linear and the
+    /// unnamed layout; NVENC and iHD keep every AMD layout they are handed.
+    #[test]
+    fn radeonsi_refuses_dcc_and_reads_every_uncompressed_layout() {
+        let radeonsi = DmabufReader::of_vaapi(RADEONSI);
+        assert_eq!(radeonsi, DmabufReader::Radeonsi);
+        for dcc in [GFX9_DCC_RETILE, GFX10_3_DCC, GFX12_DCC] {
+            assert!(!radeonsi.reads(dcc), "{dcc:#x} on radeonsi");
+            assert!(DmabufReader::Any.reads(dcc), "{dcc:#x} on NVENC");
+            assert!(DmabufReader::IntelIhd.reads(dcc), "{dcc:#x} on iHD");
+        }
+        for plain in [
+            GFX9,
+            GFX12,
+            NVIDIA_BLOCK_LINEAR,
+            DRM_FORMAT_MOD_LINEAR,
+            DRM_FORMAT_MOD_INVALID,
+        ] {
+            assert!(radeonsi.reads(plain), "{plain:#x} on radeonsi");
+        }
+    }
+
+    /// iHD refuses Intel's Yf-tiled and multi-plane software-aux-table CCS modifiers (including
+    /// Arrow Lake / Meteor Lake's `I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC`) ahead of
+    /// `vaCreateSurfaces`, while keeping linear, uncompressed X/Y/Tile-4, and Xe2 single-plane
+    /// FlatCCS layouts, and leaving other drivers untouched.
+    #[test]
+    fn ihd_refuses_modifiers_that_it_misimports() {
+        let ihd = DmabufReader::of_vaapi(IHD);
+        let radeonsi = DmabufReader::of_vaapi(RADEONSI);
+        for broken in [
+            I915_FORMAT_MOD_YF_TILED,
+            I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS,
+            I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_MC_CCS,
+            I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC,
+        ] {
+            assert!(!ihd.reads(broken), "{broken:#x} on iHD");
+            assert!(radeonsi.reads(broken), "{broken:#x} on non-iHD");
+        }
+        let x_tiled = 0x0100_0000_0000_0001;
+        let y_tiled = 0x0100_0000_0000_0002;
+        let tile4 = 0x0100_0000_0000_0009;
+        let lnl_ccs = 0x0100_0000_0000_0010;
+        let bmg_ccs = 0x0100_0000_0000_0011;
+        for allowed in [
+            DRM_FORMAT_MOD_LINEAR,
+            DRM_FORMAT_MOD_INVALID,
+            x_tiled,
+            y_tiled,
+            tile4,
+            lnl_ccs,
+            bmg_ccs,
+        ] {
+            assert!(ihd.reads(allowed), "{allowed:#x} on iHD");
+        }
     }
 
     /// Intel's low-power H.264 encoder is named no more regions than its three native zones at a
@@ -4020,12 +4278,9 @@ mod tests {
             video_crf: 25,
             ..Default::default()
         };
-        let Some((gbm, mut renderer)) = gpu_render_on(|| {
-            format!(
-                "/dev/dri/renderD{}",
-                128 + settings.encode_node_index.max(0)
-            )
-        }) else {
+        let Some((gbm, mut renderer)) =
+            gpu_render_on(|| crate::render_node_path(settings.encode_node_index.max(0)))
+        else {
             return;
         };
         let mut enc = VaapiEncoder::new(&settings, Codec::H264, Input::Dmabuf)

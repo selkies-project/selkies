@@ -59,7 +59,7 @@ function stripRawTs(): Plugin {
     async load(id) {
       if (!id.includes('?raw')) return;
       const file = id.split('?')[0];
-      const rel = file.split(/[\\/]/).join('/').replace(/.*selkies-web-core\//, '');
+      const rel = file.split(/[\\/]/).join('/').replace(/^.*selkies-web-core\//, '');
       if (!RAW_TS_MODULES.has(rel)) return;
       const source = readFileSync(file, 'utf8');
       const { code } = await transformWithOxc(source, file);

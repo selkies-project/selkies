@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: thelamer <ryankuba@gmail.com>
 Date: Sat, 7 Nov 2026 18:33:17 -0500
-Subject: [PATCH 3/4] Keep the lowres intra estimates of blocks the caller
+Subject: [PATCH 3/5] Keep the lowres intra estimates of blocks the caller
  marks constant
 
 The pre-lookahead estimates an intra cost and mode for every 8x8 block of a frame's lowres
@@ -35,10 +35,10 @@ on eight.
  4 files changed, 45 insertions(+), 6 deletions(-)
 
 diff --git a/source/common/lowres.cpp b/source/common/lowres.cpp
-index 52953a8..d453517 100644
+index 47b5cc6..54e0318 100644
 --- a/source/common/lowres.cpp
 +++ b/source/common/lowres.cpp
-@@ -183,6 +183,7 @@ bool Lowres::create(x265_param* param, PicYuv *origPic, uint32_t qgSize)
+@@ -191,6 +191,7 @@ bool Lowres::create(x265_param* param, PicYuv *origPic, uint32_t qgSize)
      }
  
      CHECKED_MALLOC(intraCost, int32_t, cuCount);
@@ -46,7 +46,7 @@ index 52953a8..d453517 100644
      CHECKED_MALLOC(intraMode, uint8_t, cuCount);
  
      for (int i = 0; i < bframes + 2; i++)
-@@ -261,6 +262,7 @@ void Lowres::destroy(x265_param* param)
+@@ -264,6 +265,7 @@ void Lowres::destroy(x265_param* param)
      if(bEnableHME || param->bEnableTemporalFilter)
          X265_FREE(lowerResBuffer[0]);
      X265_FREE(intraCost);
@@ -55,10 +55,10 @@ index 52953a8..d453517 100644
  
      for (int i = 0; i < bframes + 2; i++)
 diff --git a/source/common/lowres.h b/source/common/lowres.h
-index 2bf39c3..7c1522f 100644
+index 428357a..40dda8e 100644
 --- a/source/common/lowres.h
 +++ b/source/common/lowres.h
-@@ -185,6 +185,7 @@ struct Lowres : public ReferencePlanes
+@@ -189,6 +189,7 @@ struct Lowres : public ReferencePlanes
      int32_t*  rowSatds[X265_BFRAME_MAX + 2][X265_BFRAME_MAX + 2];
      int       intraMbs[X265_BFRAME_MAX + 2];
      int32_t*  intraCost;
@@ -67,10 +67,10 @@ index 2bf39c3..7c1522f 100644
      int64_t   satdCost;
      uint16_t* lowresCostForRc;
 diff --git a/source/encoder/slicetype.cpp b/source/encoder/slicetype.cpp
-index 3ecc641..208e6c8 100644
+index 14e5344..7c43288 100644
 --- a/source/encoder/slicetype.cpp
 +++ b/source/encoder/slicetype.cpp
-@@ -701,7 +701,29 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
+@@ -715,7 +715,29 @@ void LookaheadTLD::calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param)
      }
  }
  
@@ -101,7 +101,7 @@ index 3ecc641..208e6c8 100644
  {
      ALIGN_VAR_32(pixel, prediction[X265_LOWRES_CU_SIZE * X265_LOWRES_CU_SIZE]);
      pixel fencIntra[X265_LOWRES_CU_SIZE * X265_LOWRES_CU_SIZE];
-@@ -731,6 +753,15 @@ void LookaheadTLD::lowresIntraEstimate(Lowres& fenc, uint32_t qgSize)
+@@ -745,6 +767,15 @@ void LookaheadTLD::lowresIntraEstimate(Lowres& fenc, uint32_t qgSize)
              const intptr_t pelOffset = cuSize * cuX + cuSize * cuY * fenc.lumaStride;
              pixel *pixCur = fenc.lowresPlane[0] + pelOffset;
  
@@ -117,7 +117,7 @@ index 3ecc641..208e6c8 100644
              /* copy fenc pixels */
              primitives.cu[sizeIdx].copy_pp(fencIntra, cuSize, pixCur, fenc.lumaStride);
  
-@@ -742,9 +773,6 @@ void LookaheadTLD::lowresIntraEstimate(Lowres& fenc, uint32_t qgSize)
+@@ -756,9 +787,6 @@ void LookaheadTLD::lowresIntraEstimate(Lowres& fenc, uint32_t qgSize)
  
              primitives.cu[sizeIdx].intra_filter(samples, filtered);
  
@@ -127,7 +127,7 @@ index 3ecc641..208e6c8 100644
              /* DC and planar */
              primitives.cu[sizeIdx].intra_pred[DC_IDX](prediction, cuSize, samples, 0, cuSize <= 16);
              cost = satd(fencIntra, cuSize, prediction, cuSize);
-@@ -784,9 +812,11 @@ void LookaheadTLD::lowresIntraEstimate(Lowres& fenc, uint32_t qgSize)
+@@ -798,9 +826,11 @@ void LookaheadTLD::lowresIntraEstimate(Lowres& fenc, uint32_t qgSize)
              COPY2_IF_LT(icost, acost, ilowmode, alowmode);
  
              icost += intraPenalty + lowresPenalty; /* estimate intra signal cost */
@@ -139,7 +139,7 @@ index 3ecc641..208e6c8 100644
              fenc.intraMode[cuXY] = (uint8_t)ilowmode;
              /* do not include edge blocks in the 
              frame cost estimates, they are not very accurate */
-@@ -1755,7 +1785,13 @@ void PreLookaheadGroup::processTasks(int workerThreadID)
+@@ -1892,7 +1922,13 @@ void PreLookaheadGroup::processTasks(int workerThreadID)
          if (m_lookahead.m_param->bHistBasedSceneCut)
              tld.collectPictureStatistics(preFrame);
  
@@ -155,10 +155,10 @@ index 3ecc641..208e6c8 100644
  
          m_lock.acquire();
 diff --git a/source/encoder/slicetype.h b/source/encoder/slicetype.h
-index be6ac81..9ea8bc9 100644
+index e51a65d..770d1b9 100644
 --- a/source/encoder/slicetype.h
 +++ b/source/encoder/slicetype.h
-@@ -135,7 +135,7 @@ struct LookaheadTLD
+@@ -147,7 +147,7 @@ struct LookaheadTLD
  
      void calcAdaptiveQuantFrame(Frame *curFrame, x265_param* param);
      void calcFrameSegment(Frame *curFrame);

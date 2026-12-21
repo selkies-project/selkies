@@ -21,16 +21,24 @@
 //! - `WLOBS_OUTPUT` the output, in announcement order, it goes fullscreen on (0).
 //! - `WLOBS_MAXIMIZE=1` asks for a maximized window instead.
 //! - `WLOBS_FILL` an ARGB8888 color (hex) the surface is painted; unset leaves it transparent.
-//! - `WLOBS_BLOCK` a rectangle painted over the fill, `x,y,w,h,argb`, so the picture carries a
-//!   second known color.
+//! - `WLOBS_BLOCK` rectangles painted over the fill, `x,y,w,h,argb` each, `;` between them, so
+//!   the picture carries further known colors.
 //! - `WLOBS_FILL2` and `WLOBS_BLINK_MS` a second fill the surface alternates with on that period,
 //!   so a damage-driven capture keeps receiving frames from an otherwise still screen.
 //! - `WLOBS_TABLET=0` binds no tablet, as a client a pen reaches only as the pointer.
+//! - `WLOBS_FRACTIONAL=1` puts a 16x16 subsurface on the window and a fractional scale object on
+//!   each, as Firefox binds one on a subsurface, and prints `preferred_scale` (in 120ths) with the
+//!   `surface` (`toplevel` or `subsurface`) it reached; `late` adds the subsurface and its object
+//!   once the window shows, as a client adds a subsurface for a video.
 //! - `WLOBS_CURSOR` a cursor it sets on pointer enter, `SIZE` or `SIZExSCALE`: a black SIZE-pixel
 //!   square drawn from a buffer SCALE times as large, so the compositor shows this client's cursor
 //!   rather than its own (Mutter shows none over a surface that sets none).
+//! - `WLOBS_COPY` a text it copies at its first pointer press, as an application does, through
+//!   `wl_data_device` and so with the press's serial. It prints `copied`, and a `selection` with
+//!   the `text` of every plain-text selection it is offered, its own among them.
 
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::path::Component;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -38,10 +46,14 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
 use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_manager_v2, zwp_tablet_pad_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2,
 };
@@ -60,6 +72,69 @@ struct Observer {
     cursor: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)>,
     /// Each tablet tool's type, by the tool's protocol id.
     tools: std::collections::HashMap<u32, u32>,
+    clipboard: Option<Clipboard>,
+}
+
+/// The seat's clipboard, and the text the first pointer press copies to it.
+struct Clipboard {
+    manager: wl_data_device_manager::WlDataDeviceManager,
+    device: wl_data_device::WlDataDevice,
+    text: String,
+    copied: bool,
+}
+
+const TEXT_MIME: &str = "text/plain;charset=utf-8";
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for Observer {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        conn: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_device::Event::Selection { id: Some(offer) } = event {
+            let Ok((mut read, write)) = std::io::pipe() else {
+                return;
+            };
+            offer.receive(TEXT_MIME.into(), write.as_fd());
+            let _ = conn.flush();
+            drop(write);
+            // Off this thread, which serves the text where the selection is the observer's own.
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                if read.read_to_string(&mut text).is_ok() && !text.is_empty() {
+                    emit("selection", &[("text", Value::from(text))]);
+                }
+            });
+        }
+    }
+
+    wayland_client::event_created_child!(Observer, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for Observer {
+    fn event(
+        state: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { fd, .. } => {
+                if let Some(clipboard) = &state.clipboard {
+                    let _ = std::fs::File::from(fd).write_all(clipboard.text.as_bytes());
+                }
+            }
+            wl_data_source::Event::Cancelled => source.destroy(),
+            _ => {}
+        }
+    }
 }
 
 fn raw<T: Into<u32>>(value: WEnum<T>) -> u32 {
@@ -114,8 +189,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Observer {
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+            && let Some(clipboard) = state.clipboard.as_mut().filter(|c| !c.copied)
+        {
+            let source = clipboard.manager.create_data_source(qh, ());
+            source.offer(TEXT_MIME.into());
+            clipboard.device.set_selection(Some(&source), serial);
+            clipboard.copied = true;
+            emit("copied", &[]);
+        }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -293,6 +381,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Observer {
 }
 
 delegate_noop!(Observer: ignore wl_compositor::WlCompositor);
+delegate_noop!(Observer: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(Observer: ignore wl_data_offer::WlDataOffer);
 delegate_noop!(Observer: ignore wl_surface::WlSurface);
 delegate_noop!(Observer: ignore wl_shm::WlShm);
 delegate_noop!(Observer: ignore wl_shm_pool::WlShmPool);
@@ -308,6 +398,30 @@ impl Dispatch<wl_output::WlOutput, ()> for Observer {
     ) {
         if let wl_output::Event::Scale { factor } = event {
             emit("output_scale", &[("factor", Value::from(factor))]);
+        }
+    }
+}
+delegate_noop!(Observer: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(Observer: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(Observer: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, &'static str> for Observer {
+    fn event(
+        _: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface: &&'static str,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            emit(
+                "preferred_scale",
+                &[
+                    ("surface", Value::from(*surface)),
+                    ("scale", Value::from(scale)),
+                ],
+            );
         }
     }
 }
@@ -425,6 +539,20 @@ fn run(socket: &str) -> Result<(), String> {
     {
         tablets.get_tablet_seat(&seat, &qh, ());
     }
+    if let Ok(text) = std::env::var("WLOBS_COPY")
+        && !text.is_empty()
+    {
+        let manager: wl_data_device_manager::WlDataDeviceManager = globals
+            .bind(&qh, 1..=3, ())
+            .map_err(|e| format!("wl_data_device_manager: {e}"))?;
+        let device = manager.get_data_device(&seat, &qh, ());
+        state.clipboard = Some(Clipboard {
+            manager,
+            device,
+            text,
+            copied: false,
+        });
+    }
     let compositor: wl_compositor::WlCompositor = globals
         .bind(&qh, 1..=4, ())
         .map_err(|e| format!("wl_compositor: {e}"))?;
@@ -487,11 +615,12 @@ fn run(socket: &str) -> Result<(), String> {
     } else {
         (1280, 2160)
     };
-    // As the Python observer did, the block is painted over a fill only, never over a
+    // As the Python observer did, the blocks are painted over a fill only, never over a
     // transparent surface.
-    let block = std::env::var("WLOBS_BLOCK")
+    let blocks = std::env::var("WLOBS_BLOCK")
         .ok()
-        .and_then(|spec| wayland::Block::parse(&spec));
+        .and_then(|spec| wayland::Block::parse_all(&spec))
+        .unwrap_or_default();
     let painted = |color: u32| {
         wayland::painted_buffer(
             &shm,
@@ -499,7 +628,7 @@ fn run(socket: &str) -> Result<(), String> {
             width,
             height,
             color,
-            if color == 0 { None } else { block },
+            if color == 0 { &[] } else { &blocks },
         )
     };
     let blink = Duration::from_millis(
@@ -517,6 +646,32 @@ fn run(socket: &str) -> Result<(), String> {
         buffers.push(painted(fill2)?);
     }
     let buffer = &buffers[0];
+    let fractional = std::env::var("WLOBS_FRACTIONAL").unwrap_or_default();
+    let scales = if fractional.is_empty() {
+        None
+    } else {
+        let scales: wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("wp_fractional_scale_manager_v1: {e}"))?;
+        scales.get_fractional_scale(&surface, &qh, "toplevel");
+        Some(scales)
+    };
+    let add_subsurface =
+        |scales: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1| -> Result<(), String> {
+            let subcompositor: wl_subcompositor::WlSubcompositor = globals
+                .bind(&qh, 1..=1, ())
+                .map_err(|e| format!("wl_subcompositor: {e}"))?;
+            let child = compositor.create_surface(&qh, ());
+            subcompositor.get_subsurface(&child, &surface, &qh, ());
+            child.attach(Some(&wayland::solid_buffer(&shm, &qh, 16, 16, 0xff00_00ff)?), 0, 0);
+            child.commit();
+            scales.get_fractional_scale(&child, &qh, "subsurface");
+            surface.commit();
+            Ok(())
+        };
+    if let Some(scales) = scales.as_ref().filter(|_| fractional == "1") {
+        add_subsurface(scales)?;
+    }
     surface.attach(Some(buffer), 0, 0);
     surface.commit();
     queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
@@ -528,6 +683,9 @@ fn run(socket: &str) -> Result<(), String> {
             ("configured", Value::from(state.asked.0 > 0)),
         ],
     );
+    if let Some(scales) = scales.as_ref().filter(|_| fractional == "late") {
+        add_subsurface(scales)?;
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(duration.max(0.0));
     let ended = if blink.is_zero() {
         wayland::dispatch_until(&mut queue, &mut state, deadline)

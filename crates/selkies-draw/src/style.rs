@@ -128,7 +128,8 @@ pub fn desktop_config_file() -> PathBuf {
 /// The socket the running desktop shell takes commands on: under the runtime directory, named
 /// after the display it runs on so one shell per session is reachable, read from the
 /// environment a variable lookup gives, which the window manager fills from the environment it
-/// starts the shell with.
+/// starts the shell with. Without a runtime directory it is in [`fallback_runtime_dir`], which
+/// [`desktop_socket`] checks before the socket is used.
 ///
 /// # Arguments
 /// * `var` - Looks a variable up: `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `DISPLAY`.
@@ -136,7 +137,7 @@ pub fn desktop_socket_path(var: impl Fn(&str) -> Option<String>) -> PathBuf {
     let set = |name: &str| var(name).filter(|v| !v.is_empty());
     let dir = set("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(fallback_runtime_dir);
     let display = set("WAYLAND_DISPLAY")
         .or_else(|| set("DISPLAY"))
         .unwrap_or_else(|| "default".to_string());
@@ -151,6 +152,59 @@ pub fn desktop_socket_path(var: impl Fn(&str) -> Option<String>) -> PathBuf {
         })
         .collect();
     dir.join(format!("selkies-desktop-{safe}.sock"))
+}
+
+/// [`desktop_socket_path`], its directory made or checked first where it is the fallback for a
+/// missing runtime directory.
+///
+/// # Errors
+/// The fallback directory cannot be made, or is not one only this user can enter
+/// ([`private_dir`]).
+pub fn desktop_socket(var: impl Fn(&str) -> Option<String>) -> std::io::Result<PathBuf> {
+    let path = desktop_socket_path(&var);
+    if var("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) {
+        private_dir(&fallback_runtime_dir())?;
+    }
+    Ok(path)
+}
+
+/// This user's directory for a session without a runtime directory, to be checked with
+/// [`private_dir`] before use: under `/tmp`, which every user may write to, rather than
+/// `TMPDIR`, as pixelflux and the interposers resolve it.
+pub fn fallback_runtime_dir() -> PathBuf {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    PathBuf::from(format!("/tmp/selkies-{}", unsafe { libc::geteuid() }))
+}
+
+/// Makes `dir` with mode 0700 where it is missing, and refuses it where it is a symbolic link,
+/// not a directory, owned by another user, or open to anyone but its owner.
+///
+/// # Errors
+/// The directory cannot be made or read, or is refused.
+pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let refusal = if meta.file_type().is_symlink() {
+        "is a symbolic link"
+    } else if !meta.is_dir() {
+        "is not a directory"
+    } else if meta.uid() != uid {
+        "belongs to another user"
+    } else if meta.mode() & 0o777 != 0o700 {
+        "is not mode 0700"
+    } else {
+        return Ok(());
+    };
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("{} {refusal}", dir.display()),
+    ))
 }
 
 /// The desktop's settings as lowercase keys and raw values: an image's defaults in
@@ -441,6 +495,51 @@ pub fn surface_shade_in(surface: Surface, base: Color, v: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a runtime directory the control socket goes in this user's own directory under
+    /// the temporary one, not in the temporary directory every user writes to.
+    #[test]
+    fn the_socket_falls_back_to_a_directory_of_this_user() {
+        let path = desktop_socket_path(|name| (name == "DISPLAY").then(|| ":1".to_string()));
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(
+            path,
+            PathBuf::from(format!("/tmp/selkies-{uid}/selkies-desktop-_1.sock"))
+        );
+        let runtime = desktop_socket_path(|name| match name {
+            "XDG_RUNTIME_DIR" => Some("/run/user/1000".to_string()),
+            "DISPLAY" => Some(":1".to_string()),
+            _ => None,
+        });
+        assert_eq!(runtime, PathBuf::from("/run/user/1000/selkies-desktop-_1.sock"));
+    }
+
+    /// The socket's directory is made private where missing, and refused where another user
+    /// could reach it or have planted it: open to others, or a symbolic link.
+    #[test]
+    fn the_socket_directory_is_made_private_and_refused_otherwise() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::Builder::new()
+            .prefix("selkies-socket-dir-")
+            .tempdir()
+            .unwrap();
+        let made = scratch.path().join("made");
+        private_dir(&made).unwrap();
+        let mode = std::fs::metadata(&made).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        private_dir(&made).unwrap();
+        let open = scratch.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&open).is_err());
+        let link = scratch.path().join("link");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        let file = scratch.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(private_dir(&file).is_err());
+        assert!(private_dir(std::path::Path::new("/")).is_err());
+    }
 
     /// Two writers saving at once each keep the other's keys, since each holds the lock from its
     /// read to its rename.

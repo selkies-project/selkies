@@ -24,14 +24,27 @@
 //! user's state directory, so a session reopened to change the cursor mode, and every later
 //! start on this machine, needs no second consent; a backend that hands out none (KDE) shows
 //! no dialog to an unsandboxed app in the first place.
+//!
+//! A host with no monitor at all, as a headless GNOME Shell starts, has nothing a portal
+//! session could share, and GNOME's backend asks through a dialog nobody can answer there. Where
+//! Mutter's own `org.gnome.Mutter.RemoteDesktop` and `org.gnome.Mutter.ScreenCast` services offer
+//! every method the session calls ([`mutter_session_offered`]), that host's one display goes to
+//! them instead ([`PortalSession::open_mutter`]), the way xdg-desktop-portal-gnome forwards a
+//! session, without its dialog and without a restore token: a remote-desktop session carries the
+//! input and a screen-cast session linked to it records a virtual monitor, whose stream is read
+//! through the user's own PipeWire socket. Mutter calls these interfaces private and keeps their
+//! `Version` while methods come and go, so the methods themselves are read by introspection. The
+//! virtual monitor is recorded as a platform monitor (`is-platform`), as the shell needs to treat
+//! it as its screen. Mutter takes the pointer's absolute position in the stream's pixels.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use zbus::export::futures_core::Stream;
+use zbus::proxy::SignalStream;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
@@ -56,6 +69,151 @@ type Options<'a> = HashMap<&'a str, Variant<'a>>;
 type NotifyCall<P = Proxy<'static>> = (&'static str, Box<dyn FnOnce(&P) + Send>);
 
 const MOTION_ABSOLUTE: &str = "NotifyPointerMotionAbsolute";
+
+const MUTTER_RD: &str = "org.gnome.Mutter.RemoteDesktop";
+const MUTTER_RD_PATH: &str = "/org/gnome/Mutter/RemoteDesktop";
+const MUTTER_RD_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
+const MUTTER_SC: &str = "org.gnome.Mutter.ScreenCast";
+const MUTTER_SC_PATH: &str = "/org/gnome/Mutter/ScreenCast";
+const MUTTER_SC_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
+const MUTTER_SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
+/// Mutter's `NotifyPointerAxis` flag that closes a scroll series.
+const MUTTER_AXIS_FINISH: u32 = 1;
+/// How long a direct session waits for Mutter to name its stream's PipeWire node.
+const MUTTER_STREAM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The methods [`PortalSession::open_mutter`] calls, by the interface that carries them.
+const MUTTER_METHODS: &[(&str, &[&str])] = &[
+    (MUTTER_RD, &["CreateSession"]),
+    (MUTTER_SC, &["CreateSession"]),
+    (
+        MUTTER_RD_SESSION,
+        &[
+            "Start",
+            "Stop",
+            "ConnectToEIS",
+            "NotifyPointerMotionAbsolute",
+            "NotifyPointerMotionRelative",
+            "NotifyPointerButton",
+            "NotifyPointerAxis",
+            "NotifyPointerAxisDiscrete",
+            "NotifyKeyboardKeysym",
+            "NotifyKeyboardKeycode",
+        ],
+    ),
+    (MUTTER_SC_SESSION, &["RecordVirtual", "Start", "Stop"]),
+];
+
+/// Whether Mutter's own services on the session bus offer every method a direct session calls;
+/// the error names what is missing, or the step that refused.
+///
+/// The session interfaces exist only on a session, so a remote-desktop session and a
+/// screen-cast session linked to it are created to be read, on a connection of their own:
+/// neither adds a device or a monitor before `Start`, and Mutter, which refuses `Stop` to a
+/// session not started, removes both when that connection closes. Mutter refuses `CreateSession` while the shell inhibits
+/// remote access, as an ordinary desktop does, and that refusal is this answer.
+pub fn mutter_session_offered() -> Result<(), String> {
+    zbus::block_on(async {
+        let conn = Connection::session()
+            .await
+            .map_err(|e| format!("session bus: {e}"))?;
+        for name in [MUTTER_RD, MUTTER_SC] {
+            if !name_owned(&conn, name).await {
+                return Err(format!("{name} has no owner on the session bus"));
+            }
+        }
+        let services = introspect(&conn, MUTTER_RD, MUTTER_RD_PATH).await?
+            + &introspect(&conn, MUTTER_SC, MUTTER_SC_PATH).await?;
+        lacking(&services, &MUTTER_METHODS[..2])?;
+        let rd = Proxy::new(&conn, MUTTER_RD, MUTTER_RD_PATH, MUTTER_RD)
+            .await
+            .map_err(|e| e.to_string())?;
+        let path: OwnedObjectPath = rd
+            .call("CreateSession", &())
+            .await
+            .map_err(|e| format!("Mutter RemoteDesktop.CreateSession: {e}"))?;
+        let session = Proxy::new(&conn, MUTTER_RD, path.clone(), MUTTER_RD_SESSION)
+            .await
+            .map_err(|e| e.to_string())?;
+        let sessions = async {
+            let id: String = session
+                .get_property("SessionId")
+                .await
+                .map_err(|e| format!("Mutter RemoteDesktop SessionId: {e}"))?;
+            let mut props = Options::new();
+            props.insert("remote-desktop-session-id", Variant::from(id));
+            let sc = Proxy::new(&conn, MUTTER_SC, MUTTER_SC_PATH, MUTTER_SC)
+                .await
+                .map_err(|e| e.to_string())?;
+            let linked: OwnedObjectPath = sc
+                .call("CreateSession", &(props,))
+                .await
+                .map_err(|e| format!("Mutter ScreenCast.CreateSession: {e}"))?;
+            Ok::<_, String>(
+                introspect(&conn, MUTTER_RD, path.as_str()).await?
+                    + &introspect(&conn, MUTTER_SC, linked.as_str()).await?,
+            )
+        }
+        .await;
+        lacking(&sessions?, &MUTTER_METHODS[2..])
+    })
+}
+
+/// The introspection data of `path` on `dest`.
+async fn introspect(conn: &Connection, dest: &str, path: &str) -> Result<String, String> {
+    let proxy = Proxy::new(conn, dest, path, "org.freedesktop.DBus.Introspectable")
+        .await
+        .map_err(|e| e.to_string())?;
+    proxy
+        .call("Introspect", &())
+        .await
+        .map_err(|e| format!("{dest} {path} Introspect: {e}"))
+}
+
+/// The `wanted` methods introspection data `xml` lacks, each as `interface.method`, as the
+/// error that names them.
+fn lacking(xml: &str, wanted: &[(&str, &[&str])]) -> Result<(), String> {
+    let mut missing = Vec::new();
+    for (iface, methods) in wanted {
+        let body = xml
+            .split(&format!("<interface name=\"{iface}\">"))
+            .nth(1)
+            .and_then(|rest| rest.split("</interface>").next())
+            .unwrap_or_default();
+        for method in *methods {
+            if !body.contains(&format!("<method name=\"{method}\"")) {
+                missing.push(format!("{iface}.{method}"));
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Mutter lacks {}", missing.join(", ")))
+    }
+}
+
+/// The Mutter sessions behind a direct session: the remote-desktop one where it drives input,
+/// the screen-cast one, and its virtual monitor's stream.
+struct MutterDirect {
+    remote: Option<Proxy<'static>>,
+    screencast: Proxy<'static>,
+    stream: String,
+    /// Mutter's `Closed` on the session that drives the pair: the remote-desktop one where there
+    /// is one, since a screen-cast session linked to it announces no end of its own.
+    closed: Option<Mutex<SignalStream<'static>>>,
+    /// Whether Mutter answered `Start`: it refuses `Stop` to a session not started.
+    started: bool,
+}
+
+/// A portal cursor mode bit as Mutter's `cursor-mode` value (hidden 0, embedded 1, metadata 2).
+fn mutter_cursor_mode(mode: u32) -> u32 {
+    match mode {
+        CURSOR_HIDDEN => 0,
+        CURSOR_METADATA => 2,
+        _ => 1,
+    }
+}
 
 /// One monitor stream the portal started: its PipeWire node and, where the backend says,
 /// its logical position and size in the compositor's coordinate space.
@@ -97,6 +255,8 @@ pub struct PortalSession {
     armed: bool,
     /// The input thread's queue, from the first `Notify*` call on.
     notify_tx: OnceLock<mpsc::Sender<NotifyCall>>,
+    /// Mutter's own sessions, where this one bypasses the portal ([`Self::open_mutter`]).
+    direct: Option<MutterDirect>,
 }
 
 /// The `types` a session selects: every monitor, or one virtual monitor the compositor
@@ -196,6 +356,35 @@ pub fn save_restore_token(virtual_only: bool, token: &str) {
     }
 }
 
+/// Drop the saved restore token for this session kind. The portal spends a token when it
+/// translates it in SelectSources/SelectDevices, so a failed attempt must not leave the spent
+/// token behind for the next attempt.
+pub fn clear_restore_token(virtual_only: bool) {
+    let Some(path) = token_path(virtual_only) else {
+        return;
+    };
+    if !sound_path(&path) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "[HostCapture] portal restore token not removed from {}: {e}",
+            path.display()
+        );
+    }
+}
+
+/// Add the saved token to a portal options map and drop the saved copy: the portal is about to
+/// spend it, and a fresh token is only written once Start succeeds.
+fn offer_restore_token(options: &mut Options<'_>, restore_token: Option<&str>, virtual_only: bool) {
+    if let Some(t) = restore_token {
+        options.insert("restore_token", Variant::from(t.to_string()));
+        clear_restore_token(virtual_only);
+    }
+}
+
 fn value_i32(v: &Variant<'_>) -> Option<i32> {
     match v {
         Variant::I32(x) => Some(*x),
@@ -261,6 +450,37 @@ fn parse_streams(v: &Variant<'_>) -> Vec<PortalStream> {
 /// The next message of `stream`, or `None` once it ends.
 async fn next_message<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
     std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+/// The next message of `stream`, or `None` once it ends or `within` has passed: a thread of its
+/// own wakes the wait at the deadline, since zbus's runtime offers no timer.
+async fn next_message_within<S: Stream + Unpin>(
+    stream: &mut S,
+    within: std::time::Duration,
+) -> Option<S::Item> {
+    let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut armed = false;
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(item) = Pin::new(&mut *stream).poll_next(cx) {
+            return std::task::Poll::Ready(item);
+        }
+        if expired.load(Ordering::Acquire) {
+            return std::task::Poll::Ready(None);
+        }
+        if !armed {
+            armed = true;
+            let (flag, waker) = (expired.clone(), cx.waker().clone());
+            let _ = std::thread::Builder::new()
+                .name("pf-mutter-wait".into())
+                .spawn(move || {
+                    std::thread::sleep(within);
+                    flag.store(true, Ordering::Release);
+                    waker.wake();
+                });
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 /// Whether `name` has an owner on the bus `conn` is on.
@@ -345,7 +565,162 @@ impl PortalSession {
             mutter: false,
             armed: false,
             notify_tx: OnceLock::new(),
+            direct: None,
         })
+    }
+
+    /// A session on a virtual monitor straight through Mutter's own API, for a host with no
+    /// monitor where [`mutter_session_offered`]: a remote-desktop session where `devices`
+    /// (`DEVICE_*` bits) asks for input, a screen-cast session linked to it, `RecordVirtual`,
+    /// and `Start`, answered once Mutter names the stream's node. A session a later step failed
+    /// in ends with the session's own connection, which Mutter answers by removing it; one
+    /// already started is stopped first.
+    pub fn open_mutter(devices: u32, cursor_mode: u32) -> Result<Self, String> {
+        zbus::block_on(Self::connect_mutter(devices, cursor_mode))
+    }
+
+    /// The steps of [`Self::open_mutter`].
+    async fn connect_mutter(devices: u32, cursor_mode: u32) -> Result<Self, String> {
+        let conn = Connection::session()
+            .await
+            .map_err(|e| format!("session bus: {e}"))?;
+        let remote = if devices != 0 {
+            let rd = Proxy::new(&conn, MUTTER_RD, MUTTER_RD_PATH, MUTTER_RD)
+                .await
+                .map_err(|e| e.to_string())?;
+            let path: OwnedObjectPath = rd
+                .call("CreateSession", &())
+                .await
+                .map_err(|e| format!("Mutter RemoteDesktop.CreateSession: {e}"))?;
+            Some(
+                Proxy::new(&conn, MUTTER_RD, path, MUTTER_RD_SESSION)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let mut this = Self {
+            conn: conn.clone(),
+            screencast: Proxy::new(&conn, MUTTER_SC, MUTTER_SC_PATH, MUTTER_SC)
+                .await
+                .map_err(|e| e.to_string())?,
+            remote: remote.clone(),
+            session: OwnedObjectPath::default(),
+            streams: Vec::new(),
+            devices: 0,
+            cursor_mode,
+            cursor_modes: CURSOR_HIDDEN | CURSOR_EMBEDDED | CURSOR_METADATA,
+            restore_token: None,
+            rd_version: 0,
+            kde: false,
+            mutter: false,
+            armed: false,
+            notify_tx: OnceLock::new(),
+            direct: None,
+        };
+        match this.start_mutter(remote, devices).await {
+            Ok(()) => {
+                this.armed = true;
+                Ok(this)
+            }
+            Err(e) => {
+                if this.direct.as_ref().is_some_and(|d| d.started) {
+                    this.close().await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The steps of [`Self::connect_mutter`] after the remote-desktop session exists.
+    async fn start_mutter(
+        &mut self,
+        remote: Option<Proxy<'static>>,
+        devices: u32,
+    ) -> Result<(), String> {
+        let mut props = Options::new();
+        if let Some(rd) = &remote {
+            let id: String = rd
+                .get_property("SessionId")
+                .await
+                .map_err(|e| format!("Mutter RemoteDesktop SessionId: {e}"))?;
+            props.insert("remote-desktop-session-id", Variant::from(id));
+        }
+        let path: OwnedObjectPath = self
+            .screencast
+            .call("CreateSession", &(props,))
+            .await
+            .map_err(|e| format!("Mutter ScreenCast.CreateSession: {e}"))?;
+        let screencast = Proxy::new(&self.conn, MUTTER_SC, path, MUTTER_SC_SESSION)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.direct = Some(MutterDirect {
+            remote: remote.clone(),
+            screencast: screencast.clone(),
+            stream: String::new(),
+            closed: None,
+            started: false,
+        });
+        let mut options = Options::new();
+        opt_u32(
+            &mut options,
+            "cursor-mode",
+            mutter_cursor_mode(self.cursor_mode),
+        );
+        options.insert("is-platform", Variant::Bool(true));
+        let stream: OwnedObjectPath = screencast
+            .call("RecordVirtual", &(options,))
+            .await
+            .map_err(|e| format!("Mutter ScreenCast.RecordVirtual: {e}"))?;
+        let stream_proxy = Proxy::new(&self.conn, MUTTER_SC, stream.clone(), MUTTER_SC_STREAM)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut added = stream_proxy
+            .receive_signal("PipeWireStreamAdded")
+            .await
+            .map_err(|e| e.to_string())?;
+        let closed = remote
+            .as_ref()
+            .unwrap_or(&screencast)
+            .receive_signal("Closed")
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(d) = self.direct.as_mut() {
+            d.stream = stream.to_string();
+            d.closed = Some(Mutex::new(closed));
+        }
+        match &remote {
+            Some(rd) => rd.call::<_, _, ()>("Start", &()).await,
+            None => screencast.call::<_, _, ()>("Start", &()).await,
+        }
+        .map_err(|e| format!("Mutter Start: {e}"))?;
+        if let Some(d) = self.direct.as_mut() {
+            d.started = true;
+        }
+        let msg = next_message_within(&mut added, MUTTER_STREAM_DEADLINE)
+            .await
+            .ok_or("Mutter named no PipeWire node for the virtual monitor")?;
+        let (node_id,): (u32,) = msg
+            .body()
+            .deserialize()
+            .map_err(|e| format!("PipeWireStreamAdded: {e}"))?;
+        let parameters: HashMap<String, OwnedVariant> = stream_proxy
+            .get_property("Parameters")
+            .await
+            .unwrap_or_default();
+        let pair = |key: &str| parameters.get(key).and_then(|v| value_pair(v));
+        self.streams = vec![PortalStream {
+            node_id,
+            position: pair("position"),
+            size: pair("size"),
+            source_type: Some(SOURCE_VIRTUAL),
+        }];
+        if remote.is_some() {
+            self.devices = devices & (DEVICE_KEYBOARD | DEVICE_POINTER);
+            self.rd_version = 2;
+        }
+        Ok(())
     }
 
     /// Create the session, select its sources and devices, and start it (`open`).
@@ -410,9 +785,7 @@ impl PortalSession {
             }
             if persist_on_sources {
                 opt_u32(&mut options, "persist_mode", PERSIST_UNTIL_REVOKED);
-                if let Some(t) = restore_token {
-                    options.insert("restore_token", Variant::from(t.to_string()));
-                }
+                offer_restore_token(&mut options, restore_token, virtual_only);
             }
             let (sc, session) = (self.screencast.clone(), self.session.clone());
             self.request("SelectSources", options, async |o| {
@@ -429,9 +802,7 @@ impl PortalSession {
             opt_u32(&mut options, "types", devices & available);
             if persist_on_devices {
                 opt_u32(&mut options, "persist_mode", PERSIST_UNTIL_REVOKED);
-                if let Some(t) = restore_token {
-                    options.insert("restore_token", Variant::from(t.to_string()));
-                }
+                offer_restore_token(&mut options, restore_token, virtual_only);
             }
             let session = self.session.clone();
             self.request("SelectDevices", options, async |o| {
@@ -567,6 +938,13 @@ impl PortalSession {
     /// only when the injector is committed to.
     pub fn connect_to_eis(&self) -> Result<OwnedFd, String> {
         let rd = self.remote.as_ref().ok_or("session drives no input")?;
+        if self.direct.is_some() {
+            let mut options = Options::new();
+            opt_u32(&mut options, "device-types", self.devices);
+            let fd: zbus::OwnedFd = zbus::block_on(rd.call("ConnectToEIS", &(options,)))
+                .map_err(|e| format!("Mutter ConnectToEIS: {e}"))?;
+            return Ok(fd.into());
+        }
         let fd: zbus::OwnedFd =
             zbus::block_on(rd.call("ConnectToEIS", &(self.session.clone(), Options::new())))
                 .map_err(|e| format!("ConnectToEIS: {e}"))?;
@@ -575,7 +953,18 @@ impl PortalSession {
 
     /// The PipeWire connection the streams live on, opened by the portal with the node
     /// permissions of this session.
+    ///
+    /// A direct session has no portal to open one: its streams are read through the user's own
+    /// PipeWire socket, `$PIPEWIRE_REMOTE` or `pipewire-0` under `XDG_RUNTIME_DIR`.
     pub fn open_pipewire_remote(&self) -> Result<OwnedFd, String> {
+        if self.direct.is_some() {
+            let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is unset")?;
+            let name = std::env::var_os("PIPEWIRE_REMOTE").unwrap_or_else(|| "pipewire-0".into());
+            let path = std::path::Path::new(&dir).join(name);
+            let stream = std::os::unix::net::UnixStream::connect(&path)
+                .map_err(|e| format!("PipeWire at {}: {e}", path.display()))?;
+            return Ok(stream.into());
+        }
         let fd: zbus::OwnedFd = zbus::block_on(self.screencast.call(
             "OpenPipeWireRemote",
             &(self.session.clone(), Options::new()),
@@ -609,6 +998,10 @@ impl PortalSession {
     /// Absolute pointer motion in the logical coordinate space of the stream `node`, the `size`
     /// it announced: the portal frontend refuses a point outside that size.
     pub fn pointer_motion_abs(&self, node: u32, x: f64, y: f64) {
+        if let Some(d) = &self.direct {
+            self.notify(MOTION_ABSOLUTE, (d.stream.clone(), x, y));
+            return;
+        }
         self.notify(
             MOTION_ABSOLUTE,
             (self.session.clone(), Options::new(), node, x, y),
@@ -616,6 +1009,10 @@ impl PortalSession {
     }
 
     pub fn pointer_motion(&self, dx: f64, dy: f64) {
+        if self.direct.is_some() {
+            self.notify("NotifyPointerMotionRelative", (dx, dy));
+            return;
+        }
         self.notify(
             "NotifyPointerMotion",
             (self.session.clone(), Options::new(), dx, dy),
@@ -624,6 +1021,10 @@ impl PortalSession {
 
     /// Button by evdev code.
     pub fn pointer_button(&self, button: i32, pressed: bool) {
+        if self.direct.is_some() {
+            self.notify("NotifyPointerButton", (button, pressed));
+            return;
+        }
         self.notify(
             "NotifyPointerButton",
             (
@@ -640,6 +1041,11 @@ impl PortalSession {
     /// `finish` (xdg-desktop-portal-kde's `requestPointerAxis`, 5.27 through master), where
     /// GNOME's passes both on, so it is handed the axis negated.
     pub fn pointer_axis(&self, dx: f64, dy: f64, finish: bool) {
+        if self.direct.is_some() {
+            let flags = if finish { MUTTER_AXIS_FINISH } else { 0 };
+            self.notify("NotifyPointerAxis", (dx, dy, flags));
+            return;
+        }
         let mut options = Options::new();
         options.insert("finish", Variant::Bool(finish));
         let dy = if self.kde { -dy } else { dy };
@@ -648,6 +1054,10 @@ impl PortalSession {
 
     /// Wheel steps: `axis` 0 vertical, 1 horizontal.
     pub fn pointer_axis_discrete(&self, axis: u32, steps: i32) {
+        if self.direct.is_some() {
+            self.notify("NotifyPointerAxisDiscrete", (axis, steps));
+            return;
+        }
         self.notify(
             "NotifyPointerAxisDiscrete",
             (self.session.clone(), Options::new(), axis, steps),
@@ -655,6 +1065,12 @@ impl PortalSession {
     }
 
     pub fn keysym(&self, keysym: i32, pressed: bool) {
+        if self.direct.is_some() {
+            if let Ok(sym) = u32::try_from(keysym) {
+                self.notify("NotifyKeyboardKeysym", (sym, pressed));
+            }
+            return;
+        }
         self.notify(
             "NotifyKeyboardKeysym",
             (
@@ -668,6 +1084,12 @@ impl PortalSession {
 
     /// Key by evdev keycode, in the host's own layout.
     pub fn keycode(&self, keycode: i32, pressed: bool) {
+        if self.direct.is_some() {
+            if let Ok(code) = u32::try_from(keycode) {
+                self.notify("NotifyKeyboardKeycode", (code, pressed));
+            }
+            return;
+        }
         self.notify(
             "NotifyKeyboardKeycode",
             (
@@ -681,8 +1103,28 @@ impl PortalSession {
 }
 
 impl PortalSession {
-    /// Close the session on the portal, if one was created.
+    /// Whether Mutter has ended a direct session, as its "stop" button in GNOME's top bar does:
+    /// the stream then only pauses, so nothing else says so. Never true of a portal session.
+    pub fn ended(&self) -> bool {
+        let Some(closed) = self.direct.as_ref().and_then(|d| d.closed.as_ref()) else {
+            return false;
+        };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        Pin::new(&mut *closed.lock().unwrap())
+            .poll_next(&mut cx)
+            .is_ready()
+    }
+
+    /// Close the session on the portal, if one was created; a direct session stops Mutter's,
+    /// which removes its virtual monitor.
     async fn close(&self) {
+        if let Some(d) = &self.direct {
+            let _ = match &d.remote {
+                Some(rd) => rd.call_noreply("Stop", &()).await,
+                None => d.screencast.call_noreply("Stop", &()).await,
+            };
+            return;
+        }
         if let Ok(session) =
             Proxy::new(&self.conn, DESKTOP, self.session.as_str(), SESSION_IFACE).await
         {
@@ -764,6 +1206,43 @@ mod tests {
             .build()
             .unwrap();
         Variant::Structure(st)
+    }
+
+    /// Introspection data the way Mutter's services answer it: a method of a session's interface
+    /// counts only within that interface's element, and a method missing from it is named.
+    #[test]
+    fn a_method_mutter_lacks_is_named_from_its_introspection() {
+        let xml = r#"<node>
+  <interface name="org.gnome.Mutter.ScreenCast.Session">
+    <method name="Start">
+    </method>
+    <method name="Stop"/>
+  </interface>
+  <interface name="org.gnome.Mutter.ScreenCast.Stream">
+    <method name="RecordVirtual">
+    </method>
+  </interface>
+</node>"#;
+        assert_eq!(
+            lacking(xml, &[(MUTTER_SC_SESSION, &["Start", "Stop"])]),
+            Ok(())
+        );
+        assert_eq!(
+            lacking(xml, &[(MUTTER_SC_SESSION, &["RecordVirtual", "Start"])]),
+            Err("Mutter lacks org.gnome.Mutter.ScreenCast.Session.RecordVirtual".into())
+        );
+        assert_eq!(
+            lacking(xml, &[(MUTTER_SC, &["CreateSession"])]),
+            Err("Mutter lacks org.gnome.Mutter.ScreenCast.CreateSession".into())
+        );
+    }
+
+    /// Mutter numbers its cursor modes where the portal sets bits, so each bit maps to its value.
+    #[test]
+    fn a_portal_cursor_mode_reaches_mutter_as_its_own_value() {
+        assert_eq!(mutter_cursor_mode(CURSOR_HIDDEN), 0);
+        assert_eq!(mutter_cursor_mode(CURSOR_EMBEDDED), 1);
+        assert_eq!(mutter_cursor_mode(CURSOR_METADATA), 2);
     }
 
     #[test]

@@ -808,4 +808,162 @@ for (const busy of [760, 790, 800, 2500]) {
     check('trackpad: a stylus tap is one click', all === 'down,up', all);
 }
 
+// --- one-finger scroll in direct touch --------------------------------------
+
+/** A direct-touch Input with one-finger scrolling on, recording what it sends. */
+function scrollInput(): { input: Input; sent: Sent } {
+    const made = makeInput(false);
+    made.input.setTouchScrollMode(true);
+    made.sent.length = 0;
+    return made;
+}
+
+/** One finger from (x0, y0) through each of `path`'s points, 16 ms apart, then lifted. */
+function drag(input: Input, x0: number, y0: number, path: Array<[number, number]>): void {
+    fire(input, 'touchstart', [touch(1, x0, y0)], [touch(1, x0, y0)]);
+    let last: [number, number] = [x0, y0];
+    for (const point of path) {
+        advance(16);
+        last = point;
+        fire(input, 'touchmove', [touch(1, ...point)], [touch(1, ...point)]);
+    }
+    advance(16);
+    fire(input, 'touchend', [touch(1, ...last)], []);
+    advance(1000);
+}
+
+/** `steps` equal steps from (x0, y0) by (dx, dy). */
+const line = (x0: number, y0: number, dx: number, dy: number, steps: number): Array<[number, number]> =>
+    Array.from({ length: steps }, (_, i): [number, number] => [x0 + dx * (i + 1) / steps, y0 + dy * (i + 1) / steps]);
+
+/** The absolute pointer positions on the wire, as `x,y`. */
+const placements = (sent: Sent): string[] => sent.filter(([, m]) => m.startsWith('m,')).map(([, m]) => m.split(',').slice(1, 3).join(','));
+
+{
+    const { input, sent } = scrollInput();
+    drag(input, 400, 500, line(400, 500, 0, -250, 25));
+    const n = notches(sent);
+    check('one-finger scroll: a 250 px drag up is five notches down, and only down',
+          n.down === 5 && n.up === 0 && n.left === 0 && n.right === 0, JSON.stringify(n));
+    check('one-finger scroll: and presses no button', leftTransitions(sent).length === 0 && leftTransitions(sent, 4).length === 0,
+          JSON.stringify(leftTransitions(sent)));
+    const placed = placements(sent);
+    const firstScroll = sent.findIndex(([, m]) => m.startsWith('m2,') && Number(m.split(',')[4]) > 0);
+    const firstPlace = sent.findIndex(([, m]) => m.startsWith('m,'));
+    check('one-finger scroll: the pointer goes once to where the finger landed, before the first notch',
+          placed.join(' ') === '400,500' && firstPlace >= 0 && firstPlace < firstScroll, `${placed.join(' ')} at ${firstPlace}, first notch at ${firstScroll}`);
+}
+{
+    const { input, sent } = scrollInput();
+    drag(input, 600, 400, line(600, 400, -250, 20, 50));
+    const n = notches(sent);
+    check('one-finger scroll: a 250 px drag left is five notches right, its drift no vertical scroll',
+          n.right === 5 && n.left === 0 && n.up === 0 && n.down === 0, JSON.stringify(n));
+}
+{
+    const { input, sent } = scrollInput();
+    drag(input, 400, 300, line(400, 300, 0, 120, 12).concat(line(400, 420, 0, -120, 60)));
+    const n = notches(sent);
+    const clicks = leftTransitions(sent).length + leftTransitions(sent, 4).length;
+    check('one-finger scroll: a scroll back to where it started, past a long press, clicks nothing',
+          clicks === 0 && n.up === 2 && n.down === 2, `${clicks} clicks, ${JSON.stringify(n)}`);
+}
+{
+    const { input, sent } = scrollInput();
+    fire(input, 'touchstart', [touch(1, 400, 300)], [touch(1, 400, 300)]);
+    advance(80);
+    fire(input, 'touchend', [touch(1, 402, 301)], []);
+    advance(500);
+    const tap = leftTransitions(sent).map(([, s]) => s).join(',');
+    check('one-finger scroll: a tap still clicks', tap === 'down,up', tap);
+    sent.length = 0;
+    fire(input, 'touchstart', [touch(1, 400, 300)], [touch(1, 400, 300)]);
+    advance(900);
+    fire(input, 'touchend', [touch(1, 403, 302)], []);
+    advance(500);
+    const right = leftTransitions(sent, 4).map(([, s]) => s).join(',');
+    check('one-finger scroll: a long press still right-clicks', right === 'down,up' && leftTransitions(sent).length === 0, right);
+}
+{
+    const { input, sent } = scrollInput();
+    swipe(input, 0, -200, 40);
+    const n = notches(sent);
+    check('one-finger scroll: two fingers still scroll', n.down === 4 && n.up === 0, JSON.stringify(n));
+    sent.length = 0;
+    const [cx, cy] = [640, 400];
+    fire(input, 'touchstart', [touch(1, cx - 50, cy)], [touch(1, cx - 50, cy)]);
+    advance(5);
+    fire(input, 'touchstart', [touch(2, cx + 50, cy)], [touch(1, cx - 50, cy), touch(2, cx + 50, cy)]);
+    for (let i = 1; i <= 20; i++) {
+        advance(16);
+        const d = 100 + 5 * i;
+        const pts = [touch(1, cx - d / 2, cy), touch(2, cx + d / 2, cy)];
+        fire(input, 'touchmove', pts, pts);
+    }
+    advance(16);
+    fire(input, 'touchend', [touch(1, cx - 100, cy), touch(2, cx + 100, cy)], []);
+    advance(500);
+    const zoom = notches(sent);
+    const control = sent.some(([, m]) => m.startsWith('kd,'));
+    check('one-finger scroll: and two fingers still pinch, as Ctrl+wheel', zoom.up === 5 && zoom.down === 0 && control, `${JSON.stringify(zoom)} control ${control}`);
+}
+{
+    // One finger scrolls, a second lands and the two pinch; nothing holds a button.
+    const { input, sent } = scrollInput();
+    fire(input, 'touchstart', [touch(1, 600, 400)], [touch(1, 600, 400)]);
+    for (let i = 1; i <= 5; i++) {
+        advance(16);
+        fire(input, 'touchmove', [touch(1, 600, 400 + 20 * i)], [touch(1, 600, 400 + 20 * i)]);
+    }
+    const scrolled = notches(sent).up;
+    advance(16);
+    fire(input, 'touchstart', [touch(2, 700, 500)], [touch(1, 600, 500), touch(2, 700, 500)]);
+    for (let i = 1; i <= 20; i++) {
+        advance(16);
+        const pts = [touch(1, 600 - 5 * i, 500), touch(2, 700 + 5 * i, 500)];
+        fire(input, 'touchmove', pts, pts);
+    }
+    advance(16);
+    fire(input, 'touchend', [touch(1, 500, 500), touch(2, 800, 500)], []);
+    advance(500);
+    const zoom = sent.filter(([, m]) => m.startsWith('kd,')).length;
+    check('one-finger scroll: a second finger landing mid-scroll takes over as a pinch',
+          scrolled === 2 && zoom > 0 && leftTransitions(sent).length === 0, `scrolled ${scrolled}, ${zoom} Control presses, left ${JSON.stringify(leftTransitions(sent))}`);
+}
+{
+    // The finger a two-finger scroll leaves scrolls on from where it is: the 100 px it
+    // travelled with the other finger is not sent again.
+    const { input, sent } = scrollInput();
+    scrollThenLiftOne(input);
+    const before = notches(sent).down;
+    for (let i = 1; i <= 11; i++) {
+        advance(16);
+        fire(input, 'touchmove', [touch(1, 400, 400 - 10 * i)], [touch(1, 400, 400 - 10 * i)]);
+    }
+    advance(16);
+    fire(input, 'touchend', [touch(1, 400, 290)], []);
+    advance(500);
+    const after = notches(sent).down;
+    check('one-finger scroll: the finger a two-finger scroll left scrolls on from where it is',
+          before === 2 && after === 4 && leftTransitions(sent).length === 0, `${before} then ${after} notches down`);
+}
+{
+    const { input, sent } = makeInput(false);
+    drag(input, 400, 500, line(400, 500, 0, -250, 25));
+    const n = notches(sent);
+    const left = leftTransitions(sent).map(([, s]) => s).join(',');
+    check('one-finger scroll off: a drag holds the left button and scrolls nothing',
+          left === 'down,up' && n.down + n.up + n.left + n.right === 0, `${left} ${JSON.stringify(n)}`);
+}
+{
+    const { input, sent } = makeInput(true);
+    input.setTouchScrollMode(true);
+    sent.length = 0;
+    drag(input, 400, 500, line(400, 500, 0, -250, 25));
+    const n = notches(sent);
+    const moved = travel(sent);
+    check('one-finger scroll: trackpad mode keeps moving the pointer',
+          n.down + n.up + n.left + n.right === 0 && moved[1] < 0, `${JSON.stringify(n)} moved ${String(moved)}`);
+}
+
 process.exit(failed === 0 ? 0 : 1);

@@ -22,9 +22,11 @@
 //! data-control watch is armed inside the loop, so a nested session appearing after startup,
 //! or restarting on a new socket, is picked up on a short backoff (and woken immediately when
 //! input adopts it) rather than waiting out a full tick, and an X11 desktop's Xwayland is watched
-//! from the moment the server answers. A selection that goes empty, or unreadable, after a secret
-//! was broadcast is broadcast as an empty secret, so the clients take the secret back as the
-//! session's clipboard lets it go.
+//! from the moment the server answers. Under host capture on a compositor without data-control
+//! (mutter), the host's Xwayland selection bridge is watched instead, so the X11 monitor stays
+//! active and the nested watch is left unarmed. A selection that goes empty, or unreadable,
+//! after a secret was broadcast is broadcast as an empty secret, so the clients take the secret
+//! back as the session's clipboard lets it go.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -255,7 +257,8 @@ impl Clipboard {
         let mut secret_out = false;
         while self.running.load(Ordering::Relaxed) {
             let separate = wayland && self.has_separate_app_compositor();
-            if separate {
+            let host_bridge = separate && self.host_xwayland_bridge().await.is_some();
+            if separate && !host_bridge {
                 discover_wait = APP_WATCH_RETRY_INITIAL;
                 if let Some(monitor) = x11.take() {
                     // A nested session compositor appeared: its XWM bridges its own Xwayland,
@@ -275,7 +278,7 @@ impl Clipboard {
                     app_watch = Some((queue, display));
                     app_watch_wait = APP_WATCH_RETRY_INITIAL;
                 }
-            } else if wayland {
+            } else if wayland && !separate {
                 if was_separate || app_watch.is_some() {
                     app_watch = None;
                     last_separate_display = None;
@@ -288,9 +291,13 @@ impl Clipboard {
                     wl_native_queue = self.arm_wayland_native();
                     wl_native_armed = wl_native_queue.is_some();
                 }
+            } else if host_bridge {
+                app_watch = None;
+                wl_native_queue = None;
+                wl_native_armed = false;
             }
             was_separate = separate;
-            if wayland && !separate && x11.is_none() {
+            if wayland && (!separate || host_bridge) && x11.is_none() {
                 x11 = self.ensure_x11_monitor().await;
             }
             let pass = if first_pass {
@@ -439,7 +446,7 @@ impl Clipboard {
                         native: None,
                     },
                 }
-            } else if separate {
+            } else if separate && !host_bridge {
                 // Poll rung (no data-control watch yet); retries arming on a short backoff while
                 // the nested compositor comes up, then settles to a tick if it lacks data-control.
                 let wait = app_watch_wait;
@@ -540,8 +547,14 @@ impl Clipboard {
             } else {
                 false
             };
-            if recopied || self.baseline().as_ref() != Some(&payload.bytes) {
+            let differs = self.baseline().as_ref() != Some(&payload.bytes);
+            if recopied || differs {
                 debug!(target: "input", "Clipboard changed. Sending content ({})", payload.mime);
+                // Only new content outdates an upload: the same bytes again may be a clipboard
+                // manager taking over from an owner that left, and nothing a secret let go.
+                if differs && !payload.is_empty() {
+                    self.outdate_transfer();
+                }
                 self.set_baseline(&payload);
                 secret_out = payload.secret && !payload.is_empty();
                 let me = self.clone();

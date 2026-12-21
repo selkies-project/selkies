@@ -38,26 +38,50 @@ const UI_SET_EVBIT: c_ulong = iow(100, 4);
 const UI_SET_KEYBIT: c_ulong = iow(101, 4);
 const UI_SET_RELBIT: c_ulong = iow(102, 4);
 const UI_SET_ABSBIT: c_ulong = iow(103, 4);
+const UI_SET_MSCBIT: c_ulong = iow(104, 4);
+const UI_SET_PROPBIT: c_ulong = iow(110, 4);
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
+const EV_MSC: u16 = 0x04;
+const MSC_SERIAL: u16 = 0x00;
+const INPUT_PROP_DIRECT: u16 = 0x01;
 const SYN_REPORT: u16 = 0;
 const BTN_MISC: u16 = 0x100;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
+const BTN_TOOL_PEN: u16 = 0x140;
+const BTN_TOOL_RUBBER: u16 = 0x141;
+const BTN_TOUCH: u16 = 0x14a;
+const BARREL: [(u8, u16); 2] = [(1, 0x14b), (2, 0x14c)];
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
 pub const REL_HWHEEL: u16 = 0x06;
 pub const REL_WHEEL: u16 = 0x08;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
+const ABS_PRESSURE: u16 = 0x18;
+const ABS_TILT_X: u16 = 0x1a;
+const ABS_TILT_Y: u16 = 0x1b;
 const BUS_VIRTUAL: u16 = 0x06;
 
 /// The span an absolute axis is declared over; positions are scaled onto it.
 pub const ABS_RANGE: i32 = 65535;
+/// The tablet's position units per millimetre: libinput takes no tablet whose axes have no
+/// resolution, and this one gives a plausible size.
+const POSITION_RESOLUTION: i32 = 200;
+const PRESSURE_RANGE: i32 = 4095;
+/// Tilt in hundredths of a degree, its resolution in units per radian as the kernel defines it.
+const TILT_RANGE: i32 = 9000;
+const TILT_RESOLUTION: i32 = 5730;
+
+/// `v` of a `span`-pixel extent on an absolute axis: 0 at the first pixel, `ABS_RANGE` at the last.
+pub fn abs_position(v: f64, span: i32) -> i32 {
+    (v.clamp(0.0, f64::from(span - 1)) / f64::from(span - 1) * f64::from(ABS_RANGE)).round() as i32
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -104,6 +128,33 @@ struct InputEvent {
 /// Whether this process can create kernel input devices.
 pub fn available() -> bool {
     OpenOptions::new().write(true).open("/dev/uinput").is_ok()
+}
+
+/// Declare absolute axis `code` over `minimum..=maximum`.
+unsafe fn abs(
+    fd: i32,
+    code: u16,
+    minimum: i32,
+    maximum: i32,
+    resolution: i32,
+) -> Result<(), String> {
+    unsafe { set(fd, UI_SET_ABSBIT, c_ulong::from(code))? };
+    let setup = UinputAbsSetup {
+        code,
+        absinfo: AbsInfo {
+            minimum,
+            maximum,
+            resolution,
+            ..AbsInfo::default()
+        },
+    };
+    if unsafe { libc::ioctl(fd, UI_ABS_SETUP as _, &setup as *const _) } < 0 {
+        return Err(format!(
+            "UI_ABS_SETUP {code}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 unsafe fn set(fd: i32, request: c_ulong, value: c_ulong) -> Result<(), String> {
@@ -186,20 +237,36 @@ impl Device {
                 set(fd, UI_SET_RELBIT, c_ulong::from(code))?;
             }
             for code in [ABS_X, ABS_Y] {
-                set(fd, UI_SET_ABSBIT, c_ulong::from(code))?;
-                let abs = UinputAbsSetup {
-                    code,
-                    absinfo: AbsInfo {
-                        maximum: ABS_RANGE,
-                        ..AbsInfo::default()
-                    },
-                };
-                if libc::ioctl(fd, UI_ABS_SETUP as _, &abs as *const _) < 0 {
-                    return Err(format!(
-                        "UI_ABS_SETUP {code}: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
+                abs(fd, code, 0, ABS_RANGE, 0)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A screen tablet for browsers' pens: a pen end and an eraser end, each pen told apart by
+    /// its serial, with pressure, tilt and two barrel buttons.
+    pub fn tablet() -> Result<Self, String> {
+        Self::open("Selkies Virtual Pen", 0x0003, |fd| unsafe {
+            for kind in [EV_KEY, EV_ABS, EV_MSC] {
+                set(fd, UI_SET_EVBIT, c_ulong::from(kind))?;
+            }
+            for code in [
+                BTN_TOOL_PEN,
+                BTN_TOOL_RUBBER,
+                BTN_TOUCH,
+                BARREL[0].1,
+                BARREL[1].1,
+            ] {
+                set(fd, UI_SET_KEYBIT, c_ulong::from(code))?;
+            }
+            set(fd, UI_SET_MSCBIT, c_ulong::from(MSC_SERIAL))?;
+            set(fd, UI_SET_PROPBIT, c_ulong::from(INPUT_PROP_DIRECT))?;
+            for code in [ABS_X, ABS_Y] {
+                abs(fd, code, 0, ABS_RANGE, POSITION_RESOLUTION)?;
+            }
+            abs(fd, ABS_PRESSURE, 0, PRESSURE_RANGE, 0)?;
+            for code in [ABS_TILT_X, ABS_TILT_Y] {
+                abs(fd, code, -TILT_RANGE, TILT_RANGE, TILT_RESOLUTION)?;
             }
             Ok(())
         })
@@ -207,24 +274,27 @@ impl Device {
 
     /// Write one event and the `SYN_REPORT` that closes its report.
     pub fn emit(&self, kind: u16, code: u16, value: i32) -> Result<(), String> {
-        let events = [
-            InputEvent {
+        self.emit_report(&[(kind, code, value)])
+    }
+
+    /// Write one report: its events, then the `SYN_REPORT` that closes it.
+    pub fn emit_report(&self, report: &[(u16, u16, i32)]) -> Result<(), String> {
+        let events: Vec<InputEvent> = report
+            .iter()
+            .chain([&(EV_SYN, SYN_REPORT, 0)])
+            .map(|&(kind, code, value)| InputEvent {
                 sec: 0,
                 usec: 0,
                 kind,
                 code,
                 value,
-            },
-            InputEvent {
-                sec: 0,
-                usec: 0,
-                kind: EV_SYN,
-                code: SYN_REPORT,
-                value: 0,
-            },
-        ];
+            })
+            .collect();
         let bytes = unsafe {
-            std::slice::from_raw_parts(events.as_ptr() as *const u8, std::mem::size_of_val(&events))
+            std::slice::from_raw_parts(
+                events.as_ptr() as *const u8,
+                std::mem::size_of_val(events.as_slice()),
+            )
         };
         let written = unsafe {
             libc::write(
@@ -268,6 +338,125 @@ impl Pair {
                 None
             }
         }
+    }
+}
+
+/// The tablet browsers' pens reach a host session by, and the tool its last report left in
+/// range: the host's own libinput makes a tablet tool of each pen end and serial.
+pub struct Pen {
+    device: Device,
+    tip: PenTip,
+}
+
+impl Pen {
+    /// The tablet, or `None` where the kernel cannot serve it.
+    pub fn open() -> Option<Self> {
+        if !available() {
+            return None;
+        }
+        match Device::tablet() {
+            Ok(device) => Some(Self {
+                device,
+                tip: PenTip::default(),
+            }),
+            Err(err) => {
+                eprintln!("[HostCapture] uinput tablet unavailable: {err}");
+                None
+            }
+        }
+    }
+
+    /// One sample, its position already on the tablet's axes.
+    pub fn sample(&mut self, s: &crate::PenSample, x: i32, y: i32) -> Result<(), String> {
+        for report in self.tip.reports(s, x, y) {
+            self.device.emit_report(&report)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PenTip {
+    /// The pen in range and whether its eraser end is.
+    near: Option<(u64, bool)>,
+    contact: bool,
+    barrel: u8,
+    /// A pen end has left range once. Until a tablet's pen end does, libinput takes it for one
+    /// that never reports leaving and ends a still hover after 50 ms itself.
+    primed: bool,
+}
+
+impl PenTip {
+    /// The reports that carry `s` to the tablet. The tool in range leaves first when the sample
+    /// is out of range, or from another pen or the other end; a tool comes into range hovering,
+    /// so the first pressure libinput reads of it is never taken for the tool's rest, and the
+    /// first that comes is preceded by a pen end entering and leaving ([`PenTip::primed`]).
+    fn reports(&mut self, s: &crate::PenSample, x: i32, y: i32) -> Vec<Vec<(u16, u16, i32)>> {
+        let tool = |eraser: bool| {
+            if eraser {
+                BTN_TOOL_RUBBER
+            } else {
+                BTN_TOOL_PEN
+            }
+        };
+        // MSC_SERIAL is an int, and zero means a tool without one.
+        let serial = |pen: u64| (pen % 0x7fff_ffff) as i32 + 1;
+        let tilt = |degrees: f64| (degrees * 100.0).round().clamp(-9000.0, 9000.0) as i32;
+        let mut reports = Vec::new();
+        if let Some((pen, eraser)) = self
+            .near
+            .filter(|&(pen, eraser)| s.out || pen != s.pen || eraser != s.eraser)
+        {
+            let mut leave = vec![(EV_MSC, MSC_SERIAL, serial(pen))];
+            if self.contact {
+                leave.extend([(EV_ABS, ABS_PRESSURE, 0), (EV_KEY, BTN_TOUCH, 0)]);
+            }
+            for (bit, code) in BARREL {
+                if self.barrel & bit != 0 {
+                    leave.push((EV_KEY, code, 0));
+                }
+            }
+            leave.push((EV_KEY, tool(eraser), 0));
+            reports.push(leave);
+            (self.near, self.contact, self.barrel) = (None, false, 0);
+        }
+        if s.out {
+            return reports;
+        }
+        let axes = [
+            (EV_MSC, MSC_SERIAL, serial(s.pen)),
+            (EV_ABS, ABS_X, x),
+            (EV_ABS, ABS_Y, y),
+            (EV_ABS, ABS_TILT_X, tilt(s.tilt.0)),
+            (EV_ABS, ABS_TILT_Y, tilt(s.tilt.1)),
+        ];
+        if !self.primed {
+            let mut enter = axes.to_vec();
+            enter.extend([(EV_ABS, ABS_PRESSURE, 0), (EV_KEY, BTN_TOOL_PEN, 1)]);
+            reports.extend([enter, vec![(EV_KEY, BTN_TOOL_PEN, 0)]]);
+            self.primed = true;
+        }
+        if self.near.is_none() {
+            let mut enter = axes.to_vec();
+            enter.extend([(EV_ABS, ABS_PRESSURE, 0), (EV_KEY, tool(s.eraser), 1)]);
+            reports.push(enter);
+            self.near = Some((s.pen, s.eraser));
+        }
+        let mut report = axes.to_vec();
+        let pressure = (s.pressure.clamp(0.0, 1.0) * f64::from(PRESSURE_RANGE)).round() as i32;
+        report.push((EV_ABS, ABS_PRESSURE, if s.contact { pressure } else { 0 }));
+        if s.contact != self.contact {
+            report.push((EV_KEY, BTN_TOUCH, i32::from(s.contact)));
+            self.contact = s.contact;
+        }
+        for (bit, code) in BARREL {
+            if (s.barrel ^ self.barrel) & bit != 0 {
+                report.push((EV_KEY, code, i32::from(s.barrel & bit != 0)));
+            }
+        }
+        self.barrel = s.barrel;
+        reports.push(report);
+        reports
     }
 }
 
@@ -322,6 +511,109 @@ mod tests {
         );
     }
 
+    /// A pen's samples become the reports of a tablet tool: into range hovering, the tip and a
+    /// barrel button, the eraser end and another pen as tools of their own, out of range.
+    #[test]
+    fn a_pen_is_reported_as_a_tablet_tool() {
+        let sample = |pen, contact, eraser, barrel, out| crate::PenSample {
+            pressure: 0.5,
+            tilt: (30.0, -20.0),
+            contact,
+            eraser,
+            barrel,
+            out,
+            pen,
+            ..Default::default()
+        };
+        let axes = |pen: i32| {
+            vec![
+                (EV_MSC, MSC_SERIAL, pen + 1),
+                (EV_ABS, ABS_X, 10),
+                (EV_ABS, ABS_Y, 20),
+                (EV_ABS, ABS_TILT_X, 3000),
+                (EV_ABS, ABS_TILT_Y, -2000),
+            ]
+        };
+        let with = |mut report: Vec<(u16, u16, i32)>, more: &[(u16, u16, i32)]| {
+            report.extend_from_slice(more);
+            report
+        };
+        let mut tip = PenTip::default();
+        let enter = with(
+            axes(1),
+            &[(EV_ABS, ABS_PRESSURE, 0), (EV_KEY, BTN_TOOL_PEN, 1)],
+        );
+        assert!(
+            tip.reports(&sample(1, false, false, 0, true), 10, 20)
+                .is_empty(),
+            "a pen never in range has nothing to leave"
+        );
+        assert_eq!(
+            tip.reports(&sample(1, false, false, 0, false), 10, 20),
+            [
+                enter.clone(),
+                vec![(EV_KEY, BTN_TOOL_PEN, 0)],
+                enter,
+                with(axes(1), &[(EV_ABS, ABS_PRESSURE, 0)]),
+            ],
+            "the first pen enters and leaves once, then comes into range hovering"
+        );
+        assert_eq!(
+            tip.reports(&sample(1, true, false, 1, false), 10, 20),
+            [with(
+                axes(1),
+                &[
+                    (EV_ABS, ABS_PRESSURE, 2048),
+                    (EV_KEY, BTN_TOUCH, 1),
+                    (EV_KEY, 0x14b, 1)
+                ]
+            )],
+            "its tip touches with its pressure, the first barrel button down"
+        );
+        assert_eq!(
+            tip.reports(&sample(1, true, true, 0, false), 10, 20),
+            [
+                vec![
+                    (EV_MSC, MSC_SERIAL, 2),
+                    (EV_ABS, ABS_PRESSURE, 0),
+                    (EV_KEY, BTN_TOUCH, 0),
+                    (EV_KEY, 0x14b, 0),
+                    (EV_KEY, BTN_TOOL_PEN, 0),
+                ],
+                with(
+                    axes(1),
+                    &[(EV_ABS, ABS_PRESSURE, 0), (EV_KEY, BTN_TOOL_RUBBER, 1)]
+                ),
+                with(
+                    axes(1),
+                    &[(EV_ABS, ABS_PRESSURE, 2048), (EV_KEY, BTN_TOUCH, 1)]
+                ),
+            ],
+            "turned over, the pen end lifts and leaves before the eraser comes"
+        );
+        let other = tip.reports(&sample(7, false, false, 0, false), 10, 20);
+        assert_eq!(
+            (other.len(), other[0].last(), other[1][0], other[1].last()),
+            (
+                3,
+                Some(&(EV_KEY, BTN_TOOL_RUBBER, 0)),
+                (EV_MSC, MSC_SERIAL, 8),
+                Some(&(EV_KEY, BTN_TOOL_PEN, 1))
+            ),
+            "another pen leaves the first and comes in with its own serial"
+        );
+        assert_eq!(
+            tip.reports(&sample(7, false, false, 0, true), 10, 20),
+            [vec![(EV_MSC, MSC_SERIAL, 8), (EV_KEY, BTN_TOOL_PEN, 0)]],
+            "out of range, it leaves"
+        );
+        assert!(
+            tip.reports(&sample(7, false, false, 0, true), 10, 20)
+                .is_empty(),
+            "and nothing is left to leave"
+        );
+    }
+
     #[test]
     fn ioctls_and_structs_match_the_kernel_abi() {
         assert_eq!(UI_DEV_CREATE, 0x5501);
@@ -330,6 +622,8 @@ mod tests {
         assert_eq!(UI_SET_KEYBIT, 0x4004_5565);
         assert_eq!(UI_SET_RELBIT, 0x4004_5566);
         assert_eq!(UI_SET_ABSBIT, 0x4004_5567);
+        assert_eq!(UI_SET_MSCBIT, 0x4004_5568);
+        assert_eq!(UI_SET_PROPBIT, 0x4004_556e);
         assert_eq!(std::mem::size_of::<UinputSetup>(), 92);
         assert_eq!(std::mem::size_of::<UinputAbsSetup>(), 28);
         assert_eq!(std::mem::size_of::<InputEvent>(), 24);

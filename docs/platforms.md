@@ -50,6 +50,10 @@ Selkies' own desktop shell, over HTTPS behind a login whose password you set
   `--host` the GSettings writes still go through the host's session bus, to
   the host's own settings). `off` writes into the user's XDG homes, for a
   home that is the session's own: the container images set it.
+- **Desktops**: how the UI scaling and cursor size reach a desktop, and which
+  window managers restart for a new monitor layout, come from settings files a
+  host or image can add to for a desktop Selkies has no file for
+  ([Native Install](native.md#run-a-session)).
 - **Buses**: a session bus at `$XDG_RUNTIME_DIR/bus`, where D-Bus clients look
   when no address is named, that Selkies, its window manager, and the desktop all
   join, and a system bus of the session's own (`DBUS_SYSTEM_BUS_ADDRESS`).

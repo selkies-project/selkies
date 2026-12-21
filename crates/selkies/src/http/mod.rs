@@ -42,6 +42,7 @@
 pub mod access;
 pub mod audit;
 pub mod auth;
+pub mod client;
 pub mod computer_use;
 pub mod embedded;
 pub mod listen;
@@ -112,12 +113,15 @@ pub struct HttpConfig {
     pub enable_dual_mode: bool,
     pub ui_layout: String,
     pub ui_layout_allowed: Vec<String>,
-    /// The name the installed app takes in the manifest ([`static_files::manifest`]); empty
-    /// where the operator left `ui_title` to its default, so a web root that names the app in
-    /// its own manifest keeps that name, as the page's tab does (`page-title.ts`).
+    /// `ui_title` where the operator set it, else empty; [`HttpConfig::app_name`] reads it.
     pub ui_title: String,
+    /// `ui_app_name`, empty where it was left unset or blank.
+    pub ui_app_name: String,
     /// An image served in place of the client's icons, empty for the client's own.
     pub ui_icon: String,
+    /// What covers an unfocused page: `logo` or empty for the client's logo, `none` for no image,
+    /// or the path of an image served in the logo's place.
+    pub ui_unfocused_image: String,
     pub enable_metrics_http: bool,
     /// Whether Pelorus is served (`pelorus`): its page under `pelorus/`, and its API, which the
     /// server mounts beside these routes.
@@ -160,7 +164,9 @@ impl HttpConfig {
             } else {
                 String::new()
             },
+            ui_app_name: s.ui_app_name().trim().to_string(),
             ui_icon: s.ui_icon().trim().to_string(),
+            ui_unfocused_image: s.ui_unfocused_image().trim().to_string(),
             enable_metrics_http: s.enable_metrics_http().on,
             pelorus: s.pelorus().on,
             enable_collab: s.enable_collab().on,
@@ -193,6 +199,17 @@ impl HttpConfig {
         }
     }
 
+    /// The name the installed app ([`static_files::manifest`]) and the page's tab
+    /// ([`static_files::fallback`]) take: `ui_app_name`, else `ui_title` where the operator set
+    /// it, else empty, which leaves the names the web root gives them, as the page's own script
+    /// does (`page-title.ts`).
+    pub fn app_name(&self) -> &str {
+        match self.ui_app_name.trim() {
+            "" => self.ui_title.trim(),
+            name => name,
+        }
+    }
+
     /// Whether a master token is set, which turns secure mode on for every route.
     pub fn secure_mode(&self) -> bool {
         !self.master_token.is_empty()
@@ -215,7 +232,9 @@ impl Default for HttpConfig {
             ui_layout: "default".into(),
             ui_layout_allowed: vec!["default".into(), "wish".into(), "edge".into()],
             ui_title: String::new(),
+            ui_app_name: String::new(),
             ui_icon: String::new(),
+            ui_unfocused_image: "logo".into(),
             enable_metrics_http: false,
             pelorus: false,
             enable_collab: true,

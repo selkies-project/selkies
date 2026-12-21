@@ -18,11 +18,12 @@ use super::pipeline::MediaPipeline;
 use log::{debug, info, warn};
 use selkies_rtc::rtp::clock;
 use selkies_rtc::rtp::pacer::CLEANUP_PACE_SHARE;
-use selkies_rtc::rtp::twcc::TWCC_QUEUE_MS;
+use selkies_rtc::rtp::twcc::{TWCC_QUEUE_MS, Window};
 use serde_json::{Value as Json, json};
 
+use crate::audio::red_step;
 use crate::settings::{effective_cpu_encode_threading, settings, settings_mut};
-use crate::webrtc::peer::Peer;
+use crate::webrtc::peer::{Peer, PeerTick};
 use crate::webrtc::service::{State, WebRtcService, bitrate_range};
 use crate::ws::state::{DisplayState, display_settings, json_f64};
 use crate::ws::steer::{
@@ -65,14 +66,178 @@ const FPS_KEEP_SHARE: f64 = 0.1;
 const FPS_RISE: f64 = 1.25;
 const FPS_FLOOR: f64 = 2.0;
 const FPS_MIN_FRAMES: u64 = 4;
-/// Audio shares a peer's transport, and transport-cc counts its packets in what the path
-/// delivered: congestion control steers the video by what is left of it (`audio_rate`). While the
-/// video target is cut and a peer's audio takes more than `AUDIO_SHARE` of the path's delivery,
-/// its RED redundancy drops a payload a tick, coming back one a tick once the deeper stream would
-/// take under half that share, or the target is back at its ceiling (`red_step`): RED's depth
-/// multiplies audio's rate, 128 kbit/s at a depth of two near 400, over a quarter of a
-/// 1.5 Mbit/s path, of which transport-cc reports only part as delivered.
-const AUDIO_SHARE: f64 = 0.25;
+
+/// What one peer's control tick tells its display's [`DisplayTick`], read off the tick's
+/// transport-wide feedback `window` with the peer's audio taken out of it.
+pub(crate) struct PeerReading<'a, H> {
+    peer_id: &'a str,
+    handle: &'a H,
+    tick: &'a PeerTick,
+    window: &'a Window,
+    audio_bps: f64,
+    /// What the path delivered to the video, in bit/s; 0 with no goodput read.
+    video_goodput: f64,
+    /// The queue standing or still building, in ms, where the window read one.
+    standing: Option<f64>,
+    /// How deep the queue is by the window's end, in ms.
+    depth_ms: f64,
+    /// Whether the peer's queue ran this tick early (`queues_crossed`).
+    ran_early: bool,
+}
+
+impl<'a, H> PeerReading<'a, H> {
+    /// The reading of a peer whose audio sent `audio_bps`, `early` the queue in s and what the
+    /// path delivered while it stood where its queue ran the tick early: such a tick reads the
+    /// window since the last, mostly from before the queue, so the path's rate is what it
+    /// delivered while the queue stood.
+    pub(crate) fn of(
+        peer_id: &'a str,
+        handle: &'a H,
+        tick: &'a PeerTick,
+        window: &'a Window,
+        audio_bps: f64,
+        early: Option<(f64, f64)>,
+    ) -> Self {
+        let video_goodput = if window.goodput_bps > 0 {
+            (window.goodput_bps as f64 - audio_bps * (1.0 - window.loss_fraction)).max(1.0)
+        } else {
+            0.0
+        };
+        let standing = window
+            .queue_ms
+            .map(|q| q.max(window.queue_rising_ms.unwrap_or(0.0)));
+        let mut depth_ms = window.queue_depth_ms.unwrap_or(0.0);
+        let (video_goodput, standing) = match early {
+            Some((queue_s, delivered)) => {
+                depth_ms = depth_ms.max(queue_s * 1000.0);
+                (
+                    (delivered - audio_bps).max(1.0),
+                    Some(standing.unwrap_or(0.0).max(queue_s * 1000.0)),
+                )
+            }
+            None => (video_goodput, standing),
+        };
+        PeerReading {
+            peer_id,
+            handle,
+            tick,
+            window,
+            audio_bps,
+            video_goodput,
+            standing,
+            depth_ms,
+            ran_early: early.is_some(),
+        }
+    }
+}
+
+/// A peer's audio rate, what its path delivered, and its RED depth and configured depth.
+pub(crate) struct AudioShare<H> {
+    peer_id: String,
+    peer: H,
+    audio_bps: f64,
+    goodput_bps: f64,
+    depth: Option<(usize, usize)>,
+}
+
+/// One display's peers over a congestion tick, read for its steer: the least video goodput,
+/// the worst loss, the deepest queue, the most sent, and the peers to act on (`H`, their
+/// handles).
+pub(crate) struct DisplayTick<H> {
+    goodputs: Vec<f64>,
+    worst_loss: f64,
+    queue_ms: Option<f64>,
+    depth_ms: f64,
+    sent_bps: f64,
+    padding_bps: f64,
+    pacer_dropped: bool,
+    /// Whether a peer's queue ran this tick early (`queues_crossed`).
+    early: bool,
+    /// Whether a peer's path delay stands raised by another flow's queue
+    /// (`Window::path_raised`).
+    raised: bool,
+    rooms: Vec<f64>,
+    paces: Vec<f64>,
+    peers: Vec<H>,
+    audio: Vec<AudioShare<H>>,
+}
+
+impl<H> Default for DisplayTick<H> {
+    fn default() -> Self {
+        DisplayTick {
+            goodputs: Vec::new(),
+            worst_loss: 0.0,
+            queue_ms: None,
+            depth_ms: 0.0,
+            sent_bps: 0.0,
+            padding_bps: 0.0,
+            pacer_dropped: false,
+            early: false,
+            raised: false,
+            rooms: Vec::new(),
+            paces: Vec::new(),
+            peers: Vec::new(),
+            audio: Vec::new(),
+        }
+    }
+}
+
+impl<H: Clone> DisplayTick<H> {
+    /// Fold one peer's reading in.
+    pub(crate) fn note(&mut self, r: &PeerReading<'_, H>) {
+        if r.video_goodput > 0.0 {
+            self.goodputs.push(r.video_goodput);
+        }
+        if r.audio_bps > 0.0 && r.window.goodput_bps > 0 {
+            self.audio.push(AudioShare {
+                peer_id: r.peer_id.to_string(),
+                peer: r.handle.clone(),
+                audio_bps: r.audio_bps,
+                goodput_bps: r.window.goodput_bps as f64,
+                depth: r.tick.red_depth,
+            });
+        }
+        if let Some(room) = r.tick.room_bps {
+            self.rooms.push(room);
+        }
+        if let Some(pace) = r.tick.pace_bps {
+            self.paces.push(pace as f64);
+        }
+        self.peers.push(r.handle.clone());
+        self.sent_bps = self
+            .sent_bps
+            .max((r.window.sent_bps as f64 - r.audio_bps).max(0.0));
+        self.padding_bps = self.padding_bps.max(r.window.padding_bps as f64);
+        self.pacer_dropped |= r.tick.video_dropped > 0;
+        self.early |= r.ran_early;
+        self.raised |= r.window.path_raised;
+        self.worst_loss = self.worst_loss.max(r.window.loss_fraction);
+        if let Some(standing) = r.standing {
+            self.queue_ms = Some(self.queue_ms.unwrap_or(0.0).max(standing));
+            self.depth_ms = self.depth_ms.max(r.depth_ms);
+        }
+    }
+
+    /// The queue the steer reads, in s, with the stream at `current_kbps` and the path
+    /// delivering `goodput_bps`: the deepest where one stood past `TWCC_QUEUE_MS`, else 0, and
+    /// `None` where no peer read one. An early tick reads a queue a queue-depth old: meanwhile
+    /// the stream went on at the target, and the queue grew by what that sent past the
+    /// delivery for as long (`early_queue_s`).
+    pub(crate) fn queue_s(&self, current_kbps: f64, goodput_bps: f64) -> Option<f64> {
+        let queue_s = self.queue_ms.map(|q| {
+            if q > TWCC_QUEUE_MS {
+                q.max(self.depth_ms) / 1000.0
+            } else {
+                0.0
+            }
+        });
+        if self.early {
+            queue_s.map(|q| early_queue_s(q, current_kbps, goodput_bps))
+        } else {
+            queue_s
+        }
+    }
+}
 
 /// The payload bit/s a peer's audio sent since the last tick, from the octets it had sent then
 /// and when (`before`) and the octets it has sent `now`; 0 on its first tick.
@@ -83,30 +248,16 @@ pub(crate) fn audio_rate(before: Option<(u64, f64)>, octets: u64, now: f64) -> f
     }
 }
 
-/// A peer's RED depth for one tick: `Some` with the depth it changes to (`None` the configured
-/// one, `configured`), where it changes. While the video target is `cut` and the audio takes more
-/// than `AUDIO_SHARE` of `goodput_bps`, a payload drops; one comes back once the deeper stream
-/// would take under half that share or the target is no longer cut.
-pub(crate) fn red_step(
-    depth: usize,
-    configured: usize,
-    audio_bps: f64,
-    goodput_bps: f64,
-    cut: bool,
-) -> Option<Option<usize>> {
-    if configured == 0 {
-        return None;
+/// What a display's bridge counted since `before`, its counts now `counts`: all of them where it
+/// is another bridge, which a page that reloads brings, counting from nothing again.
+fn counted_since(before: (u64, u64), counts: (u64, u64)) -> (u64, u64) {
+    match (
+        counts.0.checked_sub(before.0),
+        counts.1.checked_sub(before.1),
+    ) {
+        (Some(over), Some(passed)) => (over, passed),
+        _ => counts,
     }
-    let shed = if cut && audio_bps > AUDIO_SHARE * goodput_bps {
-        depth.saturating_sub(1)
-    } else if !cut
-        || audio_bps * (depth + 2) as f64 / (depth + 1) as f64 <= AUDIO_SHARE / 2.0 * goodput_bps
-    {
-        configured.min(depth + 1)
-    } else {
-        return None;
-    };
-    (shed != depth).then_some((shed != configured).then_some(shed))
 }
 
 /// One congestion tick's answer for a display's capture rate: whether its bridge dropped most of
@@ -147,7 +298,7 @@ pub(crate) fn shed_step(
 }
 
 /// The keys a page's `SETTINGS` may change.
-const SETTINGS_ALLOWED: [&str; 19] = [
+const SETTINGS_ALLOWED: [&str; 20] = [
     "rate_control_mode",
     "video_crf",
     "video_bitrate",
@@ -165,11 +316,12 @@ const SETTINGS_ALLOWED: [&str; 19] = [
     "video_10bit",
     "video_streaming_mode",
     "use_paint_over_quality",
+    "video_lossless_still",
     "video_paintover_crf",
     "video_paintover_burst_frames",
 ];
 /// The keys a pipeline applies live or by a restart.
-const VIDEO_SETTINGS: [&str; 13] = [
+const VIDEO_SETTINGS: [&str; 14] = [
     "rate_control_mode",
     "video_crf",
     "video_bitrate",
@@ -181,6 +333,7 @@ const VIDEO_SETTINGS: [&str; 13] = [
     "video_10bit",
     "video_streaming_mode",
     "use_paint_over_quality",
+    "video_lossless_still",
     "video_paintover_crf",
     "video_paintover_burst_frames",
 ];
@@ -211,6 +364,7 @@ fn store_on_entry(entry: &mut DisplayState, key: &str, value: &Json) {
         }
         "cpu_encode_threading" => entry.cpu_encode_threading = as_bool,
         "use_paint_over_quality" => entry.use_paint_over_quality = as_bool,
+        "video_lossless_still" => entry.video_lossless_still = as_bool,
         "video_paintover_crf" => entry.video_paintover_crf = as_f64 as i64,
         "video_paintover_burst_frames" => entry.video_paintover_burst_frames = as_f64 as i64,
         "rate_control_mode" => {
@@ -282,6 +436,10 @@ impl WebRtcService {
                     }
                     "video_10bit" => {
                         seeds.video_10bit = value.as_bool().unwrap_or(seeds.video_10bit);
+                    }
+                    "video_lossless_still" => {
+                        seeds.video_lossless_still =
+                            value.as_bool().unwrap_or(seeds.video_lossless_still);
                     }
                     _ => {}
                 }
@@ -712,10 +870,13 @@ impl WebRtcService {
     /// display's target and a CRF display's peak are steered and padded alike, the CRF one under
     /// its own ceiling (`peak_ceiling`). Each peer's own loss and queue set its sender's FlexFEC
     /// repairs (`Peer::tick`). The tick runs once a second, and at once, at most once between two,
-    /// when a peer's feedback shows a queue of `EARLY_QUEUE_S` on a path its steer is not already
+    /// when a peer's feedback shows a queue of `EARLY_QUEUE_S` (`TWCC_QUEUE_MS` while its steer
+    /// lifts past a wall it learned, `CongestionSteer::lifting`) on a path its steer is not already
     /// draining: a link that narrowed fills its queue within a fraction of a second. That tick reads
     /// the path's rate from what it delivered while the queue stood, and the queue as it stands
-    /// past the feedback's lag (`early_queue_s`).
+    /// past the feedback's lag (`early_queue_s`). While a peer's path delay stands raised by
+    /// another flow's queue, and after it until the stream carries again what it did before, the
+    /// steer holds no wall (`CongestionSteer::share_path`).
     ///
     /// The ceiling is the user-selected bitrate in CBR and, in CRF, the rate the display's
     /// largest frame asks for (`ws::steer::peak_ceiling_kbps`) within the configured range's high end
@@ -779,15 +940,25 @@ impl WebRtcService {
             let Some(delivered) = delivered.filter(|d| *d > 0.0) else {
                 continue;
             };
-            if queue_s < EARLY_QUEUE_S {
-                continue;
-            }
-            let holding = self
+            let (holding, lifting) = self
                 .st
                 .lock()
                 .congestion
                 .get(&display)
-                .is_some_and(|steer| steer.holding(now));
+                .map_or((false, false), |steer| {
+                    (steer.holding(now), steer.lifting())
+                });
+            let early_s = if lifting {
+                TWCC_QUEUE_MS / 1000.0
+            } else {
+                EARLY_QUEUE_S
+            };
+            if queue_s < early_s {
+                continue;
+            }
+            if queue_s < EARLY_QUEUE_S {
+                debug!(target: "webrtc", "Congestion control: an early tick for a lift's queue of {:.0} ms", queue_s * 1000.0);
+            }
             if !holding {
                 crossed.insert(peer_id, (queue_s, delivered));
             }
@@ -804,30 +975,6 @@ impl WebRtcService {
         hi: f64,
         early: Option<&HashMap<String, (f64, f64)>>,
     ) {
-        #[derive(Default)]
-        struct Bucket {
-            goodputs: Vec<f64>,
-            worst_loss: f64,
-            queue_ms: Option<f64>,
-            depth_ms: f64,
-            sent_bps: f64,
-            padding_bps: f64,
-            pacer_dropped: bool,
-            /// Whether a peer's queue ran this tick early (`queues_crossed`).
-            early: bool,
-            rooms: Vec<f64>,
-            paces: Vec<f64>,
-            peers: Vec<Peer>,
-            audio: Vec<AudioShare>,
-        }
-        /// A peer's audio rate, what its path delivered, and its RED depth and configured depth.
-        struct AudioShare {
-            peer_id: String,
-            peer: Peer,
-            audio_bps: f64,
-            goodput_bps: f64,
-            depth: Option<(usize, usize)>,
-        }
         let cc_on = self.policy.lock().congestion_control;
         let ticks = self.engine.peer_ticks().await;
         if let Some(metrics) = &self.deps.rtc_metrics {
@@ -838,8 +985,8 @@ impl WebRtcService {
             }
             metrics.bridge_drops(&self.engine.bridge_drops());
         }
-        let mut per_display: HashMap<String, Bucket> = HashMap::new();
-        let mut by_owner: HashMap<String, Bucket> = HashMap::new();
+        let mut per_display: HashMap<String, DisplayTick<Peer>> = HashMap::new();
+        let mut by_owner: HashMap<String, DisplayTick<Peer>> = HashMap::new();
         // The peers a display's padding goes to: its owner where it has one.
         let mut padded: HashMap<String, Vec<(String, Peer)>> = HashMap::new();
         let mut padded_owner: HashMap<String, Vec<(String, Peer)>> = HashMap::new();
@@ -891,7 +1038,7 @@ impl WebRtcService {
                     }
                 }
             };
-            let Some(window) = tick.window.clone() else {
+            let Some(window) = tick.window.as_ref() else {
                 continue;
             };
             let video_on = self
@@ -903,64 +1050,20 @@ impl WebRtcService {
             if video_on {
                 *streaming.entry(display.clone()).or_default() += 1;
             }
-            let video_goodput = if window.goodput_bps > 0 {
-                (window.goodput_bps as f64 - audio_bps * (1.0 - window.loss_fraction)).max(1.0)
-            } else {
-                0.0
-            };
-            let standing = window
-                .queue_ms
-                .map(|q| q.max(window.queue_rising_ms.unwrap_or(0.0)));
-            let mut depth_ms = window.queue_depth_ms.unwrap_or(0.0);
-            let mut ran_early = false;
-            // A tick the queue ran early reads the window since the last, mostly from before the
-            // queue: the path's rate is what it delivered while the queue stood.
-            let (video_goodput, standing) = match early.and_then(|e| e.get(&peer_id)) {
-                Some(&(queue_s, delivered)) => {
-                    ran_early = true;
-                    depth_ms = depth_ms.max(queue_s * 1000.0);
-                    (
-                        (delivered - audio_bps).max(1.0),
-                        Some(standing.unwrap_or(0.0).max(queue_s * 1000.0)),
-                    )
-                }
-                None => (video_goodput, standing),
-            };
-            let note = |bucket: &mut Bucket| {
-                if video_goodput > 0.0 {
-                    bucket.goodputs.push(video_goodput);
-                }
-                if audio_bps > 0.0 && window.goodput_bps > 0 {
-                    bucket.audio.push(AudioShare {
-                        peer_id: peer_id.clone(),
-                        peer: handle.clone(),
-                        audio_bps,
-                        goodput_bps: window.goodput_bps as f64,
-                        depth: tick.red_depth,
-                    });
-                }
-                if let Some(room) = tick.room_bps {
-                    bucket.rooms.push(room);
-                }
-                if let Some(pace) = tick.pace_bps {
-                    bucket.paces.push(pace as f64);
-                }
-                bucket.peers.push(handle.clone());
-                bucket.sent_bps = bucket
-                    .sent_bps
-                    .max((window.sent_bps as f64 - audio_bps).max(0.0));
-                bucket.padding_bps = bucket.padding_bps.max(window.padding_bps as f64);
-                bucket.pacer_dropped |= tick.video_dropped > 0;
-                bucket.early |= ran_early;
-                bucket.worst_loss = bucket.worst_loss.max(window.loss_fraction);
-                if let Some(standing) = standing {
-                    bucket.queue_ms = Some(bucket.queue_ms.unwrap_or(0.0).max(standing));
-                    bucket.depth_ms = bucket.depth_ms.max(depth_ms);
-                }
-            };
-            note(per_display.entry(display.clone()).or_default());
+            let reading = PeerReading::of(
+                &peer_id,
+                &handle,
+                &tick,
+                window,
+                audio_bps,
+                early.and_then(|e| e.get(&peer_id)).copied(),
+            );
+            per_display
+                .entry(display.clone())
+                .or_default()
+                .note(&reading);
             if owns {
-                note(by_owner.entry(display.clone()).or_default());
+                by_owner.entry(display).or_default().note(&reading);
             }
         }
         per_display.extend(by_owner);
@@ -1005,20 +1108,7 @@ impl WebRtcService {
             } else {
                 ceiling
             };
-            let queue_s = bucket.queue_ms.map(|q| {
-                if q > TWCC_QUEUE_MS {
-                    q.max(bucket.depth_ms) / 1000.0
-                } else {
-                    0.0
-                }
-            });
-            // An early tick reads a queue a queue-depth old: meanwhile the stream went on at the
-            // target, and the queue grew by what that sent past the delivery for as long.
-            let queue_s = if bucket.early {
-                queue_s.map(|q| early_queue_s(q, current, goodput))
-            } else {
-                queue_s
-            };
+            let queue_s = bucket.queue_s(current, goodput);
             let now = clock::monotonic();
             // The least any of the display's peers paces at: under the target, that peer's wire
             // carries the pace at most.
@@ -1032,6 +1122,7 @@ impl WebRtcService {
             let (target, restored, queued, hold) = {
                 let mut st = self.st.lock();
                 let steer = st.congestion.entry(did.clone()).or_default();
+                steer.share_path(bucket.raised, goodput / 1000.0, now);
                 let target = steer
                     .target(SteerTick {
                         current,
@@ -1047,11 +1138,12 @@ impl WebRtcService {
                         probed,
                         pacer_dropped: bucket.pacer_dropped,
                         pace_bps: least_pace,
+                        standing_s: bucket.queue_ms.map(|q| q.max(0.0) / 1000.0),
                     })
                     .round();
-                // A peak the padding alone fills climbs `PROBE_STEP` a second, as a cut
-                // target's probe does: the start's doubling is for a stream that has content to
-                // show for it, and padding that outruns the path queues the audio beside it.
+                // A peak the padding alone fills climbs `PROBE_STEP` a second at most: the
+                // start's doubling is for a stream that has content to show for it, and padding
+                // that outruns the path queues the audio beside it.
                 let target = if capped && probed {
                     target.min(
                         (current * CongestionSteer::PROBE_STEP.powf(CONGESTION_TICK.as_secs_f64()))
@@ -1310,7 +1402,8 @@ impl WebRtcService {
     }
 
     /// The padding a display's `PathProbe` asks for after a tick that set `target` under `ceiling`
-    /// (kbps), the stream itself having sent `content_bps` over a queue of `queue_s`.
+    /// (kbps), the stream itself having sent `content_bps` over a queue of `queue_s`; none while
+    /// its steer holds the padding back (`probe_held`).
     fn probe_rate(
         &self,
         display: &str,
@@ -1321,14 +1414,20 @@ impl WebRtcService {
         now: f64,
     ) -> f64 {
         let mut st = self.st.lock();
-        let held = st
-            .congestion
-            .get(display)
-            .is_some_and(|s| now < s.hold_until);
-        st.path_probes
-            .entry(display.to_string())
-            .or_default()
-            .rate_bps(target, ceiling, content_bps, Some(queue_s), held, now)
+        let (held, holding) = st.congestion.get(display).map_or((false, false), |s| {
+            (probe_held(s, target, now), now < s.hold_until)
+        });
+        let probe = st.path_probes.entry(display.to_string()).or_default();
+        if held
+            && !holding
+            && !probe.quiet(now)
+            && queue_s <= 0.0
+            && target < ceiling
+            && content_bps.is_some_and(|c| c < target * 1_000.0 * CongestionSteer::APP_LIMITED)
+        {
+            debug!(target: "webrtc", "Congestion control[{display}]: no padding at {target:.0} kbps, the capacity's");
+        }
+        probe.rate_bps(target, ceiling, content_bps, Some(queue_s), held, now)
     }
 
     /// Lower or restore a display's capture rate from what its bridge dropped for the budget this
@@ -1352,7 +1451,7 @@ impl WebRtcService {
                 .budget_counts
                 .insert(display.to_string(), counts)
                 .unwrap_or(counts);
-            let (over, passed) = (counts.0 - before.0, counts.1 - before.1);
+            let (over, passed) = counted_since(before, counts);
             let shed = st.shed_fps.get(display).copied();
             let (crowded, change) =
                 shed_step(configured, shed, over, passed, queued, target, ceiling);
@@ -1426,9 +1525,23 @@ impl WebRtcService {
     }
 }
 
+/// Whether `steer`, having set `target` (kbps), holds a still screen's padding back: while it
+/// holds its target, and while it holds the padding at a fresh capacity
+/// (`CongestionSteer::holds_padding`).
+fn probe_held(steer: &CongestionSteer, target: f64, now: f64) -> bool {
+    now < steer.hold_until || steer.holds_padding(target, now)
+}
+
 #[cfg(test)]
 mod shed_tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_started_anew_is_counted_from_nothing() {
+        assert_eq!(counted_since((3, 100), (5, 160)), (2, 60));
+        assert_eq!(counted_since((3, 100), (0, 40)), (0, 40));
+        assert_eq!(counted_since((0, 100), (2, 40)), (2, 40));
+    }
 
     #[test]
     fn an_early_queue_reads_what_the_lag_hid() {
@@ -1438,6 +1551,22 @@ mod shed_tests {
         assert!((early_queue_s(0.2, 1000.0, 1_000_000.0) - 0.2).abs() < 1e-9);
         assert!((early_queue_s(0.2, 1500.0, 1_000_000.0) - 0.3).abs() < 1e-9);
         assert_eq!(early_queue_s(0.2, 8000.0, 0.0), EARLY_QUEUE_MAX_S);
+    }
+
+    #[test]
+    fn a_still_screen_is_padded_toward_the_capacity_and_not_at_it() {
+        let mut steer = CongestionSteer::default();
+        steer.capacity_kbps = Some(4500.0);
+        assert!(!probe_held(&steer, 3500.0, 10.0), "under the capacity");
+        assert!(probe_held(&steer, 4100.0, 10.0), "within NEAR of it");
+        assert!(probe_held(&steer, 4500.0, 10.0), "at it");
+        assert!(
+            !probe_held(&CongestionSteer::default(), 4500.0, 10.0),
+            "no capacity read: the start's climb is padded"
+        );
+        let mut held = CongestionSteer::default();
+        held.hold_until = 11.0;
+        assert!(probe_held(&held, 3500.0, 10.0), "a hold");
     }
 
     const CEILING: f64 = 8000.0;
@@ -1554,74 +1683,6 @@ mod shed_tests {
         assert!(
             399_000.0 < rate && rate <= 400_100.0,
             "the next reads the octets sent over the time between them: {rate}"
-        );
-    }
-
-    #[test]
-    fn red_depth_follows_audio_share_of_a_cut_path() {
-        let (mut depth, configured) = (2usize, 2usize);
-        let mut shed = |audio: f64, goodput: f64, cut: bool| {
-            if let Some(to) = red_step(depth, configured, audio, goodput, cut) {
-                depth = to.unwrap_or(configured);
-            }
-            depth
-        };
-        assert_eq!(
-            shed(400_000.0, 500_000.0, true),
-            1,
-            "a cut target with audio over AUDIO_SHARE of the delivery drops a payload"
-        );
-        shed(270_000.0, 500_000.0, true);
-        assert_eq!(
-            shed(140_000.0, 500_000.0, true),
-            0,
-            "a tick at a time, to depth 0 at the least"
-        );
-        assert_eq!(shed(140_000.0, 500_000.0, true), 0, "it stays there");
-        assert_eq!(
-            shed(140_000.0, 1_000_000.0, true),
-            0,
-            "one where the deeper stream would take more than half AUDIO_SHARE holds"
-        );
-        assert_eq!(
-            shed(140_000.0, 2_400_000.0, true),
-            1,
-            "one where it would take less brings a payload back"
-        );
-        assert_eq!(
-            shed(270_000.0, 1_200_000.0, false),
-            2,
-            "a target no longer cut brings the configured depth back"
-        );
-        assert_eq!(
-            shed(400_000.0, 500_000.0, false),
-            2,
-            "and nothing drops it while it is not cut"
-        );
-        assert_eq!(
-            red_step(2, 2, 270_000.0, 1_200_000.0, false),
-            None,
-            "at the configured depth, uncut, nothing changes"
-        );
-        assert_eq!(
-            red_step(0, 0, 400_000.0, 500_000.0, true),
-            None,
-            "depth 0 configured: kept"
-        );
-        assert_eq!(
-            red_step(2, 2, 400_000.0, 500_000.0, true),
-            Some(Some(1)),
-            "a depth under the configured one is set as itself"
-        );
-        assert_eq!(
-            red_step(2, 2, 390_000.0, 1_283_000.0, true),
-            Some(Some(1)),
-            "depth two's 390 kbit/s of a narrow path's 1.28 Mbit/s drops a payload"
-        );
-        assert_eq!(
-            red_step(1, 2, 0.0, 1_000_000.0, false),
-            Some(None),
-            "and the configured one as None"
         );
     }
 

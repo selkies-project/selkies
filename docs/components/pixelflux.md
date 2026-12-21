@@ -23,6 +23,10 @@ The X11 backend captures the display `DISPLAY` names and injects input through X
 
 `pixelflux` also serves the [virtual webcam](v4l2-interposer.md) the browser's camera is published as, the out-of-band recording tap (`--recording-socket`), the uinput devices of the [kernel gamepads](input-interposer.md#kernel-gamepads), and the [Computer Use](../usage.md#computer-use) actions an agent drives a session through, which the server answers on its own HTTP routes (`--computer-use-token`).
 
+## Frames an Application Pushes
+
+An application that streams its own picture rather than a desktop hands frames to `pixelflux::AppPipeline`: host-memory rows at the size it draws at, or a dmabuf it rendered on the GPU, each with the size to encode it at. A hardware session draws a host frame at that size on the GPU (`app_surface`), whole multiples with nearest sampling and the rest with linear sampling, and encodes the result as a zero-copy frame; it scales a dmabuf on VA-API in the conversion it runs anyway, and draws it at that size first for NVENC. A software session scales on the CPU the same way. [Embedding](../embedding.md) describes the Selkies side.
+
 ## Licensing
 
 The software encoders of `pixelflux` are chosen when it is built, never by a Selkies setting: the default build uses GPL-2.0+ `libx264` and x265 (with an install-time notice), and a build whose `pixelflux` dependency in the workspace's `Cargo.toml` names the `openh264` feature in place of `gpl` excludes every GPL-licensed component and uses the BSD-licensed OpenH264 and kvazaar instead, behind the same `h264enc` / `h265enc` encoders; VP8, VP9 (libvpx), and AV1 (SVT-AV1) are BSD-licensed in every build. Selkies reads `pixelflux::encoders::software_encoder` to name the encoders in its logs; OpenH264 and kvazaar encode 4:2:0 only, so `--video-fullcolor` has no effect on their software paths, where a WebRTC offer keeps the 4:2:0 H.264 profile. [Licensing](../licensing.md) lists every third-party component of an installation with its license and where the GPL pieces come from.

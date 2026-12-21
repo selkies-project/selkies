@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use pixelflux::encoders::Codec;
-use pixelflux::sink::{CursorSink, Frame as PxFrame, FrameTiming, Reference};
+use pixelflux::sink::{CursorSink, Frame as PxFrame, FrameTiming, Reference, StillUpdate};
 use pixelflux::{CaptureSettings, StreamInfo, StreamStats};
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::broadcast;
@@ -118,6 +118,17 @@ impl FakeCapture {
         if let Some(tx) = self.tx.lock().as_ref() {
             let _ = tx.send(Arc::new(FrameBatch {
                 frames: vec![frame],
+                still: Vec::new(),
+            }));
+        }
+    }
+
+    /// Still screen updates through the capture's channel, as a batch of their own.
+    pub fn deliver_still(&self, still: Vec<StillUpdate>) {
+        if let Some(tx) = self.tx.lock().as_ref() {
+            let _ = tx.send(Arc::new(FrameBatch {
+                frames: Vec::new(),
+                still,
             }));
         }
     }
@@ -205,6 +216,11 @@ impl CaptureHandle for FakeCapture {
 
     fn update_framerate(&self, fps: f64) -> Result<(), String> {
         self.note(format!("framerate {fps}"));
+        Ok(())
+    }
+
+    fn update_display_rate(&self, fps: f64) -> Result<(), String> {
+        self.note(format!("display rate {fps}"));
         Ok(())
     }
 
@@ -437,6 +453,9 @@ impl Audio for FakeAudio {
     fn set_bitrate(&self, bps: i32) {
         self.bitrates.lock().push(bps);
     }
+    fn red_distance(&self) -> usize {
+        0
+    }
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket> {
         self.tx.subscribe()
     }
@@ -484,7 +503,10 @@ impl Stats for FakeStats {
     }
 }
 
-pub struct FakeSupervisor;
+#[derive(Default)]
+pub struct FakeSupervisor {
+    pub pending: Mutex<Vec<(String, serde_json::Value)>>,
+}
 
 impl Supervisor for FakeSupervisor {
     fn current_mode(&self) -> Option<String> {
@@ -492,7 +514,7 @@ impl Supervisor for FakeSupervisor {
     }
     fn set_clients_present(&self, _present: bool) {}
     fn pending_announcements(&self) -> Vec<(String, serde_json::Value)> {
-        Vec::new()
+        self.pending.lock().clone()
     }
 }
 
@@ -556,6 +578,9 @@ impl Input for FakeInput {
         false
     }
     fn pen_available(&self) -> bool {
+        false
+    }
+    fn gamepad_motion_available(&self) -> bool {
         false
     }
     async fn current_cursor(&self) -> Option<Json> {
@@ -641,6 +666,7 @@ pub struct Rig {
     pub audio: Arc<FakeAudio>,
     pub tokens: Arc<FakeTokens>,
     pub input: Arc<FakeInput>,
+    pub supervisor: Arc<FakeSupervisor>,
     next: std::sync::atomic::AtomicU64,
 }
 
@@ -711,6 +737,7 @@ impl Rig {
         let tokens = Arc::new(FakeTokens::default());
         let input = Arc::new(FakeInput::default());
         let metrics = Arc::new(FakeMetrics::default());
+        let supervisor = Arc::new(FakeSupervisor::default());
         let deps = WsDeps {
             tokens: tokens.clone(),
             clipboard: Arc::new(FakeClipboard),
@@ -719,7 +746,7 @@ impl Rig {
             audio: audio.clone(),
             webcam: Arc::new(FakeWebcam),
             stats: Arc::new(FakeStats),
-            supervisor: Arc::new(FakeSupervisor),
+            supervisor: supervisor.clone(),
             metrics: Some(metrics.clone()),
         };
         let service = WsService::with_timings(deps, timings);
@@ -732,6 +759,7 @@ impl Rig {
             audio,
             tokens,
             input,
+            supervisor,
             next: std::sync::atomic::AtomicU64::new(1),
         }
     }

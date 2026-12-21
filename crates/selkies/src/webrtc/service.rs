@@ -35,7 +35,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
-use pixelflux::sink::{CursorImage, CursorSink};
+use pixelflux::sink::{CursorImage, CursorSink, StillUpdate};
 use selkies_rtc::ice::{IceServer, IceTopology};
 use selkies_rtc::rtp::EncodedFrame;
 use selkies_rtc::rtp::clock;
@@ -51,6 +51,7 @@ use crate::display::capture::format_cursor;
 use crate::display::geometry::cursor_size_for_dpi;
 use crate::display::{Layouts, wayland_output_id};
 use crate::settings::{STREAM_SETTINGS, settings};
+use crate::stats::described_size;
 use crate::webrtc::channel::ChannelTx;
 use crate::webrtc::engine::{EngineHost, PeerRequest, PeerSnapshot, RtcEngine};
 use crate::webrtc::host::WebRtcDeps;
@@ -197,6 +198,67 @@ pub struct WebRtcService {
 }
 
 impl WebRtcService {
+    /// Say to a peer on its channel the state of its display and session: the settings, the
+    /// display layout, a controller's stream and the display settings of a page beside the owner,
+    /// the cursor, the text caret, and to a controller of the primary the announcements still
+    /// pending (a print job not yet taken, a file dialog not yet answered). A peer `joining` is
+    /// also asked for its visibility. A peer whose path healed is told the same, so what changed
+    /// while every message to it was skipped reaches it: a second telling of the state leaves it
+    /// as it was, a print job already taken is no longer pending, and a page asks each file dialog
+    /// once by its id.
+    fn greet(&self, peer: &str, channel: &ChannelTx, joining: bool) {
+        let details = self
+            .engine
+            .peers
+            .lock()
+            .get(peer)
+            .map(|p| (p.display_id.clone(), p.client_type));
+        let Some((display, client_type)) = details else {
+            return;
+        };
+        let is_beside = self.peers_beside_owner(&display).iter().any(|p| p == peer);
+        channel.send_typed("server_settings", &self.server_settings_payload(&display));
+        channel.send_typed("display_config_update", &self.display_config_payload());
+        if client_type == ClientType::Controller {
+            if display == "primary" {
+                for (kind, payload) in self.deps.supervisor.pending_announcements() {
+                    self.engine
+                        .send_announcement(&kind, &payload, Some(channel));
+                }
+            }
+            if let Some(info) = self
+                .pipeline(&display)
+                .and_then(|p| p.stream_watch())
+                .and_then(|w| w.info())
+            {
+                self.engine
+                    .send_stream_info(&display, &Json::Object(info), Some(channel));
+            }
+            if is_beside {
+                self.tell_display_settings(&display, &[peer.to_string()]);
+            }
+            // Its tab hidden may hand the display to a page beside it; an older page ignores it.
+            if joining {
+                channel.send_typed("page_visibility", &json!({}));
+            }
+        }
+        // The cursor the input stack holds, read off this task, else the last one sent, and the
+        // text caret where a field reports one.
+        let (service, channel) = (self.arc(), channel.clone());
+        tokio::spawn(async move {
+            let input = service.input();
+            if let Some(input) = &input
+                && let Some(cursor) = input.current_cursor().await
+            {
+                *service.engine.last_cursor.lock() = Some(cursor);
+            }
+            service.send_current_cursor(Some(&channel));
+            if let Some(caret) = input.and_then(|input| input.current_caret()) {
+                channel.send_system(&caret);
+            }
+        });
+    }
+
     /// The service over its dependencies, not yet started. `topology` is the ICE topology, decided
     /// once; the configured STUN and TURN servers come in through `set_rtc_config`.
     pub fn new(deps: WebRtcDeps, topology: IceTopology) -> Result<Arc<WebRtcService>, String> {
@@ -361,6 +423,7 @@ impl WebRtcService {
             video_streaming_mode: d.map_or(seeds.video_streaming_mode, |d| d.video_streaming_mode),
             use_paint_over_quality: d
                 .map_or(seeds.use_paint_over_quality, |d| d.use_paint_over_quality),
+            video_lossless_still: d.map_or(seeds.video_lossless_still, |d| d.video_lossless_still),
             video_paintover_crf: d.map_or(seeds.video_paintover_crf, |d| d.video_paintover_crf),
             video_paintover_burst_frames: d.map_or(seeds.video_paintover_burst_frames, |d| {
                 d.video_paintover_burst_frames
@@ -851,12 +914,14 @@ impl WebRtcService {
     }
 
     /// The `display_config_update` body: the roster, the backend and whether it takes a touchpad's
-    /// scroll as a finger's or a pen's pressure, tilt and eraser, and each laid-out display's rectangle, its client's reported scale, and
-    /// the desktop box that client draws it in, so a page can map a cross-display drag into its
+    /// scroll as a finger's, a pen's pressure, tilt and eraser, or a gamepad's motion, and each
+    /// laid-out display's rectangle, its client's reported scale, and the desktop box that client
+    /// draws it in, so a page can map a cross-display drag into its
     /// neighbor's region.
     pub fn display_config_payload(&self) -> Json {
         let finger_scroll = self.input().is_some_and(|i| i.finger_scroll_available());
         let pen = self.input().is_some_and(|i| i.pen_available());
+        let gamepad_motion = self.input().is_some_and(|i| i.gamepad_motion_available());
         let st = self.st.lock();
         let mut displays = vec!["primary".to_string()];
         displays.extend(st.displays.keys().filter(|d| *d != "primary").cloned());
@@ -865,6 +930,7 @@ impl WebRtcService {
             "wayland": self.wayland(),
             "finger_scroll": finger_scroll,
             "pen": pen,
+            "gamepad_motion": gamepad_motion,
         });
         let mut layouts = Map::new();
         for (did, rect) in &st.layouts {
@@ -1784,60 +1850,16 @@ impl EngineHost for WebRtcService {
 
     fn data_open(&self, peer: &str, channel: &ChannelTx) {
         info!(target: "webrtc", "Peer {peer} data channel open for input.");
-        let details = self
-            .engine
-            .peers
-            .lock()
-            .get(peer)
-            .map(|p| (p.display_id.clone(), p.client_type));
-        let Some((display, client_type)) = details else {
-            return;
-        };
-        let is_beside = self.peers_beside_owner(&display).iter().any(|p| p == peer);
-        channel.send_typed("server_settings", &self.server_settings_payload(&display));
-        channel.send_typed("display_config_update", &self.display_config_payload());
-        if client_type == ClientType::Controller {
-            if display == "primary" {
-                for (kind, payload) in self.deps.supervisor.pending_announcements() {
-                    self.engine
-                        .send_announcement(&kind, &payload, Some(channel));
-                }
-            }
-            if let Some(info) = self
-                .pipeline(&display)
-                .and_then(|p| p.stream_watch())
-                .and_then(|w| w.info())
-            {
-                self.engine
-                    .send_stream_info(&display, &Json::Object(info), Some(channel));
-            }
-            if is_beside {
-                self.tell_display_settings(&display, &[peer.to_string()]);
-            }
-            // Its tab hidden may hand the display to a page beside it; an older page ignores it.
-            channel.send_typed("page_visibility", &json!({}));
-        }
-        // The cursor the input stack holds, read off this task, else the last one sent, and the
-        // text caret where a field reports one.
-        let (service, channel) = (self.arc(), channel.clone());
-        tokio::spawn(async move {
-            let input = service.input();
-            if let Some(input) = &input
-                && let Some(cursor) = input.current_cursor().await
-            {
-                *service.engine.last_cursor.lock() = Some(cursor);
-            }
-            service.send_current_cursor(Some(&channel));
-            if let Some(caret) = input.and_then(|input| input.current_caret()) {
-                channel.send_system(&caret);
-            }
-        });
+        self.greet(peer, channel, true);
+    }
+
+    fn data_healed(&self, peer: &str, channel: &ChannelTx) {
+        self.greet(peer, channel, false);
     }
 
     async fn data_message(&self, msg: String, display: &str, peer: &str) {
         self.on_peer_data_message(msg, display, peer).await;
     }
-
     async fn peer_gone(&self, peer: &str, entry: &PeerSnapshot) {
         let tab = {
             let mut st = self.st.lock();
@@ -2031,6 +2053,10 @@ impl PipelineHost for WebRtcService {
         self.engine.consume_video(display_id, frame);
     }
 
+    fn still(&self, display_id: &str, updates: &[StillUpdate]) {
+        self.engine.consume_still(display_id, updates);
+    }
+
     fn audio_sample(&self, stereo: bool, sample: AudioSample) {
         self.engine.consume_audio(stereo, sample);
     }
@@ -2042,6 +2068,19 @@ impl PipelineHost for WebRtcService {
     }
 
     fn stream_info(&self, display_id: &str, info: Map<String, Json>) {
+        if let Some((w, h)) = described_size(&info)
+            && let Some(pipeline) = self.st.lock().pipelines.get(display_id).cloned()
+            && (pipeline.geometry().0, pipeline.geometry().1) != (w, h)
+        {
+            // The capture moved to its host's size after the layout pass read it, as when a
+            // portal's dialog is answered late.
+            let (service, did) = (self.arc(), display_id.to_string());
+            tokio::spawn(async move {
+                service
+                    .push_wayland_realized_geometry(&did, &pipeline)
+                    .await;
+            });
+        }
         self.engine
             .send_stream_info(display_id, &Json::Object(info), None);
     }

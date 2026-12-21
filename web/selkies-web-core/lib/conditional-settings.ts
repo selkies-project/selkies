@@ -267,6 +267,26 @@ export function resolveString(spec: SettingSpec, serverSettings: Record<string, 
 }
 
 /**
+ * Whether a clipboard direction is open: the user's pick, from a locked
+ * server value, else the page's own pick, else the server's default for the
+ * direction (`clipboard_send`, `clipboard_receive`); the deployment's policy
+ * (`enable_clipboard`, published as `clipboard_in_enabled` and
+ * `clipboard_out_enabled`) only ever closes it.
+ * @param serverSettings The `server_settings` payload, null before one came.
+ * @param direction `in` for the browser's copies going to the session, `out` for the session's coming to the browser.
+ * @param pick The page's pick, as stored (`"true"`, `"false"`), null for none.
+ * @returns
+ */
+export function clipboardDirectionOpen(serverSettings: Record<string, ServerSettingEntry> | null, direction: 'in' | 'out', pick: string | null): boolean {
+    if (serverSettings?.[`clipboard_${direction}_enabled`]?.value === false) return false;
+    return resolveConditionalSetting({
+        server: serverSettings?.[direction === 'in' ? 'clipboard_send' : 'clipboard_receive'],
+        stored: pick,
+        parse: (v) => v === 'true',
+    }) !== false;
+}
+
+/**
  * Whether a setting is explicitly pinned, so a dependency change must not
  * re-derive it: the client stored a choice, or the operator overrode or
  * locked it.
@@ -348,6 +368,9 @@ export const USE_PAINT_OVER_QUALITY_SPEC: SettingSpec = {
     conditional: (ctx) => (ctx.videoStreamingMode === undefined ? undefined
         : ctx.encoder === "jpeg" || !ctx.videoStreamingMode),
 };
+/** The still screen's exact pixels laid over a 4:2:0 stream (`video_lossless_still`). */
+export const VIDEO_LOSSLESS_STILL_SPEC: SettingSpec = boolSpec("video_lossless_still", false,
+    (value, _ctx, io) => io.postSetting({ video_lossless_still: value }));
 export const USE_CPU_SPEC: SettingSpec = boolSpec("use_cpu", false,
     (value, _ctx, io) => io.postSetting({ use_cpu: value }));
 export const CPU_ENCODE_THREADING_SPEC: SettingSpec = boolSpec("cpu_encode_threading", true,
@@ -395,6 +418,26 @@ export const MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC: SettingSpec = boolSpec("mac_ctr
 export const KEYBOARD_KEYS_ONLY_SPEC: SettingSpec = boolSpec("keyboard_keys_only", false,
     (value, _ctx, io) => io.postToCore({ type: "setKeyboardKeysOnly", value }));
 
+/** Where a client input method's preedit is shown (`ime_preedit`): `remote` first, the default. */
+export const IME_PREEDIT_MODES = ["remote", "page"] as const;
+
+/**
+ * Where the text an input method composes is shown: typed into the remote
+ * program as keys (`remote`, unless chosen or set otherwise) or in a box on
+ * the page, with only the commit sent (`page`). A stored choice counts only
+ * while the server allows it (`allowedImePreedit`). The core owns it,
+ * applying and persisting it on the propagated message.
+ */
+export const IME_PREEDIT_SPEC: SettingSpec = {
+    id: "ime_preedit",
+    serverKey: "ime_preedit",
+    storageKey: "ime_preedit",
+    isValid: (v, ctx) => IME_PREEDIT_MODES.some((mode) => mode === v)
+        && (!Array.isArray(ctx.allowedImePreedit) || ctx.allowedImePreedit.includes(v)),
+    fallback: IME_PREEDIT_MODES[0],
+    propagate: (value, _ctx, io) => io.postToCore({ type: "setImePreedit", value }),
+};
+
 /**
  * Whether a macOS Option key is sent as Alt instead of level-3 character
  * composition. Off unless chosen or set otherwise; only Apple clients read it,
@@ -404,11 +447,30 @@ export const KEYBOARD_KEYS_ONLY_SPEC: SettingSpec = boolSpec("keyboard_keys_only
 export const MAC_OPTION_AS_ALT_SPEC: SettingSpec = boolSpec("mac_option_as_alt", false,
     (value, _ctx, io) => io.postToCore({ type: "setMacOptionAsAlt", value }));
 
+/**
+ * Whether the page shows the artwork of what plays in the session, which the
+ * server reads once such a page asks for it. The core owns it, applying and
+ * persisting it on the propagated message (lib/media-player.ts).
+ */
+export const MEDIA_ARTWORK_SPEC: SettingSpec = boolSpec("media_artwork", true,
+    (value, _ctx, io) => io.postToCore({ type: "setMediaArtwork", value }));
+
+/**
+ * Whether the page holds the client's media keys for the session's media
+ * player, which it does only while there is one. Off unless chosen or set
+ * otherwise, since it takes them from what else plays on the client. The core
+ * owns it, applying and persisting it on the propagated message
+ * (lib/media-keys.ts).
+ */
+export const MEDIA_KEYS_SPEC: SettingSpec = boolSpec("media_keys", false,
+    (value, _ctx, io) => io.postToCore({ type: "setMediaKeys", value }));
+
 const SETTING_SPECS: SettingSpec[] = [
     HIDPI_SPEC, RATE_CONTROL_SPEC, USE_BROWSER_CURSORS_SPEC, VIDEO_FULLCOLOR_SPEC, VIDEO_10BIT_SPEC,
     VIDEO_STREAMING_MODE_SPEC, USE_PAINT_OVER_QUALITY_SPEC, USE_CPU_SPEC, CPU_ENCODE_THREADING_SPEC,
     FORCE_ALIGNED_RESOLUTION_SPEC, RAW_POINTER_MOTION_SPEC, MAC_CMD_AS_CTRL_SPEC,
-    MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC, MAC_OPTION_AS_ALT_SPEC,
+    MAC_CTRL_CLICK_AS_RIGHT_CLICK_SPEC, KEYBOARD_KEYS_ONLY_SPEC, IME_PREEDIT_SPEC, MAC_OPTION_AS_ALT_SPEC,
+    MEDIA_ARTWORK_SPEC, MEDIA_KEYS_SPEC,
 ];
 
 /**

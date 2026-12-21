@@ -13,13 +13,13 @@ set -e
 DEST="$1"
 RELEASE="${2:-latest}"
 AUTH=()
-[ -z "${GITHUB_TOKEN:-}" ] || AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+[[ -z "${GITHUB_TOKEN:-}" ]] || AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
 
 release_asset() {  # <project> <tag, or latest> <asset name pattern>: the asset's URL and digest
     local api="https://api.github.com/repos/selkies-project/$1/releases"
     # shellcheck disable=SC2016  # $p is jq's, bound by --arg
     local query='.assets[] | select(.name | test($p)) | "\(.browser_download_url) \(.digest // "")"'
-    if [ "$2" = "latest" ]; then
+    if [[ "$2" = "latest" ]]; then
         api="${api}?per_page=5"
         query=".[] | select(.draft | not) | ${query}"
     else
@@ -36,7 +36,7 @@ fetch_wheel() {  # <project> <tag, or latest> <asset name pattern>
     asset="$(release_asset "$@")" || return 1
     url="${asset% *}" digest="${asset##* }"
     curl --proto '=https' -fsSL --retry 5 --connect-timeout 30 -o "${DEST}/${url##*/}" "${url}"
-    if [ "sha256:$(sha256sum "${DEST}/${url##*/}" | cut -d' ' -f1)" != "${digest}" ]; then
+    if [[ "sha256:$(sha256sum "${DEST}/${url##*/}" | cut -d' ' -f1)" != "${digest}" ]]; then
         rm -f "${DEST}/${url##*/}"
         echo "error: ${url##*/} does not match the SHA-256 its release records (${digest:-none})" >&2
         exit 1
@@ -45,5 +45,5 @@ fetch_wheel() {  # <project> <tag, or latest> <asset name pattern>
 
 mkdir -p "${DEST}"
 # A release from before the server was a binary carries one wheel for every machine
-[ "${RELEASE}" = "none" ] || fetch_wheel selkies "${RELEASE}" "^selkies-.*-py3-none-(manylinux_.*_$(uname -m)|any)\\.whl$" \
+[[ "${RELEASE}" = "none" ]] || fetch_wheel selkies "${RELEASE}" "^selkies-.*-py3-none-(manylinux_.*_$(uname -m)|any)\\.whl$" \
     || echo "warning: no selkies wheel for $(uname -m) in the ${RELEASE} release; the index is the fallback" >&2

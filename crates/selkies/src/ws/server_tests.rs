@@ -17,7 +17,7 @@ use crate::core::PRIMARY_DISPLAY;
 use crate::ws::client::testing::FakeSocket;
 use crate::ws::clock_tests::{advance, reset_clock};
 use crate::ws::host::{CaptureHandle, KeyFrameCause, TokenEntry};
-use crate::ws::protocol::gzip_frame;
+use crate::ws::protocol::{gzip_frame, still_message};
 use crate::ws::relay::RelayHost;
 use crate::ws::testkit::*;
 
@@ -338,6 +338,75 @@ async fn frames_fan_out_as_pixelflux_framed_them_and_acks_measure_the_owner() {
     }
 }
 
+#[tokio::test]
+async fn still_updates_reach_the_pages_that_lay_them_over_their_video_ahead_of_their_frame() {
+    use pixelflux::sink::StillUpdate;
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say("SETTINGS,{}").await;
+    owner.say("_still,1").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    capture.deliver(1, 1, true);
+    settle().await;
+    let tile = StillUpdate::Tile {
+        stamp: 2,
+        width: 1280,
+        height: 720,
+        rect: [0, 0, 16, 16],
+        png: vec![1, 2, 3],
+        more: false,
+    };
+    let clear = StillUpdate::Clear {
+        stamp: 3,
+        width: 1280,
+        height: 720,
+        rects: vec![[0, 0, 16, 16]],
+    };
+    // The tile waits for room on the path; the clear behind it does not.
+    capture.deliver_still(vec![tile.clone(), clear.clone()]);
+    capture.deliver(2, 1, false);
+    settle().await;
+    let sent = owner.binaries();
+    let at = |m: &Bytes| sent.iter().position(|b| b == m);
+    let (tile_at, clear_at) = (at(&still_message(&tile)), at(&still_message(&clear)));
+    let frame_at = sent.iter().position(|b| b[..4] == [0x04, 0x10, 0, 2]);
+    assert!(clear_at.is_some() && tile_at.is_some(), "{sent:?}");
+    assert!(clear_at < tile_at && clear_at < frame_at, "{sent:?}");
+    assert!(
+        viewer.binaries().iter().all(|b| b[0] != 0x08),
+        "a page that did not ask is sent none"
+    );
+}
+
+#[tokio::test]
+async fn a_still_tile_goes_in_parts_to_a_page_that_joins_them() {
+    use pixelflux::sink::StillUpdate;
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    owner.say("_stillparts,1").await;
+    owner.say("_still,1").await;
+    settle().await;
+    let capture = rig.primary_capture();
+    let tile = StillUpdate::Tile {
+        stamp: 2,
+        width: 1280,
+        height: 720,
+        rect: [0, 0, 64, 16],
+        png: vec![7; 2000],
+        more: false,
+    };
+    capture.deliver_still(vec![tile.clone()]);
+    settle().await;
+    let sent = owner.binaries();
+    let parts: Vec<&Bytes> = sent.iter().filter(|b| b[..2] == [0x08, 4]).collect();
+    assert!(parts.len() > 1, "{sent:?}");
+    assert_eq!((parts[0][2], parts[parts.len() - 1][2]), (1, 2));
+    let whole: Vec<u8> = parts.iter().flat_map(|p| p[3..].to_vec()).collect();
+    assert_eq!(whole, still_message(&tile));
+}
+
 /// The bytes of the binary messages a page was sent: its count, having got them all.
 fn counted(page: &RigPage) -> u64 {
     page.binaries().iter().map(|b| b.len() as u64).sum()
@@ -541,6 +610,57 @@ async fn the_last_unpaused_consumer_stops_the_capture_and_the_reset_is_sent_once
     owner.clear().await;
     owner.say("START_VIDEO").await;
     assert!(owner.has("VIDEO_STARTED").await);
+    assert!(rig.primary_capture().is_capturing_now());
+}
+
+/// A page that opens hidden pauses on the server's settings, which can reach it before it has
+/// sent its own.
+#[tokio::test]
+async fn a_page_paused_before_its_settings_starts_with_video_off() {
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say("STOP_VIDEO").await;
+    page.say(r#"SETTINGS,{"tabId":"a","initialClientWidth":640,"initialClientHeight":480}"#)
+        .await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(page.id(), PRIMARY_DISPLAY));
+    assert!(
+        !rig.service.st.lock().displays[PRIMARY_DISPLAY].video_active,
+        "the pause holds for the display the page now owns"
+    );
+    assert!(
+        !rig.service.reg.lock().running.contains(PRIMARY_DISPLAY),
+        "nothing is encoded for a page nobody sees"
+    );
+    page.clear().await;
+    page.say("START_VIDEO").await;
+    settle().await;
+    assert!(page.has("VIDEO_STARTED").await);
+    assert!(rig.primary_capture().is_capturing_now());
+}
+
+#[tokio::test]
+async fn a_page_paused_before_its_settings_stops_the_capture_it_takes_over() {
+    let rig = Rig::new();
+    let mut old = rig.owner("a").await;
+    settle().await;
+    old.client().set_closed(Some(1000));
+    old.conn.teardown().await;
+    assert!(
+        rig.primary_capture().is_capturing_now(),
+        "kept warm through the grace"
+    );
+    let mut page = rig.controller().await;
+    page.say("STOP_VIDEO").await;
+    page.say(r#"SETTINGS,{"tabId":"a","initialClientWidth":1280,"initialClientHeight":720,"encoder":"h264enc"}"#)
+        .await;
+    settle().await;
+    assert!(rig.service.reg.lock().owns(page.id(), PRIMARY_DISPLAY));
+    assert!(!rig.primary_capture().is_capturing_now());
+    page.clear().await;
+    page.say("START_VIDEO").await;
+    settle().await;
+    assert!(page.has("VIDEO_STARTED").await);
     assert!(rig.primary_capture().is_capturing_now());
 }
 
@@ -997,6 +1117,10 @@ async fn the_decode_pace_holds_the_capture_and_never_outlives_its_page() {
     );
     owner.say("DECODE_PACE 41").await;
     assert!(capture.has("framerate 41"));
+    assert!(
+        !capture.has("display rate"),
+        "the display keeps its refresh, so its applications keep drawing at it"
+    );
     assert_eq!(
         rig.service.st.lock().displays[PRIMARY_DISPLAY].framerate,
         60.0,
@@ -1053,6 +1177,10 @@ async fn the_decode_pace_holds_the_capture_and_never_outlives_its_page() {
     assert!(
         capture.has("framerate 30"),
         "a lower chosen framerate is never raised by a higher remembered pace"
+    );
+    assert!(
+        capture.has("display rate 30"),
+        "a chosen framerate is the display's refresh as well"
     );
     assert_eq!(
         rig.service.st.lock().displays[PRIMARY_DISPLAY].capture_fps(),
@@ -3671,4 +3799,255 @@ fn an_operators_color_scheme_is_locked() {
         "ws::server_tests::an_operators_color_scheme_is_locked_in_its_process",
         &[],
     );
+}
+
+/// A reply the socket cannot take holds up nothing the page sends after it, and the socket,
+/// whose far side takes nothing, is dropped.
+#[tokio::test]
+async fn a_reply_the_socket_cannot_take_holds_up_no_input() {
+    let liveness = crate::ws::client::Liveness {
+        stall_s: 0.5,
+        probe_s: 0.05,
+    };
+    let rig = Rig::with_timings(crate::ws::server::Timings {
+        reconnect_grace_s: 0.05,
+        hidden_owner_handoff_s: 0.05,
+        idle_owner_handoff_s: 3.0,
+        backpressure_check_s: 3600.0,
+        liveness,
+    });
+    let socket = FakeSocket::new(rig.service.next_client_id(), 0.0, 0, liveness);
+    let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
+    assert!(conn.handshake("", "", None).await);
+    let _ = conn
+        .handle_text(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc"}"#)
+        .await;
+    // A key frame the far side never takes, ahead of everything queued after it.
+    socket
+        .client
+        .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![
+            0u8;
+            100_000
+        ])));
+    let echo = tokio::time::timeout(Duration::from_secs(1), conn.handle_text("_sent,1")).await;
+    assert!(echo.is_ok(), "the echo of _sent holds the read loop");
+    let typed = tokio::time::timeout(Duration::from_secs(1), conn.handle_text("kd,65")).await;
+    assert!(
+        typed.is_ok() && rig.input.messages.lock().iter().any(|m| m.0 == "kd,65"),
+        "the key typed after the echo is dispatched"
+    );
+    for _ in 0..100 {
+        if socket.client.aborted() {
+            break;
+        }
+        settle().await;
+    }
+    assert!(
+        socket.client.aborted(),
+        "the socket that takes nothing is dropped"
+    );
+}
+
+/// A page that reads, but slower than it asks for replies, is dropped once its unwritten
+/// replies pass the bound rather than growing the outbox.
+#[tokio::test]
+async fn a_page_asking_faster_than_it_reads_is_dropped() {
+    let rig = Rig::new();
+    let socket = FakeSocket::new(
+        rig.service.next_client_id(),
+        1024.0,
+        0,
+        crate::ws::client::Liveness::default(),
+    );
+    let mut conn = crate::ws::handler::Connection::new(rig.service.clone(), socket.client.clone());
+    assert!(conn.handshake("", "", None).await);
+    settle().await;
+    // A key frame the far side takes a kilobyte a second of.
+    socket
+        .client
+        .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![
+            0u8;
+            100_000
+        ])));
+    for _ in 0..crate::ws::client::MAX_UNWRITTEN_REPLIES {
+        let _ = conn.handle_text("_sent,1").await;
+    }
+    assert!(!socket.client.aborted(), "up to the bound the page is kept");
+    let _ = conn.handle_text("_sent,1").await;
+    assert!(socket.client.aborted(), "past it the page is dropped");
+}
+
+/// A broadcast a page's message causes holds up neither that page's read loop nor its input
+/// behind another page that stopped reading; the triggering page is told in order, and the
+/// page that takes nothing is still dropped at its own stall bound.
+#[tokio::test]
+async fn a_broadcast_to_a_page_that_stopped_reading_holds_up_no_other_page() {
+    let liveness = crate::ws::client::Liveness {
+        stall_s: 1.0,
+        probe_s: 0.05,
+    };
+    let rig = Rig::with_timings(crate::ws::server::Timings {
+        reconnect_grace_s: 0.05,
+        hidden_owner_handoff_s: 0.05,
+        idle_owner_handoff_s: 3.0,
+        backpressure_check_s: 3600.0,
+        liveness,
+    });
+    let _owner = rig.owner("a").await;
+    settle().await;
+    let dead = FakeSocket::new(rig.service.next_client_id(), 0.0, 0, liveness);
+    let mut dead_conn =
+        crate::ws::handler::Connection::new(rig.service.clone(), dead.client.clone());
+    rig.service.st.lock().last_connections.clear();
+    assert!(dead_conn.handshake("", "", None).await);
+    // A key frame the far side never takes, ahead of everything queued after it.
+    dead.client
+        .fire(crate::ws::client::Frame::Binary(Bytes::from(vec![
+            0u8;
+            100_000
+        ])));
+    let mut beside = rig.controller().await;
+    beside.clear().await;
+    let joined = tokio::time::timeout(
+        Duration::from_millis(300),
+        beside.say(r#"SETTINGS,{"tabId":"b","initialClientWidth":640,"initialClientHeight":480}"#),
+    )
+    .await;
+    assert!(
+        joined.is_ok(),
+        "the join's stream-resolution broadcast holds the joining page's loop"
+    );
+    let typed = tokio::time::timeout(Duration::from_millis(300), beside.say("kd,65")).await;
+    assert!(
+        typed.is_ok() && rig.input.messages.lock().iter().any(|m| m.0 == "kd,65"),
+        "the key typed after the join is dispatched"
+    );
+    let order: Vec<String> = beside
+        .texts()
+        .await
+        .into_iter()
+        .filter(|t| {
+            t.contains("\"stream_resolution\"")
+                || t == "PIPELINE_RESETTING primary"
+                || t.contains("\"display_settings\"")
+        })
+        .collect();
+    assert!(
+        order.len() == 3
+            && order[0].contains("\"stream_resolution\"")
+            && order[1] == "PIPELINE_RESETTING primary"
+            && order[2].contains("\"display_settings\""),
+        "the joining page is told its resolution, the reset and its settings, in order: {order:?}"
+    );
+    assert!(
+        !dead.client.aborted(),
+        "the page that stopped reading is kept until its stall bound"
+    );
+    for _ in 0..300 {
+        if dead.client.aborted() && !rig.service.reg.lock().clients.contains_key(&dead.client.id) {
+            break;
+        }
+        settle().await;
+    }
+    assert!(
+        dead.client.aborted() && !rig.service.reg.lock().clients.contains_key(&dead.client.id),
+        "and then dropped and taken out of the registry"
+    );
+    dead.stop();
+}
+
+/// The title says what the user listens to, so neither a viewer nor a page of another display is
+/// told: not as it connects, not between that and its `SETTINGS`, and not after.
+#[tokio::test]
+async fn an_announcement_reaches_the_primary_displays_controllers_alone() {
+    let rig = Rig::new();
+    let told = async |page: &RigPage| -> Vec<String> {
+        let texts = page.texts().await;
+        let parsed = texts
+            .iter()
+            .filter_map(|t| serde_json::from_str::<Json>(t).ok());
+        parsed
+            .filter(|m| m["type"] == "media_player")
+            .map(|m| m["title"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let announce = |title: &str| {
+        let payload = json!({"state": "playing", "title": title});
+        *rig.supervisor.pending.lock() = vec![("media_player".into(), payload.clone())];
+        rig.service.announce("media_player", payload)
+    };
+    assert_eq!(announce("first"), 0, "nobody is there");
+
+    let mut owner = rig.controller().await;
+    let viewer = rig.viewer().await;
+    let mut second = rig.controller().await;
+    assert_eq!(
+        announce("second"),
+        2,
+        "the controllers that have yet to say their display count"
+    );
+    assert!(told(&owner).await.is_empty() && told(&second).await.is_empty());
+
+    owner
+        .say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc"}"#)
+        .await;
+    second.say(&secondary_settings("display2", "left")).await;
+    assert!(rig.service.reg.lock().owns(second.id(), "display2"));
+    let mut beside = rig.controller().await;
+    beside
+        .say(r#"SETTINGS,{"tabId":"b","initialClientWidth":640,"initialClientHeight":480}"#)
+        .await;
+    assert!(rig.service.reg.lock().is_beside(beside.id()));
+    assert_eq!(announce("third"), 2);
+    owner.say(r#"SETTINGS,{"tabId":"a"}"#).await;
+    settle().await;
+    assert_eq!(told(&owner).await, ["second", "third"]);
+    assert_eq!(told(&beside).await, ["second", "third"]);
+    // Made the owner, a page is not beside it any more, and is not its owner yet.
+    rig.service.reg.lock().co_controllers.clear();
+    assert_eq!(announce("fourth"), 2);
+    settle().await;
+    assert_eq!(
+        told(&beside).await,
+        ["second", "third", "fourth"],
+        "it misses nothing"
+    );
+    assert!(told(&second).await.is_empty(), "a second display's page");
+    assert!(told(&viewer).await.is_empty(), "a viewer");
+}
+
+#[tokio::test]
+async fn an_application_resize_reaches_the_page_and_the_layout() {
+    let rig = Rig::new();
+    let page = rig.owner("a").await;
+    settle().await;
+    page.clear().await;
+    rig.service
+        .set_stream_resolution(PRIMARY_DISPLAY, 1440, 1080)
+        .await;
+    let texts = page.texts().await;
+    assert_eq!(
+        typed(&texts, "stream_resolution"),
+        Some(
+            json!({"type": "stream_resolution", "width": 1440, "height": 1080, "displayId": "primary"})
+        )
+    );
+    assert_eq!(
+        rig.layout(PRIMARY_DISPLAY).map(|l| (l.w, l.h)),
+        Some((1440, 1080))
+    );
+}
+
+#[tokio::test]
+async fn an_application_resize_before_any_page_tells_nobody_and_refuses_no_size() {
+    let rig = Rig::new();
+    rig.service
+        .set_stream_resolution(PRIMARY_DISPLAY, 1024, 960)
+        .await;
+    rig.service
+        .set_stream_resolution(PRIMARY_DISPLAY, 0, 960)
+        .await;
+    let page = rig.owner("a").await;
+    settle().await;
+    assert!(typed(&page.texts().await, "stream_resolution").is_some());
 }

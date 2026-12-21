@@ -96,6 +96,9 @@ pub trait Input: Send + Sync {
     /// `DISPLAY_CONFIG_UPDATE`.
     fn pen_available(&self) -> bool;
 
+    /// Whether a gamepad slot takes a pad's motion (`js,m`), for `DISPLAY_CONFIG_UPDATE`.
+    fn gamepad_motion_available(&self) -> bool;
+
     /// The current cursor payload where the X11 cursor seed knows one.
     async fn current_cursor(&self) -> Option<Json>;
 
@@ -140,6 +143,8 @@ pub trait CaptureHandle: StreamSource + Send + Sync {
     fn update_video_bitrate(&self, kbps: i32) -> Result<(), String>;
     fn update_link_rate(&self, kbps: i32) -> Result<(), String>;
     fn update_framerate(&self, fps: f64) -> Result<(), String>;
+    /// The display's own refresh, 0 for the stream's rate (`CaptureSettings::display_fps`).
+    fn update_display_rate(&self, fps: f64) -> Result<(), String>;
     fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), String>;
     fn update_capture_region(&self, x: i32, y: i32, w: i32, h: i32) -> Result<(), String>;
     /// The codec the capture streams once frames flow, `None` before it decided.
@@ -297,6 +302,8 @@ pub trait Audio: Send + Sync {
     fn is_capturing(&self) -> bool;
     /// Retarget the Opus bitrate, live on a running capture and kept for the next start.
     fn set_bitrate(&self, bps: i32);
+    /// The RED depth the running capture frames with (0 when stopped).
+    fn red_distance(&self) -> usize;
     /// Every encoded frame from now on, pcmflux's native header included.
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket>;
     /// A page connected; it joins the RED gate.
@@ -358,8 +365,9 @@ pub trait Supervisor: Send + Sync {
     /// Whether any client is connected, for the idle shutdown gate.
     fn set_clients_present(&self, present: bool);
 
-    /// What waits for a controller page that connects now, `(kind, payload)` each: the printed
-    /// documents in the spool and the open file dialogs.
+    /// What waits for a controller page of the primary display that connects now, `(kind,
+    /// payload)` each: the printed documents in the spool, the open file dialogs, and what the
+    /// session's media player plays.
     fn pending_announcements(&self) -> Vec<(String, serde_json::Value)>;
 }
 

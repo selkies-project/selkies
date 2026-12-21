@@ -15,7 +15,9 @@
 // the desktop in order; with the video switched off the sound plays on. A cut
 // the server does not see (the page's side alone, a half-open connection)
 // resumes the same way. A relay refusing the page past the server's hold ends
-// the session, and the page starts a new one.
+// the session, and the page starts a new one. A server that stalls until the
+// peer connection reads `disconnected` and then runs on takes keys again once
+// the connection is back, whether it healed in place or was replaced.
 import { spawn } from 'node:child_process';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -73,6 +75,7 @@ function sessionLines(log: string): string[] {
 interface Session {
     res: Checks;
     host: Host;
+    pid: number;
     page: Page;
     relay: CutRelay;
     watches: InputWatch[];
@@ -161,6 +164,40 @@ async function slowCut(s: Session): Promise<void> {
     res.check('slow: the picture moves again', moving.length > 30, moving.length);
 }
 
+/**
+ * Stop the server until the page's peer connection reads `disconnected`, let
+ * it run on, and type once the connection is back: every key arrives.
+ */
+async function stalledServer(s: Session): Promise<void> {
+    const { res, host, pid, page } = s;
+    const watch = await host.watchInput();
+    s.watches.push(watch);
+    const codes = await keycodes(host, 'ijkl');
+    process.kill(pid, 'SIGSTOP');
+    let went: string[] = [];
+    try {
+        for (const bound = Date.now() + 30_000; Date.now() < bound; await sleep(200)) {
+            went = await pcs(page);
+            if (went.at(-1) !== 'connected') break;
+        }
+    } finally {
+        process.kill(pid, 'SIGCONT');
+    }
+    res.check('stalled: the peer connection reads the stalled server', went.at(-1) === 'disconnected' || went.at(-1) === 'failed', went);
+    let back: string[] = [];
+    for (const bound = Date.now() + 30_000; Date.now() < bound; await sleep(200)) {
+        back = await pcs(page);
+        if (back.at(-1) === 'connected') break;
+    }
+    res.check('stalled: the connection comes back', back.at(-1) === 'connected', back);
+    await sleep(2000);
+    await page.mouse.click(WIDTH / 2, HEIGHT / 2);
+    for (const ch of 'ijkl') await page.keyboard.press(ch);
+    await sleep(1500);
+    const arrived = (await watch.events()).filter((e) => e.kind === 'KeyPress' && codes.has(e.detail)).map((e) => codes.get(e.detail)).join('');
+    res.check('stalled: keys typed once it is back reach the desktop', arrived === 'ijkl', [arrived, back]);
+}
+
 async function session(engine: Engine): Promise<void> {
     const res = new Checks(`webrtc-cut-${engine}`);
     if (engine === 'firefox' && !openh264Version()) {
@@ -173,7 +210,7 @@ async function session(engine: Engine): Promise<void> {
     let relay: CutRelay | null = null;
     const watches: InputWatch[] = [];
     try {
-        const { port } = await host.start({ label: engine, mode: 'webrtc', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_STUN_HOST: '', SELKIES_TURN_REST_URI: '' } });
+        const { port, pid } = await host.start({ label: engine, mode: 'webrtc', env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_STUN_HOST: '', SELKIES_TURN_REST_URI: '' } });
         relay = await CutRelay.start(RELAY_PORT, port);
         const painter = spawn(suitesBin('motion-scene'), [process.env.E2E_DISPLAY ?? '', String(WIDTH), String(HEIGHT), '60'], { stdio: 'ignore' });
         try {
@@ -199,7 +236,7 @@ async function session(engine: Engine): Promise<void> {
             res.check('the page streams with its signaling through the relay', Boolean(await waitWrVideo(page, 60)));
             await page.mouse.click(WIDTH / 2, HEIGHT / 2);
             await sleep(SETTLE_S * 1000);
-            const s: Session = { res, host, page, relay, watches };
+            const s: Session = { res, host, pid, page, relay, watches };
             await typingCut(s, 'cut');
             await sleep(SETTLE_S * 1000);
             await typingCut(s, 'again');
@@ -211,6 +248,8 @@ async function session(engine: Engine): Promise<void> {
                 await sleep(SETTLE_S * 1000);
                 await slowCut(s);
             }
+            await sleep(SETTLE_S * 1000);
+            await stalledServer(s);
             res.check('no page errors', errors.length === 0, errors.join('; ').slice(0, 300));
             await closeBrowser(owner);
         } finally {

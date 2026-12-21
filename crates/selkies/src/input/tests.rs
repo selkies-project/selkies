@@ -24,7 +24,7 @@ use super::x11_keyboard::testing::FakeLink;
 use super::x11_link::XLink;
 use super::x11_worker::XWorker;
 use super::*;
-use crate::clipboard::Session;
+use crate::clipboard::{Pasted, Session};
 use crate::core::Role;
 use crate::session_screens::testing::{
     Owned, PrivateLabwc, Scratch, isolated, private_x_server, run_isolated,
@@ -1381,6 +1381,9 @@ impl WaylandSeat for Compositor {
     fn type_keysyms_wayland(&self, _display: String, _keysyms: Vec<u32>) -> Result<(), Error> {
         Ok(())
     }
+    fn type_keysyms_fake_input(&self, _keysyms: Vec<u32>) -> Result<(), Error> {
+        Err(Error::Unavailable("no org_kde_kwin_fake_input".into()))
+    }
     fn inject_pen(&self, _sample: pixelflux::PenSample) -> Result<(), Error> {
         Ok(())
     }
@@ -1797,13 +1800,13 @@ async fn pen() {
 
     let cfg = InputConfig {
         is_wayland: true,
-        host_capture: true,
+        pen_tablet: false,
         ..Default::default()
     };
     let (host, _) = dispatcher(cfg, Some(seat.clone()));
     assert!(
         !host.pen_available(),
-        "a host session has no tablet to give a pen"
+        "a host session without a uinput tablet has none to give a pen"
     );
 
     let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
@@ -1883,6 +1886,105 @@ async fn finger_scroll() {
         !x.finger_scroll_available() && finger(&seat).is_empty(),
         "X11 takes no finger's scroll"
     );
+}
+
+/// A click sent right behind a key waits for the keyboard worker, as a scroll does, so a
+/// Ctrl-click's press lands with its Control down and before Control's release.
+#[tokio::test]
+async fn a_click_waits_behind_queued_keys() {
+    let seat = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let (h, _) = wayland(seat.clone(), false);
+    for msg in [
+        format!("kd,{CONTROL_L}"),
+        "m,1,1,1,0,1".into(),
+        format!("ku,{CONTROL_L}"),
+        "m,1,1,0,0,2".into(),
+    ] {
+        h.on_message(&msg, "primary", A).await;
+    }
+    let queued: Vec<(&str, u32, u32)> = h
+        .state
+        .lock()
+        .wl_queue
+        .iter()
+        .map(|item| match item {
+            KeyItem::Kd(keysym) => ("kd", *keysym, 1),
+            KeyItem::Ku(keysym) => ("ku", *keysym, 0),
+            KeyItem::Button(_, button, state) => ("button", *button, *state),
+            _ => panic!("only the keys and the buttons are queued"),
+        })
+        .collect();
+    assert_eq!(
+        queued,
+        [
+            ("kd", CONTROL_L, 1),
+            ("button", 272, 1),
+            ("ku", CONTROL_L, 0),
+            ("button", 272, 0)
+        ],
+        "the buttons wait in order between the keys"
+    );
+    assert!(seat.buttons.lock().unwrap().is_empty());
+    h.start_tasks();
+    settle(&h).await;
+    assert_eq!(
+        *seat.buttons.lock().unwrap(),
+        [(272, 1), (272, 0)],
+        "and the worker gives them to the seat"
+    );
+    assert!(
+        seat.pressed().is_empty(),
+        "with Control released after them"
+    );
+    h.disconnect().await;
+}
+
+/// A drag begun behind a key the keyboard worker has yet to type still starts where it was
+/// pressed: its motion goes to the seat at once, so the held press goes back there.
+#[tokio::test]
+async fn a_drag_behind_queued_keys_keeps_its_press_position() {
+    let seat = Arc::new(FakeSeat::new(""));
+    let (h, _) = wayland(seat.clone(), false);
+    h.state.lock().keyboard_busy = true;
+    for msg in ["m,100,100,1,0,1", "m,400,400,1,0,2", "m,400,400,0,0,3"] {
+        h.on_message(msg, "primary", A).await;
+    }
+    assert!(seat.buttons.lock().unwrap().is_empty(), "both buttons wait");
+    h.state.lock().keyboard_busy = false;
+    h.start_tasks();
+    settle(&h).await;
+    assert_eq!(*seat.buttons.lock().unwrap(), [(272, 1), (272, 0)]);
+    let moves: Vec<(f64, f64)> = seat
+        .moves
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, x, y)| (*x, *y))
+        .collect();
+    assert_eq!(
+        moves,
+        [
+            (100.0, 100.0),
+            (400.0, 400.0),
+            (400.0, 400.0),
+            (100.0, 100.0),
+            (400.0, 400.0)
+        ],
+        "the press goes back to 100,100 and returns; the release is where the pointer is"
+    );
+    h.disconnect().await;
+}
+
+/// A release still queued behind a key when the handler goes reaches the seat first.
+#[tokio::test]
+async fn disconnect_lets_a_queued_release_out() {
+    let seat = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    send(&h, &["m,1,1,1,0,1"], A).await;
+    h.state.lock().keyboard_busy = true;
+    h.disconnect().await;
+    assert_eq!(*seat.buttons.lock().unwrap(), [(272, 1), (272, 0)]);
 }
 
 /// Three unbound letters cost the runtime nothing but the binds.
@@ -2173,6 +2275,151 @@ async fn nested_compositor_routes_text_to_the_virtual_keyboard() {
     h.disconnect().await;
 }
 
+/// Without the virtual keyboard, text the seat cannot place rides KWin's fake-input keysyms
+/// where the compositor offers them, spelled from its keymap where it can be, with the held
+/// Shift released around them, and the clipboard paste only for what that keymap cannot spell,
+/// or for all of it where the fake input is missing.
+#[tokio::test]
+async fn text_without_the_virtual_keyboard_rides_fake_input_before_the_paste() {
+    /// Each pasted text, with how many batches the fake input had typed by then.
+    struct PasteSink(Arc<std::sync::Mutex<Vec<(String, usize)>>>, Arc<FakeSeat>);
+    #[async_trait::async_trait]
+    impl super::ClipboardSink for PasteSink {
+        async fn handle(&self, _conn: ConnId, _msg: &str) {}
+        async fn paste_hold(&self, _keysym: u32) {}
+        async fn paste_text(&self, text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> Pasted {
+            let typed = self
+                .1
+                .fake_input
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, Vec::len);
+            self.0.lock().unwrap().push((text.to_string(), typed));
+            if text == "無" {
+                Pasted::Ignored
+            } else {
+                Pasted::Sent
+            }
+        }
+        fn notify_app_compositor(&self) {}
+    }
+
+    let ch = keymap_text("ch");
+    assert!(!ch.is_empty(), "the xkb data files are in the sandbox");
+    let seat = Arc::new(FakeSeat::new(&ch));
+    *seat.typer_unavailable.lock().unwrap() = true;
+    *seat.fake_input.lock().unwrap() = Some(Vec::new());
+    let (h, _) = wayland(seat.clone(), true);
+    let pasted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.set_clipboard(Arc::new(PasteSink(pasted.clone(), seat.clone())));
+    h.start_tasks();
+    send(&h, &["co,end,äé"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send(&h, &["co,end,ł€"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(pasted.lock().unwrap().is_empty(), "nothing is pasted");
+    for text in ["無", "漢"] {
+        send(&h, &[&format!("co,end,{text}")], A).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert_eq!(
+        *seat.fake_input.lock().unwrap(),
+        Some(vec![
+            vec![0xE4, 0xE9],
+            vec![0x01B3, 0x20AC],
+            vec![0x0100_7121]
+        ]),
+        "keysyms the keymap carries, as their legacy keysyms where one names them, and a lone \
+         one it lacks where no app took its paste"
+    );
+    assert_eq!(
+        *pasted.lock().unwrap(),
+        [("無".to_string(), 2), ("漢".to_string(), 3)]
+    );
+    pasted.lock().unwrap().clear();
+
+    send(&h, &["co,end,ł漢字ä"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    send(&h, &["co,end,漢ö"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|t| t[3..].to_vec()),
+        Some(vec![vec![0x01B3], vec![0xE4], vec![0xF6]]),
+        "among several keysyms, the ones the keymap spells are typed"
+    );
+    assert_eq!(
+        *pasted.lock().unwrap(),
+        [("漢字".to_string(), 4), ("漢".to_string(), 5)],
+        "and only the ones it cannot spell are pasted, each in its place"
+    );
+    pasted.lock().unwrap().clear();
+
+    for text in ["ê", "^", "aÊ~漢"] {
+        send(&h, &[&format!("co,end,{text}")], A).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert_eq!(
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|t| t[6..].to_vec()),
+        Some(vec![
+            vec![0xFE52, 0x65],
+            vec![0xFE52, 0x20],
+            vec![0x61, 0xFE52, 0x45, 0xFE53, 0x20]
+        ]),
+        "a character the keymap has a dead key for is typed with it"
+    );
+    assert_eq!(*pasted.lock().unwrap(), [("漢".to_string(), 9)]);
+    pasted.lock().unwrap().clear();
+
+    let shift = seat.pressed();
+    send(&h, &["kd,65505"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let held = seat.pressed();
+    assert!(held.len() > shift.len(), "Shift is held on the seat");
+    send(&h, &["co,end,Äö"], A).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        seat.fake_input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|t| t.last().cloned()),
+        Some(vec![0xFFE5, 0xE4, 0xFFE5, 0xF6]),
+        "a capital the keymap carries in lower case alone is its lower case under Caps Lock"
+    );
+    assert_eq!(
+        seat.fake_input_held.lock().unwrap().last(),
+        Some(&shift),
+        "with the held Shift released while KWin types it"
+    );
+    assert_eq!(seat.pressed(), held, "and pressed again after");
+    send(&h, &["ku,65505"], A).await;
+
+    *seat.fake_input.lock().unwrap() = None;
+    for text in ["ö", "ä漢", "漢ä"] {
+        send(&h, &[&format!("co,end,{text}")], A).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert_eq!(
+        *pasted.lock().unwrap(),
+        [
+            ("ö".to_string(), 0),
+            ("ä漢".to_string(), 0),
+            ("漢ä".to_string(), 0)
+        ],
+        "a compositor without it gets each batch as one paste"
+    );
+    h.disconnect().await;
+}
+
 /// The Wayland reset releases what is held, on the worker, behind the keys queued before it.
 #[tokio::test]
 async fn wayland_reset_rides_the_worker() {
@@ -2219,10 +2466,12 @@ async fn back_button_is_one_chord_on_the_queue() {
     );
     assert_eq!(h.state.lock().wl_queue.len(), 2);
     h.on_message("m,1,1,32,0", "primary", A).await;
-    assert_eq!(
-        *seat.buttons.lock().unwrap(),
-        [(272, 1)],
-        "the eraser clicks like the pen tip"
+    assert!(
+        matches!(
+            h.state.lock().wl_queue.back(),
+            Some(KeyItem::Button(_, 272, 1))
+        ),
+        "the eraser clicks like the pen tip, behind the chord"
     );
 }
 
@@ -2311,9 +2560,10 @@ async fn real_x_server_round_trip() {
     h.release_conn(1);
 
     // A layout with a second group: the group is locked around the key and put back.
-    let set = std::process::Command::new("setxkbmap")
+    let set = tokio::process::Command::new("setxkbmap")
         .args(["us,ru"])
         .status()
+        .await
         .unwrap();
     assert!(set.success());
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2354,9 +2604,10 @@ async fn real_x_server_round_trip() {
         .await
         .unwrap();
     assert_eq!(locked, 0, "the lock goes back once its linger ends");
-    let set = std::process::Command::new("setxkbmap")
+    let set = tokio::process::Command::new("setxkbmap")
         .args(["us"])
         .status()
+        .await
         .unwrap();
     assert!(set.success());
 
@@ -2444,8 +2695,8 @@ async fn a_nested_compositor_appearing_after_startup_is_adopted_within_backoff()
     impl super::ClipboardSink for NotifySink {
         async fn handle(&self, _conn: ConnId, _msg: &str) {}
         async fn paste_hold(&self, _keysym: u32) {}
-        async fn paste_text(&self, _text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> bool {
-            false
+        async fn paste_text(&self, _text: &str, _keys: &dyn crate::clipboard::PasteKeys) -> Pasted {
+            Pasted::Failed
         }
         fn notify_app_compositor(&self) {
             self.0.fetch_add(1, Ordering::Relaxed);

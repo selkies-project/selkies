@@ -505,13 +505,10 @@ mod tests {
             .tempdir()
             .expect("tmpdir");
         let script = dir.path().join("xrandr");
-        std::fs::write(
+        crate::session_screens::testing::script(
             &script,
-            format!("#!/bin/sh\ncat <<'LISTING'\n{listing}LISTING\n"),
-        )
-        .expect("script");
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .expect("chmod");
+            &format!("cat <<'LISTING'\n{listing}LISTING"),
+        );
         (dir, script)
     }
 

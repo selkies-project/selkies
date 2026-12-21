@@ -11,7 +11,7 @@ for crate in crates/selkies-rtc crates/pixelflux crates/pcmflux; do
     cargo fuzz build -O
     for target in $(cargo fuzz list); do
       cp "${CARGO_TARGET_DIR:-fuzz/target}/x86_64-unknown-linux-gnu/release/${target}" "$OUT/"
-      if [ -d "fuzz/seeds/${target}" ]; then
+      if [[ -d "fuzz/seeds/${target}" ]]; then
         zip -q -j "$OUT/${target}_seed_corpus.zip" "fuzz/seeds/${target}"/*
       fi
     done

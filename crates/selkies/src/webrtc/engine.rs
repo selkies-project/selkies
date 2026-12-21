@@ -34,21 +34,25 @@
 //! Every channel message is dispatched in arrival order by one consumer per channel through a
 //! bounded queue (`spawn_consumer`): running one handler at a time is what guarantees ordering, as
 //! a key-up finishing before its key-down would stick the key. Compression is negotiated per channel
-//! by the `_gz,1` handshake; every display page and viewer handshakes independently. The input
-//! gates share their prefix lists with the WebSockets gate (`input::authority`), and secure-mode
-//! checks read the live token table per message, so a re-provisioning is honored at once.
+//! by the `_gz,1` handshake; every display page and viewer handshakes independently. `_sent,<n>`
+//! is echoed with its counter, to any role, as on the WebSockets plane: a page's round trip. The
+//! input gates share their prefix lists with the WebSockets gate (`input::authority`), and
+//! secure-mode checks read the live token table per message, so a re-provisioning is honored at
+//! once.
 //!
 //! Lock order: `peers` and `displays` are taken for short sections and never across an await, and
 //! neither is held while taking the other's writers.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
+use pixelflux::sink::StillUpdate;
 use selkies_rtc::dtls::Certificate;
 use selkies_rtc::ice::{IceMuxes, IceTopology, open_muxes};
 use selkies_rtc::rtp::receiver::ReceivedFrame;
@@ -126,6 +130,9 @@ pub trait EngineHost: Send + Sync + 'static {
     }
     /// A peer's input channel opened: greet it on its channel.
     fn data_open(&self, _peer: &str, _channel: &ChannelTx) {}
+    /// A peer's path healed from `Disconnected` on the same connection: say again on its channel
+    /// the state it was greeted with, which may have changed while every message to it was skipped.
+    fn data_healed(&self, _peer: &str, _channel: &ChannelTx) {}
     /// A message past the channel's gates, for the input dialect.
     async fn data_message(&self, _msg: String, _display: &str, _peer: &str) {}
     /// A peer deregistered: what it held is released.
@@ -249,6 +256,8 @@ pub struct PeerEntry {
     /// When its tab hid: absent until a page reports its visibility.
     pub page_hidden_at: Option<Option<f64>>,
     pub page_shown_at: f64,
+    /// What its display had sent (`DisplayGraph::sent`) when its path was cut, while it is.
+    pub cut_at: Option<u64>,
     pub consumers: Vec<JoinHandle<()>>,
     pub queues: HashMap<ChannelKind, mpsc::Sender<Message>>,
     pub mic: Option<MicState>,
@@ -317,6 +326,9 @@ impl PeerTable {
 
 /// A display's media graph.
 pub struct DisplayGraph {
+    /// How many frames and still updates the display has sent, which a peer whose path was cut
+    /// compares across the cut (`PeerEntry::cut_at`).
+    pub sent: AtomicU64,
     pub video_bridge: Arc<PipelineBridge<Arc<EncodedFrame>>>,
     pub video_relay: Arc<MediaRelay<Arc<EncodedFrame>>>,
     pub audio_bridge: Option<Arc<PipelineBridge<AudioItem>>>,
@@ -573,6 +585,7 @@ impl RtcEngine {
         let (audio_bridge, audio_relay) = audio.unzip();
         let (stereo_bridge, stereo_relay) = stereo.unzip();
         let graph = Arc::new(DisplayGraph {
+            sent: AtomicU64::new(0),
             video_bridge,
             video_relay,
             audio_bridge,
@@ -587,14 +600,37 @@ impl RtcEngine {
 
     /// A display's frame, on the capture's fan-out task.
     pub fn consume_video(&self, display_id: &str, frame: Arc<EncodedFrame>) {
-        let bridge = self
-            .displays
-            .lock()
-            .get(display_id)
-            .map(|g| g.video_bridge.clone());
+        let bridge = self.displays.lock().get(display_id).map(|g| {
+            g.sent.fetch_add(1, Ordering::Relaxed);
+            g.video_bridge.clone()
+        });
         if let Some(bridge) = bridge {
             let keyframe = frame.keyframe;
             bridge.set_data(frame, keyframe);
+        }
+    }
+
+    /// A display's still screen updates, toward every page of the display whose input channel
+    /// takes them (`ChannelTx::send_still`).
+    pub fn consume_still(&self, display_id: &str, updates: &[StillUpdate]) {
+        if let Some(graph) = self.displays.lock().get(display_id) {
+            graph.sent.fetch_add(1, Ordering::Relaxed);
+        }
+        let channels: Vec<ChannelTx> = self
+            .peers
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.display_id == display_id && p.state == PeerState::Connected)
+            .filter_map(|(_, p)| p.channel.clone().filter(ChannelTx::is_open))
+            .collect();
+        if channels.is_empty() {
+            return;
+        }
+        for update in updates {
+            let message = crate::ws::protocol::still_message(update);
+            for channel in &channels {
+                channel.send_still(update, message.clone());
+            }
         }
     }
 
@@ -929,6 +965,7 @@ impl RtcEngine {
                 held_owner_messages: HashMap::new(),
                 page_hidden_at: None,
                 page_shown_at: 0.0,
+                cut_at: None,
                 consumers,
                 queues,
                 mic: mic_wanted.then(MicState::default),
@@ -1125,18 +1162,46 @@ impl RtcEngine {
 
     /// React to a peer's connection state: the closed branch is the teardown point of a peer whose
     /// client vanished without a session end.
-    async fn on_connection_state(self: &Arc<Self>, peer_id: &str, state: PeerState) {
-        let (client_type, display, handle) = {
+    ///
+    /// A path that heals from `Disconnected` on the same connection asks its display for a key
+    /// frame where the display sent anything while the path was cut. What it sent then is lost,
+    /// and on a still screen nothing follows to show it: neither the frames of a change, which the
+    /// page can learn of only from a later packet, nor the still screen's clears and tiles, which
+    /// are said once. The key frame brings the video up to date and restarts the still screen
+    /// (`pixelflux::still`), whose reset drops every tile the page holds before the tiles of the
+    /// screen as it stands are sent again. A cut path is sent nothing meanwhile, so it holds
+    /// nothing for the heal to drain, and a cut through which the display sent nothing costs no
+    /// key frame.
+    pub(crate) async fn on_connection_state(self: &Arc<Self>, peer_id: &str, state: PeerState) {
+        let display = self.peers.lock().get(peer_id).map(|e| e.display_id.clone());
+        let sent = display.as_deref().map_or(0, |d| {
+            self.displays
+                .lock()
+                .get(d)
+                .map_or(0, |g| g.sent.load(Ordering::Relaxed))
+        });
+        let (client_type, display, handle, healed, missed, channel) = {
             let mut peers = self.peers.lock();
             let Some(entry) = peers.get_mut(peer_id) else {
                 debug!(target: "webrtc", "No peer connection found for state {state:?} of {peer_id}");
                 return;
             };
-            entry.state = state;
+            let was = std::mem::replace(&mut entry.state, state);
+            let missed = match state {
+                PeerState::Disconnected if was != PeerState::Disconnected => {
+                    entry.cut_at = Some(sent);
+                    false
+                }
+                PeerState::Connected => entry.cut_at.take().is_some_and(|at| at != sent),
+                _ => false,
+            };
             (
                 entry.client_type,
                 entry.display_id.clone(),
                 entry.peer.clone(),
+                was == PeerState::Disconnected && state == PeerState::Connected,
+                missed,
+                entry.channel.clone().filter(ChannelTx::is_open),
             )
         };
         match state {
@@ -1145,6 +1210,12 @@ impl RtcEngine {
                 warn!(target: "webrtc", "Peer connection disconnected: {peer_id} ({})", client_type.as_str());
             }
             PeerState::Connected => {
+                if missed {
+                    self.host().request_idr(&display).await;
+                }
+                if healed && let Some(channel) = &channel {
+                    self.host().data_healed(peer_id, channel);
+                }
                 self.host().start_display_media(&display).await;
                 info!(target: "webrtc", "Peer connection established for {peer_id} ({}).", client_type.as_str());
             }
@@ -1462,8 +1533,9 @@ impl RtcEngine {
     /// Pre-filter one channel message before the input dialect, in order: a gzip'd payload is
     /// inflated under a bound (the negotiated size caps only the compressed form), any other binary
     /// frame dropped, said once per peer, since every verb is text; `_gz,1` marks the channel and is
-    /// echoed; a controller's `_stats` says whether its stats are open, a viewer's is dropped; a
-    /// viewer's `SETTINGS` is connection sync only; a viewer sends only the allow-listed messages,
+    /// echoed; `_sent,<n>` is echoed with its counter; a controller's `_stats` says whether its
+    /// stats are open, a viewer's is dropped; a viewer's `SETTINGS` is connection sync only; a
+    /// viewer sends only the allow-listed messages,
     /// a read-write collaborator also the keyboard, mouse, and clipboard set, with blur and
     /// visibility noise dropped silently; the secure-mode and gamepad gates apply; `STOP_VIDEO`,
     /// `START_VIDEO`, `STOP_AUDIO`, and `START_AUDIO` pause this peer alone (audio ahead of the viewer
@@ -1527,6 +1599,24 @@ impl RtcEngine {
             if let Some(channel) = channel {
                 channel.set_gz();
                 channel.send_text("_gz,1");
+            }
+            return;
+        }
+        if msg == "_stillparts,1" {
+            if let Some(channel) = channel {
+                channel.join_still_parts();
+            }
+            return;
+        }
+        if msg == "_still,1" {
+            if let Some(channel) = channel {
+                channel.start_still();
+            }
+            return;
+        }
+        if let Some(n) = msg.strip_prefix("_sent,") {
+            if let (Ok(n), Some(channel)) = (n.parse::<u64>(), channel) {
+                channel.send_text(format!("_sent,{n}"));
             }
             return;
         }
@@ -1712,7 +1802,10 @@ impl RtcEngine {
     }
 
     /// Tell the primary's controller pages, or one channel, `kind` with its `payload`
-    /// (`print_document`, `file_dialog`, ...); how many were told.
+    /// (`print_document`, `file_dialog`, ...); how many were told. A page whose connection reads
+    /// `disconnected` is among them, since its channel stays open and delivers once the connection
+    /// heals: an event, as a file dialog that closed, reaches it then, which the greeting of a
+    /// healed page ([`EngineHost::data_healed`]) does not repeat, as it does what is still pending.
     pub fn send_announcement(
         &self,
         kind: &str,
@@ -1725,8 +1818,18 @@ impl RtcEngine {
                 1
             }
             None => {
-                let channels = self.controller_channels(Some("primary"), false);
-                for (_, channel) in &channels {
+                let channels: Vec<ChannelTx> = self
+                    .peers
+                    .lock()
+                    .iter()
+                    .map(|(_, p)| p)
+                    .filter(|p| {
+                        p.client_type == ClientType::Controller && p.display_id == "primary"
+                    })
+                    .filter(|p| matches!(p.state, PeerState::Connected | PeerState::Disconnected))
+                    .filter_map(|p| p.channel.clone().filter(ChannelTx::is_open))
+                    .collect();
+                for channel in &channels {
                     channel.send_typed(kind, payload);
                 }
                 channels.len()

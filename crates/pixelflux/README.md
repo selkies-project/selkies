@@ -191,6 +191,18 @@ start; a display grown on a virtual monitor keeps its session's token in
 `portal-virtual-restore-token` beside it. `libpipewire-0.3` is loaded at run time as for the virtual camera; the bus client is pure
 Rust.
 
+A host with no monitor at all, as GNOME Shell and Mutter start `--headless`, has nothing for a
+portal session to share, and GNOME's backend would ask its consent on a screen nobody sees. Where
+Mutter's own `org.gnome.Mutter.RemoteDesktop` and `org.gnome.Mutter.ScreenCast` answer on the
+session bus with every method the session calls, read by introspection since Mutter keeps their
+`Version` while their methods change, and DisplayConfig answers, the one display opens Mutter's own
+session instead: a remote-desktop session carries the keyboard and pointer, and a screen-cast
+session linked to it records a virtual monitor at the display's size, read through the user's own
+PipeWire socket (`$PIPEWIRE_REMOTE`, else `pipewire-0` under `XDG_RUNTIME_DIR`). Mutter refuses
+that session while the shell inhibits remote access, as an ordinary desktop does, so such a host,
+and a Mutter that lacks a method, stays on the path it takes without it. A session Mutter ends, as
+GNOME's stop button does, is reopened as a lost portal session is.
+
 Displays map onto host outputs by rank, so multi-display capture needs the host to expose that
 many outputs: `ScreenCapture.output_capacity()` reports the host's output count (`-1` when
 self-compositing, where outputs are created on demand), and `create_output` refuses ids the
@@ -336,7 +348,7 @@ settings.omit_stripe_headers = True
 Points to code against:
 
 - The frame kind is not in the bytes. A key frame is told by its IDR NAL unit (type 5). `reference_frame_id` is -1 on a key frame only where the session tracks references; a session that does not (a hardware encoder that cannot invalidate a reference) reports -2 on every frame. The sequence and picture parameter sets are repeated on every key frame, so a decoder configured from any key frame can start there.
-- The GOP is infinite unless `keyframe_interval_s` is positive, so a key frame comes only when asked: at the start, from `capture.request_idr_frame()`, or from the cleanup and recovery policies. Tegra's encoder and a stateful V4L2 device are the exception: they code a key frame every ten seconds where `keyframe_interval_s` is 0, and no further apart than 600 frames at any interval. A resize also starts the stream again on a key frame, and so do these changes: on NVENC a rate or frame rate that raises the level the stream declares; on VA-API a changed `target_fps`, a changed `video_vbv_multiplier` at a constant rate, or a `video_bitrate_kbps` past the declared level, while one within it goes out with the next picture; on libx264 a changed `target_fps` or `video_reference_frames`, either of which reopens the encoder; and on OpenH264 at a constant quality any move of its quantizer, a cleanup's included, since it takes a new one only by rebuilding. A client that joins late, reconnects, or resets its decoder must call `request_idr_frame()`, and a decoder must not be fed delta frames before the key frame that follows.
+- The GOP is infinite unless `keyframe_interval_s` is positive, so a key frame comes only when asked: at the start, from `capture.request_idr_frame()`, or from the cleanup and recovery policies. Tegra's encoder and a stateful V4L2 device are the exception: they code a key frame every ten seconds where `keyframe_interval_s` is 0, and no further apart than 600 frames at any interval. A resize also starts the stream again on a key frame, and so do these changes: on NVENC a rate or frame rate that raises the level the stream declares; on VA-API a changed `target_fps`, a changed `video_vbv_multiplier` at a constant rate, or a `video_bitrate_kbps` past the declared level, while one within it goes out with the next picture; on libx264 a changed `target_fps` or `video_reference_frames`, either of which reopens the encoder; on x265 a changed `target_fps`, a finer `video_crf`, a rate that moves the level or tier the stream declares, and on an x265 without the patches under `patches/x265` any rate or quality change; and on OpenH264 at a constant quality any move of its quantizer, a cleanup's included, since it takes a new one only by rebuilding. A client that joins late, reconnects, or resets its decoder must call `request_idr_frame()`, and a decoder must not be fed delta frames before the key frame that follows.
 - A software encoder that does not honor the request still labels the frame by what it produced, so decide on the frame that arrives rather than on the request.
 - NVENC is configured without access unit delimiters, so a unit begins at its first parameter-set or slice NAL unit.
 
@@ -432,6 +444,7 @@ than by a setting, so the capture says what it settled on instead of leaving it 
 | `encoder_reason` | why the session does not encode in hardware: the refusal the hardware session answered with, software encoding being selected, or a session given up after repeated errors |
 | `codec`, `fullcolor`, `striped` | what the stream is, after any demotion |
 | `gpu`, `driver`, `encode_node` | the device a hardware session encodes on |
+| `width`, `height` | Wayland only: the size the capture runs at, a host compositor's own where it keeps it |
 | `renderer`, `render_node`, `render_gpu`, `renderer_reason` | Wayland only: `gl` or `pixman`, the node and GPU the compositor renders on, and why it renders in software |
 
 The description follows the capture: a session that demotes itself mid-stream (zero-copy to
@@ -548,7 +561,7 @@ configured sinks at once:
 from pixelflux import VirtualCamera, VirtualCameraSettings
 
 settings = VirtualCameraSettings()
-settings.socket_path = "/run/user/1000/selkies_webcam0.sock"   # what the interposer connects to (default: $XDG_RUNTIME_DIR, else /tmp)
+settings.socket_path = "/run/user/1000/selkies_webcam0.sock"   # what the interposer connects to (default: $XDG_RUNTIME_DIR, else /tmp/selkies-<uid>)
 settings.width, settings.height = 1280, 720          # frames are scaled and letterboxed to fit
 settings.pixel_format = "I420"                       # "I420", "NV12", "YUYV" or "MJPEG" (an MJPEG uplink passes through)
 settings.device_path = "auto"                        # "", "auto", or a /dev/videoN to mirror into
@@ -577,7 +590,7 @@ export PIXELFLUX_CU=5000
 export PIXELFLUX_CU_TOKEN="$(openssl rand -hex 32)"
 ```
 
-A caller drives the desktop with its owner's full authority, so every request carries a bearer token and the server does not start without one: set `PIXELFLUX_CU_TOKEN` beside `PIXELFLUX_CU`, or pass it to `start_computer_use(bind, token)` when a script starts the server itself, and send it as `Authorization: Bearer <token>` (401 without it). A bare port is served on the loopback addresses only (`127.0.0.1,::1`), which every account on the host can reach; name the addresses to listen on as comma-separated `host:port` entries to open it to other hosts, `PIXELFLUX_CU=0.0.0.0:5000,[::]:5000` for every interface. A recording `/record_start` names is an MP4's, its name ending in `.mp4` in any case of the letters (another is a bad request, 400, answered before anything is made), and a file name inside `PIXELFLUX_RECORD_DIR`, refused when that is unset; without a name it goes to `PIXELFLUX_RECORD`, else a timestamped file in that directory, the session's `XDG_RUNTIME_DIR`, or `/tmp`, readable by its owner alone; a file already at that name is written only if it is the owner's and has no other name. The recording's audio comes from `PIXELFLUX_RECORD_AUDIO` alone: an `audio_socket` in the request's body is accepted and ignored.
+A caller drives the desktop with its owner's full authority, so every request carries a bearer token and the server does not start without one: set `PIXELFLUX_CU_TOKEN` beside `PIXELFLUX_CU`, or pass it to `start_computer_use(bind, token)` when a script starts the server itself, and send it as `Authorization: Bearer <token>` (401 without it). A bare port is served on the loopback addresses only (`127.0.0.1,::1`), which every account on the host can reach; name the addresses to listen on as comma-separated `host:port` entries to open it to other hosts, `PIXELFLUX_CU=0.0.0.0:5000,[::]:5000` for every interface. A recording `/record_start` names is an MP4's, its name ending in `.mp4` in any case of the letters (another is a bad request, 400, answered before anything is made), and a file name inside `PIXELFLUX_RECORD_DIR`, refused when that is unset; without a name it goes to `PIXELFLUX_RECORD`, else a timestamped file in that directory, the session's `XDG_RUNTIME_DIR`, or `/tmp/selkies-<uid>`, a directory of the user's own (mode 0700, refused otherwise), readable by its owner alone; a file already at that name is written only if it is the owner's and has no other name. The recording's audio comes from `PIXELFLUX_RECORD_AUDIO` alone: an `audio_socket` in the request's body is accepted and ignored.
 
 When using Computer Use, call `ensure_wayland_display()` before starting a capture to bring the compositor socket up early — this lets apps launched alongside your script connect to `WAYLAND_DISPLAY` immediately. GPU auto-selection (`auto_gpu` on `CaptureSettings`) works normally; the screenshot path forces a single-frame CPU readback when the GPU is in zero-copy mode, started on the compositor and finished by the caller where the GPU allows it (see [Screenshots](#screenshots)).
 

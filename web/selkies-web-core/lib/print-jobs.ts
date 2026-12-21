@@ -8,7 +8,11 @@
  * Documents printed in the session, delivered as PDFs.
  *
  * The server announces each document that lands in its print spool. It is
- * fetched once, which takes it out of the spool, handed to the dashboards
+ * fetched once, which takes it out of the spool, so an announcement that
+ * comes again while its fetch is under way is the same document said twice
+ * (a WebRTC path healing delivers what it held and the server tells the page
+ * what is pending) and is dropped; one that comes after finds it taken. It is
+ * handed to the dashboards
  * as a blob URL on the `printDocument` window message, and opened in the
  * browser's print dialog when automatic printing is on. A dashboard's
  * `printRequest` message prints one again.
@@ -98,6 +102,7 @@ export interface PrintJobs {
  */
 export function createPrintJobs({ automatic }: PrintJobsOptions): PrintJobs {
     let auto = !!automatic;
+    const fetching = new Set<string>();
     return {
         /**
          * Fetches the document the server announced and hands it to the
@@ -107,8 +112,10 @@ export function createPrintJobs({ automatic }: PrintJobsOptions): PrintJobs {
          * @param sizeBytes Its size, as announced.
          */
         async announce(name: string, sizeBytes: number): Promise<void> {
+            if (fetching.has(name)) return;
             const url = new URL('api/print/' + encodeURIComponent(name), window.location.href).href;
             let blob: Blob;
+            fetching.add(name);
             try {
                 const response = await fetch(url, { headers: sessionAuthHeaders(), credentials: 'same-origin' });
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -116,6 +123,8 @@ export function createPrintJobs({ automatic }: PrintJobsOptions): PrintJobs {
             } catch (e) {
                 console.warn(`Printed document ${name} (${sizeBytes} bytes) was not fetched: ${errorMessage(e)}`);
                 return;
+            } finally {
+                fetching.delete(name);
             }
             const objectUrl = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
             fetchedDocuments.add(objectUrl);

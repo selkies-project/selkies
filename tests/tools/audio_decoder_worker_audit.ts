@@ -11,7 +11,12 @@
  * decoder whose output lags each decode, so it is pinned that a sound's PCM,
  * the server's bare quiet mark behind it (arriving while that decode is still
  * in flight), and the silent frame that ends the sound reach the worklet's
- * port in that order, the last one marked quiet.
+ * port in that order, the last one marked quiet; and that the socket's word that
+ * the server paces a path starving the audio reaches the worklet once each time
+ * it changes, in order with the PCM; and that every decoder, a stereo
+ * stream's and each elementary stream's of a surround one, is configured with
+ * the OpusHead of its mono or stereo stream, without which WebKit's GStreamer
+ * decoder fails every packet.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -33,6 +38,7 @@ function check(label: string, ok: boolean, detail = ''): void {
 interface ToWorklet {
   audioData?: ArrayBuffer;
   quiet?: boolean;
+  path?: string;
 }
 
 /** A message the worker takes on its own port or on the audio port it is handed. */
@@ -55,6 +61,8 @@ interface StandInFrame {
 }
 
 const toWorklet: ToWorklet[] = [];
+// The description of each configure, in order.
+const configured: (ArrayBuffer | undefined)[] = [];
 const scope: WorkerScope = { postMessage() {}, onmessage: null, close() {} };
 Object.assign(globalThis, {
   self: scope,
@@ -67,7 +75,10 @@ Object.assign(globalThis, {
     state = 'unconfigured';
     constructor({ output }: { output: (frame: StandInFrame) => void }) { this.output = output; }
     static isConfigSupported(): Promise<{ supported: boolean }> { return Promise.resolve({ supported: true }); }
-    configure(): void { this.state = 'configured'; }
+    configure(config: { description?: ArrayBuffer }): void {
+      configured.push(config.description);
+      this.state = 'configured';
+    }
     decode(chunk: { data: ArrayBuffer }): void {
       const bytes = new Uint8Array(chunk.data).length;
       setTimeout(() => this.output({
@@ -90,9 +101,9 @@ await message({ type: 'init', data: { initialPipelineStatus: true, channels: 2 }
 message({ type: 'pcmPort', port: { postMessage: (m: ToWorklet) => toWorklet.push(m) } });
 const audioIn: { onmessage: ((event: WorkerEvent) => void) | null } = { onmessage: null };
 message({ type: 'audioIn', port: audioIn });
-const send = (bytes: number[]): void => {
+const send = (bytes: number[], path = 'wide'): void => {
   if (!audioIn.onmessage) throw new Error('the worker listens on no audio port');
-  audioIn.onmessage({ data: { buffer: new Uint8Array(bytes).buffer } });
+  audioIn.onmessage({ data: { buffer: new Uint8Array(bytes).buffer, path } });
 };
 send([0x01, 0x00, 0xfc, 1, 2, 3]);
 send([0x01, 0x80]);
@@ -104,5 +115,38 @@ const seq = toWorklet.map((m) => m.audioData
 check('the sound, the mark that waited for its decode, then the frame that ends it, marked quiet',
   JSON.stringify(seq) === JSON.stringify(['audio:4', 'mark', 'ending:2']),
   `[${seq.map((s) => `'${s}'`).join(', ')}]`);
+
+// The path: told as it changes, not with every packet.
+toWorklet.length = 0;
+send([0x01, 0x00, 0xfc, 5], 'starved');
+await new Promise((resolve) => setTimeout(resolve, 20));
+send([0x01, 0x00, 0xfc, 5, 6], 'starved');
+await new Promise((resolve) => setTimeout(resolve, 20));
+send([0x01, 0x00, 0xfc, 5, 6, 7], 'wide');
+await new Promise((resolve) => setTimeout(resolve, 50));
+const told = toWorklet.map((m) => (m.path !== undefined ? `path:${m.path}` : m.audioData ? 'audio' : 'other'));
+check('the path reaches the worklet once as it changes, in order with the PCM',
+  JSON.stringify(told) === JSON.stringify(['path:starved', 'audio', 'audio', 'path:wide', 'audio']),
+  `[${told.map((s) => `'${s}'`).join(', ')}]`);
+
+/** A description read as an OpusHead: its channels where it is a family-0 head at 48 kHz with no pre-skip, else what it is. */
+const head = (description: ArrayBuffer | undefined): string => {
+  if (!description) return 'none';
+  const u8 = new Uint8Array(description);
+  const dv = new DataView(description);
+  const ok = u8.length === 19 && String.fromCharCode(...u8.subarray(0, 8)) === 'OpusHead' && u8[8] === 1
+    && dv.getUint16(10, true) === 0 && dv.getUint32(12, true) === 48000 && dv.getInt16(16, true) === 0 && u8[18] === 0;
+  return ok ? `head:${u8[9]}` : `other:${u8.length}`;
+};
+check('the stereo decoder is configured with the OpusHead of a stereo stream',
+  configured.length === 1 && head(configured[0]) === 'head:2', configured.map(head).join(','));
+configured.length = 0;
+const surround = new Uint8Array(27);
+surround.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1, 6]);
+surround[18] = 1; surround[19] = 4; surround[20] = 2;
+surround.set([0, 4, 1, 2, 3, 5], 21);
+await message({ type: 'init', data: { initialPipelineStatus: true, channels: 6, description: surround.buffer } });
+check('each elementary stream of 5.1 is configured with the OpusHead of its stereo or mono stream',
+  configured.map(head).join(',') === 'head:2,head:2,head:1,head:1', configured.map(head).join(','));
 console.log(`[audio-decoder-worker] ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

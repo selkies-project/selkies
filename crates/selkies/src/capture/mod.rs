@@ -9,6 +9,10 @@
 //! `FrameSink` and fan out over a tokio broadcast channel to every relay that subscribed,
 //! each stripe's bytes shared with the encoder's buffer and never copied.
 //!
+//! The exact pixels of a still screen (`pixelflux::still`) ride the same channel, as batches of
+//! their own ahead of the frame whose stamp they carry, so a page is told a part of its picture
+//! went stale no later than it is sent the frame that changed it.
+//!
 //! The channel never blocks the deliver thread: a subscriber that falls behind loses the
 //! oldest frames from its own view of the channel and learns it did (`Lagged`), which is
 //! what a per-client relay uses to resynchronize, so one slow client can never back
@@ -20,15 +24,19 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use log::debug;
-use pixelflux::sink::{Frame, FrameSink};
+use pixelflux::sink::{Frame, FrameSink, StillUpdate};
 use pixelflux::{CaptureSettings, Error, LiveTunables, ScreenCapture, StreamInfo, StreamStats};
 use tokio::sync::broadcast;
 
 use crate::core::DisplayId;
 
-/// Every stripe of one encoded frame, in capture order, as pixelflux delivered it.
+pub mod still;
+
+/// Every stripe of one encoded frame, in capture order, as pixelflux delivered it, or the still
+/// screen's updates handed over ahead of one, in a batch with no frames.
 pub struct FrameBatch {
     pub frames: Vec<Frame>,
+    pub still: Vec<StillUpdate>,
 }
 
 impl FrameBatch {
@@ -79,7 +87,17 @@ impl FrameSink for Fanout {
     fn frames(&self, frames: Vec<Frame>) {
         // No receiver is an ordinary moment (a capture outliving its last client); the
         // batch is dropped with it.
-        let _ = self.tx.send(Arc::new(FrameBatch { frames }));
+        let _ = self.tx.send(Arc::new(FrameBatch {
+            frames,
+            still: Vec::new(),
+        }));
+    }
+
+    fn still(&self, still: Vec<StillUpdate>) {
+        let _ = self.tx.send(Arc::new(FrameBatch {
+            frames: Vec::new(),
+            still,
+        }));
     }
 }
 
@@ -167,6 +185,10 @@ impl DisplayCapture {
         self.capture.update_framerate(fps)
     }
 
+    pub fn update_display_rate(&self, fps: f64) -> Result<(), Error> {
+        self.capture.update_display_rate(fps)
+    }
+
     pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
         self.capture.update_vbv_multiplier(multiplier)
     }
@@ -225,6 +247,7 @@ mod tests {
             reference: Reference::None,
         }]);
         let batch = rx.try_recv().unwrap();
+        assert!(batch.still.is_empty());
         assert_eq!(batch.frame_id(), Some(7));
         let bytes = frame_bytes(&batch.frames[0]);
         assert_eq!(bytes.as_ptr(), data.as_ptr());

@@ -1875,6 +1875,7 @@ fn embedded_client() -> Option<WebClient> {
             ("selkies-core.js", core.as_bytes()),
             ("manifest.json", b"{\"name\":\"Selkies\"}"),
             ("favicon.ico", b"\x00\x00\x01\x00"),
+            ("unfocused.svg", b"<svg/>"),
             ("assets/app-abc123.js", app.as_bytes()),
             ("assets/inter-abc123.woff2", &font),
         ],
@@ -3879,48 +3880,145 @@ async fn the_deployment_names_and_icons_the_installed_app() {
     app.stop().await;
 }
 
-/// A web root that names the app in its own manifest keeps that name while `ui_title` is left
-/// to its default, the rule the page's tab follows, and an operator's `ui_title` still names
-/// it over the web root's.
+/// `ui_unfocused_image` stands in for the image that covers an unfocused page, as the type its
+/// file is and revalidated on every load, and for no other; `none` is an empty image, and
+/// `logo`, nothing, or a file that cannot be read the client's own logo.
 #[tokio::test]
-async fn a_web_roots_own_name_stands_until_the_operator_sets_ui_title() {
+async fn the_deployment_picks_the_image_that_covers_an_unfocused_page() {
+    let dir = crate::http::testing::tempfile_dir("selkies-ui-unfocused-");
+    let image = dir.join("cover.png");
+    image::RgbaImage::new(3, 2).save(&image).unwrap();
+    let png = String::from_utf8_lossy(&std::fs::read(&image).unwrap()).into_owned();
+    let image = image.to_string_lossy().into_owned();
+    let missing = dir.join("missing.png").to_string_lossy().into_owned();
+    for (setting, kind, body) in [
+        (image, "image/png", png.as_str()),
+        (missing, "image/svg+xml", "<svg/>"),
+        (String::new(), "image/svg+xml", "<svg/>"),
+        ("logo".into(), "image/svg+xml", "<svg/>"),
+        (
+            "none".into(),
+            "image/svg+xml",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+        ),
+    ] {
+        let config = HttpConfig {
+            ui_unfocused_image: setting.clone(),
+            ..HttpConfig::default()
+        };
+        let state = AppState::new(config, FixedSupervisor::new(None, &[]))
+            .with_web_client(embedded_client());
+        let app = TestServer::start(build(state, Vec::new())).await;
+        let r = app.call("GET", "/unfocused.svg", &[]).await;
+        assert_eq!(r.status, 200, "{setting:?}");
+        assert_eq!(r.header("content-type"), Some(kind), "{setting:?}");
+        assert_eq!(r.header("cache-control"), Some("no-cache"), "{setting:?}");
+        assert_eq!(r.body, body, "{setting:?}");
+        let r = app.call("GET", "/favicon.ico", &[]).await;
+        assert_eq!(r.body, "\0\0\u{1}\0", "the icons are left alone");
+        app.stop().await;
+    }
+}
+
+/// A web root that names the app in its manifest and page keeps those names while the operator
+/// names nothing, and its page is served as it is. An operator's `ui_app_name` names the installed
+/// app and the page over the web root's names and over `ui_title`; left unset or blank, `ui_title`
+/// names them where it is set. The page is named at `/` and `/index.html` alike.
+#[tokio::test]
+async fn ui_app_name_names_the_app_and_its_page_over_ui_title_and_the_web_roots_names() {
     let root = crate::http::testing::tempfile_dir("selkies-manifest-name-");
-    std::fs::write(root.join("index.html"), "<!doctype html>").unwrap();
+    let page = r#"<!doctype html><html><head><meta charset="utf-8"><title>Kiosk</title></head><body>kiosk</body></html>"#;
+    std::fs::write(root.join("index.html"), page).unwrap();
     std::fs::write(
         root.join("manifest.json"),
         r#"{"name":"Kiosk","short_name":"K"}"#,
     )
     .unwrap();
-    let serve = |config: HttpConfig| {
-        let state = AppState::new(config, FixedSupervisor::new(None, &[]))
-            .with_web_client(Some(WebClient::Directory(root.clone())));
-        async move {
-            let app = TestServer::start(build(state, Vec::new())).await;
-            let body = app.call("GET", "/manifest.json", &[]).await.body;
-            app.stop().await;
-            serde_json::from_str::<serde_json::Value>(&body).unwrap()
-        }
-    };
-
-    let settings = |title: Option<&'static str>| {
-        crate::settings::Settings::parse(&[], &move |name| match name {
+    for (app_name, ui_title, named) in [
+        (None, None, None),
+        (None, Some("Board"), Some("Board")),
+        (Some(""), Some("Board"), Some("Board")),
+        (Some("  "), Some("Board"), Some("Board")),
+        (Some("Desk"), Some("Board"), Some("Desk")),
+        (Some("Desk"), None, Some("Desk")),
+    ] {
+        let case = format!("ui_app_name {app_name:?}, ui_title {ui_title:?}");
+        let settings = crate::settings::Settings::parse(&[], &move |name| match name {
             "SELKIES_ENABLE_BASIC_AUTH" => Some("false".into()),
-            "SELKIES_UI_TITLE" => title.map(str::to_string),
+            "SELKIES_UI_APP_NAME" => app_name.map(str::to_string),
+            "SELKIES_UI_TITLE" => ui_title.map(str::to_string),
             _ => None,
-        })
+        });
+        let state = AppState::new(
+            HttpConfig::from_settings(&settings),
+            FixedSupervisor::new(None, &[]),
+        )
+        .with_web_client(Some(WebClient::Directory(root.clone())));
+        let app = TestServer::start(build(state, Vec::new())).await;
+        let manifest = app.call("GET", "/manifest.json", &[]).await.json();
+        let (name, short_name) = named.map_or(("Kiosk", "K"), |name| (name, name));
+        assert_eq!(
+            (&manifest["name"], &manifest["short_name"]),
+            (&json!(name), &json!(short_name)),
+            "{case}"
+        );
+        let titled = page.replace("Kiosk</title>", &format!("{name}</title>"));
+        for path in ["/", "/index.html"] {
+            let r = app.call("GET", path, &[]).await;
+            assert_eq!(r.status, 200, "{case}: {path}");
+            assert_eq!(
+                r.header("cache-control"),
+                Some("no-cache"),
+                "{case}: {path}"
+            );
+            assert_eq!(r.body, titled, "{case}: {path}");
+        }
+        app.stop().await;
+    }
+}
+
+/// The page a deployment names goes out whole and uncompressed, with no validator of the stored
+/// file's, so neither a browser's gzip nor a copy it holds brings back the client's own title.
+#[tokio::test]
+async fn a_named_page_is_served_whole_whatever_the_browser_holds() {
+    let page = format!(
+        "<!doctype html><html><head><title>Selkies</title></head><body>{}</body></html>",
+        "<div>embedded</div>".repeat(64)
+    );
+    let table = super::embedded::leak(&[("index.html", page.as_bytes())], 784_111_777);
+    let stored = table.get("index.html").unwrap().gzip_etag;
+    let stored = stored.expect("the page is stored compressed");
+    let config = HttpConfig {
+        ui_app_name: "Desk & Co".into(),
+        ..HttpConfig::default()
     };
-
-    let manifest = serve(HttpConfig::from_settings(&settings(None))).await;
-    assert_eq!(
-        (&manifest["name"], &manifest["short_name"]),
-        (&json!("Kiosk"), &json!("K"))
-    );
-
-    let titled = serve(HttpConfig::from_settings(&settings(Some("Firefox")))).await;
-    assert_eq!(
-        (&titled["name"], &titled["short_name"]),
-        (&json!("Firefox"), &json!("Firefox"))
-    );
+    let state = AppState::new(config, FixedSupervisor::new(None, &[]))
+        .with_web_client(Some(WebClient::Embedded(table)));
+    let app = TestServer::start(build(state, Vec::new())).await;
+    let held = [
+        ("accept-encoding", "gzip"),
+        ("if-none-match", stored),
+        ("if-modified-since", "Fri, 31 Dec 2100 00:00:00 GMT"),
+    ];
+    for path in ["/", "/index.html"] {
+        let r = app.call("GET", path, &held).await;
+        assert_eq!(r.status, 200, "{path}");
+        let validators = [r.header("etag"), r.header("last-modified")];
+        assert_eq!(validators, [None, None], "{path}");
+        assert_eq!(r.header("content-encoding"), None, "{path}");
+        assert_eq!(
+            r.header("content-type"),
+            Some("text/html; charset=utf-8"),
+            "{path}"
+        );
+        assert_eq!(r.header("cache-control"), Some("no-cache"), "{path}");
+        assert_eq!(
+            r.body,
+            page.replace("<title>Selkies</title>", "<title>Desk &amp; Co</title>"),
+            "{path}"
+        );
+    }
+    app.stop().await;
 }
 
 /// A credential the matrix presents, alone.
@@ -4011,6 +4109,7 @@ fn declared_routes(config: &HttpConfig) -> Vec<super::access::Declared> {
         crate::pelorus::routes().declarations(),
         crate::ws::routes().declarations(),
         crate::webrtc::routes().declarations(),
+        crate::media::routes().declarations(),
         super::computer_use::api_routes().declarations(),
         super::computer_use::routes().declarations(),
     ]

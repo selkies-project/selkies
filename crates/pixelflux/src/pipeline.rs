@@ -14,7 +14,7 @@ use crate::CaptureSettings;
 use crate::encoders::session::{HostPlanes, PlaneLayout};
 use crate::encoders::software::{
     EncodedStripe, StripeState, acknowledge_reference, encode_cpu_from, held_input,
-    invalidate_reference, release_input, stripes_held_still,
+    invalidate_reference, release_input, stripes_held_still, stripes_in_burst,
 };
 use crate::encoders::{self, Codec, FrameEncoder, FrameSource};
 use smithay::utils::{Physical, Rectangle};
@@ -1709,7 +1709,7 @@ pub(crate) fn hashed_damage(last: &mut Vec<u64>, hashes: Vec<u64>) -> Damage {
 }
 
 /// The damage of a host frame against the one before it, from its band hash (`hash_bands`).
-fn hash_damage(
+pub(crate) fn hash_damage(
     bands: &mut Vec<StripeState>,
     pixels: &[u8],
     stride: usize,
@@ -2039,6 +2039,13 @@ impl X11Pipeline {
         }
     }
 
+    /// Whether the session streams video with its chroma subsampled, which a still screen's
+    /// exact pixels (`still`) are laid over.
+    pub fn subsamples(&self) -> bool {
+        self.settings.codec.is_video()
+            && !encoders::session_fullcolor(self.hw.as_ref(), &self.settings)
+    }
+
     /// The codec the pipeline actually emits, after any demotion.
     pub fn codec(&self) -> Codec {
         self.settings.codec
@@ -2137,8 +2144,8 @@ impl X11Pipeline {
 
     /// Apply a runtime rate-control / framerate change: the CBR target bitrate + VBV (kbps /
     /// kb; ignored unless CBR is active) and the target fps. NVENC and libvpx reconfigure their
-    /// live session; SVT-AV1 takes a new bitrate live where the library can and re-opens
-    /// otherwise, as x265 and kvazaar always do; a VA-API session takes a constant-rate target
+    /// live session; SVT-AV1 and x265 take a new bitrate live where the library can and re-open
+    /// otherwise, as kvazaar always does; a VA-API session takes a constant-rate target
     /// with the next picture and starts a new sequence for any other change; the CPU path
     /// picks the new values up on the next `process()` (encode_cpu reads the updated settings
     /// and reconfigures its encoder).
@@ -2516,11 +2523,13 @@ impl X11Pipeline {
             );
             if self.settings.codec.is_video() && self.settings.video_streaming_mode && !reported {
                 // As a full frame above: a frame that codes a stripe at the paint-over quality
-                // while it holds still is hashed before it is encoded, and decided on its own
-                // change as well as the one before. Only that frame's rectangles are its own
-                // change, outside which the encoder may code blocks as constant.
+                // while it holds still, or that a constant rate's cleanup or burst sends, is
+                // hashed before it is encoded, and decided on its own change as well as the one
+                // before. Only that frame's rectangles are its own change, outside which the
+                // encoder may code blocks as constant.
                 let hashed = (self.settings.cleans_up()
-                    && stripes_held_still(&self.stripes, &self.settings))
+                    && (stripes_held_still(&self.stripes, &self.settings)
+                        || stripes_in_burst(&self.stripes, &self.settings)))
                 .then(|| {
                     hash_bands(
                         &mut self.bands,

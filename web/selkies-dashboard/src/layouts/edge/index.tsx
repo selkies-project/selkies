@@ -247,7 +247,7 @@ function ProjectLink({ dock, fabSize, shown, bind }: ProjectLinkProps) {
       style={{ left: at.x, top: at.y, transform: shown ? "none" : `translate(${tuck.x}px, ${tuck.y}px) scale(0.5)` }}>
       <Tooltip disableHoverablePopup>
         <TooltipTrigger render={
-          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={d.uiTitle} tabIndex={shown ? 0 : -1} aria-hidden={!shown}
+          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t("projectLinkTitled", { title: d.uiTitle })} tabIndex={shown ? 0 : -1} aria-hidden={!shown}
             className="edge-glass flex size-full items-center justify-center rounded-full border bg-background text-foreground shadow-lg outline-none transition-colors hover:text-primary focus-visible:ring-[3px] focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-black/70" />
         }>
           <SelkiesLogo width={18} height={18} />

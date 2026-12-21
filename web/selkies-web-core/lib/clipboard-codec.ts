@@ -104,8 +104,8 @@ interface DecodedText {
  * @param bytes The bytes to fold in.
  * @returns The digest continued over `bytes`.
  */
-function hashBytes(h: number, bytes: Uint8Array): number {
-    for (let i = 0; i < bytes.length; i++) h = ((h << 5) + h + bytes[i]) | 0;
+export function hashBytes(h: number, bytes: Uint8Array): number {
+    for (let i = 0; i < bytes.length; i++) h = Math.imul(h, 33) + bytes[i];
     return h;
 }
 

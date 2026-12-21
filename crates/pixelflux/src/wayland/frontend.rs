@@ -224,8 +224,7 @@ pub struct WlCapture {
     /// The frame count of the last publish that encodes the retained host frame.
     pub host_retained_use: u64,
     pub recording_sink: Option<Arc<crate::recording_sink::RecordingSink>>,
-    pub deliver_tx:
-        Option<std::sync::mpsc::SyncSender<Vec<crate::encoders::software::EncodedStripe>>>,
+    pub deliver_tx: Option<std::sync::mpsc::SyncSender<crate::sink::Delivery>>,
     pub deliver_join: Option<std::thread::JoinHandle<()>>,
     /// Raised at teardown so the deliver thread stops calling the sink and
     /// only drains: its exit is then bounded by the one in-flight call.
@@ -301,6 +300,36 @@ pub fn callback_root(popups: &PopupManager, surface: &WlSurface) -> WlSurface {
     match popups.find_popup(&root) {
         Some(kind) => smithay::desktop::find_popup_root_surface(&kind).unwrap_or(root),
         None => root,
+    }
+}
+
+/// Puts every surface drawn from `root` on `output` at its scale: the surface, its subsurfaces and
+/// its popups with theirs enter the output and take its preferred buffer scale, and each
+/// fractional scale object among them its preferred scale, wherever in the tree the client bound
+/// one (Firefox binds it on a subsurface of its toplevel).
+pub fn show_on_output(root: &WlSurface, output: &Output) {
+    let scale = output.current_scale().fractional_scale();
+    let popups =
+        PopupManager::popups_for_surface(root).map(|(popup, _)| popup.wl_surface().clone());
+    for tree in std::iter::once(root.clone()).chain(popups) {
+        with_surface_tree_downward(
+            &tree,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, states, _| {
+                output.enter(surface);
+                smithay::wayland::compositor::send_surface_state(
+                    surface,
+                    states,
+                    scale.ceil() as i32,
+                    smithay::utils::Transform::Normal,
+                );
+                smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
+                    fs.set_preferred_scale(scale);
+                });
+            },
+            |_, _, _| true,
+        );
     }
 }
 
@@ -412,6 +441,22 @@ impl WlCapture {
             .map(|at| at + period.mul_f64(SOURCE_WAIT_PERIODS))
     }
 
+    /// Until when a stream thinner than its display (`CaptureSettings::thins_stream`) holds
+    /// its next frame (`FramePace::thinned_until`). None where it may render now.
+    ///
+    /// The display keeps its own period for everything its clients see (the windows, the
+    /// frame callbacks on their boundaries, the output's refresh), and only the frames it
+    /// renders and encodes are thinned, so an application drawing on frame callbacks keeps the
+    /// display's rate whatever the stream's: one whose clock is its frames (a game stepping
+    /// once a frame) would otherwise run as much slower.
+    pub fn stream_hold(&self, now: Instant) -> Option<Instant> {
+        if !self.settings.thins_stream() {
+            return None;
+        }
+        self.pace
+            .thinned_until(crate::frame_period(self.settings.target_fps), now)
+    }
+
     /// A frame was rendered: whatever was pending is on it.
     pub fn changes_rendered(&mut self) {
         self.change_pending = false;
@@ -433,8 +478,14 @@ impl WlCapture {
 
     /// When the event loop next has to wake for this capture: the end of a hold where a change
     /// is held, else what the pacing says (`FramePace::next_wake`). A hold never sleeps past the
-    /// next window boundary either, where the clients' frame callbacks go out.
+    /// next window boundary either, where the clients' frame callbacks go out. A stream thinner
+    /// than its display wakes for its next frame (`Self::stream_hold`) and for the boundaries
+    /// before it (`FramePace::thinned_wake`).
     pub fn next_wake(&self, period: std::time::Duration, now: Instant) -> Instant {
+        if self.stream_hold(now).is_some() {
+            let stream = crate::frame_period(self.settings.target_fps);
+            return self.pace.thinned_wake(period, stream, now);
+        }
         if self.change_pending
             && let Some(until) = self.source_wait(period, now)
         {
@@ -563,11 +614,12 @@ pub struct OutputNode {
 }
 
 /// A host-capture layout request in flight for one display: the epoch of the apply it
-/// rode on, the size the capture was configured for, and the geometry readers parked
-/// behind it, answered once the host has decided so they report the size actually
-/// captured (the realized-geometry barrier).
+/// rode on, when it was issued, the size the capture was configured for, and the geometry
+/// readers parked behind it, answered once the host has decided so they report the size
+/// actually captured (the realized-geometry barrier).
 pub struct PendingHostLayout {
     pub epoch: u64,
+    pub issued: std::time::Instant,
     pub want: (i32, i32),
     pub geometry_waiters: Vec<std::sync::mpsc::Sender<(i32, i32, f64)>>,
 }
@@ -1202,6 +1254,10 @@ pub struct AppState {
     /// answer, then re-sizes the capture to the mode the host announces. Emptied with the
     /// host session.
     pub host_layout_pending: std::collections::HashMap<u32, PendingHostLayout>,
+    /// Per display, the epoch of a request settled on the output's own mode because the portal
+    /// stream feeding it had not negotiated a size by `LAYOUT_DEADLINE`; once the stream has
+    /// one, the request is settled again against it. Emptied with the host session.
+    pub host_size_late: std::collections::HashMap<u32, u64>,
     /// Wakes the calloop when a host capture thread has queued a frame, so its display
     /// renders that frame at once (at frame pace, see `FramePace`) rather than on the next
     /// timer tick.
@@ -1255,6 +1311,10 @@ pub struct AppState {
     /// When idle frame callbacks were last serviced, bounding the wake
     /// handler's servicing to frame pace under an input storm.
     pub last_idle_service_at: Option<Instant>,
+    /// A capture started in this dispatch, possibly inside the frame timer's own callback: the
+    /// event loop then fires the timer at once rather than at its pending (often idle) deadline,
+    /// for the capture's first frame and its clients' frame callbacks.
+    pub capture_started: bool,
     /// Deliver threads of stopped captures, joined without blocking the event
     /// loop: the timer tick reaps the finished ones, and the shutdown Barrier
     /// drains the rest so nothing that can attach to Python outlives it.
@@ -1869,19 +1929,7 @@ impl CompositorHandler for AppState {
                 let at = rect.map(|r| (r.x, r.y)).unwrap_or(pos);
                 self.space.map_element(window.clone(), at, false);
                 window.on_commit();
-                target_output.enter(surface);
-                let scale = target_output.current_scale().fractional_scale();
-                with_states(surface, |states| {
-                    smithay::wayland::compositor::send_surface_state(
-                        surface,
-                        states,
-                        scale.ceil() as i32,
-                        smithay::utils::Transform::Normal,
-                    );
-                    smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                        fs.set_preferred_scale(scale);
-                    });
-                });
+                show_on_output(surface, &target_output);
                 let size = window.geometry().size;
                 crate::wayland::wm::window_mapped(
                     self,
@@ -1913,19 +1961,7 @@ impl CompositorHandler for AppState {
                 window.on_commit();
 
                 if !parked {
-                    target_output.enter(surface);
-                    let scale = target_output.current_scale().fractional_scale();
-                    with_states(surface, |states| {
-                        smithay::wayland::compositor::send_surface_state(
-                            surface,
-                            states,
-                            scale.ceil() as i32,
-                            smithay::utils::Transform::Normal,
-                        );
-                        smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                            fs.set_preferred_scale(scale);
-                        });
-                    });
+                    show_on_output(surface, &target_output);
 
                     if let Some(geo_out) = self.output_nodes[node_idx].logical_geometry() {
                         let (expected_w, expected_h) = (geo_out.size.w, geo_out.size.h);
@@ -2595,19 +2631,7 @@ impl AppState {
             {
                 old.leave(&surface);
             }
-            new_output.enter(&surface);
-            let scale = new_output.current_scale().fractional_scale();
-            with_states(&surface, |states| {
-                smithay::wayland::compositor::send_surface_state(
-                    &surface,
-                    states,
-                    scale.ceil() as i32,
-                    smithay::utils::Transform::Normal,
-                );
-                smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                    fs.set_preferred_scale(scale);
-                });
-            });
+            show_on_output(&surface, &new_output);
         }
         if let Some(toplevel) = window.toplevel() {
             let toplevel = toplevel.clone();
@@ -2680,7 +2704,7 @@ impl AppState {
         std::thread::spawn(move || {
             let entries: Vec<(String, Vec<u8>)> = pipes
                 .into_iter()
-                .filter_map(|(mime, reader)| read_selection(reader).map(|bytes| (mime, bytes)))
+                .filter_map(|(mime, reader)| staged_flavor(mime, read_selection(reader)))
                 .collect();
             if (entries.is_empty() && !cleared) || crate::SHUTDOWN.load(Ordering::Relaxed) {
                 return;
@@ -2774,6 +2798,7 @@ impl AppState {
                 let Some(buffer) = buffer_found else { return };
 
                 let shm_result = with_buffer_contents(&buffer, |ptr, len, spec| {
+                    // SAFETY: smithay maps the pool for `len` bytes for the span of this closure.
                     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
                     let mut hasher = DefaultHasher::new();
                     spec.width.hash(&mut hasher);
@@ -3019,6 +3044,14 @@ pub(crate) fn clipboard_flavors(offered: &[String]) -> Vec<String> {
     .chain(CLIPBOARD_SECRET_HINTS.iter().copied().filter(|m| has(m)))
     .map(str::to_string)
     .collect()
+}
+
+/// A staged flavor as the sink gets it: left out where nothing was read, except a password
+/// manager's hint, whose offer alone marks the copy secret.
+fn staged_flavor(mime: String, read: Option<Vec<u8>>) -> Option<(String, Vec<u8>)> {
+    let hint = CLIPBOARD_SECRET_HINTS.contains(&mime.as_str());
+    let bytes = read.or_else(|| hint.then(Vec::new))?;
+    Some((mime, bytes))
 }
 
 /// One staged clipboard flavor read to its end: the source's bytes, or nothing for a source
@@ -3443,14 +3476,21 @@ pub fn output_capture_constraints(
     })
 }
 
-/// Fractional-scale protocol: tells a newly-bound surface the output's current fractional
-/// scale so it renders at the right pixel density.
+/// Fractional-scale protocol: tells a newly-bound surface the current fractional scale of the
+/// output that shows it (the primary's until it is shown) so it renders at the right pixel
+/// density.
 impl FractionalScaleHandler for AppState {
     fn new_fractional_scale(
         &mut self,
         surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) {
-        if let Some(output) = self.primary_output() {
+        let root = callback_root(&self.popups, &surface);
+        let shown = self
+            .output_nodes
+            .iter()
+            .find(|node| shows_surface(&self.space, &node.output, &root))
+            .map(|node| &node.output);
+        if let Some(output) = shown.or_else(|| self.primary_output()) {
             let scale = output.current_scale().fractional_scale();
             with_states(&surface, |states| {
                 smithay::wayland::compositor::send_surface_state(
@@ -3821,6 +3861,28 @@ impl FocusTarget {
             _ => None,
         }
     }
+
+    /// Whether this target's surface belongs to a client being torn down, which no event may
+    /// name ([`client_torn_down`]).
+    fn client_torn_down(&self) -> bool {
+        self.wl_surface()
+            .is_some_and(|surface| client_torn_down(&surface))
+    }
+}
+
+/// Whether `surface` is alive while its client is being torn down.
+///
+/// libwayland destroys a disconnected client's objects one at a time, in id order, after it has
+/// unlinked the client, so a destructor that moves the seat's focus (a toplevel unmapping, which
+/// refocuses the pointer) runs while the client's later objects are still alive: a pointer, a
+/// keyboard, a text input, and the surface an event to them would name. wayland-backend panics
+/// on such an event rather than refuse it, inside libwayland's destructor callback, where the
+/// panic aborts the process. The client no longer resolves from its objects then, which tells
+/// this window apart, and an event naming such a surface is not sent: the seat's state for the
+/// client goes with it. A destroyed surface is not this window; an event to it is refused on its
+/// own, and the seat still clears what it held for it.
+pub(crate) fn client_torn_down(surface: &WlSurface) -> bool {
+    surface.is_alive() && surface.client().is_none()
 }
 
 /// Forward every keyboard event (enter / leave / key / modifiers) to the target that carries
@@ -3834,6 +3896,9 @@ impl FocusTarget {
 /// whichever window an X client last focused itself. A window the policy focuses as it maps has
 /// no `wl_surface` until Xwayland associates one, and the X11 surface holds that enter until it
 /// does, where the bare surface would drop it and leave Xwayland hearing no keys at all.
+///
+/// The enter and leave that name the surface are not sent to a client being torn down
+/// ([`client_torn_down`]).
 impl KeyboardTarget<AppState> for FocusTarget {
     fn enter(
         &self,
@@ -3842,6 +3907,9 @@ impl KeyboardTarget<AppState> for FocusTarget {
         keys: Vec<KeysymHandle<'_>>,
         serial: Serial,
     ) {
+        if self.owner().client_torn_down() {
+            return;
+        }
         if let Some(x11) = self.keyboard_x11() {
             KeyboardTarget::enter(x11, seat, data, keys, serial);
         } else if let Some(surface) = self.owner().wl_surface() {
@@ -3849,6 +3917,9 @@ impl KeyboardTarget<AppState> for FocusTarget {
         }
     }
     fn leave(&self, seat: &Seat<AppState>, data: &mut AppState, serial: Serial) {
+        if self.owner().client_torn_down() {
+            return;
+        }
         if let Some(x11) = self.keyboard_x11() {
             KeyboardTarget::leave(x11, seat, data, serial);
         } else if let Some(surface) = self.owner().wl_surface() {
@@ -3886,7 +3957,8 @@ impl KeyboardTarget<AppState> for FocusTarget {
 }
 
 /// Forward drag-and-drop focus events (enter / motion / leave / drop) to the wrapped
-/// target's underlying `wl_surface`, reusing the `WlSurface` offer-data type.
+/// target's underlying `wl_surface`, reusing the `WlSurface` offer-data type; the enter that
+/// names the surface is not sent to a client being torn down ([`client_torn_down`]).
 impl DndFocus<AppState> for FocusTarget {
     type OfferData<S: Source> = <WlSurface as DndFocus<AppState>>::OfferData<S>;
 
@@ -3899,6 +3971,9 @@ impl DndFocus<AppState> for FocusTarget {
         location: Point<f64, Logical>,
         serial: &Serial,
     ) -> Option<Self::OfferData<S>> {
+        if self.client_torn_down() {
+            return None;
+        }
         if let Some(surface) = self.wl_surface() {
             <WlSurface as DndFocus<AppState>>::enter(
                 surface.as_ref(),
@@ -3958,9 +4033,14 @@ impl DndFocus<AppState> for FocusTarget {
 }
 
 /// Forward every pointer event (motion, buttons, axis, and all swipe / pinch / hold gesture
-/// phases) to the wrapped target's underlying `wl_surface`.
+/// phases) to the wrapped target's underlying `wl_surface`; the enter, leave, and gesture
+/// beginnings that name the surface are not sent to a client being torn down
+/// ([`client_torn_down`]).
 impl PointerTarget<AppState> for FocusTarget {
     fn enter(&self, seat: &Seat<AppState>, data: &mut AppState, event: &MotionEvent) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::enter(surface.as_ref(), seat, data, event);
         }
@@ -4001,6 +4081,9 @@ impl PointerTarget<AppState> for FocusTarget {
         }
     }
     fn leave(&self, seat: &Seat<AppState>, data: &mut AppState, serial: Serial, time: InputTime) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::leave(
                 surface.as_ref(),
@@ -4017,6 +4100,9 @@ impl PointerTarget<AppState> for FocusTarget {
         data: &mut AppState,
         event: &GestureSwipeBeginEvent,
     ) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::gesture_swipe_begin(
                 surface.as_ref(),
@@ -4062,6 +4148,9 @@ impl PointerTarget<AppState> for FocusTarget {
         data: &mut AppState,
         event: &GesturePinchBeginEvent,
     ) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::gesture_pinch_begin(
                 surface.as_ref(),
@@ -4107,6 +4196,9 @@ impl PointerTarget<AppState> for FocusTarget {
         data: &mut AppState,
         event: &GestureHoldBeginEvent,
     ) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::pointer::PointerTarget::gesture_hold_begin(
                 surface.as_ref(),
@@ -4134,9 +4226,13 @@ impl PointerTarget<AppState> for FocusTarget {
 }
 
 /// Forward every touch event (down / up / motion / frame / cancel / shape / orientation) to
-/// the wrapped target's underlying `wl_surface`.
+/// the wrapped target's underlying `wl_surface`; the down that names the surface is not sent
+/// to a client being torn down ([`client_torn_down`]).
 impl TouchTarget<AppState> for FocusTarget {
     fn down(&self, seat: &Seat<AppState>, data: &mut AppState, event: &DownEvent) {
+        if self.client_torn_down() {
+            return;
+        }
         if let Some(surface) = self.wl_surface() {
             smithay::input::touch::TouchTarget::down(surface.as_ref(), seat, data, event);
         }
@@ -5134,7 +5230,7 @@ mod stride_tests {
 
 #[cfg(test)]
 mod clipboard_flavor_tests {
-    use super::{CLIPBOARD_SECRET_HINTS, clipboard_flavors};
+    use super::{CLIPBOARD_SECRET_HINTS, clipboard_flavors, staged_flavor};
 
     fn offer(mimes: &[&str]) -> Vec<String> {
         clipboard_flavors(&mimes.iter().map(|m| m.to_string()).collect::<Vec<_>>())
@@ -5149,6 +5245,18 @@ mod clipboard_flavor_tests {
                 vec!["text/plain;charset=utf-8".to_string(), hint.to_string()]
             );
         }
+    }
+
+    /// A hint that reads as nothing is still handed on; any other flavor is left out.
+    #[test]
+    fn a_hint_that_reads_as_nothing_is_handed_on() {
+        for hint in CLIPBOARD_SECRET_HINTS {
+            assert_eq!(
+                staged_flavor(hint.to_string(), None),
+                Some((hint.to_string(), Vec::new()))
+            );
+        }
+        assert_eq!(staged_flavor("text/plain".to_string(), None), None);
     }
 
     /// An ordinary copy reads as before: the picture alone, or the markup and the text.

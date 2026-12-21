@@ -95,6 +95,10 @@ impl CaptureHandle for DisplayCapture {
         text(DisplayCapture::update_framerate(self, fps))
     }
 
+    fn update_display_rate(&self, fps: f64) -> Result<(), String> {
+        text(DisplayCapture::update_display_rate(self, fps))
+    }
+
     fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), String> {
         text(DisplayCapture::update_tunables(self, settings))
     }
@@ -167,6 +171,10 @@ impl Audio for EngineAudio {
 
     fn set_bitrate(&self, bps: i32) {
         self.0.set_bitrate(bps);
+    }
+
+    fn red_distance(&self) -> usize {
+        usize::try_from(self.0.active_red_distance()).unwrap_or(0)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AudioPacket> {
@@ -512,6 +520,10 @@ impl Input for DispatcherInput {
 
     fn pen_available(&self) -> bool {
         self.0.pen_available()
+    }
+
+    fn gamepad_motion_available(&self) -> bool {
+        self.0.gamepad_motion_available()
     }
 
     async fn current_cursor(&self) -> Option<Json> {

@@ -98,6 +98,10 @@ const STILL_PERIODS: f64 = 1.5;
 /// slower one is content the timer paces, and the timer keeps its period behind either.
 const PACED_INPUT_MIN_FRACTION: f64 = 0.75;
 const PACED_INPUT_MAX_FRACTION: f64 = 1.25;
+/// The share of a stream period a frame of a stream thinner than its display may come early by
+/// (`FramePace::thinned_until`), so a timer tick a little short of the period still takes it
+/// rather than waiting a wakeup longer and setting each frame after it back.
+const THINNED_EARLY_FRACTION: f64 = 0.02;
 
 /// A capture's frame pacing: the last frame it rendered, and how far a pull may still bring
 /// the next one forward.
@@ -166,6 +170,9 @@ pub struct FramePace {
     sent_rate: Option<f64>,
     /// Paced in windows, whether the frames sent fell behind the cadence (`Self::keeps_up`).
     behind: bool,
+    /// The last frame that carried a picture to the stream (`Self::carried`), from which a
+    /// stream thinner than its display holds the next (`Self::thinned_until`).
+    last_carried: Option<Instant>,
 }
 
 impl FramePace {
@@ -654,6 +661,32 @@ impl FramePace {
         })
     }
 
+    /// Record a frame that carried a picture to the stream at `now`: a change, a key frame, or
+    /// a streaming mode's constant-rate frame. A tick that found nothing to send is not one, so
+    /// a change after it is not held for a stream period no frame took (`Self::thinned_until`).
+    pub fn carried(&mut self, now: Instant) {
+        self.last_carried = Some(now);
+    }
+
+    /// Until when a capture whose stream is thinner than its display, a frame every `stream` at
+    /// the most, holds its next frame: a stream period after the last one that carried a picture
+    /// (`Self::carried`), less `THINNED_EARLY_FRACTION`. None where it may render at `now`. The
+    /// windows keep the display's own period, and the frames are taken on them as the stream's
+    /// period allows.
+    pub fn thinned_until(&self, stream: Duration, now: Instant) -> Option<Instant> {
+        let open = self.last_carried? + stream.mul_f64(1.0 - THINNED_EARLY_FRACTION);
+        (open > now).then_some(open)
+    }
+
+    /// When a frame timer armed at `now` next has to fire for a capture `Self::thinned_until`
+    /// holds: a whole stream period after its last frame, or the display's next window boundary
+    /// before it, where its clients' frame callbacks go out.
+    pub fn thinned_wake(&self, period: Duration, stream: Duration, now: Instant) -> Instant {
+        let next = self.last_carried.map_or(now, |last| last + stream);
+        self.window_opened(period, now)
+            .map_or(next, |opened| next.min(opened + period))
+    }
+
     /// When a frame timer armed at `now` next has to fire for this capture. It wakes for a window
     /// still to open whether or not a change waits on it yet: a change landing later has nothing
     /// else to wake it, since a client that draws on frame callbacks goes quiet after its commit.
@@ -887,6 +920,74 @@ mod pacing_tests {
         assert!(pace.due(TickTrigger::Damage, PERIOD, at(base, 207)));
         pace.record_tick(TickTrigger::Damage, PERIOD, at(base, 207), true);
         assert_eq!(pace.next_due(PERIOD, at(base, 207)), at(base, 240));
+    }
+
+    /// A stream thinner than its display, run as the compositor's frame timer runs it, renders
+    /// at the stream's rate and no faster, while the timer still wakes on every window boundary
+    /// of the display, where its clients' frame callbacks go out: whether the display's rate is
+    /// a whole multiple of the stream's or not.
+    #[test]
+    fn a_thinned_stream_renders_at_its_rate_and_wakes_on_every_display_boundary() {
+        for (display_hz, stream_hz) in [(60.0, 20.0), (60.0, 45.0), (144.0, 30.0)] {
+            let period = Duration::from_secs_f64(1.0 / display_hz);
+            let stream = Duration::from_secs_f64(1.0 / stream_hz);
+            let base = Instant::now();
+            let mut pace = FramePace::windowed();
+            pace.record_tick(TickTrigger::Timer, period, base, true);
+            pace.carried(base);
+            let (mut t, mut frames) = (base, 1u32);
+            while t < base + Duration::from_secs(4) {
+                let boundary = pace.window_opened(period, t).expect("a window") + period;
+                let wake = match pace.thinned_until(stream, t) {
+                    Some(_) => pace.thinned_wake(period, stream, t),
+                    None => pace.next_wake(period, t, false),
+                };
+                assert!(
+                    wake > t && wake <= boundary,
+                    "{display_hz} Hz under {stream_hz} fps: the timer woke at {:?} for a boundary at {:?}",
+                    wake - t,
+                    boundary - t
+                );
+                t = wake;
+                if pace.thinned_until(stream, t).is_none()
+                    && pace.due(TickTrigger::Timer, period, t)
+                {
+                    pace.record_tick(TickTrigger::Timer, period, t, true);
+                    pace.carried(t);
+                    frames += 1;
+                }
+            }
+            let rate = f64::from(frames - 1) / (t - base).as_secs_f64();
+            assert!(
+                (rate - stream_hz).abs() <= stream_hz * 0.02,
+                "{display_hz} Hz under {stream_hz} fps rendered {rate:.2} fps"
+            );
+        }
+    }
+
+    /// A thinned stream holds a change for a stream period after the last frame that carried a
+    /// picture, and not after a tick that found nothing to send: a still screen's next change
+    /// goes as it lands.
+    #[test]
+    fn a_thinned_stream_holds_a_change_only_behind_a_frame_it_sent() {
+        let base = Instant::now();
+        let stream = Duration::from_millis(100);
+        let mut pace = FramePace::windowed();
+        pace.record_tick(TickTrigger::Timer, PERIOD, base, true);
+        assert_eq!(pace.thinned_until(stream, at(base, 2)), None);
+        pace.carried(at(base, 2));
+        assert_eq!(
+            pace.thinned_until(stream, at(base, 3)),
+            Some(at(base, 100)),
+            "a change behind a frame sent waits a stream period, less the early share"
+        );
+        assert_eq!(pace.thinned_until(stream, at(base, 100)), None);
+        pace.record_tick(TickTrigger::Timer, PERIOD, at(base, 140), true);
+        assert_eq!(
+            pace.thinned_until(stream, at(base, 141)),
+            None,
+            "an empty tick holds nothing back"
+        );
     }
 
     /// The compositor asks `due` rather than `pull_at`: paced in windows, a change is due as

@@ -316,7 +316,7 @@ const fullColorProbes: Record<string, Promise<boolean>> = {};
 export function canDecodeFullColor(codec = "h264"): Promise<boolean> {
     const string = PROBE_FULLCOLOR_STRINGS[codec];
     if (!string) return Promise.resolve(false);
-    if (!fullColorProbes[codec]) {
+    if (!(codec in fullColorProbes)) {
         fullColorProbes[codec] = decoderAccepts(string, 320, 240).then((answer) => {
             const ok = answer === true;
             fullColorAnswers[codec] = ok;
@@ -369,7 +369,7 @@ export function canDecodeTenBit(codec: string, fullcolor = false): Promise<boole
     const format = tenBitFormat(codec, fullcolor);
     const sample = TEN_BIT_SAMPLES[format];
     if (!sample || typeof VideoDecoder === "undefined") return Promise.resolve(false);
-    if (!tenBitProbes[format]) {
+    if (!(format in tenBitProbes)) {
         tenBitProbes[format] = (async (): Promise<boolean> => {
             const data = Uint8Array.from(atob(sample), (c) => c.charCodeAt(0));
             let outputs = 0;

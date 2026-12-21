@@ -241,10 +241,20 @@ jobs:
         # Optimized: the bound on a 720p frame's host leg is a real build's, and an
         # unoptimized X11 conversion alone exceeds it
         run: cargo test --locked --profile iterate -p pixelflux --test frame_timing -- --include-ignored
+      - name: A capture's first frame and its clients' frame callbacks, from its start
+        run: cargo test --locked -p pixelflux --test capture_start -- --include-ignored
       - name: A nested session's screens on their own outputs
         run: cargo test --locked -p pixelflux --test wayland_multi_output -- --include-ignored
       - name: A window and a drag across the seam between two displays
         run: cargo test --locked -p pixelflux --test wayland_seam -- --include-ignored
+      - name: A malformed client request ends that client, not the compositor
+        run: cargo test --locked -p pixelflux --test wayland_shm_pool -- --include-ignored
+      - name: A client that dies under the pointer takes nothing down with it
+        run: cargo test --locked -p pixelflux --test wayland_client_teardown -- --include-ignored
+      - name: An output past the capture size bound is refused with an error
+        run: cargo test --locked -p pixelflux --test wayland_output_bounds -- --include-ignored
+      - name: A display keeps its refresh under a thinner stream, on X11 and the compositor
+        run: cargo test --locked -p pixelflux --test display_rate -- --include-ignored
       - name: Test the non-GPL pixelflux configuration
         run: cargo test --locked -p pixelflux --lib --no-default-features --features openh264
 
@@ -556,7 +566,7 @@ jobs:
         id: sha
         run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - name: Create the pre-release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           tag_name: ${{ steps.sha.outputs.short }}
           name: ${{ steps.sha.outputs.short }}

@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="fake_input">
+  <copyright><![CDATA[
+    This Source Code Form is subject to the terms of the Mozilla Public
+    License, v. 2.0. If a copy of the MPL was not distributed with this
+    file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+    pixelflux's own description of the requests KWin serves on
+    org_kde_kwin_fake_input, in their opcode order; it sends no events.
+  ]]></copyright>
+  <interface name="org_kde_kwin_fake_input" version="6">
+    <description summary="injects input into the compositor">
+      A device a trusted client sends pointer, touch, and keyboard input
+      through, as though it came from hardware. The compositor may ignore
+      any of it.
+    </description>
+
+    <request name="authenticate">
+      <description summary="say who asks and why">
+        Names the client and its purpose; the compositor decides from
+        these whether to take the input that follows.
+      </description>
+      <arg name="application" type="string" summary="the client's name"/>
+      <arg name="reason" type="string" summary="what the input is for"/>
+    </request>
+
+    <request name="pointer_motion">
+      <description summary="move the pointer by a delta"/>
+      <arg name="delta_x" type="fixed"/>
+      <arg name="delta_y" type="fixed"/>
+    </request>
+
+    <request name="button">
+      <description summary="press or release a pointer button"/>
+      <arg name="button" type="uint" summary="the button's evdev code"/>
+      <arg name="state" type="uint" summary="1 pressed, 0 released"/>
+    </request>
+
+    <request name="axis">
+      <description summary="scroll along an axis"/>
+      <arg name="axis" type="uint"/>
+      <arg name="value" type="fixed"/>
+    </request>
+
+    <request name="touch_down" since="2">
+      <description summary="put a touch point down"/>
+      <arg name="id" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="touch_motion" since="2">
+      <description summary="move a touch point"/>
+      <arg name="id" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="touch_up" since="2">
+      <description summary="lift a touch point"/>
+      <arg name="id" type="uint"/>
+    </request>
+
+    <request name="touch_cancel" since="2">
+      <description summary="cancel every touch point"/>
+    </request>
+
+    <request name="touch_frame" since="2">
+      <description summary="end a group of touch requests"/>
+    </request>
+
+    <request name="pointer_motion_absolute" since="3">
+      <description summary="move the pointer to a position"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+
+    <request name="keyboard_key" since="4">
+      <description summary="press or release a key by its code"/>
+      <arg name="button" type="uint" summary="the key's evdev code"/>
+      <arg name="state" type="uint" summary="1 pressed, 0 released"/>
+    </request>
+
+    <request name="destroy" type="destructor" since="5">
+      <description summary="let the device go"/>
+    </request>
+
+    <request name="keyboard_keysym" since="6">
+      <description summary="press or release the key of a keysym">
+        The compositor presses the key its keymap gives the keysym, with
+        the modifiers the keysym's level needs.
+      </description>
+      <arg name="keysym" type="uint"/>
+      <arg name="state" type="uint" summary="1 pressed, 0 released"/>
+    </request>
+  </interface>
+</protocol>

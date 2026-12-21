@@ -31,7 +31,8 @@ RUN i=1; until apk add -u --no-cache bind-tools; do \
     done
 
 COPY detect_external_ip.sh /usr/bin/detect_external_ip
-RUN chmod -f +x /usr/bin/detect_external_ip
+COPY relay_ip_args.sh /usr/bin/relay_ip_args
+RUN chmod -f +x /usr/bin/detect_external_ip /usr/bin/relay_ip_args
 
 COPY entrypoint.sh /
 RUN chmod -f +x /entrypoint.sh

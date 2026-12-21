@@ -33,6 +33,7 @@
 //! | [`recording_sink`] | Unix-socket H.264 fan-out for external recording |
 //! | [`recorder`] | Built-in MP4 recorder (fMP4 muxer + API/env/REST control surfaces) |
 //! | [`sink`] | What a capture hands its consumer, and the traits a consumer implements to receive it |
+//! | [`still`] | Lossless tiles of a still screen beside a 4:2:0 stream, and where they went stale |
 //! | `python` | The Python bridge, with the `python` feature: the classes and functions `import pixelflux` sees |
 //! | [`computer_use`] | AI-agent desktop control (screenshots, input injection, the recorder's commands) |
 //! | [`nvgpufilter`] | Multi-GPU NVENC device filtering via ioctl |
@@ -108,7 +109,7 @@ use smithay::{
     output::{Mode as OutputMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel},
     reexports::{
         calloop::{
-            EventLoop, Interest, Mode, PostAction,
+            Dispatcher, EventLoop, Interest, Mode, PostAction,
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
@@ -137,6 +138,11 @@ use smithay::{
     },
 };
 
+/// Capture-agnostic push-frame encoding pipeline for applications embedding `pixelflux`.
+pub mod app_pipeline;
+pub use app_pipeline::AppPipeline;
+/// The GPU surface an application's host frames are drawn into at the stream's size.
+mod app_surface;
 /// Encoder backends and the codec identities, wire framing, and rate-control policy they share.
 pub mod encoders;
 /// The one error type the public API returns.
@@ -166,6 +172,8 @@ pub mod report;
 pub mod screen_change;
 /// What a capture hands its consumer, and the traits a consumer implements to receive it.
 pub mod sink;
+/// The exact pixels of a still screen, laid over a 4:2:0 video stream.
+pub mod still;
 /// Kernel uinput devices, the first rung of host-capture input injection.
 pub mod uinput;
 /// Headless Wayland compositor and cursor rendering.
@@ -184,6 +192,8 @@ pub mod nvgpufilter;
 pub mod pipeline;
 /// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink and host capture.
 pub mod pipewire;
+/// The session's runtime directory, or this user's own where none is set.
+pub mod runtime_dir;
 /// X11/XShm capture loop, stripe dispatch, and per-stripe change detection.
 pub mod x11;
 
@@ -223,6 +233,7 @@ fn get_shm_usage_bytes() -> u64 {
 
 use encoders::overlay::OverlayState;
 use encoders::software::MAX_STRIPE_CAPACITY;
+use encoders::vaapi::DmabufReader;
 use encoders::{Codec, FrameEncoder, FrameSource};
 
 use smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
@@ -488,7 +499,13 @@ pub struct CaptureSettings {
     pub scale: f64,
     pub capture_x: i32,
     pub capture_y: i32,
+    /// The rate frames are captured and encoded at.
     pub target_fps: f64,
+    /// The display's own refresh where it is faster than the stream (`target_fps`), 0 for the
+    /// stream's own rate ([`Self::display_rate`]): a consumer that decodes fewer frames than the
+    /// display shows thins the stream, and the applications on the display keep drawing at its
+    /// refresh rather than slowing to the stream's.
+    pub display_fps: f64,
     pub jpeg_quality: i32,
     pub paint_over_jpeg_quality: i32,
     pub use_paint_over_quality: bool,
@@ -557,6 +574,13 @@ pub struct CaptureSettings {
     /// screen's constant-rate cleanup may run at (`pipeline::cleanup_rate`); 0 where none was
     /// said, which keeps the cleanup to the session's rate. Live, through `update_link_rate`.
     pub video_link_kbps: i32,
+    /// Whether a video session whose chroma is subsampled hands its consumer the exact pixels of
+    /// a still screen as well (`FrameSink::still`, the `still` module). Only a capture holding
+    /// its frames on the host and told every change its source made sends them: Wayland's
+    /// readback and shared-memory frames and the X11 shared framebuffer's; a zero-copy session
+    /// holds no copy to read, and XDamage misses directly rendered GL, which would leave a tile
+    /// standing over a change.
+    pub still_lossless: bool,
     /// Seconds between scheduled recovery keyframes; `<= 0` keeps the GOP infinite
     /// (IDRs only on demand: client join / reset, recorder connect).
     pub keyframe_interval_s: f64,
@@ -644,6 +668,7 @@ impl Default for CaptureSettings {
             capture_x: 0,
             capture_y: 0,
             target_fps: 60.0,
+            display_fps: 0.0,
             jpeg_quality: 75,
             paint_over_jpeg_quality: 95,
             use_paint_over_quality: true,
@@ -675,6 +700,7 @@ impl Default for CaptureSettings {
             video_bitrate_kbps: 4000,
             video_vbv_multiplier: 0.0,
             video_link_kbps: 0,
+            still_lossless: false,
             keyframe_interval_s: 0.0,
             video_min_qp: 0,
             video_max_qp: 0,
@@ -686,6 +712,18 @@ impl Default for CaptureSettings {
 const TRIGGER_FPS: f64 = 60.0;
 
 impl CaptureSettings {
+    /// The display's refresh: the rate a Wayland output's mode advertises and its clients'
+    /// frame callbacks keep, and the X server's fake vblank. `display_fps` where it is faster
+    /// than the stream, else the stream's own rate.
+    pub fn display_rate(&self) -> f64 {
+        self.target_fps.max(self.display_fps)
+    }
+
+    /// Whether this capture is told to send fewer frames than its display draws.
+    pub fn thins_stream(&self) -> bool {
+        self.display_fps > self.target_fps
+    }
+
     /// Whether this capture goes through the Wayland backend: an explicit `use_wayland` wins
     /// (selkies forwards --wayland / SELKIES_WAYLAND there); left unset, capture goes through
     /// Wayland exactly when the session exposes a `WAYLAND_DISPLAY`.
@@ -713,6 +751,30 @@ impl CaptureSettings {
         let frames = self.paint_over_trigger_frames.max(1);
         let scaled = (f64::from(frames) * self.target_fps / TRIGGER_FPS).ceil();
         (scaled as u32).clamp(1, frames)
+    }
+}
+
+#[cfg(test)]
+mod display_rate_tests {
+    use super::*;
+
+    /// The display runs at its own rate only where it is faster than the stream; a display rate
+    /// that is unset, equal, or slower leaves the stream's rate as the display's and thins
+    /// nothing.
+    #[test]
+    fn a_display_is_faster_than_its_stream_or_runs_at_its_rate() {
+        let at = |target_fps, display_fps| CaptureSettings {
+            target_fps,
+            display_fps,
+            ..CaptureSettings::default()
+        };
+        let thinned = at(20.0, 60.0);
+        assert_eq!(thinned.display_rate(), 60.0);
+        assert!(thinned.thins_stream());
+        for settings in [at(60.0, 0.0), at(60.0, 60.0), at(60.0, 30.0)] {
+            assert_eq!(settings.display_rate(), 60.0);
+            assert!(!settings.thins_stream());
+        }
     }
 }
 
@@ -914,6 +976,11 @@ pub enum ThreadCommand {
     GetKeyboardState {
         reply: std::sync::mpsc::Sender<(Vec<u32>, u32)>,
     },
+    /// Ack once the events of every previously queued command went out on the clients'
+    /// sockets, for a caller that next reaches a client by another path (KWin's fake input).
+    SyncSeat {
+        reply: std::sync::mpsc::Sender<()>,
+    },
     /// Reply with the smithay keyboard's keymap as an XKB_KEYMAP_FORMAT_TEXT_V1 string so a
     /// consumer (selkies) can build its reverse keysym map from the IDENTICAL keymap.
     GetXkbKeymap {
@@ -990,6 +1057,12 @@ pub enum ThreadCommand {
         frame_id: u16,
         held: bool,
     },
+    /// The display refresh of one display's capture (`CaptureSettings::display_fps`), 0 for
+    /// the stream's own rate.
+    UpdateDisplayRate {
+        display_id: u32,
+        fps: f64,
+    },
     /// Live rate-control change for one display's capture (parity with the X11 `rate_dirty`
     /// path). Each field is `None` when that dimension is unchanged.
     UpdateRate {
@@ -1051,10 +1124,13 @@ pub(crate) fn memfd_create(name: &std::ffi::CStr, flags: libc::c_uint) -> libc::
 ///
 /// Lowercased driver name, or an empty string if the node is unusable or has no driver link.
 pub(crate) fn get_gpu_driver(card_index: i32) -> String {
-    if !std::path::Path::new(&format!("/dev/dri/renderD{}", 128 + card_index)).exists() {
+    if !std::path::Path::new(&render_node_path(card_index)).exists() {
         return String::new();
     }
-    let path = format!("/sys/class/drm/renderD{}/device/driver", 128 + card_index);
+    let path = format!(
+        "/sys/class/drm/{}/device/driver",
+        render_node_name(card_index)
+    );
     match std::fs::read_link(&path) {
         Ok(link_path) => link_path.to_string_lossy().to_lowercase(),
         Err(_) => String::new(),
@@ -1218,9 +1294,22 @@ fn auto_render_node(auto_gpu: &str) -> Option<String> {
     auto_select_render_node(parse_auto_gpu(auto_gpu)?.as_deref())
 }
 
-/// The index `encode_node_index` counts a render node path by (`/dev/dri/renderD{128 + idx}`).
+/// The device name of render node `index`, `renderD{128 + index}`. The minor is counted in
+/// i64, so every index names a node, one the kernel never made as well, which then fails as
+/// missing.
+pub fn render_node_name(index: i32) -> String {
+    format!("renderD{}", 128 + i64::from(index))
+}
+
+/// The device path of render node `index` (`render_node_name`).
+pub fn render_node_path(index: i32) -> String {
+    format!("/dev/dri/{}", render_node_name(index))
+}
+
+/// The index `encode_node_index` counts a render node path by (`render_node_path`).
 fn render_node_index(path: &str) -> Option<i32> {
-    Some(path.strip_prefix("/dev/dri/renderD")?.parse::<i32>().ok()? - 128)
+    let minor = path.strip_prefix("/dev/dri/renderD")?.parse::<i64>().ok()?;
+    i32::try_from(minor.checked_sub(128)?).ok()
 }
 
 /// The index of the first render node present, which a capture that names none encodes on:
@@ -1449,6 +1538,10 @@ pub struct WlEncodeControls {
     /// (`FrameEncoder::imports_modifiers`), published by the encode thread; a tiled buffer it
     /// would not is composited.
     scanout_modifiers: AtomicBool,
+    /// The layouts the session's encoder reads as laid out (`FrameEncoder::dmabuf_reader`, as
+    /// its byte), published by the encode thread; a client buffer or host frame of another is
+    /// composited.
+    scanout_reader: AtomicU8,
     reference_reports: Mutex<Vec<encoders::reference::ReferenceReport>>,
     /// Pending per-frame tunables for the encode thread (mutex, not atomics: one struct, set
     /// rarely, read only when the dirty flag says so).
@@ -1470,6 +1563,7 @@ impl WlEncodeControls {
             scanout_refused: AtomicBool::new(false),
             scanout_planes: AtomicU32::new(1),
             scanout_modifiers: AtomicBool::new(false),
+            scanout_reader: AtomicU8::new(DmabufReader::Any as u8),
             reference_reports: Mutex::new(Vec::new()),
             tunables_dirty: AtomicBool::new(false),
             tunables: Mutex::new(None),
@@ -1479,8 +1573,8 @@ impl WlEncodeControls {
     }
 
     /// Publish what a client buffer handed to `encoder` as it stands has to be
-    /// (`scanout_planes`, `scanout_modifiers`). No encoder takes none with a modifier, which
-    /// is the side a capture without a zero-copy session errs on.
+    /// (`scanout_planes`, `scanout_modifiers`, `scanout_reader`). No encoder takes none with a
+    /// modifier, which is the side a capture without a zero-copy session errs on.
     fn publish_scanout(&self, encoder: Option<&FrameEncoder>) {
         let planes = encoder.map_or(1, FrameEncoder::dmabuf_planes);
         self.scanout_planes.store(planes as u32, Ordering::Relaxed);
@@ -1488,6 +1582,13 @@ impl WlEncodeControls {
             encoder.is_some_and(FrameEncoder::imports_modifiers),
             Ordering::Relaxed,
         );
+        let reader = encoder.map_or(DmabufReader::Any, FrameEncoder::dmabuf_reader);
+        self.scanout_reader.store(reader as u8, Ordering::Relaxed);
+    }
+
+    /// The layouts the session's encoder reads as laid out (`scanout_reader`).
+    fn reader(&self) -> DmabufReader {
+        DmabufReader::from_byte(self.scanout_reader.load(Ordering::Relaxed))
     }
 }
 
@@ -1527,9 +1628,11 @@ fn frame_period(fps: f64) -> Duration {
     Duration::from_secs_f64(1.0 / fps)
 }
 
-/// The frame period a capture renders at.
+/// The period of a capture's display: the windows its frames are paced in and the boundaries
+/// its clients' frame callbacks go out on. A stream thinner than its display renders on some of
+/// them alone (`WlCapture::stream_hold`).
 fn capture_period(cap: &wayland::frontend::WlCapture) -> Duration {
-    frame_period(cap.settings.target_fps)
+    frame_period(cap.settings.display_rate())
 }
 const MAX_SCALE: f64 = 8.0;
 /// Wheel v120 units per unit of injected scroll value: selkies sends 10 per notch, and one
@@ -1588,7 +1691,7 @@ struct WlEncodeConfig {
     /// Weak, so the calloop's teardown owns the sink's lifetime: a strong handle held here
     /// could outlive the capture and unlink a successor's freshly bound socket path.
     recording_sink: Option<std::sync::Weak<crate::recording_sink::RecordingSink>>,
-    deliver_tx: std::sync::mpsc::SyncSender<Vec<EncodedStripe>>,
+    deliver_tx: std::sync::mpsc::SyncSender<Delivery>,
     controls: Arc<WlEncodeControls>,
     stats: Arc<WlEncodeStats>,
     report: Arc<report::StreamReport>,
@@ -1769,6 +1872,7 @@ fn wayland_encode_loop<B: WlPayload>(
     let height = settings.height;
     let mut stripes: Vec<StripeState> = Vec::with_capacity(MAX_STRIPE_CAPACITY);
     let mut hw_state = StripeState::default();
+    let mut still = crate::still::StillRefresh::default();
     // Mid-stream recovery state for the hardware session.
     let mut hw_error_streak: u32 = 0;
     let mut hw_rebuilt = false;
@@ -1846,6 +1950,35 @@ fn wayland_encode_loop<B: WlPayload>(
             || recording_sink
                 .as_ref()
                 .is_some_and(|s| s.should_force_idr());
+
+        if settings.still_lossless {
+            // A zero-copy session holds no copy of the frame to read (`still_lossless`).
+            let live = zero_copy.is_none()
+                && settings.codec.is_video()
+                && !encoders::session_fullcolor(video_encoder.as_ref(), &settings);
+            let changed = (!f.is_animated).then_some(&f.damage[..]);
+            let at = Instant::now();
+            let stride = (width.max(0) as usize) * 4;
+            let mut refresh = |data: Option<&[u8]>| {
+                let pixels = data.map(|data| crate::still::StillPixels {
+                    data,
+                    stride,
+                    rgba: cfg.use_gpu,
+                });
+                still.frame(width, height, changed, pixels, requested_idr, at)
+            };
+            let updates = match (live, f.shm.as_ref(), f.buf.rows()) {
+                (true, Some(shm), _) => {
+                    encode_shm_rows(shm, width, height, |rows, _| Ok(refresh(Some(rows))))
+                        .unwrap_or_else(|_| refresh(None))
+                }
+                (true, None, Some(rows)) => refresh(Some(rows)),
+                _ => refresh(None),
+            };
+            if !updates.is_empty() {
+                let _ = cfg.deliver_tx.send(Delivery::Still(updates));
+            }
+        }
 
         let mut out: Vec<EncodedStripe> = Vec::new();
         let mut given_up = false;
@@ -2121,7 +2254,7 @@ fn wayland_encode_loop<B: WlPayload>(
                 socket.write_frame(&out, settings.width, settings.height);
             }
             crate::recorder::wayland_tap(cfg.display_id, &out);
-            let _ = cfg.deliver_tx.send(out);
+            let _ = cfg.deliver_tx.send(Delivery::Frame(out));
         }
         if given_up {
             break;
@@ -2866,14 +2999,16 @@ where
 /// buffer of the capture's size qualifies, and of no more planes than the session's encoder
 /// imports (`planes`: VA-API maps a compressed layout's metadata plane, NVENC one plane), and
 /// laid out linearly where the encoder takes no modifier with it (`modifiers`, false for i965,
-/// whose import reads a client's Y-tiled buffer as rows, a checkerboard). What the driver then
-/// makes of its modifier and pitch only the import says, and a refusal there ends the direct
-/// path for the capture (`WlEncodeControls::scanout_refused`).
+/// whose import reads a client's Y-tiled buffer as rows, a checkerboard), and of a layout the
+/// encoder's driver reads (`reader`: radeonsi misreads DCC). What the driver then makes of its
+/// modifier and pitch only the import says, and a refusal there ends the direct path for the
+/// capture (`WlEncodeControls::scanout_refused`).
 fn scanout_dmabuf<R: smithay::backend::renderer::Renderer + ImportAll>(
     surface: &WaylandSurfaceRenderElement<R>,
     size: (i32, i32),
     planes: usize,
     modifiers: bool,
+    reader: DmabufReader,
 ) -> Result<(Dmabuf, SurfaceBuffer, String), &'static str> {
     let buffer = surface.buffer();
     let dmabuf = get_dmabuf(buffer).map_err(|_| "the window's buffer is in system memory")?;
@@ -2892,6 +3027,9 @@ fn scanout_dmabuf<R: smithay::backend::renderer::Renderer + ImportAll>(
     }
     if !modifiers && !matches!(format.modifier, Modifier::Linear | Modifier::Invalid) {
         return Err("the encoder takes no tiled buffer without its modifier");
+    }
+    if !reader.reads(u64::from(format.modifier)) {
+        return Err("the encoder's driver misreads the buffer's layout");
     }
     let what = format!(
         "{:?} dmabuf (modifier {:#x})",
@@ -2955,7 +3093,7 @@ fn encode_shm_rows<T>(
         // rows lie within them. Its guard turns the SIGBUS of a CPU read from a pool shrunk
         // under it into the error mapped below. The mapping NVENC uploads a registered buffer
         // from lies outside that guard and is read by the device alone (`ClientPins::claim`).
-        let rows = unsafe { std::slice::from_raw_parts(ptr.add(offset), needed) };
+        let rows = &unsafe { std::slice::from_raw_parts(ptr, len) }[offset..offset + needed];
         encode(rows, owner)
     })
     .map_err(|_| SHM_GONE.to_string())?
@@ -2992,6 +3130,7 @@ fn reap_dead_host(state: &mut AppState) {
     state.host = None;
     *crate::wayland::pwcapture::HOST_POINTER.lock().unwrap() = None;
     state.host_mode_refusals.clear();
+    state.host_size_late.clear();
     // Nothing will answer the requests still in flight: their geometry readers get
     // what the outputs show now.
     let pending: Vec<_> = state.host_layout_pending.drain().collect();
@@ -3020,6 +3159,7 @@ fn stop_capture_on_display(state: &mut AppState, display_id: u32) {
         .lock()
         .unwrap()
         .remove(&display_id);
+    state.host_size_late.remove(&display_id);
     if let Some(p) = state.host_layout_pending.remove(&display_id) {
         answer_geometry_waiters(state, display_id, p.geometry_waiters);
     }
@@ -3097,6 +3237,7 @@ const HOST_MODE_REFUSALS_BEFORE_HINT: u32 = 3;
 /// produce, and the mismatch becomes the capture's caveat. Geometry readers parked behind a
 /// request answer once it is settled, with the size actually captured.
 fn reconcile_host_layouts(state: &mut AppState) {
+    revisit_late_host_sizes(state);
     if state.host_layout_pending.is_empty() {
         return;
     }
@@ -3106,11 +3247,24 @@ fn reconcile_host_layouts(state: &mut AppState) {
         let Some(pending) = state.host_layout_pending.get(&id) else {
             continue;
         };
+        let mut late = false;
         let host_mode = match state.host.as_ref() {
             Some(host) => match host.layout_outcome(pending.epoch) {
                 // Unanswered: the host has not ruled, so its announced mode may still be
                 // the one from before the request.
                 None => continue,
+                Some(_) if host.output_size_pending(id) => {
+                    // The portal session feeding this output is still opening, or its stream
+                    // has not negotiated a size: wait for that size, as long as a host may take
+                    // to rule, rather than settle on the output's own mode, which may be
+                    // another monitor's; past that, settle on it and revisit once the size
+                    // comes (`revisit_late_host_sizes`).
+                    if pending.issued.elapsed() < wayland::host::LAYOUT_DEADLINE {
+                        continue;
+                    }
+                    late = true;
+                    host_layout_resolution(pending.want, host.current_output_size(id))
+                }
                 Some(_) => host_layout_resolution(pending.want, host.current_output_size(id)),
             },
             None => None,
@@ -3118,6 +3272,9 @@ fn reconcile_host_layouts(state: &mut AppState) {
         let Some(pending) = state.host_layout_pending.remove(&id) else {
             continue;
         };
+        if late {
+            state.host_size_late.insert(id, pending.epoch);
+        }
         if host_mode.is_none() {
             state.host_mode_refusals.remove(&id);
         }
@@ -3173,6 +3330,48 @@ fn reconcile_host_layouts(state: &mut AppState) {
         // Settled either way: the restart, if any, runs at the size the host has, so the
         // readers need not wait for the host to acknowledge it again.
         answer_geometry_waiters(state, id, pending.geometry_waiters);
+    }
+}
+
+/// Settle again, against its stream's size, a request that settled on the output's own mode
+/// because the portal stream feeding it had not negotiated by `LAYOUT_DEADLINE` (a consent
+/// dialog still open, a slow backend): it goes back in as an answered request for the
+/// capture's current size, unless a newer request for the display is in flight.
+fn revisit_late_host_sizes(state: &mut AppState) {
+    if state.host_size_late.is_empty() {
+        return;
+    }
+    let Some(host) = state.host.as_ref() else {
+        state.host_size_late.clear();
+        return;
+    };
+    let ready: Vec<(u32, u64)> = state
+        .host_size_late
+        .iter()
+        .filter(|(id, _)| !host.output_size_pending(**id))
+        .map(|(id, epoch)| (*id, *epoch))
+        .collect();
+    for (id, epoch) in ready {
+        state.host_size_late.remove(&id);
+        if state.host_layout_pending.contains_key(&id) {
+            continue;
+        }
+        let Some(want) = state
+            .node_idx_for_id(id)
+            .and_then(|idx| state.output_nodes[idx].capture.as_ref())
+            .map(|cap| (cap.settings.width, cap.settings.height))
+        else {
+            continue;
+        };
+        state.host_layout_pending.insert(
+            id,
+            wayland::frontend::PendingHostLayout {
+                epoch,
+                issued: Instant::now(),
+                want,
+                geometry_waiters: Vec::new(),
+            },
+        );
     }
 }
 
@@ -3368,6 +3567,7 @@ fn start_capture_on_display(
         .unwrap()
         .insert(display_id, stream_report.clone());
     let _report = report::enter(&stream_report);
+    report::size(settings.width, settings.height);
     let mut node = state.output_nodes.remove(node_idx);
     // Geometry readers parked behind a layout request this start supersedes: they ride
     // on to this start's request, or answer at its end if no host is involved.
@@ -3504,7 +3704,7 @@ fn start_capture_on_display(
         // Never panic the compositor thread: an output momentarily without a current
         // mode falls back to the requested geometry so the reconfigure below is a
         // no-op for size/refresh instead of unwrap-panicking.
-        let target_refresh = (settings.target_fps * 1000.0).round() as i32;
+        let target_refresh = (settings.display_rate() * 1000.0).round() as i32;
         let (current_w, current_h, current_refresh) = match node.output.current_mode() {
             Some(m) => (m.size.w, m.size.h, m.refresh),
             None => (settings.width, settings.height, target_refresh),
@@ -3559,7 +3759,8 @@ fn start_capture_on_display(
                 settings.width = current_w;
                 settings.height = current_h;
                 settings.scale = current_scale;
-                settings.target_fps = f64::from(current_refresh) / 1000.0;
+                settings.display_fps = f64::from(current_refresh) / 1000.0;
+                settings.target_fps = settings.target_fps.min(settings.display_fps);
             } else {
                 println!(
                     "[Wayland] Configuring Output {} ({}): {}x{} @ {:.2} FPS (Scale {:.2})",
@@ -3567,7 +3768,7 @@ fn start_capture_on_display(
                     node.output.name(),
                     settings.width,
                     settings.height,
-                    settings.target_fps,
+                    settings.display_rate(),
                     settings.scale
                 );
                 let new_mode = OutputMode {
@@ -3687,7 +3888,7 @@ fn start_capture_on_display(
         if !state.render_node_path.is_empty()
             && !state
                 .render_node_path
-                .contains(&format!("renderD{}", 128 + encode_node_idx))
+                .contains(&render_node_name(encode_node_idx))
         {
             different_gpu = true;
         }
@@ -3768,7 +3969,7 @@ fn start_capture_on_display(
             display_id,
             settings.width,
             settings.height,
-            video_encoder.is_some(),
+            video_encoder.as_ref().map(FrameEncoder::dmabuf_reader),
             settings.capture_cursor,
             settings.target_fps,
         );
@@ -3776,6 +3977,7 @@ fn start_capture_on_display(
             display_id,
             wayland::frontend::PendingHostLayout {
                 epoch,
+                issued: Instant::now(),
                 want: (settings.width, settings.height),
                 geometry_waiters: std::mem::take(&mut geometry_waiters),
             },
@@ -3847,7 +4049,7 @@ fn start_capture_on_display(
     };
 
     {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Delivery>(1);
         let discard = Arc::new(AtomicBool::new(false));
         let thread_discard = discard.clone();
         let predecessor = prior_deliver_join;
@@ -3865,14 +4067,19 @@ fn start_capture_on_display(
             match cb {
                 Some(cb) => {
                     crate::boost_thread_priority(-10);
-                    while let Ok(stripes) = rx.recv() {
+                    while let Ok(delivery) = rx.recv() {
                         if thread_discard.load(Ordering::Relaxed)
                             || SHUTDOWN.load(Ordering::Relaxed)
                         {
                             continue;
                         }
-                        stream_report.tally(&stripes);
-                        cb.frames(stripes);
+                        match delivery {
+                            Delivery::Frame(stripes) => {
+                                stream_report.tally(&stripes);
+                                cb.frames(stripes);
+                            }
+                            Delivery::Still(updates) => cb.still(updates),
+                        }
                     }
                 }
                 None => while rx.recv().is_ok() {},
@@ -3924,7 +4131,7 @@ fn start_capture_on_display(
                 report::capture("readback", false);
                 report::capture_reason(why);
                 if host_capture && let Some(h) = state.host.as_ref() {
-                    h.set_buffer_type(display_id, false);
+                    h.set_buffer_type(display_id, None);
                 }
             }
         }
@@ -3957,6 +4164,7 @@ fn start_capture_on_display(
     // screen; the deadline releases an output no client ever draws on.
     node.content_hold_until = Some(Instant::now() + WL_CONTENT_HOLD);
     state.output_nodes.insert(node_idx, node);
+    state.capture_started = true;
     wayland_alive().lock().unwrap().insert(display_id);
     answer_geometry_waiters(state, display_id, geometry_waiters);
 }
@@ -4080,6 +4288,24 @@ fn warn_once_host_cursor(e: &str) {
     }
 }
 
+/// Say once that host buffers of a layout the encoder misreads are composed on the GPU before
+/// the encode, the path their frames take from then on.
+fn note_host_layout_composed(modifier: u64) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        println!(
+            "[HostCapture] the encoder's driver misreads the host's buffers (modifier {modifier:#x}); composing them on the GPU for the encode."
+        );
+    }
+}
+
+fn warn_once_host_layout(e: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("[HostCapture] composing a host buffer the encoder misreads failed: {e}");
+    }
+}
+
 fn warn_once_host_watermark(e: &str) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
@@ -4109,14 +4335,12 @@ fn copy_rows_into_shm(
         if dst_stride < src_stride || len < offset + dst_stride * (height as usize) {
             return Err("shm stride or length mismatch".to_string());
         }
+        // SAFETY: smithay maps the pool writable for `len` bytes for the span of this closure,
+        // and nothing else in this process holds it meanwhile.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
         for y in 0..height as usize {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(y * src_stride),
-                    ptr.add(offset + y * dst_stride),
-                    src_stride,
-                );
-            }
+            dst[offset + y * dst_stride..][..src_stride]
+                .copy_from_slice(&src[y * src_stride..][..src_stride]);
         }
         Ok(())
     })
@@ -4268,7 +4492,7 @@ fn cursor_surface_hotspot(
 }
 
 /// Longest a render tick waits for the GPU to finish a frame before giving that frame up.
-const RENDER_FENCE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const RENDER_FENCE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Render ticks in a row that draw nothing before one closes an empty frame on its target.
 /// smithay binds a dmabuf target through a texture with a framebuffer made for that bind, and
@@ -4814,7 +5038,7 @@ fn serve_changes(state: &mut AppState) {
         .filter_map(|n| {
             let cap = n.capture.as_mut()?;
             let period = capture_period(cap);
-            if !cap.change_pending {
+            if !cap.change_pending || cap.stream_hold(now).is_some() {
                 return None;
             }
             if let Some(go) = cap.follows_source(TickTrigger::Damage, period, now) {
@@ -4866,12 +5090,15 @@ fn answer_frame_callbacks(state: &mut AppState) {
         }
         // A client whose last commit is not rendered yet is answered once it is: asked to draw
         // again meanwhile, it would draw frames a busy capture never shows. The others keep
-        // the boundary as their vblank.
+        // the boundary as their vblank, and so does every client of a stream thinner than its
+        // display, which is not to slow the applications to the stream's rate.
         let output = node.output.clone();
         let mut owed = Vec::new();
+        let owes = !cap.settings.thins_stream();
         if drives_screen(&state.output_nodes, node) {
             for window in state.space.elements_for_output(&output) {
                 if let Some(surface) = window.wl_surface()
+                    && owes
                     && cap.pending_commits.contains(&surface.id())
                 {
                     owed.push(surface.id());
@@ -4882,7 +5109,7 @@ fn answer_frame_callbacks(state: &mut AppState) {
                 });
             }
             for layer in layer_map_for_output(&output).layers() {
-                if cap.pending_commits.contains(&layer.wl_surface().id()) {
+                if owes && cap.pending_commits.contains(&layer.wl_surface().id()) {
                     owed.push(layer.wl_surface().id());
                     continue;
                 }
@@ -4925,7 +5152,7 @@ fn drives_screen(
     let fps = |n: &wayland::frontend::OutputNode| {
         n.capture
             .as_ref()
-            .map(|c| c.settings.target_fps)
+            .map(|c| c.settings.display_rate())
             .unwrap_or(0.0)
     };
     let own_fps = fps(node);
@@ -4975,7 +5202,7 @@ fn render_node_tick(
             Some(go) => go,
             None => cap.pace.due(trigger, period, now),
         };
-        if !due {
+        if !due || cap.stream_hold(now).is_some() {
             return false;
         }
     }
@@ -5083,7 +5310,7 @@ fn render_node_tick(
             release_host_inflight(state.host.as_ref(), cap, node.id, true);
             // The host has to switch to buffers the readback path can read back on the CPU.
             if host_owned && let Some(h) = state.host.as_ref() {
-                h.set_buffer_type(node.id, false);
+                h.set_buffer_type(node.id, None);
             }
         } else {
             eprintln!("[Wayland] encode thread died; rebuilding the readback path.");
@@ -5398,9 +5625,14 @@ fn render_node_tick(
         }
         // GPU path: composite the watermark and the host's cursor, and serve screenshot
         // readbacks with the renderer. Anchored watermarks are stamped once onto each fresh
-        // blit and ride along with retained re-encodes. A bouncing watermark, or a cursor this
-        // display paints, re-composes retained content into this display's offscreen target
-        // every tick (drawing in place would trail).
+        // blit and ride along with retained re-encodes. A bouncing watermark, a cursor this
+        // display paints, or a host buffer of a layout the encoder's driver misreads
+        // re-composes retained content into this display's offscreen target every tick
+        // (drawing in place would trail).
+        let reader = node
+            .capture
+            .as_ref()
+            .map_or(DmabufReader::Any, |c| c.encode_controls.reader());
         if let Some(src) = source_dmabuf.clone() {
             if take_screenshot && matches!(src.format().code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888) {
                 screenshot_format = computer_use::ScreenshotPixelFormat::Rgbx;
@@ -5422,7 +5654,8 @@ fn render_node_tick(
                     }
                 }
                 let cursor = host_cursor.sprite();
-                if (wm_active && wm_animated) || cursor.is_some() {
+                let misread = !reader.reads(u64::from(src.format().modifier));
+                if (wm_active && wm_animated) || cursor.is_some() || misread {
                     let target = match gpu_slot.as_mut() {
                         Some((_, target)) => Some(target),
                         None => node.offscreen_buffer.as_mut().map(|(_, target)| target),
@@ -5442,6 +5675,9 @@ fn render_node_tick(
                             .map(|sync| (sync, target.clone()))
                         }) {
                         Ok((sync, target)) => {
+                            if misread {
+                                note_host_layout_composed(u64::from(src.format().modifier));
+                            }
                             render_sync = Some(sync);
                             source_dmabuf = Some(target);
                             host_enc_retained = false;
@@ -5449,7 +5685,8 @@ fn render_node_tick(
                             cursor_painted = true;
                         }
                         Err(e) if cursor.is_some() => warn_once_host_cursor(&e),
-                        Err(e) => warn_once_host_watermark(&e),
+                        Err(e) if overlay.is_some() => warn_once_host_watermark(&e),
+                        Err(e) => warn_once_host_layout(&e),
                     }
                 }
             }
@@ -5493,7 +5730,7 @@ fn render_node_tick(
                 // for shm frames. Frames resume once the capture thread reallocates,
                 // and the request is idempotent, so repeating it per tick costs nothing.
                 if let Some(h) = state.host.as_ref() {
-                    h.set_buffer_type(node.id, false);
+                    h.set_buffer_type(node.id, None);
                 }
             } else if outcome == RETAINED_CPU_FRAME
                 && let Some(cap) = node.capture.as_mut()
@@ -5517,7 +5754,7 @@ fn render_node_tick(
                 cap.request_idr();
                 // The consumer is now a CPU one, so the host stops preferring GPU slots.
                 if let Some(h) = state.host.as_ref() {
-                    h.set_buffer_type(node.id, false);
+                    h.set_buffer_type(node.id, None);
                 }
             }
             return false;
@@ -5556,6 +5793,10 @@ fn render_node_tick(
         .capture
         .as_ref()
         .is_some_and(|c| c.encode_controls.scanout_modifiers.load(Ordering::Relaxed));
+    let scanout_reader = node
+        .capture
+        .as_ref()
+        .map_or(DmabufReader::Any, |c| c.encode_controls.reader());
     // The hold on a client buffer encoded as it stands this tick, kept until the encode is
     // done with it: a dmabuf a zero-copy session imports, or an shm buffer whose rows the
     // readback encode reads in place.
@@ -5608,7 +5849,13 @@ fn render_node_tick(
             let direct = match (direct_wanted, slot_id) {
                 (Ok(()), Some(_)) => {
                     scanout_candidate(&elements, (width, height), output_scale_val).and_then(|s| {
-                        scanout_dmabuf(s, (width, height), scanout_planes, scanout_modifiers)
+                        scanout_dmabuf(
+                            s,
+                            (width, height),
+                            scanout_planes,
+                            scanout_modifiers,
+                            scanout_reader,
+                        )
                     })
                 }
                 (Err(why), _) => Err(why),
@@ -6065,7 +6312,7 @@ fn render_node_tick(
         send_cursor_frame(state, &output, time);
         let refresh = match node.capture.as_ref() {
             Some(c) => Refresh::Fixed(Duration::from_secs_f64(
-                1.0 / c.settings.target_fps.max(1.0),
+                1.0 / c.settings.display_rate().max(1.0),
             )),
             None => Refresh::Unknown,
         };
@@ -6088,6 +6335,12 @@ fn render_node_tick(
             &damage_rects,
         );
     }
+    let carries = !damage_rects.is_empty()
+        || want_idr_for_host
+        || node
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.settings.video_streaming_mode);
     if render_success
         && !hold_frame
         && let Some(cap) = node.capture.as_mut()
@@ -6095,6 +6348,9 @@ fn render_node_tick(
         if let Some(pool) = cap.encode_pool.as_ref() {
             if let Some((id, buf)) = pool_slot.take() {
                 cap.published += 1;
+                if carries {
+                    cap.pace.carried(tick_at);
+                }
                 if let Some(hold) = shm_hold.as_ref() {
                     cap.scanout_inflight.push((cap.published, hold.clone()));
                 }
@@ -6122,6 +6378,9 @@ fn render_node_tick(
                 pool.cancel(id, dmabuf);
             } else {
                 cap.published += 1;
+                if carries {
+                    cap.pace.carried(tick_at);
+                }
                 if host_enc_retained {
                     cap.host_retained_use = cap.published;
                 }
@@ -6673,23 +6932,14 @@ fn windows_on_display(
 /// and fractional scale, so a client draws at the new density rather than being stretched to
 /// it. The size a client keeps is the policy's business where one runs, and the fullscreen
 /// configure's otherwise.
-fn announce_scale_to_windows(state: &AppState, display_id: u32, output: &Output, scale: f64) {
-    let scale = scale.max(0.1);
+fn announce_scale_to_windows(state: &AppState, display_id: u32, output: &Output) {
     for window in windows_on_display(state, display_id, output) {
         if let Some(surface) = window.wl_surface() {
-            output.enter(&surface);
-            with_states(&surface, |states| {
-                smithay::wayland::compositor::send_surface_state(
-                    &surface,
-                    states,
-                    scale.ceil() as i32,
-                    Transform::Normal,
-                );
-                smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                    fs.set_preferred_scale(scale);
-                });
-            });
+            wayland::frontend::show_on_output(&surface, output);
         }
+    }
+    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        wayland::frontend::show_on_output(layer.wl_surface(), output);
     }
 }
 
@@ -6704,7 +6954,7 @@ fn configure_windows_for_mode(
     let scale = scale.max(0.1);
     let logical_width = (f64::from(width) / scale).round() as i32;
     let logical_height = (f64::from(height) / scale).round() as i32;
-    announce_scale_to_windows(state, display_id, output, scale);
+    announce_scale_to_windows(state, display_id, output);
     for window in windows_on_display(state, display_id, output) {
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
@@ -6822,7 +7072,7 @@ fn resize_output_on(state: &mut AppState, id: u32, width: i32, height: i32, scal
         }
     }
     if wayland::wm::active(state) {
-        announce_scale_to_windows(state, id, &output, scale);
+        announce_scale_to_windows(state, id, &output);
     } else {
         configure_windows_for_mode(state, id, &output, width, height, scale);
     }
@@ -6990,7 +7240,7 @@ where
 ///
 /// The compositor and [`probe_wayland_gpu`] share this so the probe's answer is the
 /// compositor's own. Errors name the step that failed, which is all a caller can act on.
-fn gpu_render_init(
+pub(crate) fn gpu_render_init(
     device_path: &std::path::Path,
 ) -> Result<(RawGbmDevice<File>, GlesRenderer), String> {
     let file = File::options()
@@ -7071,13 +7321,13 @@ fn gl_renderer_name(renderer: &mut GlesRenderer) -> String {
 /// The name the GL driver gives the GPU behind render node `node_index`, asked once per node
 /// and remembered: what a VA-API session, which names no device, is reported to run on.
 /// Empty where no GL context comes up on the node.
-fn node_gpu_name(node_index: i32) -> String {
+pub(crate) fn node_gpu_name(node_index: i32) -> String {
     static NAMES: OnceLock<Mutex<std::collections::HashMap<i32, String>>> = OnceLock::new();
     let mut names = NAMES.get_or_init(Default::default).lock().unwrap();
     names
         .entry(node_index)
         .or_insert_with(|| {
-            let path = format!("/dev/dri/renderD{}", 128 + node_index);
+            let path = render_node_path(node_index);
             gpu_render_init(std::path::Path::new(&path))
                 .map(|(_gbm, mut renderer)| gl_renderer_name(&mut renderer))
                 .unwrap_or_default()
@@ -7385,6 +7635,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         keymap_policy: wayland::keymap::KeymapPolicy::seat(),
         host: None,
         host_layout_pending: std::collections::HashMap::new(),
+        host_size_late: std::collections::HashMap::new(),
         host_frame_tx,
         host_mode_refusals: std::collections::HashMap::new(),
         current_cursor_icon: None,
@@ -7404,6 +7655,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         input_interval: None,
         frame_idle_long: false,
         last_idle_service_at: None,
+        capture_started: false,
         deliver_reaper: Vec::new(),
         encode_reaper: Vec::new(),
         wm: None,
@@ -7493,7 +7745,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
     fn note_pointer_motion(state: &mut AppState) {
         let now = Instant::now();
         if let Some(prev) = state.pointer_motion_at {
-            let cap = frame_period(state.settings.target_fps) * 4;
+            let cap = frame_period(state.settings.display_rate()) * 4;
             let dt = now.saturating_duration_since(prev).min(cap);
             state.input_interval = Some(match state.input_interval {
                 None => dt,
@@ -7579,14 +7831,19 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
     /// A pen's sample: the seat's tablet takes it on that pen's own pen or eraser tool, made on
     /// its first sample, which come into and leave proximity as a physical tool would, so a
     /// toolkit sees a tablet device with its pressure, tilt and twist (Xwayland turns it into
-    /// XInput tablet devices). A client that bound no tablet gets the pen as the pointer instead,
-    /// with the contact as the left button, and so does a nested host's seat, which has no
-    /// tablet; the choice holds for a whole stroke. A gone pen's tools are removed.
+    /// XInput tablet devices); a host session takes it on its uinput tablet. A client that bound
+    /// no tablet gets the pen as the pointer instead, with the contact as the left button, and
+    /// so does a host session without that tablet; the choice holds for a whole stroke. A gone
+    /// pen's tools are removed.
     fn handle_pen(state: &mut AppState, s: PenSample) {
         use smithay::backend::input::{
             TabletToolCapabilities, TabletToolDescriptor, TabletToolType,
         };
         use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
+        if let Some(host) = state.host.as_ref().filter(|host| host.has_tablet()) {
+            host.pen(&s);
+            return;
+        }
         let tablet_seat = state.seat.tablet_seat();
         let dh = state.dh.clone();
         let descriptor = |tool_type, end: u64| TabletToolDescriptor {
@@ -8158,6 +8415,10 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     .unwrap_or_default();
                 let _ = reply.send((pressed, mods));
             }
+            ThreadCommand::SyncSeat { reply } => {
+                let _ = state.dh.flush_clients();
+                let _ = reply.send(());
+            }
             ThreadCommand::Barrier { reply } => {
                 // The shutdown path fences on this after its StopCaptures:
                 // joining the reaped threads before acknowledging means
@@ -8565,6 +8826,16 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     }
                 }
             }
+            ThreadCommand::UpdateDisplayRate { display_id, fps } => {
+                if let Some(idx) = state.node_idx_for_id(display_id)
+                    && let Some(cap) = state.output_nodes[idx].capture.as_mut()
+                {
+                    cap.settings.display_fps = fps;
+                    if display_id == 0 {
+                        state.settings.display_fps = fps;
+                    }
+                }
+            }
             ThreadCommand::UpdateRate {
                 display_id,
                 bitrate_kbps,
@@ -8804,10 +9075,9 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         })
         .expect("Failed to init wayland socket source");
 
-    let timer = Timer::immediate();
-    event_loop
-        .handle()
-        .insert_source(timer, move |_, _, state| {
+    let frame_timer: Dispatcher<'_, Timer, AppState> = Dispatcher::new(
+        Timer::immediate(),
+        move |_, _, state| {
             // Apply queued commands (input above all) BEFORE the render/encode work: a
             // command that raced the timer wakeup would otherwise wait out the whole tick.
             reap_dead_host(state);
@@ -8857,7 +9127,9 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 // and /proc plus a /dev/shm walk have no place in the render path.
                 let mut mem: Option<(usize, u64)> = None;
                 for node in &state.output_nodes {
-                    let Some(cap) = node.capture.as_ref() else { continue };
+                    let Some(cap) = node.capture.as_ref() else {
+                        continue;
+                    };
                     let frames = cap.encode_stats.frames.swap(0, Ordering::Relaxed);
                     let stripes = cap.encode_stats.stripes.swap(0, Ordering::Relaxed);
                     if crate::log::debug_enabled() {
@@ -8865,11 +9137,22 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                         let stripes_per_sec = f64::from(stripes) / elapsed;
                         let mode_str = cap.encode_stats.desc.lock().unwrap().clone();
                         let n_stripes = cap.encode_stats.n_stripes.load(Ordering::Relaxed);
-                        let (current_rss, shm_usage) = *mem
-                            .get_or_insert_with(|| (get_process_rss_bytes(), get_shm_usage_bytes()));
+                        let (current_rss, shm_usage) = *mem.get_or_insert_with(|| {
+                            (get_process_rss_bytes(), get_shm_usage_bytes())
+                        });
 
-                        println!("Display: {} Res: {}x{} Mode: {} Stripes: {} EncFPS: {:.2} EncStripes/s: {:.2} Mem: {}MB SHM: {}MB",
-                            node.id, cap.settings.width, cap.settings.height, mode_str, n_stripes, actual_fps, stripes_per_sec, current_rss / 1024 / 1024, shm_usage / 1024 / 1024);
+                        println!(
+                            "Display: {} Res: {}x{} Mode: {} Stripes: {} EncFPS: {:.2} EncStripes/s: {:.2} Mem: {}MB SHM: {}MB",
+                            node.id,
+                            cap.settings.width,
+                            cap.settings.height,
+                            mode_str,
+                            n_stripes,
+                            actual_fps,
+                            stripes_per_sec,
+                            current_rss / 1024 / 1024,
+                            shm_usage / 1024 / 1024
+                        );
                     }
                 }
                 state.last_log_time = now;
@@ -8908,7 +9191,10 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     IDLE_FRAME_INTERVAL
                 };
                 let idle = match wayland::wm::next_wake(state) {
-                    Some(at) => idle.min(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))),
+                    Some(at) => idle.min(
+                        at.saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    ),
                     None => idle,
                 };
                 state.frame_idle_long = idle == IDLE_FRAME_INTERVAL;
@@ -8933,7 +9219,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 .filter_map(|n| n.capture.as_ref())
                 .map(|cap| cap.next_wake(capture_period(cap), now))
                 .min()
-                .unwrap_or(loop_start_time + frame_period(state.settings.target_fps));
+                .unwrap_or(loop_start_time + frame_period(state.settings.display_rate()));
             let next_due = match wayland::wm::next_wake(state) {
                 Some(at) => next_due.min(at),
                 None => next_due,
@@ -8942,8 +9228,16 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
             // A zero wait is a change no render could take yet (a busy encoder): retry shortly
             // rather than spin. Shorter waits stand, a boundary being a fraction of a millisecond
             // away at high frame rates.
-            TimeoutAction::ToDuration(if wait.is_zero() { Duration::from_millis(1) } else { wait })
-        })
+            TimeoutAction::ToDuration(if wait.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                wait
+            })
+        },
+    );
+    let frame_timer_token = event_loop
+        .handle()
+        .register_dispatcher(frame_timer.clone())
         .expect("Failed to init capture timer");
 
     event_loop
@@ -8967,6 +9261,12 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
     crate::wayland::ficlient::arm(crate::computer_use::app_wayland_socket_path());
 
     let ran = event_loop.run(None, &mut state, |state| {
+        if std::mem::take(&mut state.capture_started) {
+            frame_timer.as_source_mut().set_deadline(Instant::now());
+            if let Err(e) = state.loop_handle.update(&frame_timer_token) {
+                eprintln!("[Wayland] frame timer not brought forward for a starting capture: {e}");
+            }
+        }
         serve_changes(state);
         state.process_pending_clipboard_read();
         state.flush_pending_cursor();
@@ -9151,7 +9451,8 @@ impl Compositor {
     /// False when the id is taken, the geometry/scale is invalid, the rectangle overlaps a
     /// live output, or the GPU render target cannot be allocated. Capture reconfigures
     /// (`start_capture` on an existing output) resize without this validation, so a
-    /// multi-step relayout must stay overlap-free at every step by caller ordering.
+    /// multi-step relayout must stay overlap-free at every step by caller ordering. A side
+    /// past `MAX_CAPTURE_DIM`, the bound capture settings are held to, is an error.
     pub fn create_output(
         &self,
         id: u32,
@@ -9161,6 +9462,11 @@ impl Compositor {
         y: i32,
         scale: f64,
     ) -> Result<bool, Error> {
+        if width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+            return Err(Error::Settings(format!(
+                "output {width}x{height} is past {MAX_CAPTURE_DIM} pixels a side"
+            )));
+        }
         let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
         self.send(ThreadCommand::CreateOutput {
             id,
@@ -9567,6 +9873,13 @@ impl Compositor {
         Ok(())
     }
 
+    /// Apply a live display refresh (`CaptureSettings::display_fps`, 0 for the stream's own rate)
+    /// to the given display's running capture.
+    pub fn update_display_rate(&self, fps: f64, display_id: u32) -> Result<(), Error> {
+        self.send(ThreadCommand::UpdateDisplayRate { display_id, fps })
+            .map_err(|e| Error::Compositor(format!("Failed to update display rate: {e}")))
+    }
+
     /// Set the seat's BASE xkb layout from RMLVO names at runtime (empty strings select the
     /// xkbcommon defaults). Returns whether the layout compiled and was applied; overlay binds
     /// rebuild on top with their keycodes unchanged.
@@ -9591,6 +9904,17 @@ impl Compositor {
         Ok(reply_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap_or(false))
+    }
+
+    /// Wait until the events of the input injected before this went out on the clients'
+    /// sockets, at most 2 s.
+    pub fn sync_seat(&self) -> Result<(), Error> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<()>();
+        self.send(ThreadCommand::SyncSeat { reply: reply_tx })
+            .map_err(|e| Error::Compositor(format!("Failed to sync the seat: {e}")))?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|e| Error::Compositor(format!("Seat sync not answered: {e}")))
     }
 
     /// Debug/verification readback of the seat keyboard: `(pressed_keycodes, modifier_mask)`
@@ -9671,10 +9995,11 @@ impl Compositor {
     }
 }
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::encoders::software::{EncodedStripe, FrameTiming};
+use crate::sink::Delivery;
 
 /// Process-wide Wayland backend: input and capture share ONE compositor (constructed lazily).
 static WAYLAND_BACKEND: OnceLock<Mutex<Option<Arc<Compositor>>>> = OnceLock::new();
@@ -9848,7 +10173,7 @@ mod gpu_bring_up_tests {
     #[ignore]
     fn gpu_bring_up_fails_whole_on_a_target_the_allocator_refuses() {
         let index = first_render_node_index().expect("needs a render node");
-        let node = format!("/dev/dri/renderD{}", 128 + index);
+        let node = render_node_path(index);
         let path = std::path::Path::new(&node);
         let err = gpu_bring_up(path, 0, 0)
             .err()
@@ -10403,8 +10728,9 @@ impl ScreenCapture {
     /// for, `zero_copy_available` (whether the display server offered the encoder a zero-copy
     /// path at all), `encoder` (`NVENC`, `VAAPI`, or the software library), `hardware` and the
     /// `encoder_reason` it is not, `codec`, `fullcolor`, `striped`, and for a hardware session
-    /// its `gpu`, kernel `driver`, and `encode_node`. A Wayland capture adds how its compositor
-    /// renders: `renderer` (`gl`, `pixman`), `render_node`, `render_gpu`, `renderer_reason`.
+    /// its `gpu`, kernel `driver`, and `encode_node`. A Wayland capture adds the `width` and
+    /// `height` it runs at and how its compositor renders: `renderer` (`gl`, `pixman`),
+    /// `render_node`, `render_gpu`, `renderer_reason`.
     /// The first read of a VA-API session brings a GL context up once to name its GPU, so a
     /// caller with an event loop reads this off it.
     pub fn stream_info(&self) -> Option<StreamInfo> {
@@ -10558,6 +10884,38 @@ impl ScreenCapture {
         Ok(())
     }
 
+    /// Set the display's own refresh (`CaptureSettings::display_fps`) live, 0 for the stream's
+    /// rate: the X server's fake vblank on X11, the frame callbacks' period on Wayland. A
+    /// consumer lowering only the stream (`update_framerate`) leaves it where it was.
+    pub fn update_display_rate(&self, fps: f64) -> Result<(), Error> {
+        let fps = if fps.is_finite() && fps > 0.0 {
+            fps.min(MAX_FPS)
+        } else {
+            0.0
+        };
+        let (backend, controls, did) = {
+            let st = self.inner.lock().unwrap();
+            (st.backend, st.x11_controls(), st.wl_display)
+        };
+        match backend {
+            0 | 1 => {
+                if let Some(c) = &controls {
+                    c.display_bits.store(fps.to_bits(), Ordering::Relaxed);
+                    crate::x11::follow_frame_rate();
+                }
+            }
+            2 => {
+                if let Some(slot) = WAYLAND_BACKEND.get()
+                    && let Some(be) = slot.lock().unwrap().as_ref()
+                {
+                    let _ = be.update_display_rate(fps, did);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Live CBR VBV change, as a multiple of one frame's bit budget (<= 0 = policy default).
     pub fn update_vbv_multiplier(&self, multiplier: f64) -> Result<(), Error> {
         let (backend, controls, did) = {
@@ -10688,6 +11046,29 @@ impl ScreenCapture {
                 Error::Capture(e)
             }
         })
+    }
+
+    /// Tap `keysyms` in order through the app compositor's `org_kde_kwin_fake_input`
+    /// (`keyboard_keysym`), the device KWin's relative motion rides: KWin presses each on
+    /// its own keymap's key, with the modifiers its level needs, or on a temporary keymap.
+    /// A `Caps_Lock` among them is tapped as the Caps Lock key, which toggles KWin's lock for
+    /// the keysyms behind it. Where a device takes them, the seat's keys injected before go
+    /// out to KWin first ([`Self::sync_seat`]), so they stay ahead of these; where none does,
+    /// nothing waits on the seat. Blocking. [`Error::Unavailable`]
+    /// when no device at that version serves the app compositor set by
+    /// [`Self::set_app_wayland_display`].
+    pub fn type_keysyms_fake_input(&self, keysyms: &[u32]) -> Result<(), Error> {
+        // Unanswered, the compositor thread is gone and the keys behind go nowhere either.
+        let synced = || {
+            let _ = self.sync_seat();
+        };
+        match crate::wayland::ficlient::type_keysyms(keysyms, synced) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::Unavailable(
+                "app compositor offers no org_kde_kwin_fake_input keyboard_keysym".into(),
+            )),
+            Err(e) => Err(Error::Capture(e)),
+        }
     }
 
     /// Scale the app compositor's `index`-th screen, so its applications draw
@@ -10839,6 +11220,13 @@ impl ScreenCapture {
         .map_err(Error::Capture)
     }
 
+    /// Whether the app compositor advertises a data-control manager, which every other
+    /// `clipboard_*_app` call needs; an error only when it could not be asked.
+    pub fn clipboard_data_control_app(&self, display: &str) -> Result<bool, Error> {
+        crate::wayland::dcclient::offers_data_control(&app_socket_path(display)?)
+            .map_err(Error::Capture)
+    }
+
     /// Mimes the app compositor's current selection offers (empty = nothing copied).
     pub fn clipboard_types_app(&self, display: &str) -> Result<Vec<String>, Error> {
         (crate::wayland::dcclient::list_types(&app_socket_path(display)?)).map_err(Error::Capture)
@@ -10977,6 +11365,12 @@ impl ScreenCapture {
     /// Seat keyboard readback: `(pressed_keycodes, modifier_mask)`; empty when no backend runs.
     pub fn get_keyboard_state(&self) -> Result<(Vec<u32>, u32), Error> {
         running_compositor().map_or(Ok((Vec::new(), 0)), |be| be.get_keyboard_state())
+    }
+
+    /// Wait until the events of the input injected before this went out to the compositor's
+    /// clients, so what reaches one by another path (KWin's fake input) lands behind them.
+    pub fn sync_seat(&self) -> Result<(), Error> {
+        running_compositor().map_or(Ok(()), |be| be.sync_seat())
     }
 
     /// The capture geometry actually live on the given display `(width, height, scale)`;
@@ -11193,24 +11587,33 @@ impl ScreenCapture {
         // do) so encode(N+1) never serializes behind deliver(N). Bounded at one
         // in-flight frame: a slower consumer backpressures the encoder by exactly
         // one frame instead of growing a queue, and no frame is ever dropped.
-        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(1);
+        let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Delivery>(1);
         let deliver_handle = thread::spawn(move || {
             crate::boost_thread_priority(-10);
-            while let Ok(frame) = deliver_rx.recv() {
+            while let Ok(delivery) = deliver_rx.recv() {
                 if SHUTDOWN.load(Ordering::Relaxed) {
                     continue;
                 }
-                cb.frames(frame);
+                match delivery {
+                    Delivery::Frame(frame) => cb.frames(frame),
+                    Delivery::Still(updates) => cb.still(updates),
+                }
             }
         });
         let deliver_thread_id = deliver_handle.thread().id();
 
+        if rs.still_lossless {
+            let still_tx = deliver_tx.clone();
+            *controls.still_sink.lock().unwrap() = Some(Box::new(move |updates| {
+                let _ = still_tx.send(Delivery::Still(updates));
+            }));
+        }
         let report = controls.report.clone();
         let on_frame = move |frame: Vec<EncodedStripe>| {
             report.tally(&frame);
             // Blocks only when the single slot is still occupied (consumer more
             // than one frame behind); a dropped receiver (stop) discards.
-            let _ = deliver_tx.send(frame);
+            let _ = deliver_tx.send(Delivery::Frame(frame));
         };
 
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
@@ -11797,6 +12200,26 @@ mod encode_node_tests {
         assert_eq!(auto_render_node("false"), None);
         assert_eq!(auto_render_node(""), None);
     }
+
+    /// An index past every render node, which a Python caller may pass, names a node that
+    /// does not exist, and the probe answers for it as for any missing node.
+    #[test]
+    fn an_index_past_every_render_node_is_probed_as_a_missing_one() {
+        assert_eq!(
+            super::render_node_path(i32::MAX),
+            "/dev/dri/renderD2147483775"
+        );
+        assert_eq!(
+            render_node_index("/dev/dri/renderD2147483775"),
+            Some(i32::MAX)
+        );
+        assert_eq!(render_node_index("/dev/dri/renderD2147483776"), None);
+        assert_eq!(
+            render_node_index("/dev/dri/renderD-9223372036854775808"),
+            None
+        );
+        let _ = super::hardware_encoders(i32::MAX, "");
+    }
 }
 
 #[cfg(test)]
@@ -12086,9 +12509,9 @@ mod target_bind_fallback_tests {
         settings: CaptureSettings,
     ) -> (
         wayland::frontend::WlCapture,
-        std::sync::mpsc::Receiver<Vec<EncodedStripe>>,
+        std::sync::mpsc::Receiver<Delivery>,
     ) {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<EncodedStripe>>(4);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Delivery>(4);
         let pool = Arc::new(WlFramePool::of(vec![target(), target()]));
         let drain = pool.clone();
         let encode_join = thread::spawn(move || {
@@ -12209,9 +12632,9 @@ mod target_bind_fallback_tests {
             is_animated: false,
             captured_ns: 0,
         });
-        let stripes = rx
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the readback encoder delivers the frame");
+        let Ok(Delivery::Frame(stripes)) = rx.recv_timeout(Duration::from_secs(20)) else {
+            panic!("the readback encoder delivers the frame");
+        };
         assert!(!stripes.is_empty());
         assert!(stripes.iter().all(|s| s.codec == Codec::H264));
         assert!(stripes.iter().any(|s| !s.as_bytes().is_empty()));

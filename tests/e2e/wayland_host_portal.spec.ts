@@ -35,8 +35,28 @@
 // virtual monitor of its own portal session, and toggles the cursor between
 // painted and page-drawn: the session, and its monitor, must stay the one it
 // opened, its cursor painted into the frames from the metadata meanwhile.
+// `gnome-lone` runs Mutter with a second, smaller monitor and has the backend
+// share that one alone, as a user does who picks one monitor of several in
+// GNOME's dialog: the session's one display, which ranks at the first monitor,
+// captures the shared one at its mode, and the pointer lands on that monitor.
+// `gnome-late` answers that dialog only after `CONSENT_S`, past the wait for
+// a host's mode: the capture must still end up at the shared monitor's.
+// `restart` (KDE) and `gnome-restart` kill the session's PipeWire under the
+// running capture and start it again, as a crash and its restart do: the
+// session reopens, frames come again, and the pointer still reaches the client.
+//
+// `gnome-headless` runs Mutter as a headless GNOME Shell starts it, with no
+// monitor and no portal backend: nothing would grant a portal session there,
+// so host capture opens Mutter's own remote-desktop and screen-cast session
+// on a virtual monitor. The page must show the session's client, and a key
+// must reach it.
+//
+// `gnome-clipboard`, over either transport, runs Mutter with its Xwayland.
+// Mutter offers no data-control, so the clipboard goes through the selection
+// that Xwayland mirrors: what the session's Wayland client copies must reach
+// the browser, and what the browser copies must reach that client.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -48,9 +68,17 @@ import { onPath } from '../lib/desktop.ts';
 import { sleep, suiteOf, WORKDIR } from '../lib/env.ts';
 import { Host, suitesBin, type Observer } from '../lib/host.ts';
 import { launchClient, newPage, type Client } from '../lib/page.ts';
+import { near, PAINT, PAINT_ARGB, sampleAt, type Sample } from '../lib/picture.ts';
 import { realConsole, waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const SIZE = [1280, 720] as const;
+// The mode of `gnome-lone`'s second monitor, the one the portal shares.
+const LONE = [1024, 768] as const;
+// Seconds `gnome-late`'s user takes over the dialog.
+const CONSENT_S = 12;
+// What `gnome-clipboard` copies on either side.
+const SESSION_COPY = 'copied in the session ✓';
+const BROWSER_COPY = 'copied in the browser ✓';
 // The box the page maps the pointer through, with the stream's size in
 // pixels: the stream element once that has a size, else the input overlay (a
 // WebRTC <video> has none before a frame).
@@ -123,19 +151,25 @@ abstract class PortalRig {
     readonly socketName: string;
     readonly socketPath: string;
     readonly scale: number;
+    // The mode of the monitor the portal shares, and the output, in announcement order, it is.
     readonly mode: Pt;
+    readonly output: number;
     readonly env: Record<string, string>;
     readonly portal = serviceExec('org.freedesktop.portal.Desktop');
     bus = '';
     private busPid = 0;
     private readonly procs: ChildProcess[] = [];
+    private readonly extraLogs: string[] = [];
+    private pipewire: ChildProcess | null = null;
+    private wireplumber: ChildProcess | null = null;
 
-    constructor(socketName: string, scale: number, env: Record<string, string>) {
+    constructor(socketName: string, scale: number, env: Record<string, string>, shared: { mode: Pt; output: number } | null = null) {
         mkdirSync(this.runtime, { mode: 0o700 });
         this.socketName = socketName;
         this.socketPath = join(this.runtime, socketName);
         this.scale = scale;
-        this.mode = [SIZE[0] * scale, SIZE[1] * scale];
+        this.mode = shared?.mode ?? [SIZE[0] * scale, SIZE[1] * scale];
+        this.output = shared?.output ?? 0;
         this.env = {
             PATH: process.env.PATH ?? '', HOME: homedir(), XDG_RUNTIME_DIR: this.runtime, WAYLAND_DISPLAY: socketName,
             XDG_SESSION_TYPE: 'wayland', XDG_CONFIG_HOME: join(this.root, 'config'), ...env,
@@ -156,20 +190,49 @@ abstract class PortalRig {
         return proc;
     }
 
-    /** Check for the stack's binaries, then start the bus, PipeWire, and WirePlumber; why it could not, or ''. */
+    /** Check for the stack's binaries, then start the bus, PipeWire, and WirePlumber; why it could not, or ''. A rig that starts xdg-desktop-portal checks for it itself. */
     protected async startBus(binaries: readonly string[]): Promise<string> {
         for (const binary of ['dbus-daemon', 'pipewire', 'wireplumber', ...binaries]) if (!onPath(binary)) return `${binary} not installed`;
-        if (!this.portal || !existsSync(this.portal)) return 'xdg-desktop-portal not installed';
         const printed = spawnSync('dbus-daemon', ['--session', '--print-address=1', '--print-pid=1', '--fork', '--address', `unix:path=${this.root}/bus`], { env: this.env, encoding: 'utf8' }).stdout ?? '';
         const words = printed.split(/\s+/).filter(Boolean);
         this.bus = words.find((w) => w.includes('=')) ?? '';
         this.busPid = Number(words.find((w) => /^\d+$/.test(w)) ?? 0);
         if (!this.bus) return 'dbus-daemon printed no address';
         this.env.DBUS_SESSION_BUS_ADDRESS = this.bus;
-        this.spawnLogged(['pipewire'], 'pipewire');
+        this.pipewire = this.spawnLogged(['pipewire'], 'pipewire');
         await sleep(500);
-        this.spawnLogged(['wireplumber'], 'wireplumber');
+        this.wireplumber = this.spawnLogged(['wireplumber'], 'wireplumber');
         return '';
+    }
+
+    /** Kill the session's PipeWire and WirePlumber, as a crash does, and start them again. */
+    async restartPipeWire(): Promise<void> {
+        for (const proc of [this.wireplumber, this.pipewire]) {
+            try {
+                if (proc?.pid !== undefined) process.kill(-proc.pid, 'SIGKILL');
+            } catch {
+                // already gone
+            }
+        }
+        await sleep(1000);
+        this.extraLogs.push('pipewire-restarted', 'wireplumber-restarted');
+        this.pipewire = this.spawnLogged(['pipewire'], 'pipewire-restarted');
+        await sleep(500);
+        this.wireplumber = this.spawnLogged(['wireplumber'], 'wireplumber-restarted');
+    }
+
+    /**
+     * Whether `name` has an owner on the rig's bus, within `timeoutS`.
+     * @param name A bus name.
+     * @param timeoutS How long to wait.
+     * @returns True once it has.
+     */
+    async owned(name: string, timeoutS: number): Promise<boolean> {
+        for (const until = Date.now() + timeoutS * 1000; Date.now() < until; await sleep(200)) {
+            const q = spawnSync('gdbus', ['call', '--session', '--dest', 'org.freedesktop.DBus', '--object-path', '/org/freedesktop/DBus', '--method', 'org.freedesktop.DBus.NameHasOwner', name], { env: this.env, encoding: 'utf8', timeout: 5000 });
+            if ((q.stdout ?? '').includes('true')) return true;
+        }
+        return false;
     }
 
     protected async waitSocket(): Promise<string> {
@@ -204,7 +267,7 @@ abstract class PortalRig {
             }
         }
         // The stack's logs go where the suite runner keeps a suite's record.
-        for (const name of this.logs) {
+        for (const name of [...this.logs, ...this.extraLogs]) {
             try {
                 copyFileSync(this.log(name), join(WORKDIR, `portal-${name}.log`));
             } catch {
@@ -253,6 +316,7 @@ class KdeRig extends PortalRig {
 
     async start(): Promise<string> {
         if (!this.portalKde || !existsSync(this.portalKde)) return 'xdg-desktop-portal-kde not installed';
+        if (!this.portal || !existsSync(this.portal)) return 'xdg-desktop-portal not installed';
         let why = await this.startBus(['kwin_wayland', 'gdbus']);
         if (why) return why;
         // KWin runs from a copy: distributions give kwin_wayland CAP_SYS_NICE
@@ -316,7 +380,9 @@ class KdeRig extends PortalRig {
  *
  * Mutter's virtual monitor takes the mode; the stand-in then sets the scale,
  * under `scale-monitor-framebuffer`, the layout GNOME sessions run scaled
- * with. E2E_MUTTER names another mutter executable.
+ * with. `monitor=false` starts Mutter with no monitor and no portal at all,
+ * as a headless GNOME Shell comes up. E2E_MUTTER names another mutter
+ * executable.
  */
 class GnomeRig extends PortalRig {
     readonly name = 'Mutter';
@@ -324,12 +390,20 @@ class GnomeRig extends PortalRig {
     version: [number, number] = [0, 0];
     private readonly eis: boolean;
     private readonly grow: boolean;
+    private readonly lone: boolean;
+    private readonly late: boolean;
+    private readonly monitor: boolean;
+    private readonly xwayland: boolean;
     private readonly mutter: string;
 
-    constructor(scale = 1, eis = true, grow = false) {
-        super('wayland-gnome', scale, { XDG_CURRENT_DESKTOP: 'GNOME', GSETTINGS_BACKEND: 'keyfile' });
+    constructor(scale = 1, eis = true, grow = false, lone = false, monitor = true, late = false, xwayland = false) {
+        super('wayland-gnome', scale, { XDG_CURRENT_DESKTOP: 'GNOME', GSETTINGS_BACKEND: 'keyfile' }, lone ? { mode: [LONE[0], LONE[1]], output: 1 } : null);
         this.eis = eis;
         this.grow = grow;
+        this.lone = lone;
+        this.late = late;
+        this.monitor = monitor;
+        this.xwayland = xwayland;
         const mutter = resolve(process.env.E2E_MUTTER || onPath('mutter') || '/nonexistent');
         let runnable: boolean;
         try {
@@ -355,15 +429,24 @@ class GnomeRig extends PortalRig {
 
     async start(): Promise<string> {
         if (!this.mutter) return 'mutter not installed';
+        if (this.monitor && (!this.portal || !existsSync(this.portal))) return 'xdg-desktop-portal not installed';
         const printed = spawnSync(this.mutter, ['--version'], { encoding: 'utf8' }).stdout ?? '';
         const found = /(\d+)\.(\d+)/.exec(printed);
         this.version = found ? [Number(found[1]), Number(found[2])] : [0, 0];
-        let why = await this.startBus([]);
+        let why = await this.startBus(this.monitor ? [] : ['gdbus']);
         if (why) return why;
-        this.spawnLogged([this.mutter, '--wayland', '--no-x11', '--headless', '--wayland-display', this.socketName, '--virtual-monitor', `${this.mode[0]}x${this.mode[1]}`], 'mutter');
+        // `lone` adds Meta-1 beside the first monitor, Meta-0, and shares it alone; with no monitor, none.
+        const monitors = this.lone ? [`${SIZE[0]}x${SIZE[1]}`, `${LONE[0]}x${LONE[1]}`] : this.monitor ? [`${this.mode[0]}x${this.mode[1]}`] : [];
+        this.spawnLogged([this.mutter, '--wayland', ...(this.xwayland ? [] : ['--no-x11']), '--headless', '--wayland-display', this.socketName, ...monitors.flatMap((m) => ['--virtual-monitor', m])], 'mutter');
         why = await this.waitSocket();
         if (why) return why;
-        this.spawnLogged([suitesBin('mutter-portal'), ...(this.eis ? [] : ['--no-eis']), ...(this.scale !== 1 ? ['--scale', String(this.scale)] : []), ...(this.grow ? ['--virtual'] : [])], 'portal-gnome');
+        if (!this.monitor) {
+            for (const name of ['org.gnome.Mutter.RemoteDesktop', 'org.gnome.Mutter.ScreenCast']) {
+                if (!(await this.owned(name, 20))) return `Mutter never took ${name}: ${tail(this.log('mutter'), 3)}`;
+            }
+            return '';
+        }
+        this.spawnLogged([suitesBin('mutter-portal'), ...(this.eis ? [] : ['--no-eis']), ...(this.scale !== 1 ? ['--scale', String(this.scale)] : []), ...(this.grow ? ['--virtual'] : []), ...(this.lone ? ['--monitor', 'Meta-1'] : []), ...(this.late ? ['--consent', String(CONSENT_S)] : [])], 'portal-gnome');
         // Up to the backend's own wait for Mutter's bus names, and some.
         for (const until = Date.now() + 40_000; !readFileSync(this.log('portal-gnome'), 'utf8').includes('ready');) {
             if (Date.now() > until) return `the Mutter portal backend never came up: ${tail(this.log('portal-gnome'), 3)}`;
@@ -372,6 +455,64 @@ class GnomeRig extends PortalRig {
         this.spawnLogged([this.portal, '-r'], 'portal');
         await sleep(2000);
         return '';
+    }
+}
+
+/**
+ * Mutter with its Xwayland and no data-control: the clipboard crosses both
+ * ways between the session's Wayland client and the browser.
+ */
+async function runClipboard(host: Host, res: Checks, mode: string): Promise<void> {
+    const rig = new GnomeRig(1, true, false, false, true, false, true);
+    const why = await rig.start();
+    if (why) {
+        await rig.stop();
+        res.skip('the suite', `${rig.name} stack unavailable: ${why}`);
+        return;
+    }
+    let obs: Observer | null = null;
+    try {
+        // Mutter names its Xwayland's display in its log and keeps that display's
+        // authority in the runtime directory. A GNOME session exports both, and
+        // the server shares its runtime directory, where it finds the host.
+        const display = /public X11 display (:\d+)/.exec(readFileSync(rig.log('mutter'), 'utf8'))?.[1] ?? '';
+        const authority = readdirSync(rig.runtime).find((f) => f.startsWith('.mutter-Xwaylandauth.'));
+        if (!onPath('Xwayland') || display === '' || authority === undefined) {
+            res.skip('the suite', `${rig.name} has no Xwayland: ${tail(rig.log('mutter'), 3)}`);
+            return;
+        }
+        obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: PAINT_ARGB, WLOBS_CURSOR: '24x1', WLOBS_COPY: SESSION_COPY });
+        res.check(`the session's client maps inside ${rig.name}`, await obs.ready(15), tail(rig.log('mutter'), 3));
+        const { url } = await host.start({ label: res.block, mode, wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP, XDG_RUNTIME_DIR: rig.runtime, DISPLAY: display, XAUTHORITY: join(rig.runtime, authority) } });
+        const client = await launchClient(url, { mode });
+        const { page } = client;
+        const log = (): Promise<string> => host.log();
+        try {
+            res.check('the portal session opens', await host.saw('portal session open: 1 stream(s), devices keyboard pointer', 60), textTail(await log(), 8));
+            res.check('video reaches the browser', Boolean(mode === 'websockets' ? await waitWsVideo(page, 30) : await waitWrVideo(page, 30)), '');
+            res.check("the clipboard goes through the host's Xwayland", await host.saw('host Xwayland clipboard bridge', 20), textTail(await log(), 8));
+            // The pointer first, then the press: the client gets the pointer once the motion is handled.
+            await page.mouse.move(640, 360);
+            await sleep(300);
+            await page.mouse.click(640, 360);
+            res.check("the session's client copies on a click", (await obs.wait('copied', 8)) !== null, (await obs.lines()).slice(-4));
+            let landed: unknown = null;
+            for (const until = Date.now() + 10_000; Date.now() < until && landed !== SESSION_COPY; await sleep(250)) {
+                landed = await within(page.evaluate(() => navigator.clipboard.readText().catch((e: unknown) => `read failed: ${e instanceof Error ? e.name : String(e)}`)));
+            }
+            res.check("the session's copy reaches the browser", landed === SESSION_COPY, landed);
+            await within(page.evaluate((t) => navigator.clipboard.writeText(t), BROWSER_COPY));
+            await page.keyboard.press('Control+v');
+            res.check("the browser's copy reaches the session's client", (await obs.wait('selection', 10, { text: BROWSER_COPY })) !== null, (await obs.lines()).filter((l) => l.kind === 'selection'));
+            const real = realConsole(client.consoleErrors, client.notFound);
+            res.check('no browser console errors', real.errors.length === 0 && real.notFound.length === 0, [...real.errors, ...real.notFound].slice(0, 3));
+        } finally {
+            await client.browser.close();
+        }
+    } finally {
+        await obs?.release();
+        await host.stop();
+        await rig.stop();
     }
 }
 
@@ -457,9 +598,48 @@ async function growAndToggle(host: Host, res: Checks, rig: PortalRig, client: Cl
 
 const close2 = (a: Pt | null, b: Pt | null): boolean => a !== null && b !== null && Math.abs(a[0] - b[0]) <= 2 && Math.abs(a[1] - b[1]) <= 2;
 
-async function run(host: Host, res: Checks, mode: string, scale: number, desktop: string, eis: boolean, grow: boolean): Promise<void> {
+/**
+ * Kill the session's PipeWire under the running capture and start it again:
+ * the portal session reopens, its stream delivers frames again, and the
+ * pointer reaches a client again, all without the host session ending. KDE's
+ * backend takes tens of seconds to answer the reopen: it waits out a
+ * notification no daemon answers in the rig.
+ */
+async function restartPipeWire(host: Host, res: Checks, rig: PortalRig, page: Page): Promise<void> {
+    const log = (): Promise<string> => host.log();
+    const firstFrames = async (): Promise<number> => ((await log()).match(/output 0: first portal frame/g) ?? []).length;
+    const before = await firstFrames();
+    await rig.restartPipeWire();
+    res.check('a PipeWire restart reopens the portal session', await host.saw('reopening the portal session', 20), textTail(await log(), 8));
+    if (before === 0) {
+        res.skip('frames come again after the PipeWire restart', 'the compositor emitted no screencast frame');
+    } else {
+        let after = await firstFrames();
+        for (const until = Date.now() + 120_000; after <= before && Date.now() < until; after = await firstFrames()) await sleep(500);
+        res.check('frames come again after the PipeWire restart', after > before, textTail(await log(), 8));
+    }
+    const text = await log();
+    res.check('the host session outlives the restart', !text.includes('portal session lost') && !text.includes('host compositor connection lost'), textTail(text, 8));
+    // Headless Mutter sends a client mapped before its PipeWire restarted no input afterwards,
+    // whichever session injects it (a fresh server's too), so a client mapped since takes it.
+    // The new session's injector binds its devices a moment after its first frame.
+    const obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: 'ff20c040', WLOBS_CURSOR: rig instanceof GnomeRig ? `24x${rig.scale}` : '', WLOBS_OUTPUT: String(rig.output) });
+    try {
+        await obs.ready(15);
+        const pointed = async (): Promise<number> => (await obs.lines()).filter((l) => l.kind === 'ptr_motion' || l.kind === 'ptr_enter').length;
+        for (let i = 0, until = Date.now() + 10_000; (await pointed()) === 0 && Date.now() < until; i++) {
+            await page.mouse.move(400 + (i % 2) * 300, 300 + (i % 2) * 120);
+            await sleep(500);
+        }
+        res.check("the pointer reaches a client after the restart", (await pointed()) > 0, textTail(await log(), 4));
+    } finally {
+        await obs.release();
+    }
+}
+
+async function run(host: Host, res: Checks, mode: string, scale: number, desktop: string, eis: boolean, grow: boolean, lone: boolean, restart: boolean, late: boolean): Promise<void> {
     const gnome = desktop === 'gnome';
-    const rig: PortalRig = gnome ? new GnomeRig(scale, eis, grow) : new KdeRig(scale);
+    const rig: PortalRig = gnome ? new GnomeRig(scale, eis, grow, lone, true, late) : new KdeRig(scale);
     const why = await rig.start();
     if (why) {
         await rig.stop();
@@ -473,10 +653,10 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
         // it receives. Under Mutter, which shows no cursor over a surface that
         // sets none, it sets a 24-pixel one drawn at the output's scale, as an
         // application does; KWin shows its own 24-pixel cursor.
-        obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: 'ff2878dc', WLOBS_CURSOR: gnome ? `24x${scale}` : '' });
+        obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: 'ff2878dc', WLOBS_CURSOR: gnome ? `24x${scale}` : '', WLOBS_OUTPUT: String(rig.output) });
         res.check(`observer client maps inside ${rig.name}`, await obs.ready(15), tail(rig.log(rig.logs[0]), 3));
         const mapped = (await obs.lines()).find((l) => l.kind === 'mapped') ?? {};
-        res.check(`${rig.name}'s output is SIZE in logical pixels at the rig's scale`, mapped.w === SIZE[0] && mapped.h === SIZE[1], mapped);
+        res.check(`${rig.name}'s shared output is its mode in logical pixels at the rig's scale`, mapped.w === rig.mode[0] / scale && mapped.h === rig.mode[1] / scale, mapped);
         const { url } = await host.start({ label: res.block, mode, wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP } });
         const client = await launchClient(url, { mode });
         const { page } = client;
@@ -488,6 +668,16 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
             res.check("the stream negotiates the host's mode", await host.saw(`portal stream: ${rig.mode[0]}x${rig.mode[1]}`, 30), textTail(await log(), 8));
             res.check('the stream reaches the streaming state', await host.saw('portal stream streaming', 30), textTail(await log(), 8));
             res.check('no host connect failure', !(await log()).includes('connect failed'), '');
+            if (late) {
+                // The capture opened at the page's size and moves to the shared monitor's once it streams.
+                const size = async (): Promise<unknown> => (await within(page.evaluate<{ px: unknown } | null>(SINK_JS)))?.px;
+                let shown: unknown = null;
+                for (const until = Date.now() + 10_000; Date.now() < until; await sleep(200)) {
+                    shown = await size();
+                    if (String(shown) === String(rig.mode)) break;
+                }
+                res.check("the page shows the shared monitor's mode once the user consented", String(shown) === String(rig.mode), r(shown));
+            }
 
             // Input from the browser: pointer motion, a click, a wheel notch,
             // and a key, each of which the session's client must report. It
@@ -522,7 +712,7 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
             // A trackpad page draws the pointer where the server echoes it:
             // from the host's cursor metas under host capture, in the display's pixels.
             const echoOn = (await within(page.evaluate(ECHO_ON_JS))) === true;
-            const logical: Pt = [Number(mapped.w ?? SIZE[0]) || SIZE[0], Number(mapped.h ?? SIZE[1]) || SIZE[1]];
+            const logical: Pt = [Number(mapped.w ?? rig.mode[0] / scale) || rig.mode[0] / scale, Number(mapped.h ?? rig.mode[1] / scale) || rig.mode[1] / scale];
             for (const [x, y] of [[900, 500], [200, 120]] as const) {
                 const [got, want, at] = await landing(page, obs, x, y, logical, rig.mode);
                 res.check(`the pointer lands where the page points (${x}, ${y}), over ${path}`, close2(got, want), `at ${r(got)}, the page points at ${r(want)}`);
@@ -596,6 +786,7 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
             const sprite = /portal cursor sprites arrive \((\d+)x(\d+)/.exec(await log());
             res.check("the sprite is the cursor's size at the output's scale", sprite !== null && Number(sprite[1]) === Number(sprite[2]) && Number(sprite[1]) === 24 * scale, sprite ? sprite[0] : 'no sprite');
             if (grow) await growAndToggle(host, res, rig, client, url, mode);
+            if (restart) await restartPipeWire(host, res, rig, page);
             const real = realConsole(client.consoleErrors, client.notFound);
             res.check('no browser console errors', real.errors.length === 0 && real.notFound.length === 0, [...real.errors, ...real.notFound].slice(0, 3));
         } finally {
@@ -608,7 +799,52 @@ async function run(host: Host, res: Checks, mode: string, scale: number, desktop
     }
 }
 
-const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean }> = {
+/**
+ * Mutter with no monitor and no portal: host capture opens Mutter's own
+ * session on a virtual monitor, the page shows the session's client, and a
+ * key reaches it.
+ */
+async function runHeadless(host: Host, res: Checks): Promise<void> {
+    const rig = new GnomeRig(1, true, false, false, false);
+    const why = await rig.start();
+    if (why) {
+        await rig.stop();
+        res.skip('the suite', `${rig.name} stack unavailable: ${why}`);
+        return;
+    }
+    let obs: Observer | null = null;
+    try {
+        const { url } = await host.start({ label: res.block, mode: 'websockets', wayland: true, env: { SELKIES_WAYLAND_HOST_DISPLAY: rig.socketPath, DBUS_SESSION_BUS_ADDRESS: rig.bus, XDG_CURRENT_DESKTOP: rig.env.XDG_CURRENT_DESKTOP, XDG_RUNTIME_DIR: rig.runtime } });
+        const client = await launchClient(url, { mode: 'websockets' });
+        const { page } = client;
+        const log = (): Promise<string> => host.log();
+        try {
+            res.check("host capture takes Mutter's own session for a host with no monitor", await host.saw("through Mutter's own ScreenCast and RemoteDesktop API", 60), textTail(await log(), 8));
+            res.check('the session opens with its virtual monitor and both devices', await host.saw('portal session open: 1 stream(s), devices keyboard pointer', 60), textTail(await log(), 8));
+            res.check('no host connect failure', !(await log()).includes('connect failed'), textTail(await log(), 4));
+            // The session's client fills the virtual monitor, which exists only while the session does.
+            obs = await host.observe(rig.socketPath, { XDG_RUNTIME_DIR: rig.runtime, WLOBS_FILL: PAINT_ARGB, WLOBS_CURSOR: '24x1' });
+            res.check(`the session's client maps inside ${rig.name}`, await obs.ready(15), tail(rig.log('mutter'), 3));
+            let seen: Sample | null = null;
+            for (const until = Date.now() + 20_000; Date.now() < until && !near(seen?.inside, PAINT); await sleep(250)) seen = await sampleAt(page, [250, 200, 900, 600, 650, 200]);
+            res.check("the page shows the session's client", near(seen?.inside, PAINT), r(seen));
+            await page.mouse.click(640, 360);
+            await sleep(300);
+            await page.keyboard.press('a');
+            res.check("a key reaches the session's client", (await obs.wait('kbd_key', 8, { key: 30, state: 1 })) !== null, (await obs.lines()).filter((l) => l.kind === 'kbd_key').slice(-4));
+            const real = realConsole(client.consoleErrors, client.notFound);
+            res.check('no browser console errors', real.errors.length === 0 && real.notFound.length === 0, [...real.errors, ...real.notFound].slice(0, 3));
+        } finally {
+            await client.browser.close();
+        }
+    } finally {
+        await obs?.release();
+        await host.stop();
+        await rig.stop();
+    }
+}
+
+const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: boolean; grow?: boolean; lone?: boolean; restart?: boolean; late?: boolean }> = {
     websockets: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
     webrtc: { mode: 'webrtc', scale: 1, desktop: 'kde', eis: true },
     scaled: { mode: 'websockets', scale: 2, desktop: 'kde', eis: true },
@@ -616,17 +852,24 @@ const RUNS: Record<string, { mode: string; scale: number; desktop: string; eis: 
     'gnome-scaled': { mode: 'websockets', scale: 2, desktop: 'gnome', eis: true },
     'gnome-notify': { mode: 'websockets', scale: 2, desktop: 'gnome', eis: false },
     'gnome-grow': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, grow: true },
+    'gnome-lone': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, lone: true },
+    'gnome-late': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, lone: true, late: true },
+    restart: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true, restart: true },
+    'gnome-restart': { mode: 'websockets', scale: 1, desktop: 'gnome', eis: true, restart: true },
+    'gnome-headless': { mode: 'websockets', scale: 1, desktop: 'gnome-headless', eis: true },
+    'gnome-clipboard': { mode: 'websockets', scale: 1, desktop: 'gnome-clipboard', eis: true },
+    'gnome-clipboard-webrtc': { mode: 'webrtc', scale: 1, desktop: 'gnome-clipboard', eis: true },
     // The registry's `wayland` case runs the default block, as the suite runs with no selector.
     wayland: { mode: 'websockets', scale: 1, desktop: 'kde', eis: true },
 };
 
 for (const [which, run_] of Object.entries(RUNS)) {
     test(which, async () => {
-        const { mode, scale, desktop, eis, grow = false } = run_;
-        const res = new Checks(`wl-host-portal-${mode}${desktop === 'gnome' ? '-gnome' : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}`);
+        const { mode, scale, desktop, eis, grow = false, lone = false, restart = false, late = false } = run_;
+        const res = new Checks(`wl-host-portal-${mode}${desktop.startsWith('gnome') ? `-${desktop}` : ''}${scale !== 1 ? `-scale${scale}` : ''}${eis ? '' : '-noeis'}${grow ? '-grow' : ''}${late ? '-late' : lone ? '-lone' : ''}${restart ? '-restart' : ''}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            await run(host, res, mode, scale, desktop, eis, grow);
+            await (desktop === 'gnome-headless' ? runHeadless(host, res) : desktop === 'gnome-clipboard' ? runClipboard(host, res, mode) : run(host, res, mode, scale, desktop, eis, grow, lone, restart, late));
         } finally {
             await host.close();
         }

@@ -16,9 +16,11 @@
 //! descriptor `selkies_event<N>.desc` a reader answers `EVIOCG*` from, and from which
 //! fake-udev derives the device's `ID_INPUT_*` class. The descriptor is written before the
 //! socket is bound, so a reader that sees the socket always finds the identity behind it,
-//! and names this process's `struct input_event` size (descriptor version 2), so a 32-bit
-//! reader parses a 64-bit server's stream. The descriptor layout is shared with the
-//! interposer's `udyn_desc_t` and fake-udev, so the three change together.
+//! names this process's `struct input_event` size, so a 32-bit reader parses a 64-bit
+//! server's stream, and carries the device's uniq (descriptor version 3), which pairs a pad's
+//! motion sensors with the pad. The descriptor layout is shared with the interposer's
+//! `udyn_desc_t` and fake-udev, so the three change together. The pool also carries a pad's
+//! motion sensors ([`crate::gamepad::motion`]).
 //!
 //! Two exceptions keep the kernel's copy off the session: host capture, where the session
 //! belongs to another compositor that reads the kernel's own devices, publishes nothing
@@ -53,11 +55,13 @@ use crate::gamepad::uinput::{
 pub const UDYN_EVENT_BASE: u32 = 3000;
 pub const UDYN_MAX: u32 = 16;
 pub const UDYN_DESC_MAGIC: u32 = 0x4A44_4E55;
-pub const UDYN_DESC_VERSION: u32 = 2;
+pub const UDYN_DESC_VERSION: u32 = 3;
+/// The uniq field's size, its NUL included.
+pub const UDYN_UNIQ_LEN: usize = 32;
 /// The descriptor's size: identity, name, the six capability bitmaps, an alignment byte,
-/// 64 `input_absinfo`, and the event size.
+/// 64 `input_absinfo`, the event size, and the uniq.
 pub const UDYN_DESC_SIZE: usize =
-    16 + UINPUT_MAX_NAME_SIZE + 4 + 96 + 2 + 8 + 1 + 4 + 1 + ABS_CNT * 24 + 4;
+    16 + UINPUT_MAX_NAME_SIZE + 4 + 96 + 2 + 8 + 1 + 4 + 1 + ABS_CNT * 24 + 4 + UDYN_UNIQ_LEN;
 
 /// Events queued per reader of an interposed device before the oldest are dropped.
 const READER_QUEUE: usize = 1024;
@@ -69,15 +73,21 @@ pub struct Capabilities {
     pub keybits: Vec<u16>,
     pub relbits: Vec<u16>,
     pub absbits: Vec<u16>,
+    pub mscbits: Vec<u16>,
+    pub props: Vec<u16>,
+    /// The range and resolution each absolute axis declares.
+    pub absinfo: Vec<(u16, AbsInfo)>,
 }
 
 /// Serialize one dynamic device's identity and capabilities for its descriptor. `EV_SYN` is
-/// always advertised: every reader expects the `SYN_REPORT` that terminates a report.
+/// always advertised: every reader expects the `SYN_REPORT` that terminates a report. An empty
+/// `uniq` leaves the reader its own (`SUIN<N>`).
 pub fn pack_udyn_desc(
     name: &str,
     vendor: u16,
     product: u16,
     version: u16,
+    uniq: &str,
     caps: &Capabilities,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(UDYN_DESC_SIZE);
@@ -97,11 +107,31 @@ pub fn pack_udyn_desc(
     out.extend_from_slice(&evdev_bitmap(caps.keybits.iter().copied(), KEY_MAX));
     out.extend_from_slice(&evdev_bitmap(caps.relbits.iter().copied(), REL_MAX));
     out.extend_from_slice(&evdev_bitmap(caps.absbits.iter().copied(), ABS_MAX));
-    out.extend_from_slice(&evdev_bitmap([], MSC_MAX));
-    out.extend_from_slice(&evdev_bitmap([], INPUT_PROP_MAX));
+    out.extend_from_slice(&evdev_bitmap(caps.mscbits.iter().copied(), MSC_MAX));
+    out.extend_from_slice(&evdev_bitmap(caps.props.iter().copied(), INPUT_PROP_MAX));
     out.push(0);
-    out.resize(out.len() + ABS_CNT * 24, 0);
+    let absinfo = out.len();
+    out.resize(absinfo + ABS_CNT * 24, 0);
+    for (code, info) in &caps.absinfo {
+        let at = absinfo + usize::from(*code) * 24 + 4;
+        for (i, v) in [
+            info.minimum,
+            info.maximum,
+            info.fuzz,
+            info.flat,
+            info.resolution,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out[at + 4 * i..at + 4 * i + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+    }
     out.extend_from_slice(&(LOCAL_INPUT_EVENT_SIZE as u32).to_ne_bytes());
+    let mut uniq_field = [0u8; UDYN_UNIQ_LEN];
+    let uniq = truncate_name(uniq, UDYN_UNIQ_LEN - 1);
+    uniq_field[..uniq.len()].copy_from_slice(uniq);
+    out.extend_from_slice(&uniq_field);
     debug_assert_eq!(out.len(), UDYN_DESC_SIZE);
     out
 }
@@ -140,7 +170,7 @@ pub fn published_device_specs() -> Vec<DeviceSpec> {
                 evbits: vec![EV_KEY, EV_REL],
                 keybits: vec![BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA],
                 relbits: vec![REL_X, REL_Y, REL_WHEEL, REL_HWHEEL],
-                absbits: vec![],
+                ..Capabilities::default()
             },
         },
     ]
@@ -199,6 +229,7 @@ struct DevInner {
 pub struct VirtualInputDevice {
     name: String,
     phys: String,
+    uniq: String,
     vendor: u16,
     product: u16,
     caps: Capabilities,
@@ -207,7 +238,8 @@ pub struct VirtualInputDevice {
 }
 
 impl VirtualInputDevice {
-    /// A device not yet opened; a kernel device reports `phys` as its physical path.
+    /// A device not yet opened; a kernel device reports `phys` as its physical path, and an
+    /// interposed one `uniq` as its uniq.
     pub fn new(
         name: &str,
         vendor: u16,
@@ -215,10 +247,12 @@ impl VirtualInputDevice {
         caps: Capabilities,
         sock_dir: &Path,
         phys: &str,
+        uniq: &str,
     ) -> Arc<VirtualInputDevice> {
         Arc::new(VirtualInputDevice {
             name: name.to_string(),
             phys: phys.to_string(),
+            uniq: uniq.to_string(),
             vendor,
             product,
             caps,
@@ -243,6 +277,7 @@ impl VirtualInputDevice {
             spec.caps.clone(),
             sock_dir,
             &format!("selkies/virtinput/{}", spec.key),
+            "",
         )
     }
 
@@ -323,14 +358,23 @@ impl VirtualInputDevice {
         reason = "the node's socket and descriptor in the gamepad socket directory, numbered by the server"
     )]
     async fn create_interposed(self: &Arc<Self>) -> bool {
-        let desc = pack_udyn_desc(&self.name, self.vendor, self.product, 1, &self.caps);
-        if let Err(e) = std::fs::create_dir_all(&self.sock_dir) {
+        let desc = pack_udyn_desc(
+            &self.name,
+            self.vendor,
+            self.product,
+            1,
+            &self.uniq,
+            &self.caps,
+        );
+        if let Err(e) = pixelflux::runtime_dir::prepare(&self.sock_dir) {
             warn!(target: "gamepad", "{}: cannot create {}: {e}", self.name, self.sock_dir.display());
             return false;
         }
         for num in UDYN_EVENT_BASE..UDYN_EVENT_BASE + UDYN_MAX {
             let sock = self.sock_dir.join(format!("selkies_event{num}.sock"));
-            if sock.exists() && (!Self::stale(&sock) || std::fs::remove_file(&sock).is_err()) {
+            if sock.exists()
+                && (!Self::stale(&sock) || tokio::fs::remove_file(&sock).await.is_err())
+            {
                 continue;
             }
             let desc_path = self.sock_dir.join(format!("selkies_event{num}.desc"));
@@ -338,14 +382,17 @@ impl VirtualInputDevice {
                 "selkies_event{num}.desc.tmp.{}",
                 std::process::id()
             ));
-            let bound = std::fs::write(&tmp, &desc)
-                .and_then(|_| std::fs::rename(&tmp, &desc_path))
-                .and_then(|_| UnixListener::bind(&sock));
+            let bound = async {
+                tokio::fs::write(&tmp, &desc).await?;
+                tokio::fs::rename(&tmp, &desc_path).await?;
+                UnixListener::bind(&sock)
+            }
+            .await;
             let listener = match bound {
                 Ok(listener) => listener,
                 Err(e) => {
                     debug!(target: "gamepad", "{}: node {num} unavailable ({e}).", self.name);
-                    let _ = std::fs::remove_file(&tmp);
+                    let _ = tokio::fs::remove_file(&tmp).await;
                     continue;
                 }
             };
@@ -418,7 +465,12 @@ impl VirtualInputDevice {
 
     /// Deliver one event and the `SYN_REPORT` that closes its report.
     pub fn emit(&self, ev_type: u16, code: u16, value: i32) {
-        let data = pack_evdev_report(ev_type, code, value, LOCAL_ARCH_BITS);
+        self.emit_report(&[(ev_type, code, value)]);
+    }
+
+    /// Deliver `events` as one report, closed by its `SYN_REPORT`.
+    pub fn emit_report(&self, events: &[(u16, u16, i32)]) {
+        let data = pack_evdev_events(events, LOCAL_ARCH_BITS);
         let mut inner = self.inner.lock();
         if let Some(fd) = inner.kernel.as_ref() {
             let n = unsafe { libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
@@ -457,8 +509,10 @@ impl VirtualInputDevice {
                     clippy::disallowed_methods,
                     reason = "the node's socket and descriptor in the gamepad socket directory, numbered by the server"
                 )]
-                let _ =
-                    std::fs::remove_file(self.sock_dir.join(format!("selkies_event{num}{suffix}")));
+                let _ = tokio::fs::remove_file(
+                    self.sock_dir.join(format!("selkies_event{num}{suffix}")),
+                )
+                .await;
             }
         }
     }

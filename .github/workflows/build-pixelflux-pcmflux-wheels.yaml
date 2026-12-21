@@ -193,7 +193,7 @@ jobs:
         # cibuildwheel downloads virtualenv for its audit without a retry, so a
         # GitHub 5xx there fails a build that succeeded; the step after runs it again.
         continue-on-error: true
-        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         with:
           package-dir: crates/${{ matrix.group.project }}
           # The action's output-dir is relative to the checkout, not to package-dir
@@ -205,7 +205,7 @@ jobs:
         run: sleep 120
       - name: Build the wheels, again
         if: steps.wheels-first.outcome == 'failure'
-        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         with:
           package-dir: crates/${{ matrix.group.project }}
           output-dir: crates/${{ matrix.group.project }}/wheelhouse

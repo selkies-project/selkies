@@ -447,6 +447,7 @@ struct Rig {
     factory: Arc<FakeFactory>,
     input: Arc<FakeInput>,
     tokens: Arc<FakeTokens>,
+    supervisor: Arc<FakeSupervisor>,
 }
 
 impl Rig {
@@ -460,6 +461,7 @@ impl Rig {
         });
         let input = Arc::new(FakeInput::default());
         let tokens = Arc::new(FakeTokens::default());
+        let supervisor = Arc::new(FakeSupervisor::default());
         let service = WebRtcService::with_timings(
             WebRtcDeps {
                 tokens: tokens.clone(),
@@ -469,7 +471,7 @@ impl Rig {
                 audio: None,
                 webcam: Arc::new(FakeWebcam),
                 stats: Arc::new(FakeStats),
-                supervisor: Arc::new(FakeSupervisor),
+                supervisor: supervisor.clone(),
                 metrics: None,
                 rtc_metrics: None,
             },
@@ -493,6 +495,7 @@ impl Rig {
             factory,
             input,
             tokens,
+            supervisor,
         }
     }
 
@@ -797,6 +800,7 @@ struct FakePipelineHost;
 
 impl PipelineHost for FakePipelineHost {
     fn video_frame(&self, _display_id: &str, _frame: Arc<selkies_rtc::rtp::EncodedFrame>) {}
+    fn still(&self, _display_id: &str, _updates: &[pixelflux::sink::StillUpdate]) {}
     fn audio_sample(&self, _stereo: bool, _sample: crate::webrtc::peer::AudioSample) {}
     fn encoder_demoted(&self, _display_id: &str, _encoder: &str) {}
     fn stream_info(&self, _display_id: &str, _info: serde_json::Map<String, Json>) {}
@@ -827,6 +831,7 @@ fn config(display: &str) -> PipelineConfig {
         cpu_encode_threading: true,
         video_streaming_mode: true,
         use_paint_over_quality: true,
+        video_lossless_still: false,
         video_paintover_crf: 18,
         video_paintover_burst_frames: 5,
         scale: 1.0,
@@ -1001,6 +1006,8 @@ struct RecordingHost {
     video: Mutex<Vec<(String, bool)>>,
     messages: Mutex<Vec<(String, String)>>,
     policy_off: Mutex<HashSet<String>>,
+    key_frames: Mutex<Vec<String>>,
+    healed: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -1025,6 +1032,12 @@ impl EngineHost for RecordingHost {
     }
     async fn data_message(&self, msg: String, _display: &str, peer: &str) {
         self.messages.lock().push((peer.to_string(), msg));
+    }
+    async fn request_idr(&self, display: &str) {
+        self.key_frames.lock().push(display.to_string());
+    }
+    fn data_healed(&self, peer: &str, _channel: &ChannelTx) {
+        self.healed.lock().push(peer.to_string());
     }
     fn starts_on(&self, pipeline: &str, display: &str, viewer: bool) -> bool {
         // The rule of `settings::pipeline_starts_on`: the policy binds the primary's owner alone.
@@ -1234,6 +1247,118 @@ async fn grace_a_secondarys_stop_is_immediate() {
 }
 
 // A declined video track.
+
+#[tokio::test]
+async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it_drains() {
+    use crate::ws::protocol::still_message;
+    use pixelflux::sink::StillUpdate;
+    let tile = StillUpdate::Tile {
+        stamp: 2,
+        width: 64,
+        height: 32,
+        rect: [0, 0, 16, 16],
+        png: vec![1],
+        more: false,
+    };
+    let clear = StillUpdate::Clear {
+        stamp: 3,
+        width: 64,
+        height: 32,
+        rects: vec![[0, 0, 16, 16]],
+    };
+    let (channel, mut rx) = ChannelTx::recording();
+    channel.send_still(&clear, still_message(&clear));
+    assert!(
+        rx.try_recv().is_err(),
+        "a page that did not ask is sent none"
+    );
+    channel.start_still();
+    channel.send_still(&tile, still_message(&tile));
+    channel.send_still(&clear, still_message(&clear));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ChannelOut::Binary(still_message(&clear)),
+        "the clear goes at once"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ChannelOut::Binary(still_message(&tile)),
+        "the tile once the channel drained"
+    );
+
+    let (channel, mut rx) = ChannelTx::recording();
+    channel.join_still_parts();
+    channel.start_still();
+    channel.send_still(&tile, still_message(&tile));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut part = vec![0x08, 4, 3];
+    part.extend_from_slice(&still_message(&tile));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ChannelOut::Binary(part.into()),
+        "a page that joins parts is sent the tile as its first and last"
+    );
+}
+
+/// What a display sent while a page's path was cut never reaches it, and on a still screen nothing
+/// follows: a path that heals on the same connection asks for a key frame, which brings the video
+/// up to date and resets the still screen's tiles, where the display sent anything through the cut;
+/// a first connection, a repeated one, and a heal through which nothing was sent do not.
+#[tokio::test]
+async fn a_peer_whose_path_heals_asks_its_display_for_a_key_frame() {
+    use crate::webrtc::peer::PeerState;
+    let (engine, host) = engine_rig();
+    start(&engine, "p", ClientType::Controller, "primary").await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert!(
+        host.key_frames.lock().is_empty(),
+        "{:?}",
+        host.key_frames.lock()
+    );
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.consume_still(
+        "primary",
+        &[pixelflux::sink::StillUpdate::Reset {
+            stamp: 1,
+            width: 64,
+            height: 32,
+        }],
+    );
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert_eq!(*host.key_frames.lock(), ["primary"]);
+    engine.stop_all_rtc_connections().await;
+}
+
+/// A peer whose path healed on the same connection is told its state again, which may have changed
+/// while every message to it was skipped; a connection made or one that was never cut is not.
+#[tokio::test]
+async fn a_peer_whose_path_heals_is_told_its_state_again() {
+    use crate::webrtc::peer::PeerState;
+    let (engine, host) = engine_rig();
+    start(&engine, "p", ClientType::Controller, "primary").await;
+    let (channel, _rx) = ChannelTx::recording();
+    engine.peers.lock().get_mut("p").unwrap().channel = Some(channel);
+    engine.on_connection_state("p", PeerState::Connected).await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert!(host.healed.lock().is_empty());
+    engine
+        .on_connection_state("p", PeerState::Disconnected)
+        .await;
+    engine.on_connection_state("p", PeerState::Connected).await;
+    assert_eq!(*host.healed.lock(), ["p"]);
+    engine.stop_all_rtc_connections().await;
+}
 
 #[tokio::test]
 async fn video_declined_is_said_once_the_channel_is_open() {
@@ -2392,6 +2517,28 @@ async fn gates_hold_a_viewer_to_its_list() {
 }
 
 #[tokio::test]
+async fn a_sent_probe_is_echoed_on_its_channel_to_any_role() {
+    let (engine, host) = engine_rig();
+    for (id, role) in [("v1", ClientType::Viewer), ("c1", ClientType::Controller)] {
+        start(&engine, id, role, "primary").await;
+        let (channel, mut rx) = ChannelTx::recording();
+        engine.peers.lock().get_mut(id).unwrap().channel = Some(channel);
+        for msg in ["_sent,x", "_sent,-1", "_sent,7"] {
+            engine
+                .on_input_channel_message(Message::Text(msg.into()), ChannelKind::Input, id)
+                .await;
+        }
+        assert_eq!(rx.try_recv().ok(), Some(ChannelOut::Text("_sent,7".into())));
+        assert!(rx.try_recv().is_err(), "only a counter is echoed");
+    }
+    assert!(
+        host.messages.lock().is_empty(),
+        "nothing reaches the input stack"
+    );
+    engine.stop_all_rtc_connections().await;
+}
+
+#[tokio::test]
 async fn gates_secure_mode_reads_the_live_table() {
     settings_installed();
     let host = Arc::new(RecordingHost::default());
@@ -3032,6 +3179,16 @@ async fn announcements_reach_the_primary_displays_controllers_alone() {
         "nor a second display's page"
     );
 
+    let heals = |state| rig.engine.peers.lock().get_mut("c").unwrap().state = state;
+    heals(crate::webrtc::peer::PeerState::Disconnected);
+    rig.engine.send_announcement("file_dialog", &payload, None);
+    assert_eq!(
+        typed(&mut controller).len(),
+        1,
+        "a connection that drops for a moment misses nothing"
+    );
+    heals(crate::webrtc::peer::PeerState::Connected);
+
     let (only, mut only_rx) = ChannelTx::recording();
     assert_eq!(
         rig.engine
@@ -3044,4 +3201,33 @@ async fn announcements_reach_the_primary_displays_controllers_alone() {
         "a page that connects is told alone"
     );
     assert!(typed(&mut controller).is_empty());
+}
+
+/// As over WebSockets: what waits is for the primary display's controllers, as what is announced
+/// later is.
+#[tokio::test]
+async fn what_waits_is_told_the_primary_displays_controllers_as_they_connect() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let player = json!({"state": "playing", "title": "Song"});
+    *rig.supervisor.pending.lock() = vec![("media_player".into(), player.clone())];
+    for (id, client_type, display, told) in [
+        ("c", ClientType::Controller, "primary", true),
+        ("v", ClientType::Viewer, "primary", false),
+        ("d", ClientType::Controller, "display2", false),
+    ] {
+        rig.peer(id, client_type, display).await;
+        let (channel, mut sent) = ChannelTx::recording();
+        rig.service.data_open(id, &channel);
+        let sent = typed(&mut sent);
+        assert!(!sent.is_empty(), "{id} connects");
+        let waiting: Vec<&Json> = sent
+            .iter()
+            .filter(|m| m["type"] == "media_player")
+            .collect();
+        assert_eq!(waiting.len(), usize::from(told), "{id} on {display}");
+        assert!(waiting.iter().all(|m| m["data"] == player));
+    }
+    rig.service.shutdown().await;
 }

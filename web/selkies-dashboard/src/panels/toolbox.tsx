@@ -25,7 +25,7 @@
  * `ToolButton` is a spec as a `Tool`. `ToolboxMenu` is the overflow menu: the stream switches, then the catalog's
  * panels (`catalog.ts`) each in a submenu or as the item that opens its
  * dialog, a second screen, and a footer with the branding, the appearance
- * toggles, and the citation. `SettingsPopup` hangs the settings card where the
+ * toggles, and the citation with the credit to Selkies above it. `SettingsPopup` hangs the settings card where the
  * layout puts it and closes on a click outside it or Escape. `FloatingToolPanels`
  * draws the panels that float, as the buttons beside the settings open them.
  * @module
@@ -44,7 +44,7 @@ import { PANELS, shownFloats, usePanelContext } from "@/panels/catalog";
 import { Clip } from "@/panels/controls";
 import { FloatingPanel } from "@/panels/floating-panel";
 import { SettingsCard } from "@/panels/settings-card";
-import { CiteLink } from "@/panels/shortcuts";
+import { CiteLink, PoweredBy } from "@/panels/shortcuts";
 import { SoftKeys } from "@/panels/soft-keys";
 import { useGamingTool, useMainTools, useToolboxHasItems, useTouchTools, type ToolSpec } from "@/panels/tools";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
@@ -163,7 +163,7 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
           return (
             <MenuSub key={panel.id}>
               <MenuSubTrigger title={title}>{Icon && <Icon />}<Clip>{title}</Clip></MenuSubTrigger>
-              <MenuSubPopup className={panel.menuClass}>{Body && <Body place="menu" />}</MenuSubPopup>
+              <MenuSubPopup className={panel.menuClass}>{Body && <Body place="menu" active />}</MenuSubPopup>
             </MenuSub>
           );
         })}
@@ -175,13 +175,13 @@ export function ToolboxMenu({ open, onOpenChange, side = "bottom", tooltipSide, 
         )}
         <MenuSeparator />
         <div className="flex items-center gap-1 px-2 py-1.5">
-          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-primary">
+          <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t('projectLinkTitled', { title: d.uiTitle })} className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-primary">
             {d.uiShowLogo && <SelkiesLogo width={16} height={16} />}
             <span>{d.uiTitle}</span>
           </a>
           <span className="ms-auto flex items-center gap-1"><LayoutToggle /><TranslucencyToggle /><ThemeToggle /></span>
         </div>
-        {actions.cite && <div className="px-2 pb-1.5"><CiteLink /></div>}
+        {actions.cite && <div className="px-2 pb-1.5"><PoweredBy /><CiteLink /></div>}
       </MenuPopup>
     </Menu>
   );
@@ -254,7 +254,7 @@ export function FloatingToolPanels({ open, onClose }: { open: Record<string, boo
               <h3 className="pointer-events-none text-sm font-semibold">{t(title)}</h3>
               <Button variant="ghost" size="icon-sm" onClick={() => onClose(id)} aria-label={t('common.close')} title={t('common.close')}><X className="size-4" /></Button>
             </div>
-            <div className="min-h-0 cursor-default overflow-y-auto border-t px-3 py-3">{Body && <Body place="float" />}</div>
+            <div className="min-h-0 cursor-default overflow-y-auto border-t px-3 py-3">{Body && <Body place="float" active />}</div>
           </div>
         </FloatingPanel>
       ))}
@@ -271,7 +271,7 @@ export function BarLogo({ className }: { className?: string }) {
   const d = useDashboard();
   if (!d.uiShowLogo) return null;
   return (
-    <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={d.uiTitle} title={d.uiTitle}
+    <a href={PROJECT_URL} target="_blank" rel="noopener noreferrer" aria-label={t('projectLinkLabel')} title={d.uiTitle}
       className={cn("flex items-center transition-colors hover:text-primary max-sm:hidden", className)}>
       <SelkiesLogo width={20} height={20} />
     </a>
@@ -345,7 +345,7 @@ export function SoftKeysPanel({ open, style }: { open: boolean; style?: React.CS
       return;
     }
     const publish = () => root.style.setProperty(
-      '--soft-keys-top', `${parseFloat(getComputedStyle(panel).bottom) + panel.offsetHeight}px`);
+      '--soft-keys-top', `${Number.parseFloat(getComputedStyle(panel).bottom) + panel.offsetHeight}px`);
     observer.current = new ResizeObserver(publish);
     observer.current.observe(panel);
     publish();

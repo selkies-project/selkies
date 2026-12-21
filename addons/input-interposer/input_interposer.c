@@ -12,8 +12,9 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
     input forwarded from the browser reaches unmodified applications without a
     kernel device. Four js nodes and four evdev nodes (event1000..event1003,
     numbered clear of real devices) map to "selkies_<sysname>.sock" in the
-    socket directory (SELKIES_JS_SOCKET_PATH, default /tmp), which must match
-    the backend's js_socket_path.
+    socket directory (SELKIES_JS_SOCKET_PATH, else XDG_RUNTIME_DIR, else this
+    user's own /tmp/selkies-<euid>), which must match the backend's
+    js_socket_path.
 
     Every open() of a device gets its own socket connection, so each handle is
     a distinct fd as POSIX requires, O_NONBLOCK applies per handle, and every
@@ -118,24 +119,25 @@ typedef int ioctl_request_t;
 #define SOCKET_CONFIG_READ_TIMEOUT_MS 5000
 
 #define JS0_DEVICE_PATH "/dev/input/js0"
-#define JS0_SOCKET_PATH "/tmp/selkies_js0.sock"
+#define JS0_SOCKET_NAME "selkies_js0.sock"
 #define JS1_DEVICE_PATH "/dev/input/js1"
-#define JS1_SOCKET_PATH "/tmp/selkies_js1.sock"
+#define JS1_SOCKET_NAME "selkies_js1.sock"
 #define JS2_DEVICE_PATH "/dev/input/js2"
-#define JS2_SOCKET_PATH "/tmp/selkies_js2.sock"
+#define JS2_SOCKET_NAME "selkies_js2.sock"
 #define JS3_DEVICE_PATH "/dev/input/js3"
-#define JS3_SOCKET_PATH "/tmp/selkies_js3.sock"
+#define JS3_SOCKET_NAME "selkies_js3.sock"
 #define NUM_JS_INTERPOSERS 4
 
 #define EV0_DEVICE_PATH "/dev/input/event1000"
-#define EV0_SOCKET_PATH "/tmp/selkies_event1000.sock"
+#define EV0_SOCKET_NAME "selkies_event1000.sock"
 #define EV1_DEVICE_PATH "/dev/input/event1001"
-#define EV1_SOCKET_PATH "/tmp/selkies_event1001.sock"
+#define EV1_SOCKET_NAME "selkies_event1001.sock"
 #define EV2_DEVICE_PATH "/dev/input/event1002"
-#define EV2_SOCKET_PATH "/tmp/selkies_event1002.sock"
+#define EV2_SOCKET_NAME "selkies_event1002.sock"
 #define EV3_DEVICE_PATH "/dev/input/event1003"
-#define EV3_SOCKET_PATH "/tmp/selkies_event1003.sock"
+#define EV3_SOCKET_NAME "selkies_event1003.sock"
 #define NUM_EV_INTERPOSERS 4
+#define SOCKET_DIR_FALLBACK "/tmp/selkies-%u"
 
 #define NUM_INTERPOSERS() (NUM_JS_INTERPOSERS + NUM_EV_INTERPOSERS)
 
@@ -290,21 +292,15 @@ static void interposer_log(const char *level, const char *func_name, int line_nu
 #define sji_log_warn(...)  interposer_log(SJI_LOG_LEVEL_WARN,  __func__, __LINE__, __VA_ARGS__)
 #define sji_log_error(...) interposer_log(SJI_LOG_LEVEL_ERROR, __func__, __LINE__, __VA_ARGS__)
 
-/**
- * Resolves `name` with dlsym(RTLD_NEXT) into *target_func_ptr unless already
- * set. Returns 0, or -1 when dlsym fails.
- */
-static int load_real_func(void (**target_func_ptr)(void), const char *name) {
-    if (*target_func_ptr != NULL) {
-        return 0;
-    }
-    *target_func_ptr = dlsym(RTLD_NEXT, name);
-    if (*target_func_ptr == NULL) {
-        sji_log_error("Failed to load real '%s': %s. Interposer functionality may be compromised.", name, dlerror());
-        return -1;
-    }
-    return 0;
+static int real_func_missing(const char *name) {
+    sji_log_error("Failed to load real '%s': %s. Interposer functionality may be compromised.", name, dlerror());
+    return -1;
 }
+
+/* Resolves `name` with dlsym(RTLD_NEXT) into the typed pointer *pp unless already
+ * set. Returns 0, or -1 when dlsym fails. */
+#define load_real_func(pp, name) \
+    ((*(pp) != NULL || (*(pp) = (__typeof__(*(pp)))dlsym(RTLD_NEXT, (name))) != NULL) ? 0 : real_func_missing(name))
 
 /* Opaque JSIOCSCORR/JSIOCGCORR payload, stored and returned verbatim. */
 typedef struct js_corr js_corr_t;
@@ -414,14 +410,14 @@ typedef struct {
 #define ABS_HAT_MAX_DEFAULT 1
 
 static js_interposer_t interposers[NUM_INTERPOSERS()] = {
-    { .type = DEV_TYPE_JS, .open_dev_name = JS0_DEVICE_PATH, .socket_path = JS0_SOCKET_PATH },
-    { .type = DEV_TYPE_JS, .open_dev_name = JS1_DEVICE_PATH, .socket_path = JS1_SOCKET_PATH },
-    { .type = DEV_TYPE_JS, .open_dev_name = JS2_DEVICE_PATH, .socket_path = JS2_SOCKET_PATH },
-    { .type = DEV_TYPE_JS, .open_dev_name = JS3_DEVICE_PATH, .socket_path = JS3_SOCKET_PATH },
-    { .type = DEV_TYPE_EV, .open_dev_name = EV0_DEVICE_PATH, .socket_path = EV0_SOCKET_PATH },
-    { .type = DEV_TYPE_EV, .open_dev_name = EV1_DEVICE_PATH, .socket_path = EV1_SOCKET_PATH },
-    { .type = DEV_TYPE_EV, .open_dev_name = EV2_DEVICE_PATH, .socket_path = EV2_SOCKET_PATH },
-    { .type = DEV_TYPE_EV, .open_dev_name = EV3_DEVICE_PATH, .socket_path = EV3_SOCKET_PATH },
+    { .type = DEV_TYPE_JS, .open_dev_name = JS0_DEVICE_PATH, .socket_path = JS0_SOCKET_NAME },
+    { .type = DEV_TYPE_JS, .open_dev_name = JS1_DEVICE_PATH, .socket_path = JS1_SOCKET_NAME },
+    { .type = DEV_TYPE_JS, .open_dev_name = JS2_DEVICE_PATH, .socket_path = JS2_SOCKET_NAME },
+    { .type = DEV_TYPE_JS, .open_dev_name = JS3_DEVICE_PATH, .socket_path = JS3_SOCKET_NAME },
+    { .type = DEV_TYPE_EV, .open_dev_name = EV0_DEVICE_PATH, .socket_path = EV0_SOCKET_NAME },
+    { .type = DEV_TYPE_EV, .open_dev_name = EV1_DEVICE_PATH, .socket_path = EV1_SOCKET_NAME },
+    { .type = DEV_TYPE_EV, .open_dev_name = EV2_DEVICE_PATH, .socket_path = EV2_SOCKET_NAME },
+    { .type = DEV_TYPE_EV, .open_dev_name = EV3_DEVICE_PATH, .socket_path = EV3_SOCKET_NAME },
 };
 
 /**
@@ -653,7 +649,7 @@ static ssize_t sji_ev_write(int fd, const void *buf, size_t count) {
 /* Defined with the inotify shadow watches below, and made recursive with the other. */
 static pthread_mutex_t inotify_mutex;
 
-/* Constructor: logging, recursive table locks, socket directory override, real libc
+/* Constructor: logging, recursive table locks, socket directory, real libc
  * entry points. The locks are made recursive here rather than declared so, because only
  * glibc has a static initializer for it; nothing can be open before this runs, so every
  * hook is on its lock-free path until it does. The constructors of the application's own
@@ -669,56 +665,55 @@ __attribute__((constructor)) void init_interposer() {
         pthread_mutexattr_destroy(&recursive);
     }
 
-    /* SELKIES_JS_SOCKET_PATH relocates the sockets (basename kept) to match the backend;
-     * unset, they are in XDG_RUNTIME_DIR where the backend binds them by default, and in
-     * /tmp only where that is unset too. */
+    /* The sockets are in SELKIES_JS_SOCKET_PATH, else XDG_RUNTIME_DIR, else this user's own
+     * directory under /tmp, where the backend binds them. */
     const char *sock_dir = getenv("SELKIES_JS_SOCKET_PATH");
     if (!sock_dir || !sock_dir[0])
         sock_dir = getenv("XDG_RUNTIME_DIR");
-    if (sock_dir && sock_dir[0]) {
-        for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
-            const char *slash = strrchr(interposers[i].socket_path, '/');
-            const char *base = slash ? slash + 1 : interposers[i].socket_path;
-            char newpath[sizeof(interposers[i].socket_path)];
-            int n = snprintf(newpath, sizeof(newpath), "%s/%s", sock_dir, base);
-            if (n > 0 && (size_t)n < sizeof(newpath)) {
-                strncpy(interposers[i].socket_path, newpath, sizeof(interposers[i].socket_path) - 1);
-                interposers[i].socket_path[sizeof(interposers[i].socket_path) - 1] = '\0';
-            }
-        }
+    char fallback[32];
+    if (!sock_dir || !sock_dir[0]) {
+        snprintf(fallback, sizeof(fallback), SOCKET_DIR_FALLBACK, (unsigned)geteuid());
+        sock_dir = fallback;
+    }
+    for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
+        char newpath[sizeof(interposers[i].socket_path)];
+        int n = snprintf(newpath, sizeof(newpath), "%s/%s", sock_dir, interposers[i].socket_path);
+        if (n > 0 && (size_t)n < sizeof(newpath))
+            memcpy(interposers[i].socket_path, newpath, (size_t)n + 1);
     }
 
-    if (load_real_func((void *)&real_open, "open") < 0) sji_log_error("CRITICAL: Failed to load real 'open'.");
-    if (load_real_func((void *)&real_ioctl, "ioctl") < 0) sji_log_error("CRITICAL: Failed to load real 'ioctl'.");
-    if (load_real_func((void *)&real_epoll_ctl, "epoll_ctl") < 0) sji_log_error("CRITICAL: Failed to load real 'epoll_ctl'.");
-    if (load_real_func((void *)&real_close, "close") < 0) sji_log_error("CRITICAL: Failed to load real 'close'.");
-    if (load_real_func((void *)&real_read, "read") < 0) sji_log_error("CRITICAL: Failed to load real 'read'.");
-    if (load_real_func((void *)&real_write, "write") < 0) sji_log_error("CRITICAL: Failed to load real 'write'.");
-    if (load_real_func((void *)&real_access, "access") < 0) sji_log_error("CRITICAL: Failed to load real 'access'.");
-    if (load_real_func((void *)&real_fstat, "fstat") < 0) sji_log_error("CRITICAL: Failed to load real 'fstat'.");
-    if (load_real_func((void *)&real_stat, "stat") < 0) sji_log_error("CRITICAL: Failed to load real 'stat'.");
-    if (load_real_func((void *)&real_lstat, "lstat") < 0) sji_log_error("CRITICAL: Failed to load real 'lstat'.");
-    load_real_func((void *)&real_open64, "open64");
-    load_real_func((void *)&real_openat, "openat");
-    load_real_func((void *)&real_openat64, "openat64");
+    if (load_real_func(&real_open, "open") < 0) sji_log_error("CRITICAL: Failed to load real 'open'.");
+    if (load_real_func(&real_ioctl, "ioctl") < 0) sji_log_error("CRITICAL: Failed to load real 'ioctl'.");
+    if (load_real_func(&real_epoll_ctl, "epoll_ctl") < 0) sji_log_error("CRITICAL: Failed to load real 'epoll_ctl'.");
+    if (load_real_func(&real_close, "close") < 0) sji_log_error("CRITICAL: Failed to load real 'close'.");
+    if (load_real_func(&real_read, "read") < 0) sji_log_error("CRITICAL: Failed to load real 'read'.");
+    if (load_real_func(&real_write, "write") < 0) sji_log_error("CRITICAL: Failed to load real 'write'.");
+    if (load_real_func(&real_access, "access") < 0) sji_log_error("CRITICAL: Failed to load real 'access'.");
+    if (load_real_func(&real_fstat, "fstat") < 0) sji_log_error("CRITICAL: Failed to load real 'fstat'.");
+    if (load_real_func(&real_stat, "stat") < 0) sji_log_error("CRITICAL: Failed to load real 'stat'.");
+    if (load_real_func(&real_lstat, "lstat") < 0) sji_log_error("CRITICAL: Failed to load real 'lstat'.");
+    load_real_func(&real_open64, "open64");
+    load_real_func(&real_openat, "openat");
+    load_real_func(&real_openat64, "openat64");
 #ifdef __GLIBC__
-    load_real_func((void *)&real___open_2, "__open_2");
-    load_real_func((void *)&real___open64_2, "__open64_2");
-    load_real_func((void *)&real___openat_2, "__openat_2");
-    load_real_func((void *)&real___openat64_2, "__openat64_2");
-    load_real_func((void *)&real___read_chk, "__read_chk");
+    load_real_func(&real___open_2, "__open_2");
+    load_real_func(&real___open64_2, "__open64_2");
+    load_real_func(&real___openat_2, "__openat_2");
+    load_real_func(&real___openat64_2, "__openat64_2");
+    load_real_func(&real___read_chk, "__read_chk");
 #endif
-    load_real_func((void *)&real_opendir, "opendir");
-    load_real_func((void *)&real_readdir, "readdir");
-    load_real_func((void *)&real_closedir, "closedir");
-    load_real_func((void *)&real_scandir, "scandir");
+    load_real_func(&real_opendir, "opendir");
+    load_real_func(&real_readdir, "readdir");
+    load_real_func(&real_closedir, "closedir");
+    load_real_func(&real_scandir, "scandir");
 #ifdef SJI_LFS64
-    load_real_func((void *)&real_readdir64, "readdir64");
-    load_real_func((void *)&real_scandir64, "scandir64");
+    load_real_func(&real_readdir64, "readdir64");
+    load_real_func(&real_scandir64, "scandir64");
 #endif
-    load_real_func((void *)&real_inotify_add_watch, "inotify_add_watch");
-    load_real_func((void *)&real_inotify_rm_watch, "inotify_rm_watch");
-    sji_log_info("Selkies Input Interposer initialized. Logging is %s.", g_sji_log_enabled ? "ENABLED" : "DISABLED");
+    load_real_func(&real_inotify_add_watch, "inotify_add_watch");
+    load_real_func(&real_inotify_rm_watch, "inotify_rm_watch");
+    sji_log_info("Selkies Input Interposer initialized, sockets in %s. Logging is %s.", sock_dir,
+                 g_sji_log_enabled ? "ENABLED" : "DISABLED");
 }
 
 static int make_socket_nonblocking(int sockfd) {
@@ -742,6 +737,9 @@ static int make_socket_nonblocking(int sockfd) {
 /* Defined with the dynamic-uinput helpers below; access() and is_interposed_path
  * consult it to treat a live app-created node as one of ours. */
 static int udyn_path_live(const char *path);
+/* The node a consumer of an app-created device has open on `fd`, written to
+ * `path`; zero when `fd` is not one. The fstat hooks forge it. */
+static int udyn_consumer_node(int fd, char *path, size_t len);
 
 /**
  * Interposed access(): the device paths are always accessible (the real call
@@ -749,7 +747,7 @@ static int udyn_path_live(const char *path);
  */
 int access(const char *pathname, int mode) {
     if (!real_access) {
-        if (load_real_func((void *)&real_access, "access") < 0 || !real_access) {
+        if (load_real_func(&real_access, "access") < 0 || !real_access) {
             fprintf(stderr, "[SJI][CRITICAL][access] Real 'access' function not loaded and couldn't be loaded on demand for path: %s\n", pathname ? pathname : "NULL_PATH");
             errno = EFAULT;
             return -1;
@@ -823,12 +821,25 @@ static int dev_index_after(const char *path, const char *prefix) {
 static void udyn_sock_dir(char *out, size_t n) {
     const char *path = interposers[NUM_JS_INTERPOSERS].socket_path;
     const char *slash = strrchr(path, '/');
-    size_t len = slash ? (size_t)(slash - path) : 0;
-    if (slash && len == 0) len = 1;
-    if (len == 0) { snprintf(out, n, "."); return; }
-    if (len >= n) len = n - 1;
-    memcpy(out, path, len);
-    out[len] = '\0';
+    if (!slash) {
+        snprintf(out, n, ".");
+        return;
+    }
+    snprintf(out, n, "%.*s", slash == path ? 1 : (int)(slash - path), path);
+}
+
+/* Whether the socket directory can be bound in or watched: the /tmp fallback
+ * is made mode 0700 where missing, as the backend makes it, and refused unless
+ * it is a directory of this user's alone; a directory the environment names is
+ * taken as it is. */
+static int sock_dir_ready(const char *dir) {
+    char fallback[32];
+    snprintf(fallback, sizeof(fallback), SOCKET_DIR_FALLBACK, (unsigned)geteuid());
+    if (strcmp(dir, fallback) != 0) return 1;
+    struct stat st;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return 0;
+    return lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+           (st.st_mode & 0777) == 0700;
 }
 
 static void udyn_sock_path(int num, char *out, size_t n) {
@@ -930,14 +941,30 @@ static void fill_fake_stat64(const char* path, struct stat64 *buf) {
 }
 #endif
 
+/* Whether `pathname` is a node this library forges: a pad's, or a live dynamic
+ * device's. */
+static int is_interposed_path(const char *pathname) {
+    if (!pathname) return 0;
+    for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
+        if (strcmp(pathname, interposers[i].open_dev_name) == 0) return 1;
+    }
+    return udyn_path_live(pathname);
+}
+
 int fstat(int fd, struct stat *buf) {
     if (!real_fstat) {
-         if (load_real_func((void *)&real_fstat, "fstat") < 0) {
+         if (load_real_func(&real_fstat, "fstat") < 0) {
              errno = EFAULT;
              return -1;
          }
     }
 
+    char dyn[32];
+    if (udyn_consumer_node(fd, dyn, sizeof(dyn))) {
+        memset(buf, 0, sizeof(struct stat));
+        fill_fake_stat(dyn, buf);
+        return 0;
+    }
     if (no_interposed_handles()) {
         return real_fstat(fd, buf);
     }
@@ -959,64 +986,44 @@ int fstat(int fd, struct stat *buf) {
 
 int stat(const char *pathname, struct stat *buf) {
     if (!real_stat) {
-        if (load_real_func((void *)&real_stat, "stat") < 0) {
+        if (load_real_func(&real_stat, "stat") < 0) {
             errno = EFAULT;
             return -1;
         }
     }
 
-    if (pathname) {
-        for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
-            if (strcmp(pathname, interposers[i].open_dev_name) == 0) {
-                memset(buf, 0, sizeof(struct stat));
-                fill_fake_stat(pathname, buf);
-                
-                sji_log_debug("Intercepted stat for %s, returning fake rdev %d:%d", 
-                    pathname, major(buf->st_rdev), minor(buf->st_rdev));
-                return 0;
-            }
-        }
+    if (is_interposed_path(pathname)) {
+        memset(buf, 0, sizeof(struct stat));
+        fill_fake_stat(pathname, buf);
+        sji_log_debug("Intercepted stat for %s, returning fake rdev %d:%d",
+            pathname, major(buf->st_rdev), minor(buf->st_rdev));
+        return 0;
     }
     return real_stat(pathname, buf);
 }
 
 int lstat(const char *pathname, struct stat *buf) {
     if (!real_lstat) {
-        if (load_real_func((void *)&real_lstat, "lstat") < 0) {
+        if (load_real_func(&real_lstat, "lstat") < 0) {
             errno = EFAULT;
             return -1;
         }
     }
 
-    if (pathname) {
-        for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
-            if (strcmp(pathname, interposers[i].open_dev_name) == 0) {
-                memset(buf, 0, sizeof(struct stat));
-                fill_fake_stat(pathname, buf);
-                
-                sji_log_debug("Intercepted lstat for %s, returning fake rdev %d:%d", 
-                    pathname, major(buf->st_rdev), minor(buf->st_rdev));
-                return 0;
-            }
-        }
+    if (is_interposed_path(pathname)) {
+        memset(buf, 0, sizeof(struct stat));
+        fill_fake_stat(pathname, buf);
+        sji_log_debug("Intercepted lstat for %s, returning fake rdev %d:%d",
+            pathname, major(buf->st_rdev), minor(buf->st_rdev));
+        return 0;
     }
     return real_lstat(pathname, buf);
-}
-
-/* inline: only the glibc-specific wrappers below call it, so musl builds would
- * otherwise warn about an unused static. */
-static inline int is_interposed_path(const char *pathname) {
-    if (!pathname) return 0;
-    for (size_t i = 0; i < NUM_INTERPOSERS(); i++) {
-        if (strcmp(pathname, interposers[i].open_dev_name) == 0) return 1;
-    }
-    return udyn_path_live(pathname);
 }
 
 #ifdef SJI_LFS64
 int stat64(const char *pathname, struct stat64 *buf) {
     if (!real_stat64) {
-        if (load_real_func((void *)&real_stat64, "stat64") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real_stat64, "stat64") < 0) { errno = EFAULT; return -1; }
     }
     if (is_interposed_path(pathname)) {
         memset(buf, 0, sizeof(struct stat64));
@@ -1030,7 +1037,7 @@ int stat64(const char *pathname, struct stat64 *buf) {
 
 int lstat64(const char *pathname, struct stat64 *buf) {
     if (!real_lstat64) {
-        if (load_real_func((void *)&real_lstat64, "lstat64") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real_lstat64, "lstat64") < 0) { errno = EFAULT; return -1; }
     }
     if (is_interposed_path(pathname)) {
         memset(buf, 0, sizeof(struct stat64));
@@ -1044,7 +1051,13 @@ int lstat64(const char *pathname, struct stat64 *buf) {
 
 int fstat64(int fd, struct stat64 *buf) {
     if (!real_fstat64) {
-        if (load_real_func((void *)&real_fstat64, "fstat64") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real_fstat64, "fstat64") < 0) { errno = EFAULT; return -1; }
+    }
+    char dyn[32];
+    if (udyn_consumer_node(fd, dyn, sizeof(dyn))) {
+        memset(buf, 0, sizeof(struct stat64));
+        fill_fake_stat64(dyn, buf);
+        return 0;
     }
     if (no_interposed_handles()) {
         return real_fstat64(fd, buf);
@@ -1070,7 +1083,7 @@ int fstat64(int fd, struct stat64 *buf) {
  * nodes, forwarded verbatim otherwise. Same for the five variants below. */
 int __xstat(int ver, const char *pathname, struct stat *buf) {
     if (!real___xstat) {
-        if (load_real_func((void *)&real___xstat, "__xstat") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real___xstat, "__xstat") < 0) { errno = EFAULT; return -1; }
     }
     if (is_interposed_path(pathname)) {
         memset(buf, 0, sizeof(struct stat));
@@ -1084,7 +1097,7 @@ int __xstat(int ver, const char *pathname, struct stat *buf) {
 
 int __lxstat(int ver, const char *pathname, struct stat *buf) {
     if (!real___lxstat) {
-        if (load_real_func((void *)&real___lxstat, "__lxstat") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real___lxstat, "__lxstat") < 0) { errno = EFAULT; return -1; }
     }
     if (is_interposed_path(pathname)) {
         memset(buf, 0, sizeof(struct stat));
@@ -1098,7 +1111,13 @@ int __lxstat(int ver, const char *pathname, struct stat *buf) {
 
 int __fxstat(int ver, int fd, struct stat *buf) {
     if (!real___fxstat) {
-        if (load_real_func((void *)&real___fxstat, "__fxstat") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real___fxstat, "__fxstat") < 0) { errno = EFAULT; return -1; }
+    }
+    char dyn[32];
+    if (udyn_consumer_node(fd, dyn, sizeof(dyn))) {
+        memset(buf, 0, sizeof(struct stat));
+        fill_fake_stat(dyn, buf);
+        return 0;
     }
     if (no_interposed_handles()) {
         return real___fxstat(ver, fd, buf);
@@ -1120,7 +1139,7 @@ int __fxstat(int ver, int fd, struct stat *buf) {
 
 int __xstat64(int ver, const char *pathname, struct stat64 *buf) {
     if (!real___xstat64) {
-        if (load_real_func((void *)&real___xstat64, "__xstat64") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real___xstat64, "__xstat64") < 0) { errno = EFAULT; return -1; }
     }
     if (is_interposed_path(pathname)) {
         memset(buf, 0, sizeof(struct stat64));
@@ -1134,7 +1153,7 @@ int __xstat64(int ver, const char *pathname, struct stat64 *buf) {
 
 int __lxstat64(int ver, const char *pathname, struct stat64 *buf) {
     if (!real___lxstat64) {
-        if (load_real_func((void *)&real___lxstat64, "__lxstat64") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real___lxstat64, "__lxstat64") < 0) { errno = EFAULT; return -1; }
     }
     if (is_interposed_path(pathname)) {
         memset(buf, 0, sizeof(struct stat64));
@@ -1148,7 +1167,13 @@ int __lxstat64(int ver, const char *pathname, struct stat64 *buf) {
 
 int __fxstat64(int ver, int fd, struct stat64 *buf) {
     if (!real___fxstat64) {
-        if (load_real_func((void *)&real___fxstat64, "__fxstat64") < 0) { errno = EFAULT; return -1; }
+        if (load_real_func(&real___fxstat64, "__fxstat64") < 0) { errno = EFAULT; return -1; }
+    }
+    char dyn[32];
+    if (udyn_consumer_node(fd, dyn, sizeof(dyn))) {
+        memset(buf, 0, sizeof(struct stat64));
+        fill_fake_stat64(dyn, buf);
+        return 0;
     }
     if (no_interposed_handles()) {
         return real___fxstat64(ver, fd, buf);
@@ -1305,7 +1330,7 @@ static int next_synth_slot_locked(sji_dir_stream_t *st) {
 /* Tags a /dev/input stream so its readdir augments the listing; a stream that
  * cannot be tagged (table full, other directory) behaves like the real one. */
 DIR *opendir(const char *name) {
-    if (!real_opendir && load_real_func((void *)&real_opendir, "opendir") < 0) {
+    if (load_real_func(&real_opendir, "opendir") < 0) {
         errno = EFAULT;
         return NULL;
     }
@@ -1326,7 +1351,7 @@ DIR *opendir(const char *name) {
 /* Releases the tag before the DIR* is freed, so a later opendir reusing the
  * pointer starts clean. */
 int closedir(DIR *dirp) {
-    if (!real_closedir && load_real_func((void *)&real_closedir, "closedir") < 0) {
+    if (load_real_func(&real_closedir, "closedir") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -1341,7 +1366,7 @@ int closedir(DIR *dirp) {
  * duplicated), then one synthetic evdev entry per call until the bound slots
  * are exhausted, then NULL. readdir64 below is the same for dirent64. */
 struct dirent *readdir(DIR *dirp) {
-    if (!real_readdir && load_real_func((void *)&real_readdir, "readdir") < 0) {
+    if (load_real_func(&real_readdir, "readdir") < 0) {
         errno = EFAULT;
         return NULL;
     }
@@ -1446,7 +1471,7 @@ static int sji_scandir_compare(const void *a, const void *b) {
 int scandir(const char *dirp, struct dirent ***namelist,
             int (*filter)(const struct dirent *),
             int (*compar)(const struct dirent **, const struct dirent **)) {
-    if (!real_scandir && load_real_func((void *)&real_scandir, "scandir") < 0) {
+    if (load_real_func(&real_scandir, "scandir") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -1462,7 +1487,7 @@ int scandir(const char *dirp, struct dirent ***namelist,
 
 #ifdef SJI_LFS64
 struct dirent64 *readdir64(DIR *dirp) {
-    if (!real_readdir64 && load_real_func((void *)&real_readdir64, "readdir64") < 0) {
+    if (load_real_func(&real_readdir64, "readdir64") < 0) {
         errno = EFAULT;
         return NULL;
     }
@@ -1527,7 +1552,7 @@ static int sji_scandir64_compare(const void *a, const void *b) {
 int scandir64(const char *dirp, struct dirent64 ***namelist,
               int (*filter)(const struct dirent64 *),
               int (*compar)(const struct dirent64 **, const struct dirent64 **)) {
-    if (!real_scandir64 && load_real_func((void *)&real_scandir64, "scandir64") < 0) {
+    if (load_real_func(&real_scandir64, "scandir64") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -1722,7 +1747,8 @@ connect_fail:
  * real and the app's device is a true kernel device. */
 
 #define UDYN_DESC_MAGIC 0x4a444e55u
-#define UDYN_DESC_VERSION 2u
+#define UDYN_DESC_VERSION 3u
+#define UDYN_UNIQ_LEN 32
 #define UDYN_BYTES(max) (((max) / 8) + 1)
 #define UDYN_MAX_CLIENTS 16
 
@@ -1733,7 +1759,10 @@ connect_fail:
  * which differs between i386 (16 bytes) and x86_64 (24 bytes): a 32-bit Steam
  * client creates the virtual gamepads a 64-bit game reads, and the kernel's
  * compat layer that would translate between them is not in this path. A
- * version 1 descriptor ends before it and is read as the reader's own size. */
+ * version 1 descriptor ends before it and is read as the reader's own size.
+ * uniq (version 3) is the EVIOCGUNIQ answer, which pairs a node with the
+ * device it belongs to (a pad's motion sensors with the pad, as SDL pairs
+ * them); empty, and before version 3, it is SUIN<N>. */
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -1750,6 +1779,7 @@ typedef struct {
     uint8_t propbits[UDYN_BYTES(INPUT_PROP_MAX)];
     struct input_absinfo absinfo[ABS_CNT];
     uint32_t event_size;
+    char uniq[UDYN_UNIQ_LEN];
 } udyn_desc_t;
 
 /* One app's open of /dev/uinput: the fd it drives (one end of a socketpair
@@ -1846,6 +1876,17 @@ static udyn_consumer_t *udyn_consumer_for_fd_locked(int fd) {
     for (size_t i = 0; i < sizeof(udyn_consumers) / sizeof(udyn_consumers[0]); i++)
         if (udyn_consumers[i].fd == fd) return &udyn_consumers[i];
     return NULL;
+}
+
+static int udyn_consumer_node(int fd, char *path, size_t len) {
+    if (!udyn_active || fd < 0) return 0;
+    pthread_mutex_lock(&udyn_mutex);
+    udyn_consumer_t *co = udyn_consumer_for_fd_locked(fd);
+    int num = co ? co->event_num : -1;
+    pthread_mutex_unlock(&udyn_mutex);
+    if (num < 0) return 0;
+    snprintf(path, len, "/dev/input/event%d", num);
+    return 1;
 }
 
 /* Drops client `idx` from a creator (holds udyn_mutex). */
@@ -1946,6 +1987,13 @@ static int udyn_write_desc(int num, const udyn_desc_t *d) {
  * descriptor, and start the accept thread. Holds udyn_mutex. */
 static int udyn_create_device_locked(udyn_creator_t *c) {
     if (c->created) return 0;
+    char dir[sizeof(interposers[0].socket_path)];
+    udyn_sock_dir(dir, sizeof(dir));
+    if (!sock_dir_ready(dir)) {
+        sji_log_error("Refusing socket directory %s: not a directory of this user's alone.", dir);
+        errno = EACCES;
+        return -1;
+    }
     int listen_fd = -1, chosen = -1;
     for (int i = 0; i < UDYN_MAX; i++) {
         int num = UDYN_EVENT_BASE + i;
@@ -2132,6 +2180,7 @@ static int udyn_open_consumer(const char *path, int flags) {
     if (num < 0 || !udyn_node_live(num)) return -2;
 
     udyn_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
     char dpath[PATH_MAX];
     udyn_desc_path(num, dpath, sizeof(dpath));
     int dfd = real_open(dpath, O_RDONLY | O_CLOEXEC);
@@ -2151,10 +2200,12 @@ static int udyn_open_consumer(const char *path, int flags) {
     real_close(dfd);
     if (got < offsetof(udyn_desc_t, event_size) || desc.magic != UDYN_DESC_MAGIC) return -2;
     size_t src_size = sizeof(struct input_event);
-    if (desc.version >= 2 && got == sizeof(desc) &&
+    if (desc.version >= 2 && got >= offsetof(udyn_desc_t, uniq) &&
         (desc.event_size == sizeof(sji_input_event32_t) || desc.event_size == sizeof(sji_input_event64_t))) {
         src_size = desc.event_size;
     }
+    if (desc.version < 3 || got < sizeof(desc)) desc.uniq[0] = '\0';
+    desc.uniq[UDYN_UNIQ_LEN - 1] = '\0';
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) { errno = EIO; return -1; }
@@ -2212,7 +2263,8 @@ static int udyn_consumer_ioctl(udyn_consumer_t *co, ioctl_request_t request, voi
     }
     if (nr == _IOC_NR(EVIOCGUNIQ(0))) {
         if (!arg || len == 0) { errno = EFAULT; return -1; }
-        snprintf((char *)arg, len, "SUIN%04d", co->event_num);
+        if (d->uniq[0]) snprintf((char *)arg, len, "%s", d->uniq);
+        else snprintf((char *)arg, len, "SUIN%04d", co->event_num);
         return (int)strlen((char *)arg);
     }
     if (nr == _IOC_NR(EVIOCGPROP(0))) {
@@ -2420,7 +2472,7 @@ static int common_open_logic(const char *pathname, int flags, js_interposer_t **
 /* Device paths get a socket handle from common_open_logic(); everything else
  * goes to the real open(), with the mode argument pulled only when NEEDS_MODE. */
 int open(const char *pathname, int flags, ...) {
-    if (!real_open && load_real_func((void *)&real_open, "open") < 0) {
+    if (load_real_func(&real_open, "open") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2448,10 +2500,11 @@ int open(const char *pathname, int flags, ...) {
 
 /* As open(); falls back to the real open() when no real open64 exists. */
 int open64(const char *pathname, int flags, ...) {
-    if (!real_open64 && load_real_func((void *)&real_open64, "open64") < 0 &&
-        !real_open && load_real_func((void *)&real_open, "open") < 0) {
-        errno = EFAULT;
-        return -1;
+    if (load_real_func(&real_open64, "open64") < 0) {
+        if (load_real_func(&real_open, "open") < 0) {
+            errno = EFAULT;
+            return -1;
+        }
     }
 
     js_interposer_t *interposer = NULL;
@@ -2506,7 +2559,7 @@ static const char *resolve_at_path(int dirfd, const char *pathname, char *full, 
 
 /* As open(), with a relative path resolved against dirfd for the device match. */
 int openat(int dirfd, const char *pathname, int flags, ...) {
-    if (!real_openat && load_real_func((void *)&real_openat, "openat") < 0) {
+    if (load_real_func(&real_openat, "openat") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2537,10 +2590,11 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
 
 /* As openat(); falls back to the real openat() when no real openat64 exists. */
 int openat64(int dirfd, const char *pathname, int flags, ...) {
-    if (!real_openat64 && load_real_func((void *)&real_openat64, "openat64") < 0 &&
-        !real_openat && load_real_func((void *)&real_openat, "openat") < 0) {
-        errno = EFAULT;
-        return -1;
+    if (load_real_func(&real_openat64, "openat64") < 0) {
+        if (load_real_func(&real_openat, "openat") < 0) {
+            errno = EFAULT;
+            return -1;
+        }
     }
 
     char full_path[4096];
@@ -2576,7 +2630,7 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
 /* The fortified two-argument open family (see real___open_2 above): the same
  * device match, the real checked entry point otherwise. */
 int __open_2(const char *file, int oflag) {
-    if (!real___open_2 && load_real_func((void *)&real___open_2, "__open_2") < 0) {
+    if (load_real_func(&real___open_2, "__open_2") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2586,7 +2640,7 @@ int __open_2(const char *file, int oflag) {
 }
 
 int __open64_2(const char *file, int oflag) {
-    if (!real___open64_2 && load_real_func((void *)&real___open64_2, "__open64_2") < 0) {
+    if (load_real_func(&real___open64_2, "__open64_2") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2596,7 +2650,7 @@ int __open64_2(const char *file, int oflag) {
 }
 
 int __openat_2(int dirfd, const char *file, int oflag) {
-    if (!real___openat_2 && load_real_func((void *)&real___openat_2, "__openat_2") < 0) {
+    if (load_real_func(&real___openat_2, "__openat_2") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2607,7 +2661,7 @@ int __openat_2(int dirfd, const char *file, int oflag) {
 }
 
 int __openat64_2(int dirfd, const char *file, int oflag) {
-    if (!real___openat64_2 && load_real_func((void *)&real___openat64_2, "__openat64_2") < 0) {
+    if (load_real_func(&real___openat64_2, "__openat64_2") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2643,21 +2697,6 @@ static pthread_mutex_t inotify_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Shadow watches in use; read lock-free by the fd hooks so a process with none,
  * which is every process not watching /dev/input, never takes inotify_mutex. */
 static atomic_int inotify_watches_used = 0;
-
-/* The directory the evdev sockets are bound in, as resolved at load time. */
-static void ev_socket_dir(char *out, size_t n) {
-    const char *path = interposers[NUM_JS_INTERPOSERS].socket_path;
-    const char *slash = strrchr(path, '/');
-    size_t len = slash ? (size_t)(slash - path) : 0;
-    if (slash && len == 0) len = 1;
-    if (len == 0) {
-        snprintf(out, n, ".");
-        return;
-    }
-    if (len >= n) len = n - 1;
-    memcpy(out, path, len);
-    out[len] = '\0';
-}
 
 /* The evdev node basename whose socket basename is `name` (a fixed slot's, or
  * selkies_event<N>.sock or .desc of an app-created node), NULL for any other
@@ -2715,7 +2754,7 @@ static void inotify_forget_fd(int fd) {
 }
 
 int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
-    if (!real_inotify_add_watch && load_real_func((void *)&real_inotify_add_watch, "inotify_add_watch") < 0) {
+    if (load_real_func(&real_inotify_add_watch, "inotify_add_watch") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2724,14 +2763,17 @@ int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
     uint32_t wanted = mask & (IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM);
     if (!wanted) return wd;
     char dir[sizeof(interposers[0].socket_path)];
-    ev_socket_dir(dir, sizeof(dir));
+    udyn_sock_dir(dir, sizeof(dir));
     if (is_dev_input_dir(dir)) return wd;
-    int saved = errno;
-    int sock_wd = real_inotify_add_watch(fd, dir, wanted | IN_ONLYDIR);
+    int saved = errno, err = EACCES, sock_wd = -1;
+    if (sock_dir_ready(dir)) {
+        sock_wd = real_inotify_add_watch(fd, dir, wanted | IN_ONLYDIR);
+        err = errno;
+    }
     errno = saved;
     if (sock_wd < 0) {
         sji_log_error("inotify watch on %s failed: %s; no hotplug for the /dev/input watch on fd %d.",
-                      dir, strerror(errno), fd);
+                      dir, strerror(err), fd);
         return wd;
     }
     pthread_mutex_lock(&inotify_mutex);
@@ -2762,7 +2804,7 @@ int inotify_add_watch(int fd, const char *pathname, uint32_t mask) {
 }
 
 int inotify_rm_watch(int fd, int wd) {
-    if (!real_inotify_rm_watch && load_real_func((void *)&real_inotify_rm_watch, "inotify_rm_watch") < 0) {
+    if (load_real_func(&real_inotify_rm_watch, "inotify_rm_watch") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -2857,7 +2899,7 @@ static ssize_t inotify_read(int fd, void *buf, size_t count) {
 }
 
 int close(int fd) {
-    if (!real_close && load_real_func((void *)&real_close, "close") < 0) {
+    if (load_real_func(&real_close, "close") < 0) {
         sji_log_error("CRITICAL: real_close not loaded. Cannot proceed with close call.");
         errno = EFAULT;
         return -1;
@@ -3031,7 +3073,7 @@ static int recv_event_rest_blocking(int fd, void *buf, size_t *consumed, size_t 
  * write passes straight through, and an app that opened neither pays nothing
  * (udyn_active and the open-handle count stay zero). */
 ssize_t write(int fd, const void *buf, size_t count) {
-    if (!real_write && load_real_func((void *)&real_write, "write") < 0) {
+    if (load_real_func(&real_write, "write") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -3056,7 +3098,7 @@ ssize_t write(int fd, const void *buf, size_t count) {
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
-    if (!real_read && load_real_func((void *)&real_read, "read") < 0) {
+    if (load_real_func(&real_read, "read") < 0) {
         sji_log_error("CRITICAL: real_read not loaded. Cannot proceed with read call.");
         errno = EFAULT;
         return -1;
@@ -3247,7 +3289,7 @@ ssize_t read(int fd, void *buf, size_t count) {
  * for every fd, then an interposed handle or shadowed inotify fd is served by
  * read() above. */
 ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
-    if (!real___read_chk && load_real_func((void *)&real___read_chk, "__read_chk") < 0) {
+    if (load_real_func(&real___read_chk, "__read_chk") < 0) {
         errno = EFAULT;
         return -1;
     }
@@ -3268,7 +3310,7 @@ ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
  * O_NONBLOCK first, as epoll consumers expect; only that handle's connection
  * is affected. */
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
-    if (!real_epoll_ctl && load_real_func((void *)&real_epoll_ctl, "epoll_ctl") < 0) {
+    if (load_real_func(&real_epoll_ctl, "epoll_ctl") < 0) {
         sji_log_error("CRITICAL: real_epoll_ctl not loaded. Cannot proceed with epoll_ctl call.");
         errno = EFAULT;
         return -1;
@@ -3743,7 +3785,7 @@ exit_ev_ioctl:
  * and a same-slot match is still correct because corr is device-global.
  */
 int ioctl(int fd, ioctl_request_t request, ...) {
-    if (!real_ioctl && load_real_func((void *)&real_ioctl, "ioctl") < 0) {
+    if (load_real_func(&real_ioctl, "ioctl") < 0) {
         sji_log_error("CRITICAL: real_ioctl not loaded. Cannot proceed with ioctl call.");
         errno = EFAULT;
         return -1;

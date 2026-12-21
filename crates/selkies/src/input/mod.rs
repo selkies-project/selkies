@@ -6,7 +6,7 @@
 
 //! Server-side keyboard, mouse, touch, and IME injection with the input authority both
 //! transports enforce, and the fallback ladders for X11 (XTEST) and Wayland (the compositor's
-//! seat, the virtual keyboard, a clipboard paste).
+//! seat, the virtual keyboard, KWin's fake input, a clipboard paste).
 //!
 //! Both transports feed every input-channel text message into one [`Dispatcher`], so input
 //! authority ([`authority`]) and fallback behavior stay identical across modes. Injection
@@ -14,8 +14,11 @@
 //! cooldowns that re-probe the top rung rather than latching into a fallback:
 //!
 //! - Wayland keyboard: the compositor seat keymap ([`wayland_keymap::WaylandKeymapOwner`]),
-//!   then the in-process `zwp_virtual_keyboard` client pixelflux runs, then a data-control
-//!   clipboard paste. The Wayland path is subprocess-free by design; never reintroduce wtype,
+//!   then the in-process `zwp_virtual_keyboard` client pixelflux runs, then the keysyms of
+//!   KWin's `org_kde_kwin_fake_input` (version 6), which KWin presses on its own keymap's keys
+//!   or a temporary one's, then a data-control clipboard paste, which only a toolkit honoring
+//!   the paste chord takes: the whole text without the fake input, else only the characters
+//!   KWin's keymap cannot spell. The Wayland path is subprocess-free by design; never reintroduce wtype,
 //!   wl-copy, or similar forks where the in-process pixelflux harness exists.
 //! - X11 keyboard: in-process XTEST ([`x11_keyboard::XTestKeyboard`], with a dynamic
 //!   spare-keycode overlay for unmapped keysyms and an XKB group lock for keysyms a later
@@ -73,7 +76,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::clipboard::{Clipboard, PasteKeys};
+use crate::clipboard::{Clipboard, PasteKeys, Pasted};
 use crate::core::DisplayId;
 pub use crate::gamepad::ConnId;
 use crate::gamepad::GamepadSlots;
@@ -158,6 +161,10 @@ pub trait GamepadSink: Send + Sync {
     fn release_conn(&self, conn: ConnId);
     /// Disassociate the one-based `slots` the connection's pads drive.
     fn release_slots(&self, conn: ConnId, slots: &[u8]);
+    /// Whether a slot takes a pad's motion (`js,m`).
+    fn motion_available(&self) -> bool {
+        false
+    }
 }
 
 impl GamepadSink for GamepadSlots {
@@ -172,6 +179,10 @@ impl GamepadSink for GamepadSlots {
     fn release_slots(&self, conn: ConnId, slots: &[u8]) {
         self.release_slots_for_conn(conn, slots);
     }
+
+    fn motion_available(&self) -> bool {
+        GamepadSlots::motion_available(self)
+    }
 }
 
 /// The clipboard, as its verbs and the keyboard paths reach it.
@@ -182,9 +193,8 @@ pub trait ClipboardSink: Send + Sync {
     /// Hold a paste chord (Ctrl+V, Shift+Insert, its modifier held) until the PNG of a client's
     /// image is on the clipboard, bounded.
     async fn paste_hold(&self, keysym: u32);
-    /// Type `text` by pasting it through the session clipboard, the chord riding `keys`; true
-    /// once the chord is sent.
-    async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> bool;
+    /// Type `text` by pasting it through the session clipboard, the chord riding `keys`.
+    async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> Pasted;
     /// Wake the clipboard monitor when a separate app compositor is adopted so it arms its
     /// selection watch without waiting out the current tick.
     fn notify_app_compositor(&self) {}
@@ -201,7 +211,7 @@ impl ClipboardSink for Arc<Clipboard> {
         self.paste_waits_for_png(keysym, |_| true).await;
     }
 
-    async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> bool {
+    async fn paste_text(&self, text: &str, keys: &dyn PasteKeys) -> Pasted {
         self.inject_text_via_clipboard(text, keys).await
     }
 
@@ -233,8 +243,8 @@ impl GamepadSink for NullSink {
 impl ClipboardSink for NullSink {
     async fn handle(&self, _conn: ConnId, _msg: &str) {}
     async fn paste_hold(&self, _keysym: u32) {}
-    async fn paste_text(&self, _text: &str, _keys: &dyn PasteKeys) -> bool {
-        false
+    async fn paste_text(&self, _text: &str, _keys: &dyn PasteKeys) -> Pasted {
+        Pasted::Failed
     }
 }
 

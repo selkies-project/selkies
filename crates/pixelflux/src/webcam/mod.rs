@@ -69,7 +69,7 @@ pub struct VirtualCameraSettings {
 impl Default for VirtualCameraSettings {
     fn default() -> Self {
         VirtualCameraSettings {
-            socket_path: format!("{}/selkies_webcam0.sock", crate::webcam::socket_dir()),
+            socket_path: format!("{}/selkies_webcam0.sock", crate::runtime_dir::path()),
             width: 1280,
             height: 720,
             fps_num: 30,
@@ -82,16 +82,6 @@ impl Default for VirtualCameraSettings {
             pipewire_node_name: "selkies-webcam".into(),
         }
     }
-}
-
-/// Where the camera socket lives unless a caller names one: the session's private runtime
-/// directory, where no other account can take the name first, else `/tmp`. The v4l2
-/// interposer looks in the same place.
-pub fn socket_dir() -> String {
-    std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| "/tmp".into())
 }
 
 fn parse_pixel_format(name: &str) -> Option<u32> {
@@ -268,26 +258,53 @@ impl Queue {
     }
 }
 
-/// Recycled encoded-frame buffers so the steady state allocates nothing per frame.
-struct Pool(Mutex<Vec<Vec<u8>>>);
+/// Recycled encoded-frame buffers so the steady state allocates nothing per frame. A buffer
+/// more than twice the largest frame of the last `POOL_WINDOW` to twice that many frames is let
+/// go rather than kept, so what a run of large frames took comes back once frames shrink.
+struct Pool(Mutex<PoolState>);
+
+#[derive(Default)]
+struct PoolState {
+    buffers: Vec<Vec<u8>>,
+    /// The largest frame taken in this window of frames, and in the one before it.
+    largest: [usize; 2],
+    /// Frames taken in this window.
+    taken: u32,
+}
+
+/// Frames in one window of the pool's memory of frame sizes.
+const POOL_WINDOW: u32 = 128;
+/// Buffers the pool keeps at most.
+const POOL_BUFFERS: usize = 8;
+/// A buffer this small is kept whatever size the frames are.
+const POOL_FLOOR: usize = 64 << 10;
 
 impl Pool {
+    fn new() -> Self {
+        Pool(Mutex::new(PoolState::default()))
+    }
+
     fn take(&self, len: usize) -> Vec<u8> {
-        let mut v = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_default();
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.taken += 1;
+        if st.taken == POOL_WINDOW {
+            st.taken = 0;
+            st.largest = [0, st.largest[0]];
+        }
+        st.largest[0] = st.largest[0].max(len);
+        let mut v = st.buffers.pop().unwrap_or_default();
+        drop(st);
         v.clear();
         v.reserve(len);
         v
     }
 
     fn put(&self, v: Vec<u8>) {
-        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < 8 {
-            pool.push(v);
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = (2 * st.largest[0].max(st.largest[1])).max(POOL_FLOOR);
+        st.buffers.retain(|b| b.capacity() <= keep);
+        if v.capacity() <= keep && st.buffers.len() < POOL_BUFFERS {
+            st.buffers.push(v);
         }
     }
 }
@@ -773,7 +790,7 @@ impl VirtualCamera {
             let pipewire_on = pipewire.is_some();
             let queue = Arc::new(Queue::new(queue_depth));
             let keyframe_wanted = Arc::new(AtomicBool::new(true));
-            let pool = Arc::new(Pool(Mutex::new(Vec::new())));
+            let pool = Arc::new(Pool::new());
             let cfg = WorkerConfig {
                 queue: queue.clone(),
                 ring,
@@ -814,8 +831,8 @@ impl VirtualCamera {
     /// (a horizontal mirror applied after the rotation) carry the frame's upright transform when
     /// the client's encoder left it as metadata instead of baking it into the pixels; the decoded
     /// picture is oriented before it is fitted. Returns a bit set (`KEYFRAME_WANTED`) the caller
-    /// relays to the client. Fails when the camera is not running, the codec id is unknown, or the
-    /// rotation is not a quarter turn.
+    /// relays to the client. Fails when the camera is not running, the codec id is unknown, the
+    /// rotation is not a quarter turn, or the frame is past `decode::MAX_FRAME_LEN` bytes.
     pub fn push(
         &self,
         data: &[u8],
@@ -835,6 +852,13 @@ impl VirtualCamera {
             quarter_turns: (rotation / 90) as u8,
             hflip: flip,
         };
+        if data.len() > decode::MAX_FRAME_LEN {
+            return Err(Error::Settings(format!(
+                "a frame of {} bytes is past the {} a decoder takes",
+                data.len(),
+                decode::MAX_FRAME_LEN
+            )));
+        }
         let guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let running = guard
             .as_ref()
@@ -1041,6 +1065,64 @@ mod tests {
         let mut enc = MjpegEncoder::new().unwrap();
         let jpeg = black_frame(&mjpeg, &mut normalizer, Some(&mut enc), 65536).unwrap();
         assert_eq!(&jpeg[..2], [0xff, 0xd8]);
+    }
+
+    /// A frame past what a decoder's C interface takes is refused at the push with a settings
+    /// error, which Python raises as ValueError, rather than queued.
+    #[test]
+    fn a_frame_past_what_a_decoder_takes_is_refused_at_the_push() {
+        let scratch = tempfile::Builder::new()
+            .prefix("pixelflux-webcam-")
+            .tempdir()
+            .unwrap();
+        let camera = VirtualCamera::new();
+        camera
+            .start(&VirtualCameraSettings {
+                socket_path: scratch.path().join("cam.sock").display().to_string(),
+                width: 64,
+                height: 64,
+                device_path: String::new(),
+                pipewire: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let zeros = decode::Zeros::new((1 << 31) + 1);
+        let pushed = camera.push(zeros.bytes(), VirtualCamera::CODEC_MJPEG, true, 0, false);
+        camera.stop();
+        assert!(
+            matches!(&pushed, Err(Error::Settings(m)) if m.contains("bytes")),
+            "{pushed:?}"
+        );
+    }
+
+    /// Buffers recycled for large frames are let go once frames have stayed small, rather than
+    /// held at the largest size ever pushed.
+    #[test]
+    fn the_pool_lets_large_buffers_go_once_frames_shrink() {
+        let pool = Pool::new();
+        let held = |pool: &Pool| -> usize {
+            pool.0
+                .lock()
+                .unwrap()
+                .buffers
+                .iter()
+                .map(Vec::capacity)
+                .sum()
+        };
+        let big: Vec<Vec<u8>> = (0..8).map(|_| pool.take(4 << 20)).collect();
+        for v in big {
+            pool.put(v);
+        }
+        assert!(
+            held(&pool) >= 8 * (4 << 20),
+            "large frames' buffers are reused"
+        );
+        for _ in 0..1000 {
+            let mut v = pool.take(2000);
+            v.resize(2000, 0);
+            pool.put(v);
+        }
+        assert!(held(&pool) < 1 << 20, "{} bytes still held", held(&pool));
     }
 
     #[test]

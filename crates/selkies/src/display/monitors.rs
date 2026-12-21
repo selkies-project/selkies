@@ -48,10 +48,9 @@ use std::time::{Duration, Instant};
 use log::{debug, error, info, warn};
 use x11rb::protocol::randr::MonitorInfo;
 
-use super::modes::{mode_timings, target_refresh};
 use super::resize::{
-    ResolutionInfo, ensure_mode, get_new_res, grow_framebuffer, has_pluggable_outputs,
-    read_realized_root, resize_display,
+    ResolutionInfo, get_new_res, grow_framebuffer, has_pluggable_outputs, read_realized_root,
+    resize_display,
 };
 use super::x11::{self, ModeSet, WindowRect, X11, applied_dpi, on_x11, with_x11};
 use super::xrandr::{list_monitors_xrandr, parse_wh, run_xrandr};
@@ -511,7 +510,8 @@ pub async fn replace_selkies_monitors(layouts: &Layouts, screen_name: Option<&st
 /// over the old mode, and the mode set changes no monitor, so nothing is reported again: the
 /// panel stays laid out for the old mode. In one grab, every read a client makes on either
 /// change is answered with both in place. The mode goes in first, so one the server refuses
-/// leaves the monitors as they were.
+/// leaves the monitors as they were, and it is made inside the same grab
+/// ([`X11::prepare_mode_set`] says why).
 async fn replace_selkies_monitors_at(
     layouts: &Layouts,
     w: i32,
@@ -524,8 +524,11 @@ async fn replace_selkies_monitors_at(
     }
     let owned = layouts.clone();
     let done = on_x11(move |x| {
-        let set = x.prepare_mode_set(w, h, refresh, output_size)?;
-        replace_selkies_monitors_sync(x, &owned, Some(&set))?;
+        let set = x.grabbed(|x| {
+            let set = x.prepare_mode_set(w, h, refresh, output_size)?;
+            replace_selkies_monitors_sync(x, &owned, Some(&set))?;
+            Ok(set)
+        })?;
         x.mode_set_realized(&set)
     })
     .await;
@@ -791,12 +794,12 @@ fn needs_mode_set(
 
 /// Drive the server into an extended-desktop framebuffer covering `layouts`.
 ///
-/// Ensures the total mode exists at `refresh`, the stream's frame rate (`resize_display`),
-/// sizes the framebuffer, and for multi-display or outputless layouts defines one
-/// `selkies-<id>` logical monitor per display so window managers tile against the per-display
-/// regions. A lone primary display at the origin on a server with a connected physical output
-/// uses that output's own CRTC and automatic monitor directly, clearing any stale `selkies-*`
-/// monitors (`uses_native_output`).
+/// Sets the total mode at `refresh`, the stream's frame rate, making it in the grab that sets
+/// it (`replace_selkies_monitors_at`, else `resize_display`), sizes the framebuffer, and for
+/// multi-display or outputless layouts defines one `selkies-<id>` logical monitor per display
+/// so window managers tile against the per-display regions. A lone primary display at the
+/// origin on a server with a connected physical output uses that output's own CRTC and
+/// automatic monitor directly, clearing any stale `selkies-*` monitors (`uses_native_output`).
 ///
 /// The monitors and the mode go in under one server grab (`replace_selkies_monitors_at`),
 /// the monitors at their final rectangles: window managers re-tile maximized windows on every
@@ -827,25 +830,11 @@ pub async fn apply_monitor_layout(
     let snapshot = window_snapshot().await;
     let info = get_new_res(&total_mode).await;
     let screen_name = info.output.clone();
-    match &screen_name {
-        None => {
-            // No output means no mode to create or set, and the framebuffer alone is what
-            // the resize below sizes; the monitors are still what gives the toolkits their
-            // screens, so the layout goes on.
-            info!(target: "display", "No connected RandR output on this X server; the desktop is laid out on the framebuffer alone.");
-        }
-        Some(screen) if !info.modes.contains(&total_mode) => {
-            if !ensure_mode(&total_mode, refresh).await {
-                let modeline =
-                    mode_timings(total_w as u32, total_h as u32, target_refresh(refresh))
-                        .modeline();
-                let mut args = vec!["--newmode", total_mode.as_str()];
-                args.extend(modeline.split_whitespace());
-                run_xrandr(&args, "create mode").await;
-                run_xrandr(&["--addmode", screen, &total_mode], "add mode").await;
-            }
-        }
-        Some(_) => {}
+    if screen_name.is_none() {
+        // No output means no mode to create or set, and the framebuffer alone is what
+        // the resize below sizes; the monitors are still what gives the toolkits their
+        // screens, so the layout goes on.
+        info!(target: "display", "No connected RandR output on this X server; the desktop is laid out on the framebuffer alone.");
     }
     // A lone primary display at the origin is shown whole by the physical output, its CRTC
     // sized directly to the display rather than to the framebuffer rounded up to the CVT cell.
@@ -947,13 +936,6 @@ pub fn restart_command(command: &[String]) -> Vec<String> {
     }
     kept
 }
-
-/// Window managers measured to read the RandR monitor set only as they start, by the
-/// leading run of letters and digits of the name they advertise: a session extending onto a
-/// second display restarts one of these so it reads the set the layout published. Others
-/// follow monitor changes live, or never read the set at all (kwin_x11 builds its screens
-/// from CRTCs, of which a framebuffer server has one).
-pub const RESTART_TO_READ_MONITORS: [&str; 2] = ["openbox", "xfwm4"];
 
 /// Whether the window manager advertising `wm_name` is the one the command `command_name`
 /// starts. A window manager rarely advertises its binary's name: kwin_x11 answers "KWin",
@@ -1076,8 +1058,9 @@ pub fn wait_for_wm(
 /// across the whole framebuffer rather than the per-display regions an extended layout
 /// defines; restarted, it reads the set the layout published. None of this applies where
 /// the displays are outputs of their own (`has_pluggable_outputs`): a second output arriving
-/// is a hotplug, which every manager follows. Which managers need that is measured
-/// (`RESTART_TO_READ_MONITORS`), not configured, and the one running is restarted with the
+/// is a hotplug, which every manager follows. Which managers need that the desktop settings
+/// files name (`restart_for_monitors`, by the leading run of letters and digits of the name a
+/// manager advertises; openbox and xfwm4 measured so), and the one running is restarted with the
 /// command line it was started with plus `--replace`, so it keeps the configuration chain
 /// its session gave it, less the options that would run the session's autostart again
 /// (`restart_command`). Both transports share this state: once per session, since a second
@@ -1115,8 +1098,9 @@ impl MultiMonitorWindowManager {
     /// without pluggable outputs. Blocking. Returns the command started, if any.
     pub fn restart_if_needed(host: &dyn WindowManagerHost) -> Option<Vec<String>> {
         let running = host.wm_name();
-        let Some(needing) = RESTART_TO_READ_MONITORS
-            .iter()
+        let Some(needing) = super::desktops::desktops()
+            .into_iter()
+            .flat_map(|d| d.restart_for_monitors)
             .find(|wm| wm_name_matches(wm, &running))
         else {
             let name = if running.is_empty() {
@@ -1130,7 +1114,7 @@ impl MultiMonitorWindowManager {
         let replacing = host.wm_pid();
         let mut command = restart_command(&host.wm_command(replacing));
         if command.is_empty() {
-            command.push(needing.to_string());
+            command.push(needing.clone());
         }
         if !command.iter().any(|a| a == "--replace") {
             command.push("--replace".into());
@@ -1142,7 +1126,7 @@ impl MultiMonitorWindowManager {
         }
         // Before the layout applies: a WM snapshotting the monitor set mid-swap re-tiles
         // maximized windows across the whole framebuffer.
-        if !host.wait_for_wm(needing, replacing) {
+        if !host.wait_for_wm(&needing, replacing) {
             warn!(target: "display", "{needing} restart not confirmed; applying layout anyway.");
         }
         Some(command)

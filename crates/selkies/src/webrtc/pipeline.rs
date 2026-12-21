@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
 use pixelflux::CaptureSettings;
-use pixelflux::sink::CursorSink;
+use pixelflux::sink::{CursorSink, StillUpdate};
 use selkies_rtc::rtp::EncodedFrame;
 use serde_json::{Map, Value as Json};
 use tokio::sync::broadcast;
@@ -69,6 +69,7 @@ pub struct PipelineConfig {
     pub cpu_encode_threading: bool,
     pub video_streaming_mode: bool,
     pub use_paint_over_quality: bool,
+    pub video_lossless_still: bool,
     pub video_paintover_crf: i64,
     pub video_paintover_burst_frames: i64,
     pub scale: f64,
@@ -107,8 +108,10 @@ pub trait MediaPipeline: Send + Sync {
     /// Store a size and region for the next start.
     fn set_geometry(&self, w: i32, h: i32, region: Option<(i32, i32)>);
     fn framerate(&self) -> f64;
-    /// Run the capture at `fps` under the configured rate, or back at the configured rate
-    /// (None), leaving the configured rate itself, which the display's modes follow, as it is.
+    /// Run the stream at `fps` under the configured rate, or back at the configured rate
+    /// (None), leaving the configured rate itself as it is: the display's modes and its own
+    /// refresh (`CaptureSettings::display_fps`) follow it, so the applications on the display
+    /// keep drawing at it while the stream is thinned.
     fn shed_framerate(&self, fps: Option<f64>);
     /// The rate the encoder is held to, in kbps: a CBR target, or a capped CRF peak.
     fn video_bitrate(&self) -> f64;
@@ -148,6 +151,8 @@ pub trait MediaPipeline: Send + Sync {
 pub trait PipelineHost: Send + Sync + 'static {
     /// A frame of a display, in capture order, on the capture's fan-out task.
     fn video_frame(&self, display_id: &str, frame: Arc<EncodedFrame>);
+    /// A display's still screen updates, ahead of the frame they are stamped with.
+    fn still(&self, display_id: &str, updates: &[StillUpdate]);
     /// An audio frame, the stereo companion's where `stereo`.
     fn audio_sample(&self, stereo: bool, sample: AudioSample);
     /// A display's capture streams `encoder` in place of the one asked for.
@@ -301,6 +306,7 @@ impl PixelPipeline {
             is_wayland: s.wayland().on,
             scale: c.scale,
             framerate: c.framerate,
+            display_fps: c.framerate,
             encoder: c.encoder.clone(),
             use_cpu: c.use_cpu,
             cbr: c.rc_mode == "cbr",
@@ -312,6 +318,7 @@ impl PixelPipeline {
             ten_bit: c.video_10bit,
             streaming: c.video_streaming_mode,
             use_paint_over_quality: c.use_paint_over_quality,
+            lossless_still: c.video_lossless_still,
             capture_cursor: c.capture_cursor,
             cursor_size_cap_hint: cap,
             cpu_encode_threading: c.cpu_encode_threading,
@@ -331,6 +338,9 @@ impl PixelPipeline {
                 match rx.recv().await {
                     Ok(batch) => {
                         let Some(host) = host.upgrade() else { return };
+                        if !batch.still.is_empty() {
+                            host.still(&display, &batch.still);
+                        }
                         for frame in &batch.frames {
                             let mapped = encoded_frame(frame, &mut clock.lock());
                             let Some(mapped) = mapped else { continue };
@@ -420,9 +430,10 @@ impl PixelPipeline {
         let display = display.to_string();
         let mut rx = capture.subscribe();
         tokio::spawn(async move {
-            if tokio::time::timeout(FIRST_FRAME_WAIT, rx.recv())
-                .await
-                .is_err()
+            // A batch of still updates alone is no frame.
+            let frame =
+                async { while rx.recv().await.is_ok_and(|batch| batch.frames.is_empty()) {} };
+            if tokio::time::timeout(FIRST_FRAME_WAIT, frame).await.is_err()
                 && capture.is_capturing()
             {
                 warn!(target: "webrtc", "{}", crate::display::capture::no_first_frame(&display, "capture"));
@@ -801,6 +812,11 @@ impl MediaPipeline for Handle {
                 c.video_fullcolor = as_bool;
                 changed
             }),
+            "video_lossless_still" => p.store(|c| {
+                let changed = c.video_lossless_still != as_bool;
+                c.video_lossless_still = as_bool;
+                changed
+            }),
             "video_10bit" => p.store(|c| {
                 let changed = c.video_10bit != as_bool;
                 c.video_10bit = as_bool;
@@ -836,7 +852,11 @@ impl MediaPipeline for Handle {
                     changed
                 });
                 if changed && p.live.lock().capturing {
-                    if let Err(e) = p.capture.update_framerate(as_f64) {
+                    if let Err(e) = p
+                        .capture
+                        .update_framerate(as_f64)
+                        .and_then(|()| p.capture.update_display_rate(as_f64))
+                    {
                         info!(target: "webrtc", "Error updating framerate: {e}");
                     } else {
                         info!(target: "webrtc", "Updated framerate to {} fps", fps_label(as_f64));

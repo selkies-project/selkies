@@ -5,7 +5,7 @@
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 -->
 
-<html>
+<html lang="en">
 <head>
     <title>pixelflux demo</title>
     <style>
@@ -49,7 +49,7 @@
         // For example, http://.../index.html#1920 will connect to ws://.../1920.
         let path = window.location.hash.substring(1);
         // If no valid number is found in the hash, it defaults to '0'.
-        if (path === "" || isNaN(parseInt(path, 10))) {
+        if (path === "" || Number.isNaN(Number.parseInt(path, 10))) {
             path = "0";
         }
         // The server takes only the token of its start, which the URL it prints carries.
