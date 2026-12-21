@@ -116,9 +116,11 @@ mesonbuild() {
 if ldd --version 2>&1 | grep -qi musl; then LIBC=musl; else LIBC=gnu; fi
 
 # The servers as an earlier run built them, where nothing they are built from
-# has changed since
-KEY="$(cat "$0" "${REPO}"/infra/bundle/*-loader.c "${REPO}"/infra/bundle/patches/*.patch \
-    "${REPO}"/addons/base/patches/xvfb-*.patch | sha256sum | cut -c1-16)"
+# has changed since. Only files the toolchain image is built from may count: one
+# more here, and no bundle build finds the servers that image holds.
+KEY="$(cat "$0" "${REPO}/infra/bundle/gbm-loader.c" "${REPO}/infra/bundle/gl-loader.c" \
+    "${REPO}"/infra/bundle/patches/*.patch "${REPO}"/addons/base/patches/xvfb-*.patch \
+    | sha256sum | cut -c1-16)"
 BUILT="${BUILD}/built-${KEY}"
 if [ -d "${BUILT}" ]; then
     mkdir -p "${TREE}/libexec/selkies" "${TREE}/share/selkies" "${TREE}/lib/selkies"
