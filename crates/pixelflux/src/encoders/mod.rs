@@ -2036,9 +2036,11 @@ fn select_for_codec(
                 match tegra::TegraEncoder::new(codec, settings, rgba) {
                     Ok(enc) => {
                         println!(
-                            "[{tag}] Encoder: TEGRA {} {} on the vendor V4L2 encoder.",
+                            "[{tag}] Encoder: TEGRA {} {} at {}x{} on the vendor V4L2 encoder.",
                             codec.display(),
-                            chroma_name(enc.is_fullcolor())
+                            chroma_name(enc.is_fullcolor()),
+                            settings.width,
+                            settings.height
                         );
                         return Some(FrameEncoder::Tegra(enc));
                     }
@@ -2116,10 +2118,12 @@ fn select_for_codec(
             match NvencEncoder::new(settings, egl_display) {
                 Ok(enc) => {
                     println!(
-                        "[{tag}] Encoder: NVENC {} {} {}-bit on {} (render node {node}, {} driver), {}.",
+                        "[{tag}] Encoder: NVENC {} {} {}-bit at {}x{} on {} (render node {node}, {} driver), {}.",
                         codec.display(),
                         chroma_name(enc.is_fullcolor()),
                         enc.bit_depth(),
+                        settings.width,
+                        settings.height,
                         enc.device_name(),
                         driver_name(&driver),
                         enc.split_summary()
@@ -2147,10 +2151,12 @@ fn select_for_codec(
             match vaapi::VaapiEncoder::new(settings, codec, input) {
                 Ok(enc) => {
                     println!(
-                        "[{tag}] Encoder: VAAPI {} {} {}-bit on {} surfaces (render node {node}, {} driver).",
+                        "[{tag}] Encoder: VAAPI {} {} {}-bit at {}x{} on {} surfaces (render node {node}, {} driver).",
                         codec.display(),
                         chroma_name(enc.is_fullcolor()),
                         enc.bit_depth(),
+                        settings.width,
+                        settings.height,
                         enc.surface_format_name(),
                         driver_name(&driver)
                     );
@@ -2176,9 +2182,11 @@ fn select_for_codec(
             match v4l2m2m::V4l2M2mEncoder::new(codec, settings, rgba) {
                 Ok(enc) => {
                     println!(
-                        "[{tag}] Encoder: V4L2M2M {} {} on a stateful M2M node.",
+                        "[{tag}] Encoder: V4L2M2M {} {} at {}x{} on a stateful M2M node.",
                         codec.display(),
-                        chroma_name(enc.is_fullcolor())
+                        chroma_name(enc.is_fullcolor()),
+                        settings.width,
+                        settings.height
                     );
                     return Some(FrameEncoder::V4l2m2m(enc));
                 }
@@ -2206,11 +2214,13 @@ fn software_fallback(
     let codec = settings.codec;
     if codec == Codec::H264 {
         println!(
-            "[{tag}] Encoder: software {} ({}) {} {}-bit, {}.",
+            "[{tag}] Encoder: software {} ({}) {} {}-bit at {}x{}, {}.",
             codec.display(),
             software_library(Codec::H264),
             chroma_name(session_fullcolor(None, settings)),
             session_bit_depth(None, settings),
+            settings.width,
+            settings.height,
             threads_desc(session::h264_fullframe_threads(settings))
         );
         return None;
@@ -2226,11 +2236,13 @@ fn software_fallback(
     match session {
         Ok(enc) => {
             println!(
-                "[{tag}] Encoder: software {} ({}) {} {}-bit, {}.",
+                "[{tag}] Encoder: software {} ({}) {} {}-bit at {}x{}, {}.",
                 codec.display(),
                 enc.backend_name(),
                 chroma_name(enc.is_fullcolor()),
                 enc.bit_depth(),
+                settings.width,
+                settings.height,
                 threads_desc(session::encode_threads(settings))
             );
             Some(enc)
