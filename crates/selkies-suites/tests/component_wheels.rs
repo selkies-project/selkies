@@ -101,8 +101,16 @@ fn the_component_wheels_build_from_the_local_tree() {
                 && cargo
                     .contains(r#"abi3-extension-module = ["extension-module", "pyo3/abi3-py311"]"#)
                 && cargo.lines().any(|line| {
-                    line.strip_prefix(r#"python = ["dep:pyo3""#)
-                        .is_some_and(|rest| rest.starts_with(',') || rest.starts_with(']'))
+                    // `python` takes pyo3 itself, beside other features, and neither opt-in
+                    line.strip_prefix("python = [")
+                        .and_then(|rest| rest.strip_suffix(']'))
+                        .is_some_and(|list| {
+                            let entries: Vec<&str> = list.split(',').map(str::trim).collect();
+                            entries.contains(&r#""dep:pyo3""#)
+                                && !entries
+                                    .iter()
+                                    .any(|e| e.contains("extension-module") || e.contains("abi3"))
+                        })
                 }),
             "",
         );
