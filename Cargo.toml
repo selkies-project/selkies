@@ -40,7 +40,7 @@ repository = "https://github.com/selkies-project/selkies"
 [workspace.dependencies]
 # The server links pixelflux and pcmflux directly, without either crate's optional Python bridge.
 pixelflux = { path = "crates/pixelflux", default-features = false, features = ["gpl"] }
-pcmflux = { path = "crates/pcmflux", default-features = false }
+pcmflux = { path = "crates/pcmflux", default-features = false, features = ["pulse"] }
 
 # Needless clones and collects, buffers behind two pointers, calling conventions that copy, and
 # widening `as` casts, refused in every crate of the workspace (`[lints] workspace = true`). pixelflux,

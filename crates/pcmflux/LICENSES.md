@@ -18,7 +18,7 @@ and in the crates' build scripts.
 
 | Component | License | Category | Build | How used | Notes |
 | --- | --- | --- | --- | --- | --- |
-| libpulse (PulseAudio client library, via `libpulse-sys`) | LGPL-2.1-or-later | weak copyleft | default | linked shared library (`NEEDED libpulse.so.0`), found with pkg-config; the manylinux wheels bundle it with the libraries it pulls in (below) | capture and playback through PulseAudio or PipeWire-Pulse |
+| libpulse (PulseAudio client library, via `libpulse-sys`) | LGPL-2.1-or-later | weak copyleft | default (`pulse` feature) | linked shared library (`NEEDED libpulse.so.0`), found with pkg-config; the manylinux wheels bundle it with the libraries it pulls in (below); a build without the `pulse` feature links none | capture and playback through PulseAudio or PipeWire-Pulse |
 | libopus (via `opusic-sys`) | BSD-3-Clause | permissive | default | built from the source the crate vendors, with cmake, and linked statically, so no `libopus.so` is loaded or bundled | Opus encoder, single-stream and multistream; `opusic-sys` itself is BSD-3-Clause |
 | CPython (`libpython`) | PSF-2.0 | permissive | default | extension module: symbols come from the hosting interpreter, nothing is linked | `pyo3` with `extension-module` |
 | glibc (`libc`, `libm`, `libdl`, `libpthread`) | LGPL-2.1-or-later | weak copyleft | default | linked shared libraries, as for every program; musllinux wheels use musl (MIT) | C runtime |
