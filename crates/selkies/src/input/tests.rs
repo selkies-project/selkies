@@ -1939,6 +1939,51 @@ async fn a_click_waits_behind_queued_keys() {
     h.disconnect().await;
 }
 
+/// A pinch reaches the session as Control, a wheel click and Control's release, back to back,
+/// once per step. The keyboard worker runs on a thread of its own, so however the two
+/// interleave, every click reaches the seat with Control down: one that overtakes the key is a
+/// plain scroll to the application. Each step drains before the next, as a pinch's do between
+/// touch events; a flood would only overflow the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wheel_click_behind_control_reaches_the_seat_with_control_down() {
+    const STEPS: usize = 2000;
+    let seat = Arc::new(FakeSeat::new(&keymap_text("us")));
+    let (h, _) = wayland(seat.clone(), false);
+    h.start_tasks();
+    h.on_message(&format!("kd,{CONTROL_L}"), "primary", A).await;
+    settle(&h).await;
+    let control = seat.pressed();
+    assert_eq!(control.len(), 1, "Control is one key on the seat");
+    h.on_message(&format!("ku,{CONTROL_L}"), "primary", A).await;
+    settle(&h).await;
+    let mut number = 0;
+    for step in 0..STEPS {
+        h.on_message(&format!("kd,{CONTROL_L}"), "primary", A).await;
+        for mask in [0, 16, 0] {
+            number += 1;
+            h.on_message(&format!("m2,0,0,{mask},1,{number}"), "primary", A)
+                .await;
+        }
+        h.on_message(&format!("ku,{CONTROL_L}"), "primary", A).await;
+        settle(&h).await;
+        assert!(
+            seat.pressed().is_empty(),
+            "Control is released after step {step}"
+        );
+    }
+    let held = seat.scroll_held.lock().unwrap().clone();
+    assert_eq!(held.len(), STEPS, "every click reaches the seat");
+    let bare = held
+        .iter()
+        .filter(|keys| !keys.contains(&control[0]))
+        .count();
+    assert_eq!(
+        bare, 0,
+        "{bare} of {STEPS} clicks reached the seat with Control up"
+    );
+    h.disconnect().await;
+}
+
 /// A drag begun behind a key the keyboard worker has yet to type still starts where it was
 /// pressed: its motion goes to the seat at once, so the held press goes back there.
 #[tokio::test]
