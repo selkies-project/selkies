@@ -157,6 +157,14 @@ use smithay::{
     },
 };
 
+/// Capture-agnostic push-frame encoding pipeline for applications embedding `pixelflux`.
+#[cfg(target_os = "linux")]
+pub mod app_pipeline;
+#[cfg(target_os = "linux")]
+pub use app_pipeline::AppPipeline;
+/// The GPU surface an application's host frames are drawn into at the stream's size.
+#[cfg(target_os = "linux")]
+mod app_surface;
 /// Encoder backends and the codec identities, wire framing, and rate-control policy they share.
 pub mod encoders;
 /// The one error type the public API returns.
@@ -4614,7 +4622,7 @@ fn cursor_surface_hotspot(
 }
 
 /// Longest a render tick waits for the GPU to finish a frame before giving that frame up.
-const RENDER_FENCE_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const RENDER_FENCE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Render ticks in a row that draw nothing before one closes an empty frame on its target.
 /// smithay binds a dmabuf target through a texture with a framebuffer made for that bind, and
@@ -7392,7 +7400,7 @@ where
 /// The compositor and [`probe_wayland_gpu`] share this so the probe's answer is the
 /// compositor's own. Errors name the step that failed, which is all a caller can act on.
 #[cfg(target_os = "linux")]
-fn gpu_render_init(
+pub(crate) fn gpu_render_init(
     device_path: &std::path::Path,
 ) -> Result<(RawGbmDevice<File>, GlesRenderer), String> {
     let file = File::options()
@@ -7477,7 +7485,7 @@ fn gl_renderer_name(renderer: &mut GlesRenderer) -> String {
 /// and remembered: what a VA-API session, which names no device, is reported to run on.
 /// Empty where no GL context comes up on the node.
 #[cfg(target_os = "linux")]
-fn node_gpu_name(node_index: i32) -> String {
+pub(crate) fn node_gpu_name(node_index: i32) -> String {
     static NAMES: OnceLock<Mutex<std::collections::HashMap<i32, String>>> = OnceLock::new();
     let mut names = NAMES.get_or_init(Default::default).lock().unwrap();
     names

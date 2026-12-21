@@ -118,7 +118,7 @@ pub enum VddMode {
 }
 
 impl VddMode {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     fn as_str(self) -> &'static str {
         match self {
             VddMode::Manual => "manual",

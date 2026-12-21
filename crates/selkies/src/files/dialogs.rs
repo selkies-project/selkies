@@ -64,6 +64,7 @@ use selkies_draw::appearance::portal::{FileChooserHook, PATH, Portal};
 use serde_json::{Value as Json, json};
 use tokio::sync::oneshot;
 use zbus::message::Header;
+use zbus::names::{BusName, UniqueName};
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
 
@@ -278,12 +279,12 @@ async fn request(
     title: &str,
     options: &HashMap<String, OwnedVariant>,
 ) -> zbus::fdo::Result<OwnedObjectPath> {
-    let sender = header.sender().map(ToString::to_string).unwrap_or_default();
+    let sender = header.sender().map(UniqueName::to_owned);
     let token = option_str(options, "handle_token")
         .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         .map_or_else(|| format!("selkies{}", new_id()), str::to_string);
-    let path =
-        request_path(&sender, &token).map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+    let path = request_path(sender.as_deref().unwrap_or_default(), &token)
+        .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
     let asked = match mode {
         Some(mode) => ask(mode, title, options),
         None => Err(Answer::Failed),
@@ -291,7 +292,7 @@ async fn request(
     let (id, answer, runtime) = match asked {
         Ok(asked) => asked,
         Err(answer) => {
-            respond(connection, &path, answer).await;
+            respond(connection, sender.as_ref(), &path, answer).await;
             return Ok(path);
         }
     };
@@ -302,7 +303,7 @@ async fn request(
     let (connection, reply) = (connection.clone(), path.clone());
     runtime.spawn(async move {
         let answer = answer.await.unwrap_or(Answer::Cancelled);
-        respond(&connection, &reply, answer).await;
+        respond(&connection, sender.as_ref(), &reply, answer).await;
         let _ = connection
             .object_server()
             .remove::<DialogRequest, _>(&reply)
@@ -317,20 +318,30 @@ fn request_path(sender: &str, token: &str) -> zbus::Result<OwnedObjectPath> {
     OwnedObjectPath::try_from(format!("{PATH}/request/{sender}/{token}"))
 }
 
-/// Send a dialog's `Response`.
-async fn respond(connection: &Connection, path: &OwnedObjectPath, answer: Answer) {
+/// Send a dialog's `Response` to the application that asked, as the portal does: GTK listens for
+/// it with no match rule, so a broadcast never reaches it. Its `uris` are there on every outcome,
+/// empty where nothing was picked, as the portal sends them: GTK 3 reads them unchecked.
+async fn respond(
+    connection: &Connection,
+    caller: Option<&UniqueName<'_>>,
+    path: &OwnedObjectPath,
+    answer: Answer,
+) {
     let (code, paths) = match answer {
         Answer::Picked(paths) => (0u32, paths),
         Answer::Cancelled => (1, Vec::new()),
         Answer::Failed => (2, Vec::new()),
     };
-    let mut results: HashMap<&str, Variant<'_>> = HashMap::new();
-    if code == 0 {
-        let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
-        results.insert("uris", Variant::from(uris));
-    }
+    let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
+    let results = HashMap::from([("uris", Variant::from(uris))]);
     let sent = match SignalEmitter::new(connection, path.as_ref()) {
-        Ok(emitter) => DialogRequest::response(&emitter, code, results).await,
+        Ok(emitter) => {
+            let emitter = match caller {
+                Some(caller) => emitter.set_destination(BusName::from(caller.as_ref())),
+                None => emitter,
+            };
+            DialogRequest::response(&emitter, code, results).await
+        }
         Err(e) => Err(e),
     };
     if let Err(e) = sent {
@@ -1015,7 +1026,8 @@ mod tests {
         }
     }
 
-    /// An application's side: calls the portal and reads the `Response` of its request.
+    /// An application's side: calls the portal and reads the `Response` of its request as GTK
+    /// does, off its own connection with no match rule, so only a `Response` sent to it arrives.
     struct App {
         connection: Connection,
         responses: zbus::MessageStream,
@@ -1027,15 +1039,7 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-            let rule = zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface("org.freedesktop.portal.Request")
-                .member("Response")
-                .build()
-                .unwrap();
-            let responses = zbus::MessageStream::for_match_rule(rule, &connection, None)
-                .await
-                .unwrap();
+            let responses = zbus::MessageStream::from(&connection);
             App {
                 connection,
                 responses,
@@ -1072,7 +1076,7 @@ mod tests {
             path.as_str().to_string()
         }
 
-        /// The next `Response` on `path`: its code and URIs.
+        /// The next `Response` on `path`: its code and URIs, which every `Response` carries.
         async fn response(&mut self, path: &str) -> (u32, Vec<String>) {
             use futures::StreamExt;
             loop {
@@ -1081,15 +1085,16 @@ mod tests {
                     .expect("a response within 10 s")
                     .unwrap()
                     .unwrap();
-                if message.header().path().map(|p| p.as_str()) != Some(path) {
+                let header = message.header();
+                if header.path().map(|p| p.as_str()) != Some(path)
+                    || header.member().map(|m| m.as_str()) != Some("Response")
+                {
                     continue;
                 }
                 let (code, results): (u32, HashMap<String, OwnedVariant>) =
                     message.body().deserialize().unwrap();
-                let uris = results
-                    .get("uris")
-                    .map(|v| <Vec<String>>::try_from(v.try_clone().unwrap()).unwrap())
-                    .unwrap_or_default();
+                let uris = results.get("uris").expect("a response carries its URIs");
+                let uris = <Vec<String>>::try_from(uris.try_clone().unwrap()).unwrap();
                 return (code, uris);
             }
         }

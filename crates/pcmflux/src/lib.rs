@@ -51,32 +51,37 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+#[cfg(feature = "pulse")]
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "pulse")]
+use std::sync::{Condvar, OnceLock, Weak};
+#[cfg(feature = "pulse")]
 use std::thread::{JoinHandle, ThreadId};
+#[cfg(feature = "pulse")]
 use std::time::Duration;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use std::time::Instant;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use libpulse_binding as pulse;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use pulse::callbacks::ListResult;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use pulse::channelmap::Map as ChannelMap;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use pulse::context::{Context, FlagSet as CtxFlags};
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use pulse::def::BufferAttr;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use pulse::mainloop::standard::Mainloop;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use pulse::sample::{Format, Spec};
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use pulse::stream::{FlagSet as StreamFlags, PeekResult, Stream};
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 use pulse::time::MicroSeconds;
 
 /// Non-panicking `eprintln!` replacement that swallows write errors (e.g. EPIPE) instead
@@ -90,13 +95,27 @@ macro_rules! elog {
     }};
 }
 
+mod coder;
 #[cfg(unix)]
 mod ogg_sink;
+#[cfg(not(unix))]
+#[path = "ogg_sink_stub.rs"]
+mod ogg_sink;
+mod push;
 #[cfg(feature = "python")]
 mod python;
+#[cfg_attr(
+    all(not(feature = "pulse"), not(test)),
+    expect(
+        dead_code,
+        reason = "the RED parse is the microphone playback's, which comes with the sound server"
+    )
+)]
 mod red;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "pulse", target_os = "windows"))]
 mod wasapi;
+
+pub use push::PushAudioEncoder;
 
 use red::RED_MAX_DISTANCE;
 
@@ -105,8 +124,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Returns the calling thread's OS tid (`gettid` syscall) so a stop/start issued from
 /// inside the sink can detect it is on one of the run's own threads and avoid self-joining.
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 #[inline]
-#[cfg(target_os = "linux")]
 fn gettid() -> i64 {
     unsafe { libc::syscall(libc::SYS_gettid) as i64 }
 }
@@ -117,12 +136,16 @@ fn gettid() -> i64 {
 }
 
 /// `start_state`: no worker has run yet, or the last run stopped cleanly.
+#[cfg(feature = "pulse")]
 const ST_IDLE: u8 = 0;
 /// `start_state` handshake: startup in progress.
+#[cfg(feature = "pulse")]
 const ST_STARTING: u8 = 1;
 /// `start_state` handshake: the hot loop is running.
+#[cfg(feature = "pulse")]
 const ST_RUNNING: u8 = 2;
 /// `start_state`: the last run ended in error (startup or mid-run); `last_error` says why.
+#[cfg(feature = "pulse")]
 const ST_FAILED: u8 = 3;
 
 /// Opus target-bitrate bounds (bits/s); the initial `opus_bitrate` and every live update
@@ -131,14 +154,16 @@ const OPUS_BITRATE_MIN: i32 = 6000;
 const OPUS_BITRATE_MAX: i32 = 510000;
 
 /// `stop_state` sentinel: no stop pending (running).
+#[cfg(feature = "pulse")]
 const STOP_NONE: i64 = 0;
 /// `stop_state` sentinel: authoritative external stop (-1). Any positive value
 /// instead is the OS tid of a capture thread that self-stopped from its callback.
+#[cfg(feature = "pulse")]
 const STOP_EXTERNAL: i64 = -1;
 
 /// PulseAudio mainloop pump timeout (~20 ms) — upper bound on how long a pending
 /// stop can go unobserved even when the audio source delivers nothing.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 const PUMP_TIMEOUT_US: u64 = 20 * 1000;
 /// Max Opus output packet size in bytes per stream; sizes the emit buffer pool.
 const MAX_OPUS_PACKET: usize = 4000;
@@ -204,7 +229,7 @@ fn sounds(v: f32) -> bool {
 /// whose byte length overflows `RED_MAX_LEN` (10 bits) is skipped, so `n_red` counts only
 /// what fit. The second byte's top bit is not part of `n_red`: it is `WS_QUIET`, set by the
 /// emit path on the silent frame that ends a sound.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, feature = "pulse", target_os = "linux"))]
 fn build_ws_body(
     primary: &[u8],
     primary_pts: u64,
@@ -745,6 +770,7 @@ impl Drop for AudioFrame {
 /// mirror settings the worker consults each frame without re-snapshotting `Settings`, so
 /// `update_audio_bitrate` can retune the encoder mid-run without locking; the silence and
 /// header flags are published once at start and only read per frame.
+#[cfg(feature = "pulse")]
 struct Inner {
     /// Single lifecycle source of truth: `STOP_NONE` (running), `STOP_EXTERNAL`, or a
     /// positive tid meaning the run self-stopped from inside its own callback (recorded
@@ -777,6 +803,7 @@ struct Inner {
     stereo_companion: AtomicBool,
 }
 
+#[cfg(feature = "pulse")]
 impl Inner {
     fn new() -> Self {
         Inner {
@@ -901,6 +928,7 @@ impl Inner {
 
 /// Per-`AudioCapture` shared handle: the lock-free `Inner` state plus the
 /// lifecycle-locked join handle for the capture thread.
+#[cfg(feature = "pulse")]
 struct Shared {
     inner: Arc<Inner>,
     /// Lifecycle lock: serializes take/join/reassign of the capture thread's handle.
@@ -909,8 +937,10 @@ struct Shared {
 
 /// Process-wide registry of live captures, swept by `stop_all`. Holds `Weak`
 /// references so it keeps nothing alive on its own.
+#[cfg(feature = "pulse")]
 static REGISTRY: OnceLock<Mutex<Vec<Weak<Shared>>>> = OnceLock::new();
 /// Lazily initialize and return the capture registry.
+#[cfg(feature = "pulse")]
 fn registry() -> &'static Mutex<Vec<Weak<Shared>>> {
     REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -918,6 +948,7 @@ fn registry() -> &'static Mutex<Vec<Weak<Shared>>> {
 /// Join the worker `slot` holds, having set the external stop INSIDE the caller's lock
 /// immediately before `join()` — the set-before-join ordering the lost-stop invariant rests on
 /// — and clear `capture_tid` so a later start sees no stale owner. Every stop path ends here.
+#[cfg(feature = "pulse")]
 fn join_held_worker(slot: &mut Option<JoinHandle<()>>, inner: &Inner) {
     if let Some(handle) = slot.take() {
         inner.request_external_stop();
@@ -929,6 +960,7 @@ fn join_held_worker(slot: &mut Option<JoinHandle<()>>, inner: &Inner) {
 /// `join_held_worker` behind the lifecycle lock, for the stop paths that want nothing else from
 /// it. A lock poisoned by an unrelated panic is taken anyway: it must never be what leaves a
 /// worker thread running into process exit.
+#[cfg(feature = "pulse")]
 fn stop_and_join(slot: &Mutex<Option<JoinHandle<()>>>, inner: &Inner) {
     join_held_worker(&mut slot.lock().unwrap_or_else(|e| e.into_inner()), inner);
 }
@@ -950,6 +982,7 @@ fn stop_and_join(slot: &Mutex<Option<JoinHandle<()>>>, inner: &Inner) {
 ///
 /// The returned `ThreadId` is the identity a failed start later hands to
 /// `join_failed_start`, so a losing start tears down only the thread it spawned.
+#[cfg(feature = "pulse")]
 fn spawn_worker(
     slot: &Mutex<Option<JoinHandle<()>>>,
     inner: &Arc<Inner>,
@@ -1000,6 +1033,7 @@ fn spawn_worker(
 /// which must not be torn down. The guard is an identity check: `ThreadId`s are never reused
 /// within a process, so it cannot false-match. When it does own the slot, the teardown is
 /// `join_held_worker`'s, like every other stop path.
+#[cfg(feature = "pulse")]
 fn join_failed_start(slot: &Mutex<Option<JoinHandle<()>>>, inner: &Inner, spawned: ThreadId) {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().map(|h| h.thread().id()) != Some(spawned) {
@@ -1015,6 +1049,7 @@ fn join_failed_start(slot: &Mutex<Option<JoinHandle<()>>>, inner: &Inner, spawne
 /// `last_error` instead. On `FAILED`, `join_failed_start` tears down only that thread
 /// (identity-checked, sparing a concurrent winner) and the worker's recorded error is
 /// returned as `Error::Start`.
+#[cfg(feature = "pulse")]
 fn await_start(
     slot: &Mutex<Option<JoinHandle<()>>>,
     inner: &Inner,
@@ -1048,6 +1083,7 @@ fn await_start(
 /// playback thread. Overflow discards the OLDEST bytes, keeping
 /// the newest window (mic audio is drift-tolerant and stale samples are worthless); the
 /// depth that stands below the bound is cut by the playback thread (`StandingDepth`).
+#[cfg(feature = "pulse")]
 struct PlayQueue {
     buf: Mutex<VecDeque<u8>>,
     /// Bounds (re)published by `start()`; atomics so a restart can reconfigure the
@@ -1056,6 +1092,7 @@ struct PlayQueue {
     frame_bytes: AtomicUsize,
 }
 
+#[cfg(feature = "pulse")]
 impl PlayQueue {
     fn new() -> Self {
         PlayQueue {
@@ -1149,6 +1186,7 @@ impl PlayQueue {
 /// closes with at least `min_cut` of it above `keep` cuts down to `keep`, the length of
 /// the splice's crossfade; smaller excess waits, so drift is shed in a few cuts rather than
 /// a splice every window.
+#[cfg(feature = "pulse")]
 struct StandingDepth {
     window: usize,
     keep: usize,
@@ -1158,6 +1196,7 @@ struct StandingDepth {
     min_left: usize,
 }
 
+#[cfg(feature = "pulse")]
 impl StandingDepth {
     /// Size the window, the crossfade kept, and the least cut for a stream of
     /// `bytes_per_sec` in frames of `frame_bytes`: one second, 2 ms, and 10 ms.
@@ -1199,6 +1238,7 @@ impl StandingDepth {
 /// decodes one packet to interleaved S16LE PCM, reusing a scratch buffer across calls to
 /// stay off the per-decode allocation path. Lives behind a `Mutex` on `PbShared` and is
 /// driven from `write` / `write_red`.
+#[cfg(feature = "pulse")]
 struct OpusPlaybackDecoder {
     dec: OpusDec,
     channels: usize,
@@ -1213,18 +1253,22 @@ struct OpusPlaybackDecoder {
 ///
 /// The pointer is only touched from the thread holding the enclosing `Mutex`, which is what
 /// makes the `unsafe impl Send` sound; `Drop` destroys the C decoder.
+#[cfg(feature = "pulse")]
 struct OpusDec {
     st: *mut opusic_sys::OpusDecoder,
 }
 
+#[cfg(feature = "pulse")]
 unsafe impl Send for OpusDec {}
 
+#[cfg(feature = "pulse")]
 impl Drop for OpusDec {
     fn drop(&mut self) {
         unsafe { opusic_sys::opus_decoder_destroy(self.st) }
     }
 }
 
+#[cfg(feature = "pulse")]
 impl OpusPlaybackDecoder {
     /// Create a mono/stereo Opus decoder for the mic uplink; `None` if creation
     /// fails. `channels <= 1` decodes as mono, otherwise stereo.
@@ -1341,6 +1385,7 @@ impl OpusPlaybackDecoder {
 /// Reuses the capture lifecycle core on `Inner` (the `stop_state` protocol, the start
 /// handshake, and the worker-tid re-entrancy guard); the Opus/silence settings mirrors on
 /// `Inner` are unused here. Adds the bounded PCM `queue` and the always-Opus mic decoder.
+#[cfg(feature = "pulse")]
 struct PbShared {
     inner: Arc<Inner>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -1352,8 +1397,10 @@ struct PbShared {
 
 /// Process-wide registry of live playbacks, swept by `stop_all` as captures are. Holds
 /// `Weak` references so it keeps nothing alive on its own.
+#[cfg(feature = "pulse")]
 static PLAYBACK_REGISTRY: OnceLock<Mutex<Vec<Weak<PbShared>>>> = OnceLock::new();
 /// Lazily initialize and return the playback registry.
+#[cfg(feature = "pulse")]
 fn playback_registry() -> &'static Mutex<Vec<Weak<PbShared>>> {
     PLAYBACK_REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -1364,7 +1411,7 @@ fn playback_registry() -> &'static Mutex<Vec<Weak<PbShared>>> {
 /// The `timeout_us` bound is what makes a pending stop observable within ~20 ms even when
 /// the audio source delivers nothing, since every loop that calls this re-checks
 /// `stop_pending()` between pumps.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 fn pump(ml: &mut pulse::mainloop::standard::Mainloop, timeout_us: u64) -> bool {
     if ml.prepare(Some(MicroSeconds(timeout_us))).is_err() {
         return false;
@@ -1399,7 +1446,7 @@ fn multiopus_layout(channels: i32) -> Option<(i32, i32, &'static [u8])> {
 /// AIFF default, which at six channels names front-left-of-center, front-right-of-center, and
 /// rear-center instead of the surround pair and LFE, and at eight has no map at all, so the
 /// stream cannot even be created. `None` for mono and stereo, whose defaults are right.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 fn surround_channel_map(channels: i32) -> Option<&'static str> {
     match channels {
         6 => Some("front-left,front-right,front-center,lfe,rear-left,rear-right"),
@@ -1670,6 +1717,7 @@ impl PcmEncoder {
 
 /// Backing store for the delivery ring: `Some(queue)` while open, `None` once closed
 /// so `pop` wakes and returns `None` for a clean shutdown.
+#[cfg(feature = "pulse")]
 type FrameQueue = Option<VecDeque<(Vec<u8>, u64, u8)>>;
 
 /// Bounded, drop-oldest hand-off from the capture thread to the delivery thread that runs
@@ -1679,6 +1727,7 @@ type FrameQueue = Option<VecDeque<(Vec<u8>, u64, u8)>>;
 /// `pop`. Stale audio is worthless, so overflow past `capacity` (a few frames of slack)
 /// discards the OLDEST frame and bumps `dropped`. `close` empties the queue to `None` and
 /// wakes the consumer so it exits.
+#[cfg(feature = "pulse")]
 struct DeliveryRing {
     q: Mutex<FrameQueue>,
     cv: Condvar,
@@ -1686,6 +1735,7 @@ struct DeliveryRing {
     capacity: usize,
 }
 
+#[cfg(feature = "pulse")]
 impl DeliveryRing {
     /// Create an open ring pre-sized to `capacity` frames.
     fn new(capacity: usize) -> Self {
@@ -1744,12 +1794,14 @@ impl DeliveryRing {
 /// in `pop()` forever, pinning the sink and leaving `deliver_tid` set to a tid the OS may
 /// hand to an unrelated thread (whose `stop` would then be mistaken for a re-entrant
 /// self-stop and silently do nothing).
+#[cfg(feature = "pulse")]
 struct DeliveryThread<'a> {
     ring: Arc<DeliveryRing>,
     inner: &'a Inner,
     join: Option<JoinHandle<()>>,
 }
 
+#[cfg(feature = "pulse")]
 impl Drop for DeliveryThread<'_> {
     fn drop(&mut self) {
         self.ring.close();
@@ -1788,7 +1840,7 @@ impl BufferPool {
     /// Take a fully initialized buffer of exactly `buf_size` length, recycling a
     /// pooled one when available. The runtime path takes through `PoolTaker`; this direct,
     /// locking form serves the unit tests.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, feature = "pulse", target_os = "linux"))]
     fn take(&self) -> Vec<u8> {
         let recycled = self.bufs.lock().unwrap_or_else(|e| e.into_inner()).pop();
         match recycled {
@@ -1867,51 +1919,16 @@ impl PoolTaker {
     }
 }
 
-/// Per-run encode/deliver state, living on the capture thread's stack for the
-/// lifetime of one capture. Holds the encoder, the frame-reassembly buffers, the outgoing
-/// buffer recycler, the RED redundancy history, and the running debug-log counters.
+/// Per-run deliver state, living on the capture thread's stack for the lifetime of one
+/// capture: the stream's [`coder::FrameCoder`], how far the PulseAudio fragments have filled its
+/// frame, and the running debug-log counters.
+#[cfg(feature = "pulse")]
 struct RunState<'a> {
     inner: &'a Inner,
     ring: &'a DeliveryRing,
-    encoder: PcmEncoder,
-    frame_size_per_channel: usize,
-    channels: usize,
-    /// Reassembly buffer for exactly one Opus frame (`f32` samples, filled byte-wise from
-    /// the incoming PulseAudio fragments).
-    accum: Vec<f32>,
+    coder: coder::FrameCoder,
+    /// Bytes of the coder's frame filled from the incoming PulseAudio fragments.
     pcm_fill_bytes: usize,
-    /// Outgoing-buffer recycler, shared with delivered `AudioFrame`s whose drop refills it.
-    pool: PoolTaker,
-    /// RFC 2198 redundancy history: the last `red_distance` emitted `(opus, pts)` frames,
-    /// oldest-first. Per-run — reset on start, and the frame size is fixed for a run.
-    red_history: VecDeque<(Vec<u8>, u64)>,
-    /// Retired `red_history` buffers, reused for the next entry so the steady state (a
-    /// silence gap included) allocates nothing. Bounded by `red_distance`: every buffer
-    /// is either in the history or here.
-    red_spare: Vec<Vec<u8>>,
-    red_distance: usize,
-    /// Whether the last frame was emitted as sound, so the gate lets the silent frame after it
-    /// through when that frame carries the end of the sound (always on a header capture, behind
-    /// the bare `WS_QUIET` mark and marked itself; on a raw capture when `tail_sounding`), and a
-    /// session that drops after it sends the bare mark once.
-    sounding: bool,
-    /// Whether that frame of sound held sound in its last `lookahead` samples, the part the
-    /// encoder holds back until the next frame.
-    tail_sounding: bool,
-    /// The encoder's lookahead in samples per channel (`PcmEncoder::lookahead`).
-    lookahead: usize,
-    /// A surround capture's stereo encoder and its downmix scratch, for
-    /// `Inner::stereo_companion`; `None` for mono and stereo captures.
-    companion: Option<(PcmEncoder, Vec<f32>)>,
-    /// The bitrate the companion encoder was last given; follows the capture's.
-    companion_bitrate: i32,
-    total_samples_processed: u64,
-    /// The Ogg Opus stream on the output socket, and the 48 kHz samples one input
-    /// sample is worth for its granule positions.
-    #[cfg(unix)]
-    ogg: Option<ogg_sink::OggSink>,
-    #[cfg(unix)]
-    ogg_scale: u64,
     first_sound_detected: bool,
     current_applied_bitrate: i32,
     chunks_read: u64,
@@ -1920,21 +1937,23 @@ struct RunState<'a> {
     bytes_encoded: u64,
 }
 
+#[cfg(feature = "pulse")]
 impl<'a> RunState<'a> {
-    /// Feed one PulseAudio PCM fragment into the reassembly buffer, emitting a frame
-    /// each time `accum` fills to exactly one Opus frame.
+    /// Feed one PulseAudio PCM fragment into the coder's frame, emitting a frame each time it
+    /// fills to exactly one Opus frame.
     ///
-    /// Fragments arrive at arbitrary byte boundaries, so this copies from `src` into `accum`
-    /// at `pcm_fill_bytes`, calling `emit_frame` (and resetting the fill cursor) whenever a
-    /// full frame of `f32` samples accumulates, and loops until `src` is drained. Any partial
+    /// Fragments arrive at arbitrary byte boundaries, so this copies from `src` into the frame
+    /// at `pcm_fill_bytes`, calling `emit_frame` (and resetting the fill cursor) whenever a full
+    /// frame of `f32` samples accumulates, and loops until `src` is drained. Any partial
     /// remainder is carried into the next fragment.
     fn feed(&mut self, mut src: &[u8]) {
-        let chunk_bytes = self.frame_size_per_channel * self.channels * size_of::<f32>();
+        let chunk_bytes =
+            self.coder.frame_size_per_channel * self.coder.channels * size_of::<f32>();
         while !src.is_empty() {
             let want = chunk_bytes - self.pcm_fill_bytes;
             let take = want.min(src.len());
             {
-                let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut self.accum);
+                let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut self.coder.accum);
                 dst[self.pcm_fill_bytes..self.pcm_fill_bytes + take].copy_from_slice(&src[..take]);
             }
             self.pcm_fill_bytes += take;
@@ -1946,40 +1965,18 @@ impl<'a> RunState<'a> {
         }
     }
 
-    /// Encode one reassembled frame and hand it to the delivery thread. The heart of
-    /// the capture encode path.
+    /// Code one reassembled frame ([`coder::FrameCoder::emit`]) and hand what it makes to the
+    /// delivery thread; the capture thread itself never calls the sink.
     ///
-    /// 1. **Dynamic bitrate**: re-reads the `opus_bitrate` mirror and reconfigures the encoder
-    ///    only when it changed, so a live bitrate update costs nothing on unchanged frames.
-    /// 2. **Timestamp**: `pts` is the running 48 kHz-domain sample count
-    ///    (`total_samples_processed`) *before* this frame, then advanced by
-    ///    `frame_size_per_channel` — a monotonic per-frame timestamp used for RED offsets and
-    ///    client-side ordering.
-    /// 3. **Silence gate**: when enabled, a frame with no sample at or above `SILENCE_FLOOR`
-    ///    is counted and dropped (no Opus is sent), so pure silence costs no bandwidth. The first one after
-    ///    sound can carry the end of that sound, the part the encoder held back (its
-    ///    lookahead). A header capture always sends it: the bare `WS_QUIET` mark goes first,
-    ///    then that frame with `WS_QUIET` set. A raw Opus capture sends it only when the sound
-    ///    reached into that lookahead (`tail_sounding`): a WebRTC receiver's jitter buffer
-    ///    fades the sound after a pause in from what it concealed, and concealing from a frame
-    ///    of silence faded more short sounds than concealing from the sound itself, while a
-    ///    frame that ends a sound loses nothing of it. The first non-silent frame logs once.
-    /// 4. **Encode in place**: `write_ws_prefix_into` writes the RFC 2198 RED framing prefix
-    ///    (which depends only on `pts` + history) into a pooled buffer, and the Opus packet is
-    ///    encoded DIRECTLY after it — no assembly copy, and the buffer recycles through the
-    ///    pool, so the steady state allocates nothing. An encode error or a zero-length packet
-    ///    returns the buffer to the pool and drops the frame.
-    /// 5. **Retain redundancy**: with `red_distance > 0`, the just-encoded primary is copied
-    ///    onto `red_history` (bounded, oldest-first) to serve as a future redundant copy,
-    ///    into the buffer the retiring entry hands back.
-    /// 6. **Hand off**: the truncated buffer is pushed to the `DeliveryRing`; the capture
-    ///    thread itself never calls the sink.
+    /// The `opus_bitrate` mirror is read first and the encoder reconfigured only when it
+    /// changed, so a live bitrate update costs nothing on unchanged frames. The first frame
+    /// that is not gated logs once.
     fn emit_frame(&mut self) {
         self.chunks_read += 1;
 
         let requested = self.inner.opus_bitrate.load(Ordering::Relaxed);
         if requested != self.current_applied_bitrate {
-            match self.encoder.set_bitrate(requested) {
+            match self.coder.encoder.set_bitrate(requested) {
                 Ok(()) => {
                     elog!(
                         "[pcmflux] Dynamic Bitrate Update: {} -> {} kbps",
@@ -1989,159 +1986,42 @@ impl<'a> RunState<'a> {
                     self.current_applied_bitrate = requested;
                 }
                 Err(e) => {
-                    // current_applied_bitrate stays put, so the next frame retries the
-                    // rejected value instead of latching it as if it had been applied.
                     elog!("[pcmflux] Failed to update bitrate ({requested}): {e:?}");
                 }
             }
         }
 
-        let pts = self.total_samples_processed;
-        self.total_samples_processed += self.frame_size_per_channel as u64;
-
-        let emit_header = self.inner.emit_audio_header.load(Ordering::Relaxed);
-        let silent = self.inner.use_silence_gate.load(Ordering::Relaxed)
-            && !self.accum.iter().copied().any(sounds);
-        if silent && !(self.sounding && (emit_header || self.tail_sounding)) {
-            self.sounding = false;
-            self.chunks_silent += 1;
-            // Flush the RED backlog: if these pre-silence frames were kept, the first
-            // packet after a long quiet stretch would ship minutes-old audio as
-            // "redundant" data, and a receiver could reconstruct it into the gap. The
-            // emptied buffers are kept for reuse, so a silence gap costs no allocations.
-            self.red_spare
-                .extend(self.red_history.drain(..).map(|(v, _)| v));
-            return;
-        }
-        if !self.first_sound_detected {
-            elog!("[pcmflux] First non-silent audio chunk detected! Encoding...");
-            self.first_sound_detected = true;
-        }
-
-        let n = self.frame_size_per_channel * self.channels;
-        let mut data = self.pool.take();
-        let prefix = write_ws_prefix_into(
-            &mut data,
-            pts,
-            &self.red_history,
-            self.red_distance,
-            emit_header,
-        );
-        let encoded = match self.encoder.encode(
-            &self.accum[..n],
-            self.frame_size_per_channel,
-            &mut data[prefix..],
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                elog!("[pcmflux] ERROR: {e}");
-                self.pool.put(data);
-                return;
+        let header = self.inner.emit_audio_header.load(Ordering::Relaxed);
+        let gate = self.inner.use_silence_gate.load(Ordering::Relaxed);
+        let companion = self
+            .inner
+            .stereo_companion
+            .load(Ordering::Relaxed)
+            .then_some(self.current_applied_bitrate);
+        let ring = self.ring;
+        let mut sink = |data: Vec<u8>, pts: u64, channels: u8| ring.push(data, pts, channels);
+        match self.coder.emit(gate, header, companion, &mut sink) {
+            coder::Coded::Gated => self.chunks_silent += 1,
+            coder::Coded::Sent(bytes) => {
+                if !self.first_sound_detected {
+                    elog!("[pcmflux] First non-silent audio chunk detected! Encoding...");
+                    self.first_sound_detected = true;
+                }
+                self.chunks_encoded += 1;
+                self.bytes_encoded += bytes as u64;
             }
-        };
-        if encoded == 0 {
-            self.pool.put(data);
-            return;
-        }
-        self.sounding = !silent;
-        let held = self.lookahead.min(self.frame_size_per_channel) * self.channels;
-        self.tail_sounding = !silent && self.accum[n - held..n].iter().copied().any(sounds);
-        self.chunks_encoded += 1;
-        self.bytes_encoded += encoded as u64;
-        #[cfg(unix)]
-        if let Some(sink) = self.ogg.as_mut() {
-            sink.write_packet(
-                &data[prefix..prefix + encoded],
-                self.total_samples_processed * self.ogg_scale,
-            );
-        }
-        if self.red_distance > 0 {
-            let mut slot = if self.red_history.len() >= self.red_distance {
-                self.red_history
-                    .pop_front()
-                    .map(|(v, _)| v)
-                    .unwrap_or_default()
-            } else {
-                self.red_spare.pop().unwrap_or_default()
-            };
-            slot.clear();
-            slot.extend_from_slice(&data[prefix..prefix + encoded]);
-            self.red_history.push_back((slot, pts));
-        }
-        data.truncate(prefix + encoded);
-        if silent && emit_header {
-            self.push_mark(pts);
-            data[1] |= WS_QUIET;
-        }
-
-        if let Some(data) = self.ring.push(data, pts, self.channels as u8) {
-            self.pool.put(data);
-        }
-        if self.inner.stereo_companion.load(Ordering::Relaxed) {
-            self.emit_companion(pts, emit_header, silent && emit_header);
+            coder::Coded::Dropped => {}
         }
     }
 
-    /// Tell the delivery thread the stream pauses when the session drops after a frame of
-    /// sound: a header capture pushes the bare `[0x01, WS_QUIET]` (stamped with the `pts` the
-    /// pause starts at), since no frame is left to carry the mark, so a player plays out what
-    /// it holds rather than waiting for more. A raw Opus capture has nothing to frame it with,
-    /// and its RTP timestamps carry the pause already.
-    #[cfg(target_os = "linux")]
+    /// Tell the delivery thread the stream pauses at `pts` when the session drops after a frame
+    /// of sound ([`coder::FrameCoder::quiet`]).
+    #[cfg(all(feature = "pulse", target_os = "linux"))]
     fn emit_quiet(&mut self, pts: u64) {
-        if std::mem::take(&mut self.sounding)
-            && self.inner.emit_audio_header.load(Ordering::Relaxed)
-        {
-            self.push_mark(pts);
-        }
-    }
-
-    /// Push the bare `[0x01, WS_QUIET]` stamped `pts`.
-    fn push_mark(&mut self, pts: u64) {
-        let mut data = self.pool.take();
-        data[0] = 0x01;
-        data[1] = WS_QUIET;
-        data.truncate(2);
-        if let Some(data) = self.ring.push(data, pts, self.channels as u8) {
-            self.pool.put(data);
-        }
-    }
-
-    /// Emit the stereo companion of the frame just emitted: the frame downmixed
-    /// (`downmix_stereo`), encoded with the companion's own stereo encoder at the capture's
-    /// bitrate, and handed to the delivery thread right after it with the same `pts` and
-    /// `channels == 2`. On the wire it carries the plain two-byte header, never RED, which
-    /// the surround stream's history serves, with `WS_QUIET` set when `ending` (the companion
-    /// of the silent frame that ends a sound).
-    fn emit_companion(&mut self, pts: u64, emit_header: bool, ending: bool) {
-        let fpc = self.frame_size_per_channel;
-        let channels = self.channels;
-        let bitrate = self.current_applied_bitrate;
-        let Some((encoder, pcm)) = self.companion.as_mut() else {
-            return;
-        };
-        if self.companion_bitrate != bitrate && encoder.set_bitrate(bitrate).is_ok() {
-            self.companion_bitrate = bitrate;
-        }
-        downmix_stereo(&self.accum[..fpc * channels], channels, pcm);
-        let mut data = self.pool.take();
-        let prefix = write_ws_prefix_into(&mut data, pts, &VecDeque::new(), 0, emit_header);
-        match encoder.encode(pcm, fpc, &mut data[prefix..]) {
-            Ok(n) if n > 0 => {
-                data.truncate(prefix + n);
-                if ending {
-                    data[1] |= WS_QUIET;
-                }
-                if let Some(data) = self.ring.push(data, pts, 2) {
-                    self.pool.put(data);
-                }
-            }
-            Ok(_) => self.pool.put(data),
-            Err(e) => {
-                elog!("[pcmflux] ERROR: stereo companion: {e}");
-                self.pool.put(data);
-            }
-        }
+        let header = self.inner.emit_audio_header.load(Ordering::Relaxed);
+        let ring = self.ring;
+        let mut sink = |data: Vec<u8>, pts: u64, channels: u8| ring.push(data, pts, channels);
+        self.coder.quiet(pts, header, &mut sink);
     }
 }
 
@@ -2184,7 +2064,7 @@ impl<'a> RunState<'a> {
 /// Drop order matters (declaration order): the stream must die first, then its
 /// owning context, then the mainloop both pulse threads pump — the reverse of
 /// the build. A wrong order is a use-after-free on the libpulse side.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 struct PaCaptureSession {
     stream: Stream,
     /// Must outlive the stream (the connection owns it); never read after open.
@@ -2194,7 +2074,7 @@ struct PaCaptureSession {
 }
 
 /// Why a session failed to open: drives the retry policy of the caller.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 enum SessionOpenError {
     /// The named source is absent at startup (misconfiguration-ish); the caller gives it
     /// only its short bring-up window rather than the full startup retry budget.
@@ -2214,7 +2094,7 @@ enum SessionOpenError {
 /// it is reported as `DeviceNotFound` and the caller spends only a short window on it;
 /// the same device vanishing mid-run (PulseAudio/PipeWire restart kills every source) is
 /// transient and must be retried or audio never comes back.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 fn pa_capture_session_open(
     inner: &Inner,
     spec: &Spec,
@@ -2334,7 +2214,7 @@ fn pa_capture_session_open(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 fn capture_run(
     inner: &Arc<Inner>,
     settings: &AudioCaptureSettings,
@@ -2472,39 +2352,41 @@ fn capture_run(
     let mut run = RunState {
         inner,
         ring: &ring,
-        encoder,
-        frame_size_per_channel,
-        channels,
-        accum: vec![0.0; frame_size_per_channel * channels],
-        pcm_fill_bytes: 0,
-        pool: PoolTaker::new(Arc::clone(&pool)),
-        red_history: VecDeque::new(),
-        red_spare: Vec::new(),
-        red_distance: settings.red_distance.max(0) as usize,
-        sounding: false,
-        tail_sounding: false,
-        lookahead,
-        companion: if channels > 2 {
-            match PcmEncoder::new(
-                settings.sample_rate,
-                2,
-                settings.use_vbr,
-                settings.opus_bitrate,
-                settings.opus_complexity,
-            ) {
-                Ok(e) => Some((e, vec![0.0; frame_size_per_channel * 2])),
-                Err(e) => {
-                    elog!("[pcmflux] stereo companion unavailable: {e}");
-                    None
+        coder: coder::FrameCoder {
+            encoder,
+            frame_size_per_channel,
+            channels,
+            accum: vec![0.0; frame_size_per_channel * channels],
+            pool: PoolTaker::new(Arc::clone(&pool)),
+            red_history: VecDeque::new(),
+            red_spare: Vec::new(),
+            red_distance: settings.red_distance.max(0) as usize,
+            sounding: false,
+            tail_sounding: false,
+            lookahead,
+            companion: if channels > 2 {
+                match PcmEncoder::new(
+                    settings.sample_rate,
+                    2,
+                    settings.use_vbr,
+                    settings.opus_bitrate,
+                    settings.opus_complexity,
+                ) {
+                    Ok(e) => Some((e, vec![0.0; frame_size_per_channel * 2])),
+                    Err(e) => {
+                        elog!("[pcmflux] stereo companion unavailable: {e}");
+                        None
+                    }
                 }
-            }
-        } else {
-            None
+            } else {
+                None
+            },
+            companion_bitrate: settings.opus_bitrate,
+            total_samples_processed: 0,
+            ogg,
+            ogg_scale,
         },
-        companion_bitrate: settings.opus_bitrate,
-        total_samples_processed: 0,
-        ogg,
-        ogg_scale,
+        pcm_fill_bytes: 0,
         first_sound_detected: false,
         current_applied_bitrate: settings.opus_bitrate,
         chunks_read: 0,
@@ -2608,7 +2490,7 @@ fn capture_run(
             // the outage, and stitching them onto pre-outage PCM would emit one frame
             // with a discontinuity in the middle, charged to the wrong pts.
             run.pcm_fill_bytes = 0;
-            let at = run.total_samples_processed;
+            let at = run.coder.total_samples_processed;
             run.emit_quiet(at);
             continue;
         }
@@ -2617,7 +2499,7 @@ fn capture_run(
             elog!("[pcmflux] record stream lost; reopening the session.");
             session = None;
             run.pcm_fill_bytes = 0;
-            let at = run.total_samples_processed;
+            let at = run.coder.total_samples_processed;
             run.emit_quiet(at);
             continue;
         }
@@ -2704,7 +2586,7 @@ fn capture_run(
 /// One PulseAudio session for playback: mainloop, context, and the playback stream, all
 /// recreated together on reconnect — the mirror of `PaCaptureSession`, with the same
 /// drop-order requirement (stream first, then its context, then the mainloop).
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 struct PaPlaybackSession {
     stream: Stream,
     /// Must outlive the stream (the connection owns it); never read after open.
@@ -2720,7 +2602,7 @@ struct PaPlaybackSession {
 /// Every failure is `Transient`: `connect_playback` resolves a sink name asynchronously,
 /// so a wrong device name and a server that is still coming up are the same failed stream
 /// state here, and the caller's retry budget is what bounds either one.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 fn pa_playback_session_open(
     inner: &Inner,
     spec: &Spec,
@@ -2826,7 +2708,7 @@ fn pa_playback_session_open(
 /// Each drain feeds `StandingDepth`, and depth that stood through a whole window is
 /// spliced out of the queue's head, so the uplink's delay returns to the sink's own
 /// buffer after a burst and does not grow with a client clock running fast.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "pulse", target_os = "linux"))]
 fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQueue) {
     inner
         .debug_logging
@@ -2993,16 +2875,19 @@ fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queue: &PlayQue
 /// `AudioSink`. Owns the `Shared` lifecycle state; `start` / `stop` /
 /// `update_audio_bitrate` / `set_stereo_companion` drive it, and `is_capturing` / `state` /
 /// `last_error` report it. Dropping the handle stops the capture.
+#[cfg(feature = "pulse")]
 pub struct AudioCapture {
     shared: Arc<Shared>,
 }
 
+#[cfg(feature = "pulse")]
 impl Default for AudioCapture {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "pulse")]
 impl AudioCapture {
     /// An idle capture; nothing runs until `start`.
     pub fn new() -> Self {
@@ -3132,6 +3017,7 @@ impl AudioCapture {
     }
 }
 
+#[cfg(feature = "pulse")]
 impl Drop for AudioCapture {
     /// Best-effort stop: the re-entrant case (running on the run's own delivery or
     /// capture thread) records a self-stop only (never clobbering a pending external
@@ -3146,16 +3032,19 @@ impl Drop for AudioCapture {
 /// fed by `write` / `write_red` instead of a sink. The caller never holds the stream —
 /// only the playback thread touches it — so a close-versus-inflight-write use-after-free
 /// is structurally impossible here. Dropping the handle stops the playback.
+#[cfg(feature = "pulse")]
 pub struct AudioPlayback {
     shared: Arc<PbShared>,
 }
 
+#[cfg(feature = "pulse")]
 impl Default for AudioPlayback {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "pulse")]
 impl AudioPlayback {
     /// An idle playback; nothing runs until `start`.
     pub fn new() -> Self {
@@ -3316,6 +3205,7 @@ impl AudioPlayback {
     }
 }
 
+#[cfg(feature = "pulse")]
 impl Drop for AudioPlayback {
     /// Best-effort stop; symmetric to `AudioCapture::drop`.
     fn drop(&mut self) {
@@ -3327,6 +3217,7 @@ impl Drop for AudioPlayback {
 /// program's teardown: snapshots the two `Weak` registries into strong references
 /// (skipping any already dropped), then hands each to `stop_and_join`. The Python bridge
 /// registers it on `atexit`.
+#[cfg(feature = "pulse")]
 pub fn stop_all() {
     let snapshot: Vec<Arc<Shared>> = match registry().lock() {
         Ok(reg) => reg.iter().filter_map(|w| w.upgrade()).collect(),
@@ -3344,7 +3235,7 @@ pub fn stop_all() {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, feature = "pulse", target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -3723,26 +3614,28 @@ mod tests {
         let mut run = RunState {
             inner: &inner,
             ring: &ring,
-            encoder: PcmEncoder::new(48000, 6, true, 256000, None).expect("encoder"),
-            frame_size_per_channel: frame,
-            channels: 6,
-            accum: vec![0.0; frame * 6],
+            coder: coder::FrameCoder {
+                encoder: PcmEncoder::new(48000, 6, true, 256000, None).expect("encoder"),
+                frame_size_per_channel: frame,
+                channels: 6,
+                accum: vec![0.0; frame * 6],
+                pool: PoolTaker::new(Arc::clone(&pool)),
+                red_history: VecDeque::new(),
+                red_spare: Vec::new(),
+                red_distance: 0,
+                sounding: false,
+                tail_sounding: false,
+                lookahead: 120,
+                companion: Some((
+                    PcmEncoder::new(48000, 2, true, 256000, None).expect("stereo"),
+                    vec![0.0; frame * 2],
+                )),
+                companion_bitrate: 256000,
+                total_samples_processed: 0,
+                ogg: None,
+                ogg_scale: 1,
+            },
             pcm_fill_bytes: 0,
-            pool: PoolTaker::new(Arc::clone(&pool)),
-            red_history: VecDeque::new(),
-            red_spare: Vec::new(),
-            red_distance: 0,
-            sounding: false,
-            tail_sounding: false,
-            lookahead: 120,
-            companion: Some((
-                PcmEncoder::new(48000, 2, true, 256000, None).expect("stereo"),
-                vec![0.0; frame * 2],
-            )),
-            companion_bitrate: 256000,
-            total_samples_processed: 0,
-            ogg: None,
-            ogg_scale: 1,
             first_sound_detected: true,
             current_applied_bitrate: 256000,
             chunks_read: 0,
@@ -4095,23 +3988,25 @@ mod tests {
             let mut run = RunState {
                 inner: &inner,
                 ring: &ring,
-                encoder: PcmEncoder::new(48000, 2, true, 64000, None).expect("encoder"),
-                frame_size_per_channel: frame,
-                channels: 2,
-                accum: vec![0.0; frame * 2],
+                coder: coder::FrameCoder {
+                    encoder: PcmEncoder::new(48000, 2, true, 64000, None).expect("encoder"),
+                    frame_size_per_channel: frame,
+                    channels: 2,
+                    accum: vec![0.0; frame * 2],
+                    pool: PoolTaker::new(Arc::clone(&pool)),
+                    red_history: VecDeque::new(),
+                    red_spare: Vec::new(),
+                    red_distance: red,
+                    sounding: false,
+                    tail_sounding: false,
+                    lookahead: 120,
+                    companion: None,
+                    companion_bitrate: 64000,
+                    total_samples_processed: 0,
+                    ogg: None,
+                    ogg_scale: 1,
+                },
                 pcm_fill_bytes: 0,
-                pool: PoolTaker::new(Arc::clone(&pool)),
-                red_history: VecDeque::new(),
-                red_spare: Vec::new(),
-                red_distance: red,
-                sounding: false,
-                tail_sounding: false,
-                lookahead: 120,
-                companion: None,
-                companion_bitrate: 64000,
-                total_samples_processed: 0,
-                ogg: None,
-                ogg_scale: 1,
                 first_sound_detected: true,
                 current_applied_bitrate: 64000,
                 chunks_read: 0,
@@ -4173,23 +4068,25 @@ mod tests {
         let mut run = RunState {
             inner: &inner,
             ring: &ring,
-            encoder: PcmEncoder::new(48000, 2, true, 128000, None).expect("encoder"),
-            frame_size_per_channel: frame,
-            channels: 2,
-            accum: vec![0.0; frame * 2],
+            coder: coder::FrameCoder {
+                encoder: PcmEncoder::new(48000, 2, true, 128000, None).expect("encoder"),
+                frame_size_per_channel: frame,
+                channels: 2,
+                accum: vec![0.0; frame * 2],
+                pool: PoolTaker::new(Arc::clone(&pool)),
+                red_history: VecDeque::new(),
+                red_spare: Vec::new(),
+                red_distance: 0,
+                sounding: false,
+                tail_sounding: false,
+                lookahead: 120,
+                companion: None,
+                companion_bitrate: 128000,
+                total_samples_processed: 0,
+                ogg: None,
+                ogg_scale: 1,
+            },
             pcm_fill_bytes: 0,
-            pool: PoolTaker::new(Arc::clone(&pool)),
-            red_history: VecDeque::new(),
-            red_spare: Vec::new(),
-            red_distance: 0,
-            sounding: false,
-            tail_sounding: false,
-            lookahead: 120,
-            companion: None,
-            companion_bitrate: 128000,
-            total_samples_processed: 0,
-            ogg: None,
-            ogg_scale: 1,
             first_sound_detected: true,
             current_applied_bitrate: 128000,
             chunks_read: 0,
@@ -4248,23 +4145,25 @@ mod tests {
             let mut run = RunState {
                 inner: &inner,
                 ring: &ring,
-                encoder: PcmEncoder::new(48000, 2, true, 128000, None).expect("encoder"),
-                frame_size_per_channel: frame,
-                channels: 2,
-                accum: vec![0.0; frame * 2],
+                coder: coder::FrameCoder {
+                    encoder: PcmEncoder::new(48000, 2, true, 128000, None).expect("encoder"),
+                    frame_size_per_channel: frame,
+                    channels: 2,
+                    accum: vec![0.0; frame * 2],
+                    pool: PoolTaker::new(Arc::clone(&pool)),
+                    red_history: VecDeque::new(),
+                    red_spare: Vec::new(),
+                    red_distance: 0,
+                    sounding: false,
+                    tail_sounding: false,
+                    lookahead: 120,
+                    companion: None,
+                    companion_bitrate: 128000,
+                    total_samples_processed: 0,
+                    ogg: None,
+                    ogg_scale: 1,
+                },
                 pcm_fill_bytes: 0,
-                pool: PoolTaker::new(Arc::clone(&pool)),
-                red_history: VecDeque::new(),
-                red_spare: Vec::new(),
-                red_distance: 0,
-                sounding: false,
-                tail_sounding: false,
-                lookahead: 120,
-                companion: None,
-                companion_bitrate: 128000,
-                total_samples_processed: 0,
-                ogg: None,
-                ogg_scale: 1,
                 first_sound_detected: true,
                 current_applied_bitrate: 128000,
                 chunks_read: 0,
@@ -4324,23 +4223,25 @@ mod tests {
             let mut run = RunState {
                 inner: &inner,
                 ring: &ring,
-                encoder: PcmEncoder::new(48000, 2, true, 64000, None).expect("encoder"),
-                frame_size_per_channel: frame,
-                channels: 2,
-                accum: vec![0.0; frame * 2],
+                coder: coder::FrameCoder {
+                    encoder: PcmEncoder::new(48000, 2, true, 64000, None).expect("encoder"),
+                    frame_size_per_channel: frame,
+                    channels: 2,
+                    accum: vec![0.0; frame * 2],
+                    pool: PoolTaker::new(Arc::clone(&pool)),
+                    red_history: VecDeque::new(),
+                    red_spare: Vec::new(),
+                    red_distance: 0,
+                    sounding: false,
+                    tail_sounding: false,
+                    lookahead: 120,
+                    companion: None,
+                    companion_bitrate: 64000,
+                    total_samples_processed: 0,
+                    ogg: None,
+                    ogg_scale: 1,
+                },
                 pcm_fill_bytes: 0,
-                pool: PoolTaker::new(Arc::clone(&pool)),
-                red_history: VecDeque::new(),
-                red_spare: Vec::new(),
-                red_distance: 0,
-                sounding: false,
-                tail_sounding: false,
-                lookahead: 120,
-                companion: None,
-                companion_bitrate: 64000,
-                total_samples_processed: 0,
-                ogg: None,
-                ogg_scale: 1,
                 first_sound_detected: true,
                 current_applied_bitrate: 64000,
                 chunks_read: 0,

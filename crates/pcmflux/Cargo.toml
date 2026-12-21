@@ -25,11 +25,16 @@ name = "pcmflux"
 crate-type = ["rlib", "cdylib"]
 
 [features]
+default = ["pulse"]
+# PulseAudio/PipeWire live capture (`AudioCapture`) and mic playback (`AudioPlayback`).
+# Leave off (`default-features = false`) for applications feeding PCM directly into
+# `PushAudioEncoder` with no sound server dependency.
+pulse = ["dep:libpulse-binding", "dep:bytemuck"]
 # `python` builds the Python bridge (src/python.rs) over the Rust API; without it the
 # crate links no interpreter. The Python build (setup.py) also asks for the extension
 # module; left off, the crate links the interpreter, which is what `cargo test
 # --features python` needs.
-python = ["dep:pyo3"]
+python = ["pulse", "dep:pyo3"]
 extension-module = ["python", "pyo3/extension-module"]
 # Only release wheels opt into the limited API; ordinary builds retain the full API.
 abi3-extension-module = ["extension-module", "pyo3/abi3-py311"]
@@ -37,13 +42,13 @@ abi3-extension-module = ["extension-module", "pyo3/abi3-py311"]
 [dependencies]
 pyo3 = { version = "0.30.1", optional = true }
 opusic-sys = "0.7"
-bytemuck = "1"
+bytemuck = { version = "1", optional = true }
 libc = "0.2"
 
-# The PulseAudio sound server and the Unix socket the Ogg fan-out listens on are Linux alone;
-# the Windows backend uses WASAPI (src/wasapi.rs) and the same codec and framing code.
+# The PulseAudio sound server is Linux alone; the Windows backend uses WASAPI
+# (src/wasapi.rs) and the same codec and framing code.
 [target.'cfg(target_os = "linux")'.dependencies]
-libpulse-binding = "2.30"
+libpulse-binding = { version = "2.30", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

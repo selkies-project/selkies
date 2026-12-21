@@ -653,11 +653,11 @@ impl V4l2M2mEncoder {
             unsafe { libc::munmap(self.output_map, self.output_size) };
             self.output_map = libc::MAP_FAILED;
         }
-        for slot in 0..CAPTURE_BUFFERS {
-            let (map, length) = self.capture[slot];
+        for slot in &mut self.capture {
+            let (map, length) = *slot;
             if map != libc::MAP_FAILED {
                 unsafe { libc::munmap(map, length) };
-                self.capture[slot] = (libc::MAP_FAILED, 0);
+                *slot = (libc::MAP_FAILED, 0);
             }
         }
         if self.fd >= 0 {

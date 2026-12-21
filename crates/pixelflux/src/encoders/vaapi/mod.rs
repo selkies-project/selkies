@@ -54,7 +54,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use smithay::backend::allocator::{Buffer, dmabuf::Dmabuf};
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use va_sys::*;
 
 use super::codec::{
@@ -2382,7 +2382,8 @@ impl VaapiEncoder {
             }
         }
         let surface = host.surface;
-        self.encode_surface(surface, frame_number, crf, force_idr)
+        let size = (self.negotiated.width, self.negotiated.height);
+        self.encode_surface(surface, size, frame_number, crf, force_idr)
     }
 
     /// Encode one Wayland DRM-PRIME dmabuf: imported as a VA surface in place for the frame and
@@ -2394,11 +2395,30 @@ impl VaapiEncoder {
         crf: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let desc = super::dmabuf::DmabufDesc::from(dmabuf);
+        self.encode_dmabuf_desc(&desc, frame_number, crf, force_idr)
+    }
+
+    /// Encode one Linux DRM-PRIME DMA-BUF described by [`super::DmabufDesc`]: imported as a VA
+    /// surface in place and converted on the GPU.
+    pub fn encode_dmabuf_desc(
+        &mut self,
+        dmabuf: &super::dmabuf::DmabufDesc,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         if self.input != Input::Dmabuf {
             return Err("this session takes host frames".into());
         }
         let surface = self.dmabuf_surface(dmabuf)?;
-        let result = self.encode_surface(surface, frame_number, crf, force_idr);
+        let result = self.encode_surface(
+            surface,
+            (dmabuf.width, dmabuf.height),
+            frame_number,
+            crf,
+            force_idr,
+        );
         if result.is_err() {
             self.forget_import(surface);
         }
@@ -2411,18 +2431,16 @@ impl VaapiEncoder {
     /// submission: on a discrete Arc at 1080p and 240 fps, a quarter of the capture thread's CPU
     /// and 0.3 ms of each encode. The surface holds its own reference to the buffer, so a dropped
     /// capture buffer is released once its entry is evicted or the session ends.
-    fn dmabuf_surface(&mut self, dmabuf: &Dmabuf) -> Result<VASurfaceID, String> {
+    fn dmabuf_surface(
+        &mut self,
+        dmabuf: &super::dmabuf::DmabufDesc,
+    ) -> Result<VASurfaceID, String> {
         let fd = dmabuf
-            .handles()
-            .next()
-            .map(|h| h.as_raw_fd())
+            .planes()
+            .first()
+            .map(|p| p.fd)
             .ok_or("the dmabuf carries no object")?;
-        let identity = DmaBufIdentity::probe(
-            fd,
-            u64::from(dmabuf.format().modifier),
-            dmabuf.width(),
-            dmabuf.height(),
-        );
+        let identity = DmaBufIdentity::probe(fd, dmabuf.modifier, dmabuf.width, dmabuf.height);
         if let Some(at) = self.imports.iter().position(|i| i.0 == fd) {
             if self.imports[at].1 == identity {
                 return Ok(self.imports[at].2);
@@ -2467,17 +2485,19 @@ impl VaapiEncoder {
     /// only where the driver lists it (`imports_prime2`): Intel's i965 lists it for no
     /// configuration, yet answers an import through it with a new blank surface rather than an
     /// error, which a Haswell session encodes as black frames; the older descriptor reads the
-    /// buffer's tiling from the kernel there.
-    fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> Result<VASurfaceID, String> {
+    /// buffer's tiling from the kernel there. The surface has the buffer's own size, which the
+    /// convert scales to the session's where the two differ.
+    fn import_dmabuf(&mut self, dmabuf: &super::dmabuf::DmabufDesc) -> Result<VASurfaceID, String> {
         let api = self.device.api;
         let display = self.device.display;
-        let (width, height) = (self.negotiated.width, self.negotiated.height);
+        let (width, height) = (dmabuf.width, dmabuf.height);
         // One fd a plane; the planes of one buffer (a compressed layout's metadata beside its
         // pixels, as radeonsi's DCC modifiers make) come as fds of the same object, which the
         // descriptor names once.
         let mut objects: Vec<(i32, (u64, u64), u32)> = Vec::new();
         let mut plane_object: Vec<u32> = Vec::new();
-        for fd in dmabuf.handles().map(|h| h.as_raw_fd()) {
+        for plane in dmabuf.planes() {
+            let fd = plane.fd;
             let id = object_identity(fd).ok_or("a dmabuf plane's object cannot be read")?;
             let at = match objects.iter().position(|o| o.1 == id) {
                 Some(at) => at,
@@ -2498,7 +2518,7 @@ impl VaapiEncoder {
                 plane_object.len()
             ));
         }
-        let drm_format = dmabuf.format().code as u32;
+        let drm_format = dmabuf.drm_format;
         let fourcc = match drm_format {
             0x34325241 => VA_FOURCC_BGRA,
             0x34325258 => VA_FOURCC_BGRX,
@@ -2506,8 +2526,12 @@ impl VaapiEncoder {
             0x34324258 => VA_FOURCC_RGBX,
             other => return Err(format!("DRM format {other:#x} is not one VA-API maps")),
         };
-        let planes: Vec<(u32, u32)> = dmabuf.strides().zip(dmabuf.offsets()).collect();
-        let modifier = u64::from(dmabuf.format().modifier);
+        let planes: Vec<(u32, u32)> = dmabuf
+            .planes()
+            .iter()
+            .map(|p| (p.stride, p.offset))
+            .collect();
+        let modifier = dmabuf.modifier;
         if !self.dmabuf_reader().reads(modifier) {
             return Err(format!(
                 "this VA-API driver does not read a dmabuf of modifier {modifier:#x} as laid out"
@@ -2616,26 +2640,51 @@ impl VaapiEncoder {
         Ok(surface)
     }
 
-    /// Convert `source` onto the encoder's surface: BT.709 primaries and transfer in, full
-    /// range, the declared matrix out at limited range, chroma sited at the center of each
-    /// block, which is where the software convert puts it. The picture lands unscaled at the
-    /// origin of the aligned surface, whose margin past it the stream crops.
-    fn convert(&mut self, source: VASurfaceID) -> Result<(), String> {
+    /// Convert `source` (`src_size`) onto the encoder's surface: BT.709 primaries and transfer in,
+    /// full range, the declared matrix out at limited range, chroma sited at the center of each
+    /// block, which is where the software convert puts it. The picture lands at the origin of the
+    /// aligned surface, whose margin past it the stream crops. A source one pixel wider or taller
+    /// than the session, the odd column or row an even-sized session leaves of a display's mode,
+    /// is cropped to it as the import at the session's size once did; a source of another size
+    /// (an application's frame at its own size) is scaled onto it in the same pass,
+    /// with the driver's fast scaler for an upscale of 2x or more on either axis and its
+    /// high-quality one otherwise.
+    fn convert(&mut self, source: VASurfaceID, src_size: (u32, u32)) -> Result<(), String> {
         let api = self.device.api;
         let display = self.device.display;
-        let region = VARectangle {
+        let (neg_w, neg_h) = (self.negotiated.width, self.negotiated.height);
+        let trimmed = (src_size.0.saturating_sub(neg_w) <= 1 && src_size.0 >= neg_w)
+            && (src_size.1.saturating_sub(neg_h) <= 1 && src_size.1 >= neg_h);
+        let src_size = if trimmed { (neg_w, neg_h) } else { src_size };
+        let src_region = VARectangle {
+            x: 0,
+            y: 0,
+            width: src_size.0 as u16,
+            height: src_size.1 as u16,
+        };
+        let dst_region = VARectangle {
             x: 0,
             y: 0,
             width: self.negotiated.width as u16,
             height: self.negotiated.height as u16,
         };
+        let scaling = src_size.0 != self.negotiated.width || src_size.1 != self.negotiated.height;
+        let doubled = scaling
+            && (self.negotiated.width >= src_size.0.saturating_mul(2)
+                || self.negotiated.height >= src_size.1.saturating_mul(2));
         let mut params: VAProcPipelineParameterBuffer = unsafe { std::mem::zeroed() };
         params.surface = source;
-        params.surface_region = &region;
-        params.output_region = &region;
+        params.surface_region = &src_region;
+        params.output_region = &dst_region;
         params.output_background_color = 0xff00_0000;
         params.pipeline_flags = 0;
-        params.filter_flags = VA_FRAME_PICTURE;
+        params.filter_flags = if doubled {
+            VA_FRAME_PICTURE | VA_FILTER_SCALING_FAST
+        } else if scaling {
+            VA_FRAME_PICTURE | VA_FILTER_SCALING_HQ
+        } else {
+            VA_FRAME_PICTURE
+        };
         params.rotation_state = VA_ROTATION_NONE;
         params.mirror_state = VA_MIRROR_NONE;
         params.surface_color_standard = self.vpp_standards.0;
@@ -2679,6 +2728,7 @@ impl VaapiEncoder {
     fn encode_surface(
         &mut self,
         source: VASurfaceID,
+        src_size: (u32, u32),
         frame_number: u64,
         crf: u32,
         force_idr: bool,
@@ -2689,7 +2739,7 @@ impl VaapiEncoder {
                 .hardware_quantizer(self.device.hardware(), crf as i32);
         }
         let held_qp = self.held.take();
-        self.convert(source)?;
+        self.convert(source, src_size)?;
         let frame_id = frame_number as u16;
         let has_reference = match &self.references {
             Some(References::Window(w)) => w.has_reference(),

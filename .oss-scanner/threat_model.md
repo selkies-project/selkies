@@ -27,6 +27,17 @@
   is what keeps those out) and not on the others. A request is refused before its body is read, a body is at
   most 4 MiB, and a handler runs only on the grant the token check makes, so the routes mounted behind no check
   refuse everything.
+- Embedding (`crates/selkies/src/ws/app.rs`; pixelflux's `AppPipeline` and its GPU surface in `app_pipeline.rs` and
+  `app_surface.rs`; pcmflux's `PushAudioEncoder`): an application links the `selkies` crate as a library, pushes its
+  own frames and PCM, and mounts `WsService`'s WebSocket on its own router through `app_websocket_handler`. None of
+  this server's listeners, gate, or route declarations stand in front of that socket, so the application is the
+  gate: it authenticates every request before the handler, and the handshake is then the operator under an open
+  token policy (`DynamicTokens::open`, `Principal::of_embedding` in `http/auth.rs`, which alone makes that grant) or
+  the role its token names under a secure one, as on this server's own socket, behind the same input authority.
+  What the application pushes is its own and as trusted as it is, and is still read only as described: a host
+  frame's geometry is checked against the bytes that come with it before a row is read (`push_host_scaled`,
+  `AppSurface::draw`, VA-API's `check_host_frame`), and a dmabuf is imported (VA-API, EGL) as described and read by
+  the GPU alone.
 - Entry points, under `crates/selkies/src` unless named otherwise: `http` (the auth gate in `auth.rs`, which resolves
   every request it passes to a principal: anonymous where no credential was checked, a viewer, or a controller
   holding a grant nothing else makes; the access every route declares where it is registered in `access.rs`, which

@@ -40,7 +40,7 @@ use crate::encoders::codec::{
     Codec, FRAME_KEY, JPEG_HEADER_LEN, VIDEO_HEADER_LEN, parse_video_type,
 };
 use crate::fixtures::{Canvas, changed_blocks, paint_video};
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), feature = "gpl", x264_qp_offsets))]
 use crate::geometry::Rectangle;
 use crate::pipeline::X11Pipeline;
 use crate::webcam::decode::{Decoder, JpegDecoder, VideoDecoder};

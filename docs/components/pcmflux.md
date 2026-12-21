@@ -13,6 +13,8 @@ The microphone uplink runs the other way through the same library: the browser's
 
 Whatever starts off is not captured at all until it is turned on: no capture runs for a page that does not receive audio, and the microphone is only asked for once the client turns it on or, under `--microphone-on-start=demand`, once an application records from the virtual source ([What a Session Starts With](../usage.md#what-a-session-starts-with)).
 
+An application that makes its own sound pushes interleaved PCM into `pcmflux::PushAudioEncoder` instead, which codes it on the caller's thread with the same framing, silence gate, RED, and stereo companion as a capture, and needs no sound server: a build without the `pulse` feature links no `libpulse` and carries the push encoder alone ([Embedding](../embedding.md)).
+
 ## Building in the Workspace
 
 As for [pixelflux](pixelflux.md#building-in-the-workspace), the server always builds the local `crates/pcmflux` path dependency. Change its Rust API and callers together, test both the default and `python` configurations, and build its optional standalone wheel from this directory when changing its Python bridge or packaging.

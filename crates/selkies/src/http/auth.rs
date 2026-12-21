@@ -130,6 +130,21 @@ impl Principal {
         Principal::Controller(Grant { operator: true })
     }
 
+    /// Who a WebSocket handshake is on an embedding application's own router
+    /// (`ws::app::app_websocket_handler`), which no gate of this server stands in front of:
+    /// the application authenticates every request itself before it reaches the socket. With
+    /// no token policy (`!tokens_secure`) the embedding is a server with no credentials, so
+    /// everyone it lets through is the operator; with one, the handshake is anonymous and its
+    /// token decides its role, as on this server's own socket.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn of_embedding(tokens_secure: bool) -> Principal {
+        if tokens_secure {
+            Principal::Anonymous
+        } else {
+            Principal::operator()
+        }
+    }
+
     fn of_role(role: Role) -> Principal {
         match role {
             Role::Controller => Principal::Controller(Grant { operator: false }),
@@ -954,5 +969,13 @@ mod tests {
             check_master_token(Some(&utf8), "tökén"),
             "a non-ASCII token is compared as UTF-8 bytes"
         );
+    }
+
+    #[test]
+    fn an_embedding_with_no_token_policy_lets_its_requests_in_as_the_operator() {
+        let open = Principal::of_embedding(false);
+        assert!(open.grant().is_some_and(|g| g.is_operator()));
+        let secure = Principal::of_embedding(true);
+        assert!(matches!(secure, Principal::Anonymous));
     }
 }

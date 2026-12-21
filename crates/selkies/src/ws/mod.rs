@@ -30,6 +30,8 @@
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+#[cfg(target_os = "linux")]
+pub mod app;
 pub mod audio;
 pub mod client;
 pub mod flight;

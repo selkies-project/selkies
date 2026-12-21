@@ -4278,3 +4278,39 @@ async fn an_announcement_reaches_the_primary_displays_controllers_alone() {
     assert!(told(&second).await.is_empty(), "a second display's page");
     assert!(told(&viewer).await.is_empty(), "a viewer");
 }
+
+#[tokio::test]
+async fn an_application_resize_reaches_the_page_and_the_layout() {
+    let rig = Rig::new();
+    let page = rig.owner("a").await;
+    settle().await;
+    page.clear().await;
+    rig.service
+        .set_stream_resolution(PRIMARY_DISPLAY, 1440, 1080)
+        .await;
+    let texts = page.texts().await;
+    assert_eq!(
+        typed(&texts, "stream_resolution"),
+        Some(
+            json!({"type": "stream_resolution", "width": 1440, "height": 1080, "displayId": "primary"})
+        )
+    );
+    assert_eq!(
+        rig.layout(PRIMARY_DISPLAY).map(|l| (l.w, l.h)),
+        Some((1440, 1080))
+    );
+}
+
+#[tokio::test]
+async fn an_application_resize_before_any_page_tells_nobody_and_refuses_no_size() {
+    let rig = Rig::new();
+    rig.service
+        .set_stream_resolution(PRIMARY_DISPLAY, 1024, 960)
+        .await;
+    rig.service
+        .set_stream_resolution(PRIMARY_DISPLAY, 0, 960)
+        .await;
+    let page = rig.owner("a").await;
+    settle().await;
+    assert!(typed(&page.texts().await, "stream_resolution").is_some());
+}

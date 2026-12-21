@@ -30,6 +30,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
 use windows::core::GUID;
 
+use super::coder::FrameCoder;
 use super::{
     AudioFrame, AudioSink, DeliveryRing, DeliveryThread, Inner, MAX_OPUS_PACKET, PcmEncoder,
     PlayQueue, PoolTaker, RED_PREFIX_MAX, RunState, ST_IDLE, ST_RUNNING, StandingDepth, gettid,
@@ -359,21 +360,25 @@ pub(crate) fn capture_run(
     let mut run = RunState {
         inner,
         ring: &ring,
-        encoder,
-        frame_size_per_channel,
-        channels,
-        accum: vec![0f32; frame_size_per_channel * channels],
+        coder: FrameCoder {
+            encoder,
+            frame_size_per_channel,
+            channels,
+            accum: vec![0f32; frame_size_per_channel * channels],
+            pool: PoolTaker::new(Arc::clone(&pool)),
+            red_history: std::collections::VecDeque::new(),
+            red_spare: Vec::new(),
+            red_distance: settings.red_distance.max(0) as usize,
+            sounding: false,
+            tail_sounding: false,
+            lookahead: lookahead.max(0) as usize,
+            companion: None,
+            companion_bitrate: settings.opus_bitrate,
+            total_samples_processed: 0,
+            ogg: None,
+            ogg_scale: 1,
+        },
         pcm_fill_bytes: 0,
-        pool: PoolTaker::new(Arc::clone(&pool)),
-        red_history: std::collections::VecDeque::new(),
-        red_spare: Vec::new(),
-        red_distance: settings.red_distance.max(0) as usize,
-        sounding: false,
-        tail_sounding: false,
-        lookahead: lookahead.max(0) as usize,
-        companion: None,
-        companion_bitrate: settings.opus_bitrate,
-        total_samples_processed: 0,
         first_sound_detected: false,
         current_applied_bitrate: settings.opus_bitrate,
         chunks_read: 0,

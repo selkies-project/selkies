@@ -202,6 +202,8 @@ struct MutterDirect {
     /// Mutter's `Closed` on the session that drives the pair: the remote-desktop one where there
     /// is one, since a screen-cast session linked to it announces no end of its own.
     closed: Option<Mutex<SignalStream<'static>>>,
+    /// Whether Mutter answered `Start`: it refuses `Stop` to a session not started.
+    started: bool,
 }
 
 /// A portal cursor mode bit as Mutter's `cursor-mode` value (hidden 0, embedded 1, metadata 2).
@@ -623,7 +625,7 @@ impl PortalSession {
                 Ok(this)
             }
             Err(e) => {
-                if this.direct.is_some() {
+                if this.direct.as_ref().is_some_and(|d| d.started) {
                     this.close().await;
                 }
                 Err(e)
@@ -658,6 +660,7 @@ impl PortalSession {
             screencast: screencast.clone(),
             stream: String::new(),
             closed: None,
+            started: false,
         });
         let mut options = Options::new();
         opt_u32(
@@ -692,6 +695,9 @@ impl PortalSession {
             None => screencast.call::<_, _, ()>("Start", &()).await,
         }
         .map_err(|e| format!("Mutter Start: {e}"))?;
+        if let Some(d) = self.direct.as_mut() {
+            d.started = true;
+        }
         let msg = next_message_within(&mut added, MUTTER_STREAM_DEADLINE)
             .await
             .ok_or("Mutter named no PipeWire node for the virtual monitor")?;
