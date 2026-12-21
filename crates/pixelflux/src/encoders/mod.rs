@@ -20,6 +20,8 @@ pub mod codec;
 /// The color conversions of a frame into the planes the software sessions encode, banded over
 /// threads and vectorized for the CPU they run on.
 pub(crate) mod convert;
+/// Compositor-independent description of a Linux DRM PRIME DMA-BUF frame.
+pub mod dmabuf;
 /// The identity of a dmabuf behind an fd, for the sessions that keep an import of each buffer.
 pub(crate) mod dmabuf_identity;
 /// A frame rate as the fraction encoder parameters and bitstream timing take.
@@ -65,6 +67,10 @@ pub mod vaapi;
 pub mod vpx;
 
 pub use codec::*;
+pub use dmabuf::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DmabufDesc, DmabufPlane,
+};
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -1794,9 +1800,28 @@ impl FrameEncoder {
         qp: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let desc = DmabufDesc::from(dmabuf);
+        self.encode_dmabuf_desc(&desc, frame_number, qp, force_idr)
+    }
+
+    /// Whether this encoder can scale an imported DMA-BUF whose dimensions differ from the
+    /// encoder's negotiated output dimensions in hardware (currently VA-API VPP).
+    pub fn supports_dmabuf_scaling(&self) -> bool {
+        matches!(self, FrameEncoder::Vaapi(_))
+    }
+
+    /// Encode one Linux DRM PRIME DMA-BUF described by [`DmabufDesc`] in place (a zero-copy
+    /// session), without requiring a Wayland compositor buffer type.
+    pub fn encode_dmabuf_desc(
+        &mut self,
+        dmabuf: &DmabufDesc,
+        frame_number: u64,
+        qp: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         match self {
-            FrameEncoder::Nvenc(enc) => enc.encode(dmabuf, frame_number, qp, force_idr),
-            FrameEncoder::Vaapi(enc) => enc.encode_dmabuf(dmabuf, frame_number, qp, force_idr),
+            FrameEncoder::Nvenc(enc) => enc.encode_desc(dmabuf, frame_number, qp, force_idr),
+            FrameEncoder::Vaapi(enc) => enc.encode_dmabuf_desc(dmabuf, frame_number, qp, force_idr),
             _ => Err(format!(
                 "the {} session takes host frames",
                 self.backend_name()
@@ -1813,8 +1838,23 @@ impl FrameEncoder {
         qp: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let desc = DmabufDesc::from(dmabuf);
+        self.encode_dmabuf_desc_after_blit(&desc, frame_number, qp, force_idr)
+    }
+
+    /// [`Self::encode_dmabuf_desc`], waiting on the GPU blit semaphore returned by
+    /// [`Self::blit_semaphore_fd`] before reading the buffer.
+    pub fn encode_dmabuf_desc_after_blit(
+        &mut self,
+        dmabuf: &DmabufDesc,
+        frame_number: u64,
+        qp: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         match self {
-            FrameEncoder::Nvenc(enc) => enc.encode_after_blit(dmabuf, frame_number, qp, force_idr),
+            FrameEncoder::Nvenc(enc) => {
+                enc.encode_desc_after_blit(dmabuf, frame_number, qp, force_idr)
+            }
             _ => Err(format!(
                 "the {} session waits on no blit semaphore",
                 self.backend_name()

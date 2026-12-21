@@ -34,13 +34,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use libloading::{Library, Symbol};
-use smithay::backend::allocator::{Buffer, Fourcc, dmabuf::Dmabuf};
+use smithay::backend::allocator::dmabuf::Dmabuf;
 
 use super::client_pins::{ClientPins, HostRegister, RowsOwner};
 use super::codec::{
     Codec, FRAME_ANCHOR, FRAME_DELTA, FRAME_INTRA, FRAME_KEY, Hardware, VIDEO_HEADER_LEN,
     av1_level, h264_dpb_frames, h264_level, h265_dpb_frames, h265_level, h265_tier,
     push_video_header,
+};
+use super::dmabuf::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DmabufDesc,
 };
 use super::dmabuf_identity::DmaBufIdentity;
 use super::frame_rate::FrameRate;
@@ -586,20 +589,20 @@ enum DmaBufInput {
 /// The fourcc a dmabuf is described with for CUDA's EGL import: the alpha-carrying twin of an
 /// X-format, since the NVIDIA driver refuses XRGB/XBGR images there while the bytes lie identically
 /// and NVENC ignores the alpha channel of ARGB/ABGR input.
-fn egl_import_fourcc(code: Fourcc) -> Fourcc {
+fn egl_import_fourcc(code: u32) -> u32 {
     match code {
-        Fourcc::Xrgb8888 => Fourcc::Argb8888,
-        Fourcc::Xbgr8888 => Fourcc::Abgr8888,
+        DRM_FORMAT_XRGB8888 => DRM_FORMAT_ARGB8888,
+        DRM_FORMAT_XBGR8888 => DRM_FORMAT_ABGR8888,
         other => other,
     }
 }
 
-fn fourcc_nvenc_format(code: Fourcc) -> Option<NV_ENC_BUFFER_FORMAT> {
+fn fourcc_nvenc_format(code: u32) -> Option<NV_ENC_BUFFER_FORMAT> {
     match code {
-        Fourcc::Argb8888 | Fourcc::Xrgb8888 => {
+        DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888 => {
             Some(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB)
         }
-        Fourcc::Abgr8888 | Fourcc::Xbgr8888 => {
+        DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888 => {
             Some(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ABGR)
         }
         _ => None,
@@ -4574,6 +4577,18 @@ impl NvencEncoder {
         crf: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
+        let desc = DmabufDesc::from(dmabuf);
+        self.encode_frame(&desc, frame_number, crf, force_idr, false)
+    }
+
+    /// Encode one Linux DRM-PRIME DMA-BUF described by [`DmabufDesc`] in place.
+    pub fn encode_desc(
+        &mut self,
+        dmabuf: &DmabufDesc,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
         self.encode_frame(dmabuf, frame_number, crf, force_idr, false)
     }
 
@@ -4585,6 +4600,18 @@ impl NvencEncoder {
     pub fn encode_after_blit(
         &mut self,
         dmabuf: &Dmabuf,
+        frame_number: u64,
+        crf: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
+        let desc = DmabufDesc::from(dmabuf);
+        self.encode_frame(&desc, frame_number, crf, force_idr, true)
+    }
+
+    /// [`Self::encode_desc`], waiting on the GPU blit semaphore from [`Self::blit_semaphore_fd`].
+    pub fn encode_desc_after_blit(
+        &mut self,
+        dmabuf: &DmabufDesc,
         frame_number: u64,
         crf: u32,
         force_idr: bool,
@@ -4639,7 +4666,7 @@ impl NvencEncoder {
 
     fn encode_frame(
         &mut self,
-        dmabuf: &Dmabuf,
+        dmabuf: &DmabufDesc,
         frame_number: u64,
         crf: u32,
         force_idr: bool,
@@ -4647,9 +4674,10 @@ impl NvencEncoder {
     ) -> Result<Vec<u8>, String> {
         unsafe {
             self.reconfigure_if_needed(crf);
-            let fd = dmabuf.handles().next().ok_or("No handles")?.as_raw_fd();
-            let fmt = dmabuf.format();
-            let modifier: u64 = fmt.modifier.into();
+            let plane0 = dmabuf.planes().first().ok_or("No handles")?;
+            let fd = plane0.fd;
+            let drm_format = dmabuf.drm_format;
+            let modifier = dmabuf.modifier;
             let identity = DmaBufIdentity::probe(fd, modifier, self.width, self.height);
             let _ = (self.cuda.cuCtxPushCurrent_v2)(self.cuda_context);
 
@@ -4690,8 +4718,8 @@ impl NvencEncoder {
                     (self.cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
                     return Err("a session opened without an EGL display imports no dmabuf".into());
                 };
-                let stride = dmabuf.strides().next().unwrap_or(0) as i32;
-                let offset = dmabuf.offsets().next().unwrap_or(0) as i32;
+                let stride = plane0.stride as i32;
+                let offset = plane0.offset as i32;
 
                 let attribs = [
                     EGL_WIDTH,
@@ -4699,7 +4727,7 @@ impl NvencEncoder {
                     EGL_HEIGHT,
                     self.height as i32,
                     EGL_LINUX_DRM_FOURCC_EXT,
-                    egl_import_fourcc(fmt.code) as i32,
+                    egl_import_fourcc(drm_format) as i32,
                     EGL_DMA_BUF_PLANE0_FD_EXT,
                     fd,
                     EGL_DMA_BUF_PLANE0_OFFSET_EXT,
@@ -4751,7 +4779,7 @@ impl NvencEncoder {
                 let input = match (
                     self.direct_dmabuf,
                     direct_plane(&egl_frame, self.width, self.height),
-                    fourcc_nvenc_format(fmt.code),
+                    fourcc_nvenc_format(drm_format),
                 ) {
                     (true, Some(plane), Some(format)) => {
                         self.register_direct_input(&egl_frame, plane, format)
@@ -4841,7 +4869,7 @@ impl NvencEncoder {
                     }
                     // A fourcc without a packed NVENC equivalent keeps the surface's current
                     // registration; the copy still lands the bytes, as it always has.
-                    if let Some(format) = fourcc_nvenc_format(fmt.code)
+                    if let Some(format) = fourcc_nvenc_format(drm_format)
                         && let Err(e) = self.set_input_format(format)
                     {
                         (self.cuda.cuCtxPopCurrent_v2)(ptr::null_mut());
@@ -11168,15 +11196,16 @@ mod decision_tests {
     /// has no packed 8-bit NVENC equivalent.
     #[test]
     fn fourcc_selects_nvenc_byte_order() {
+        use smithay::backend::allocator::Fourcc;
         for code in [Fourcc::Argb8888, Fourcc::Xrgb8888] {
             assert_eq!(
-                fourcc_nvenc_format(code),
+                fourcc_nvenc_format(code as u32),
                 Some(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB)
             );
         }
         for code in [Fourcc::Abgr8888, Fourcc::Xbgr8888] {
             assert_eq!(
-                fourcc_nvenc_format(code),
+                fourcc_nvenc_format(code as u32),
                 Some(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ABGR)
             );
         }
@@ -11187,17 +11216,24 @@ mod decision_tests {
             Fourcc::Bgra8888,
             Fourcc::Rgba8888,
         ] {
-            assert_eq!(fourcc_nvenc_format(code), None, "{code:?}");
+            assert_eq!(fourcc_nvenc_format(code as u32), None, "{code:?}");
         }
     }
 
     /// The EGL import names X-formats by their alpha twin and leaves everything else alone.
     #[test]
     fn egl_import_names_alpha_twins() {
-        assert_eq!(egl_import_fourcc(Fourcc::Xrgb8888), Fourcc::Argb8888);
-        assert_eq!(egl_import_fourcc(Fourcc::Xbgr8888), Fourcc::Abgr8888);
+        use smithay::backend::allocator::Fourcc;
+        assert_eq!(
+            egl_import_fourcc(Fourcc::Xrgb8888 as u32),
+            Fourcc::Argb8888 as u32
+        );
+        assert_eq!(
+            egl_import_fourcc(Fourcc::Xbgr8888 as u32),
+            Fourcc::Abgr8888 as u32
+        );
         for code in [Fourcc::Argb8888, Fourcc::Abgr8888, Fourcc::Nv12] {
-            assert_eq!(egl_import_fourcc(code), code);
+            assert_eq!(egl_import_fourcc(code as u32), code as u32);
         }
     }
 }

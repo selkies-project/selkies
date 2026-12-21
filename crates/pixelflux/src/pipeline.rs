@@ -1709,7 +1709,7 @@ pub(crate) fn hashed_damage(last: &mut Vec<u64>, hashes: Vec<u64>) -> Damage {
 }
 
 /// The damage of a host frame against the one before it, from its band hash (`hash_bands`).
-fn hash_damage(
+pub(crate) fn hash_damage(
     bands: &mut Vec<StripeState>,
     pixels: &[u8],
     stride: usize,
