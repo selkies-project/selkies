@@ -170,7 +170,7 @@ mod aggregation_tests {
         for extra in 0..4 {
             let size = PACKET_MAX - AP_HEADER_SIZE - extra;
             let nal = Bytes::from(vec![0x26; size]);
-            let out = packetize(&[nal.clone(), Bytes::from_static(&[0x02, 0x01, 0x80])]);
+            let out = packetize(&[nal, Bytes::from_static(&[0x02, 0x01, 0x80])]);
             assert!(out.iter().all(|p| p.len() <= PACKET_MAX), "{size}");
         }
     }

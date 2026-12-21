@@ -512,15 +512,21 @@ impl Arm {
         pic.tile_rows = t.rows as u8;
         let tile_width_sb = (t.sb_cols + (1 << t.cols_log2) - 1) >> t.cols_log2;
         let tile_height_sb = (t.sb_rows + (1 << t.rows_log2) - 1) >> t.rows_log2;
-        for i in 0..t.cols as usize {
-            pic.width_in_sbs_minus_1[i] = (if i + 1 == t.cols as usize {
+        for (i, width) in pic.width_in_sbs_minus_1[..t.cols as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            *width = (if i + 1 == t.cols as usize {
                 t.sb_cols - (t.cols - 1) * tile_width_sb
             } else {
                 tile_width_sb
             } - 1) as u16;
         }
-        for i in 0..t.rows as usize {
-            pic.height_in_sbs_minus_1[i] = (if i + 1 == t.rows as usize {
+        for (i, height) in pic.height_in_sbs_minus_1[..t.rows as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            *height = (if i + 1 == t.rows as usize {
                 t.sb_rows - (t.rows - 1) * tile_height_sb
             } else {
                 tile_height_sb

@@ -6095,7 +6095,7 @@ pub(crate) mod gpu_tests {
                 "{codec:?}: a forced key frame must decode alone"
             );
 
-            let mut full = s.clone();
+            let mut full = s;
             full.video_fullcolor = true;
             let Some(enc) = codec_session(&full) else {
                 continue;
