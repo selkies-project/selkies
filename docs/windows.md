@@ -84,6 +84,9 @@ resolutions appear in a compact two-column list with add/apply controls. Changin
 resolutions, or mode source backs up and rewrites
 `C:\VirtualDisplayDriver\vdd_settings.xml` and reloads the driver by restarting its device
 (falling back to `SETDISPLAYCOUNT`); the server then refreshes its display count and layout.
+A save that changes the resolution list or mode source clears the driver's global
+refresh-rate list so it does not multiply every entry into more modes than the driver can
+advertise; a count-only change leaves the resolution list and global rates untouched.
 After a reload, every active Virtual Display Driver output gets the largest advertised mode
 that fits 1920x1080 (1920x1080 when listed) and is placed side by side, so a new virtual
 monitor never starts at Windows' 640x480 fallback, and a connected page then fits its own

@@ -6,9 +6,12 @@
 
 //! The installed Virtual Display Driver control surface: its XML settings file and the
 //! `\\.\pipe\MTTVirtualDisplayPipe` command channel. Only the operations the display manager
-//! needs are exposed: virtual monitor count and the advertised resolution list, applied by
-//! writing `vdd_settings.xml` and asking the driver to reload with `SETDISPLAYCOUNT`.
-//! Everything else in the driver's configuration stays untouched.
+//! needs are exposed: virtual monitor count, the advertised resolution list, and the mode
+//! source, applied by writing `vdd_settings.xml` and asking the driver to reload with
+//! `SETDISPLAYCOUNT`. Any save that changes the resolution list or mode source also clears the
+//! driver's `<global>` refresh-rate block so its rates are not multiplied across every entry
+//! into more modes than the driver can advertise; a count-only save leaves the rest of the
+//! driver's configuration untouched.
 
 #[cfg(any(target_os = "windows", test))]
 use std::path::Path;
@@ -115,6 +118,7 @@ pub enum VddMode {
 }
 
 impl VddMode {
+    #[cfg(target_os = "windows")]
     fn as_str(self) -> &'static str {
         match self {
             VddMode::Manual => "manual",
@@ -274,12 +278,16 @@ fn parse_vdd_xml(xml: &str) -> Result<VddConfig, String> {
         .map(|value| value.as_str())
         .ok_or_else(|| "vdd_settings.xml has no <resolutions> block".to_string())?;
     let resolutions = parse_resolution_list(inner)?;
-    let manual_resolutions = MANUAL_RESOLUTIONS_BLOCK
-        .captures(xml)
-        .and_then(|captures| captures.get(2))
-        .map(|value| decode_manual_resolutions(value.as_str()))
-        .transpose()?
-        .unwrap_or_else(|| resolutions.clone());
+    let stored_manual = if edid.mode == VddMode::Manual {
+        None
+    } else {
+        MANUAL_RESOLUTIONS_BLOCK
+            .captures(xml)
+            .and_then(|captures| captures.get(2))
+            .map(|value| decode_manual_resolutions(value.as_str()))
+            .transpose()?
+    };
+    let manual_resolutions = stored_manual.unwrap_or_else(|| resolutions.clone());
     Ok(VddConfig {
         count,
         resolutions,
@@ -530,7 +538,9 @@ fn set_manual_resolutions(
 }
 
 /// Rewrite the count, active resolution list, saved manual list, and mode marker of a VDD
-/// settings document, leaving the rest of the user's configuration as it stands.
+/// settings document, leaving unrelated sections untouched. Writing a resolution list or mode
+/// marker clears the driver's `<global>` refresh-rate block so the driver does not multiply
+/// every entry by each global rate past its advertised-mode limit.
 #[cfg(any(target_os = "windows", test))]
 fn rewrite_vdd_xml(
     xml: &str,
@@ -632,7 +642,7 @@ fn edid_profile_file(settings_path: &Path, profile_path: &str) -> Option<std::pa
 }
 
 /// Whether the configured EDID profile exists under the settings folder.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn edid_profile_exists(settings_path: &Path, profile_path: &str) -> bool {
     edid_profile_file(settings_path, profile_path).is_some_and(|file| file.is_file())
 }
@@ -823,37 +833,43 @@ fn apply_settings_at(
     let current_xml = std::fs::read_to_string(path)
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
     let current = parse_vdd_xml(&current_xml)?;
-    let target_mode = mode.unwrap_or(current.edid.mode);
-    let manual = resolutions
-        .map(<[VddResolution]>::to_vec)
-        .unwrap_or_else(|| current.manual_resolutions.clone());
-    validate_resolutions(&manual)?;
-    let effective = match target_mode {
-        VddMode::Manual => manual.clone(),
-        VddMode::Edid => {
-            if !current.edid.supported && mode.is_none() {
-                manual.clone()
-            } else {
-                profile_resolutions(path, &current.edid.profile_path)?
-            }
-        }
-        VddMode::Combined => {
-            let profile = profile_resolutions(path, &current.edid.profile_path)?;
-            combine_resolutions(&manual, &profile)
-        }
-    };
-    let mode_update = if current.edid.supported || mode.is_some() {
-        Some(target_mode)
+    let rewritten = if resolutions.is_none() && mode.is_none() {
+        rewrite_vdd_xml(&current_xml, count, None, None, None)?
     } else {
-        None
+        let target_mode = mode.unwrap_or(current.edid.mode);
+        let manual = resolutions
+            .map(<[VddResolution]>::to_vec)
+            .unwrap_or_else(|| current.manual_resolutions.clone());
+        validate_resolutions(&manual)?;
+        let effective = match target_mode {
+            VddMode::Manual => manual.clone(),
+            VddMode::Edid => {
+                if !current.edid.supported && mode.is_none() {
+                    manual.clone()
+                } else {
+                    profile_resolutions(path, &current.edid.profile_path)?
+                }
+            }
+            VddMode::Combined => {
+                let profile = profile_resolutions(path, &current.edid.profile_path)?;
+                combine_resolutions(&manual, &profile)
+            }
+        };
+        let mode_update = if current.edid.supported || mode.is_some() {
+            Some(target_mode)
+        } else {
+            None
+        };
+        let stored_manual =
+            (target_mode != VddMode::Manual && current.edid.supported).then_some(manual.as_slice());
+        rewrite_vdd_xml(
+            &current_xml,
+            count,
+            Some(&effective),
+            stored_manual,
+            mode_update,
+        )?
     };
-    let rewritten = rewrite_vdd_xml(
-        &current_xml,
-        count,
-        Some(&effective),
-        Some(&manual),
-        mode_update,
-    )?;
     let next = parse_vdd_xml(&rewritten)?;
     write_settings_atomic(path, &rewritten)?;
     Ok(next)
@@ -1461,6 +1477,54 @@ mod tests {
         assert_eq!(manual.edid.mode, VddMode::Manual);
         assert_eq!(manual.resolutions.len(), 1);
         assert_eq!(manual.resolutions[0].width, 1280);
+        let edited = std::fs::read_to_string(&path)
+            .expect("read settings")
+            .replace("<width>1280</width>", "<width>1440</width>")
+            .replace("<height>800</height>", "<height>900</height>");
+        std::fs::write(&path, edited).expect("edit manual resolutions");
+        let again = apply_settings_at(&path, None, None, Some(VddMode::Edid))
+            .expect("manual edits survive the stale saved marker");
+        assert_eq!(again.manual_resolutions[0].width, 1440);
+        assert_eq!(again.manual_resolutions[0].height, 900);
+    }
+
+    #[test]
+    fn count_only_save_leaves_resolutions_modes_and_global_refresh_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vdd_settings.xml");
+        let xml = EDID_SAMPLE.replace(
+            "<resolutions>",
+            "<global><g_refresh_rate>120</g_refresh_rate></global>\n  <resolutions>",
+        );
+        std::fs::write(&path, xml).expect("write settings");
+        let next = apply_settings_at(&path, Some(3), None, None).expect("count-only apply");
+        assert_eq!(next.count, 3);
+        assert_eq!(next.resolutions[0].width, 1280);
+        let written = std::fs::read_to_string(&path).expect("read settings");
+        assert!(written.contains("<g_refresh_rate>120</g_refresh_rate>"));
+        assert!(written.contains("<width>1280</width>"));
+        assert!(written.contains("<source_priority>manual</source_priority>"));
+    }
+
+    #[test]
+    fn manual_resolution_save_does_not_write_the_edid_manual_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vdd_settings.xml");
+        std::fs::write(&path, EDID_SAMPLE).expect("write settings");
+        let next = apply_settings_at(
+            &path,
+            None,
+            Some(&[VddResolution {
+                width: 1440,
+                height: 900,
+                refresh_rates: vec![60.0],
+            }]),
+            None,
+        )
+        .expect("manual save");
+        assert_eq!(next.resolutions[0].width, 1440);
+        let written = std::fs::read_to_string(&path).expect("read settings");
+        assert!(!written.contains("selkies_manual_resolutions"));
     }
 
     #[test]

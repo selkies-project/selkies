@@ -2472,7 +2472,7 @@ async fn usb_verbs_answer_the_controlling_client() {
     h.on_message("usb,claim,bus-1:2", "primary", A).await;
     h.on_message("usb,submit,bus-1:2,1,AAEC", "primary", A)
         .await;
-    h.on_message("usb,claim,bad,id", "primary", A).await;
+    h.on_message("usb,claim,bad/id", "primary", A).await;
     h.on_message("usb,unknown", "primary", A).await;
     let sent = rec.sent.lock().unwrap();
     assert_eq!(sent.len(), 3, "only the well-formed verbs answer");

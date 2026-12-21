@@ -42,7 +42,7 @@ pub(crate) trait PenSink: Send + Sync {
 static SINK: OnceLock<Arc<dyn PenSink>> = OnceLock::new();
 
 /// Install the host's pen device; a second install leaves the first in place.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) fn install(sink: Arc<dyn PenSink>) {
     let _ = SINK.set(sink);
 }
@@ -52,13 +52,18 @@ pub(crate) fn installed() -> bool {
     SINK.get().is_some()
 }
 
-/// Offer a sample to the installed device, reporting whether it was taken.
-pub(crate) fn emit(sample: PenSample) -> bool {
-    let Some(sink) = SINK.get() else {
+/// Offer a sample to one device, or decline it when none is offered.
+fn offer(sink: Option<&Arc<dyn PenSink>>, sample: PenSample) -> bool {
+    let Some(sink) = sink else {
         return false;
     };
     sink.sample(sample);
     true
+}
+
+/// Offer a sample to the installed device, reporting whether it was taken.
+pub(crate) fn emit(sample: PenSample) -> bool {
+    offer(SINK.get(), sample)
 }
 
 #[cfg(test)]
@@ -76,9 +81,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pen_sample_reaches_the_installed_device() {
+    fn a_pen_sample_reaches_the_offered_device() {
         let received = Arc::new(Mutex::new(Vec::new()));
-        install(Arc::new(Recorder(received.clone())));
+        let sink: Arc<dyn PenSink> = Arc::new(Recorder(received.clone()));
         let sample = PenSample {
             x: 12,
             y: 34,
@@ -88,7 +93,8 @@ mod tests {
             tilt_y: 20,
             tool: 1,
         };
-        assert!(emit(sample));
+        assert!(!offer(None, sample));
+        assert!(offer(Some(&sink), sample));
         assert_eq!(received.lock().unwrap().as_slice(), &[sample]);
     }
 }

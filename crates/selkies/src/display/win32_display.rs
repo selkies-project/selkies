@@ -362,11 +362,8 @@ pub fn default_dynamic_outputs() {
     if dynamic.is_empty() {
         return;
     }
-    let Some((target_w, target_h)) = fit_mode(&dynamic[0].name, 1920, 1080, None)
-        .or_else(|| Some((dynamic[0].width, dynamic[0].height)))
-    else {
-        return;
-    };
+    let (target_w, target_h) = fit_mode(&dynamic[0].name, 1920, 1080, None)
+        .unwrap_or((dynamic[0].width, dynamic[0].height));
     if target_w <= 0 || target_h <= 0 {
         return;
     }
