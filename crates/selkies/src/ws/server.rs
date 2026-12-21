@@ -1886,6 +1886,39 @@ impl WsService {
         self.tell_everyone(&message).await;
     }
 
+    /// Update the realized stream resolution of `display_id` from an application-driven resize
+    /// (for example a renderer changing internal scale) and broadcast `stream_resolution` to
+    /// connected clients.
+    pub async fn set_stream_resolution(&self, display_id: &str, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let known = {
+            let mut st = self.st.lock();
+            let mut known = false;
+            if let Some(d) = st.displays.get_mut(display_id) {
+                d.width = width;
+                d.height = height;
+                known = true;
+            }
+            if let Some(layout) = st.layouts.get_mut(display_id) {
+                layout.w = width;
+                layout.h = height;
+                known = true;
+            }
+            if display_id == PRIMARY_DISPLAY {
+                st.seeds.display_width = width;
+                st.seeds.display_height = height;
+            }
+            known
+        };
+        // Before any page has opened the display there is nobody to tell: the seeds carry the
+        // size to the first one.
+        if known {
+            self.broadcast_stream_resolution().await;
+        }
+    }
+
     /// Send each display's realized resolution to the socket rendering that display, and the
     /// primary's to every remaining socket. The payload names its display: applying the
     /// primary's resolution on a secondary page rescales that page's canvas and input mapping.
@@ -1912,7 +1945,21 @@ impl WsService {
                 .displays
                 .get(PRIMARY_DISPLAY)
                 .filter(|d| d.width > 0 && d.height > 0)
-                .map(|d| message_for(PRIMARY_DISPLAY, d));
+                .map(|d| message_for(PRIMARY_DISPLAY, d))
+                .or_else(|| {
+                    st.layouts
+                        .get(PRIMARY_DISPLAY)
+                        .filter(|l| l.w > 0 && l.h > 0)
+                        .map(|l| {
+                            json!({
+                                "type": "stream_resolution",
+                                "width": l.w,
+                                "height": l.h,
+                                "displayId": PRIMARY_DISPLAY
+                            })
+                            .to_string()
+                        })
+                });
             (per_socket, primary)
         };
         if per_socket.is_empty() && primary.is_none() {

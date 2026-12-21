@@ -30,6 +30,7 @@
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+pub mod app;
 pub mod audio;
 pub mod client;
 pub mod flight;
