@@ -514,6 +514,130 @@ for (const trackpad of [true, false]) {
     }
 }
 
+/** Where a direct-touch drag from (200, 200) to (250, 200) was held and where its button was first released, once `join` lands more fingers. */
+function dragJoined(join: (input: Input, a: Finger) => void): { heldAt: string; releasedAt: string } {
+    const { input, sent } = makeInput(false);
+    const a0 = touch(1, 200, 200);
+    fire(input, 'touchstart', [a0], [a0]);
+    for (let i = 1; i <= 10; i++) {
+        advance(16);
+        const a = touch(1, 200 + 5 * i, 200);
+        fire(input, 'touchmove', [a], [a]);
+    }
+    advance(16);
+    join(input, touch(1, 250, 200));
+    advance(1000);
+    let held = false, heldAt = '', releasedAt = '';
+    for (const [, msg] of sent) {
+        const p = msg.split(',');
+        if (p[0] !== 'm' && p[0] !== 'm2') continue;
+        const down = (Number(p[3]) & 1) === 1;
+        const at = p[0] === 'm' ? `${p[1]},${p[2]}` : heldAt;
+        if (held && !down) { releasedAt = at; break; }
+        if (down) heldAt = at;
+        held = down;
+    }
+    return { heldAt, releasedAt };
+}
+
+{
+    // A second finger joins the drag, and the two then scroll: the pointer goes
+    // between them, and the drag must not be carried there.
+    const r = dragJoined((input, a) => {
+        const b = touch(2, 450, 400);
+        fire(input, 'touchstart', [b], [a, b]);
+        for (let i = 1; i <= 10; i++) {
+            advance(16);
+            const a2 = touch(1, 250, 200 - 10 * i), b2 = touch(2, 450, 400 - 10 * i);
+            fire(input, 'touchmove', [a2, b2], [a2, b2]);
+        }
+        advance(16);
+        fire(input, 'touchend', [touch(1, 250, 100), touch(2, 450, 300)], []);
+    });
+    check('direct touch: a drag a second finger joins is released where the dragging finger is, not between the fingers',
+          r.releasedAt !== '' && r.releasedAt === r.heldAt, `held at ${r.heldAt}, released at ${r.releasedAt || 'nowhere'}`);
+}
+{
+    // A second finger lands on a drag and both lift without moving: no wheel
+    // click ever comes, and the button must not stay down.
+    const r = dragJoined((input, a) => {
+        const b = touch(2, 450, 400);
+        fire(input, 'touchstart', [b], [a, b]);
+        advance(40);
+        fire(input, 'touchend', [a, b], []);
+    });
+    check('direct touch: a drag a second finger joins is released though the fingers lift without moving',
+          r.releasedAt !== '' && r.releasedAt === r.heldAt, `held at ${r.heldAt}, released at ${r.releasedAt || 'nowhere'}`);
+}
+{
+    // A mouse holds the left button when two fingers land and scroll: no finger
+    // holds it, and no wheel click may go out with it held.
+    const { input, sent } = makeInput(false);
+    input.buttonMask = 1;
+    const a0 = touch(1, 400, 500), b0 = touch(2, 500, 500);
+    fire(input, 'touchstart', [a0, b0], [a0, b0]);
+    for (let i = 1; i <= 10; i++) {
+        advance(16);
+        const a = touch(1, 400, 500 - 10 * i), b = touch(2, 500, 500 - 10 * i);
+        fire(input, 'touchmove', [a, b], [a, b]);
+    }
+    advance(16);
+    fire(input, 'touchend', [touch(1, 400, 400), touch(2, 500, 400)], []);
+    advance(1000);
+    const wheels = sent.filter(([, m]) => { const p = m.split(','); return (p[0] === 'm' || p[0] === 'm2') && (Number(p[3]) & 0xd8) !== 0; });
+    const held = wheels.filter(([, m]) => (Number(m.split(',')[3]) & 1) !== 0);
+    check('direct touch: a scroll begun while a mouse holds the left button sends no wheel click with it held',
+          wheels.length > 0 && held.length === 0, `${wheels.length} wheel clicks, ${held.length} with the left button`);
+}
+{
+    // A finger brushes the glass mid-drag and lifts: the drag goes on, released
+    // once, where its own finger lifts at last.
+    const { input, sent } = makeInput(false);
+    const a0 = touch(1, 200, 200);
+    fire(input, 'touchstart', [a0], [a0]);
+    for (let i = 1; i <= 10; i++) {
+        advance(16);
+        const a = touch(1, 200 + 5 * i, 200);
+        fire(input, 'touchmove', [a], [a]);
+    }
+    advance(16);
+    const b = touch(2, 450, 400);
+    fire(input, 'touchstart', [b], [touch(1, 250, 200), b]);
+    advance(30);
+    fire(input, 'touchend', [b], [touch(1, 250, 200)]);
+    for (let i = 1; i <= 10; i++) {
+        advance(16);
+        const a = touch(1, 250 + 5 * i, 200);
+        fire(input, 'touchmove', [a], [a]);
+    }
+    advance(16);
+    fire(input, 'touchend', [touch(1, 300, 200)], []);
+    advance(1000);
+    const releases: string[] = [];
+    let held = false;
+    for (const [, msg] of sent) {
+        const p = msg.split(',');
+        if (p[0] !== 'm' && p[0] !== 'm2') continue;
+        const down = (Number(p[3]) & 1) === 1;
+        if (held && !down) releases.push(p[0] === 'm' ? `${p[1]},${p[2]}` : 'relative');
+        held = down;
+    }
+    const end = desktopAt(300, 200);
+    check('direct touch: a finger brushing the glass mid-drag leaves the drag going, released where its finger lifts',
+          releases.length === 1 && releases[0] === end, `released at ${releases.join(' ') || 'nowhere'}, lift at ${end}`);
+}
+{
+    // Two more fingers land in one event: the drag ends, and not under them.
+    const r = dragJoined((input, a) => {
+        const b = touch(2, 450, 400), c = touch(3, 500, 450);
+        fire(input, 'touchstart', [b, c], [a, b, c]);
+        advance(40);
+        fire(input, 'touchend', [a, b, c], []);
+    });
+    check('direct touch: a drag two fingers join at once is released where the dragging finger is',
+          r.releasedAt !== '' && r.releasedAt === r.heldAt, `held at ${r.heldAt}, released at ${r.releasedAt || 'nowhere'}`);
+}
+
 /** A wheel event as the page receives it. */
 const wheel = (deltaY: number, ctrlKey: boolean, deltaMode = 0): WheelEvent => standIn<WheelEvent>({
     type: 'wheel', deltaY, deltaX: 0, deltaMode, ctrlKey, target: element, preventDefault() {},
@@ -964,6 +1088,73 @@ const placements = (sent: Sent): string[] => sent.filter(([, m]) => m.startsWith
     const moved = travel(sent);
     check('one-finger scroll: trackpad mode keeps moving the pointer',
           n.down + n.up + n.left + n.right === 0 && moved[1] < 0, `${JSON.stringify(n)} moved ${String(moved)}`);
+}
+
+// --- a two-finger gesture acts where the fingers are ---------------------------
+
+/** Where a direct-touch tap at client (x, y) puts the desktop's pointer, as `x,y`. */
+function desktopAt(x: number, y: number): string {
+    const { input, sent } = makeInput(false);
+    fire(input, 'touchstart', [touch(1, x, y)], [touch(1, x, y)]);
+    advance(40);
+    fire(input, 'touchend', [touch(1, x, y)], []);
+    advance(300);
+    return sent.find(([, m]) => m.startsWith('m,'))?.[1].split(',').slice(1, 3).join(',') ?? 'none';
+}
+
+/** Where the last absolute pointer message before the first wheel click put the pointer, as `x,y`. */
+function pointerAtFirstClick(sent: Sent): string {
+    let at = 'nowhere';
+    let prev = 0;
+    for (const [, msg] of sent) {
+        const p = msg.split(',');
+        if (p[0] === 'm') at = `${p[1]},${p[2]}`;
+        if (p[0] !== 'm' && p[0] !== 'm2') continue;
+        const mask = Number(p[3]);
+        if ((mask & 24) !== 0 && (prev & 24) === 0) return at;
+        prev = mask;
+    }
+    return 'no click';
+}
+
+{
+    // Where the desktop takes a tap at the gestures' midpoint (600, 400), the pinch's center.
+    const center = desktopAt(600, 400);
+    const away = (input: Input): void => {
+        fire(input, 'touchstart', [touch(9, 100, 100)], [touch(9, 100, 100)]);
+        advance(40);
+        fire(input, 'touchend', [touch(9, 100, 100)], []);
+        advance(1000);
+    };
+    {
+        const { input, sent } = makeInput(false);
+        away(input);
+        sent.length = 0;
+        pinch(input, 100, 200, 30);
+        const at = pointerAtFirstClick(sent);
+        check('direct touch: a pinch zooms with the pointer between the fingers, not where the last tap left it',
+              at === center, `${at}, center ${center}`);
+    }
+    {
+        // The fingers go up 5 px a step from (550, 400) and (650, 400); the scroll
+        // starts once they have moved TWO_FINGER_SLOP_PX, between 395 and 385.
+        const { input, sent } = makeInput(false);
+        away(input);
+        sent.length = 0;
+        swipe(input, 0, -200, 40, 550, 400);
+        const [x, y] = pointerAtFirstClick(sent).split(',').map(Number);
+        const [, top] = desktopAt(600, 385).split(',').map(Number);
+        const [, bottom] = desktopAt(600, 395).split(',').map(Number);
+        check('direct touch: a two-finger scroll scrolls with the pointer between the fingers',
+              x === Number(center.split(',')[0]) && y >= top && y <= bottom, `${x},${y}, center x ${center}, y ${top}..${bottom}`);
+    }
+    for (const gesture of ['pinch', 'scroll']) {
+        // A touchpad's gesture acts at its pointer: nothing places it first.
+        const { input, sent } = makeInput(true);
+        if (gesture === 'pinch') pinch(input, 100, 200, 30); else swipe(input, 0, -200, 40, 550, 400);
+        check(`trackpad: a two-finger ${gesture} acts where the pointer is, without moving it`,
+              pointerAtFirstClick(sent) === 'nowhere', pointerAtFirstClick(sent));
+    }
 }
 
 process.exit(failed === 0 ? 0 : 1);
