@@ -632,6 +632,14 @@ async fn retiring_secondary_crops_non_8_aligned_primary_to_requested_size() {
         primary_entry.width = 2506;
         primary_entry.height = 1406;
         st.displays.insert("primary".into(), primary_entry);
+        let mut secondary_entry = crate::ws::state::DisplayState::new(&seeds, None, false, None);
+        secondary_entry.width = 1280;
+        secondary_entry.height = 1024;
+        st.displays.insert("display2".into(), secondary_entry);
+        st.pipelines.insert(
+            "display2".into(),
+            FakePipeline::new(&rig.log, "display2", 1280, 1024, Some((0, 0))).capturing(),
+        );
         st.primary_dims = Some((2506, 1406));
         st.layouts
             .insert("primary".into(), Layout::new(1280, 0, 2506, 1406));
@@ -639,7 +647,7 @@ async fn retiring_secondary_crops_non_8_aligned_primary_to_requested_size() {
             .insert("display2".into(), Layout::new(0, 0, 1280, 1024));
     }
 
-    rig.service.reconfigure_displays().await;
+    rig.service.stop_display_media("display2").await;
 
     let steps = rig.steps();
     assert!(

@@ -744,10 +744,15 @@ impl MediaPipeline for Handle {
         // poll trails about 30 frames, leaving new bands out of frame.
         let capture = p.capture.clone();
         match tokio::task::spawn_blocking(move || capture.update_capture_region(0, 0, 0, 0)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(target: "webrtc", "Capture re-follow after resize failed: {e}"),
-            Err(e) => warn!(target: "webrtc", "Capture re-follow after resize failed: {e}"),
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => {
+                warn!(target: "webrtc", "Capture re-follow after resize failed ({e}); restarting capture.");
+            }
+            Err(e) => {
+                warn!(target: "webrtc", "Capture re-follow after resize failed ({e}); restarting capture.");
+            }
         }
+        self.restart_screen().await;
     }
 
     fn geometry(&self) -> (i32, i32, Option<(i32, i32)>) {

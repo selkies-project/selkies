@@ -177,19 +177,9 @@ impl WebRtcService {
             .await;
         match realized {
             Some((realized_w, realized_h)) => {
-                let (stream_w, stream_h) = Self::apply_realized_primary(
-                    &pipeline, target_w, target_h, realized_w, realized_h,
-                )
-                .await;
-                {
-                    let mut st = self.st.lock();
-                    st.last_resize_success = true;
-                    st.last_resize_request = Some((target_w, target_h));
-                    if let Some(d) = st.displays.get_mut("primary") {
-                        d.width = stream_w;
-                        d.height = stream_h;
-                    }
-                }
+                let (stream_w, stream_h) = self
+                    .apply_realized_primary(&pipeline, target_w, target_h, realized_w, realized_h)
+                    .await;
                 self.engine
                     .send_remote_resolution(&format!("{stream_w}x{stream_h}"), "primary");
             }
@@ -205,6 +195,7 @@ impl WebRtcService {
     /// a mode rounded past the request (RandR's 8-pixel cells) streams the requested size from its
     /// origin so the page draws it 1:1, while an exact or clamped mode follows the root.
     async fn apply_realized_primary(
+        &self,
         pipeline: &Arc<dyn MediaPipeline>,
         target_w: i32,
         target_h: i32,
@@ -228,6 +219,13 @@ impl WebRtcService {
         };
         let (_, _, region) = pipeline.geometry();
         pipeline.set_geometry(stream_w, stream_h, region);
+        let mut st = self.st.lock();
+        st.last_resize_success = true;
+        st.last_resize_request = Some((target_w, target_h));
+        if let Some(d) = st.displays.get_mut("primary") {
+            d.width = stream_w;
+            d.height = stream_h;
+        }
         (stream_w, stream_h)
     }
 
@@ -539,22 +537,17 @@ impl WebRtcService {
             .await;
         let (stream_w, stream_h) = match realized {
             Some((realized_w, realized_h)) => {
-                let (sw, sh) =
-                    Self::apply_realized_primary(pipeline, p_w, p_h, realized_w, realized_h).await;
-                let mut st = self.st.lock();
-                st.last_resize_success = true;
-                st.last_resize_request = Some((p_w, p_h));
-                if let Some(d) = st.displays.get_mut("primary") {
-                    d.width = sw;
-                    d.height = sh;
-                }
-                (sw, sh)
+                self.apply_realized_primary(pipeline, p_w, p_h, realized_w, realized_h)
+                    .await
             }
             None => {
                 error!(target: "webrtc", "resize_display('{p_w}x{p_h}') reported failure");
                 self.st.lock().last_resize_success = false;
                 pipeline.follow_root().await;
                 pipeline.set_geometry(p_w, p_h, None);
+                if pipeline.is_running() {
+                    pipeline.restart_screen().await;
+                }
                 (p_w, p_h)
             }
         };
