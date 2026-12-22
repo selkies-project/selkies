@@ -291,16 +291,32 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         res.check(`[${tag}] the changed pattern shows its exact colors again within ${EXACT_S + SLACK_S} s of going still`,
             again !== null && again <= EXACT_S + SLACK_S + (showsAfter ?? 0), { again, ...after });
 
-        // A second page joining the stream is sent the whole picture too, which the first holds already.
+        // A second page joining the stream is sent the whole picture too, which the first holds already
+        // and keeps through the key frame the second is given.
+        const firstPlace = place;
+        let joining = true;
+        const kept = (async (): Promise<Compared & { looks: number }> => {
+            let looks = 0;
+            for (;;) {
+                const was = await compare(page, firstPlace, dpr, changed, background);
+                looks++;
+                if (was.off > 0 || !joining) return { ...was, looks };
+                await sleep(30);
+            }
+        })();
         const second = await ctx.newPage();
         await second.goto(`${url}/`, { waitUntil: 'load' });
         const joined = mode === 'webrtc' ? await waitWrVideo(second, 45) : await waitWsVideo(second, 45);
         const there = joined ? await fitted(second, dpr) : null;
+        const [joinedExact, seenJoined] = oneToOne(there, dpr)
+            ? await waitExact(second, there, dpr, changed, background, EXACT_S + SLACK_S + 5) : [null, null];
+        joining = false;
+        const stood = await kept;
         if (!oneToOne(there, dpr)) {
             res.check(`[${tag}] a second page plays the stream, one pixel to each device pixel`, false, { joined, there });
             return;
         }
-        const [joinedExact, seenJoined] = await waitExact(second, there, dpr, changed, background, EXACT_S + SLACK_S + 5);
+        res.check(`[${tag}] the first page keeps its exact colors as a second one joins`, stood.off === 0, stood);
         res.check(`[${tag}] a second page joining shows the exact colors within ${EXACT_S + SLACK_S} s`,
             joinedExact !== null && joinedExact <= EXACT_S + SLACK_S, { joinedExact, ...seenJoined });
         if (!toggle) return;
@@ -343,9 +359,6 @@ async function driveTwo(res: Checks, host: Host, url: string, tag: string, mode:
             const place = video ? await fitted(page, 1) : null;
             res.check(`[${tag}] ${name} plays, one pixel to each device pixel`, oneToOne(place, 1), { video, place });
             if (!oneToOne(place, 1)) return;
-            // Over WebRTC the output takes the first page's size a while after its stream does, and the
-            // second display is placed beside the output, not the stream.
-            if (i === 0 && wayland && mode === 'webrtc') await host.saw("Wayland realized geometry for 'primary': 1280x720", 20);
             shown.push({ name, page, place, target: { wayland, output: i, left: i * FRAME.width, ...(display ? { display } : {}) } });
         }
         if (gpu && !await zeroCopy(res, host, tag)) return;
@@ -375,9 +388,6 @@ async function driveTwo(res: Checks, host: Host, url: string, tag: string, mode:
 // an -off suffix drives the setting off, a -cpu one the software encoder, a
 // -dpr2 one a page of two device pixels to the CSS pixel, a -gpu one Wayland's
 // zero-copy session, a -two one two displays; -gpu goes with the others.
-// The drivers' table leaves out the WebRTC ones of the last three: Chromium asks
-// for key frames for seconds after a WebRTC stream goes still, each starts the
-// tiles over, and a check that falls among them reads the video in between.
 const SELECTORS = ['x11-ws-chromium', 'x11-ws-firefox', 'x11-ws-webkit', 'x11-wr-chromium', 'x11-wr-firefox', 'x11-wr-webkit',
     'wl-ws-chromium', 'wl-ws-firefox', 'wl-ws-webkit', 'wl-wr-chromium', 'wl-wr-firefox', 'wl-wr-webkit',
     'x11-ws-chromium-cpu', 'x11-wr-chromium-cpu', 'x11-ws-chromium-dpr2', 'x11-wr-firefox-dpr2', 'x11-ws-firefox-dpr2',
