@@ -8,11 +8,13 @@
 # curl retries 429 and 5xx by itself and honors their Retry-After, but GitHub
 # reports a secondary rate limit as 403, and a release download whose signed
 # address has expired as 618, which curl treats as hard failures. Each attempt
-# starts over from the URL, so it is given a new address. This loop reads Retry-After off that response and sleeps for it, falling back
-# to a widening delay when the header is absent.
+# starts over from the URL, so it is given a new address. This loop reads
+# Retry-After off that response and sleeps for it, falling back to a widening
+# delay when the header is absent.
 #
 # A SHA-256, where given, is what the download has to hash to: a file that does
-# not is removed and the fetch fails.
+# not, such as a page a busy server sends in its place, is removed and counts as
+# a failed attempt.
 #
 # Usage: fetch.sh <url> <output-path> [sha256]
 
@@ -26,15 +28,16 @@ BACKOFF="${FETCH_BACKOFF:-30}"
 
 attempt=1
 while :; do
+    why=
     headers="$(mktemp)"
     if curl --proto '=https' -fsSL --retry 3 --retry-max-time 120 --connect-timeout 30 -D "${headers}" -o "${OUT}" "${URL}"; then
-        rm -f "${headers}"
-        [ -z "${SHA256}" ] && exit 0
         actual="$(sha256sum "${OUT}" | cut -d' ' -f1)"
-        [ "${actual}" = "${SHA256}" ] && exit 0
+        if [ "${actual}" = "${SHA256:-${actual}}" ]; then
+            rm -f "${headers}"
+            exit 0
+        fi
+        why=", $(wc -c < "${OUT}") bytes that hash to ${actual}, not ${SHA256}"
         rm -f "${OUT}"
-        echo "fetch: ${URL} hashes to ${actual}, not ${SHA256}" >&2
-        exit 1
     fi
     # The last status line and Retry-After win: -L means redirects add their own
     status="$(awk 'tolower($0) ~ /^http\// { s = $2 } END { print s }' "${headers}")"
@@ -42,13 +45,13 @@ while :; do
     rm -f "${headers}"
 
     if [ "${attempt}" -ge "${ATTEMPTS}" ]; then
-        echo "fetch: giving up on ${URL} after ${attempt} attempts (HTTP ${status:-?})" >&2
+        echo "fetch: giving up on ${URL} after ${attempt} attempts (HTTP ${status:-?}${why})" >&2
         exit 1
     fi
     case "${delay}" in
         '' | *[!0-9]*) delay="$((BACKOFF * attempt))" ;;
     esac
-    echo "fetch: HTTP ${status:-?} for ${URL}, waiting ${delay}s (attempt ${attempt}/${ATTEMPTS})" >&2
+    echo "fetch: HTTP ${status:-?}${why} for ${URL}, waiting ${delay}s (attempt ${attempt}/${ATTEMPTS})" >&2
     sleep "${delay}"
     attempt="$((attempt + 1))"
 done
