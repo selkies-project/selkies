@@ -15,14 +15,16 @@
 # xvfb-hotplug-outputs gives the server spare outputs with CRTCs of their own
 # that Selkies plugs in as a display is added; xvfb-syncobj-present lets a DRI3
 # client synchronize its presents explicitly, as the NVIDIA driver's must;
-# xvfb-vblank-rate runs the vblank the server fakes at the rate the session is
-# captured at, to the millihertz; xvfb-vidmode tells a GLX client that rate
-# through XFree86-VidModeExtension, which Mesa's glXGetMscRateOML reads;
-# xvfb-zero-copy-semaphore signals a GPU semaphore the capture shares with
-# glamor after its blit, so the encoder waits for it on the GPU rather than on
-# the CPU; and xvfb-zero-copy-shared-framebuffer keeps a system-memory screen in
-# a memfd the capture reads in place, told where it changed without a round
-# trip. The bundle and the images run this one build (addons/base installs it).
+# xvfb-tablet adds a stylus and an eraser XTEST drives, so a browser's pen
+# keeps its pressure and tilt; xvfb-vblank-rate runs the vblank the server
+# fakes at the rate the session is captured at, to the millihertz;
+# xvfb-vidmode tells a GLX client that rate through XFree86-VidModeExtension,
+# which Mesa's glXGetMscRateOML reads; xvfb-zero-copy-semaphore signals a GPU
+# semaphore the capture shares with glamor after its blit, so the encoder
+# waits for it on the GPU rather than on the CPU; and
+# xvfb-zero-copy-shared-framebuffer keeps a system-memory screen in a memfd
+# the capture reads in place, told where it changed without a round trip. The
+# bundle and the images run this one build (addons/base installs it).
 #
 # The servers run beside the host's GPU driver in one process (glamor loads the
 # host's EGL, and with it the libraries that driver links), so they carry no

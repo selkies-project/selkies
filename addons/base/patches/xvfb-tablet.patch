@@ -1,0 +1,152 @@
+xvfb: give a pen a tablet: a stylus and an eraser XTEST drives
+
+Xvfb has a mouse and a keyboard alone, so a pen fed to it is a mouse:
+nothing carries its pressure, its tilt or which end touches.
+
+- Two more devices, "Xvfb pen stylus" and "Xvfb pen eraser", have the axes,
+  labels and ranges Wacom's driver and Xwayland give theirs: x and y over the
+  whole screen, pressure, tilt and the wheel that carries an art pen's
+  rotation. Toolkits tell a pen and an eraser from the names.
+- A client drives them with XTEST's device requests, which take any device's
+  valuators as 32-bit integers in its own ranges. The devices are attached to
+  the core pointer, so they move it, and their button 1 is its button 1.
+- XTestFakeInput accepted proximity events and dropped them; it now delivers
+  them.
+- A screen resized through RandR updates the desktop's size, which the x and y
+  ranges span; it kept the size the server started with.
+- A resize that leaves the pointer off every CRTC moves each pointer device
+  back onto one. A tablet out of proximity is left out: its motion would have
+  an application take up the eraser.
+
+diff --git a/Xext/randr/rrpointer.c b/Xext/randr/rrpointer.c
+index 25a33f2..a811802 100644
+--- a/Xext/randr/rrpointer.c
++++ b/Xext/randr/rrpointer.c
+@@ -94,7 +94,10 @@ RRPointerScreenConfigured(ScreenPtr pScreen)
+     DeviceIntPtr pDev;
+ 
+     for (pDev = inputInfo.devices; pDev; pDev = pDev->next) {
+-        if (IsPointerDevice(pDev)) {
++        /* A tablet out of proximity reports nothing, least of all a motion
++         * that would make a client take up its tool */
++        if (IsPointerDevice(pDev) &&
++            (!pDev->proximity || pDev->proximity->in_proximity)) {
+             pRoot = InputDevCurrentRootWindow(pDev);
+             pCurrentScreen = pRoot ? pRoot->drawable.pScreen : NULL;
+ 
+diff --git a/Xext/xtest/xtest.c b/Xext/xtest/xtest.c
+index 498c6a9..975c6bb 100644
+--- a/Xext/xtest/xtest.c
++++ b/Xext/xtest/xtest.c
+@@ -168,6 +168,13 @@ XTestDeviceSendEvents(DeviceIntPtr dev,
+         nevents =
+             GetKeyboardEvents(xtest_evlist, dev, type, detail);
+         break;
++    /* ProcXTestFakeInput's core numbering of the XI event types */
++    case XI_ProximityIn - XI_DeviceKeyPress + KeyPress:
++        nevents = GetProximityEvents(xtest_evlist, dev, ProximityIn, mask);
++        break;
++    case XI_ProximityOut - XI_DeviceKeyPress + KeyPress:
++        nevents = GetProximityEvents(xtest_evlist, dev, ProximityOut, mask);
++        break;
+     }
+ 
+     for (i = 0; i < nevents; i++)
+diff --git a/hw/vfb/InitInput.c b/hw/vfb/InitInput.c
+index fca10cd..088f9c3 100644
+--- a/hw/vfb/InitInput.c
++++ b/hw/vfb/InitInput.c
+@@ -135,6 +135,61 @@ vfbMouseProc(DeviceIntPtr pDevice, int onoff)
+ #undef NAXES
+ }
+ 
++/*
++ * A pen's tip or its eraser, driven through XTEST. The axes and their ranges
++ * are those of xf86-input-wacom and Xwayland, which toolkits expect.
++ */
++static int
++vfbTabletProc(DeviceIntPtr pDevice, int onoff)
++{
++#define NBUTTONS 7
++#define NAXES 6
++    static const struct {
++        const char *label;
++        int min, max, resolution;
++    } axes[NAXES] = {
++        { AXIS_LABEL_PROP_ABS_X, 0, 262143, 10000 },
++        { AXIS_LABEL_PROP_ABS_Y, 0, 262143, 10000 },
++        { AXIS_LABEL_PROP_ABS_PRESSURE, 0, 65535, 1 },
++        { AXIS_LABEL_PROP_ABS_TILT_X, -64, 63, 57 },
++        { AXIS_LABEL_PROP_ABS_TILT_Y, -64, 63, 57 },
++        { AXIS_LABEL_PROP_ABS_WHEEL, -900, 899, 1 },
++    };
++    BYTE map[NBUTTONS + 1];
++    Atom btn_labels[NBUTTONS] = { 0 };
++    Atom axes_labels[NAXES];
++
++    switch (onoff) {
++    case DEVICE_INIT:
++        for (int i = 0; i <= NBUTTONS; ++i)
++            map[i] = i;
++        for (int i = 0; i < NAXES; ++i)
++            axes_labels[i] = XIGetKnownProperty(axes[i].label);
++
++        if (!InitButtonClassDeviceStruct(pDevice, NBUTTONS, btn_labels, map) ||
++            !InitValuatorClassDeviceStruct(pDevice, NAXES, axes_labels,
++                                           GetMotionHistorySize(), Absolute) ||
++            !InitPtrFeedbackClassDeviceStruct(pDevice, (PtrCtrlProcPtr) NoopDDA) ||
++            !InitProximityClassDeviceStruct(pDevice))
++            return BadAlloc;
++        pDevice->proximity->in_proximity = FALSE;
++        for (int i = 0; i < NAXES; ++i)
++            InitValuatorAxisStruct(pDevice, i, axes_labels[i], axes[i].min,
++                                   axes[i].max, axes[i].resolution, 0,
++                                   axes[i].resolution, Absolute);
++        break;
++    case DEVICE_ON:
++        pDevice->public.on = TRUE;
++        break;
++    case DEVICE_OFF:
++        pDevice->public.on = FALSE;
++        break;
++    }
++    return Success;
++#undef NBUTTONS
++#undef NAXES
++}
++
+ void
+ InitInput(int argc, char *argv[])
+ {
+@@ -147,6 +202,10 @@ InitInput(int argc, char *argv[])
+     AssignTypeAndName(p, xiclass, "Xvfb mouse");
+     xiclass = dixAddAtom(XI_KEYBOARD);
+     AssignTypeAndName(k, xiclass, "Xvfb keyboard");
++    p = AddInputDevice(serverClient, vfbTabletProc, TRUE);
++    AssignTypeAndName(p, dixAddAtom("STYLUS"), "Xvfb pen stylus");
++    p = AddInputDevice(serverClient, vfbTabletProc, TRUE);
++    AssignTypeAndName(p, dixAddAtom("ERASER"), "Xvfb pen eraser");
+     (void) mieqInit();
+ }
+ 
+diff --git a/hw/vfb/InitOutput.c b/hw/vfb/InitOutput.c
+index b45a67b..546529e 100644
+--- a/hw/vfb/InitOutput.c
++++ b/hw/vfb/InitOutput.c
+@@ -38,6 +38,7 @@ from The Open Group.
+ 
+ #include "dix/colormap_priv.h"
+ #include "dix/dix_priv.h"
++#include "dix/input_priv.h"
+ #include "dix/screenint_priv.h"
+ #include "include/extinit.h"
+ #include "mi/mi_priv.h"
+@@ -1224,6 +1225,8 @@ vfbRRScreenSetSize(ScreenPtr  pScreen,
+     pScreen->height = height;
+     pScreen->mmWidth = mmWidth;
+     pScreen->mmHeight = mmHeight;
++    // What the x and y ranges of an absolute device span
++    update_desktop_dimensions();
+ 
+     // Restore the ability to update screen, now with new dimensions
+     SetRootClip(pScreen, ROOT_CLIP_FULL);
