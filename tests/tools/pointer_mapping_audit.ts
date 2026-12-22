@@ -83,7 +83,7 @@ function layOut({ transport, density, alignment, css, realized, floor = 0 }: Pag
         width: webSocket ? 0 : stream[0], height: webSocket ? 0 : stream[1],
         ...(webSocket ? {} : { videoWidth: stream[0], videoHeight: stream[1] }),
         offsetWidth: width, offsetHeight: height,
-        style: { objectFit: 'fill' } as Record<string, string>, parentElement: null,
+        style: { objectFit: 'fill' }, parentElement: null,
         getBoundingClientRect: () => ({
             left: rect.left + (parseFloat(sink.style.left) || 0),
             top: rect.top + (parseFloat(sink.style.top) || 0),
