@@ -19,11 +19,11 @@
   "dependencies": {
     "html-minifier-next": "^9.1.4",
     "libopus-wasm": "^0.5.1",
-    "vite": "^8.4.2"
+    "vite": "^8.4.4"
   },
   "devDependencies": {
     "@codecov/rollup-plugin": "^2.0.1",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "css-what": "^8.1.0",
