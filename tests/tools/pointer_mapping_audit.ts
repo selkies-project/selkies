@@ -33,8 +33,9 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 
 /** The core function `name`, run over `scope` in place of the module's own variables. */
 function coreFunction(file: string, name: string, scope: Record<string, unknown>): (...args: number[]) => void {
+    const decl = declaration(readSource(file), name);
     const build: unknown = vm.runInThisContext(
-        `(function (${Object.keys(scope).join(', ')}) { return ${declaration(readSource(file), name)}; })`, { filename: file });
+        `(function (${Object.keys(scope).join(', ')}) { ${decl}; return ${name}; })`, { filename: file });
     if (typeof build !== 'function') throw new Error(`${name} is not a function`);
     const run: unknown = Reflect.apply(build, undefined, Object.values(scope));
     if (typeof run !== 'function') throw new Error(`${name} is not a function`);

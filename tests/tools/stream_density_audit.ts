@@ -346,6 +346,17 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
     check('autoStreamBox allowExact=false falls back to target box',
         !disallowed.exact && disallowed.width === 1920 && disallowed.height === 1080,
         JSON.stringify(disallowed));
+
+    // Capped auto-resolution target smaller than container centers the fallback box.
+    const cappedFallback = autoStreamBox({
+        streamWidth: 4080, streamHeight: 2096,
+        containerWidth: 2560, containerHeight: 1316,
+        targetWidth: 2040, targetHeight: 1048, dpr: 2,
+    });
+    check('autoStreamBox capped fallback centers within larger container',
+        !cappedFallback.exact && cappedFallback.width === 2040 && cappedFallback.height === 1048
+        && cappedFallback.left === 260 && cappedFallback.top === 134,
+        JSON.stringify(cappedFallback));
 }
 
 console.log(`\n[stream-density] ${failed ? 'FAILED' : 'OK'}`);

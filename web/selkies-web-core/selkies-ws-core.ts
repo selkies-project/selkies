@@ -4559,8 +4559,8 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
       overlayInput.style.position = 'absolute';
   }
 
-  const leftOffset = box.exact ? box.left : (container ? Math.floor((containerWidth - box.width) / 2) : 0);
-  const topOffset = box.exact ? box.top : (container ? Math.floor((containerHeight - box.height) / 2) : 0);
+  const leftOffset = box.left;
+  const topOffset = box.top;
 
   canvas.style.position = 'absolute';
   canvas.style.top = `${topOffset}px`;

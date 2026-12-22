@@ -141,6 +141,9 @@ export function floorStreamSize(width: number, height: number, floor: number, al
   return [up(width), up(height)];
 }
 
+/** Tolerance in device pixels for 1:1 stream-to-box fill and offset checks. */
+export const STREAM_FILL_TOLERANCE = 0.5;
+
 /**
  * Whether a stream drawn over a CSS box shows one stream pixel per CSS pixel
  * times the density, so that multiplying a position in the box by the density
@@ -157,9 +160,6 @@ export function floorStreamSize(width: number, height: number, floor: number, al
  * @param cssHeight
  * @param density Stream pixels per CSS pixel the request was built with.
  */
-/** Tolerance in device pixels for 1:1 stream-to-box fill and offset checks. */
-export const STREAM_FILL_TOLERANCE = 0.5;
-
 export function streamFillsBox(width: number, height: number, cssWidth: number, cssHeight: number, density: number): boolean {
   return Math.abs(width - cssWidth * density) <= STREAM_FILL_TOLERANCE && Math.abs(height - cssHeight * density) <= STREAM_FILL_TOLERANCE;
 }
@@ -203,7 +203,8 @@ export interface AutoStreamBox {
  * margin (`-0.5..16` device px under the container), returns exact 1:1 physical
  * pixel CSS dimensions (`streamWidth / dpr` x `streamHeight / dpr`) centered
  * on whole device pixels rather than stretching across the alignment gap.
- * Otherwise falls back to the rounded target box at `(0, 0)` so oversized
+ * Otherwise falls back to the rounded target box centered within the
+ * container (clamped to `0` when the target fills or exceeds it) so oversized
  * streams scale down rather than clipping edges.
  */
 export function autoStreamBox(input: AutoStreamBoxInput): AutoStreamBox {
@@ -223,20 +224,11 @@ export function autoStreamBox(input: AutoStreamBoxInput): AutoStreamBox {
     && streamWidth > 0 && streamHeight > 0
     && dw >= -STREAM_FILL_TOLERANCE && dw <= AUTO_ALIGNMENT_MARGIN
     && dh >= -STREAM_FILL_TOLERANCE && dh <= AUTO_ALIGNMENT_MARGIN;
-  if (exact) {
-    const width = streamWidth / dpr;
-    const height = streamHeight / dpr;
-    const left = Math.max(0, Math.round(((containerWidth - width) / 2) * dpr) / dpr) || 0;
-    const top = Math.max(0, Math.round(((containerHeight - height) / 2) * dpr) / dpr) || 0;
-    return { width, height, left, top, exact: true };
-  }
-  return {
-    width: Math.round(targetWidth),
-    height: Math.round(targetHeight),
-    left: 0,
-    top: 0,
-    exact: false,
-  };
+  const width = exact ? streamWidth / dpr : Math.round(targetWidth);
+  const height = exact ? streamHeight / dpr : Math.round(targetHeight);
+  const left = Math.max(0, Math.round(((containerWidth - width) / 2) * dpr) / dpr) || 0;
+  const top = Math.max(0, Math.round(((containerHeight - height) / 2) * dpr) / dpr) || 0;
+  return { width, height, left, top, exact };
 }
 
 /** The stream box `publishedScale` measures. */
