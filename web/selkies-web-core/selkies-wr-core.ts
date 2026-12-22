@@ -2068,11 +2068,17 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 	}
 
+	/** Whether the pads' motion goes to the session: where it takes it, while this page polls gamepads. */
+	function gamepadMotionWanted(): boolean {
+		return serverGamepadMotion && (isSharedMode || isGamepadEnabled);
+	}
+
 	/**
-	 * Applies the gamepad toggle to the manager; a shared page always polls.
+	 * Applies the gamepad toggle to the manager and to motion; a shared page always polls.
 	 * @returns Whether polling is on.
 	 */
 	function toggleGamepadConnection(): boolean {
+		if (input) input.setGamepadMotion(gamepadMotionWanted());
 		if (input && input.gamepadManager) {
 			if (isSharedMode) {
 				input.gamepadManager.enable();
@@ -3361,7 +3367,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			input.displayId = displayId;
 			input.setFingerScroll(serverFingerScroll);
 			input.setPen(serverPen);
-			input.setGamepadMotion(serverGamepadMotion);
+			input.setGamepadMotion(gamepadMotionWanted());
 			input.sendMotion = (data: string): void => {
 				if (isSharedMode && isStrictViewer && !collabInputGranted) return;
 				webrtc!.sendMotionMessage(data);
@@ -3689,7 +3695,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				serverPen = !!(config && config.pen);
 				if (input) input.setPen(serverPen);
 				serverGamepadMotion = !!(config && config.gamepad_motion);
-				if (input) input.setGamepadMotion(serverGamepadMotion);
+				if (input) input.setGamepadMotion(gamepadMotionWanted());
 				if (input && input.setDisplayLayouts) {
 					input.setDisplayLayouts(latestDisplayLayouts, displayId);
 				}
@@ -3852,11 +3858,16 @@ perms = parsed;
 			 * server registered this peer with its video and audio senders paused
 			 * by the same policy, so video and audio off only mirror that here;
 			 * the microphone and webcam start their uplinks; the gamepad policy
-			 * seeds a toggle the browser has not persisted.
+			 * seeds a toggle the browser has not persisted. A dashboard shows
+			 * gamepads on until told, so any page that has them off says so.
 			 * @param serverSettings
 			 */
 			const applyStartPolicy = (serverSettings: Record<string, ServerSettingEntry>): void => {
-				if (isSharedMode || displayId !== 'primary') return;
+				if (isSharedMode) return;
+				if (displayId !== 'primary') {
+					if (!isGamepadEnabled) postSidebarButtonUpdate();
+					return;
+				}
 				const setting = (key: string): ServerSettingEntry | null => (serverSettings && serverSettings[key]) || null;
 				const startsOn = (key: string, fallback: boolean): boolean => {
 					const s = setting(key);
@@ -3894,10 +3905,9 @@ perms = parsed;
 					if (isGamepadEnabled !== wanted) {
 						isGamepadEnabled = wanted;
 						toggleGamepadConnection();
-						sidebarChanged = true;
 					}
 				}
-				if (sidebarChanged) postSidebarButtonUpdate();
+				if (sidebarChanged || !isGamepadEnabled) postSidebarButtonUpdate();
 			};
 
 			/**

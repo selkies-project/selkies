@@ -5388,7 +5388,7 @@ const initializeInput = (): void => {
   inputInstance.displayId = displayId;
   inputInstance.setFingerScroll(serverFingerScroll);
   inputInstance.setPen(serverPen);
-  inputInstance.setGamepadMotion(serverGamepadMotion);
+  inputInstance.setGamepadMotion(gamepadMotionWanted());
   inputInstance.motionBacklog = (): number => (websocket ? websocket.bufferedAmount : 0);
   inputInstance.setShortcutsEnabled(keyboardShortcuts);
 
@@ -5694,8 +5694,14 @@ async function applyOutputDevice(): Promise<void> {
 
 window.addEventListener('message', receiveMessage, false);
 
-/** Applies the gamepad toggle to the manager's polling; a shared page always polls. */
+/** Whether the pads' motion goes to the session: where it takes it, while this page polls gamepads. */
+function gamepadMotionWanted(): boolean {
+  return serverGamepadMotion && (isSharedMode || isGamepadEnabled);
+}
+
+/** Applies the gamepad toggle to the manager's polling and to motion; a shared page always polls. */
 function applyGamepadPolling(): void {
+  if (window.webrtcInput) window.webrtcInput.setGamepadMotion(gamepadMotionWanted());
   const manager = window.webrtcInput && window.webrtcInput.gamepadManager;
   if (!manager) {
     console.warn("Client: window.webrtcInput.gamepadManager not found; cannot apply the gamepad toggle.");
@@ -5721,11 +5727,16 @@ function applyGamepadPolling(): void {
  * off as well where the page's policy refuses workers (`workersBlocked`),
  * since its decoder runs in one; the
  * microphone and webcam start their uplinks; the gamepad policy seeds a
- * toggle the browser has not persisted.
+ * toggle the browser has not persisted. A dashboard shows gamepads on until
+ * told, so any page that has them off says so.
  * @param serverSettings
  */
 function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): void {
-  if (isSharedMode || displayId !== 'primary') return;
+  if (isSharedMode) return;
+  if (displayId !== 'primary') {
+    if (!isGamepadEnabled) postSidebarButtonUpdate();
+    return;
+  }
   const setting = (key: string): ServerSettingEntry | null => (serverSettings && serverSettings[key]) || null;
   const startsOn = (key: string, fallback: boolean): boolean => {
     const s = setting(key);
@@ -5767,10 +5778,9 @@ function applyStartPolicy(serverSettings: Record<string, ServerSettingEntry>): v
     if (isGamepadEnabled !== wanted) {
       isGamepadEnabled = wanted;
       applyGamepadPolling();
-      sidebarChanged = true;
     }
   }
-  if (sidebarChanged) postSidebarButtonUpdate();
+  if (sidebarChanged || !isGamepadEnabled) postSidebarButtonUpdate();
 }
 
 /** Posts `sidebarButtonStatusUpdate` with the state of every pipeline toggle to the dashboards. */
@@ -9733,7 +9743,7 @@ class WorkerWebSocket {
                 serverPen = !!payload.pen;
                 if (window.webrtcInput) window.webrtcInput.setPen(serverPen);
                 serverGamepadMotion = !!payload.gamepad_motion;
-                if (window.webrtcInput) window.webrtcInput.setGamepadMotion(serverGamepadMotion);
+                if (window.webrtcInput) window.webrtcInput.setGamepadMotion(gamepadMotionWanted());
                 if (window.webrtcInput && window.webrtcInput.setDisplayLayouts) {
                     window.webrtcInput.setDisplayLayouts(latestDisplayLayouts, displayId);
                 }

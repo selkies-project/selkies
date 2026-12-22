@@ -1936,6 +1936,7 @@ export class Input {
     /** Whether the device has reported motion, which makes the touch gamepad's pad a pad with motion. */
     _motionSeen!: boolean;
     _motionListener!: ((event: DeviceMotionEvent) => void) | null;
+    _motionAsk!: (() => void) | null;
     _fingerScrollTimer!: ReturnType<typeof setTimeout> | null;
     _fingerScrollAt!: number;
     _echoTimer!: ReturnType<typeof setTimeout> | null;
@@ -2111,6 +2112,7 @@ export class Input {
         this.gamepadMotion = false;
         this._motionSeen = false;
         this._motionListener = null;
+        this._motionAsk = null;
         this._fingerScrollTimer = null;
         /** When the stroke under way sent its last travel (`_fingerEndMs`). */
         this._fingerScrollAt = 0;
@@ -6427,12 +6429,14 @@ export class Input {
 
     /**
      * Sets whether the session's gamepad slots take a pad's motion: the
-     * display config's `gamepad_motion`. There the device's motion drives the
+     * display config's `gamepad_motion`, while the page's gamepads are on.
+     * There the device's motion drives the
      * slot of the on-screen touch gamepad's pad, which is announced with
      * motion (`js,c`'s `m`) once the device has reported any
      * (`_gamepadMotionSample`), so a device without sensors, or a permission
      * refused, announces none. iOS reports motion only once asked on a
-     * gesture, so the first touch after this asks.
+     * gesture, with a prompt, so the first touch with that gamepad on the
+     * screen asks: nothing else uses it.
      * @param enabled
      */
     setGamepadMotion(enabled: boolean): void {
@@ -6442,6 +6446,8 @@ export class Input {
         if (!want) {
             if (this._motionListener) window.removeEventListener('devicemotion', this._motionListener);
             this._motionListener = null;
+            if (this._motionAsk) window.removeEventListener('touchend', this._motionAsk, true);
+            this._motionAsk = null;
             return;
         }
         this._motionListener = this._gamepadMotionSample.bind(this);
@@ -6449,10 +6455,13 @@ export class Input {
         const ask: unknown = Reflect.get(DeviceMotionEvent, 'requestPermission');
         if (typeof ask === 'function') {
             const gesture = (): void => {
+                if (this._touchGamepadPosition() === null) return;
                 window.removeEventListener('touchend', gesture, true);
+                this._motionAsk = null;
                 const asked: unknown = Reflect.apply(ask, DeviceMotionEvent, []);
                 if (asked instanceof Promise) asked.catch((e: unknown) => console.warn('Device motion permission:', e));
             };
+            this._motionAsk = gesture;
             window.addEventListener('touchend', gesture, true);
         }
     }

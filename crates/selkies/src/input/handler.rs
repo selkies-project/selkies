@@ -1082,10 +1082,10 @@ impl Dispatcher {
         self.cfg.is_wayland && self.seat.is_some()
     }
 
-    /// Whether a gamepad slot takes a pad's motion (`js,m`); the display config tells the page
-    /// (`gamepad_motion`).
+    /// Whether a gamepad slot takes a pad's motion (`js,m`), which none does while
+    /// `gamepad_enabled` is off; the display config tells the page (`gamepad_motion`).
     pub fn gamepad_motion_available(&self) -> bool {
-        self.gamepads.motion_available()
+        self.gamepads.motion_available() && crate::settings::settings().gamepad_enabled().on
     }
 
     /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
