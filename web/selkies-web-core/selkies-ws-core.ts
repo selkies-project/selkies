@@ -7568,7 +7568,8 @@ self.onmessage = (e) => {
  * Every call site keeps the API it had; only the thread the bytes are read on
  * changes. `bufferedAmount` is the worker's last report plus what has been
  * handed over since, so the backpressure gates that read it never see less
- * than the socket really holds.
+ * than the socket really holds. Its end is always told, once: a worker that
+ * never started, or that ends before its socket has closed, tells of none.
  */
 class WorkerWebSocket {
   /** `WebSocket.CONNECTING`, `OPEN` or `CLOSED`, as the worker last reported. */
@@ -7582,7 +7583,10 @@ class WorkerWebSocket {
   _listeners: Record<string, ((ev: object) => void)[]>;
   _buffered: number;
   _worker: Worker;
+  _workerURL: string;
   _retiring?: boolean;
+  /** Whether the socket's end was told, or is nobody's to hear. */
+  _ended = false;
 
   /**
    * @param url Session socket URL, query string included.
@@ -7601,11 +7605,12 @@ class WorkerWebSocket {
     this._listeners = {};
     this._buffered = 0;
     const blob = new Blob([SOCKET_WORKER_SRC], { type: 'text/javascript' });
-    const workerURL = URL.createObjectURL(blob);
-    this._worker = new Worker(workerURL);
-    URL.revokeObjectURL(workerURL);
+    // Kept until the worker reports: one still to be fetched would find the address gone.
+    this._workerURL = URL.createObjectURL(blob);
+    this._worker = new Worker(this._workerURL);
     let reported = false;
     this._worker.onmessage = (e: MessageEvent<SocketWorkerMessage>): void => {
+      if (!reported) URL.revokeObjectURL(this._workerURL);
       reported = true;
       const m = e.data;
       if (m.type === 'message') {
@@ -7630,19 +7635,25 @@ class WorkerWebSocket {
       }
       if (m.type === 'error') { if (this.onerror) this.onerror(m); this._emit('error', m); return; }
       if (m.type === 'close') {
-        this.readyState = WebSocket.CLOSED;
-        if (this.onclose) this.onclose(m);
-        this._emit('close', m);
+        this._end(m);
         this._retire();
         return;
       }
     };
-    this._worker.onerror = (): void => {
-      if (reported || !onBlocked) return;
+    this._worker.onerror = (e: Event): void => {
+      if (reported) return;
+      // A script that threw comes with its message; one that did not load, without.
+      const unloaded = !(e instanceof ErrorEvent);
       setTimeout((): void => {
-        if (reported || !workersBlocked()) return;
-        this._retire();
-        onBlocked();
+        if (reported) return;
+        if (onBlocked && workersBlocked()) {
+          this._ended = true;
+          this._retire();
+          onBlocked();
+        } else if (unloaded) {
+          this._end();
+          this._retire();
+        }
       }, 0);
     };
     this._worker.postMessage({ type: 'open', url, primary, protocols });
@@ -7812,13 +7823,31 @@ class WorkerWebSocket {
   }
 
   /**
-   * Ends the worker once, whichever side closed the socket.
+   * Tells the socket's end once.
+   * @param close The worker's report, or none where the worker gave none.
+   * @returns
+   */
+  _end(close: SocketClose = { code: 1006, reason: '', wasClean: false }): void {
+    if (this._ended) return;
+    this._ended = true;
+    this.readyState = WebSocket.CLOSED;
+    if (this.onclose) this.onclose(close);
+    this._emit('close', close);
+  }
+
+  /**
+   * Ends the worker once, whichever side closed the socket, and tells the
+   * socket's end for a worker that has not by then.
    * @returns
    */
   _retire(): void {
     if (this._retiring) return;
     this._retiring = true;
-    setTimeout((): void => { try { this._worker.terminate(); } catch (e) { /* already gone */ } }, 2000);
+    setTimeout((): void => {
+      try { this._worker.terminate(); } catch (e) { /* already gone */ }
+      URL.revokeObjectURL(this._workerURL);
+      this._end();
+    }, 2000);
   }
 }
 
