@@ -2251,7 +2251,7 @@ const enterFullscreen = (gaming: boolean): void => {
   } else if (document.fullscreenElement === null) {
     // Gaming mode before the input handler exists: the browser's own keyboard
     // lock, where it has one, is all that can be asked for.
-    document.documentElement.requestFullscreen((gaming ? { keyboardLock: 'browser' } : undefined) as FullscreenOptions | undefined)
+    document.documentElement.requestFullscreen(gaming ? { keyboardLock: 'browser' } : undefined)
       .catch((): void => {});
   }
 };

@@ -7454,7 +7454,7 @@ export class Input {
         this._fullscreenKeyboardLock = false;
         const markRead = (): void => { this._fullscreenKeyboardLock = true; };
         return {
-            get keyboardLock(): string {
+            get keyboardLock(): 'browser' {
                 markRead();
                 return 'browser';
             },
