@@ -1086,9 +1086,9 @@ impl Client {
         counter
     }
 
-    /// Ping the page ahead of everything else its socket is written, whose round trip
-    /// (`opening_rtt_ms`) is then the path's own: no video has crossed it yet, where the first
-    /// acked frames have stood in whatever queue the stream opened with.
+    /// Ping the page as its handshake starts, whose round trip (`opening_rtt_ms`) is then the
+    /// path's own: no video has crossed it yet, where the first acked frames have stood in
+    /// whatever queue the stream opened with.
     pub fn ping_opening(&self) {
         let me = self.me.clone();
         self.ping_behind_answered(Box::new(move |rtt_s| {

@@ -416,9 +416,6 @@ impl Connection {
         query_slot: Option<&str>,
     ) -> bool {
         let service = self.service.clone();
-        // Ahead of the handshake: a page sends its first SETTINGS as its socket opens, and the
-        // rate it kept waits for this ping's pong (`seat`), read beside this (`read_beside`).
-        self.client.ping_opening();
         let secure = service.deps.tokens.is_secure();
         let mut perms = self.client.perms();
         if secure {
@@ -535,6 +532,10 @@ impl Connection {
         if !handshake_says(&self.client, "MODE websockets").await {
             return self.handshake_failed();
         }
+        // Behind MODE, which stays the first a page is told, and ahead of all that waits: a page
+        // sends its first SETTINGS as its socket opens, and the rate it kept waits for this
+        // ping's pong (`seat`), read beside this (`read_beside`).
+        self.client.ping_opening();
         if secure {
             // After MODE, which makes the page build the input context this verdict applies to.
             let granted = service.mk_access_verdict(&perms.role, perms.token.as_deref());
