@@ -677,6 +677,9 @@ impl InputHost for WsInputHost {
             .await;
     }
 
+    async fn input_capabilities_changed(&self) {
+        self.service.broadcast_display_config().await;
+    }
     fn session_screens_changed(&self) {
         let service = self.service.clone();
         tokio::spawn(async move { service.republish_second_screen().await });

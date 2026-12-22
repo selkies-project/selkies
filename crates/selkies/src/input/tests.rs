@@ -20,7 +20,7 @@ use super::dispatch::{FINGER_SCROLL_MAX_PX, POINTER_ECHO_MIN, POINTER_ECHO_POLL,
 use super::handler::{InputConfig, KeyItem, detect_app_compositor_in, xdotool_type_args};
 use super::pointer::Rect;
 use super::wayland_keymap::testing::{FakeSeat, keymap_text};
-use super::x11_keyboard::testing::FakeLink;
+use super::x11_keyboard::testing::{FakeKernelPen, FakeLink};
 use super::x11_link::XLink;
 use super::x11_worker::XWorker;
 use super::*;
@@ -134,6 +134,9 @@ impl InputHost for Rec {
     }
     fn app_compositor_adopted(&self, display: &str) {
         self.call(format!("adopted {display}"));
+    }
+    async fn input_capabilities_changed(&self) {
+        self.call("input capabilities".into());
     }
     fn session_screens_changed(&self) {
         self.call("screens".into());
@@ -1930,6 +1933,115 @@ async fn pen_on_x11() {
         ([(100, 100, false)].as_slice(), [].as_slice()),
         "the mouse returns to its position after a pen, which presses no button of the mouse's"
     );
+}
+
+/// A pen on a server that reads the kernel's devices: a uinput tablet once the server has it, its
+/// tools shown first, every browser's pen one tool of it, and none made for an Xvfb.
+#[tokio::test]
+async fn pen_on_a_kernel_tablet() {
+    use std::sync::atomic::Ordering;
+
+    let mut link = FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]);
+    link.hotplugs = Some((2560, 720));
+    *link.pointer.lock().unwrap() = (2559, 0, 0);
+    let link = Arc::new(link);
+    let (h, _) = x11(link.clone());
+    assert!(!h.pen_available(), "no tablet yet");
+    let recorded = link.recorded.clone();
+    let x = h.x().unwrap();
+    let adopted = x.adopt_kernel_pen(move || Some(FakeKernelPen(recorded)));
+    assert!(
+        adopted.await && h.pen_available(),
+        "the server took the uinput tablet"
+    );
+    let pens = async || {
+        x.drain().await;
+        std::mem::take(&mut link.recorded.lock().unwrap().kernel_pens)
+    };
+    let shown: Vec<_> = pens().await;
+    assert_eq!(
+        shown
+            .iter()
+            .map(|(s, x, y)| (s.eraser, s.out, *x, *y))
+            .collect::<Vec<_>>(),
+        [(true, false, 65535, 0), (true, true, 65535, 0),],
+        "its tools came into range where the pointer is"
+    );
+    send(&h, &["pn,0,719,0.6,30,-20,45,1,1"], A).await;
+    send(&h, &["pn,5,5,0.5,0,0,0,1,0"], Some(2)).await;
+    let drawn = pens().await;
+    assert_eq!(drawn.len(), 1, "one pen at a time: {drawn:?}");
+    let (s, x_axis, y_axis) = drawn[0];
+    assert_eq!((x_axis, y_axis), (0, 65535), "over the whole screen");
+    assert_eq!(
+        (s.pen, s.contact, s.pressure, s.tilt, s.barrel),
+        (0, true, 0.6, (30.0, -20.0), 2),
+        "the one tool, its first barrel button the X driver's right button"
+    );
+    assert_eq!(
+        link.recorded.lock().unwrap().kernel_spans,
+        1,
+        "the tablet spans the screen as the pen comes into range"
+    );
+
+    link.switched_off.store(true, Ordering::Relaxed);
+    x.call(|s| {
+        let link = s.link().clone();
+        s.pen.devices_changed(&*link)
+    })
+    .await;
+    assert!(
+        pens().await.iter().map(|(s, ..)| s.out).eq([true]),
+        "a server that switched the tablet off loses the pen at once"
+    );
+    send(&h, &["pn,7,8,0.6,0,0,0,1,1", "pn,7,9,0,0,0,0,0,0"], A).await;
+    assert!(pens().await.is_empty(), "nothing more of the stroke");
+    {
+        let mut r = link.recorded.lock().unwrap();
+        assert!(
+            !r.buttons.iter().any(|b| b.1),
+            "nor a press: {:?}",
+            r.buttons
+        );
+        assert_eq!(
+            r.motions,
+            [(7, 8, false), (7, 9, false)],
+            "it moves as the mouse"
+        );
+        r.buttons.clear();
+    }
+    send(&h, &["pn,7,9,0.6,0,0,0,1,0", "pn,7,9,0,0,0,0,0,0"], A).await;
+    assert!(
+        pens().await.is_empty(),
+        "the tablet is another server's to read"
+    );
+    assert_eq!(
+        link.recorded.lock().unwrap().buttons,
+        [(1, true), (1, false)],
+        "the next stroke is the mouse's"
+    );
+    link.switched_off.store(false, Ordering::Relaxed);
+    send(&h, &["pn,7,9,0.6,0,0,0,1,0"], A).await;
+    assert_eq!(pens().await.len(), 1, "and the tablet's once it is back on");
+
+    h.release_conn(A.unwrap());
+    let left = pens().await;
+    assert!(
+        left.len() == 1 && left[0].0.out,
+        "and leaves with its page: {left:?}"
+    );
+    assert!(
+        link.recorded.lock().unwrap().pens.is_empty(),
+        "nothing over XTEST"
+    );
+
+    let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
+    let (h, _) = x11(link);
+    h.x()
+        .unwrap()
+        .adopt_kernel_pen(|| -> Option<FakeKernelPen> { panic!("an Xvfb takes no tablet") })
+        .await;
+    assert!(!h.pen_available());
 }
 
 /// A touchpad's scroll as a finger's.

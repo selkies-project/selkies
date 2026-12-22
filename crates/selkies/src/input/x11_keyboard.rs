@@ -977,11 +977,12 @@ pub(crate) mod testing {
     //! A core keymap from 8 to 255 answering the shim's queries, recording binds and presses.
 
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    use super::super::x11_link::{KeymapEvent, XCursorImage, XLink, XkbPlacement};
-    use super::super::x11_pen::{PenAxes, PenEvent};
+    use super::super::x11_link::{KernelPenState, LinkEvent, XCursorImage, XLink, XkbPlacement};
+    use super::super::x11_pen::{KernelPen, PenAxes, PenEvent};
 
     /// What a fake link records.
     #[derive(Default)]
@@ -999,6 +1000,23 @@ pub(crate) mod testing {
         pub buttons: Vec<(u8, bool)>,
         /// Every pen event as `(eraser, event, axes)`.
         pub pens: Vec<(bool, PenEvent, PenAxes)>,
+        /// Every sample on the kernel's tablet with its position there.
+        pub kernel_pens: Vec<(pixelflux::PenSample, i32, i32)>,
+        /// Times the kernel's tablet was spanned over the screen.
+        pub kernel_spans: usize,
+        /// Times the server was asked for the kernel's tablet.
+        pub kernel_asks: usize,
+    }
+
+    /// A tablet of the kernel's that records its samples beside a [`FakeLink`]'s.
+    pub struct FakeKernelPen(pub Arc<Mutex<Recorded>>);
+
+    impl KernelPen for FakeKernelPen {
+        fn sample(&mut self, sample: &pixelflux::PenSample, x: i32, y: i32) -> Result<(), String> {
+            let mut r = self.0.lock().unwrap();
+            r.kernel_pens.push((*sample, x, y));
+            Ok(())
+        }
     }
 
     /// A fake X connection over a core keymap.
@@ -1010,6 +1028,10 @@ pub(crate) mod testing {
         pub pointer: Mutex<(i16, i16, u16)>,
         /// The screen a pen's tablet spans; None for a server without one.
         pub tablet: Option<(u16, u16)>,
+        /// The screen of a server that reads the kernel's devices; None for an Xvfb.
+        pub hotplugs: Option<(u16, u16)>,
+        /// Whether that server has its devices switched off.
+        pub switched_off: AtomicBool,
     }
 
     impl FakeLink {
@@ -1026,6 +1048,8 @@ pub(crate) mod testing {
                 start: Mutex::new(Instant::now()),
                 pointer: Mutex::new((0, 0, 0)),
                 tablet: None,
+                hotplugs: None,
+                switched_off: AtomicBool::new(false),
             }
         }
 
@@ -1158,7 +1182,30 @@ pub(crate) mod testing {
         }
 
         fn root_size(&self) -> Option<(u16, u16)> {
-            self.tablet
+            self.tablet.or(self.hotplugs)
+        }
+
+        fn is_xvfb(&self) -> bool {
+            self.hotplugs.is_none()
+        }
+
+        fn kernel_pen(&self) -> KernelPenState {
+            let mut r = self.recorded.lock().unwrap();
+            r.kernel_asks += 1;
+            match (r.kernel_asks, r.kernel_pens.is_empty()) {
+                (1, _) => KernelPenState::Unseen,
+                (_, true) => KernelPenState::Opened,
+                (_, false) => KernelPenState::Ready,
+            }
+        }
+
+        fn kernel_pen_screen(&self) -> Option<(u16, u16)> {
+            self.hotplugs
+                .filter(|_| !self.switched_off.load(Ordering::Relaxed))
+        }
+
+        fn span_kernel_pen(&self) {
+            self.recorded.lock().unwrap().kernel_spans += 1;
         }
 
         fn fake_pen(&self, eraser: bool, event: PenEvent, axes: PenAxes) {
@@ -1189,7 +1236,7 @@ pub(crate) mod testing {
             false
         }
 
-        fn wait_keymap_event(&self) -> Option<KeymapEvent> {
+        fn wait_event(&self) -> Option<LinkEvent> {
             None
         }
 

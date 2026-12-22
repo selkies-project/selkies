@@ -451,6 +451,7 @@ impl Dispatcher {
         tokio::spawn(async move { me.apps.probe().await });
         if !self.cfg.is_wayland {
             self.open_x().await;
+            self.find_kernel_pen();
         }
         if let Some(x) = self.x() {
             if let Some(dpi) = x.call(|s| s.link().screen_dpi()).await.flatten() {
@@ -604,6 +605,19 @@ impl Dispatcher {
         }
     }
 
+    /// Give a pen a uinput tablet where the X server reads one, beside whatever else input waits
+    /// for: `pen_available` once it does.
+    fn find_kernel_pen(&self) {
+        if let Some(x) = self.x() {
+            let host = self.host.clone();
+            tokio::spawn(async move {
+                if x.adopt_kernel_pen(pixelflux::uinput::Pen::open).await {
+                    host.input_capabilities_changed().await;
+                }
+            });
+        }
+    }
+
     /// Notice a connection that broke, and re-probe one that is gone: the ladder's top rung is
     /// never latched off.
     fn x_health_tick(self: &Arc<Self>) {
@@ -646,6 +660,7 @@ impl Dispatcher {
         let me = self.clone();
         tokio::spawn(async move {
             me.open_x().await;
+            me.find_kernel_pen();
             let mut st = me.state.lock();
             st.x_reconnecting = false;
             if st.x.is_some() {
@@ -1090,8 +1105,8 @@ impl Dispatcher {
 
     /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
     /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`),
-    /// and an X server with the images' pen devices (`XLink::has_pen`). The display config tells
-    /// the page (`pen`); elsewhere a pen is the mouse.
+    /// and an X server with the images' pen devices or one that reads a uinput tablet
+    /// (`XWorker::has_pen`). The display config tells the page (`pen`); elsewhere a pen is the mouse.
     pub fn pen_available(&self) -> bool {
         if self.cfg.is_wayland {
             self.seat.is_some() && self.cfg.pen_tablet

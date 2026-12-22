@@ -22,6 +22,7 @@
 //! it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,12 +31,17 @@ use log::debug;
 use tokio::sync::oneshot;
 
 use super::x11_keyboard::XTestKeyboard;
-use super::x11_link::XLink;
-use super::x11_pen::XPen;
+use super::x11_link::{KernelPenState, LinkEvent, XLink};
+use super::x11_pen::{self, KernelPen, XPen};
 
 /// X reply wait on the input connection. Generous: no healthy round trip comes near it, so it
 /// fires only on an unresponsive server (bounded stall and reconnect).
 pub const X_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How often, and how many times, the server is asked whether it took the uinput tablet: udev and
+/// the server's hotplug take a fraction of a second.
+const KERNEL_PEN_POLL: Duration = Duration::from_millis(100);
+const KERNEL_PEN_POLLS: u32 = 30;
 
 /// The state the X thread owns: the keyboard shim over the shared connection, and the pen in
 /// range of the server's tablet.
@@ -64,6 +70,8 @@ type Job = Box<dyn FnOnce(&mut XState) + Send>;
 pub struct XWorker {
     tx: mpsc::Sender<Job>,
     link: Arc<dyn XLink>,
+    /// The server reads the uinput tablet the pen is on.
+    kernel_pen: Arc<AtomicBool>,
 }
 
 /// A shared connection is the connection: the X thread, the event thread, and the handle hold one.
@@ -112,6 +120,21 @@ impl<T: XLink + ?Sized> XLink for Arc<T> {
     ) {
         (**self).fake_pen(eraser, event, axes)
     }
+    fn is_xvfb(&self) -> bool {
+        (**self).is_xvfb()
+    }
+    fn kernel_pen(&self) -> super::x11_link::KernelPenState {
+        (**self).kernel_pen()
+    }
+    fn kernel_pen_screen(&self) -> Option<(u16, u16)> {
+        (**self).kernel_pen_screen()
+    }
+    fn watch_devices(&self) {
+        (**self).watch_devices()
+    }
+    fn span_kernel_pen(&self) {
+        (**self).span_kernel_pen()
+    }
     fn flush(&self) {
         (**self).flush()
     }
@@ -147,8 +170,8 @@ impl<T: XLink + ?Sized> XLink for Arc<T> {
     fn reads_kernel_input(&self) -> bool {
         (**self).reads_kernel_input()
     }
-    fn wait_keymap_event(&self) -> Option<super::x11_link::KeymapEvent> {
-        (**self).wait_keymap_event()
+    fn wait_event(&self) -> Option<LinkEvent> {
+        (**self).wait_event()
     }
     fn broken(&self) -> bool {
         (**self).broken()
@@ -193,9 +216,12 @@ impl XWorker {
         thread::Builder::new()
             .name("x-input-events".into())
             .spawn(move || {
-                while let Some(event) = events_link.wait_keymap_event() {
-                    let sent = events_tx.send(Box::new(move |state: &mut XState| {
-                        state.keyboard.keymap_changed(event)
+                while let Some(event) = events_link.wait_event() {
+                    let sent = events_tx.send(Box::new(move |state: &mut XState| match event {
+                        LinkEvent::Keymap(event) => state.keyboard.keymap_changed(event),
+                        LinkEvent::Devices => {
+                            state.pen.devices_changed(&**state.keyboard.link());
+                        }
                     }));
                     if sent.is_err() {
                         break;
@@ -205,6 +231,7 @@ impl XWorker {
         Ok(Self {
             tx,
             link: handle_link,
+            kernel_pen: Arc::default(),
         })
     }
 
@@ -215,7 +242,55 @@ impl XWorker {
 
     /// Whether the server has a tablet to give a pen.
     pub fn has_pen(&self) -> bool {
-        self.link.has_pen()
+        self.link.has_pen() || self.kernel_pen.load(Ordering::Relaxed)
+    }
+
+    /// Give a pen the kernel's tablet `open` makes, once the server is seen to have taken it; a
+    /// server that has a tablet of its own, or takes none of the kernel's devices, is left as it
+    /// is, and the tablet goes again. The driver of a tablet may tell its tools apart only as they
+    /// come into range, so the pen and the eraser do once, where the pointer is. True once a pen has
+    /// a tablet it had not.
+    pub async fn adopt_kernel_pen<P: KernelPen + 'static>(
+        &self,
+        open: impl FnOnce() -> Option<P> + Send + 'static,
+    ) -> bool {
+        let takes = |s: &mut XState| !s.link().has_pen() && !s.link().is_xvfb();
+        if self.call(takes).await != Some(true) {
+            return false;
+        }
+        let Ok(Some(mut pen)) = tokio::task::spawn_blocking(open).await else {
+            return false;
+        };
+        let mut shown = false;
+        for _ in 0..KERNEL_PEN_POLLS {
+            tokio::time::sleep(KERNEL_PEN_POLL).await;
+            match self.call(|s| s.link().kernel_pen()).await {
+                Some(KernelPenState::Ready) => {
+                    let used = self.call(move |s| {
+                        s.pen.use_kernel(Box::new(pen));
+                        s.link().watch_devices();
+                    });
+                    let used = used.await.is_some();
+                    self.kernel_pen.store(used, Ordering::Relaxed);
+                    return used;
+                }
+                Some(KernelPenState::Opened) if !shown => {
+                    shown = true;
+                    let shown = self.call(move |s| {
+                        x11_pen::show_tools(&mut pen, &**s.link());
+                        pen
+                    });
+                    match shown.await {
+                        Some(back) => pen = back,
+                        None => return false,
+                    }
+                }
+                Some(_) => {}
+                None => return false,
+            }
+        }
+        debug!(target: "input", "the X server took no uinput tablet; a pen is the mouse");
+        false
     }
 
     /// Give the connection up now: a job blocked on a reply wakes with an error, so a hung
