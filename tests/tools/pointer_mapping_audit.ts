@@ -19,7 +19,7 @@
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { Input } from '../../web/selkies-web-core/lib/input.ts';
-import { floorStreamSize, streamFillsBox } from '../../web/selkies-web-core/lib/stream-density.ts';
+import { floorStreamSize, streamFillsBox, autoStreamBox } from '../../web/selkies-web-core/lib/stream-density.ts';
 import { CORE, WEB, declaration, readSource } from './core_source.ts';
 import { type StandIn, bare } from './stand_in.ts';
 
@@ -86,8 +86,8 @@ function layOut({ transport, density, alignment, css, realized, floor = 0 }: Pag
         const nothing = (): void => {};
         coreFunction(CORE, 'resetCanvasStyle', {
             canvas: sink, lastDrawnJpegStripeFrameId: {}, canvasGeomDirty: false, streamDensity: () => density,
-            alignResolution: align, floorRequest, syncWireGeom: nothing, streamFillsBox,
-            updateCanvasImageRendering: nothing, syncSinkToCanvasStyle: nothing,
+            alignResolution: align, floorRequest, syncWireGeom: nothing, streamFillsBox, autoStreamBox,
+            isSharedMode: false, updateCanvasImageRendering: nothing, syncSinkToCanvasStyle: nothing,
         })(width, height);
     } else {
         coreFunction(join(WEB, 'selkies-wr-core.ts'), 'updateStreamDivergence', {
@@ -144,6 +144,36 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
             stream.join('x') === '1776x720' && diverged === true && Math.max(...off) <= 0.5,
             `${stream.join('x')}, diverged ${String(diverged)}, off by ${Math.max(...off)}`);
     }
+}
+
+{
+    // Fractional-DPR alignment gap: 2504x1404 at 1.5x DPR is pixelated when 1:1 (1669.33x936),
+    // and smoothed ('auto') when stretched to a non-1:1 box (1670.9x937).
+    const page = { devicePixelRatio: 1.5, manual_resolution: false } satisfies StandIn<Window>;
+    Object.assign(globalThis, { window: page });
+    const styleProps: Record<string, string> = { imageRendering: '' };
+    const sink = {
+        width: 2504, height: 1404,
+        style: Object.assign(styleProps, {
+            setProperty: (k: string, v: string): void => { styleProps[k] = v; },
+        }),
+        getBoundingClientRect: () => ({ width: 2504 / 1.5, height: 1404 / 1.5 }),
+    };
+    const render = coreFunction(CORE, 'updateCanvasImageRendering', {
+        canvas: sink, canvasGeomDirty: false, antiAliasingEnabled: true,
+        isSharedMode: false, streamDensity: () => 1.5, streamFillsBox,
+    });
+    const log = console.log;
+    console.log = (): void => {};
+    render();
+    const oneToOne = styleProps.imageRendering;
+    sink.getBoundingClientRect = () => ({ width: 1670.9, height: 937 });
+    render();
+    const stretched = styleProps.imageRendering;
+    console.log = log;
+    check('WebSocket: updateCanvasImageRendering chooses pixelated at 1:1 fractional DPR and auto when stretched',
+        oneToOne === 'pixelated' && stretched === 'auto',
+        `1:1=${oneToOne}, stretched=${stretched}`);
 }
 
 console.log(`\n[pointer-mapping] ${failed ? 'FAILED' : 'OK'}`);

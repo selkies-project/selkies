@@ -144,7 +144,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import {
   createFileUploader
 } from './lib/file-upload.ts';
@@ -3651,9 +3651,17 @@ const updateCanvasImageRendering = (): void => {
     return;
   }
   const dpr = window.devicePixelRatio || 1;
-  if (isSharedMode || window.manual_resolution || Math.abs(streamDensity() - dpr) > 1e-6) {
+  const box = canvas.getBoundingClientRect();
+  const cssWidth = box.width > 0 ? box.width : (parseFloat(canvas.style.width) || 0);
+  const cssHeight = box.height > 0 ? box.height : (parseFloat(canvas.style.height) || 0);
+  const isOneToOne = !isSharedMode && !window.manual_resolution
+    && Math.abs(streamDensity() - dpr) <= 1e-6
+    && canvas.width > 0 && canvas.height > 0
+    && cssWidth > 0 && cssHeight > 0
+    && streamFillsBox(canvas.width, canvas.height, cssWidth, cssHeight, dpr);
+  if (!isOneToOne) {
     if (canvas.style.imageRendering !== 'auto') {
-      console.log("Smoothing enabled for manual resolution, high-DPR scaling, or shared mode.");
+      console.log("Smoothing enabled for manual resolution, high-DPR scaling, alignment mismatch, or shared mode.");
       canvas.style.imageRendering = 'auto';
     }
   } else {
@@ -4513,6 +4521,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
   canvasGeomDirty = true;
 
   const dpr = streamDensity();
+  const deviceDpr = window.devicePixelRatio || 1;
   const [internalBufferWidth, internalBufferHeight] =
     floorRequest([alignResolution(streamWidth * dpr), alignResolution(streamHeight * dpr)]);
 
@@ -4522,11 +4531,22 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
     console.log(`Canvas internal buffer reset to: ${internalBufferWidth}x${internalBufferHeight}`);
     syncWireGeom();
   }
-  window.streamResolutionDiverged =
-    !streamFillsBox(internalBufferWidth, internalBufferHeight, streamWidth, streamHeight, dpr);
+  const container = canvas.parentElement;
+  const containerWidth = container && container.clientWidth > 0 ? container.clientWidth : streamWidth;
+  const containerHeight = container && container.clientHeight > 0 ? container.clientHeight : streamHeight;
+  const box = autoStreamBox({
+    streamWidth: internalBufferWidth,
+    streamHeight: internalBufferHeight,
+    containerWidth,
+    containerHeight,
+    targetWidth: streamWidth,
+    targetHeight: streamHeight,
+    dpr: deviceDpr,
+    allowExact: !isSharedMode && !window.manual_resolution && Math.abs(dpr - deviceDpr) <= 1e-6,
+  });
 
-  const cssWidth = `${streamWidth}px`;
-  const cssHeight = `${streamHeight}px`;
+  const cssWidth = `${box.width}px`;
+  const cssHeight = `${box.height}px`;
 
   canvas.style.width = cssWidth;
   canvas.style.height = cssHeight;
@@ -4538,34 +4558,23 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
       overlayInput.style.position = 'absolute';
   }
 
-  const container = canvas.parentElement;
-  if (container) {
-    const containerWidth = container.clientWidth;
-    const containerHeight = container.clientHeight;
+  const leftOffset = box.exact ? box.left : (container ? Math.floor((containerWidth - box.width) / 2) : 0);
+  const topOffset = box.exact ? box.top : (container ? Math.floor((containerHeight - box.height) / 2) : 0);
 
-    const leftOffset = Math.floor((containerWidth - streamWidth) / 2);
-    const topOffset = Math.floor((containerHeight - streamHeight) / 2);
+  canvas.style.position = 'absolute';
+  canvas.style.top = `${topOffset}px`;
+  canvas.style.left = `${leftOffset}px`;
 
-    canvas.style.position = 'absolute';
-    canvas.style.top = `${topOffset}px`;
-    canvas.style.left = `${leftOffset}px`;
-    
-    if (overlayInput) {
-        overlayInput.style.top = `${topOffset}px`;
-        overlayInput.style.left = `${leftOffset}px`;
-    }
-
-    console.log(`Reset canvas CSS to ${streamWidth}px x ${streamHeight}px, Pos ${leftOffset},${topOffset}, object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
-  } else {
-    canvas.style.position = 'absolute';
-    canvas.style.top = '0px';
-    canvas.style.left = '0px';
-    if (overlayInput) {
-        overlayInput.style.top = '0px';
-        overlayInput.style.left = '0px';
-    }
-    console.log(`Reset canvas CSS to ${streamWidth}px x ${streamHeight}px, Pos 0,0 (no parent metrics), object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
+  if (overlayInput) {
+      overlayInput.style.top = `${topOffset}px`;
+      overlayInput.style.left = `${leftOffset}px`;
   }
+
+  const shifted = Math.abs(leftOffset * deviceDpr) > 0.5 || Math.abs(topOffset * deviceDpr) > 0.5;
+  window.streamResolutionDiverged =
+    shifted || !streamFillsBox(internalBufferWidth, internalBufferHeight, box.width, box.height, dpr);
+
+  console.log(`Reset canvas CSS to ${cssWidth} x ${cssHeight}, Pos ${leftOffset},${topOffset}, object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
 
   canvas.style.objectFit = 'fill';
   canvas.style.display = 'block';
@@ -9601,16 +9610,68 @@ class WorkerWebSocket {
                    resetCanvasStyle(lastRequestedStreamRes![2], lastRequestedStreamRes![3]);
                  } else {
                    console.log(`Server realized stream resolution ${appliedWidth}x${appliedHeight} (canvas buffer ${canvas.width}x${canvas.height}); reconciling.`);
-                   // CSS times the density no longer equals server pixels: input routes through the canvas box.
-                   window.streamResolutionDiverged = true;
                    if (window.manual_resolution) {
+                     window.streamResolutionDiverged = true;
                      manual_width = bufferWidth;
                      manual_height = bufferHeight;
                      applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
                    } else {
-                     // +0.5 keeps the divide/multiply round trip on a fractional density
-                     // from flooring one even step below the realized size.
-                     applyManualCanvasStyle((bufferWidth + 0.5) / dprUsed, (bufferHeight + 0.5) / dprUsed, true);
+                     const deviceDpr = window.devicePixelRatio || 1;
+                     const container = canvas.parentElement;
+                     const fallbackW = (bufferWidth + 0.5) / dprUsed;
+                     const fallbackH = (bufferHeight + 0.5) / dprUsed;
+                     const containerW = container && container.clientWidth > 0 ? container.clientWidth : fallbackW;
+                     const containerH = container && container.clientHeight > 0 ? container.clientHeight : fallbackH;
+                     const box = autoStreamBox({
+                       streamWidth: bufferWidth,
+                       streamHeight: bufferHeight,
+                       containerWidth: containerW,
+                       containerHeight: containerH,
+                       targetWidth: fallbackW,
+                       targetHeight: fallbackH,
+                       dpr: deviceDpr,
+                       allowExact: !isSharedMode && Math.abs(dprUsed - deviceDpr) <= 1e-6,
+                     });
+                     if (box.exact) {
+                       lastDrawnJpegStripeFrameId = {};
+                       canvasGeomDirty = true;
+                       canvas.width = bufferWidth;
+                       canvas.height = bufferHeight;
+                       syncWireGeom();
+                       const cssW = `${box.width}px`;
+                       const cssH = `${box.height}px`;
+                       const leftStr = `${box.left}px`;
+                       const topStr = `${box.top}px`;
+                       canvas.style.position = 'absolute';
+                       canvas.style.width = cssW;
+                       canvas.style.height = cssH;
+                       canvas.style.left = leftStr;
+                       canvas.style.top = topStr;
+                       canvas.style.objectFit = 'fill';
+                       canvas.style.display = 'block';
+                       const overlayInputEl = document.getElementById('overlayInput');
+                       if (overlayInputEl) {
+                         overlayInputEl.style.position = 'absolute';
+                         overlayInputEl.style.width = cssW;
+                         overlayInputEl.style.height = cssH;
+                         overlayInputEl.style.left = leftStr;
+                         overlayInputEl.style.top = topStr;
+                       }
+                       const shifted = Math.abs(box.left * deviceDpr) > 0.5 || Math.abs(box.top * deviceDpr) > 0.5;
+                       window.streamResolutionDiverged =
+                         shifted || !streamFillsBox(bufferWidth, bufferHeight, box.width, box.height, dprUsed);
+                       updateCanvasImageRendering();
+                       syncSinkToCanvasStyle();
+                       if (window.webrtcInput && typeof window.webrtcInput.resize === 'function') {
+                         window.webrtcInput.resize();
+                       }
+                     } else {
+                       // CSS times the density no longer equals server pixels: input routes through the canvas box.
+                       window.streamResolutionDiverged = true;
+                       // +0.5 keeps the divide/multiply round trip on a fractional density
+                       // from flooring one even step below the realized size.
+                       applyManualCanvasStyle(fallbackW, fallbackH, true);
+                     }
                    }
                  }
                }

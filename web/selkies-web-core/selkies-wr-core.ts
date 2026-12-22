@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -1675,27 +1675,21 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const containerW = container && container.clientWidth > 0 ? container.clientWidth : targetWidth;
 		const containerH = container && container.clientHeight > 0 ? container.clientHeight : targetHeight;
 		const { videoWidth, videoHeight } = videoElement;
-		const dw = containerW * dpr - videoWidth;
-		const dh = containerH * dpr - videoHeight;
-		const withinAlignment = !isSharedMode && !window.manualResolution
-			&& videoWidth > 0 && videoHeight > 0
-			&& dw >= -0.5 && dw <= 16
-			&& dh >= -0.5 && dh <= 16;
-		let cssWidth = Math.round(targetWidth);
-		let cssHeight = Math.round(targetHeight);
-		let leftOffset = 0;
-		let topOffset = 0;
-		if (withinAlignment) {
-			cssWidth = videoWidth / dpr;
-			cssHeight = videoHeight / dpr;
-			leftOffset = Math.max(0, Math.round(((containerW - cssWidth) / 2) * dpr) / dpr) || 0;
-			topOffset = Math.max(0, Math.round(((containerH - cssHeight) / 2) * dpr) / dpr) || 0;
-		}
+		const box = autoStreamBox({
+			streamWidth: videoWidth,
+			streamHeight: videoHeight,
+			containerWidth: containerW,
+			containerHeight: containerH,
+			targetWidth,
+			targetHeight,
+			dpr,
+			allowExact: !isSharedMode && !window.manualResolution && Math.abs(streamDensity() - dpr) <= 1e-6,
+		});
 		videoElement.style.position = 'absolute';
-		videoElement.style.width = `${cssWidth}px`;
-		videoElement.style.height = `${cssHeight}px`;
-		videoElement.style.top = `${topOffset}px`;
-		videoElement.style.left = `${leftOffset}px`;
+		videoElement.style.width = `${box.width}px`;
+		videoElement.style.height = `${box.height}px`;
+		videoElement.style.top = `${box.top}px`;
+		videoElement.style.left = `${box.left}px`;
 		videoElement.style.objectFit = 'fill';
 	}
 
