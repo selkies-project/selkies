@@ -541,9 +541,9 @@ jupyter-events==0.12.1 \
     --hash=sha256:c366585253f537a627da52fa7ca7410c5b5301fe893f511e7b077c2d93ec8bcf \
     --hash=sha256:faff25f77218335752f35f23c5fe6e4a392a7bd99a5939ccb9b8fbf594636cf3
     # via jupyter-server
-jupyter-server==2.21.2 \
-    --hash=sha256:233951885b2dc78dc7fc7bb1be9729ba7008d8209f8e0fd131b212c46746ed15 \
-    --hash=sha256:25af94cf53acee1f3c604aae4a5156f1402243d19655cab197de42f6c4c71a25
+jupyter-server==2.21.3 \
+    --hash=sha256:17e617482e7fa17ca3ee3dd1604ba0643c89b2c7eb93a25927fbc3ee36b51e03 \
+    --hash=sha256:351cd9acb58b3ba1741453a9964b56941943cab9e5ca015195b9a70407894a8d
     # via
     #   -r requirements.in
     #   jupyter-server-proxy
