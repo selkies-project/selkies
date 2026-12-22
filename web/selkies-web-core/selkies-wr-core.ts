@@ -1591,17 +1591,21 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const dpr = window.manualResolution ? 1 : streamDensity();
 		const logicalWidth = alignResolution(targetWidth * dpr);
 		const logicalHeight = alignResolution(targetHeight * dpr);
+		if (logicalWidth <= 0 || logicalHeight <= 0) {
+			console.log(`Aligned target dimensions ${logicalWidth}x${logicalHeight} are invalid for ${targetWidth}x${targetHeight}`);
+			return;
+		}
 		console.log(`applyManualStyle logicalWidth: ${logicalWidth} logicalHeight: ${logicalHeight}`)
 		if (videoElement!.width !== logicalWidth || videoElement!.height !== logicalHeight) {
 			videoElement!.width = logicalWidth;
 			videoElement!.height = logicalHeight;
-			console.log(`Video Element set to: ${targetWidth}x${targetHeight}`);
+			console.log(`Video Element set to: ${logicalWidth}x${logicalHeight}`);
 		}
 		const container = videoElement!.parentElement;
 		const containerWidth = container!.clientWidth;
 		const containerHeight = container!.clientHeight;
 		if (scaleToFit) {
-			const targetAspectRatio = targetWidth / targetHeight;
+			const targetAspectRatio = logicalWidth / logicalHeight;
 			const containerAspectRatio = containerWidth / containerHeight;
 			let cssWidth, cssHeight;
 			if (targetAspectRatio > containerAspectRatio) {
@@ -1622,8 +1626,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			console.log(`Applied manual style (Scaled): CSS ${cssWidth}x${cssHeight}, Pos ${leftOffset},${topOffset}`);
 		} else {
 			const pixelsPerCss = window.devicePixelRatio || 1;
-			const cssWidth = targetWidth / pixelsPerCss;
-			const cssHeight = targetHeight / pixelsPerCss;
+			const cssWidth = logicalWidth / pixelsPerCss;
+			const cssHeight = logicalHeight / pixelsPerCss;
 			const topOffset = (containerHeight - cssHeight) / 2;
 			const leftOffset = (containerWidth - cssWidth) / 2;
 			videoElement!.style.position = 'absolute';
@@ -1976,9 +1980,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		} else {
 			console.log("Applying window resolution");
 			const currentWindowRes = input!.getWindowResolution();
-			resetToWindowResolution(currentWindowRes[0], currentWindowRes[1]);
+			const [autoWidth, autoHeight] = capStreamSize(currentWindowRes[0], currentWindowRes[1], STREAM_SIDE_CAP / streamDensity());
+			resetToWindowResolution(autoWidth, autoHeight);
 			if (window.enable_resize !== false || storageDisplayId === 'display2') {
-				sendResolutionToServer(currentWindowRes[0], currentWindowRes[1]);
+				sendResolutionToServer(autoWidth, autoHeight);
 			}
 			enableAutoResize();
 		}
@@ -2202,8 +2207,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 							(window.enable_resize !== false || storageDisplayId === 'display2')) {
 							// A pinned primary keeps its resolution; secondaries stay allowed.
 							const currentWindowRes = input.getWindowResolution();
-							const autoWidth = alignResolution(currentWindowRes[0]);
-							const autoHeight = alignResolution(currentWindowRes[1]);
+							const [autoWidth, autoHeight] = capStreamSize(currentWindowRes[0], currentWindowRes[1], STREAM_SIDE_CAP / streamDensity());
 							sendResolutionToServer(autoWidth, autoHeight);
 							resetToWindowResolution(autoWidth, autoHeight);
 						}
@@ -2595,14 +2599,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (settings.force_aligned_resolution !== undefined) {
 			force_aligned_resolution = !!settings.force_aligned_resolution;
 			storeBool('force_aligned_resolution', force_aligned_resolution);
-			// Re-sent so the stream snaps to the new alignment; a pinned primary is left alone.
-			if (window.manualResolution && manualWidth != null && manualHeight != null) {
-				sendResolutionToServer(manualWidth, manualHeight);
-			} else if (!isSharedMode && input &&
-				(window.enable_resize !== false || storageDisplayId === 'display2')) {
-				const currentWindowRes = input.getWindowResolution();
-				sendResolutionToServer(currentWindowRes[0], currentWindowRes[1]);
-			}
 		}
 		// A pick also rides the SETTINGS, the live verbs' values with it, marked
 		// as the user's: a page beside the display's owner changes it by that.
@@ -2617,6 +2613,19 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		if (Object.keys(passthrough).length > 0) {
 			webrtc!.sendDataChannelMessage(`SETTINGS,${JSON.stringify(passthrough)}`);
+		}
+		if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
+			// Sent after SETTINGS updates the server's alignment flag, so turning
+			// 16-pixel alignment off does not get snapped back to 16 by the old flag.
+			if (window.manualResolution && manualWidth != null && manualHeight != null) {
+				sendResolutionToServer(manualWidth, manualHeight);
+				applyManualStyle(manualWidth, manualHeight, scaleLocal);
+			} else if (input && (window.enable_resize !== false || storageDisplayId === 'display2')) {
+				const currentWindowRes = input.getWindowResolution();
+				const [autoWidth, autoHeight] = capStreamSize(currentWindowRes[0], currentWindowRes[1], STREAM_SIDE_CAP / streamDensity());
+				sendResolutionToServer(autoWidth, autoHeight);
+				resetToWindowResolution(autoWidth, autoHeight);
+			}
 		}
 	}
 
