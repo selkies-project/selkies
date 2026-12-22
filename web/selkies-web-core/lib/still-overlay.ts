@@ -61,14 +61,23 @@
  * settled, which Firefox also decodes sooner; Chromium settles `decode()`
  * only about a frame later. A page whose policy refuses `blob:` images still
  * draws the bitmap.
+ *
+ * With `?still_worker=true`, Chromium also moves Blob creation and bitmap
+ * requests to a worker. Consecutive small identical tiles can share the
+ * result within one refresh. Each position still observes its own clears
+ * before drawing, even when it shares a bitmap with a visible position.
  * @module
  */
+import { workersBlocked } from './worker-block.ts';
 
 /** Side of the square blocks the server counts tiles and clears in, in frame pixels. */
 const BLOCK = 16;
 
 /** Bytes ahead of a tile's or a clear's rectangles: opcode, kind, stamp, width, height. */
 const HEADER = 10;
+
+/** Covers even a 1,049-byte solid RGB strip at 4K. Bound both the comparison and its private copy. */
+const MAX_SHARED_PNG = 2048;
 
 /** What a core does with the still screen's updates. */
 export interface StillOverlay {
@@ -94,14 +103,127 @@ function decodeTile(png: Uint8Array<ArrayBuffer>, bitmap: boolean): Promise<Imag
     .finally((): void => URL.revokeObjectURL(url));
 }
 
+/** Experimental Chromium path. Only the bitmap crosses back, with ownership. */
+const PNG_WORKER_SRC = `
+self.onmessage = async ({ data: { id, png } }) => {
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
+    self.postMessage({ id, bitmap }, [bitmap]);
+  } catch {
+    bitmap?.close();
+    self.postMessage({ id });
+  }
+};
+`;
+
+/** A decoder lives as long as its overlay. A reset cancels outstanding worker requests. */
+interface TileDecoder {
+  decode(png: Uint8Array<ArrayBuffer>): Promise<ImageBitmap | HTMLImageElement>;
+  reset(): void;
+}
+
+/** Leave room for a 4K refresh of 135 strips. Overflow takes the page path without queuing. */
+function createTileDecoder(): TileDecoder {
+  const maxPending = 160;
+  const deadlineMs = 2000;
+  let worker: Worker | null = null;
+  let disabled = false;
+  let nextId = 0;
+  const pending = new Map<number, (bitmap?: ImageBitmap, cancel?: boolean) => void>();
+
+  /** Cancel on reset or retry locally on failure. Ignore late events from a replaced worker. */
+  const stop = (current: Worker, cancel: boolean): void => {
+    if (worker !== current) return;
+    worker = null;
+    if (!cancel) disabled = true;
+    current.terminate();
+    for (const finish of pending.values()) finish(undefined, cancel);
+    pending.clear();
+  };
+  /** Start only on the first tile. Ownership of a late bitmap still passes to the page. */
+  const start = (): Worker => {
+    const url = URL.createObjectURL(new Blob([PNG_WORKER_SRC], { type: 'text/javascript' }));
+    let current: Worker;
+    try { current = new Worker(url); }
+    finally { URL.revokeObjectURL(url); }
+    current.onmessage = ({ data }: MessageEvent<{ id: number; bitmap?: ImageBitmap }>): void => {
+      const finish = worker === current && pending.get(data.id);
+      if (!finish) { data.bitmap?.close(); return; }
+      pending.delete(data.id);
+      finish(data.bitmap);
+    };
+    current.onerror = current.onmessageerror = (): void => stop(current, false);
+    return current;
+  };
+  /** Keep the bytes available for a single page retry if a worker fails or stops responding. */
+  const decode = (png: Uint8Array<ArrayBuffer>): Promise<ImageBitmap | HTMLImageElement> => {
+    if (disabled || pending.size >= maxPending || (!worker && (workersBlocked() || typeof Worker === 'undefined'))) {
+      return decodeTile(png, true);
+    }
+    let current: Worker;
+    try { current = worker ??= start(); }
+    catch { disabled = true; return decodeTile(png, true); }
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout((): void => stop(current, false), deadlineMs);
+      pending.set(id, (bitmap, cancel): void => {
+        clearTimeout(timer);
+        if (cancel) reject(new DOMException('Overlay reset', 'AbortError'));
+        else if (bitmap) resolve(bitmap);
+        else resolve(decodeTile(png, true));
+      });
+      // Clone the view instead of detaching the caller's buffer: fallback needs its bytes.
+      try { current.postMessage({ id, png }); }
+      catch { stop(current, false); }
+    });
+  };
+  return { decode, reset(): void { if (worker) stop(worker, true); } };
+}
+
+/** Only consecutive small PNGs within the same refresh may share a decode. */
+interface TileRun {
+  decoded: Promise<ImageBitmap | HTMLImageElement>;
+  users: number;
+}
+
+/** Compare every byte, including the PNG metadata, before reusing a decode. */
+function samePNG(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /**
  * Creates the overlay over whichever of `sinks` is shown first: the elements a
  * core may present the stream on, topmost first.
  * @param sinks The sinks, read again at every placement.
  * @param bitmaps Whether tiles decode as `ImageBitmap`s, which Chromium decodes at once; elsewhere as `<img>`s.
+ * @param experimental Enable the bitmap experiment. Only an explicit URL opt-in enables it by default.
  * @returns The overlay.
  */
-export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean): StillOverlay {
+export function createStillOverlay(
+  sinks: () => readonly (HTMLElement | null)[],
+  bitmaps: boolean,
+  experimental = typeof location !== 'undefined' && new URLSearchParams(location.search).get('still_worker') === 'true',
+): StillOverlay {
+  const decoder = bitmaps && experimental ? createTileDecoder() : null;
+  // Draws retain just the shared result and its count, never the comparison key.
+  let last: { png: Uint8Array<ArrayBuffer>; width: number; height: number; run: TileRun } | null = null;
+  /** Remember at most one small tile and forget it when the run or refresh ends. */
+  const share = (png: Uint8Array<ArrayBuffer>, width: number, height: number): TileRun | null => {
+    if (!decoder || png.length > MAX_SHARED_PNG) {
+      last = null;
+      return null;
+    }
+    if (!last || last.width !== width || last.height !== height || !samePNG(last.png, png)) {
+      // One private, immutable copy for comparison and for retry on worker failure.
+      const bytes = png.slice();
+      last = { png: bytes, width, height, run: { decoded: decoder.decode(bytes), users: 0 } };
+    }
+    last.run.users++;
+    return last.run;
+  };
   const canvas = document.createElement('canvas');
   canvas.id = 'stillOverlay';
   canvas.width = 0;
@@ -173,6 +295,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
   /** Starts over for a `width` x `height` frame, the canvas empty, every block cleared at `stamp`. */
   const resize = (width: number, height: number, stamp: number): void => {
     generation++;
+    decoder?.reset();
     frameWidth = width;
     frameHeight = height;
     if (canvas.width !== 0) {
@@ -222,6 +345,18 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     return out;
   };
 
+  /** A clear can invalidate an entire tile while it waits on the rest of its refresh. */
+  const needed = (x: number, y: number, w: number, h: number, stamp: number): boolean => {
+    const right = Math.min(cols, Math.ceil((x + w) / BLOCK));
+    const bottom = Math.min(frameHeight, y + h);
+    for (let row = Math.floor(y / BLOCK); row * BLOCK < bottom; row++) {
+      for (let col = Math.floor(x / BLOCK); col < right; col++) {
+        if (clearedAt[row * cols + col] <= stamp) return true;
+      }
+    }
+    return false;
+  };
+
   /** Marks the blocks of a tile drawn, clearing again those a clear later than its `stamp` reached. */
   const settle = (x: number, y: number, w: number, h: number, stamp: number): void => {
     for (const i of blocks(x, y, w, h)) {
@@ -246,6 +381,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
    * otherwise land over this one's.
    */
   const flush = (): void => {
+    last = null;
     const tiles = Promise.all(decoding.splice(0));
     drawn = drawn.then((): Promise<((() => void) | null)[]> => tiles).then((draws: ((() => void) | null)[]): void => {
       for (const run of draws) run?.();
@@ -266,14 +402,16 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     refresh = stamp;
     if (!blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) {
       const gen = generation;
-      decoding.push(decodeTile(png, bitmaps).then((image: ImageBitmap | HTMLImageElement): () => void => (): void => {
-        if (gen === generation) {
+      const run = decoder ? share(png, w, h) : null;
+      const decoded = run?.decoded ?? decoder?.decode(png) ?? decodeTile(png, bitmaps);
+      decoding.push(decoded.then((image: ImageBitmap | HTMLImageElement): () => void => (): void => {
+        if (gen === generation && (!decoder || needed(x, y, w, h, stamp))) {
           surface()?.drawImage(image, x, y);
           settle(x, y, w, h, stamp);
         }
-        if ('close' in image) image.close();
+        if ('close' in image && (!run || --run.users === 0)) image.close();
       }, (): null => null));
-    }
+    } else last = null;
     if (!more) flush();
   };
 

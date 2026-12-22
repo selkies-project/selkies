@@ -19,15 +19,18 @@
  * takes no pointer, and shows only while it holds a tile and a sink is shown. Over a `<video>` sink
  * that has presented no frame of its stream, tiles are drawn only once it presents one, and a
  * reset before that frame drops them. A tile decodes as an `ImageBitmap`, or as an `<img>` whose URL
- * is let go once decoded, or as a bitmap where the page refuses `blob:` images. The canvas, its context,
- * the decoder, and the observers are stand-ins: the context keeps which tile
- * covers each pixel.
+ * is let go once decoded, or as a bitmap where the page refuses `blob:` images.
+ * With worker decoding enabled, adjacent identical tiles share one bitmap
+ * until their last draw. Each position honors its own clears, a reset drops
+ * pending work, and a worker failure retries the shared decode on the page.
+ * The canvas, its context, the decoder, the worker, and the observers are
+ * stand-ins. The context keeps which tile covers each pixel.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
 import { createStillOverlay } from '../../web/selkies-web-core/lib/still-overlay.ts';
-import { standIn } from './stand_in.ts';
+import { standIn, type StandIn } from './stand_in.ts';
 
 let failed = 0;
 
@@ -50,9 +53,11 @@ const paint = (x: number, y: number, w: number, h: number, tag: string | null): 
     for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) owner[yy * width + xx] = tag;
 };
 const at = (x: number, y: number): string | null => owner[y * width + x] ?? null;
+let draws = 0;
 const context = {
     clearRect: (x: number, y: number, w: number, h: number): void => { paint(x, y, w, h, null); },
     drawImage: (bitmap: { tag: string; width: number; height: number }, x: number, y: number): void => {
+        draws++;
         paint(x, y, bitmap.width, bitmap.height, bitmap.tag);
     },
 };
@@ -282,5 +287,85 @@ await land();
 await land();
 check('where the page refuses blob: images, the tile is drawn as a bitmap instead', at(16, 16) === 'j' && decoded === bitmapsBefore + 1 && urls.size === 0,
     [at(16, 16), decoded - bitmapsBefore, urls.size]);
+
+/** The workers the overlay started, newest last. */
+const workers: TileWorker[] = [];
+/** Each reply hands the page one bitmap whose dimensions go to zero on close. */
+class TileWorker implements StandIn<Worker> {
+    onmessage: ((event: StandIn<MessageEvent<{ id: number; bitmap: ImageBitmap }>>) => void) | null = null;
+    onerror: ((event: StandIn<ErrorEvent>) => void) | null = null;
+    replies: (() => void)[] = [];
+    closed = 0;
+    stopped = false;
+    constructor() { workers.push(this); }
+    /** Holds each reply until the check releases it, even across a reset. */
+    postMessage({ id, png }: { id: number; png: Uint8Array }): void {
+        const [w, h, tag] = new TextDecoder().decode(png).split(',');
+        const bitmap = { tag, width: Number(w), height: Number(h), close: (): void => {
+            bitmap.width = bitmap.height = 0;
+            this.closed++;
+        } };
+        this.replies.push(() => this.onmessage?.({ data: { id, bitmap } }));
+    }
+    terminate(): void { this.stopped = true; }
+}
+Object.assign(globalThis, { Worker: TileWorker });
+const byDefault = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
+byDefault.receive(tile(1, 0, 0, 16, 16, 'local'));
+await land();
+check('bitmap decoding stays on the page by default', workers.length === 0 && at(0, 0) === 'local');
+byDefault.reset();
+
+Object.assign(globalThis, { location: { search: '?still_worker=true' } });
+const inWorker = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
+inWorker.receive(message(2, 1, FRAME, []));
+inWorker.receive(tile(2, 0, 0, 32, 16, 'pair', true));
+inWorker.receive(tile(2, 32, 0, 32, 16, 'pair'));
+const first = workers[0];
+inWorker.receive(clear(3, [48, 0, 16, 16]));
+first.replies[0]();
+await land();
+check('one bitmap serves both positions, honors a partial clear, and closes once after both draws',
+    first.replies.length === 1 && first.closed === 1 && at(0, 0) === 'pair' && at(47, 0) === 'pair' && at(48, 0) === null);
+
+const drawnBefore = draws;
+inWorker.receive(tile(4, 0, 0, 32, 16, 'pair'));
+inWorker.receive(clear(5, [0, 0, 32, 16]));
+check('a clear takes effect while the next decode is pending', at(0, 0) === null && at(32, 0) === 'pair');
+first.replies[1]();
+await land();
+check('a fully cleared tile closes without drawing', draws === drawnBefore && first.closed === 2 && at(0, 0) === null);
+
+inWorker.receive(tile(6, 0, 0, 16, 16, 'late'));
+inWorker.reset();
+inWorker.receive(tile(1, 0, 16, 16, 16, 'fresh'));
+workers[1].replies[0]();
+await land();
+check('a reset stops the old worker and releases the next refresh without its pending reply',
+    first.stopped && at(0, 16) === 'fresh');
+first.replies[2]();
+await land();
+check('a late reply closes without painting over the new generation', first.closed === 3 && at(0, 0) === null);
+
+const localBefore = decoded;
+inWorker.receive(tile(2, 0, 0, 32, 16, 'retry', true));
+inWorker.receive(tile(2, 32, 0, 32, 16, 'retry'));
+workers[1].onerror?.({});
+await land();
+check('worker failure retries a shared decode once on the page', workers[1].stopped && decoded === localBefore + 1
+    && at(0, 0) === 'retry' && at(63, 0) === 'retry' && urls.size === 0);
+inWorker.reset();
+
+/** Include a repeated 4K RGB strip, the size limit, a last-byte change, and two over the limit. */
+const bounded = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
+const tags = ['a'.repeat(1043), 'a'.repeat(1043), 'b'.repeat(2042), 'b'.repeat(2042),
+    'b'.repeat(2041) + 'c', 'd'.repeat(2043), 'd'.repeat(2043)];
+for (const [i, tag] of tags.entries()) bounded.receive(tile(1, 0, 0, 16, 16, tag, i < tags.length - 1));
+const batch = workers[2];
+for (const reply of batch.replies.reverse()) reply();
+await land();
+check('reuse includes 1,049 and 2,048 bytes, compares the last byte, and excludes 2,049 bytes',
+    batch.replies.length === 5 && batch.closed === 5 && at(0, 0) === tags.at(-1), batch.replies.length);
+bounded.reset();
 
 process.exit(failed ? 1 : 0);
