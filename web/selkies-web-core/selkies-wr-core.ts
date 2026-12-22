@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -1807,7 +1807,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function streamResolution(width: number, height: number): number[] {
 		const dpr = window.manualResolution ? 1 : streamDensity();
-		let [w, h] = capStreamSize(alignResolution(width * dpr), alignResolution(height * dpr)).map(alignResolution);
+		let [w, h] = capStreamSize(Math.floor(width * dpr + 1e-9), Math.floor(height * dpr + 1e-9)).map(alignResolution);
 		if (!window.manualResolution) [w, h] = floorStreamSize(w, h, resizeMinShortSide, force_aligned_resolution ? 16 : 2);
 		return [w, h, dpr];
 	}
@@ -1912,7 +1912,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const dpr = streamDensity();
 		appliedStreamDensity = dpr;
 		if (input && input.setStreamDensity) input.setStreamDensity(dpr);
-		windowResolution = capStreamSize(windowResolution[0], windowResolution[1], STREAM_SIDE_CAP / dpr);
+		windowResolution = capCssForStream(windowResolution[0], windowResolution[1], dpr);
 		sendResolutionToServer(windowResolution[0], windowResolution[1]);
 		resetToWindowResolution(windowResolution[0], windowResolution[1]);
 	}
@@ -1980,10 +1980,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		} else {
 			console.log("Applying window resolution");
 			const currentWindowRes = input!.getWindowResolution();
-			const [autoWidth, autoHeight] = capStreamSize(currentWindowRes[0], currentWindowRes[1], STREAM_SIDE_CAP / streamDensity());
-			resetToWindowResolution(autoWidth, autoHeight);
 			if (window.enable_resize !== false || storageDisplayId === 'display2') {
+				const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
+				resetToWindowResolution(autoWidth, autoHeight);
 				sendResolutionToServer(autoWidth, autoHeight);
+			} else {
+				resetToWindowResolution(currentWindowRes[0], currentWindowRes[1]);
 			}
 			enableAutoResize();
 		}
@@ -2207,7 +2209,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 							(window.enable_resize !== false || storageDisplayId === 'display2')) {
 							// A pinned primary keeps its resolution; secondaries stay allowed.
 							const currentWindowRes = input.getWindowResolution();
-							const [autoWidth, autoHeight] = capStreamSize(currentWindowRes[0], currentWindowRes[1], STREAM_SIDE_CAP / streamDensity());
+							const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
 							sendResolutionToServer(autoWidth, autoHeight);
 							resetToWindowResolution(autoWidth, autoHeight);
 						}
@@ -2622,7 +2624,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				applyManualStyle(manualWidth, manualHeight, scaleLocal);
 			} else if (input && (window.enable_resize !== false || storageDisplayId === 'display2')) {
 				const currentWindowRes = input.getWindowResolution();
-				const [autoWidth, autoHeight] = capStreamSize(currentWindowRes[0], currentWindowRes[1], STREAM_SIDE_CAP / streamDensity());
+				const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
 				sendResolutionToServer(autoWidth, autoHeight);
 				resetToWindowResolution(autoWidth, autoHeight);
 			}
@@ -4011,6 +4013,10 @@ perms = parsed;
 					}
 					console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
 					enableAutoResize();
+					if (window.enable_resize === false && storageDisplayId !== 'display2' && input) {
+						const currentWindowRes = input.getWindowResolution();
+						resetToWindowResolution(currentWindowRes[0], currentWindowRes[1]);
+					}
 					// The connect's request went out before the floor was known.
 					if (floorMoved && input) handleResizeUI();
 				}

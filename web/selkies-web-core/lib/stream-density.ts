@@ -114,6 +114,32 @@ export function capStreamSize(width: number, height: number, cap: number = STREA
 }
 
 /**
+ * Scales CSS dimensions down together when `density` times either side exceeds
+ * `cap`, capping in stream pixels first so fractional densities do not lose
+ * stream pixels to an early CSS floor, then dividing back to CSS pixels.
+ * @param width Uncapped CSS width.
+ * @param height Uncapped CSS height.
+ * @param density Stream pixels per CSS pixel (`streamDensity()`).
+ * @param cap Maximum stream side in pixels.
+ * @returns The CSS width and height whose scaled size fits within `cap`.
+ */
+export function capCssForStream(
+  width: number,
+  height: number,
+  density: number,
+  cap: number = STREAM_SIDE_CAP,
+): [number, number] {
+  if (!(density > 0) || !(width > 0 && height > 0)) return [width, height];
+  const rawW = width * density;
+  const rawH = height * density;
+  if (rawW <= cap && rawH <= cap) return [width, height];
+  const [cappedW, cappedH] = capStreamSize(rawW, rawH, cap);
+  // The epsilon keeps a `(px / density) * density` round-trip from landing
+  // 1 ULP below `cappedW` / `cappedH` and dropping an alignment step.
+  return [(cappedW + 1e-9) / density, (cappedH + 1e-9) / density];
+}
+
+/**
  * `width` x `height` scaled up by one factor until the shorter side reaches
  * `floor`, the operator's `resize_min_short_side`; a size already there, or a
  * floor of 0, comes back as it is. One floor on the shorter side holds in

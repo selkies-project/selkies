@@ -21,7 +21,7 @@
  */
 import { join } from 'node:path';
 import vm from 'node:vm';
-import { STREAM_SIDE_CAP, capStreamSize, floorStreamSize } from '../../web/selkies-web-core/lib/stream-density.ts';
+import { STREAM_SIDE_CAP, capCssForStream, capStreamSize, floorStreamSize } from '../../web/selkies-web-core/lib/stream-density.ts';
 import { CORE, WEB, declaration, readSource } from './core_source.ts';
 import type { StandIn } from './stand_in.ts';
 
@@ -71,6 +71,7 @@ const noop = (): void => {};
         ['1.5x DPR, 2-px alignment (2504x1404 device px)', 1.5, 2, 2504 / 1.5, 1404 / 1.5, 2504, 1404],
         ['2x DPR, 16-px alignment (2576x1440 device px = 1288x720 CSS)', 2, 16, 1288, 720, 2576, 1440],
         ['1.5x DPR, >4080 cap (5100x2880 device px)', 1.5, 16, 3400, 1920, 4080, 2304],
+        ['1.75x DPR, 16-px alignment at cap (2332x1312 CSS)', 1.75, 16, 2332, 1312, 4080, 2288],
     ];
     for (const [label, dpr, align, cssW, cssH, wantW, wantH] of cases) {
         const alignFn = (n: number): number => Math.floor(n / align) * align;
@@ -127,11 +128,18 @@ const noop = (): void => {};
             console: { log: noop },
         });
 
-        const [cappedW, cappedH] = capStreamSize(cssW, cssH, STREAM_SIDE_CAP / dpr);
+        wsSendRes(cssW, cssH);
+        wrSendRes(cssW, cssH);
+        check(`WebSockets auto request (uncapped input) at ${label}`, sentWs[0] === `r,${wantW}x${wantH},primary`, sentWs);
+        check(`WebRTC auto request (uncapped input) at ${label}`, sentWr[0] === `r,${wantW}x${wantH}`, sentWr);
+
+        const [cappedW, cappedH] = capCssForStream(cssW, cssH, dpr);
+        sentWs.length = 0;
+        sentWr.length = 0;
         wsSendRes(cappedW, cappedH);
         wrSendRes(cappedW, cappedH);
-        check(`WebSockets auto request at ${label}`, sentWs[0] === `r,${wantW}x${wantH},primary`, sentWs);
-        check(`WebRTC auto request at ${label}`, sentWr[0] === `r,${wantW}x${wantH}`, sentWr);
+        check(`WebSockets auto request (capCssForStream) at ${label}`, sentWs[0] === `r,${wantW}x${wantH},primary`, sentWs);
+        check(`WebRTC auto request (capCssForStream) at ${label}`, sentWr[0] === `r,${wantW}x${wantH}`, sentWr);
     }
 }
 
@@ -233,8 +241,7 @@ const noop = (): void => {};
         manualHeight: null,
         scaleLocal: false,
         storageDisplayId: 'primary',
-        STREAM_SIDE_CAP,
-        capStreamSize,
+        capCssForStream,
         streamDensity: () => 1.5,
         input: { getWindowResolution: () => [2504 / 1.5, 1404 / 1.5] },
         sendResolutionToServer: (w: number, h: number) => {
@@ -247,8 +254,9 @@ const noop = (): void => {};
         resetToWindowResolution: (w: number, h: number) => { wrRestyled = [w, h]; },
         webrtc: {
             sendDataChannelMessage: (m: string) => {
-                if (m.startsWith('SETTINGS,') && m.includes('"force_aligned_resolution":false')) {
-                    wrForceAligned = false;
+                if (m.startsWith('SETTINGS,')) {
+                    if (m.includes('"force_aligned_resolution":false')) wrForceAligned = false;
+                    if (m.includes('"force_aligned_resolution":true')) wrForceAligned = true;
                 }
                 wrSent.push(m);
             },
@@ -258,6 +266,12 @@ const noop = (): void => {};
     wrHandleSettings({ force_aligned_resolution: false });
     check('WebRTC handleSettingsMessage sends SETTINGS before r,WxH and restyles when toggling force_aligned_resolution off',
         wrSent.length === 2 && wrSent[0].startsWith('SETTINGS,') && wrSent[1] === 'r,2504x1404' && wrRestyled !== null,
+        { wrSent, wrRestyled });
+    wrSent.length = 0;
+    wrRestyled = null;
+    wrHandleSettings({ force_aligned_resolution: true });
+    check('WebRTC handleSettingsMessage sends SETTINGS before r,WxH and restyles when toggling force_aligned_resolution on',
+        wrSent.length === 2 && wrSent[0].startsWith('SETTINGS,') && wrSent[1] === 'r,2496x1392' && wrRestyled !== null,
         { wrSent, wrRestyled });
 
     const wsSent: string[] = [];
@@ -271,42 +285,100 @@ const noop = (): void => {};
             webrtcInput: { getWindowResolution: () => [2504 / 1.5, 1404 / 1.5] },
         } satisfies StandIn<Window>,
     });
-    const wsHandleSettings = bindFunction(CORE, wsSource, 'handleSettingsMessage', {
-        isSharedMode: false,
-        prefixedStorageKey: 'k',
-        releaseHeldSettings: noop,
-        setIntParam: noop,
-        setStringParam: noop,
-        setBoolParam: noop,
-        inputToggles: { push: noop },
-        mediaKeys: { push: noop },
-        mediaPlayer: { push: noop },
-        force_aligned_resolution: true,
-        manual_width: null,
-        manual_height: null,
-        scaleLocallyManual: false,
-        displayId: 'primary',
-        STREAM_SIDE_CAP,
-        capStreamSize,
-        streamDensity: () => 1.5,
-        sendFullSettingsUpdateToServer: () => {
-            wsServerForceAligned = false;
-            wsSent.push('SETTINGS');
-        },
-        sendResolutionToServer: (w: number, h: number) => {
-            const align = wsServerForceAligned ? 16 : 2;
-            const rw = Math.floor((w * 1.5) / align) * align;
-            const rh = Math.floor((h * 1.5) / align) * align;
-            wsSent.push(`r,${rw}x${rh},primary`);
-        },
-        applyManualCanvasStyle: noop,
-        resetCanvasStyle: (w: number, h: number) => { wsRestyled = [w, h]; },
-        console: { log: noop, warn: noop },
-    });
+    const makeWsHandleSettings = (initialSettingsSent: boolean): ((...args: unknown[]) => unknown) =>
+        bindFunction(CORE, wsSource, 'handleSettingsMessage', {
+            isSharedMode: false,
+            prefixedStorageKey: 'k',
+            releaseHeldSettings: noop,
+            setIntParam: noop,
+            setStringParam: noop,
+            setBoolParam: noop,
+            inputToggles: { push: noop },
+            mediaKeys: { push: noop },
+            mediaPlayer: { push: noop },
+            force_aligned_resolution: true,
+            manual_width: null,
+            manual_height: null,
+            scaleLocallyManual: false,
+            displayId: 'primary',
+            capCssForStream,
+            streamDensity: () => 1.5,
+            initialSettingsSent,
+            sendFullSettingsUpdateToServer: () => {
+                if (!initialSettingsSent) return;
+                wsServerForceAligned = !wsServerForceAligned;
+                wsSent.push('SETTINGS');
+            },
+            sendResolutionToServer: (w: number, h: number) => {
+                const align = wsServerForceAligned ? 16 : 2;
+                const rw = Math.floor((w * 1.5) / align) * align;
+                const rh = Math.floor((h * 1.5) / align) * align;
+                wsSent.push(`r,${rw}x${rh},primary`);
+            },
+            applyManualCanvasStyle: noop,
+            resetCanvasStyle: (w: number, h: number) => { wsRestyled = [w, h]; },
+            console: { log: noop, warn: noop },
+        });
+    const wsHandleSettings = makeWsHandleSettings(true);
     wsHandleSettings({ force_aligned_resolution: false });
     check('WebSockets handleSettingsMessage sends SETTINGS before r,WxH and restyles when toggling force_aligned_resolution off',
         wsSent.length === 2 && wsSent[0] === 'SETTINGS' && wsSent[1] === 'r,2504x1404,primary' && wsRestyled !== null,
         { wsSent, wsRestyled });
+    wsSent.length = 0;
+    wsRestyled = null;
+    wsHandleSettings({ force_aligned_resolution: true });
+    check('WebSockets handleSettingsMessage sends SETTINGS before r,WxH and restyles when toggling force_aligned_resolution on',
+        wsSent.length === 2 && wsSent[0] === 'SETTINGS' && wsSent[1] === 'r,2496x1392,primary' && wsRestyled !== null,
+        { wsSent, wsRestyled });
+
+    wsSent.length = 0;
+    wsRestyled = null;
+    wsServerForceAligned = true;
+    const wsPreInitSettings = makeWsHandleSettings(false);
+    wsPreInitSettings({ force_aligned_resolution: false }, true);
+    check('WebSockets handleSettingsMessage skips r,WxH before initial SETTINGS while restyling locally',
+        wsSent.length === 0 && wsRestyled !== null,
+        { wsSent, wsRestyled });
+}
+
+// 5. Pinned primary (`enable_resize === false`) keeps uncapped window CSS styling
+// in `loadLastSessionSettings` so large pinned streams still fill the window.
+{
+    let styled: [number, number] | null = null;
+    let sentRes = false;
+    Object.assign(globalThis, {
+        window: {
+            devicePixelRatio: 1.5,
+            manualResolution: false,
+            enable_resize: false,
+        } satisfies StandIn<Window>,
+    });
+    const wrLoadLast = bindFunction(WR_FILE, wrSource, 'loadLastSessionSettings', {
+        isSharedMode: false,
+        webrtc: null,
+        pushScalingDpi: noop,
+        input: {
+            resumePointerEcho: noop,
+            resumePointerLock: noop,
+            getWindowResolution: () => [3400, 1920],
+        },
+        manualWidth: null,
+        manualHeight: null,
+        scaleLocal: false,
+        urlFragmentKeyword: () => '',
+        storageDisplayId: 'primary',
+        capCssForStream,
+        streamDensity: () => 1.5,
+        applyManualStyle: noop,
+        resetToWindowResolution: (w: number, h: number) => { styled = [w, h]; },
+        sendResolutionToServer: () => { sentRes = true; },
+        enableAutoResize: noop,
+        console: { log: noop },
+    });
+    wrLoadLast();
+    check('WebRTC loadLastSessionSettings keeps uncapped CSS box for pinned primary (enable_resize=false)',
+        styled?.[0] === 3400 && styled?.[1] === 1920 && !sentRes,
+        { styled, sentRes });
 }
 
 console.log(failed ? `\n[resolution-alignment] ${failed} check(s) failed` : '\n[resolution-alignment] OK');
