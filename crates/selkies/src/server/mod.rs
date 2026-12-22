@@ -442,6 +442,7 @@ pub async fn run() -> Result<(), String> {
     rtc_sessions.keep_floors();
     let state = state.with_turn(rtc_service.clone());
 
+    let tokens = state.tokens.clone();
     let hooks = Hooks {
         sessions: Some(Arc::new(stack::ActiveSessions {
             modes: modes.clone(),
@@ -451,6 +452,11 @@ pub async fn run() -> Result<(), String> {
         audit: http::audit::current().map(|a| a as Arc<dyn files::AuditSink>),
         capture_sink: Some(Arc::new(stack::SinkProvisioner)),
         wayland_output_id: Some(|name: &str| crate::display::wayland_output_id(Some(name))),
+        controls: Some(Arc::new(move |token| {
+            tokens
+                .lookup(token)
+                .is_some_and(|entry| entry.role == crate::core::Role::Controller)
+        })),
     };
     files_state.set_hooks(hooks);
     files::dialogs::clear_earlier_runs();

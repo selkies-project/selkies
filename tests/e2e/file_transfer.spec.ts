@@ -17,7 +17,9 @@
 // renders in an iframe, whose link is both fetched and clicked, and Wish's
 // file manager through the Download button on the uploaded file's row. The
 // websockets block also drives one file above the client's slicing threshold
-// through the page so the client's chunked path is exercised end to end.
+// through the page twice: over the upload's own WebSocket, and with that
+// socket's worker refused, so that the client's chunked POSTs are exercised
+// end to end.
 //
 // policy: `file_transfers=upload`, `download`, and `none` each refuse the
 // other direction on the wire and hide its button in both layouts; the
@@ -29,6 +31,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
+import { connect, createServer, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 
 import type { Browser, Locator, Page, Request } from '@playwright/test';
@@ -37,7 +40,7 @@ import { test } from '@playwright/test';
 import { launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { barOpenMenuItem, closeDialogs, sidebarSection } from '../lib/dashboard.ts';
-import { DASHBOARD_DIST, sleep, suiteOf, WORKDIR } from '../lib/env.ts';
+import { DASHBOARD_DIST, REPO, sleep, suiteOf, WORKDIR } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
 import { rowDownload, UPLOAD_JS, waitUploadEnd, type Upload } from '../lib/transfers.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
@@ -441,11 +444,53 @@ async function uiRoundTrip(res: Checks, page: Page, dashboard: string, mode: str
 }
 
 /**
- * One file above the client's slicing threshold, set on the core's file input
- * (what the Upload Files button's chooser feeds): the page posts it as slices
- * and the server reassembles it, reporting its progress as it goes.
+ * Has the workers the page starts from here on fail its uploads as one its
+ * policy refuses does, which leaves them to POSTs. Runs in the page.
  */
-async function chunkedThroughPage(res: Checks, page: Page, dashboard: string): Promise<void> {
+function refuseUploadWorkers(): void {
+    window.Worker = class extends Worker {
+        override postMessage(message: unknown, options?: Transferable[] | StructuredSerializeOptions): void {
+            const upload = typeof message === 'object' && message !== null && 'file' in message && 'path' in message;
+            if (upload) this.dispatchEvent(new ErrorEvent('error'));
+            else if (Array.isArray(options)) super.postMessage(message, options);
+            else super.postMessage(message, options);
+        }
+    };
+}
+
+/**
+ * A relay of `port`'s connections with 40 ms each way behind it, as a TCP proxy
+ * close to the server and far from its clients is.
+ * @returns Its port and what ends it.
+ */
+async function farRelay(port: number): Promise<[number, () => void]> {
+    const ends = new Set<Socket>();
+    const relay = createServer((near) => {
+        const far = connect(port, '127.0.0.1');
+        for (const [from, to] of [[near, far], [far, near]]) {
+            ends.add(from);
+            from.setNoDelay(true);
+            from.on('data', (bytes: Buffer) => {
+                setTimeout(() => { if (to.writable) to.write(bytes); }, 40);
+            });
+            from.on('error', () => { to.destroy(); });
+            from.on('close', () => { ends.delete(from); setTimeout(() => { to.end(); }, 40); });
+        }
+    });
+    await new Promise<void>((resolve) => { relay.listen(0, '127.0.0.1', resolve); });
+    const address = relay.address();
+    if (address === null || typeof address === 'string') throw new Error('the relay has no port');
+    return [address.port, () => { relay.close(); for (const end of ends) end.destroy(); }];
+}
+
+/**
+ * One file above the client's slicing threshold, set on the core's file input
+ * (what the Upload Files button's chooser feeds): the page sends it whole on
+ * credit, or `posted`, as slices the server reassembles, reporting its
+ * progress as it goes.
+ */
+async function largeThroughPage(res: Checks, page: Page, dashboard: string, posted: boolean): Promise<void> {
+    await page.evaluate('window.__uploads.length = 0');
     const src = join(WORKDIR, 'chunked-src.bin');
     const fd = openSync(src, 'w');
     for (let i = 0; i < Math.floor(CHUNKED_BYTES / (1 << 20)); i++) writeSync(fd, randomBytes(1 << 20));
@@ -464,13 +509,89 @@ async function chunkedThroughPage(res: Checks, page: Page, dashboard: string): P
     };
     const ups = await waitUploadEnd(page, 'chunked-src.bin', 180, sample);
     const elapsed = (Date.now() - started) / 1000;
-    res.check(`${dashboard}: the transfer is on screen while it runs`, shown.length > 0, shown.length ? `first seen after ${shown[0].toFixed(1)}s of ${elapsed.toFixed(1)}s` : 'never shown');
-    res.check('a file above the slicing threshold uploads from the page', ups.some((u) => u.fileName === 'chunked-src.bin' && u.status === 'end'), `${elapsed.toFixed(1)}s ${r(ups.slice(-1))}`);
+    const how = posted ? 'posted' : 'on credit';
+    res.check(`${dashboard}: the transfer ${how} is on screen while it runs`, shown.length > 0, shown.length ? `first seen after ${shown[0].toFixed(1)}s of ${elapsed.toFixed(1)}s` : 'never shown');
+    res.check(`a file above the slicing threshold uploads from the page, ${how}`, ups.some((u) => u.fileName === 'chunked-src.bin' && u.status === 'end'), `${elapsed.toFixed(1)}s ${r(ups.slice(-1))}`);
     const slices = requests.filter((q) => q.headers()['x-upload-id']);
     const offsets = slices.map((q) => Number(q.headers()['x-upload-offset'] ?? -1)).sort((a, b) => a - b);
-    res.check('the page sliced it into sequential chunk POSTs', slices.length === 2 && r(offsets) === r([0, CHUNKED_BYTES - 1]) && slices.every((q) => q.headers()['x-upload-total'] === String(CHUNKED_BYTES)), offsets);
-    res.check('the reassembled file matches the source', (await waitFile(onDisk('chunked-src.bin'), 10)) && fileSha(onDisk('chunked-src.bin')) === fileSha(src) && stagingLeftovers().length === 0);
+    if (!posted) res.check('the page posted none of it', requests.length === 0, requests.length);
+    else res.check('the page sliced it into sequential chunk POSTs', slices.length === 2 && r(offsets) === r([0, CHUNKED_BYTES - 1]) && slices.every((q) => q.headers()['x-upload-total'] === String(CHUNKED_BYTES)), offsets);
+    res.check(`the file sent ${how} matches the source`, (await waitFile(onDisk('chunked-src.bin'), 10)) && fileSha(onDisk('chunked-src.bin')) === fileSha(src) && stagingLeftovers().length === 0);
     unlinkSync(src);
+    unlinkSync(onDisk('chunked-src.bin'));
+}
+
+/** The same file from behind a proxy: posted, as from anywhere the server can hold it. */
+async function largeThroughProxy(res: Checks, url: string, dashboard: string, mode: string): Promise<void> {
+    const [port, close] = await farRelay(portOf(url));
+    const [plain, behind] = await dashboardPage(`http://127.0.0.1:${port}`, mode);
+    try {
+        res.check(`${dashboard}: video streams through a proxy`, (await waitVideo(behind, mode)) !== null);
+        await sleep(3000);
+        await largeThroughPage(res, behind, `${dashboard}, behind a proxy`, true);
+    } finally {
+        await plain.close();
+        close();
+    }
+}
+
+/**
+ * The library that, preloaded into a server, caps the receive buffers it may
+ * have, and with them the window of an upload.
+ * @returns Its path.
+ */
+function cappedReceiveBuffer(): string {
+    const so = join(WORKDIR, 'capped_receive_buffer.so');
+    const cc = spawnSync('cc', ['-O2', '-shared', '-fPIC', '-o', so, join(REPO, 'tests', 'tools', 'capped_receive_buffer.c')], { encoding: 'utf8', timeout: 180_000 });
+    if (cc.status !== 0) throw new Error(`the preload did not build: ${cc.stderr}`);
+    return so;
+}
+
+/**
+ * The same file to a server whose receive buffer is too small for the path:
+ * posted at first; on credit from then on; posted where the page's workers
+ * fail; and ended with a page that leaves.
+ */
+async function largeOnCredit(res: Checks, url: string, dashboard: string, mode: string): Promise<void> {
+    const [port, close] = await farRelay(portOf(url));
+    const [browser, page] = await dashboardPage(`http://127.0.0.1:${port}`, mode);
+    try {
+        await waitVideo(page, mode);
+        await sleep(3000);
+        await largeThroughPage(res, page, `${dashboard} over ${mode}, past the receive buffer`, true);
+        await largeThroughPage(res, page, `${dashboard} over ${mode}, offered credit`, false);
+        // The last upload's worker is kept a few seconds for a next one.
+        await sleep(6000);
+        await page.evaluate(refuseUploadWorkers);
+        await largeThroughPage(res, page, `${dashboard} over ${mode}, its workers refused`, true);
+    } finally {
+        await browser.close();
+    }
+    // A browser may hold a page that has left, and its workers with it: an upload ends there.
+    const [leaving, left] = await dashboardPage(`http://127.0.0.1:${port}`, mode);
+    try {
+        await waitVideo(left, mode);
+        await sleep(3000);
+        await largeThroughPage(res, left, `${dashboard} over ${mode}, a page that will leave`, true);
+        const src = join(WORKDIR, 'left-src.bin');
+        writeFileSync(src, randomBytes(CHUNKED_BYTES));
+        const sockets: string[] = [];
+        left.on('websocket', (socket) => {
+            if (!socket.url().includes('/api/upload')) return;
+            sockets.push('open');
+            socket.on('close', () => { sockets.push('closed'); });
+        });
+        await left.setInputFiles('#globalFileInput', src);
+        for (let i = 0; i < 100 && stagingLeftovers().length === 0; i++) await sleep(20);
+        const begun = stagingLeftovers().length;
+        await left.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))");
+        await sleep(3000);
+        res.check(`${dashboard} over ${mode}: an upload on credit ends with a page that has left and is held`, begun === 1 && stagingLeftovers().length === 0 && !existsSync(onDisk('left-src.bin')), `${begun} begun, ${stagingLeftovers().length} left, sockets ${sockets.join(' ')}`);
+        unlinkSync(src);
+    } finally {
+        await leaving.close();
+        close();
+    }
 }
 
 const portOf = (url: string): number => Number(new URL(url).port);
@@ -493,10 +614,17 @@ async function transportBlock(host: Host, res: Checks, mode: string): Promise<vo
             const info = await waitVideo(page, mode);
             res.check(`${dashboard}: video streams over ${mode}`, info !== null, info);
             await uiRoundTrip(res, page, dashboard, mode);
-            if (mode === 'websockets') await chunkedThroughPage(res, page, dashboard);
+            if (mode === 'websockets') {
+                await largeThroughPage(res, page, dashboard, true);
+            }
         } finally {
             await browser.close();
         }
+        if (dashboard !== LAYOUTS[0]) continue;
+        if (mode === 'websockets') await largeThroughProxy(res, url, dashboard, mode);
+        await host.stop();
+        ({ url } = await host.start({ label: `credit-${mode}`, mode, env: dash(dashboard, { SELKIES_FILE_MANAGER_PATH: FILES_DIR, SELKIES_VIDEO_STREAMING_MODE: 'true', LD_PRELOAD: cappedReceiveBuffer() }) }));
+        await largeOnCredit(res, url, dashboard, mode);
     }
 }
 

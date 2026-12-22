@@ -53,6 +53,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/file_index_footer_audit.ts", "unit", 120),
     suite("tools/webcam_orientation_audit.ts", "unit", 120),
     suite("tools/chunk_stamp_audit.ts", "unit", 120),
+    suite("tools/upload_credit_audit.ts", "unit", 120),
     suite("tools/fit_frame_audit.ts", "unit", 120),
     suite("tools/encode_pace_audit.ts", "unit", 120),
     suite("tools/clipboard_precedence_audit.ts", "unit", 120),

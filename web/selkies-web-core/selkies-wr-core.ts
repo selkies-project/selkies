@@ -3419,6 +3419,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				clearResumeWatchdog();
 				if (pcRecoveryTimer !== null) clearTimeout(pcRecoveryTimer);
 				stopWebcamCapture();
+				fileUploader.leave();
 				void releaseWakeLock();
 				webrtc?.close();
 			});

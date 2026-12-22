@@ -11311,6 +11311,7 @@ function cleanup(): void {
   screenWatch?.stop();
   screenWatch = null;
   if (!isSharedMode) { stopMicrophoneCapture(); stopWebcamCapture(); }
+  fileUploader.leave();
 
   if (websocket) {
     websocket.onopen = null;
