@@ -121,6 +121,8 @@ pub struct Controls {
     /// The still refresh waits for a frame's pixels (`StillRefresh::wants_pixels`): the capture
     /// copies them rather than converting the shared framebuffer to planes.
     pub still_pixels: AtomicBool,
+    /// Every tile of a still screen is wanted again (`ScreenCapture::request_still`).
+    pub still_wanted: AtomicBool,
     /// Where the still refresh's updates go (`CaptureSettings::still_lossless`), which the encode
     /// thread takes as it starts; the XShm path's shared framebuffer alone sends any.
     pub still_sink: Mutex<Option<crate::still::StillSink>>,
@@ -151,6 +153,7 @@ impl Controls {
             region_dirty: AtomicBool::new(false),
             region: Mutex::new((s.capture_x, s.capture_y, s.width, s.height)),
             still_pixels: AtomicBool::new(false),
+            still_wanted: AtomicBool::new(false),
             still_sink: Mutex::new(None),
             report: crate::report::StreamReport::new("x11"),
         }
@@ -1243,7 +1246,8 @@ fn encode_loop<F>(
                 rgba: false,
             });
             let at = Instant::now();
-            let updates = still.frame(fw, fh, Some(&frame.changed), pixels, requested, at);
+            let again = controls.still_wanted.swap(false, Ordering::Relaxed) || requested;
+            let updates = still.frame(fw, fh, Some(&frame.changed), pixels, again, at);
             controls
                 .still_pixels
                 .store(live && still.wants_pixels(at), Ordering::Relaxed);

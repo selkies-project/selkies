@@ -1921,6 +1921,12 @@ impl EngineHost for WebRtcService {
         self.request_idr_for_display(display, true).await;
     }
 
+    fn request_still(&self, display: &str) {
+        if let Some(pipeline) = self.pipeline(display) {
+            pipeline.request_still();
+        }
+    }
+
     fn invalidate_reference(&self, display: &str, frame_id: u16, dropped: bool) {
         self.invalidate_for_display(display, frame_id, dropped);
     }
@@ -2063,6 +2069,10 @@ impl PipelineHost for WebRtcService {
 
     fn still(&self, display_id: &str, updates: &[StillUpdate]) {
         self.engine.consume_still(display_id, updates);
+    }
+
+    fn still_missed(&self, display_id: &str) {
+        self.engine.miss_still(display_id);
     }
 
     fn audio_sample(&self, stereo: bool, sample: AudioSample) {

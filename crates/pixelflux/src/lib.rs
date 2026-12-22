@@ -1041,6 +1041,10 @@ pub enum ThreadCommand {
     RequestIdr {
         display_id: u32,
     },
+    /// Every tile of one display's still screen is wanted again.
+    RequestStill {
+        display_id: u32,
+    },
     /// A client lost frame `frame_id` of one display's capture, or its sender withheld it
     /// (`withheld`): the frames after it stop predicting from it, so the next one decodes without a
     /// keyframe.
@@ -1403,6 +1407,9 @@ pub struct WlFrame<B = Vec<u8>> {
     shm: Option<SurfaceBuffer>,
     frame_id: u16,
     damage: Vec<Rectangle<i32, Physical>>,
+    /// The damage is the redraw a client's key frame asked for, of the picture before it: the
+    /// still screen's tiles show it still.
+    stands: bool,
     is_animated: bool,
     /// CLOCK_MONOTONIC nanoseconds at which the pixels were in hand.
     captured_ns: i64,
@@ -1546,6 +1553,8 @@ pub struct WlEncodeControls {
     /// rarely, read only when the dirty flag says so).
     tunables_dirty: AtomicBool,
     tunables: Mutex<Option<LiveTunables>>,
+    /// Every tile of a still screen is wanted again (`ScreenCapture::request_still`).
+    still_wanted: AtomicBool,
     /// The refresh of a still screen a zero-copy session's encode thread wants read, which the
     /// render ticks read (`read_still`).
     still_read: Mutex<Option<still::StillRead>>,
@@ -1569,6 +1578,7 @@ impl WlEncodeControls {
             reference_reports: Mutex::new(Vec::new()),
             tunables_dirty: AtomicBool::new(false),
             tunables: Mutex::new(None),
+            still_wanted: AtomicBool::new(false),
             still_read: Mutex::new(None),
         };
         controls.publish_scanout(encoder);
@@ -1963,16 +1973,17 @@ fn wayland_encode_loop<B: WlPayload>(
             let subsampled = settings.codec.is_video()
                 && !encoders::session_fullcolor(video_encoder.as_ref(), &settings);
             let live = zero_copy.is_none() && subsampled;
-            let changed = (!f.is_animated).then_some(&f.damage[..]);
+            let changed = (!f.is_animated).then_some(if f.stands { &[] } else { &f.damage[..] });
             let at = Instant::now();
             let stride = (width.max(0) as usize) * 4;
+            let again = cfg.controls.still_wanted.swap(false, Ordering::Relaxed) || requested_idr;
             let mut refresh = |data: Option<&[u8]>| {
                 let pixels = data.map(|data| crate::still::StillPixels {
                     data,
                     stride,
                     rgba: cfg.use_gpu,
                 });
-                still.frame(width, height, changed, pixels, requested_idr, at)
+                still.frame(width, height, changed, pixels, again, at)
             };
             let updates = match (live, f.shm.as_ref(), f.buf.rows()) {
                 (true, Some(shm), _) => {
@@ -4050,6 +4061,7 @@ fn start_capture_on_display(
         frame_counter: 0,
         pending_force_idr: false,
         needs_full_render: true,
+        client_redraw: false,
         pace: FramePace::windowed(),
         change_pending: false,
         pending_commits: Vec::new(),
@@ -5468,8 +5480,13 @@ fn render_node_tick(
     let needs_full = node
         .capture
         .as_ref()
-        .map(|c| c.needs_full_render)
+        .map(|c| c.needs_full_render || c.client_redraw)
         .unwrap_or(!node.target_seeded);
+    // A redraw for a client's key frame alone, until something is found to have changed.
+    let mut stands = node
+        .capture
+        .as_ref()
+        .is_some_and(|c| c.client_redraw && !c.needs_full_render);
 
     if state.host.is_some() && !host_mode {
         // No host output backs this display (start_capture already warned):
@@ -5938,6 +5955,16 @@ fn render_node_tick(
                         .ok()
                 })
                 .map(|(damage, _)| damage.cloned().unwrap_or_default());
+            if stands {
+                // The output's own tracker says so where no zero-copy target needs its own.
+                stands = match changed.as_ref() {
+                    Some(changed) => changed.is_empty(),
+                    None => node
+                        .damage_tracker
+                        .damage_output(1, &elements)
+                        .is_ok_and(|(damage, _)| damage.is_none_or(Vec::is_empty)),
+                };
+            }
             // A still screen's refresh reads the composite; a change, or a frame the encoder
             // missed, gives it up.
             let still_read = slot_id
@@ -6029,6 +6056,7 @@ fn render_node_tick(
                                         if wait_render_fence(&result.sync, node.id) {
                                             if let Some(c) = cap.as_deref_mut() {
                                                 c.needs_full_render = false;
+                                                c.client_redraw = false;
                                             }
                                         } else {
                                             // The tracker counts the unfinished frame as
@@ -6232,6 +6260,7 @@ fn render_node_tick(
             .damage_output(1, &elements)
             .ok()
             .map(|(damage, _)| damage.cloned().unwrap_or_default());
+        stands &= changed.as_ref().is_some_and(Vec::is_empty);
         // A client's shm buffer stands in for the composite only where a pool buffer would
         // take it, since the encode thread reads the rows the frame names.
         let direct = match (direct_wanted, pool_slot.as_ref()) {
@@ -6294,6 +6323,7 @@ fn render_node_tick(
                                 render_success = true;
                                 if let Some(c) = cap.as_deref_mut() {
                                     c.needs_full_render = false;
+                                    c.client_redraw = false;
                                 }
                                 if let Some(damage) = result.damage {
                                     damage_rects = damage.clone();
@@ -6445,6 +6475,7 @@ fn render_node_tick(
                     shm: shm_hold.take(),
                     frame_id: cap.frame_counter,
                     damage: std::mem::take(&mut damage_rects),
+                    stands,
                     is_animated: node.overlay_state.is_animated(),
                     captured_ns: new_stamp.unwrap_or(composite_ns),
                 });
@@ -6479,6 +6510,7 @@ fn render_node_tick(
                     shm: None,
                     frame_id: cap.frame_counter,
                     damage: std::mem::take(&mut damage_rects),
+                    stands,
                     is_animated: node.overlay_state.is_animated(),
                     captured_ns: new_stamp.unwrap_or(composite_ns),
                 });
@@ -8866,7 +8898,16 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 if let Some(idx) = state.node_idx_for_id(display_id)
                     && let Some(cap) = state.output_nodes[idx].capture.as_mut()
                 {
-                    cap.request_idr();
+                    cap.request_client_idr();
+                }
+            }
+            ThreadCommand::RequestStill { display_id } => {
+                if let Some(idx) = state.node_idx_for_id(display_id)
+                    && let Some(cap) = state.output_nodes[idx].capture.as_ref()
+                {
+                    cap.encode_controls
+                        .still_wanted
+                        .store(true, Ordering::Relaxed);
                 }
             }
             ThreadCommand::InvalidateReference {
@@ -9900,6 +9941,13 @@ impl Compositor {
         Ok(())
     }
 
+    /// Has the given display's still screen sent again (`ScreenCapture::request_still`).
+    pub fn request_still(&self, display_id: u32) -> Result<(), Error> {
+        self.send(ThreadCommand::RequestStill { display_id })
+            .map_err(|e| Error::Compositor(format!("Failed to request the still screen: {e}")))?;
+        Ok(())
+    }
+
     /// A client lost frame `frame_id` of the given display's capture, or its sender withheld it to
     /// hold the stream to a rate (`withheld`): the frames after it stop predicting from it, so the
     /// next one decodes there without a keyframe. An encoder that cannot leave a frame out codes a
@@ -10868,6 +10916,32 @@ impl ScreenCapture {
                     && let Some(be) = slot.lock().unwrap().as_ref()
                 {
                     let _ = be.request_idr_frame(did);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Send every tile of a still screen again without a key frame (`StillUpdate::Restart`), for a
+    /// client that asked for them after the key frame it joined on. Nothing where the capture
+    /// sends none (`CaptureSettings::still_lossless`).
+    pub fn request_still(&self) -> Result<(), Error> {
+        let (backend, controls, did) = {
+            let st = self.inner.lock().unwrap();
+            (st.backend, st.x11_controls(), st.wl_display)
+        };
+        match backend {
+            0 | 1 => {
+                if let Some(c) = controls {
+                    c.still_wanted.store(true, Ordering::Relaxed);
+                }
+            }
+            2 => {
+                if let Some(slot) = WAYLAND_BACKEND.get()
+                    && let Some(be) = slot.lock().unwrap().as_ref()
+                {
+                    let _ = be.request_still(did);
                 }
             }
             _ => {}
@@ -12487,6 +12561,7 @@ mod wl_frame_pool_tests {
             shm: None,
             frame_id: n,
             damage: Vec::new(),
+            stands: false,
             is_animated: false,
             captured_ns: 0,
         }
@@ -12633,6 +12708,7 @@ mod target_bind_fallback_tests {
             frame_counter: 0,
             pending_force_idr: false,
             needs_full_render: true,
+            client_redraw: false,
             pace: FramePace::windowed(),
             change_pending: false,
             pending_commits: Vec::new(),
@@ -12713,6 +12789,7 @@ mod target_bind_fallback_tests {
             shm: None,
             frame_id: 0,
             damage: vec![Rectangle::from_size((W, H).into())],
+            stands: false,
             is_animated: false,
             captured_ns: 0,
         });

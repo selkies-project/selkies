@@ -142,6 +142,8 @@ pub trait EngineHost: Send + Sync + 'static {
     /// A keyframe for a display from now on, for a page that has none of what went before: held
     /// only while one asked for has yet to be captured.
     async fn request_fresh_idr(&self, _display: &str) {}
+    /// Send a display's still screen again, to the pages that do not hold it (`StillTiles`).
+    fn request_still(&self, _display: &str) {}
     /// A peer lost a frame, or the display's bridge dropped one (`dropped`).
     fn invalidate_reference(&self, _display: &str, _frame_id: u16, _dropped: bool) {}
     /// Every peer of the display holds a frame, or where not `held` was sent it.
@@ -635,6 +637,19 @@ impl RtcEngine {
                 channel.send_still(update, message.clone());
             }
         }
+    }
+
+    /// Updates of a display's still screen were lost ahead of every page: what they hold is not
+    /// to be trusted, and the screen is sent again.
+    pub fn miss_still(&self, display_id: &str) {
+        for (_, p) in self.peers.lock().iter() {
+            if p.display_id == display_id
+                && let Some(channel) = &p.channel
+            {
+                channel.miss_still();
+            }
+        }
+        self.host().request_still(display_id);
     }
 
     /// An audio frame of the shared capture.
@@ -1219,6 +1234,9 @@ impl RtcEngine {
                 warn!(target: "webrtc", "Peer connection disconnected: {peer_id} ({})", client_type.as_str());
             }
             PeerState::Connected => {
+                if missed && let Some(channel) = &channel {
+                    channel.miss_still();
+                }
                 if missed || joined {
                     self.host().request_fresh_idr(&display).await;
                 }
@@ -1618,8 +1636,11 @@ impl RtcEngine {
             return;
         }
         if msg == "_still,1" {
-            if let Some(channel) = channel {
-                channel.start_still();
+            if let Some(channel) = channel
+                && channel.start_still()
+            {
+                // The tiles that followed the key frame of its joining went before it asked.
+                self.host().request_still(&self.display_of(peer_id));
             }
             return;
         }

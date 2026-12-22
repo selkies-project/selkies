@@ -242,6 +242,8 @@ pub struct WlCapture {
     pub frame_counter: u16,
     pub pending_force_idr: bool,
     pub needs_full_render: bool,
+    /// A full render is due for a client's key frame alone (`request_client_idr`).
+    pub client_redraw: bool,
     /// One frame a period, a change taking its period's frame as it lands, and the extra frames
     /// a change in a taken period may spend (`FramePace::windowed`), as the X11 captures pace.
     pub pace: FramePace,
@@ -513,6 +515,15 @@ impl WlCapture {
             self.pending_force_idr = true;
         }
         self.needs_full_render = true;
+    }
+
+    /// A key frame for a client (`request_idr`), whose full render is known to redraw a picture
+    /// that stands where nothing changed since the last frame.
+    pub fn request_client_idr(&mut self) {
+        let owed = self.needs_full_render;
+        self.request_idr();
+        self.needs_full_render = owed;
+        self.client_redraw = true;
     }
 
     /// Leave frame `frame_id` and every frame after it out of the predictions, for a client that

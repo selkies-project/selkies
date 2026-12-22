@@ -232,6 +232,10 @@ impl MediaPipeline for FakePipeline {
         self.note("idr".into());
     }
 
+    fn request_still(&self) {
+        self.note("still".into());
+    }
+
     fn idr_pending(&self) -> bool {
         false
     }
@@ -810,6 +814,7 @@ struct FakePipelineHost;
 impl PipelineHost for FakePipelineHost {
     fn video_frame(&self, _display_id: &str, _frame: Arc<selkies_rtc::rtp::EncodedFrame>) {}
     fn still(&self, _display_id: &str, _updates: &[pixelflux::sink::StillUpdate]) {}
+    fn still_missed(&self, _display_id: &str) {}
     fn audio_sample(&self, _stereo: bool, _sample: crate::webrtc::peer::AudioSample) {}
     fn encoder_demoted(&self, _display_id: &str, _encoder: &str) {}
     fn stream_info(&self, _display_id: &str, _info: serde_json::Map<String, Json>) {}
