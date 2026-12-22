@@ -139,6 +139,9 @@ pub trait EngineHost: Send + Sync + 'static {
     async fn peer_gone(&self, _peer: &str, _entry: &PeerSnapshot) {}
     /// A keyframe for a display, under the display's floor.
     async fn request_idr(&self, _display: &str) {}
+    /// A keyframe for a display from now on, for a page that has none of what went before: held
+    /// only while one asked for has yet to be captured.
+    async fn request_fresh_idr(&self, _display: &str) {}
     /// A peer lost a frame, or the display's bridge dropped one (`dropped`).
     fn invalidate_reference(&self, _display: &str, _frame_id: u16, _dropped: bool) {}
     /// Every peer of the display holds a frame, or where not `held` was sent it.
@@ -1163,8 +1166,13 @@ impl RtcEngine {
     /// React to a peer's connection state: the closed branch is the teardown point of a peer whose
     /// client vanished without a session end.
     ///
-    /// A path that heals from `Disconnected` on the same connection asks its display for a key
-    /// frame where the display sent anything while the path was cut. What it sent then is lost,
+    /// A page that connects asks its display for a key frame, which a capture running already,
+    /// for another page or kept through a reload, sends nobody of its own accord: on a still
+    /// screen the page would show nothing until it asked itself, 3 s later. A capture its
+    /// connection starts opens with one and is asked for none.
+    ///
+    /// A path that heals from `Disconnected` on the same connection asks for one too
+    /// where the display sent anything while the path was cut. What it sent then is lost,
     /// and on a still screen nothing follows to show it: neither the frames of a change, which the
     /// page can learn of only from a later packet, nor the still screen's clears and tiles, which
     /// are said once. The key frame brings the video up to date and restarts the still screen
@@ -1180,7 +1188,7 @@ impl RtcEngine {
                 .get(d)
                 .map_or(0, |g| g.sent.load(Ordering::Relaxed))
         });
-        let (client_type, display, handle, healed, missed, channel) = {
+        let (client_type, display, handle, healed, missed, joined, channel) = {
             let mut peers = self.peers.lock();
             let Some(entry) = peers.get_mut(peer_id) else {
                 debug!(target: "webrtc", "No peer connection found for state {state:?} of {peer_id}");
@@ -1201,6 +1209,7 @@ impl RtcEngine {
                 entry.peer.clone(),
                 was == PeerState::Disconnected && state == PeerState::Connected,
                 missed,
+                was == PeerState::Connecting,
                 entry.channel.clone().filter(ChannelTx::is_open),
             )
         };
@@ -1210,8 +1219,8 @@ impl RtcEngine {
                 warn!(target: "webrtc", "Peer connection disconnected: {peer_id} ({})", client_type.as_str());
             }
             PeerState::Connected => {
-                if missed {
-                    self.host().request_idr(&display).await;
+                if missed || joined {
+                    self.host().request_fresh_idr(&display).await;
                 }
                 if healed && let Some(channel) = &channel {
                     self.host().data_healed(peer_id, channel);

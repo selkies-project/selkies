@@ -1913,6 +1913,10 @@ impl EngineHost for WebRtcService {
         self.request_idr_for_display(display, false).await;
     }
 
+    async fn request_fresh_idr(&self, display: &str) {
+        self.request_idr_for_display(display, true).await;
+    }
+
     fn invalidate_reference(&self, display: &str, frame_id: u16, dropped: bool) {
         self.invalidate_for_display(display, frame_id, dropped);
     }

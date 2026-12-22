@@ -1038,6 +1038,9 @@ impl EngineHost for RecordingHost {
     async fn request_idr(&self, display: &str) {
         self.key_frames.lock().push(display.to_string());
     }
+    async fn request_fresh_idr(&self, display: &str) {
+        self.key_frames.lock().push(display.to_string());
+    }
     fn data_healed(&self, peer: &str, _channel: &ChannelTx) {
         self.healed.lock().push(peer.to_string());
     }
@@ -1305,14 +1308,16 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
 
 /// What a display sent while a page's path was cut never reaches it, and on a still screen nothing
 /// follows: a path that heals on the same connection asks for a key frame, which brings the video
-/// up to date and resets the still screen's tiles, where the display sent anything through the cut;
-/// a first connection, a repeated one, and a heal through which nothing was sent do not.
+/// up to date and resets the still screen's tiles, where the display sent anything through the cut.
+/// So does a first connection, whose page a running capture's still screen would otherwise show
+/// nothing; a repeated one, and a heal through which nothing was sent, do not.
 #[tokio::test]
-async fn a_peer_whose_path_heals_asks_its_display_for_a_key_frame() {
+async fn a_peer_that_connects_or_heals_asks_its_display_for_a_key_frame() {
     use crate::webrtc::peer::PeerState;
     let (engine, host) = engine_rig();
     start(&engine, "p", ClientType::Controller, "primary").await;
     engine.on_connection_state("p", PeerState::Connected).await;
+    assert_eq!(std::mem::take(&mut *host.key_frames.lock()), ["primary"]);
     engine.on_connection_state("p", PeerState::Connected).await;
     engine
         .on_connection_state("p", PeerState::Disconnected)
