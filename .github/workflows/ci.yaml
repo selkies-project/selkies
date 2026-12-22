@@ -498,6 +498,22 @@ jobs:
     with:
       package_version: 0.0.0.dev0
 
+  # One check for a branch rule to require: the matrices' and called workflows' job names change with
+  # them. A job that failed, was cancelled, or was skipped behind one that did fails it; SonarQube
+  # Cloud, which a fork's run skips, and what only a push builds stay out.
+  gate:
+    name: CI gate
+    needs: [lint, web-lint, rust-lint, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, wheel-smoke, pixelflux-pcmflux]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'map_values(.result) | ., (all(. == "success") or error("not every job passed"))' <<< "${NEEDS}"
+
   images:
     name: Multi-arch images
     needs: [wheel, wheel-smoke]
