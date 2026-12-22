@@ -16,7 +16,8 @@
 //! An acked id matched to its stamp yields a round trip less the time the client held the id,
 //! which feeds the smoothed round trip the stats report, the ten-minute floor the gate
 //! forgives and the steer measures a queue from, and the acked history the steer takes its
-//! windows from.
+//! windows from. The floor begins at the round trip of a ping the socket opened with
+//! (`seed_floor`), which no video had crossed the path before.
 //!
 //! The gate (`backpressure_tick`, every `BACKPRESSURE_CHECK_INTERVAL_S`) counts the frames
 //! sent after the one the client last acked, and those its relay holds back from a late path
@@ -188,6 +189,8 @@ pub struct DisplayLink {
     pub rtt_floor_ms: Option<f64>,
     /// `(time, rtt_ms, cumulative bytes)` of the acked frames.
     pub link_acks: VecDeque<(f64, f64, u64)>,
+    /// The bytes sent ahead of the first frame of `link_acks`, which its own are counted from.
+    link_acks_from: u64,
     stale_ack_logged_at: f64,
     pub key_crossing: Option<KeyCrossing>,
     pub key_drain: Option<KeyDrain>,
@@ -485,8 +488,58 @@ impl DisplayLink {
         self.sound_note(rtt_ms, sent_bytes, now);
         self.link_acks.push_back((now, rtt_ms, sent_bytes));
         while self.link_acks.len() > LINK_ACK_HISTORY {
-            self.link_acks.pop_front();
+            if let Some((_, _, through)) = self.link_acks.pop_front() {
+                self.link_acks_from = through;
+            }
         }
+    }
+
+    /// Fold the round trip of a ping written before any video was into the floor. The least
+    /// round trip among the first acked frames has the queue the stream opened with in it, and a
+    /// floor learned from those alone reads that queue as the path's own.
+    pub fn seed_floor(&mut self, rtt_ms: f64, now: f64) {
+        self.rtt_floor_ms = Some(self.rtt_floors.observe(rtt_ms, now));
+    }
+
+    /// The acked frames' round trips less their own crossing times (`queued_round_trips`). The
+    /// first has none before it to read the path's rate from, so its bytes are given the time
+    /// they take at the `rate_kbps` in force: over the opening ping's floor, the key frame a
+    /// stream opens with is a queue only on a path that carries less.
+    fn queued_ms(&self, path_bps: Option<f64>, rate_kbps: f64) -> Vec<f64> {
+        let mut queued = queued_round_trips(&self.link_acks, path_bps);
+        if let (Some(first), Some(&(_, rtt_ms, through))) =
+            (queued.first_mut(), self.link_acks.front())
+        {
+            let crossing_ms = through.saturating_sub(self.link_acks_from) as f64 * 8.0 / rate_kbps;
+            let floor_ms = self.rtt_floor_ms.unwrap_or(rtt_ms);
+            *first = (rtt_ms - crossing_ms).max(floor_ms.min(rtt_ms));
+        }
+        queued
+    }
+
+    /// What a path with a queue delivered the one frame it has acked at, in bits a second: its
+    /// bytes over the time its round trip took past the floor; 0 for one under
+    /// `LINK_MEASURE_BYTES`, and once it has acked more, whose span tells.
+    fn opening_delivery_bps(&self, floor_ms: f64) -> f64 {
+        match self.link_acks.front() {
+            Some(&(_, rtt_ms, through)) if self.link_acks.len() == 1 && rtt_ms > floor_ms => {
+                let bytes = through.saturating_sub(self.link_acks_from);
+                if bytes < LINK_MEASURE_BYTES {
+                    return 0.0;
+                }
+                bytes as f64 * 8_000.0 / (rtt_ms - floor_ms)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Whether the stream has sent its path less than the queue the steer reads there,
+    /// `LINK_QUEUE_MS` at the `rate_kbps` in force: acks a page sends late while it still loads
+    /// are not that queue.
+    fn sent_no_queue(&self, rate_kbps: f64) -> bool {
+        let through = self.link_acks.back().map_or(0, |ack| ack.2);
+        let sent = self.sent_bytes.max(through);
+        sent.saturating_sub(self.link_acks_from) as f64 * 8.0 < rate_kbps * LINK_QUEUE_MS
     }
 
     /// Start the next steer window at `now` where the steer has not run for `LINK_GAP_S`: a
@@ -507,6 +560,7 @@ impl DisplayLink {
         self.rtt_floors = FloorHistory::default();
         self.rtt_floor_ms = None;
         self.link_acks.clear();
+        self.link_acks_from = self.sent_bytes;
         self.link_steer = None;
         self.link_delivered_bps = 0.0;
         self.link_carried = None;
@@ -914,7 +968,8 @@ impl DisplayLink {
         }
         let mut floor_ms = self.rtt_floor_ms.unwrap_or(0.0);
         let mut path_now = path_rate(&self.link_acks, floor_ms);
-        let mut queued_ms = queued_round_trips(&self.link_acks, path_now);
+        let rate_now = self.video_bitrate_kbps(target);
+        let mut queued_ms = self.queued_ms(path_now, rate_now);
         let stand_len = window.len().max(2 * LINK_RISE_ACKS);
         let mut stand: Vec<f64> = queued_ms
             .iter()
@@ -1003,7 +1058,7 @@ impl DisplayLink {
                     }
                 }
                 path_now = path_rate(&self.link_acks, floor_ms);
-                queued_ms = queued_round_trips(&self.link_acks, path_now);
+                queued_ms = self.queued_ms(path_now, rate_now);
                 stand = queued_ms
                     .iter()
                     .rev()
@@ -1042,7 +1097,8 @@ impl DisplayLink {
             // gate let the frames go.
             let stood_ms = least_ms - floor_ms + self.waiting_stood_ms;
             let standing = stood_ms > allowed_ms;
-            let queued = (standing || rising) && !catching_up;
+            let opening = last_tick <= 0.0 && self.sent_no_queue(rate_now);
+            let queued = (standing || rising) && !catching_up && !opening;
             // Past half the round trip's jitter, as the queue's allowance reads it: a window's
             // least round trip on a jittery path wanders by that much with nothing queued.
             if window.len() >= LINK_RISE_ACKS && !catching_up {
@@ -1080,7 +1136,9 @@ impl DisplayLink {
             let previous_bps = self.link_delivered_bps;
             self.link_delivered_bps = delivered;
             if queued {
-                delivered = delivered.max(previous_bps);
+                delivered = delivered
+                    .max(previous_bps)
+                    .max(self.opening_delivery_bps(floor_ms));
                 // The acked frames of a window that began before the path narrowed tell of
                 // the path as it was, and the tick before of nothing else. The writer's
                 // gauge reads a path it paces a stamp apart: it delivers no more than that.
@@ -2943,6 +3001,108 @@ mod tests {
         p.state.note_ack(8, 0.0, t);
         p.run(20.0, t, 2.0, Some(0.0), None);
         assert!(p.pad_bps > 0.0, "{:?}", p.calls);
+    }
+
+    #[test]
+    fn the_queue_a_stream_opens_with_is_read_against_the_opening_pings_round_trip() {
+        // 12 Mbit/s from the first frame into a path of 3 whose own round trip is 20 ms: the
+        // first acked frame has stood in the queue as long as every one after it.
+        let opened = |ping_ms: Option<f64>| {
+            let mut s = Steer::new();
+            s.target = HI;
+            if let Some(rtt_ms) = ping_ms {
+                s.state.seed_floor(rtt_ms, 0.0);
+            }
+            s.flat(400.0, 0.0, 0.5, Some(3000.0));
+            s
+        };
+        let s = opened(Some(20.0));
+        assert!(
+            s.current() < 3000.0,
+            "cut to what the path delivers: {:?}",
+            s.rates()
+        );
+        assert_eq!(
+            opened(None).current(),
+            HI,
+            "a floor of the frames alone takes the queue for the path"
+        );
+        // A frame that crossed sooner than the ping did is still the floor.
+        let mut s = Steer::new();
+        s.state.seed_floor(80.0, 0.0);
+        s.flat(30.0, 0.0, 1.0, None);
+        assert_eq!(s.state.rtt_floor_ms, Some(30.0));
+    }
+
+    #[test]
+    fn late_first_acks_of_a_stream_that_sent_little_are_no_queue() {
+        // A still screen's first frames, acked 110 ms late by a page that is still loading.
+        for frames in [1, 4] {
+            let mut s = Steer::new();
+            s.state.seed_floor(10.0, 0.0);
+            for n in 1..=frames {
+                s.state.sent_bytes += 200;
+                let bytes = s.state.sent_bytes;
+                s.state
+                    .note_round_trip(110.0, bytes, 0.2 + 0.05 * f64::from(n));
+            }
+            s.steer(0.5);
+            assert!(s.current() >= 4000.0, "{frames} acked: {:?}", s.rates());
+        }
+        // With more on its way, the few bytes of such a frame still say nothing of what the path
+        // delivers.
+        let mut s = Steer::new();
+        s.state.seed_floor(10.0, 0.0);
+        s.state.note_round_trip(110.0, 200, 0.2);
+        s.state.sent_bytes = 60_000;
+        s.steer(0.5);
+        assert!(s.current() > 2000.0, "{:?}", s.rates());
+    }
+
+    #[test]
+    fn the_key_frame_a_stream_opens_with_is_a_queue_only_on_a_path_under_its_rate() {
+        // 120 kB, the one frame of a stream of 18.5 Mbit/s acked by the first tick, on a path
+        // whose own round trip is 20 ms.
+        let opened = |path_kbps: f64| {
+            let mut s = Steer::new();
+            s.target = 30_000.0;
+            s.state.link_kbps = Some(18_500.0);
+            s.state.seed_floor(20.0, 0.0);
+            s.state.sent_bytes = (18_500.0 * 125.0 * 0.5) as u64;
+            let crossing_ms = 120_000.0 * 8.0 / path_kbps;
+            s.state
+                .note_round_trip(20.0 + crossing_ms, 120_000, crossing_ms / 1000.0);
+            s.steer(0.5);
+            s.current()
+        };
+        assert!(opened(20_000.0) >= 18_500.0, "{}", opened(20_000.0));
+        let cut = opened(3000.0);
+        assert!(
+            (1000.0..3000.0).contains(&cut),
+            "to what the path delivered the frame at: {cut}"
+        );
+        // One that crosses hardly over the floor says nothing of the rate the next tick's queue
+        // is cut to.
+        let mut s = Steer::new();
+        s.target = HI;
+        s.state.seed_floor(20.0, 0.0);
+        s.state.note_round_trip(20.1, 120_000, 0.4);
+        s.steer(0.5);
+        s.acked_bytes = 120_000.0;
+        // 12 Mbit/s into 3: every second acked stands 750 ms further back.
+        s.run(
+            &|t| 20.0 + 750.0 * (t - 0.5),
+            0.5,
+            0.5,
+            AckPlan {
+                delivered_kbps: Some(3000.0),
+                acks: true,
+                spike_at: None,
+                every: 1,
+                sent_kbps: None,
+            },
+        );
+        assert!(s.current() < 3000.0, "{:?}", s.rates());
     }
 
     #[test]

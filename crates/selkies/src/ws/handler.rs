@@ -284,7 +284,7 @@ async fn run_socket(
                 }
             };
             if message.is_pong() {
-                client.note_pong(message.as_payload());
+                conn.handle_pong(message.as_payload());
             } else if let Some((code, _)) = message.as_close() {
                 client.set_closed(Some(code.into()));
                 break;
@@ -330,6 +330,10 @@ pub(crate) struct Connection {
     pub(crate) display_id: Option<String>,
     tab_id: Option<String>,
     initial_settings_processed: bool,
+    /// Whether the display's link has the opening ping's round trip in its floor.
+    floor_seeded: bool,
+    /// The rate the page kept, in kbps, until the opening ping's pong lets its display take it.
+    kept_kbps: Option<f64>,
     visibility_asked: bool,
     mic: Option<Box<dyn MicUplink>>,
     mic_disabled_sent: bool,
@@ -347,6 +351,8 @@ impl Connection {
             display_id: None,
             tab_id: None,
             initial_settings_processed: false,
+            floor_seeded: false,
+            kept_kbps: None,
             visibility_asked: false,
             mic: None,
             mic_disabled_sent: false,
@@ -366,6 +372,9 @@ impl Connection {
         query_slot: Option<&str>,
     ) -> bool {
         let service = self.service.clone();
+        // Ahead of the handshake: a page sends its first SETTINGS as its socket opens, and the
+        // rate it kept waits for this ping's pong (`seat`).
+        self.client.ping_opening();
         let secure = service.deps.tokens.is_secure();
         let mut perms = self.client.perms();
         if secure {
@@ -1062,6 +1071,7 @@ impl Connection {
                 if let Some(link) = service.link(display_id) {
                     link.lock().forget_path();
                 }
+                self.seed_floor();
             }
             self.client
                 .reply(Frame::text(format!("PIPELINE_RESETTING {display_id}")));
@@ -1083,12 +1093,19 @@ impl Connection {
             let seeds = st.seeds.clone();
             let entry = DisplayState::new(&seeds, self.tab_id.clone(), video_active, Some(dpi));
             // A steered display starts at the rate its path last carried for this page, else
-            // climbs to its ceiling from `START_KBPS`.
+            // climbs to its ceiling from `START_KBPS`. The rate is the path's of another day, so
+            // it is taken only with the floor that shows the first tick its queue: here, or with
+            // a pong that comes before the first frame (`seed_floor`).
             if settings().congestion_control().on {
                 let (lo, hi) = settings().video_bitrate();
-                let remembered = parsed.cc_start_kbps.as_ref();
+                let ceiling = entry.rate_ceiling(true, hi.as_f64());
+                let kept = parsed.cc_start_kbps.as_ref();
+                let remembered = kept.filter(|_| self.client.opening_rtt_ms().is_some());
+                if remembered.is_none() && crate::ws::steer::remembered_kbps(kept).is_some() {
+                    self.kept_kbps = Some(crate::ws::steer::start_kbps(kept, lo.as_f64(), ceiling));
+                }
                 let seeded = crate::ws::steer::start_kbps(remembered, lo.as_f64(), hi.as_f64());
-                if seeded < entry.rate_ceiling(true, hi.as_f64()) {
+                if seeded < ceiling {
                     link.link_kbps = Some(seeded);
                     let from = if crate::ws::steer::remembered_kbps(remembered).is_some() {
                         "from the rate its page last held"
@@ -1108,6 +1125,7 @@ impl Connection {
                 Arc::new(parking_lot::Mutex::new(link)),
             );
         }
+        self.seed_floor();
         // The page stops being a capture candidate with its socket still open.
         service.deps.webcam.demand_sync(service.clone()).await;
         if WsService::is_wayland() {
@@ -1122,6 +1140,45 @@ impl Connection {
             if let Some(d) = service.st.lock().displays.get_mut(display_id) {
                 d.scale = scale;
             }
+        }
+    }
+
+    /// One pong: the answer of a ping clock's ping, the socket's opening one among them.
+    pub(crate) fn handle_pong(&mut self, payload: &[u8]) {
+        if self.client.note_pong(payload) {
+            self.seed_floor();
+        }
+    }
+
+    /// Give the link of the display this page owns the round trip of the socket's opening ping
+    /// for its floor, once: as the page takes the display, or with a pong that comes later,
+    /// whose ping was still written before any video. A display that waited for it and has sent
+    /// no frame yet goes to the rate its page kept.
+    fn seed_floor(&mut self) {
+        let Some(rtt_ms) = self.client.opening_rtt_ms().filter(|_| !self.floor_seeded) else {
+            return;
+        };
+        let Some(display_id) = self.display_id.as_deref() else {
+            return;
+        };
+        if !self.service.reg.lock().owns(self.client.id, display_id) {
+            return;
+        }
+        let Some(link) = self.service.link(display_id) else {
+            return;
+        };
+        let kept = {
+            let mut link = link.lock();
+            link.seed_floor(rtt_ms, now());
+            let kept = self.kept_kbps.take().filter(|_| !link.has_sent_any_frame);
+            link.link_kbps = kept.or(link.link_kbps);
+            kept
+        };
+        self.floor_seeded = true;
+        debug!(target: "ws", "Path of {} answered its opening ping in {rtt_ms:.1} ms: the round trip floor of '{display_id}'.", self.client.remote);
+        if let Some(kbps) = kept {
+            info!(target: "ws", "Congestion control[{display_id}]: starting at {kbps:.0} kbps, from the rate its page last held");
+            self.service.retarget_capture(display_id);
         }
     }
 

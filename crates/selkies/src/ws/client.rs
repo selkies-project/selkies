@@ -410,6 +410,9 @@ pub struct Client {
     pub still_tiles: StillTiles,
     /// The answers of the pings written by `ping_behind_answered`, by counter.
     pong_answers: Mutex<Vec<(u64, PongAnswer)>>,
+    /// The round trip of the ping the socket opened with, in milliseconds
+    /// ([`Client::ping_opening`]).
+    opening_rtt_ms: OnceLock<f64>,
     tx: mpsc::UnboundedSender<Outgoing>,
     queued: AtomicUsize,
     closed: AtomicBool,
@@ -495,6 +498,7 @@ impl Client {
             primary: AtomicBool::new(false),
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
+            opening_rtt_ms: OnceLock::new(),
             stale_audio: AtomicU64::new(0),
             audio_written: AtomicU64::new(0),
             red: Mutex::new(RedShed::default()),
@@ -1080,6 +1084,23 @@ impl Client {
         answers.retain(|(c, _)| uplink.ping_outstanding(*c));
         answers.push((counter, answer));
         counter
+    }
+
+    /// Ping the page ahead of everything else its socket is written, whose round trip
+    /// (`opening_rtt_ms`) is then the path's own: no video has crossed it yet, where the first
+    /// acked frames have stood in whatever queue the stream opened with.
+    pub fn ping_opening(&self) {
+        let me = self.me.clone();
+        self.ping_behind_answered(Box::new(move |rtt_s| {
+            if let Some(client) = me.upgrade() {
+                let _ = client.opening_rtt_ms.set(rtt_s * 1_000.0);
+            }
+        }));
+    }
+
+    /// The round trip of the socket's opening ping in milliseconds, `None` until its pong.
+    pub fn opening_rtt_ms(&self) -> Option<f64> {
+        self.opening_rtt_ms.get().copied()
     }
 
     /// The page's own clock, in milliseconds, as it sent the ack just read, and what the ack

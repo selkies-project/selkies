@@ -1086,6 +1086,18 @@ impl WsService {
             .insert(display_id.to_string(), kbps);
     }
 
+    /// Hold the display's running encoder to the rate its link was just given (`held_kbps`).
+    pub(crate) fn retarget_capture(&self, display_id: &str) {
+        let known = self.st.lock().displays.get(display_id).cloned();
+        let (Some(d), Some(capture)) = (known, self.capture_of(display_id)) else {
+            return;
+        };
+        let kbps = kbps_i32(self.held_kbps(display_id, &d));
+        if capture.update_video_bitrate(kbps).is_ok() {
+            self.track_capture(display_id, |cs| cs.video_bitrate_kbps = kbps);
+        }
+    }
+
     /// The rate a display's encoder is held to, a CBR target or a CRF peak: its ceiling
     /// `target`, held down to what its path carries while congestion control steers it.
     pub(crate) fn video_bitrate_kbps(&self, display_id: &str, target: f64) -> f64 {

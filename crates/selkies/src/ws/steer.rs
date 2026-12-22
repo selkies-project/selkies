@@ -85,7 +85,8 @@ pub struct SteerTick {
 /// not read as filling the tick.
 ///
 /// A stall is not a slower path, and interrupts a rate the path was carrying, one in force
-/// through `CARRIED_S` of ticks that read no queue: before any there is none to restore. A
+/// through `CARRIED_S` of ticks that read no queue and delivered `CARRIED_SHARE` of it: before
+/// any there is none to restore, a stream that opened far over its path least of all. A
 /// hold of seconds acks a window's frames late and together, a queue of `STALL_QUEUE_S` or
 /// more over a delivery under `STALL_DELIVERY` of the target, or one that grew by
 /// `STALL_QUEUE_S` since the last tick that read the delay (a queue a slower path builds is
@@ -164,8 +165,9 @@ pub struct CongestionSteer {
     restored_at: Option<f64>,
     /// The queue the last tick that measured delay read.
     last_queue_s: Option<f64>,
-    /// The rate in force once ticks reading no queue and no loss have run `CARRIED_S`, from
-    /// `clean_since`: what a stall interrupts.
+    /// The rate in force on the last tick that delivered `CARRIED_SHARE` of it once ticks
+    /// reading no queue and no loss have run `CARRIED_S`, from `clean_since`: what a stall
+    /// interrupts. A rate the stream only offered less than is none the path has carried.
     clean_kbps: Option<f64>,
     clean_since: Option<f64>,
     /// Whether the last tick restored the target a stall cut, for the transports' log.
@@ -251,6 +253,8 @@ impl CongestionSteer {
     pub const STALL_DELIVERY: f64 = 0.25;
     pub const STALL_EPISODE_S: f64 = 5.0;
     pub const CARRIED_S: f64 = 2.0;
+    /// The share of the rate in force a clean tick delivers for the rate to count as carried.
+    pub const CARRIED_SHARE: f64 = 0.7;
     pub const CAP_WAIT_S: f64 = 3.0;
     pub const CAP_WAIT_MAX_S: f64 = 60.0;
     pub const CAP_GREW: f64 = 1.05;
@@ -340,7 +344,9 @@ impl CongestionSteer {
         }
         if clean(queue_s) && loss <= Self::LOSS {
             let since = *self.clean_since.get_or_insert(now);
-            if now - since >= Self::CARRIED_S {
+            if now - since >= Self::CARRIED_S
+                && goodput_bps >= current * 1_000.0 * Self::CARRIED_SHARE
+            {
                 self.clean_kbps = Some(current);
             }
         } else if queue_s.is_some() || loss > Self::LOSS {
@@ -398,10 +404,10 @@ impl CongestionSteer {
                         .backoff_from
                         .filter(|(_, at)| now - at <= Self::STALL_EPISODE_S)
                         .map_or(0.0, |(from, _)| from);
-                    if let Some(restore) = self.restore_kbps {
-                        self.restore_kbps = Some(restore.max(current).max(earlier));
-                    } else if let Some(carried) = clean_kbps {
-                        self.restore_kbps = Some(current.max(earlier).min(carried));
+                    if let Some(carried) = clean_kbps {
+                        let before = current.max(earlier).min(carried);
+                        self.restore_kbps =
+                            Some(self.restore_kbps.map_or(before, |held| held.max(before)));
                     }
                 } else if self
                     .restore_kbps
@@ -1267,7 +1273,8 @@ impl RateHold {
 /// The rate a steered stream starts at where its page remembered none, in kbps.
 ///
 /// A stream that opens at a ceiling over what its path carries writes seconds of queue before
-/// the first congestion tick reads one: the round trips it learns its floor from have already
+/// the first congestion tick reads one, and where no ping has crossed the path ahead of the
+/// video (`ws::link`'s `seed_floor`), the round trips it learns its floor from have already
 /// crossed that queue, so the queue reads as the path's own. 30 Mbit/s into a 5 Mbit/s path
 /// held round trips at 3 s and more for the first seconds of every session. Starting here and
 /// climbing at `CongestionSteer::START_STEP` reaches the default 8 Mbit/s target in a second
@@ -3205,6 +3212,60 @@ pub(crate) mod tests {
         assert!(
             got.round() == 8000.0 && steer.restored,
             "restored once they drained: {got}"
+        );
+    }
+
+    #[test]
+    fn a_stall_restores_no_rate_the_path_never_delivered() {
+        // Clean ticks at 18 Mbit/s of a stream that offers 1: the path carried 1.
+        let offered = |steer: &mut CongestionSteer, rate: f64, from: f64| {
+            for now in [from, from + 2.5] {
+                at(
+                    steer,
+                    [rate, 30_000.0, 1_000_000.0, 0.0, now],
+                    Some(0.0),
+                    Some(1_000_000.0),
+                    false,
+                );
+            }
+        };
+        let mut steer = CongestionSteer::default();
+        offered(&mut steer, 18_000.0, -3.0);
+        let cur = at(
+            &mut steer,
+            [18_000.0, 30_000.0, 300_000.0, 0.0, 0.0],
+            Some(2.0),
+            None,
+            false,
+        );
+        let (got, _) = settle(&mut steer, cur, 1.0, 120_000.0);
+        assert!(
+            got < 1000.0 && !steer.restored,
+            "nothing it delivered to go back to: {got}"
+        );
+
+        // One that delivered 5 Mbit/s before the target rose over it goes back to that, however
+        // many ticks the stall takes.
+        let mut steer = carried(5000.0, 4_500_000.0);
+        offered(&mut steer, 18_000.0, 0.0);
+        let cur = at(
+            &mut steer,
+            [18_000.0, 30_000.0, 300_000.0, 0.0, 3.0],
+            Some(2.0),
+            None,
+            false,
+        );
+        let cur = at(
+            &mut steer,
+            [cur, 30_000.0, 0.0, 0.0, 5.5],
+            Some(3.0),
+            None,
+            false,
+        );
+        let got = until_restored(&mut steer, cur, &[8.0, 9.0, 10.0, 11.0], 120_000.0);
+        assert!(
+            got.round() == 5000.0 && steer.restored,
+            "the rate it carried: {got}"
         );
     }
 
