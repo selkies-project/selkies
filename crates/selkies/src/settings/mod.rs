@@ -36,9 +36,10 @@ pub mod table;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::OnceLock;
 
 use log::{error, info, warn};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::Serialize;
 use serde_json::{Map, Value as Json, json};
 
@@ -1812,19 +1813,24 @@ pub fn install(settings: Settings) {
 }
 
 /// The process's settings for reading.
+///
+/// A thread that holds them may read them again, as a statement that asks for two settings or a
+/// caller that keeps the guard across a helper does: the read is recursive, so it passes a writer
+/// that waits for the first one to end, where a fair read would queue behind that writer and hang
+/// both. A thread that holds [`settings_mut`] may not.
 pub fn settings() -> RwLockReadGuard<'static, Settings> {
-    GLOBAL.get().expect("settings installed").read().unwrap()
+    GLOBAL.get().expect("settings installed").read_recursive()
 }
 
 /// The process's settings for reading when installed, or `None` in standalone HTTP tests where
 /// no global settings table was initialized.
 pub fn try_settings() -> Option<RwLockReadGuard<'static, Settings>> {
-    GLOBAL.get().map(|lock| lock.read().unwrap())
+    GLOBAL.get().map(RwLock::read_recursive)
 }
 
 /// The process's settings for a change (a transport switch, a client's pick).
 pub fn settings_mut() -> RwLockWriteGuard<'static, Settings> {
-    GLOBAL.get().expect("settings installed").write().unwrap()
+    GLOBAL.get().expect("settings installed").write()
 }
 
 /// Whether a setting carries secrets, credentials, TURN/STUN addresses, or operator-private
@@ -1865,7 +1871,10 @@ fn is_redacted_diagnostic_setting(def: &SettingDef) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::http::testing::rerun_alone;
 
     fn parse(args: &[&str], env: &[(&str, &str)]) -> Settings {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
@@ -1874,6 +1883,36 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Settings::parse(&args, &|k| env_map.get(k).cloned())
+    }
+
+    /// A thread that holds the settings reads them again while a writer waits for the first read
+    /// to end, as the encoder probe's answer does when it lands inside such a read at start.
+    #[test]
+    fn a_nested_read_passes_a_waiting_writer() {
+        if rerun_alone("settings::tests::a_nested_read_passes_a_waiting_writer") {
+            return;
+        }
+        install(parse(&[], &[]));
+        let (done, nested) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let held = settings();
+            std::thread::spawn(|| settings_mut().set_bool("debug", true));
+            while GLOBAL.get().unwrap().try_read().is_some() {
+                std::thread::yield_now();
+            }
+            assert!(
+                !settings().debug().on,
+                "the writer waits for the first read"
+            );
+            drop(held);
+            while !settings().debug().on {
+                std::thread::yield_now();
+            }
+            done.send(()).unwrap();
+        });
+        nested
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second read returns, and the write follows the first");
     }
 
     /// The session and window manager settings read their environment variables: the
