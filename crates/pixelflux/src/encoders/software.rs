@@ -5609,6 +5609,49 @@ mod qp_bound_sweep {
         );
     }
 
+    /// A frame predicting past ones a client was not sent decodes in OpenH264's decoder without
+    /// error concealment, which refuses a gap in `frame_num` the sequence parameter set does not
+    /// allow, and shows what a decoder that saw every frame does.
+    #[test]
+    #[cfg(feature = "gpl")]
+    fn a_strict_decoder_takes_the_frame_after_a_gap() {
+        use crate::encoders::reference::Reference;
+        use openh264::decoder::Decoder;
+        use openh264::formats::YUVSource as _;
+        let (w, h) = (320usize, 192usize);
+        let (u, v) = (vec![128u8; w * h / 4], vec![128u8; w * h / 4]);
+        let mut enc =
+            H264EncoderWrapper::new(w as i32, h as i32, 20, false, 60.0, 1, false, 0, 0, 0, 0)
+                .expect("x264 init");
+        let (mut whole, mut lossy) = (Decoder::new().unwrap(), Decoder::new().unwrap());
+        for i in 0..24usize {
+            if i == 8 || i == 18 {
+                assert!(enc.invalidate_reference(i as u16 - 3), "ahead of {i}");
+            }
+            let y: Vec<u8> = (0..w * h)
+                .map(|p| ((p % w + p / w + 3 * i) * 5 % 256) as u8)
+                .collect();
+            let mut out = Vec::new();
+            let (cw, first) = ((w / 2) as i32, i == 0);
+            assert!(enc.encode_with_headers(
+                &y, &u, &v, w as i32, cw, cw, i as u16, first, true, &mut out
+            ));
+            let full = whole.decode(&out).expect("decode").expect("a picture");
+            // Frames 5 to 7 and 15 to 17, the second run across x264's own wrap, are not sent.
+            if (5..8).contains(&i) || (15..18).contains(&i) {
+                continue;
+            }
+            if i == 8 || i == 18 {
+                assert_eq!(enc.last_reference(), Reference::Frame(i as u16 - 4));
+            }
+            let part = lossy
+                .decode(&out)
+                .unwrap_or_else(|e| panic!("frame {i}: {e}"))
+                .unwrap_or_else(|| panic!("frame {i}: no picture"));
+            assert!(part.y() == full.y(), "frame {i} shows another picture");
+        }
+    }
+
     /// Mean absolute luma difference between two decoded pictures.
     #[cfg(feature = "gpl")]
     fn luma_distance(

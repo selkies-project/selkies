@@ -25,6 +25,11 @@
 //!
 //! x264's and NVENC's `frame_num` are widened here too (`WideFrameNum`), the one write that
 //! reaches past the set into every slice header.
+//!
+//! A stream that predicts past the frames a client was not sent skips their `frame_num`, which a
+//! set has to allow (`gaps_in_frame_num_value_allowed_flag`, H.264 7.4.3): OpenH264's decoder
+//! refuses the frame after a gap a set does not. The encoders here leave the flag clear, so it is
+//! set in their sets (`allow_gaps`); OpenH264's encoder sets it itself.
 
 /// What a stream says about the color it carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +184,8 @@ struct Located {
     declared: Option<ColorSignal>,
     pic_order_cnt_type: u32,
     max_num_ref_frames: u32,
+    /// The bit `gaps_in_frame_num_value_allowed_flag` sits at.
+    gaps_at: usize,
     /// `log2_max_frame_num_minus4` as coded.
     frame_num: Coded,
     /// `separate_colour_plane_flag`, which puts a field ahead of `frame_num` in every slice.
@@ -270,6 +277,7 @@ fn locate(rbsp: &[u8]) -> Result<Located, String> {
         }
     }
     let max_num_ref_frames = r.ue()?;
+    let gaps_at = r.pos;
     r.bit()?;
     r.ue()?;
     r.ue()?;
@@ -293,6 +301,7 @@ fn locate(rbsp: &[u8]) -> Result<Located, String> {
             declared: None,
             pic_order_cnt_type: poc_type,
             max_num_ref_frames,
+            gaps_at,
             frame_num,
             separate_planes,
         });
@@ -331,6 +340,7 @@ fn locate(rbsp: &[u8]) -> Result<Located, String> {
         declared,
         pic_order_cnt_type: poc_type,
         max_num_ref_frames,
+        gaps_at,
         frame_num,
         separate_planes,
     })
@@ -528,6 +538,21 @@ pub fn bound_reorder(nal: &[u8], in_order: bool) -> Result<Option<Vec<u8>>, Stri
     Ok(Some(out))
 }
 
+/// The same SPS allowing gaps in `frame_num`, or None where it already does or cannot be read.
+fn allow_gaps(nal: &[u8]) -> Option<Vec<u8>> {
+    let mut rbsp = unescape(nal.get(1..)?);
+    let at = locate(&rbsp).ok()?.gaps_at;
+    let (byte, bit) = (at / 8, 0x80 >> (at % 8));
+    if rbsp[byte] & bit != 0 {
+        return None;
+    }
+    rbsp[byte] |= bit;
+    let mut out = Vec::with_capacity(nal.len() + 4);
+    out.push(nal[0]);
+    out.extend_from_slice(&escape(&rbsp));
+    Some(out)
+}
+
 /// Where each H.264 sequence parameter set sits in an Annex B access unit, as `(start, end)` of
 /// the NAL unit itself, the start code excluded. A set repeats with every key frame when the
 /// encoder is asked for headers on each one, and a stream whose first set alone is written says
@@ -564,6 +589,9 @@ pub struct NoReorder {
     /// What the stream is named as in the log.
     source: &'static str,
     in_order: bool,
+    /// Whether the sets are written to allow gaps in `frame_num` too (`allow_gaps`), for a session
+    /// that predicts past frames a client was not sent.
+    gaps: bool,
     /// The last set seen and what replaces it, None where it is sent as it came.
     last: Option<(Vec<u8>, Option<Vec<u8>>)>,
     /// Whether the last line logged said the sets are rewritten, so each outcome is said once.
@@ -575,9 +603,15 @@ impl NoReorder {
         Self {
             source,
             in_order,
+            gaps: false,
             last: None,
             logged: None,
         }
+    }
+
+    /// The same, its sets allowing gaps in `frame_num` too.
+    pub fn with_gaps(self) -> Self {
+        Self { gaps: true, ..self }
     }
 
     /// The set that replaces `sps`, or None where it goes out as it came.
@@ -609,6 +643,11 @@ impl NoReorder {
                 None
             }
         };
+        let now = if self.gaps {
+            allow_gaps(now.as_deref().unwrap_or(sps)).or(now)
+        } else {
+            now
+        };
         self.last = Some((sps.to_vec(), now.clone()));
         now
     }
@@ -636,7 +675,7 @@ impl NoReorder {
 const WIDER_FRAME_NUM: u32 = 8;
 
 /// An x264 or NVENC stream with `frame_num` widened by a byte, in its sequence parameter sets and
-/// every slice header.
+/// every slice header, the sets allowing gaps in it (`allow_gaps`).
 ///
 /// x264 sizes the counter to its decoded picture buffer, sixteen values for eight references,
 /// NVENC to 256, and a loss covering the frame where it wraps costs a key frame
@@ -673,7 +712,8 @@ impl WideFrameNum {
             Some(7) => {
                 let wide = if self.failed { None } else { widen_sps(nal) };
                 self.narrow = wide.as_ref().map(|w| w.0);
-                wide.map(|w| w.1)
+                let wide = wide.map(|w| w.1);
+                allow_gaps(wide.as_deref().unwrap_or(nal)).or(wide)
             }
             Some(kind @ (1 | 5)) => match self.narrow {
                 Some(narrow) => match widen_slice(nal, narrow, kind == 5, self.frame_num) {
@@ -1564,9 +1604,36 @@ mod tests {
         assert!(narrow.push(&p, &mut out));
         assert_eq!(
             out,
-            [&sps[..], &p[..]].concat(),
-            "they went out as they came"
+            [&sps[..4], &allow_gaps(&sps[4..]).unwrap(), &p[..]].concat(),
+            "they went out as they came, gaps allowed"
         );
+    }
+
+    /// Allowing gaps changes that one bit, once; a device's sets get it with their reorder bound
+    /// or alone, and only where its session asks.
+    #[test]
+    fn a_set_allows_gaps_by_one_bit() {
+        for sps in [PI4_SPS.to_vec(), VCE_SPS.to_vec(), x264_like_sps(4)] {
+            let gaps = allow_gaps(&sps).expect("a change");
+            let (before, after) = (unescape(&sps[1..]), unescape(&gaps[1..]));
+            let changed: u32 = before
+                .iter()
+                .zip(&after)
+                .map(|(a, b)| (a ^ b).count_ones())
+                .sum();
+            assert_eq!((before.len(), changed), (after.len(), 1));
+            assert_eq!(allow_gaps(&gaps), None, "already allowed");
+            assert_eq!(reorder_of(&gaps), reorder_of(&sps));
+            assert_eq!(read_color(&gaps), read_color(&sps));
+        }
+        let mut session = NoReorder::new("The test encoder", true).with_gaps();
+        for (sps, bounded) in [
+            (PI4_SPS, PI4_SPS.to_vec()),
+            (VCE_SPS, bound_reorder(VCE_SPS, true).unwrap().unwrap()),
+        ] {
+            assert_eq!(session.set(sps), allow_gaps(&bounded));
+        }
+        assert_eq!(NoReorder::new("The test encoder", true).set(PI4_SPS), None);
     }
 
     #[test]
