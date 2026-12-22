@@ -807,9 +807,10 @@ impl Manager {
         self.dispatch(Event::Changed(info));
     }
 
-    /// Read the scale again after the resource database changed; when it moved, every client
-    /// keeps its pixel rectangle under a frame drawn at the new scale, the cursors are loaded
-    /// at the new size, and the outputs are published again in the new units.
+    /// Read the scale again after the resource database changed; when it moved, the cursors are
+    /// loaded at the new size and the outputs are published again in the new units. A fullscreen,
+    /// maximized, or tiled client is fitted to them, and every other keeps its pixel rectangle
+    /// under a frame drawn at the new scale.
     fn update_scale(&mut self) {
         let scale = read_scale(&self.conn);
         if scale == self.scale {
@@ -827,12 +828,23 @@ impl Manager {
                     .ok()
                     .and_then(|c| c.reply().ok())
             });
+        for (window, pixels) in &pixel_rects {
+            if let Some(id) = self.id_of(*window) {
+                self.engine.x11_rescale(id, scale, *pixels);
+            }
+        }
         self.outputs.clear();
         self.publish_outputs();
         for (window, pixels) in pixel_rects {
             let Some(id) = self.id_of(window) else {
                 continue;
             };
+            if self.engine.fitted(id) {
+                if let Some(rect) = self.clients.get(&window).map(|c| c.rect) {
+                    self.update_client_info(window, id, rect);
+                }
+                continue;
+            }
             let rect = self.to_logical(pixels);
             self.update_client_info(window, id, rect);
             self.dispatch(Event::Request {

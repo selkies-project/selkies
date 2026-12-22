@@ -43,6 +43,9 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE_UTILITY,
         _NET_WM_WINDOW_TYPE_DIALOG,
         _MOTIF_WM_HINTS,
+        _NET_WM_STATE,
+        _NET_WM_STATE_MAXIMIZED_VERT,
+        _NET_WM_STATE_MAXIMIZED_HORZ,
     }
 }
 
@@ -397,6 +400,74 @@ fn start_manager(display: &str, client: &Client) -> selkies_wm::x11::ManagerHand
         "the manager never named its check window"
     );
     manager
+}
+
+/// The session's scale changes under a maximized window, as when a client's first settings ask
+/// for one pixel density and its next for another: the window fits the screen at each.
+#[test]
+fn a_maximized_window_fits_the_screen_at_a_new_scale() {
+    let (_server, display) = xvfb();
+    let client = Client::connect(&display);
+    let set_dpi = |dpi: u32| {
+        client
+            .conn
+            .change_property8(
+                PropMode::REPLACE,
+                client.root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                format!("Xft.dpi:\t{dpi}\n").as_bytes(),
+            )
+            .expect("resources");
+        client.conn.flush().expect("flush");
+    };
+    set_dpi(192);
+    let manager = start_manager(&display, &client);
+    let window = client.create_toplevel("maximized", None, 400, 300);
+    client
+        .conn
+        .change_property32(
+            PropMode::REPLACE,
+            window,
+            client.atoms._NET_WM_STATE,
+            AtomEnum::ATOM,
+            &[
+                client.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                client.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+            ],
+        )
+        .expect("state");
+    client.conn.map_window(window).expect("map");
+    client.conn.flush().expect("flush");
+    let title_bar = |c: &Client| {
+        let g = c
+            .conn
+            .get_geometry(window)
+            .expect("geometry")
+            .reply()
+            .expect("geometry");
+        (i32::from(g.y), i32::from(g.width), i32::from(g.height))
+    };
+    let screen = (0, 0, i32::from(WIDTH), i32::from(HEIGHT));
+    let mut heights = Vec::new();
+    for dpi in [192, 96, 192, 96] {
+        set_dpi(dpi);
+        let expected = heights.iter().rev().nth(1).copied();
+        assert!(
+            client.until(Duration::from_secs(3), |c| {
+                let (top, width, height) = title_bar(c);
+                c.frame(window) == screen
+                    && (width, top + height) == (i32::from(WIDTH), i32::from(HEIGHT))
+                    && expected.map_or(heights.last() != Some(&top), |known| known == top)
+            }),
+            "at {dpi} dpi the frame is {:?} and the client's top, width, and height {:?}",
+            client.frame(window),
+            title_bar(&client)
+        );
+        heights.push(title_bar(&client).0);
+    }
+    assert_eq!(heights[0], 2 * heights[1], "the title bar follows the scale");
+    manager.stop();
 }
 
 #[test]
