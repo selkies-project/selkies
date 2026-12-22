@@ -79,12 +79,12 @@ fetch() {
         case "$1" in
             # X.Org's CDN, and the host behind it, which answers GitHub's runners unevenly
             https://www.x.org/releases/*)
-                FETCH_ATTEMPTS=3 sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" \
+                FETCH_ATTEMPTS=3 sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" "$2" \
                     || sh "${REPO}/scripts/ci/fetch.sh" \
                         "https://xorg.freedesktop.org/archive/${1#https://www.x.org/releases/}" \
-                        "${CACHE}/${name}.part" || return 1
+                        "${CACHE}/${name}.part" "$2" || return 1
                 ;;
-            *) sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" || return 1 ;;
+            *) sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" "$2" || return 1 ;;
         esac
         mv "${CACHE}/${name}.part" "${CACHE}/${name}" || return 1
     fi

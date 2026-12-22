@@ -29,6 +29,7 @@
 set -eux
 PREFIX="$(mkdir -p "${1:?usage: egl-x11.sh <prefix>}" && readlink -f "$1")"
 [ ! -f "${PREFIX}/.complete" ] || exit 0
+REPO="$(dirname "$(readlink -f "$0")")/../.."
 EGL_X11_TAG="v1.0.6"
 EGL_X11_SHA256="370870b0dea12dde0ddac0b77594ff94215cf2694ac0a5ded98f5d2f9864f6e0"
 PLATFORM_TAG="1.2.1"
@@ -43,8 +44,7 @@ export PKG_CONFIG_PATH="${WORK}/platform/share/pkgconfig${PKG_CONFIG_PATH:+:${PK
 
 # fetch <url> <sha256> <dir>: the archive checked and unpacked into <dir>
 fetch() {
-    curl --proto '=https' -fsSL --retry 8 --retry-delay 30 --connect-timeout 30 -o "${WORK}/archive.tar.gz" "$1"
-    echo "$2  ${WORK}/archive.tar.gz" | sha256sum -c -
+    sh "${REPO}/scripts/ci/fetch.sh" "$1" "${WORK}/archive.tar.gz" "$2"
     mkdir -p "$3"
     tar -xf "${WORK}/archive.tar.gz" -C "$3" --strip-components=1
 }
