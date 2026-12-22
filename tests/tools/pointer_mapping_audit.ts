@@ -66,14 +66,30 @@ function layOut({ transport, density, alignment, css, realized, floor = 0 }: Pag
     const stream = realized ?? floorRequest([align(width * density), align(height * density)]);
     const rect = { left: 5, top: 6, width, height };
     const webSocket = transport === 'WebSocket';
-    const sink = {
+    const sink: {
+        tagName: string;
+        width: number;
+        height: number;
+        videoWidth?: number;
+        videoHeight?: number;
+        offsetWidth: number;
+        offsetHeight: number;
+        style: Record<string, string>;
+        parentElement: null;
+        getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+    } = {
         tagName: webSocket ? 'CANVAS' : 'VIDEO',
         // The canvas starts at another size, so that its core sizes it.
         width: webSocket ? 0 : stream[0], height: webSocket ? 0 : stream[1],
         ...(webSocket ? {} : { videoWidth: stream[0], videoHeight: stream[1] }),
         offsetWidth: width, offsetHeight: height,
         style: { objectFit: 'fill' } as Record<string, string>, parentElement: null,
-        getBoundingClientRect: () => rect,
+        getBoundingClientRect: () => ({
+            left: rect.left + (parseFloat(sink.style.left) || 0),
+            top: rect.top + (parseFloat(sink.style.top) || 0),
+            width: parseFloat(sink.style.width) || rect.width,
+            height: parseFloat(sink.style.height) || rect.height,
+        }),
     };
     const overlay: Record<string, string> = {};
     const page = { devicePixelRatio: density, streamResolutionDiverged: undefined } satisfies StandIn<Window>;
@@ -117,9 +133,13 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
     for (const density of [1, 1.100000023841858, 1.25, 1.5, 2]) {
         for (const alignment of [2, 16]) {
             const css: [number, number] = [2976, 1952];
-            const { stream, map } = layOut({ transport, density, alignment, css });
+            const { stream, sink, map } = layOut({ transport, density, alignment, css });
+            const boxLeft = parseFloat(sink.left) || 0;
+            const boxTop = parseFloat(sink.top) || 0;
+            const boxWidth = parseFloat(sink.width) || css[0];
+            const boxHeight = parseFloat(sink.height) || css[1];
             const off = [[0, 0], [0.25, 0.75], [0.5, 0.5], [1, 1]].map(([u, v]) => {
-                const [x, y] = map(css[0] * u, css[1] * v);
+                const [x, y] = map(boxLeft + boxWidth * u, boxTop + boxHeight * v);
                 return Math.max(Math.abs(x - stream[0] * u), Math.abs(y - stream[1] * v));
             });
             check(`${transport} density ${density.toFixed(2)}, ${alignment}-pixel alignment: the pixel under the pointer`,
@@ -158,8 +178,9 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
     check('WebSocket: a stream a pixel short is drawn 1:1 from the corner under an overlay over the whole window',
         box(sink) === '0px,0px,1280px,720px' && box(overlay) === '0px,0px,1281px,721px' && diverged === true,
         `canvas ${box(sink)}, overlay ${box(overlay)}, diverged ${String(diverged)}`);
-    check('WebSocket: the window\'s corners are the stream\'s', map(0, 0).join() === '0,0' && map(1281, 721).join() === '1280,720',
-        `${map(0, 0).join()} ${map(1281, 721).join()}`);
+    check('WebSocket: the window\'s corners are the stream\'s',
+        map(0, 0).join() === '0,0' && map(1280, 720).join() === '1280,720' && map(1281, 721).join() === '1280,720',
+        `${map(0, 0).join()} ${map(1280, 720).join()} ${map(1281, 721).join()}`);
 }
 
 {

@@ -4502,10 +4502,11 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
 }
 
 /**
- * Lays the canvas over `box` (`autoStreamBox`) and the input overlay over the
- * whole container: a stream drawn 1:1 leaves a margin of a few pixels, and a
- * mouse thrown to the window's edge must still reach the session there, its
- * position clamped to the stream (`streamResolutionDiverged`).
+ * Lays the canvas over `box` (`autoStreamBox`). At exact 1:1 (`box.exact`),
+ * the input overlay is placed over the whole container so a mouse thrown to
+ * the window's edge still reaches the session there, clamped to the stream;
+ * otherwise the overlay follows `box`. Sets `streamResolutionDiverged` when
+ * the container margin or the buffer-to-box fill exceeds `STREAM_FILL_TOLERANCE`.
  * @param box Where the canvas goes.
  * @param containerWidth In CSS pixels.
  * @param containerHeight In CSS pixels.
@@ -4536,11 +4537,12 @@ function placeAutoCanvas(box: AutoStreamBox, containerWidth: number, containerHe
 /**
  * Sizes the canvas for the stream's own resolution: the backing buffer at the
  * DPR-scaled size, raised to the operator's floor as the request is
- * (`floorRequest`), and the CSS box at the stream size, centered in the
- * container, with the overlay input following. Where the buffer's alignment
- * leaves it short of the box, or the floor past it, input maps through the box
- * (`streamResolutionDiverged`). The per-row JPEG stripe ids are reset as in
- * applyManualCanvasStyle.
+ * (`floorRequest`), and the CSS box centered in the container via
+ * `placeAutoCanvas` (with the overlay covering the whole container at exact 1:1
+ * or following the box otherwise). Where the container margin, buffer
+ * alignment, or floor leaves the stream short of or past the box, input maps
+ * through the box (`streamResolutionDiverged`). The per-row JPEG stripe ids
+ * are reset as in applyManualCanvasStyle.
  * @param streamWidth
  * @param streamHeight
  */
