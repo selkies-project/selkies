@@ -38,6 +38,7 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
 function makeInput(): { input: Input; attributes: Set<string> } {
     const attributes = new Set<string>();
     const input = bare<Input>(Input);
+    input._keyDownList = {};
     input.element = standIn<HTMLElement>({
         toggleAttribute(name: string, force?: boolean): boolean {
             const on = force ?? !attributes.has(name);
