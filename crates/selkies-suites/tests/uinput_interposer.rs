@@ -14,6 +14,7 @@
 //!   identity and that the event stream arrives byte for byte.
 //! - udev: a gamepad-capable device is discovered through fake-udev with its ID_INPUT_JOYSTICK
 //!   class, and vanishes once its creator exits.
+//! - tablet: a device with a pen is a tablet there, not a joystick, and is found by its number.
 //! - claim: a node's descriptor is in place before its socket appears, which is what fake-udev
 //!   announces a device by, and creators that start together each get a node of their own.
 //!
@@ -289,6 +290,48 @@ fn scan(scanner: &Path, fake: &Path, sockets: &Path) -> String {
     )
     .map(|ran| ran.stdout)
     .unwrap_or_default()
+}
+
+#[test]
+fn a_created_tablet_is_enumerated_as_one_and_found_by_its_number() {
+    let mut checks = Checks::new("uinput-interposer");
+    let work = scratch("tablet");
+    let (lib, tool) = build(&work);
+    let (fake, scanner) = build_udev(&work);
+    let sockets = work.join("tablet");
+    std::fs::create_dir_all(&sockets).expect("the socket directory");
+    let mut hold = Command::new(&tool)
+        .args(["hold", "tablet"])
+        .env_remove("SDL_JOYSTICK_DEVICE")
+        .env("LD_PRELOAD", &lib)
+        .env("SELKIES_JS_SOCKET_PATH", &sockets)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the device's creator");
+    let mut node = String::new();
+    let _ = BufReader::new(hold.stdout.as_mut().expect("its stdout")).read_line(&mut node);
+    let listed = scan(&scanner, &fake, &sockets);
+    let _ = hold.kill();
+    let _ = hold.wait();
+    let node = format!("/dev/input/{}", node.trim());
+    let says = |what: &str| {
+        listed
+            .lines()
+            .any(|line| line.trim() == format!("{what}: {node}"))
+    };
+    checks.check(
+        "fake-udev calls it a tablet",
+        says("tablet") && !says("joystick"),
+        &listed,
+    );
+    checks.check(
+        "and finds it by its device number",
+        listed.contains(&node) && !says("lost"),
+        &listed,
+    );
+    let _ = std::fs::remove_dir_all(&work);
+    checks.finish("");
 }
 
 #[test]

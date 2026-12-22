@@ -917,11 +917,13 @@ static int udyn_path_live(const char *path) {
 
 /* Forged character device: SDL dedupes devices by st_rdev, and a socket would
  * report 0 or a generic id, so each node gets input major 13 with its own index
- * as minor. Field names are identical in struct stat and stat64, so one macro
+ * as minor, an event node's from evdev's first as the kernel numbers them and
+ * fake-udev reports. Field names are identical in struct stat and stat64, so one macro
  * fills either. */
 #define FILL_FAKE_STAT_FIELDS(buf, path) do {                              \
     (buf)->st_mode = S_IFCHR | 0666;                                       \
     int _dev_num = dev_index_after((path), "/dev/input/event");            \
+    if (_dev_num >= 0) _dev_num += 64; /* evdev's first minor */           \
     if (_dev_num < 0) _dev_num = dev_index_after((path), "/dev/input/js"); \
     (buf)->st_rdev = makedev(13, _dev_num < 0 ? 9999 : _dev_num);          \
     (buf)->st_uid = 0;                                                     \
@@ -1835,6 +1837,7 @@ typedef struct {
     size_t src_size;
     unsigned char partial[SJI_MAX_EVENT_RECORD];
     size_t partial_len;
+    clockid_t clock; /* What EVIOCSCLOCKID chose for the events' timestamps */
 } udyn_consumer_t;
 
 static udyn_creator_t udyn_creators[UDYN_MAX];
@@ -2177,8 +2180,22 @@ static ssize_t udyn_creator_write(udyn_creator_t *c, const void *buf, size_t cou
         return (ssize_t)count;
     }
     if (!c->created) { errno = EINVAL; return -1; }
-    for (int i = c->nclients - 1; i >= 0; i--) {
-        if (!udyn_send_whole(c->clients[i], buf, count)) udyn_drop_client_locked(c, i);
+    /* Whole records, stamped now whatever the application wrote there, as the
+     * kernel's uinput does. */
+    struct input_event ev[UDYN_READ_BATCH];
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    for (size_t left = count / sizeof(ev[0]), n; left; left -= n) {
+        n = left < UDYN_READ_BATCH ? left : UDYN_READ_BATCH;
+        memcpy(ev, buf, n * sizeof(ev[0]));
+        buf = (const char *)buf + n * sizeof(ev[0]);
+        for (size_t i = 0; i < n; i++) {
+            ev[i].input_event_sec = now.tv_sec;
+            ev[i].input_event_usec = now.tv_nsec / 1000;
+        }
+        for (int i = c->nclients - 1; i >= 0; i--) {
+            if (!udyn_send_whole(c->clients[i], ev, n * sizeof(ev[0]))) udyn_drop_client_locked(c, i);
+        }
     }
     return (ssize_t)count;
 }
@@ -2313,8 +2330,32 @@ static int udyn_consumer_ioctl(udyn_consumer_t *co, ioctl_request_t request, voi
         return (int)len;
     }
     if (nr == _IOC_NR(EVIOCGRAB) || nr == _IOC_NR(EVIOCREVOKE)) return 0;
+    if (nr == _IOC_NR(EVIOCSCLOCKID)) {
+        int clock = arg ? *(int *)arg : -1;
+        if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != CLOCK_BOOTTIME) {
+            errno = EINVAL;
+            return -1;
+        }
+        co->clock = clock;
+        return 0;
+    }
     errno = ENOTTY;
     return -1;
+}
+
+/* Moves the timestamps of `n` records from the real time a creator stamps to
+ * the clock the reader chose. */
+static void udyn_retime_events(struct input_event *ev, size_t n, clockid_t clock) {
+    if (clock == CLOCK_REALTIME) return;
+    struct timespec real, own;
+    clock_gettime(CLOCK_REALTIME, &real);
+    clock_gettime(clock, &own);
+    long long off = (own.tv_sec - real.tv_sec) * 1000000LL + (own.tv_nsec - real.tv_nsec) / 1000;
+    for (size_t i = 0; i < n; i++) {
+        long long at = ev[i].input_event_sec * 1000000LL + ev[i].input_event_usec + off;
+        ev[i].input_event_sec = at / 1000000;
+        ev[i].input_event_usec = at % 1000000;
+    }
 }
 
 /* Copies `n` records of `src_size` bytes from `src` into `dst` as this
@@ -2368,7 +2409,9 @@ static ssize_t udyn_consumer_read(udyn_consumer_t *co, void *buf, size_t count) 
         if (whole > 0) {
             size_t leftover = have - whole;
             if (leftover) { memcpy(co->partial, raw + whole, leftover); co->partial_len = leftover; }
-            return (ssize_t)(udyn_translate_events(raw, whole / ssz, ssz, buf) * esz);
+            size_t n = udyn_translate_events(raw, whole / ssz, ssz, buf);
+            udyn_retime_events(buf, n, co->clock);
+            return (ssize_t)(n * esz);
         }
         ssize_t r = recv(co->fd, raw + have, want - have, 0);
         if (r > 0) { have += (size_t)r; continue; }
