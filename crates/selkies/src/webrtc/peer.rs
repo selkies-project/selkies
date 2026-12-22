@@ -166,6 +166,9 @@ pub struct Settled {
     pub audio_mime: Option<String>,
 }
 
+/// How often a peer's pacer logs what its counters gained, at debug.
+const PACER_LOG_S: f64 = 10.0;
+
 enum Command {
     Answer(String, oneshot::Sender<Result<Settled, SdpError>>),
     RemoteCandidate(Option<IceCandidate>),
@@ -178,6 +181,7 @@ enum Command {
     AudioFeed(RelayTrack<AudioSample>),
     EncoderBps(u64),
     SteeredBps(Option<u64>),
+    RaiseSteeredBps(u64),
     FrameFloor(usize),
     RepairBudget(Option<f64>, Option<f64>),
     Padding(f64, f64),
@@ -187,6 +191,7 @@ enum Command {
     QueueProbe(oneshot::Sender<(f64, Option<f64>)>),
     Rtt(oneshot::Sender<Option<f64>>),
     Pace(oneshot::Sender<Option<u64>>),
+    Burst(oneshot::Sender<Option<f64>>),
     Close,
 }
 
@@ -499,6 +504,8 @@ struct Media {
     pad_at: Option<Instant>,
     /// The pacer's count of dropped video packets at the last tick that carried feedback.
     dropped_ticked: u64,
+    /// When the pacer\'s counters were last logged.
+    pacer_logged_at: f64,
 }
 
 impl Peer {
@@ -606,6 +613,7 @@ impl Peer {
             pad_until: 0.0,
             pad_at: None,
             dropped_ticked: 0,
+            pacer_logged_at: 0.0,
             remote_set: false,
             trickle_held: Vec::new(),
         };
@@ -717,6 +725,12 @@ impl Peer {
         let _ = self.commands.send(Command::SteeredBps(bps));
     }
 
+    /// The rate a raised bitrate setting starts the display's stream climbing from, its path read
+    /// afresh (`Pacer::raise_steered_bps`, `TwccSender::restart_window`).
+    pub fn raise_steered_bps(&self, bps: u64) {
+        let _ = self.commands.send(Command::RaiseSteeredBps(bps));
+    }
+
     /// The largest cleanup frame the pacer takes whole.
     pub fn set_frame_floor(&self, bytes: usize) {
         let _ = self.commands.send(Command::FrameFloor(bytes));
@@ -764,6 +778,13 @@ impl Peer {
     pub async fn pace(&self) -> Option<u64> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::Pace(reply)).ok()?;
+        answer.await.ok().flatten()
+    }
+
+    /// What the path last delivered frames' leading bursts at, in bits a second.
+    pub async fn burst(&self) -> Option<f64> {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::Burst(reply)).ok()?;
         answer.await.ok().flatten()
     }
 
@@ -1010,6 +1031,13 @@ impl Media {
                     pacer.set_steered_bps(bps, now);
                 }
             }
+            Command::RaiseSteeredBps(bps) => {
+                let now = clock::monotonic();
+                if let Some(pacer) = self.paced.pacer() {
+                    pacer.raise_steered_bps(bps, now);
+                }
+                self.paced.twcc_state().restart_window(now);
+            }
             Command::FrameFloor(bytes) => {
                 if let Some(pacer) = self.paced.pacer() {
                     pacer.set_frame_floor(bytes);
@@ -1046,11 +1074,17 @@ impl Media {
                     );
                 }
                 let (room_bps, pace_bps, snapshot) = match self.paced.pacer() {
-                    Some(pacer) => (
-                        pacer.room_bps(now),
-                        Some(pacer.pace_bps()),
-                        Some(pacer.snapshot()),
-                    ),
+                    Some(pacer) => {
+                        if now - self.pacer_logged_at >= PACER_LOG_S {
+                            self.pacer_logged_at = now;
+                            pacer.log_stats();
+                        }
+                        (
+                            pacer.room_bps(now),
+                            Some(pacer.pace_bps()),
+                            Some(pacer.snapshot()),
+                        )
+                    }
                     None => (None, None, None),
                 };
                 // A tick without feedback steers nothing, so its drops count with the next
@@ -1085,6 +1119,9 @@ impl Media {
             }
             Command::Rtt(reply) => {
                 let _ = reply.send(self.video.rtt());
+            }
+            Command::Burst(reply) => {
+                let _ = reply.send(self.paced.pacer().and_then(|p| p.burst_bps()));
             }
             Command::Pace(reply) => {
                 let _ = reply.send(self.paced.pacer().map(|p| p.pace_bps()));

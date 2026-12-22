@@ -241,7 +241,9 @@ impl MediaPipeline for FakePipeline {
 
     fn set_link_rate(&self, _kbps: i64) {}
 
-    fn shed_framerate(&self, _fps: Option<f64>) {}
+    fn shed_framerate(&self, fps: Option<f64>) {
+        self.note(format!("shed {fps:?}"));
+    }
 
     fn set_scale(&self, _scale: f64) {}
 
@@ -1509,6 +1511,52 @@ async fn start_rate_seeds_the_only_controller() {
         [format!("bitrate {START_KBPS:.0}")],
         "nothing remembered climbs from the start rate"
     );
+}
+
+/// A raised bitrate reaches a steered display's encoder as a start to climb from, where the path
+/// has shown no room for it, and whole where nothing steers it or no page streams it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_raised_bitrate_climbs_from_the_start_rate() {
+    settings_installed();
+    let raised = async |steered: bool, watched: bool, current: f64, to: i64| {
+        let rig = Rig::new((1920, 1080), quick());
+        rig.service.policy.lock().congestion_control = steered;
+        rig.service.begin().await.unwrap();
+        rig.service
+            .st
+            .lock()
+            .displays
+            .get_mut("primary")
+            .unwrap()
+            .video_bitrate = 1000.0;
+        *rig.factory.made.lock()["primary"].bitrate.lock() = current;
+        rig.service.st.lock().shed_fps.insert("primary".into(), 2.0);
+        if watched {
+            rig.peer("me", ClientType::Controller, "primary").await;
+        }
+        rig.log.lock().clear();
+        rig.service.handle_video_bitrate_change(to, "primary").await;
+        let steps: Vec<String> = rig
+            .steps()
+            .into_iter()
+            .filter(|s| s.contains("bitrate") || s.starts_with("shed"))
+            .collect();
+        rig.service.shutdown().await;
+        steps
+    };
+    assert_eq!(
+        raised(true, true, 1000.0, 16000).await,
+        ["shed None".to_string(), format!("bitrate {START_KBPS:.0}")],
+        "at the configured frame rate again"
+    );
+    assert_eq!(
+        raised(true, true, 1000.0, 2000).await,
+        ["shed None", "bitrate 2000"]
+    );
+    assert!(raised(true, true, 600.0, 16000).await.is_empty());
+    let whole = ["set video_bitrate 16000"];
+    assert_eq!(raised(false, true, 1000.0, 16000).await, whole);
+    assert_eq!(raised(true, false, 1000.0, 16000).await, whole);
 }
 
 /// A display's capture leaves the cursor to the page, which draws it from the cursor updates,

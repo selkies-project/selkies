@@ -329,6 +329,8 @@ pub struct Pacer {
     link_bps: Option<f64>,
     link_at: f64,
     link_recent: VecDeque<f64>,
+    /// The typical delivery of the last bursts measured, kept past `LINK_MAX_AGE_S` (`burst_bps`).
+    burst_bps: Option<f64>,
     link_room: bool,
     pace_bps: u64,
     ever_overflowed: bool,
@@ -389,6 +391,7 @@ impl Pacer {
             link_bps: None,
             link_at: 0.0,
             link_recent: VecDeque::with_capacity(LINK_SAMPLES),
+            burst_bps: None,
             link_room: false,
             pace_bps: MIN_PACE_BPS,
             ever_overflowed: false,
@@ -450,6 +453,17 @@ impl Pacer {
             self.path_hold = false;
             self.pace_before_hold = None;
         }
+        self.refresh_windows(now);
+    }
+
+    /// Take a target raised by the setting it follows, at the whole pace: a brake kept from the
+    /// old target would hold the new one's frames in the queue until they overflow it, and says
+    /// nothing of a path that was asked for less.
+    pub fn raise_steered_bps(&mut self, bps: u64, now: f64) {
+        self.ever_overflowed = false;
+        self.brake_hold_until = self.brake_hold_until.min(now);
+        self.last_pace_update_at = now;
+        self.steered_bps = Some(bps.max(MIN_PACE_BPS));
         self.refresh_windows(now);
     }
 
@@ -620,8 +634,10 @@ impl Pacer {
                 self.link_recent.pop_front();
             }
             self.link_recent.push_back(bps);
+            self.burst_bps = Some(self.typical_link());
         } else {
             self.link_recent.clear();
+            self.burst_bps = None;
         }
         self.apply_pace(now);
     }
@@ -658,6 +674,13 @@ impl Pacer {
             self.typical_link()
         };
         Some(typical.min(CLEANUP_PACE_SHARE * self.pace_bps as f64))
+    }
+
+    /// What the wire last delivered frames' leading bursts at, typically, however long ago: the
+    /// path's own rate or over it, whatever the pace. `None` where none was measured, or the
+    /// latest feedback that measured one showed the wire losing packets.
+    pub fn burst_bps(&self) -> Option<f64> {
+        self.burst_bps
     }
 
     /// Take a video frame of `size` bytes into the queue whole: a still screen's cleanup
@@ -1282,7 +1305,7 @@ impl Pacer {
     }
 
     /// Periodic counter deltas, at debug: one line per pacer per interval for as long as the
-    /// session lasts. The driver calls it every ten seconds.
+    /// session lasts and its counters move.
     pub fn log_stats(&mut self) {
         if self.stats != self.stats_prev {
             let s = &self.stats;
@@ -1734,6 +1757,33 @@ mod tests {
             20_000_000,
             "where it forgot the path's rate: a queue that does not show it narrower leaves it"
         );
+    }
+
+    #[test]
+    fn a_raised_target_paces_whole_after_a_brake() {
+        let mut p = Pacer::new(100_000, 0.0);
+        p.set_steered_bps(Some(1_000_000), 0.0);
+        p.set_goodput_bps(Some(400_000), 9.9);
+        p.overflow_now(10.0);
+        let braked = p.pace_bps();
+        assert!(braked < 2_500_000, "braked to {braked}");
+        p.set_encoder_bps(16_000_000, 10.1);
+        p.set_steered_bps(Some(4_000_000), 10.1);
+        assert_eq!(p.pace_bps(), braked, "a steered target keeps the brake");
+        p.raise_steered_bps(4_000_000, 10.1);
+        assert_eq!(p.pace_bps(), 10_000_000);
+    }
+
+    #[test]
+    fn the_last_bursts_delivery_outlives_the_link_estimate() {
+        let mut p = Pacer::new(8_000_000, 0.0);
+        assert_eq!(p.burst_bps(), None);
+        p.set_link_bps(Some(90e6), 1.0);
+        p.set_link_bps(None, 60.0);
+        p.maybe_recover_pace(60.0);
+        assert_eq!((p.room_bps(60.0), p.burst_bps()), (None, Some(90e6)));
+        p.set_link_bps(Some(0.0), 61.0);
+        assert_eq!(p.burst_bps(), None, "a lossy wire shows no room");
     }
 
     #[test]
