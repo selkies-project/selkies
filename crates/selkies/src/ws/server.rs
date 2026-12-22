@@ -246,6 +246,30 @@ impl WsService {
         self.reg.lock().links.get(display_id).cloned()
     }
 
+    /// Give the link of the display `client` owns the round trip of its socket's opening ping for
+    /// its floor: as the page takes the display, or as the pong comes behind that, its ping still
+    /// written before any video. A display that waited for it and has sent no frame yet goes to
+    /// the rate its page kept.
+    pub(crate) fn seed_floor(&self, client: &Client) {
+        let Some(rtt_ms) = client.opening_rtt_ms() else {
+            return;
+        };
+        let owned = {
+            let reg = self.reg.lock();
+            let mut owned = reg.owners.iter().filter(|(_, owner)| **owner == client.id);
+            owned.find_map(|(id, _)| Some((id.clone(), reg.links.get(id)?.clone())))
+        };
+        let Some((display_id, link)) = owned else {
+            return;
+        };
+        let kept = link.lock().seed_floor(rtt_ms, now());
+        debug!(target: "ws", "Path of {} answered its opening ping in {rtt_ms:.1} ms: the round trip floor of '{display_id}'.", client.remote);
+        if let Some(kbps) = kept {
+            info!(target: "ws", "Congestion control[{display_id}]: starting at {kbps:.0} kbps, from the rate its page last held");
+            self.retarget_capture(&display_id);
+        }
+    }
+
     /// The display's capture, running or starting: pixelflux takes rate, tunable and key-frame
     /// requests while a capture starts.
     pub(crate) fn capture_of(&self, display_id: &str) -> Option<Arc<dyn CaptureHandle>> {
@@ -1084,6 +1108,18 @@ impl WsService {
             .lock()
             .capture_kbps
             .insert(display_id.to_string(), kbps);
+    }
+
+    /// Hold the display's running encoder to the rate its link was just given (`held_kbps`).
+    pub(crate) fn retarget_capture(&self, display_id: &str) {
+        let known = self.st.lock().displays.get(display_id).cloned();
+        let (Some(d), Some(capture)) = (known, self.capture_of(display_id)) else {
+            return;
+        };
+        let kbps = kbps_i32(self.held_kbps(display_id, &d));
+        if capture.update_video_bitrate(kbps).is_ok() {
+            self.track_capture(display_id, |cs| cs.video_bitrate_kbps = kbps);
+        }
     }
 
     /// The rate a display's encoder is held to, a CBR target or a CRF peak: its ceiling
@@ -3065,6 +3101,7 @@ impl WsService {
             .insert(display_id.to_string(), cs.clone());
         let fanout = tokio::spawn(self.arc().run_fanout(display_id.to_string(), rx));
         let starting = capture.clone();
+        let start_kbps = cs.video_bitrate_kbps;
         let start_cs = cs.clone();
         let result = tokio::task::spawn_blocking(move || starting.start(start_cs)).await;
         let registered = {
@@ -3095,6 +3132,12 @@ impl WsService {
             }
         }
         self.reg.lock().running.insert(display_id.to_string());
+        // The start ran on the rate it was given: one the link took meanwhile is still to reach
+        // the encoder.
+        let known = self.st.lock().displays.get(display_id).cloned();
+        if known.is_some_and(|d| kbps_i32(self.held_kbps(display_id, &d)) != start_kbps) {
+            self.retarget_capture(display_id);
+        }
         self.spawn_first_frame_watch(display_id, &capture);
         // The X11 start already raised on failure; a Wayland start only enqueues a command.
         let (live, last_error) = self.wayland_start_verdict(&capture, display_id).await;
