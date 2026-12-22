@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -1173,8 +1173,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		const dpr = window.devicePixelRatio || 1;
 		const box = videoElement.getBoundingClientRect();
-		const isOneToOne = isChromium && Math.abs(videoElement.videoWidth - box.width * dpr) <= 0.5
-			&& Math.abs(videoElement.videoHeight - box.height * dpr) <= 0.5;
+		const isOneToOne = isChromium
+			&& streamFillsBox(videoElement.videoWidth, videoElement.videoHeight, box.width, box.height, dpr);
 		if (isOneToOne) {
 			if (videoElement.style.imageRendering !== 'pixelated') {
 				console.log("Setting video rendering to 'pixelated' for sharp display.");
@@ -1651,8 +1651,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const box = videoElement.getBoundingClientRect();
 		if (!(videoWidth > 0 && videoHeight > 0 && box.width > 0 && box.height > 0)) return;
 		const dpr = window.devicePixelRatio || 1;
-		const shifted = Math.abs((parseFloat(videoElement.style.left) || 0) * dpr) > 0.5
-			|| Math.abs((parseFloat(videoElement.style.top) || 0) * dpr) > 0.5;
+		const shifted = Math.abs((parseFloat(videoElement.style.left) || 0) * dpr) > STREAM_FILL_TOLERANCE
+			|| Math.abs((parseFloat(videoElement.style.top) || 0) * dpr) > STREAM_FILL_TOLERANCE;
 		window.streamResolutionDiverged =
 			shifted || !streamFillsBox(videoWidth, videoHeight, box.width, box.height, streamDensity());
 	}
@@ -1672,8 +1672,9 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (!videoElement) return;
 		const dpr = window.devicePixelRatio || 1;
 		const container = videoElement.parentElement;
-		const containerW = container && container.clientWidth > 0 ? container.clientWidth : targetWidth;
-		const containerH = container && container.clientHeight > 0 ? container.clientHeight : targetHeight;
+		const containerRect = container?.getBoundingClientRect();
+		const containerW = containerRect && containerRect.width > 0 ? containerRect.width : targetWidth;
+		const containerH = containerRect && containerRect.height > 0 ? containerRect.height : targetHeight;
 		const { videoWidth, videoHeight } = videoElement;
 		const box = autoStreamBox({
 			streamWidth: videoWidth,

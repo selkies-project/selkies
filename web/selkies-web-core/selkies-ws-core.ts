@@ -144,7 +144,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import {
   createFileUploader
 } from './lib/file-upload.ts';
@@ -4532,8 +4532,9 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
     syncWireGeom();
   }
   const container = canvas.parentElement;
-  const containerWidth = container && container.clientWidth > 0 ? container.clientWidth : streamWidth;
-  const containerHeight = container && container.clientHeight > 0 ? container.clientHeight : streamHeight;
+  const containerRect = container?.getBoundingClientRect();
+  const containerWidth = containerRect && containerRect.width > 0 ? containerRect.width : streamWidth;
+  const containerHeight = containerRect && containerRect.height > 0 ? containerRect.height : streamHeight;
   const box = autoStreamBox({
     streamWidth: internalBufferWidth,
     streamHeight: internalBufferHeight,
@@ -4570,7 +4571,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
       overlayInput.style.left = `${leftOffset}px`;
   }
 
-  const shifted = Math.abs(leftOffset * deviceDpr) > 0.5 || Math.abs(topOffset * deviceDpr) > 0.5;
+  const shifted = Math.abs(leftOffset * deviceDpr) > STREAM_FILL_TOLERANCE || Math.abs(topOffset * deviceDpr) > STREAM_FILL_TOLERANCE;
   window.streamResolutionDiverged =
     shifted || !streamFillsBox(internalBufferWidth, internalBufferHeight, box.width, box.height, dpr);
 
@@ -9618,10 +9619,11 @@ class WorkerWebSocket {
                    } else {
                      const deviceDpr = window.devicePixelRatio || 1;
                      const container = canvas.parentElement;
+                     const containerRect = container?.getBoundingClientRect();
                      const fallbackW = (bufferWidth + 0.5) / dprUsed;
                      const fallbackH = (bufferHeight + 0.5) / dprUsed;
-                     const containerW = container && container.clientWidth > 0 ? container.clientWidth : fallbackW;
-                     const containerH = container && container.clientHeight > 0 ? container.clientHeight : fallbackH;
+                     const containerW = containerRect && containerRect.width > 0 ? containerRect.width : fallbackW;
+                     const containerH = containerRect && containerRect.height > 0 ? containerRect.height : fallbackH;
                      const box = autoStreamBox({
                        streamWidth: bufferWidth,
                        streamHeight: bufferHeight,
@@ -9657,7 +9659,7 @@ class WorkerWebSocket {
                          overlayInputEl.style.left = leftStr;
                          overlayInputEl.style.top = topStr;
                        }
-                       const shifted = Math.abs(box.left * deviceDpr) > 0.5 || Math.abs(box.top * deviceDpr) > 0.5;
+                       const shifted = Math.abs(box.left * deviceDpr) > STREAM_FILL_TOLERANCE || Math.abs(box.top * deviceDpr) > STREAM_FILL_TOLERANCE;
                        window.streamResolutionDiverged =
                          shifted || !streamFillsBox(bufferWidth, bufferHeight, box.width, box.height, dprUsed);
                        updateCanvasImageRendering();

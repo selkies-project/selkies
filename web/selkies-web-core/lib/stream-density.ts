@@ -157,8 +157,11 @@ export function floorStreamSize(width: number, height: number, floor: number, al
  * @param cssHeight
  * @param density Stream pixels per CSS pixel the request was built with.
  */
+/** Tolerance in device pixels for 1:1 stream-to-box fill and offset checks. */
+export const STREAM_FILL_TOLERANCE = 0.5;
+
 export function streamFillsBox(width: number, height: number, cssWidth: number, cssHeight: number, density: number): boolean {
-  return Math.abs(width - cssWidth * density) <= 0.5 && Math.abs(height - cssHeight * density) <= 0.5;
+  return Math.abs(width - cssWidth * density) <= STREAM_FILL_TOLERANCE && Math.abs(height - cssHeight * density) <= STREAM_FILL_TOLERANCE;
 }
 
 /** Alignment margin in device pixels: 16 px encoder macroblock alignment. */
@@ -218,8 +221,8 @@ export function autoStreamBox(input: AutoStreamBoxInput): AutoStreamBox {
   const dh = containerHeight * dpr - streamHeight;
   const exact = allowExact
     && streamWidth > 0 && streamHeight > 0
-    && dw >= -0.5 && dw <= AUTO_ALIGNMENT_MARGIN
-    && dh >= -0.5 && dh <= AUTO_ALIGNMENT_MARGIN;
+    && dw >= -STREAM_FILL_TOLERANCE && dw <= AUTO_ALIGNMENT_MARGIN
+    && dh >= -STREAM_FILL_TOLERANCE && dh <= AUTO_ALIGNMENT_MARGIN;
   if (exact) {
     const width = streamWidth / dpr;
     const height = streamHeight / dpr;

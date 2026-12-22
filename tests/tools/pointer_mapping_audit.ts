@@ -19,7 +19,7 @@
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { Input } from '../../web/selkies-web-core/lib/input.ts';
-import { floorStreamSize, streamFillsBox, autoStreamBox } from '../../web/selkies-web-core/lib/stream-density.ts';
+import { floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE } from '../../web/selkies-web-core/lib/stream-density.ts';
 import { CORE, WEB, declaration, readSource } from './core_source.ts';
 import { type StandIn, bare } from './stand_in.ts';
 
@@ -86,12 +86,12 @@ function layOut({ transport, density, alignment, css, realized, floor = 0 }: Pag
         const nothing = (): void => {};
         coreFunction(CORE, 'resetCanvasStyle', {
             canvas: sink, lastDrawnJpegStripeFrameId: {}, canvasGeomDirty: false, streamDensity: () => density,
-            alignResolution: align, floorRequest, syncWireGeom: nothing, streamFillsBox, autoStreamBox,
+            alignResolution: align, floorRequest, syncWireGeom: nothing, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE,
             isSharedMode: false, updateCanvasImageRendering: nothing, syncSinkToCanvasStyle: nothing,
         })(width, height);
     } else {
         coreFunction(join(WEB, 'selkies-wr-core.ts'), 'updateStreamDivergence', {
-            videoElement: sink, streamDensity: () => density, streamFillsBox,
+            videoElement: sink, streamDensity: () => density, streamFillsBox, STREAM_FILL_TOLERANCE,
         })();
     }
     console.log = log;
