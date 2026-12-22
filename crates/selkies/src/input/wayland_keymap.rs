@@ -652,6 +652,8 @@ pub(crate) mod testing {
         pub layouts: Mutex<Vec<Rmlvo>>,
         pub typed: Mutex<Vec<Vec<u32>>>,
         pub scrolls: Mutex<Vec<(f64, f64)>>,
+        /// The keycodes the seat held down as each of `scrolls` went in.
+        pub scroll_held: Mutex<Vec<Vec<u32>>>,
         pub finger: Mutex<Vec<Option<(f64, f64)>>>,
         pub pens: Mutex<Vec<pixelflux::PenSample>>,
         pub moves: Mutex<Vec<(&'static str, f64, f64)>>,
@@ -821,7 +823,10 @@ pub(crate) mod testing {
         }
 
         fn inject_mouse_scroll(&self, x: f64, y: f64) -> Result<(), Error> {
+            // Under `down`'s lock, so no key lands between the scroll and what it saw held.
+            let down = self.down.lock().unwrap();
             self.scrolls.lock().unwrap().push((x, y));
+            self.scroll_held.lock().unwrap().push(down.clone());
             Ok(())
         }
 

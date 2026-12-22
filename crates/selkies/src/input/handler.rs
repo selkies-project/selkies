@@ -201,7 +201,12 @@ pub(crate) struct State {
     /// Keysyms whose `kd` became buffered text on the Wayland worker: their `ku` is swallowed.
     pub wl_text_routed: Vec<u32>,
     pub wl_queue: VecDeque<KeyItem>,
-    /// Whether the keyboard worker is injecting an entry it has taken off the queue.
+    /// Whether the keyboard worker is injecting an entry it has taken off the queue. It is set
+    /// under the same lock as the pop that takes the entry, so `Dispatcher::behind_keys` never
+    /// finds a key that is neither queued nor in hand, and a pointer event sent behind it waits
+    /// rather than reaching the seat first. Text the worker holds in its buffer counts as
+    /// neither: a pointer event can go ahead of it until the buffer flushes,
+    /// `WL_TEXT_FLUSH_AFTER` after the last text joins it.
     pub keyboard_busy: bool,
     pub pointer: PointerTracker,
     /// The highest pointer message number each connection has sent.
@@ -759,9 +764,13 @@ impl Dispatcher {
     async fn keyboard_worker_step(self: &Arc<Self>) {
         let mut buffer = String::new();
         loop {
+            // One lock for both: a pointer event checking `behind_keys` between a pop and a
+            // separate busy store would overtake the key.
             let item = {
                 let mut st = self.state.lock();
-                st.wl_queue.pop_front()
+                let item = st.wl_queue.pop_front();
+                st.keyboard_busy = item.is_some();
+                item
             };
             let item = match item {
                 Some(item) => item,
@@ -779,7 +788,6 @@ impl Dispatcher {
                     continue;
                 }
             };
-            self.state.lock().keyboard_busy = true;
             self.worker_item(item, &mut buffer).await;
             self.state.lock().keyboard_busy = false;
             if buffer.is_empty() && self.state.lock().wl_queue.is_empty() {
