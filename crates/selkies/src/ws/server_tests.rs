@@ -3399,6 +3399,42 @@ async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
     }
 }
 
+/// The opening ping's pong is timed as it arrives, not once the handshake lets the read loop
+/// run, and what the page sent ahead of it is kept in order.
+#[tokio::test]
+async fn the_opening_pong_is_timed_beside_a_handshake_that_waits() {
+    use futures::StreamExt;
+    use tokio_websockets::Message;
+    let rig = Rig::new();
+    let page = rig.controller().await;
+    let opening = pings(&page).first().cloned().expect("an opening ping");
+    let (tx, mut socket) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+    for message in [
+        Message::text("SETTINGS,{}"),
+        Message::text("_gz,1"),
+        Message::pong(opening),
+        Message::text("_pad,1"),
+    ] {
+        tx.unbounded_send(Ok(message)).unwrap();
+    }
+    let waits = async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        true
+    };
+    let (welcomed, early) =
+        crate::ws::handler::read_beside(page.client(), &mut socket, waits).await;
+    assert!(welcomed);
+    let rtt_ms = page.client().opening_rtt_ms().expect("the pong was read");
+    assert!(rtt_ms < 400.0, "{rtt_ms} ms holds the handshake");
+    let said: Vec<String> = early
+        .iter()
+        .filter_map(|m| m.as_ref()?.as_ref().ok()?.as_text().map(str::to_string))
+        .collect();
+    assert_eq!(said, ["SETTINGS,{}", "_gz,1"]);
+    let next = socket.next().await.unwrap().unwrap();
+    assert_eq!(next.as_text(), Some("_pad,1"), "left for the read loop");
+}
+
 #[tokio::test]
 async fn a_bulk_window_for_a_client_gone_waits_on_nothing() {
     use crate::clipboard::outbound::ClipboardHost;

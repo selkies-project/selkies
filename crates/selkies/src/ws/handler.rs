@@ -38,6 +38,7 @@
 //! state is now unowned: the primary's owner always qualifies, anything else only as the last
 //! input-capable client.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -49,10 +50,11 @@ use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use log::{debug, error, info, warn};
 use serde_json::{Map, Value as Json, json};
 use tokio::task::JoinHandle;
+use tokio_websockets::Message;
 
 use crate::audio::MicWrite;
 use crate::core::PRIMARY_DISPLAY;
@@ -228,10 +230,9 @@ async fn run_socket(
     let writer = tokio::spawn(run_writer(client.clone(), outbox, abort.clone(), sink));
 
     let mut conn = Connection::new(service.clone(), client.clone());
-    if conn
-        .handshake(&token, &query_role, query_slot.as_deref())
-        .await
-    {
+    let handshake = conn.handshake(&token, &query_role, query_slot.as_deref());
+    let (welcomed, mut early) = read_beside(&client, &mut stream, handshake).await;
+    if welcomed {
         let mut abort = abort;
         let mut last_heard = now();
         let mut ping_out: Option<f64> = None;
@@ -239,7 +240,12 @@ async fn run_socket(
         let mut revoked_at: Option<f64> = None;
         loop {
             let message = tokio::select! {
-                message = stream.next() => message,
+                message = async {
+                    match early.pop_front() {
+                        Some(message) => message,
+                        None => stream.next().await,
+                    }
+                } => message,
                 changed = abort.changed() => {
                     if changed.is_err() || *abort.borrow() {
                         client.set_closed(Some(1006));
@@ -311,6 +317,44 @@ async fn run_socket(
     service.report_presence();
 }
 
+/// What the page may send ahead of the opening ping's pong while its handshake runs, in bytes:
+/// its first messages are short texts.
+const EARLY_BYTES: usize = 64 * 1024;
+
+/// Run `handshake` and read the socket beside it until the opening ping is answered, so the pong
+/// is timed as it arrives: behind the handshake it would take the handshake's own waits (seconds
+/// where no sound server answers) for the path's round trip. What the page sent ahead of the
+/// pong is given back for the read loop, in order.
+pub(crate) async fn read_beside<E>(
+    client: &Client,
+    stream: &mut (impl Stream<Item = Result<Message, E>> + Unpin),
+    handshake: impl Future<Output = bool>,
+) -> (bool, VecDeque<Option<Result<Message, E>>>) {
+    tokio::pin!(handshake);
+    let mut early = VecDeque::new();
+    let (mut held, mut open) = (0, true);
+    loop {
+        let reading = open && held < EARLY_BYTES && client.opening_rtt_ms().is_none();
+        let message = tokio::select! {
+            biased;
+            welcomed = &mut handshake => return (welcomed, early),
+            message = stream.next(), if reading => message,
+        };
+        match &message {
+            Some(Ok(message)) if message.is_pong() => {
+                client.note_pong(message.as_payload());
+                continue;
+            }
+            Some(Ok(message)) => {
+                held += message.as_payload().len().max(64);
+                open = !message.is_close();
+            }
+            _ => open = false,
+        }
+        early.push_back(message);
+    }
+}
+
 /// One text the handshake goes on from only once it went, watched as `send_live` watches: a
 /// peer that takes nothing ends the handshake rather than holding it.
 async fn handshake_says(client: &Client, text: impl Into<String>) -> bool {
@@ -373,7 +417,7 @@ impl Connection {
     ) -> bool {
         let service = self.service.clone();
         // Ahead of the handshake: a page sends its first SETTINGS as its socket opens, and the
-        // rate it kept waits for this ping's pong (`seat`).
+        // rate it kept waits for this ping's pong (`seat`), read beside this (`read_beside`).
         self.client.ping_opening();
         let secure = service.deps.tokens.is_secure();
         let mut perms = self.client.perms();
