@@ -42,6 +42,12 @@
 //! short of a whole stride) leaves a libvpx, software HEVC, or SVT-AV1 session on the copy,
 //! which reads any region; an x264 session grabs it through XShm.
 //!
+//! An NVENC session reads the surface by DMA, no CPU after the copy, so its copy goes to memory
+//! past the caches (`FramebufferGrab::streamed`): a copy through them reads each line of the
+//! surface in to overwrite it, and pushes the screen out of them. With it and the parked copy
+//! threads ([`CopyCrew`]) the server took 1.26 ms of CPU a frame at 1920x1080 and its highest
+//! rate, where a cached copy on rayon's took 1.73.
+//!
 //! The path is taken only where the server answers the request, the framebuffer is sealed
 //! against shrinking (a mapping a shrink cut short would fault the read), its head agrees with
 //! the reply, and its pixels match what `GetImage` returns: that the extension is there is not
@@ -56,6 +62,7 @@
 use std::io::IoSlice;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
@@ -88,11 +95,11 @@ const WATCH_BITS: usize = 24;
 /// Reads a frame tries for a whole one before it is grabbed through XShm instead.
 const READ_ATTEMPTS: u32 = 4;
 
-/// Bytes of tiles past which a read copies its rows of tiles on its grab's copy pool
+/// Bytes of tiles past which a read copies its rows of tiles on its grab's crew
 /// (`SharedFramebuffer::copy_tiles`); below it, handing them over costs more than it saves.
 const PARALLEL_BYTES: usize = 1 << 20;
 
-/// Threads a large copy runs on, the capture thread and its grab's copy pool
+/// Threads a large copy runs on, the capture thread and its grab's crew
 /// ([`FramebufferGrab`]): a copy is bound by memory bandwidth, which a few threads fill.
 const COPY_THREADS: usize = 4;
 
@@ -466,17 +473,18 @@ impl SharedFramebuffer {
     /// Copy the tiles `pending` marks within the region at (`x`, `y`) of `width` x `height`
     /// into `dst` (`dst_stride` bytes a row, the region's top-left at its start). Each row of
     /// tiles lands in rows of `dst` of its own, so a change past `PARALLEL_BYTES` copies its
-    /// rows of tiles on `COPY_THREADS` threads, the calling one and `pool`'s, where there is a
-    /// pool: one thread copying a whole 2560x1600 screen took 1.2 to 6.7 ms, reading what the
+    /// rows of tiles on `COPY_THREADS` threads, the calling one and `crew`'s, where there is a
+    /// crew: one thread copying a whole 2560x1600 screen took 1.2 to 6.7 ms, reading what the
     /// server had just drawn from another core's cache, which held a full-screen change back
     /// behind an XShm grab, the server's copy from its own.
     fn copy_tiles(
         &self,
-        pool: Option<&rayon::ThreadPool>,
+        crew: Option<&CopyCrew>,
         pending: &[u64],
         dst: &mut [u8],
         dst_stride: usize,
         (x, y, width, height): (u32, u32, u32, u32),
+        streamed: bool,
     ) {
         let tile = self.tile;
         let tx0 = x / tile;
@@ -520,25 +528,34 @@ impl SharedFramebuffer {
                 for row in top..bottom {
                     let s = row as usize * stride + left as usize * 4;
                     let d = (row - top) as usize * dst_stride + (left - x) as usize * 4;
-                    band[d..d + bytes].copy_from_slice(&src[s..s + bytes]);
+                    let (to, from) = (&mut band[d..d + bytes], &src[s..s + bytes]);
+                    if streamed {
+                        stream_row(to, from);
+                    } else {
+                        to.copy_from_slice(from);
+                    }
                 }
             }
+            if streamed {
+                streamed_rows_done();
+            }
         };
-        match pool {
-            Some(pool) if copied > PARALLEL_BYTES => {
+        match crew {
+            Some(crew) if copied > PARALLEL_BYTES => {
                 let per = rows.len().div_ceil(COPY_THREADS);
                 let mut rows = rows.into_iter();
-                let first: Vec<_> = rows.by_ref().take(per).collect();
-                let copy_row = &copy_row;
-                pool.in_place_scope(|scope| {
-                    loop {
-                        let part: Vec<_> = rows.by_ref().take(per).collect();
-                        if part.is_empty() {
-                            break;
-                        }
-                        scope.spawn(move |_| part.into_iter().for_each(copy_row));
+                let mut parts = Vec::with_capacity(COPY_THREADS);
+                loop {
+                    let part: Vec<_> = rows.by_ref().take(per).collect();
+                    if part.is_empty() {
+                        break;
                     }
-                    first.into_iter().for_each(copy_row);
+                    parts.push(Mutex::new(part));
+                }
+                crew.run(parts.len(), &|i| {
+                    let part =
+                        std::mem::take(&mut *parts[i].lock().unwrap_or_else(|e| e.into_inner()));
+                    part.into_iter().for_each(&copy_row);
                 });
             }
             _ => rows.into_iter().for_each(copy_row),
@@ -597,6 +614,184 @@ impl SharedFramebuffer {
     }
 }
 
+/// Copy `from` to `to`, which are as long, with stores that go to memory past the caches:
+/// what a device reads by DMA is then neither read into the caches to be overwritten nor
+/// pushes the screen out of them. [`streamed_rows_done`] follows the last row.
+#[cfg(target_arch = "x86_64")]
+fn stream_row(to: &mut [u8], from: &[u8]) {
+    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_stream_si128};
+    const LANE: usize = size_of::<__m128i>();
+    let head = to.as_ptr().align_offset(LANE).min(to.len());
+    let (to_head, to) = to.split_at_mut(head);
+    let (from_head, from) = from.split_at(head);
+    to_head.copy_from_slice(from_head);
+    let (to, to_tail) = to.as_chunks_mut::<LANE>();
+    let (from, from_tail) = from.as_chunks::<LANE>();
+    for (to, from) in to.iter_mut().zip(from) {
+        // SAFETY: `from` holds the lane's bytes, and the load takes any alignment.
+        let lane = unsafe { _mm_loadu_si128(from.as_ptr().cast()) };
+        // SAFETY: `to` holds the lane's bytes at an address aligned to it, `head` past the start.
+        unsafe { _mm_stream_si128(to.as_mut_ptr().cast(), lane) };
+    }
+    to_tail.copy_from_slice(from_tail);
+}
+
+/// Order the stores of [`stream_row`] before any the thread makes after it, such as the one
+/// that says its part is copied.
+#[cfg(target_arch = "x86_64")]
+fn streamed_rows_done() {
+    // SAFETY: a store fence, which every x86-64 CPU has.
+    unsafe { std::arch::x86_64::_mm_sfence() };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn stream_row(to: &mut [u8], from: &[u8]) {
+    to.copy_from_slice(from);
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn streamed_rows_done() {}
+
+/// Threads that take the parts of a large copy beside the calling thread, each parked on a
+/// condition variable between copies. rayon's workers spin and yield for a while after their
+/// part before they sleep, which at a capture's rate of copies is most of the time between two.
+/// Here a part is taken under one lock by whichever thread is free, the caller among them, so
+/// no thread runs without a part to copy.
+struct CopyCrew {
+    shared: Arc<Crew>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// What the crew's threads and the caller share.
+struct Crew {
+    state: Mutex<CrewState>,
+    /// Signaled when a copy starts or the crew stops.
+    work: Condvar,
+    /// Signaled when a copy's last part ends.
+    done: Condvar,
+}
+
+/// The copy under way, if any.
+#[derive(Default)]
+struct CrewState {
+    job: Option<Job>,
+    /// The next part to take, and the parts not yet ended.
+    next: usize,
+    left: usize,
+    /// Whether a part panicked, which the caller then does.
+    panicked: bool,
+    stop: bool,
+}
+
+/// A copy's parts: what runs part `i` for `i` below `parts`. Its lifetime is the caller's,
+/// erased: [`CopyCrew::run`] does not return while any thread may still call it.
+#[derive(Clone, Copy)]
+struct Job {
+    run: *const (dyn Fn(usize) + Sync),
+    parts: usize,
+}
+
+// SAFETY: the pointee is `Sync`, and `CopyCrew::run` keeps it alive while any thread holds it.
+unsafe impl Send for Job {}
+
+impl Crew {
+    fn lock(&self) -> MutexGuard<'_, CrewState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take parts of the copy under way and run them until none is left to take; the lock is
+    /// held on return. A part that panics still counts as ended, so the caller waits for every
+    /// other one before it unwinds out of the memory they copy.
+    fn take_parts<'a>(&'a self, mut state: MutexGuard<'a, CrewState>) -> MutexGuard<'a, CrewState> {
+        while let Some(job) = state.job.filter(|job| state.next < job.parts) {
+            let i = state.next;
+            state.next += 1;
+            drop(state);
+            // SAFETY: `run` waits for every part taken to end before the job's closure goes.
+            let run = unsafe { &*job.run };
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(i)));
+            state = self.lock();
+            state.panicked |= ended.is_err();
+            state.left -= 1;
+            if state.left == 0 {
+                self.done.notify_all();
+            }
+        }
+        state
+    }
+}
+
+impl CopyCrew {
+    /// A crew of `threads` threads, named `pixelflux-fbcopy`.
+    fn new(threads: usize) -> std::io::Result<Self> {
+        let shared = Arc::new(Crew {
+            state: Mutex::new(CrewState::default()),
+            work: Condvar::new(),
+            done: Condvar::new(),
+        });
+        let mut crew = Self {
+            shared,
+            threads: Vec::with_capacity(threads),
+        };
+        for _ in 0..threads {
+            let shared = Arc::clone(&crew.shared);
+            crew.threads.push(
+                std::thread::Builder::new()
+                    .name("pixelflux-fbcopy".into())
+                    .spawn(move || {
+                        let mut state = shared.lock();
+                        while !state.stop {
+                            state = shared.take_parts(state);
+                            if !state.stop {
+                                state = shared.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                            }
+                        }
+                    })?,
+            );
+        }
+        Ok(crew)
+    }
+
+    /// Run `part(i)` for every `i` below `parts`, on the crew's threads and the calling one,
+    /// returning once every part has run.
+    fn run(&self, parts: usize, part: &(dyn Fn(usize) + Sync)) {
+        // SAFETY: only the lifetime is erased; the job is cleared below, under the lock, once
+        // every part has ended, and no thread takes a part of a cleared job.
+        let run: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(part) };
+        let mut state = self.shared.lock();
+        *state = CrewState {
+            job: Some(Job { run, parts }),
+            next: 0,
+            left: parts,
+            panicked: false,
+            stop: false,
+        };
+        self.shared.work.notify_all();
+        state = self.shared.take_parts(state);
+        while state.left > 0 {
+            state = self
+                .shared
+                .done
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.job = None;
+        let panicked = state.panicked;
+        drop(state);
+        assert!(!panicked, "a part of the copy panicked");
+    }
+}
+
+impl Drop for CopyCrew {
+    fn drop(&mut self) {
+        self.shared.lock().stop = true;
+        self.shared.work.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The capture's watch, the tiles each pool surface is missing (module docblock), and those
 /// drawn since the last frame said where it changed (`changed`).
 ///
@@ -615,46 +810,44 @@ pub(crate) struct FramebufferGrab {
     /// The tiles the last XShm grab took, named again with the frame after it.
     carry: Vec<u64>,
     /// The threads a large copy runs on, kept for the grab's life where its screen can hold a
-    /// change past `PARALLEL_BYTES` ([`Self::copy_pool`]).
-    copy_pool: Option<rayon::ThreadPool>,
+    /// change past `PARALLEL_BYTES` ([`Self::copy_crew`]).
+    crew: Option<CopyCrew>,
+    /// Whether [`Self::read`] copies past the caches, for a surface a device reads by DMA.
+    pub streamed: bool,
 }
 
 impl FramebufferGrab {
     /// A grab for `surfaces` pool surfaces, each missing the whole screen.
     pub(crate) fn new(fb: SharedFramebuffer, surfaces: usize) -> Self {
         let words = fb.words();
-        let copy_pool = Self::copy_pool(&fb);
+        let crew = Self::copy_crew(&fb);
         Self {
             fb,
             pending: vec![vec![u64::MAX; words]; surfaces],
             drawn: vec![u64::MAX; words],
             carry: vec![0; words],
-            copy_pool,
+            crew,
+            streamed: false,
         }
     }
 
     /// The threads of the grab's own that take a large copy's parts beside the capture thread,
-    /// or none where its screen never holds a change past `PARALLEL_BYTES` or the pool cannot be
-    /// built (the copy then runs on the capture thread alone).
+    /// or none where its screen never holds a change past `PARALLEL_BYTES` or they cannot be
+    /// started (the copy then runs on the capture thread alone).
     ///
-    /// The pool lives as long as the grab rather than threads being started for each copy: a
+    /// The threads live as long as the grab rather than being started for each copy: a
     /// full-screen copy at 57 fps took 0.68 ms of CPU a frame at 1280x720 where started threads
     /// took 0.98, and 1.51 at 1920x1080 where they took 1.71, the copy itself no slower. The
-    /// capture thread copies a part itself rather than waiting on the pool, which kept the copy
-    /// as fast as before. A pool of as many threads as the copy has parts leaves none idle to
-    /// spin, as rayon's global pool left a thread per CPU spinning (1.9 cores more at 2560x1600
-    /// and 60 fps), and one of the grab's own keeps one display's copy from waiting on another
-    /// display's work.
-    fn copy_pool(fb: &SharedFramebuffer) -> Option<rayon::ThreadPool> {
+    /// capture thread copies parts itself rather than waiting on the others, which kept the copy
+    /// as fast as before. As many threads as the copy has parts leave none idle, and a crew of
+    /// the grab's own keeps one display's copy from waiting on another display's work.
+    fn copy_crew(fb: &SharedFramebuffer) -> Option<CopyCrew> {
         if fb.stride * fb.height as usize <= PARALLEL_BYTES {
             return None;
         }
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(COPY_THREADS - 1)
-            .thread_name(|_| "pixelflux-fbcopy".into())
-            .build()
+        CopyCrew::new(COPY_THREADS - 1)
             .map_err(|e| {
-                eprintln!("[X11] No shared framebuffer copy pool, copying on one thread: {e}")
+                eprintln!("[X11] No shared framebuffer copy threads, copying on one thread: {e}")
             })
             .ok()
     }
@@ -774,11 +967,12 @@ impl FramebufferGrab {
                 continue;
             };
             self.fb.copy_tiles(
-                self.copy_pool.as_ref(),
+                self.crew.as_ref(),
                 &self.pending[idx],
                 dst,
                 dst_stride,
                 region,
+                self.streamed,
             );
             fence(Ordering::Acquire);
             if self.fb.framebuffer.word64(HEAD_SEQ).load(Ordering::Acquire) == before {
@@ -902,26 +1096,80 @@ mod tests {
         let (w, h) = (1280usize, 720usize);
         let mut grab = FramebufferGrab::new(fake(w as u32, h as u32, 64), 1);
         assert!(
-            grab.copy_pool.is_some(),
-            "a screen this size copies on a pool"
+            grab.crew.is_some(),
+            "a screen this size copies on several threads"
         );
         let (x, y, rw, rh) = (8usize, 4usize, w - 24, h - 12);
         assert!(rw * rh * 4 > PARALLEL_BYTES);
-        let mut dst = vec![0u8; rw * rh * 4];
-        assert!(grab.read(
-            0,
-            &mut dst,
-            rw * 4,
-            (x as u32, y as u32, rw as u32, rh as u32)
-        ));
-        for row in 0..rh {
-            for col in 0..rw {
-                assert_eq!(
-                    pixel(&dst, rw * 4, col, row),
-                    ((row + y) * w + col + x) as u32
+        for streamed in [false, true] {
+            grab.streamed = streamed;
+            grab.invalidate();
+            let mut dst = vec![0u8; rw * rh * 4];
+            assert!(grab.read(
+                0,
+                &mut dst,
+                rw * 4,
+                (x as u32, y as u32, rw as u32, rh as u32)
+            ));
+            for row in 0..rh {
+                for col in 0..rw {
+                    assert_eq!(
+                        pixel(&dst, rw * 4, col, row),
+                        ((row + y) * w + col + x) as u32
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_streamed_row_is_the_bytes_it_was_given_at_any_edge() {
+        let from: Vec<u8> = (0..400u32).map(|i| (i * 7 + 1) as u8).collect();
+        for start in 0..20 {
+            for len in [0, 1, 15, 16, 17, 64, 255, 256, 301] {
+                let mut to = vec![0u8; 400];
+                stream_row(&mut to[start..start + len], &from[3..3 + len]);
+                streamed_rows_done();
+                assert_eq!(to[start..start + len], from[3..3 + len], "{len} at {start}");
+                assert!(
+                    to[..start]
+                        .iter()
+                        .chain(&to[start + len..])
+                        .all(|&b| b == 0)
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_crew_runs_every_part_once_and_outlives_one_that_panics() {
+        let crew = CopyCrew::new(3).expect("threads");
+        for parts in [1usize, 2, 4, 9] {
+            for _ in 0..200 {
+                let ran: Vec<AtomicU32> = (0..parts).map(|_| AtomicU32::new(0)).collect();
+                crew.run(parts, &|i| {
+                    ran[i].fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(ran.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+            }
+        }
+        let ran = AtomicU32::new(0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crew.run(4, &|i| {
+                assert!(i != 2, "part 2");
+                ran.fetch_add(1, Ordering::Relaxed);
+            });
+        }));
+        assert!(result.is_err(), "the caller is told");
+        assert_eq!(
+            ran.load(Ordering::Relaxed),
+            3,
+            "every other part ended first"
+        );
+        crew.run(4, &|_| {
+            ran.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(ran.load(Ordering::Relaxed), 7);
     }
 
     fn process_cpu() -> Duration {
@@ -939,21 +1187,27 @@ mod tests {
     fn bench_copy_tiles() {
         for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1600)] {
             let fb = fake(w, h, 64);
-            let pool = FramebufferGrab::copy_pool(&fb);
+            let crew = FramebufferGrab::copy_crew(&fb);
             let pending = vec![u64::MAX; (fb.tiles_x * fb.tiles_y).div_ceil(64) as usize];
             let mut dst = vec![0u8; (w * h * 4) as usize];
-            for (label, pace) in [("back to back", None), ("57 fps", Some(1.0 / 57.0))] {
+            for (label, pace, streamed) in [
+                ("back to back", None, false),
+                ("back to back, streamed", None, true),
+                ("57 fps", Some(1.0 / 57.0), false),
+                ("57 fps, streamed", Some(1.0 / 57.0), true),
+            ] {
                 let frames = 400u32;
                 let (cpu0, wall0) = (process_cpu(), Instant::now());
                 let mut copy_wall = Duration::ZERO;
                 for _ in 0..frames {
                     let start = Instant::now();
                     fb.copy_tiles(
-                        pool.as_ref(),
+                        crew.as_ref(),
                         &pending,
                         &mut dst,
                         (w * 4) as usize,
                         (0, 0, w, h),
+                        streamed,
                     );
                     copy_wall += start.elapsed();
                     if let Some(p) = pace {
@@ -964,7 +1218,7 @@ mod tests {
                 }
                 let cpu = process_cpu() - cpu0;
                 println!(
-                    "BENCH {w}x{h} {label:<12} copy {:.3} ms  cpu {:.3} ms a frame  ({:.1} s)",
+                    "BENCH {w}x{h} {label:<22} copy {:.3} ms  cpu {:.3} ms a frame  ({:.1} s)",
                     copy_wall.as_secs_f64() * 1e3 / f64::from(frames),
                     cpu.as_secs_f64() * 1e3 / f64::from(frames),
                     wall0.elapsed().as_secs_f64()

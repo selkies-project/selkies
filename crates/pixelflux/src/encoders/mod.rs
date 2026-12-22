@@ -1306,6 +1306,12 @@ impl FrameEncoder {
         }
     }
 
+    /// Whether the device reads the packed frames [`Self::encode_host`] is given by DMA from
+    /// where they lie: NVENC, which page-locks them; every other session reads them on the CPU.
+    pub fn reads_by_dma(&self) -> bool {
+        matches!(self, FrameEncoder::Nvenc(_))
+    }
+
     /// The picture a capture may convert for this session itself, which
     /// [`Self::encode_planes`] then takes: the 8-bit 4:2:0 planes libvpx, the software HEVC
     /// session, and SVT-AV1 copy in; `None` for every other session, which converts packed

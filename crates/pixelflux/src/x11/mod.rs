@@ -116,6 +116,9 @@ pub struct Controls {
     /// (`X11Pipeline::host_planes`, as `PlaneLayout::code`), which a capture reading the shared
     /// framebuffer then converts straight from the screen in place of copying it.
     pub host_planes: AtomicU8,
+    /// Whether the pipeline's device reads the pixels by DMA (`X11Pipeline::reads_by_dma`), which
+    /// a capture reading the shared framebuffer then copies past the caches.
+    pub reads_by_dma: AtomicBool,
     pub region_dirty: AtomicBool,
     pub region: Mutex<(i32, i32, i32, i32)>,
     /// The still refresh waits for a frame's pixels (`StillRefresh::wants_pixels`): the capture
@@ -150,6 +153,7 @@ impl Controls {
             capture_cursor: AtomicBool::new(s.capture_cursor),
             codec: AtomicU32::new(u32::MAX),
             host_planes: AtomicU8::new(0),
+            reads_by_dma: AtomicBool::new(false),
             region_dirty: AtomicBool::new(false),
             region: Mutex::new((s.capture_x, s.capture_y, s.width, s.height)),
             still_pixels: AtomicBool::new(false),
@@ -1186,6 +1190,9 @@ fn encode_loop<F>(
                 controls
                     .host_planes
                     .store(PlaneLayout::code(pl.host_planes()), Ordering::Relaxed);
+                controls
+                    .reads_by_dma
+                    .store(pl.reads_by_dma(), Ordering::Relaxed);
             }
         }
         let pl = pipeline.as_mut().unwrap();
@@ -1846,6 +1853,7 @@ where
                         }
                     }
                     (Some(grab), None) => {
+                        grab.streamed = controls.reads_by_dma.load(Ordering::Relaxed);
                         if grab.read(idx, surface.as_mut_slice(), stride, region) {
                             Ok(())
                         } else {

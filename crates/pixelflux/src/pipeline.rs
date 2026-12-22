@@ -2258,6 +2258,12 @@ impl X11Pipeline {
         release_input(&mut self.stripes);
     }
 
+    /// Whether the session's device reads the packed frames it is handed by DMA
+    /// (`FrameEncoder::reads_by_dma`), no CPU reading them.
+    pub fn reads_by_dma(&self) -> bool {
+        self.hw.as_ref().is_some_and(FrameEncoder::reads_by_dma)
+    }
+
     /// The 8-bit 4:2:0 picture a capture may convert for this pipeline itself, in the layout its
     /// session encodes: NV12 laid out for x264 (`Nv12Planes`) for the x264 session of the CPU
     /// path, the planes libvpx, the software HEVC session, and SVT-AV1 copy in for theirs
