@@ -3399,6 +3399,48 @@ async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
     }
 }
 
+/// A pong that lands while the capture starts for another page's sake moves the encoder once it
+/// runs: the start itself was given the rate from before.
+#[tokio::test]
+async fn a_kept_rate_taken_while_the_capture_starts_reaches_the_encoder() {
+    use crate::ws::host::CaptureFactory;
+    let rig = Rig::new();
+    if !crate::settings::settings().congestion_control().on {
+        return;
+    }
+    let _ = rig.captures.capture("spare");
+    let capture = rig.captures.of("spare").unwrap();
+    *capture.fail_start.lock() = true;
+    rig.service
+        .st
+        .lock()
+        .persistent
+        .insert(PRIMARY_DISPLAY.to_string(), capture.clone());
+    let mut owner = rig.controller().await;
+    owner
+        .say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc","ccStartKbps":2000}"#)
+        .await;
+    *capture.fail_start.lock() = false;
+    *capture.start_delay.lock() = Duration::from_millis(200);
+    let service = rig.service.clone();
+    let pass = tokio::spawn(async move { service.reconfigure_displays().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let opening = pings(&owner).first().cloned().expect("an opening ping");
+    owner.conn.handle_pong(&opening);
+    pass.await.unwrap();
+    let started = capture.starts.lock()[0].video_bitrate_kbps;
+    assert_eq!(started, crate::ws::steer::START_KBPS as i32);
+    let calls = capture.calls.lock().clone();
+    let at = |call: &str| calls.iter().rposition(|c| c.starts_with(call));
+    assert!(
+        at("bitrate 2000") > at("start "),
+        "after the start, not only before it: {calls:?}"
+    );
+    let st = rig.service.st.lock();
+    let coded = st.instances[PRIMARY_DISPLAY].settings.video_bitrate_kbps;
+    assert_eq!(coded, 2000);
+}
+
 /// The opening ping's pong is timed as it arrives, not once the handshake lets the read loop
 /// run, and what the page sent ahead of it is kept in order.
 #[tokio::test]

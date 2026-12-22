@@ -48,6 +48,8 @@ pub struct FakeCapture {
     pub active: Mutex<Option<String>>,
     pub tx: Mutex<Option<broadcast::Sender<Arc<FrameBatch>>>>,
     pub fail_start: Mutex<bool>,
+    /// Delay the start, as a real one takes its time.
+    pub start_delay: Mutex<Duration>,
     /// What the realized-geometry barrier reads back.
     pub geometry: Mutex<RealizedGeometry>,
     /// The recorded `(state, last_error)`.
@@ -69,6 +71,7 @@ impl Default for FakeCapture {
             active: Mutex::default(),
             tx: Mutex::default(),
             fail_start: Mutex::default(),
+            start_delay: Mutex::new(Duration::ZERO),
             geometry: Mutex::new(Ok(None)),
             state: Mutex::new(("running".into(), None)),
             info: Mutex::new(None),
@@ -150,6 +153,7 @@ impl CaptureHandle for FakeCapture {
         if *self.fail_start.lock() {
             return Err("no encoder".into());
         }
+        std::thread::sleep(*self.start_delay.lock());
         self.note(format!("start {}x{}", settings.width, settings.height));
         if *self.reselect_backend.lock() {
             let software = settings.use_cpu
