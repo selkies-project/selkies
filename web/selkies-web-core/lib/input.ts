@@ -1928,6 +1928,8 @@ export class Input {
     displayId!: string;
     _echo!: { display: string; x: number; y: number; scale: number; seq: number; maxX: number; maxY: number; } | null;
     _serverCaret!: { x: number; y: number; w: number; h: number; } | null;
+    _anchor!: { x: number; y: number; line: number; } | null;
+    _paddedFor!: [number, number];
     _echoDeltas!: EchoDelta[];
     _echoComposited!: boolean;
     fingerScroll!: boolean;
@@ -1936,6 +1938,7 @@ export class Input {
     /** Whether the device has reported motion, which makes the touch gamepad's pad a pad with motion. */
     _motionSeen!: boolean;
     _motionListener!: ((event: DeviceMotionEvent) => void) | null;
+    _motionAsk!: (() => void) | null;
     _fingerScrollTimer!: ReturnType<typeof setTimeout> | null;
     _fingerScrollAt!: number;
     _echoTimer!: ReturnType<typeof setTimeout> | null;
@@ -2103,6 +2106,10 @@ export class Input {
         this._echoDeltas = [];
         /** The remote text caret on this page's display, in server pixels (`onCaret`). */
         this._serverCaret = null;
+        /** Where on the overlay its caret lies, as shares of its size, and the caret's line (`_padToAnchor`). */
+        this._anchor = null;
+        /** The overlay's size that its padding was made for. */
+        this._paddedFor = [0, 0];
         /** Whether this page has the server composite the cursor, where no echo came. */
         this._echoComposited = false;
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
@@ -2111,6 +2118,7 @@ export class Input {
         this.gamepadMotion = false;
         this._motionSeen = false;
         this._motionListener = null;
+        this._motionAsk = null;
         this._fingerScrollTimer = null;
         /** When the stroke under way sent its last travel (`_fingerEndMs`). */
         this._fingerScrollAt = 0;
@@ -2734,16 +2742,40 @@ export class Input {
         const el = this.element;
         if (this.isComposing || !el || !el.style || typeof el.getBoundingClientRect !== 'function') return;
         const rect = el.getBoundingClientRect();
-        const width = el.offsetWidth || rect.width;
-        const height = el.offsetHeight || rect.height;
-        if (!(rect.width > 0 && rect.height > 0 && width > 0 && height > 0)) return;
-        const x = Math.min(Math.max((clientX - rect.left) * width / rect.width, 0), width - 1);
-        const y = (clientY - rect.top) * height / rect.height;
-        const top = Math.min(Math.max(y - line / 2, 0), Math.max(height - line, 0));
+        if (!(rect.width > 0 && rect.height > 0)) return;
+        this._anchor = { x: (clientX - rect.left) / rect.width, y: (clientY - rect.top) / rect.height, line };
+        this._padToAnchor();
+    }
+
+    /**
+     * Pads the overlay so its caret lies at `_anchor`, a share of its width
+     * and height, which a resize keeps, during a composition too: padding
+     * from a taller overlay would hold it at the old height, past the window,
+     * and WebKit scrolls the focused field into view, the stream with it.
+     */
+    _padToAnchor(): void {
+        const el = this.element;
+        if (!this._anchor || !el || !el.style) return;
+        const { line } = this._anchor;
         el.style.setProperty('box-sizing', 'border-box');
+        // Measured without the padding, which the box is never smaller than.
+        el.style.setProperty('padding', '0');
+        const width = el.offsetWidth;
+        const height = el.offsetHeight;
+        const x = Math.min(Math.max(this._anchor.x * width, 0), Math.max(width - 1, 0));
+        const top = Math.min(Math.max(this._anchor.y * height - line / 2, 0), Math.max(height - line, 0));
         el.style.setProperty('font-size', `${line * 2 / 3}px`);
         el.style.setProperty('line-height', `${line}px`);
         el.style.setProperty('padding', `${top}px 0 ${Math.max(height - top - line, 0)}px ${x}px`);
+        this._paddedFor = [width, height];
+    }
+
+    /** Pads the overlay anew where its size is no longer the one it was padded for. */
+    _followOverlaySize(): void {
+        const el = this.element;
+        if (!this._anchor || (el.offsetWidth === this._paddedFor[0] && el.offsetHeight === this._paddedFor[1])) return;
+        this._padToAnchor();
+        this._placeServerCaret();
     }
 
     /**
@@ -5066,7 +5098,11 @@ export class Input {
      */
     _watchCursorScale(): void {
         if (typeof ResizeObserver !== 'undefined') {
-            this._cursorResizeObserver = new ResizeObserver((): void => this._refreshCursorScale());
+            this._cursorResizeObserver = new ResizeObserver((): void => {
+                this._refreshCursorScale();
+                // A frame later: the padding resizes what is observed here.
+                requestAnimationFrame(() => this._followOverlaySize());
+            });
             this._cursorResizeObserver.observe(this.element);
         }
         if (typeof MutationObserver !== 'undefined') {
@@ -6427,12 +6463,14 @@ export class Input {
 
     /**
      * Sets whether the session's gamepad slots take a pad's motion: the
-     * display config's `gamepad_motion`. There the device's motion drives the
+     * display config's `gamepad_motion`, while the page's gamepads are on.
+     * There the device's motion drives the
      * slot of the on-screen touch gamepad's pad, which is announced with
      * motion (`js,c`'s `m`) once the device has reported any
      * (`_gamepadMotionSample`), so a device without sensors, or a permission
      * refused, announces none. iOS reports motion only once asked on a
-     * gesture, so the first touch after this asks.
+     * gesture, with a prompt, so the first touch with that gamepad on the
+     * screen asks: nothing else uses it.
      * @param enabled
      */
     setGamepadMotion(enabled: boolean): void {
@@ -6442,6 +6480,8 @@ export class Input {
         if (!want) {
             if (this._motionListener) window.removeEventListener('devicemotion', this._motionListener);
             this._motionListener = null;
+            if (this._motionAsk) window.removeEventListener('touchend', this._motionAsk, true);
+            this._motionAsk = null;
             return;
         }
         this._motionListener = this._gamepadMotionSample.bind(this);
@@ -6449,10 +6489,13 @@ export class Input {
         const ask: unknown = Reflect.get(DeviceMotionEvent, 'requestPermission');
         if (typeof ask === 'function') {
             const gesture = (): void => {
+                if (this._touchGamepadPosition() === null) return;
                 window.removeEventListener('touchend', gesture, true);
+                this._motionAsk = null;
                 const asked: unknown = Reflect.apply(ask, DeviceMotionEvent, []);
                 if (asked instanceof Promise) asked.catch((e: unknown) => console.warn('Device motion permission:', e));
             };
+            this._motionAsk = gesture;
             window.addEventListener('touchend', gesture, true);
         }
     }

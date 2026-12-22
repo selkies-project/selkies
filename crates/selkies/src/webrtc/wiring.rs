@@ -336,6 +336,9 @@ impl InputHost for RtcInputHost {
         self.screens.compositor_adopted(self.service.clone());
     }
 
+    async fn input_capabilities_changed(&self) {
+        self.service.broadcast_display_config();
+    }
     fn session_screens_changed(&self) {
         let service = self.service.clone();
         tokio::spawn(async move {

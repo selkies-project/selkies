@@ -49,6 +49,7 @@ use super::x11_worker::XWorker;
 use super::{ClipboardSink, GamepadSink, InputHost, NullSink, PointerSink, VirtualDeviceSink};
 use crate::clipboard::{PasteKeys, Pasted, Session};
 use crate::gamepad::ConnId;
+use crate::gamepad::virtual_device::InterposedPen;
 use crate::session_screens::app_jobs::{JobOp, Refused};
 use crate::session_screens::{AppCompositor, AppsRunner, JobHost};
 
@@ -87,6 +88,8 @@ pub struct InputConfig {
     /// Whether a pen has a tablet to reach: the capture compositor's own, or, where it captures
     /// a host session (`Settings::wayland_host_display`), a uinput tablet `/dev/uinput` serves.
     pub pen_tablet: bool,
+    /// The Input Interposer's socket directory, where the session preloads it.
+    pub interposer_dir: Option<std::path::PathBuf>,
     /// The X display to inject on; None for `$DISPLAY`.
     pub x_display: Option<String>,
     pub enable_cursors: bool,
@@ -120,6 +123,7 @@ impl Default for InputConfig {
             is_wayland: false,
             host_capture: false,
             pen_tablet: true,
+            interposer_dir: None,
             x_display: None,
             enable_cursors: true,
             cursor_size: -1,
@@ -146,6 +150,8 @@ impl InputConfig {
             host_capture: !s.wayland_host_display().trim().is_empty(),
             pen_tablet: s.wayland_host_display().trim().is_empty()
                 || pixelflux::uinput::available(),
+            interposer_dir: crate::gamepad::uinput::interposer_configured()
+                .then(|| crate::settings::socket_dir(s.js_socket_path()).into()),
             x_display: None,
             enable_cursors: s.enable_cursors().on,
             cursor_size: s.cursor_size(),
@@ -161,6 +167,22 @@ impl InputConfig {
                 .map(|n| std::env::var(format!("XKB_DEFAULT_{n}")).unwrap_or_default()),
             atspi_caret: s.atspi_caret().on,
         }
+    }
+}
+
+/// Offer the X server a tablet for a pen; true once it took one. A server that preloads the
+/// interposer has one of the session's own; a uinput tablet, which is the whole machine's, is made
+/// only where that was not taken.
+async fn offer_kernel_pen(x: &XWorker, sock_dir: Option<&std::path::Path>) -> bool {
+    if let Some(dir) = sock_dir
+        && let Some(pen) = InterposedPen::open(dir).await
+        && x.adopt_kernel_pen(pen).await
+    {
+        return true;
+    }
+    match tokio::task::spawn_blocking(pixelflux::uinput::Pen::open).await {
+        Ok(Some(pen)) => x.adopt_kernel_pen(pen).await,
+        _ => false,
     }
 }
 
@@ -451,6 +473,7 @@ impl Dispatcher {
         tokio::spawn(async move { me.apps.probe().await });
         if !self.cfg.is_wayland {
             self.open_x().await;
+            self.find_kernel_pen();
         }
         if let Some(x) = self.x() {
             if let Some(dpi) = x.call(|s| s.link().screen_dpi()).await.flatten() {
@@ -604,6 +627,26 @@ impl Dispatcher {
         }
     }
 
+    /// Give a pen a tablet the X server reads, beside whatever else input waits for:
+    /// `pen_available` once it does. A server that takes none has its input devices switched off,
+    /// or takes no new ones, so it is offered one again as it switches one on.
+    fn find_kernel_pen(&self) {
+        if let Some(x) = self.x() {
+            let (host, sock_dir) = (self.host.clone(), self.cfg.interposer_dir.clone());
+            tokio::spawn(async move {
+                if !x.may_adopt_kernel_pen().await {
+                    return;
+                }
+                while !offer_kernel_pen(&x, sock_dir.as_deref()).await {
+                    if !x.device_switched_on().await {
+                        return;
+                    }
+                }
+                host.input_capabilities_changed().await;
+            });
+        }
+    }
+
     /// Notice a connection that broke, and re-probe one that is gone: the ladder's top rung is
     /// never latched off.
     fn x_health_tick(self: &Arc<Self>) {
@@ -646,6 +689,7 @@ impl Dispatcher {
         let me = self.clone();
         tokio::spawn(async move {
             me.open_x().await;
+            me.find_kernel_pen();
             let mut st = me.state.lock();
             st.x_reconnecting = false;
             if st.x.is_some() {
@@ -1082,16 +1126,16 @@ impl Dispatcher {
         self.cfg.is_wayland && self.seat.is_some()
     }
 
-    /// Whether a gamepad slot takes a pad's motion (`js,m`); the display config tells the page
-    /// (`gamepad_motion`).
+    /// Whether a gamepad slot takes a pad's motion (`js,m`), which none does while
+    /// `gamepad_enabled` is off; the display config tells the page (`gamepad_motion`).
     pub fn gamepad_motion_available(&self) -> bool {
-        self.gamepads.motion_available()
+        self.gamepads.motion_available() && crate::settings::settings().gamepad_enabled().on
     }
 
     /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
     /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`),
-    /// and an X server with the images' pen devices (`XLink::has_pen`). The display config tells
-    /// the page (`pen`); elsewhere a pen is the mouse.
+    /// and an X server with the images' pen devices or one that reads a uinput tablet
+    /// (`XWorker::has_pen`). The display config tells the page (`pen`); elsewhere a pen is the mouse.
     pub fn pen_available(&self) -> bool {
         if self.cfg.is_wayland {
             self.seat.is_some() && self.cfg.pen_tablet

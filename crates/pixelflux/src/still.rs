@@ -17,7 +17,11 @@
 //! every `REFRESH_EVERY`, the dirty blocks' bounding rectangle is read from the frame and encoded
 //! on a thread of its own, in tiles of at most `TILE_PIXELS` that hold a dirty block: the
 //! first time the whole frame, then only what changed. A refresh compressing past `MAX_BYTES` is
-//! skipped and its region left to the video until it changes again. A refresh's last tile says
+//! skipped and its region left to the video until it changes again. Where the GPU holds the
+//! frames, the rectangle is read back in bands, one a render tick that changed nothing
+//! ([`StillRead`]): the renderer draws the next frame only once the band before it crossed, so a
+//! band bounds what a refresh can cost a change arriving meanwhile, and that change gives the
+//! rest of the refresh up. A refresh's last tile says
 //! it ends the refresh, so the consumer shows the refresh as one change, not tile by tile as the
 //! transport paces them onto its path. PNG at deflate's fast level
 //! was measured against lossless WebP and QOI on 1080p and 4K editors: it encodes faster than
@@ -28,8 +32,10 @@
 //! process, so a capture that replaced another never repeats one), and neither its own ordering
 //! nor that of a transport is relied on: a tile is dropped here where damage reached one of its
 //! blocks after the frame it was read from, and the consumer drops one that a clear stamped later
-//! than it reaches. A resize or a requested key frame (a page joining or resynchronizing) starts
-//! over with [`StillUpdate::Reset`], as a capture's first frame does. Every capture hands its
+//! than it reaches. A resize starts over with [`StillUpdate::Reset`], as a capture's first frame
+//! does. A requested key frame, or a request for the tiles alone, comes of a page joining or
+//! resynchronizing: every tile is sent again after a [`StillUpdate::Restart`], which leaves those
+//! on the pages that follow the screen standing. Every capture hands its
 //! consumer one ahead of its first frame too ([`opening`]), whether it sends tiles or not: the
 //! consumer may still show those of the capture it replaced.
 
@@ -41,6 +47,8 @@ use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use rayon::prelude::*;
 use smithay::utils::{Physical, Rectangle};
+
+use crate::computer_use::GpuReadback;
 
 /// Side of the square blocks damage, clears, and tiles are counted in, in pixels.
 const BLOCK: i32 = 16;
@@ -57,6 +65,15 @@ const TILE_PIXELS: i32 = 64 * 1024;
 
 /// The most bytes one refresh may compress to.
 const MAX_BYTES: usize = 4 << 20;
+
+/// How long the bands of a refresh read off the GPU are spread over, one a render tick.
+const READ_OVER: Duration = Duration::from_millis(67);
+
+/// The fewest pixels a band is worth: 2 MiB, about 50 microseconds across PCIe 4.0.
+const BAND_PIXELS: i32 = 512 * 1024;
+
+/// The bytes of such a band.
+pub(crate) const BAND_BYTES: usize = BAND_PIXELS as usize * 4;
 
 /// The frames every capture of the process saw, which stamps each update.
 static FRAMES: AtomicU32 = AtomicU32::new(0);
@@ -84,6 +101,10 @@ pub enum StillUpdate {
     },
     /// Nothing held is valid from frame `stamp` on.
     Reset { stamp: u32, width: u16, height: u16 },
+    /// Every tile is sent again from frame `stamp` on, though nothing changed: a reset for a
+    /// consumer that joined since the last one or missed an update, and nothing to one that did
+    /// not, which holds what the tiles show.
+    Restart { stamp: u32, width: u16, height: u16 },
 }
 
 /// What a `width` x `height` capture hands its consumer first: nothing an earlier one sent holds.
@@ -125,6 +146,60 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
+/// A refresh for the encode thread, with the bands its pixels are still to be read from, in order,
+/// where the GPU held the frame.
+type Asked = (Job, Option<mpsc::Receiver<GpuReadback>>);
+
+/// The rectangle of a refresh to read off the GPU, for the thread that renders: it reads
+/// [`next_band`](Self::next_band) from a frame that changed nothing since the refresh was asked
+/// for and [`push`](Self::push)es it, until none is left. Dropped before that, as on a change, it
+/// cancels the refresh.
+pub struct StillRead {
+    rect: Rectangle<i32, Physical>,
+    /// The rows read so far.
+    rows: i32,
+    bands: mpsc::Sender<GpuReadback>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl StillRead {
+    /// The band to read this tick, at a tick every `period`; `None` once the refresh is read or
+    /// canceled.
+    pub fn next_band(&self, period: Duration) -> Option<Rectangle<i32, Physical>> {
+        let left = self.rect.size.h - self.rows;
+        if left <= 0 || self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let ticks = (READ_OVER.as_secs_f64() / period.as_secs_f64().max(1e-3)) as i32;
+        let rows = (self.rect.size.h as u32).div_ceil(ticks.max(1) as u32) as i32;
+        let rows = rows.max(BAND_PIXELS / self.rect.size.w.max(1)).min(left);
+        Some(Rectangle::new(
+            (self.rect.loc.x, self.rect.loc.y + self.rows).into(),
+            (self.rect.size.w, rows).into(),
+        ))
+    }
+
+    /// Hand over the readback of the band `next_band` gave.
+    pub fn push(&mut self, band: Rectangle<i32, Physical>, read: GpuReadback) {
+        if self.bands.send(read).is_ok() {
+            self.rows += band.size.h;
+        }
+    }
+
+    /// Give the refresh up for good: its region is left to the video until it changes again.
+    pub fn leave(mut self) {
+        self.rows = self.rect.size.h;
+    }
+}
+
+impl Drop for StillRead {
+    fn drop(&mut self) {
+        if self.rows < self.rect.size.h {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// A refresh's tiles: where each lies in the frame, and its PNG.
 type Encoded = Vec<(Rectangle<i32, Physical>, Vec<u8>)>;
 
@@ -156,7 +231,7 @@ pub struct StillRefresh {
     in_flight: Option<InFlight>,
     /// A finished refresh taken off the worker ahead of `collect` (`settle`).
     ready: Option<Done>,
-    worker: Option<(mpsc::Sender<Job>, mpsc::Receiver<Done>)>,
+    worker: Option<(mpsc::Sender<Asked>, mpsc::Receiver<Done>)>,
 }
 
 impl Default for StillRefresh {
@@ -180,8 +255,8 @@ impl Default for StillRefresh {
 
 impl StillRefresh {
     /// One captured `width` x `height` frame at `now`: the rectangles it changed (`None` for all
-    /// of it), its pixels where the host holds them, and whether a key frame was asked for. The
-    /// updates go to the consumer ahead of the frame's stripes.
+    /// of it), its pixels where the host holds them, and whether a key frame, or every tile again,
+    /// was asked for. The updates go to the consumer ahead of the frame's stripes.
     pub fn frame(
         &mut self,
         width: i32,
@@ -194,9 +269,18 @@ impl StillRefresh {
         self.stamp = next_stamp();
         let mut out = Vec::new();
         let (w, h) = (wire(width), wire(height));
-        if width != self.width || height != self.height || restart {
+        if width != self.width || height != self.height {
             self.restart(width, height);
             out.push(StillUpdate::Reset {
+                stamp: self.stamp,
+                width: w,
+                height: h,
+            });
+        } else if restart {
+            // What is covered stays so, for the clear a change owes the consumers holding it.
+            self.dirty.fill(true);
+            self.abandon();
+            out.push(StillUpdate::Restart {
                 stamp: self.stamp,
                 width: w,
                 height: h,
@@ -263,6 +347,11 @@ impl StillRefresh {
         self.dirty = vec![true; n];
         self.covered = vec![false; n];
         self.changed_at = vec![self.stamp; n];
+        self.abandon();
+    }
+
+    /// Give the refresh in flight up: it finishes for no one.
+    fn abandon(&mut self) {
         if let Some(job) = self.in_flight.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
@@ -364,12 +453,41 @@ impl StillRefresh {
         }
     }
 
-    /// Read the dirty blocks' bounding rectangle out of `pixels` and hand it to the encode
-    /// thread, in tiles that hold a dirty block.
-    fn refresh(&mut self, pixels: StillPixels<'_>, now: Instant) {
-        let Some(rect) = self.dirty_bounds() else {
-            return;
-        };
+    /// Start the refresh due at `now`, if one is, of a frame the GPU holds, the last one given to
+    /// [`frame`](Self::frame): what its renderer reads for it, as RGBA.
+    pub fn read_back(&mut self, now: Instant) -> Option<StillRead> {
+        if !self.wants_pixels(now) {
+            return None;
+        }
+        let (rect, tiles) = self.plan()?;
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.start(
+            Job {
+                stamp: self.stamp,
+                tiles,
+                rect,
+                pixels: Vec::new(),
+                stride: rect.size.w as usize * 4,
+                rgba: true,
+                cancel: cancel.clone(),
+            },
+            Some(rx),
+            now,
+        );
+        Some(StillRead {
+            rect,
+            rows: 0,
+            bands: tx,
+            cancel,
+        })
+    }
+
+    /// The dirty blocks' bounding rectangle and the tiles of it that hold a dirty block, their
+    /// blocks dirty no more.
+    #[expect(clippy::type_complexity, reason = "one caller's pair")]
+    fn plan(&mut self) -> Option<(Rectangle<i32, Physical>, Vec<Rectangle<i32, Physical>>)> {
+        let rect = self.dirty_bounds()?;
         // Rows of whole blocks, and a picture wider than a tile of one block row cut across.
         let rows = ((TILE_PIXELS / rect.size.w.max(1) / BLOCK).max(1) * BLOCK)
             .min(in_blocks(rect.size.h) * BLOCK);
@@ -392,6 +510,14 @@ impl StillRefresh {
                 }
             }
         }
+        Some((rect, tiles))
+    }
+
+    /// Read the rectangle a refresh takes out of `pixels` and hand it to the encode thread.
+    fn refresh(&mut self, pixels: StillPixels<'_>, now: Instant) {
+        let Some((rect, tiles)) = self.plan() else {
+            return;
+        };
         let stride = rect.size.w as usize * 4;
         let mut copy = Vec::with_capacity(stride * rect.size.h as usize);
         for row in rect.loc.y..rect.loc.y + rect.size.h {
@@ -401,23 +527,32 @@ impl StillRefresh {
             };
             copy.extend_from_slice(line);
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let job = Job {
-            stamp: self.stamp,
-            tiles: tiles.clone(),
-            rect,
-            pixels: copy,
-            stride,
-            rgba: pixels.rgba,
-            cancel: cancel.clone(),
-        };
-        let (tx, _) = self.worker.get_or_insert_with(spawn_worker);
-        if tx.send(job).is_ok() {
-            self.in_flight = Some(InFlight {
+        self.start(
+            Job {
                 stamp: self.stamp,
                 tiles,
-                cancel,
-            });
+                rect,
+                pixels: copy,
+                stride,
+                rgba: pixels.rgba,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+            None,
+            now,
+        );
+    }
+
+    /// Hand `job` to the encode thread as the refresh in flight, its pixels in `bands` where the
+    /// GPU holds them.
+    fn start(&mut self, job: Job, bands: Option<mpsc::Receiver<GpuReadback>>, now: Instant) {
+        let in_flight = InFlight {
+            stamp: job.stamp,
+            tiles: job.tiles.clone(),
+            cancel: job.cancel.clone(),
+        };
+        let (tx, _) = self.worker.get_or_insert_with(spawn_worker);
+        if tx.send((job, bands)).is_ok() {
+            self.in_flight = Some(in_flight);
             self.last_refresh = Some(now);
         }
     }
@@ -461,15 +596,16 @@ fn wire(v: i32) -> u16 {
 }
 
 /// The thread refreshes are encoded on, their tiles in parallel; it ends with its capture.
-fn spawn_worker() -> (mpsc::Sender<Job>, mpsc::Receiver<Done>) {
-    let (job_tx, job_rx) = mpsc::channel::<Job>();
+fn spawn_worker() -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>) {
+    let (job_tx, job_rx) = mpsc::channel::<Asked>();
     let (done_tx, done_rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("pxf-still".into())
         .spawn(move || {
-            while let Ok(job) = job_rx.recv() {
+            while let Ok((mut job, bands)) = job_rx.recv() {
+                let read = bands.is_none_or(|bands| gather(&mut job, &bands));
                 let start = Instant::now();
-                let tiles = encode(&job);
+                let tiles = read.then(|| encode(&job)).flatten();
                 let r = job.rect;
                 match &tiles {
                     Some(t) => crate::log::debug!(
@@ -491,7 +627,7 @@ fn spawn_worker() -> (mpsc::Sender<Job>, mpsc::Receiver<Done>) {
                         if job.cancel.load(Ordering::Relaxed) {
                             "the picture changed under it"
                         } else {
-                            "past its bound"
+                            "past its bound, or not to be read"
                         }
                     ),
                 }
@@ -507,6 +643,25 @@ fn spawn_worker() -> (mpsc::Sender<Job>, mpsc::Receiver<Done>) {
             }
         });
     (job_tx, done_rx)
+}
+
+/// Copy a job's pixels out of the GPU's buffers, as each of the `bands` they come in lands.
+/// False where the rest never comes, the refresh canceled if one failed.
+fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
+    let whole = job.stride * job.rect.size.h as usize;
+    job.pixels.reserve_exact(whole);
+    while job.pixels.len() < whole {
+        let Ok(band) = bands.recv() else {
+            return false;
+        };
+        let deadline = Instant::now() + crate::RENDER_FENCE_TIMEOUT;
+        if let Err(e) = band.read(deadline, |rows| job.pixels.extend_from_slice(rows)) {
+            crate::log::debug!("[Still] {e}.");
+            job.cancel.store(true, Ordering::Relaxed);
+            return false;
+        }
+    }
+    true
 }
 
 /// A job's tiles as PNGs of their RGB, or none where it was canceled or came out past
@@ -742,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_or_a_requested_key_frame_starts_over() {
+    fn a_request_sends_every_tile_again_and_a_resize_starts_over() {
         let mut still = StillRefresh::default();
         let t = Instant::now();
         let a = picture(4);
@@ -752,7 +907,29 @@ mod tests {
         still.frame(W, H, Some(&[]), pixels(&a), false, t + STILL_AFTER);
         let before = still.stamp;
         let restarted = still.frame(W, H, Some(&[]), pixels(&a), true, t + STILL_AFTER * 2);
-        assert!(matches!(restarted[0], StillUpdate::Reset { stamp, .. } if stamp > before));
+        assert!(
+            matches!(restarted[..], [StillUpdate::Restart { stamp, .. }] if stamp > before),
+            "{restarted:?}"
+        );
+        // What consumers held before the request is still cleared where it changes.
+        let moved = still.frame(
+            W,
+            H,
+            Some(&[rect(50, 70, 10, 1)]),
+            pixels(&a),
+            false,
+            t + STILL_AFTER * 2,
+        );
+        assert!(
+            matches!(&moved[..], [StillUpdate::Clear { rects, .. }] if rects == &[[48, 64, 16, 16]]),
+            "{moved:?}"
+        );
+        let later = t + Duration::from_secs(1);
+        still.frame(W, H, Some(&[]), pixels(&a), false, later);
+        still.settle();
+        let whole = still.frame(W, H, Some(&[]), pixels(&a), false, later);
+        assert_eq!(area(&tiles(&whole, &a)), (W * H) as u32);
+        still.frame(W, H, Some(&[]), pixels(&a), true, later);
         // A refresh in flight across a restart is never handed over.
         let t = t + Duration::from_secs(2);
         still.frame(W, H, Some(&[]), pixels(&a), false, t);
@@ -859,6 +1036,107 @@ mod tests {
         still.settle();
         let whole = still.frame(W, H, Some(&[]), px, false, t + STILL_AFTER);
         assert_eq!(area(&tiles(&whole, &a)), (W * H) as u32);
+    }
+
+    /// `rect` of an RGBA `frame` as wide as `w`, as the GPU hands a band over once it crossed.
+    fn band_of(frame: &[u8], w: i32, rect: Rectangle<i32, Physical>) -> GpuReadback {
+        let rows: Vec<u8> = (rect.loc.y..rect.loc.y + rect.size.h)
+            .flat_map(|y| {
+                let at = ((y * w + rect.loc.x) * 4) as usize;
+                &frame[at..at + rect.size.w as usize * 4]
+            })
+            .copied()
+            .collect();
+        let rows: &'static [u8] = rows.leak();
+        GpuReadback {
+            // SAFETY: the leaked rows stay readable.
+            slot: Arc::new(unsafe {
+                crate::computer_use::ReadbackSlot::new(0, rows.as_ptr(), rows.len())
+            }),
+            sync: smithay::backend::renderer::sync::SyncPoint::signaled(),
+            len: rows.len(),
+        }
+    }
+
+    #[test]
+    fn a_frame_the_gpu_holds_is_read_in_bands_and_sent_whole() {
+        let (w, h) = (1920, 1080);
+        let tick = Duration::from_millis(16);
+        // `band_of` hands RGBA over, whose red is the BGRA picture's blue.
+        let a = picture_of(w, h, 9);
+        let bgra: Vec<u8> = a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[2], p[1], p[0], p[3]])
+            .collect();
+        let mut still = StillRefresh::default();
+        let t = Instant::now();
+        still.frame(w, h, None, None, false, t);
+        assert!(still.read_back(t).is_none(), "the screen is not still yet");
+        let t = t + STILL_AFTER;
+        still.frame(w, h, Some(&[]), None, false, t);
+        let mut read = still.read_back(t).expect("a refresh is due");
+        assert!(still.read_back(t).is_none(), "one refresh at a time");
+        let mut bands = Vec::new();
+        while let Some(band) = read.next_band(tick) {
+            read.push(band, band_of(&a, w, band));
+            bands.push(band);
+        }
+        drop(read);
+        assert!(bands.len() > 1, "{bands:?}");
+        assert!(
+            bands
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|b| b.size.w * b.size.h >= BAND_PIXELS - b.size.w),
+            "{bands:?}"
+        );
+        assert_eq!(bands.iter().map(|b| b.size.h).sum::<i32>(), h);
+        still.settle();
+        let whole = still.frame(w, h, Some(&[]), None, false, t);
+        assert_eq!(area(&tiles_of(&whole, &bgra, w)), (w * h) as u32);
+
+        // Once still again, only the changed block is read.
+        let t = t + Duration::from_secs(1);
+        still.frame(w, h, Some(&[rect(50, 70, 10, 1)]), None, false, t);
+        let t = t + STILL_AFTER;
+        still.frame(w, h, Some(&[]), None, false, t);
+        let read = still.read_back(t).expect("a refresh is due");
+        assert_eq!(read.next_band(tick), Some(rect(48, 64, 16, 16)));
+    }
+
+    #[test]
+    fn a_read_a_change_gives_up_is_due_again_and_one_left_is_not() {
+        let (w, h) = (1920, 1080);
+        let tick = Duration::from_millis(16);
+        let a = picture_of(w, h, 9);
+        let mut still = StillRefresh::default();
+        let mut t = Instant::now();
+        still.frame(w, h, None, None, false, t);
+        t += STILL_AFTER;
+        still.frame(w, h, Some(&[]), None, false, t);
+        let mut read = still.read_back(t).expect("a refresh is due");
+        let band = read.next_band(tick).unwrap();
+        read.push(band, band_of(&a, w, band));
+        // Damage on the frame after cancels it, whichever thread sees the change first.
+        still.frame(w, h, Some(&[rect(0, 0, 4, 4)]), None, false, t);
+        assert!(read.next_band(tick).is_none());
+        drop(read);
+        still.settle();
+        assert!(still.frame(w, h, Some(&[]), None, false, t).is_empty());
+        t += STILL_AFTER + REFRESH_EVERY;
+        still.frame(w, h, Some(&[]), None, false, t);
+        let read = still.read_back(t).expect("the refresh is due again");
+        assert_eq!(read.rect, rect(0, 0, w, h));
+
+        // A renderer with nothing to read into leaves the screen to the video until it changes.
+        read.leave();
+        still.settle();
+        t += STILL_AFTER + REFRESH_EVERY;
+        assert!(still.frame(w, h, Some(&[]), None, false, t).is_empty());
+        assert!(still.read_back(t).is_none());
     }
 
     /// A capture that sends no tiles still opens by dropping those of the one it replaced, with a

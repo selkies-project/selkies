@@ -33,7 +33,9 @@
 // rail it moves along, with the pointer put once where the finger landed and
 // no button held; a tap still clicks there, a long press still right-clicks,
 // two fingers still scroll and pinch, and with the switch off the same drag
-// holds the left button as before.
+// holds the left button as before. The phone turned on its side with the input
+// overlay's caret low on the page still shows the whole stream, and a tap clicks
+// where it lands.
 import type { BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -54,6 +56,19 @@ const PAGE_CURSOR_JS = String.raw`(() => {
   if (!m || !box) return null;
   const x = Number(m[1]) + input.cursorHotspot.x, y = Number(m[2]) + input.cursorHotspot.y;
   return [(x - box.left) * box.scaleX, (y - box.top) * box.scaleY, !!input._echoComposited];
+})()`;
+
+// What of the page hides or moves the stream: how far its container is
+// scrolled, how far the input overlay reaches past the window, and where the
+// stream starts and ends against the window.
+const LAYOUT_JS = String.raw`(() => {
+  const overlay = document.getElementById('overlayInput');
+  const input = window.webrtcInput;
+  const box = input && input._streamBox();
+  if (!overlay || !box) return null;
+  const sink = [...document.querySelectorAll('.video-container canvas, .video-container video')]
+    .map((el) => el.getBoundingClientRect()).find((at) => at.width > 50 && at.height > 50);
+  return sink ? [overlay.parentElement.scrollTop, overlay.offsetHeight - innerHeight, sink.top, sink.bottom - innerHeight].map(Math.round) : null;
 })()`;
 
 type Drawn = [number, number, boolean] | null;
@@ -385,6 +400,30 @@ async function scrollBlock(host: Host, res: Checks, engine: Engine, mode: string
         const released = await watcher.since(t0, 'ButtonRelease', 1);
         res.check(`${tag}: switched off, the same drag holds the left button and scrolls nothing`,
             left.length === 1 && released.length === 1 && r(w) === r([0, 0, 0, 0]), `${left.length} presses, ${released.length} releases, buttons 4-7 ${r(w)}`);
+
+        for (const [turned, viewport] of [['on its side', { width: 694, height: 392 }], ['back upright', { width: 392, height: 694 }]] as const) {
+            // A mouse's click puts the overlay's caret there, as the session's own report of its caret does.
+            await page.mouse.click(200, viewport.width - 60);
+            await sleep(400);
+            await page.setViewportSize(viewport);
+            let size: readonly number[] | null = null;
+            for (let i = 0; i < 40 && !(size && Math.abs(size[0] - viewport.width) <= 8 && Math.abs(size[1] - viewport.height) <= 8); i++) {
+                await sleep(250);
+                size = await host.rootSize();
+            }
+            await sleep(1500);
+            const layout = await within(page.evaluate(LAYOUT_JS));
+            res.check(`${tag}: turned ${turned}, the page shows the whole stream, its overlay no larger than the window`,
+                Array.isArray(layout) && layout[0] === 0 && layout[1] <= 1 && layout[2] >= -1 && layout[3] <= 1, `scrolled, overlay past the window, stream's top, its end past the window: ${r(layout)}; desktop ${r(size)}`);
+            t0 = monotonic();
+            await f.down([1, 120, 90]);
+            await sleep(60);
+            await f.up(1);
+            await sleep(600);
+            left = await watcher.since(t0, 'ButtonPress', 1);
+            const hit = left.length ? [left[0].rootX, left[0].rootY] : null;
+            res.check(`${tag}: and a tap clicks where it lands`, left.length === 1 && hit !== null && Math.abs(hit[0] - 120) <= 3 && Math.abs(hit[1] - 90) <= 3, `${left.length} presses at ${r(hit)}`);
+        }
     } finally {
         await watcher?.close();
         await opened?.close();

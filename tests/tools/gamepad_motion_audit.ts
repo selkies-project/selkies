@@ -155,6 +155,19 @@ const announces = (sent: string[]): string[] => sent.filter((m) => m.startsWith(
     fire('touchend', {});
     check('the first touch asks once', asked === 1, asked);
     input.setGamepadMotion(false);
+
+    asked = 0;
+    const { input: plain } = page('Xbox Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)');
+    plain.setGamepadMotion(true);
+    fire('touchend', {});
+    check('a touch without the touch gamepad on the screen asks nothing', asked === 0, asked);
+    plain.setGamepadMotion(false);
+
+    const { input: off } = page(TOUCH_GAMEPAD_ID);
+    off.setGamepadMotion(true);
+    off.setGamepadMotion(false);
+    fire('touchend', {});
+    check('a touch after gamepads went off asks nothing', asked === 0 && on('touchend').size === 0, asked);
 }
 
 process.exit(failed === 0 ? 0 : 1);

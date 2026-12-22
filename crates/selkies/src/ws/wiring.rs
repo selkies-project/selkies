@@ -75,6 +75,10 @@ impl CaptureHandle for DisplayCapture {
         let _ = DisplayCapture::request_idr_frame(self);
     }
 
+    fn request_still(&self) {
+        let _ = DisplayCapture::request_still(self);
+    }
+
     fn invalidate_reference(&self, frame_id: u16, withheld: bool) {
         let _ = DisplayCapture::invalidate_reference(self, frame_id, withheld);
     }
@@ -677,6 +681,9 @@ impl InputHost for WsInputHost {
             .await;
     }
 
+    async fn input_capabilities_changed(&self) {
+        self.service.broadcast_display_config().await;
+    }
     fn session_screens_changed(&self) {
         let service = self.service.clone();
         tokio::spawn(async move { service.republish_second_screen().await });

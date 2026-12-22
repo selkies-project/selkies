@@ -30,6 +30,7 @@
 set -eux
 PREFIX="$(mkdir -p "${1:?usage: alsa-pulse.sh <prefix>}" && readlink -f "$1")"
 [ ! -f "${PREFIX}/.complete" ] || exit 0
+REPO="$(dirname "$(readlink -f "$0")")/../.."
 ALSA_LIB_VERSION="1.2.14"
 ALSA_LIB_SHA256="be9c88a0b3604367dd74167a2b754a35e142f670292ae47a2fdef27a2ee97a32"
 ALSA_PLUGINS_VERSION="1.2.12"
@@ -38,8 +39,7 @@ WORK="$(mktemp -d)"
 
 # fetch <url> <sha256> <dir>: the archive checked and unpacked into <dir>
 fetch() {
-    curl --proto '=https' -fsSL --retry 8 --retry-delay 30 --connect-timeout 30 -o "${WORK}/archive.tar.bz2" "$1"
-    echo "$2  ${WORK}/archive.tar.bz2" | sha256sum -c -
+    sh "${REPO}/scripts/ci/fetch.sh" "$1" "${WORK}/archive.tar.bz2" "$2"
     mkdir -p "$3"
     tar -xjf "${WORK}/archive.tar.bz2" -C "$3" --strip-components=1
 }
