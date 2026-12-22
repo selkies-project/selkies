@@ -45,9 +45,9 @@ pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
-const EV_MSC: u16 = 0x04;
-const MSC_SERIAL: u16 = 0x00;
-const INPUT_PROP_DIRECT: u16 = 0x01;
+pub const EV_MSC: u16 = 0x04;
+pub const MSC_SERIAL: u16 = 0x00;
+pub const INPUT_PROP_DIRECT: u16 = 0x01;
 const SYN_REPORT: u16 = 0;
 const BTN_MISC: u16 = 0x100;
 const BTN_LEFT: u16 = 0x110;
@@ -77,6 +77,25 @@ const PRESSURE_RANGE: i32 = 4095;
 /// Tilt in hundredths of a degree, its resolution in units per radian as the kernel defines it.
 const TILT_RANGE: i32 = 9000;
 const TILT_RESOLUTION: i32 = 5730;
+/// What the tablet is, for whoever serves one other than through the kernel ([`PenTip`]): its
+/// name and product, its keys, its `MSC_SERIAL` and `INPUT_PROP_DIRECT` beside them, and each
+/// axis with its range and resolution.
+pub const TABLET_NAME: &str = "Selkies Virtual Pen";
+pub const TABLET_PRODUCT: u16 = 0x0003;
+pub const TABLET_KEYS: [u16; 5] = [
+    BTN_TOOL_PEN,
+    BTN_TOOL_RUBBER,
+    BTN_TOUCH,
+    BARREL[0].1,
+    BARREL[1].1,
+];
+pub const TABLET_AXES: [(u16, i32, i32, i32); 5] = [
+    (ABS_X, 0, ABS_RANGE, POSITION_RESOLUTION),
+    (ABS_Y, 0, ABS_RANGE, POSITION_RESOLUTION),
+    (ABS_PRESSURE, 0, PRESSURE_RANGE, 0),
+    (ABS_TILT_X, -TILT_RANGE, TILT_RANGE, TILT_RESOLUTION),
+    (ABS_TILT_Y, -TILT_RANGE, TILT_RANGE, TILT_RESOLUTION),
+];
 
 /// `v` of a `span`-pixel extent on an absolute axis: 0 at the first pixel, `ABS_RANGE` at the last.
 pub fn abs_position(v: f64, span: i32) -> i32 {
@@ -246,27 +265,17 @@ impl Device {
     /// A screen tablet for browsers' pens: a pen end and an eraser end, each pen told apart by
     /// its serial, with pressure, tilt and two barrel buttons.
     pub fn tablet() -> Result<Self, String> {
-        Self::open("Selkies Virtual Pen", 0x0003, |fd| unsafe {
+        Self::open(TABLET_NAME, TABLET_PRODUCT, |fd| unsafe {
             for kind in [EV_KEY, EV_ABS, EV_MSC] {
                 set(fd, UI_SET_EVBIT, c_ulong::from(kind))?;
             }
-            for code in [
-                BTN_TOOL_PEN,
-                BTN_TOOL_RUBBER,
-                BTN_TOUCH,
-                BARREL[0].1,
-                BARREL[1].1,
-            ] {
+            for code in TABLET_KEYS {
                 set(fd, UI_SET_KEYBIT, c_ulong::from(code))?;
             }
             set(fd, UI_SET_MSCBIT, c_ulong::from(MSC_SERIAL))?;
             set(fd, UI_SET_PROPBIT, c_ulong::from(INPUT_PROP_DIRECT))?;
-            for code in [ABS_X, ABS_Y] {
-                abs(fd, code, 0, ABS_RANGE, POSITION_RESOLUTION)?;
-            }
-            abs(fd, ABS_PRESSURE, 0, PRESSURE_RANGE, 0)?;
-            for code in [ABS_TILT_X, ABS_TILT_Y] {
-                abs(fd, code, -TILT_RANGE, TILT_RANGE, TILT_RESOLUTION)?;
+            for (code, minimum, maximum, resolution) in TABLET_AXES {
+                abs(fd, code, minimum, maximum, resolution)?;
             }
             Ok(())
         })
@@ -375,8 +384,9 @@ impl Pen {
     }
 }
 
+/// The tablet's reports for a pen's samples, and the tool the last one left in range.
 #[derive(Default)]
-struct PenTip {
+pub struct PenTip {
     /// The pen in range and whether its eraser end is.
     near: Option<(u64, bool)>,
     contact: bool,
@@ -391,7 +401,7 @@ impl PenTip {
     /// is out of range, or from another pen or the other end; a tool comes into range hovering,
     /// so the first pressure libinput reads of it is never taken for the tool's rest, and the
     /// first that comes is preceded by a pen end entering and leaving ([`PenTip::primed`]).
-    fn reports(&mut self, s: &crate::PenSample, x: i32, y: i32) -> Vec<Vec<(u16, u16, i32)>> {
+    pub fn reports(&mut self, s: &crate::PenSample, x: i32, y: i32) -> Vec<Vec<(u16, u16, i32)>> {
         let tool = |eraser: bool| {
             if eraser {
                 BTN_TOOL_RUBBER

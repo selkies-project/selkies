@@ -20,7 +20,7 @@ use pixelflux::uinput::abs_position;
 
 use super::x11_link::XLink;
 
-/// A tablet the kernel serves, its positions already on its axes.
+/// A tablet the kernel serves, or the interposer in its place, its positions already on its axes.
 pub trait KernelPen: Send {
     fn sample(&mut self, sample: &PenSample, x: i32, y: i32) -> Result<(), String>;
 }

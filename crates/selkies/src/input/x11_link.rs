@@ -89,8 +89,10 @@ pub enum KeymapEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkEvent {
     Keymap(KeymapEvent),
-    /// An input device came, went, or was switched on or off (`XLink::watch_devices`).
-    Devices,
+    /// Input devices came, went, or were switched on or off (`XLink::watch_devices`).
+    Devices {
+        enabled: bool,
+    },
 }
 
 /// The connection to the X server, as the shim and the pointer logic use it.
@@ -887,7 +889,10 @@ impl XLink for X11Link {
     fn wait_event(&self) -> Option<LinkEvent> {
         loop {
             match self.conn.wait_for_event() {
-                Ok(Event::XinputHierarchy(_)) => return Some(LinkEvent::Devices),
+                Ok(Event::XinputHierarchy(e)) => {
+                    let enabled = e.flags.contains(xinput::HierarchyMask::DEVICE_ENABLED);
+                    return Some(LinkEvent::Devices { enabled });
+                }
                 Ok(event) => {
                     if let Some(e) = self.keymap_event(event) {
                         return Some(LinkEvent::Keymap(e));

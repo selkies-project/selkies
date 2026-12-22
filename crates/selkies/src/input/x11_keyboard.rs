@@ -1032,6 +1032,8 @@ pub(crate) mod testing {
         pub hotplugs: Option<(u16, u16)>,
         /// Whether that server has its devices switched off.
         pub switched_off: AtomicBool,
+        /// The events the server reports, until the sender is gone.
+        pub events: Mutex<Option<std::sync::mpsc::Receiver<LinkEvent>>>,
     }
 
     impl FakeLink {
@@ -1050,6 +1052,7 @@ pub(crate) mod testing {
                 tablet: None,
                 hotplugs: None,
                 switched_off: AtomicBool::new(false),
+                events: Mutex::new(None),
             }
         }
 
@@ -1237,7 +1240,7 @@ pub(crate) mod testing {
         }
 
         fn wait_event(&self) -> Option<LinkEvent> {
-            None
+            self.events.lock().unwrap().as_ref()?.recv().ok()
         }
 
         fn broken(&self) -> bool {

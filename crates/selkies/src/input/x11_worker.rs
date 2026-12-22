@@ -28,7 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use log::debug;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::x11_keyboard::XTestKeyboard;
 use super::x11_link::{KernelPenState, LinkEvent, XLink};
@@ -72,6 +72,8 @@ pub struct XWorker {
     link: Arc<dyn XLink>,
     /// The server reads the uinput tablet the pen is on.
     kernel_pen: Arc<AtomicBool>,
+    /// Told of input devices the server switched on; gone with the connection.
+    devices_on: watch::Receiver<()>,
 }
 
 /// A shared connection is the connection: the X thread, the event thread, and the handle hold one.
@@ -189,6 +191,7 @@ impl XWorker {
         let handle_link = link.clone();
         let events_link = link.clone();
         let events_tx = tx.clone();
+        let (devices_on_tx, devices_on) = watch::channel(());
         thread::Builder::new()
             .name("x-input".into())
             .spawn(move || {
@@ -217,9 +220,12 @@ impl XWorker {
             .name("x-input-events".into())
             .spawn(move || {
                 while let Some(event) = events_link.wait_event() {
+                    if event == (LinkEvent::Devices { enabled: true }) {
+                        devices_on_tx.send_replace(());
+                    }
                     let sent = events_tx.send(Box::new(move |state: &mut XState| match event {
                         LinkEvent::Keymap(event) => state.keyboard.keymap_changed(event),
-                        LinkEvent::Devices => {
+                        LinkEvent::Devices { .. } => {
                             state.pen.devices_changed(&**state.keyboard.link());
                         }
                     }));
@@ -232,6 +238,7 @@ impl XWorker {
             tx,
             link: handle_link,
             kernel_pen: Arc::default(),
+            devices_on,
         })
     }
 
@@ -245,31 +252,37 @@ impl XWorker {
         self.link.has_pen() || self.kernel_pen.load(Ordering::Relaxed)
     }
 
-    /// Give a pen the kernel's tablet `open` makes, once the server is seen to have taken it; a
-    /// server that has a tablet of its own, or takes none of the kernel's devices, is left as it
-    /// is, and the tablet goes again. The driver of a tablet may tell its tools apart only as they
-    /// come into range, so the pen and the eraser do once, where the pointer is. True once a pen has
-    /// a tablet it had not.
-    pub async fn adopt_kernel_pen<P: KernelPen + 'static>(
-        &self,
-        open: impl FnOnce() -> Option<P> + Send + 'static,
-    ) -> bool {
-        let takes = |s: &mut XState| !s.link().has_pen() && !s.link().is_xvfb();
-        if self.call(takes).await != Some(true) {
-            return false;
-        }
-        let Ok(Some(mut pen)) = tokio::task::spawn_blocking(open).await else {
-            return false;
+    /// Whether the server may take the kernel's tablet: one with a tablet of its own needs none,
+    /// and an Xvfb takes no device.
+    pub async fn may_adopt_kernel_pen(&self) -> bool {
+        let may = |s: &mut XState| {
+            let may = !s.link().has_pen() && !s.link().is_xvfb();
+            if may {
+                s.link().watch_devices();
+            }
+            may
         };
+        self.call(may).await == Some(true)
+    }
+
+    /// Wait for the server to switch an input device on from now, as one does whose virtual
+    /// terminal comes to the front; false once the connection is gone.
+    pub async fn device_switched_on(&self) -> bool {
+        let mut devices_on = self.devices_on.clone();
+        devices_on.mark_unchanged();
+        devices_on.changed().await.is_ok()
+    }
+
+    /// Give a pen the kernel's tablet `pen`, once the server is seen to have taken it; true if it
+    /// has, and the tablet goes again if not. The driver of a tablet may tell its tools apart only
+    /// as they come into range, so the pen and the eraser do once, where the pointer is.
+    pub async fn adopt_kernel_pen<P: KernelPen + 'static>(&self, mut pen: P) -> bool {
         let mut shown = false;
         for _ in 0..KERNEL_PEN_POLLS {
             tokio::time::sleep(KERNEL_PEN_POLL).await;
             match self.call(|s| s.link().kernel_pen()).await {
                 Some(KernelPenState::Ready) => {
-                    let used = self.call(move |s| {
-                        s.pen.use_kernel(Box::new(pen));
-                        s.link().watch_devices();
-                    });
+                    let used = self.call(move |s| s.pen.use_kernel(Box::new(pen)));
                     let used = used.await.is_some();
                     self.kernel_pen.store(used, Ordering::Relaxed);
                     return used;

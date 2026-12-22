@@ -21,7 +21,7 @@ use super::handler::{InputConfig, KeyItem, detect_app_compositor_in, xdotool_typ
 use super::pointer::Rect;
 use super::wayland_keymap::testing::{FakeSeat, keymap_text};
 use super::x11_keyboard::testing::{FakeKernelPen, FakeLink};
-use super::x11_link::XLink;
+use super::x11_link::{LinkEvent, XLink};
 use super::x11_worker::XWorker;
 use super::*;
 use crate::clipboard::{Pasted, Session};
@@ -1949,11 +1949,9 @@ async fn pen_on_a_kernel_tablet() {
     assert!(!h.pen_available(), "no tablet yet");
     let recorded = link.recorded.clone();
     let x = h.x().unwrap();
-    let adopted = x.adopt_kernel_pen(move || Some(FakeKernelPen(recorded)));
-    assert!(
-        adopted.await && h.pen_available(),
-        "the server took the uinput tablet"
-    );
+    assert!(x.may_adopt_kernel_pen().await);
+    assert!(x.adopt_kernel_pen(FakeKernelPen(recorded)).await);
+    assert!(h.pen_available(), "the server took the uinput tablet");
     let pens = async || {
         x.drain().await;
         std::mem::take(&mut link.recorded.lock().unwrap().kernel_pens)
@@ -2035,13 +2033,33 @@ async fn pen_on_a_kernel_tablet() {
         "nothing over XTEST"
     );
 
+    let (server, events) = std::sync::mpsc::channel();
+    let link = FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]);
+    *link.events.lock().unwrap() = Some(events);
+    let (h, _) = x11(Arc::new(link));
+    let x = h.x().unwrap();
+    let on = x.device_switched_on();
+    tokio::pin!(on);
+    server.send(LinkEvent::Devices { enabled: false }).unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(200), on.as_mut()).await;
+    assert!(
+        early.is_err(),
+        "a device that went is no reason to offer a tablet again"
+    );
+    server.send(LinkEvent::Devices { enabled: true }).unwrap();
+    assert!(on.await, "one switched on is");
+    drop(server);
+    assert!(
+        !x.device_switched_on().await,
+        "the wait ends with the connection"
+    );
+
     let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
     let (h, _) = x11(link);
-    h.x()
-        .unwrap()
-        .adopt_kernel_pen(|| -> Option<FakeKernelPen> { panic!("an Xvfb takes no tablet") })
-        .await;
-    assert!(!h.pen_available());
+    assert!(
+        !h.x().unwrap().may_adopt_kernel_pen().await,
+        "an Xvfb is offered no tablet"
+    );
 }
 
 /// A touchpad's scroll as a finger's.
