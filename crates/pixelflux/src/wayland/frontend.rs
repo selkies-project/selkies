@@ -593,8 +593,6 @@ pub struct OutputNode {
     pub frame_buffer: Vec<u8>,
     /// GPU render target for this output (GLES mode): the GBM BO and its dmabuf export.
     pub offscreen_buffer: Option<(BufferObject<()>, Dmabuf)>,
-    /// Render ticks in a row that drew nothing on the target (`UNDRAWN_TICKS_PER_FRAME`).
-    pub undrawn_ticks: u32,
     /// Watermark overlay for THIS output: loaded at the output's scale, positioned (and,
     /// for the bouncing anchor, animated) against the output's own frame dimensions.
     pub overlay_state: OverlayState,

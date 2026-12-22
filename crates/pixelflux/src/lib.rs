@@ -4514,15 +4514,9 @@ fn cursor_surface_hotspot(
 /// Longest a render tick waits for the GPU to finish a frame before giving that frame up.
 pub(crate) const RENDER_FENCE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Render ticks in a row that draw nothing before one closes an empty frame on its target.
-/// smithay binds a dmabuf target through a texture with a framebuffer made for that bind, and
-/// the NVIDIA driver keeps the state of each one never drawn to until a frame retires it (a
-/// fence or a flush does not): about 15 KB a tick while the screen stands still.
-const UNDRAWN_TICKS_PER_FRAME: u32 = 60;
-
-/// Reads `target` back as RGBA into `dst`. The read runs in a frame of the target: a dmabuf
-/// bound as a texture gets a framebuffer of its own on each bind, which only a frame makes
-/// current, so a bare read on a tick that drew nothing would read another framebuffer.
+/// Reads `target` back as RGBA into `dst`. The read runs in a frame of the target: binding a
+/// dmabuf leaves the framebuffer smithay keeps for it to be made current by a frame, so a bare
+/// read on a tick that drew nothing would read whichever framebuffer was current.
 fn read_back_rgba(
     renderer: &mut GlesRenderer,
     target: &mut smithay::backend::renderer::gles::GlesTarget<'_>,
@@ -6031,19 +6025,6 @@ fn render_node_tick(
                                         render_success = true;
                                         if let Some(damage) = result.damage {
                                             damage_rects = damage.clone();
-                                            node.undrawn_ticks = 0;
-                                        } else {
-                                            node.undrawn_ticks += 1;
-                                            if node.undrawn_ticks >= UNDRAWN_TICKS_PER_FRAME {
-                                                node.undrawn_ticks = 0;
-                                                let _ = renderer
-                                                    .render(
-                                                        &mut frame,
-                                                        (width, height).into(),
-                                                        Transform::Normal,
-                                                    )
-                                                    .and_then(|f| f.finish());
-                                            }
                                         }
                                         if wait_render_fence(&result.sync, node.id) {
                                             if let Some(c) = cap.as_deref_mut() {
@@ -6727,7 +6708,6 @@ fn create_output_on(
         content_tracker: None,
         frame_buffer: vec![0u8; (width.max(0) as usize) * (height.max(0) as usize) * 4],
         offscreen_buffer: offscreen,
-        undrawn_ticks: 0,
         overlay_state: OverlayState::default(),
         capture: None,
         frame_seq: 0,
@@ -7269,7 +7249,6 @@ fn create_view_on(
         content_tracker: None,
         frame_buffer: vec![0u8; (width.max(0) as usize) * (height.max(0) as usize) * 4],
         offscreen_buffer: offscreen,
-        undrawn_ticks: 0,
         overlay_state: OverlayState::default(),
         capture: None,
         frame_seq: 0,
@@ -7826,7 +7805,6 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         content_tracker: None,
         frame_buffer: vec![0u8; (width.max(0) as usize) * (height.max(0) as usize) * 4],
         offscreen_buffer,
-        undrawn_ticks: 0,
         overlay_state: OverlayState::default(),
         capture: None,
         frame_seq: 0,
