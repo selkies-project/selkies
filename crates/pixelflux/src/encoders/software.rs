@@ -1376,6 +1376,15 @@ impl H264EncoderWrapper {
 ///   and the last band's size, as shares of the picture) carries the band sweep a
 ///   full-frame refresh falls back to (`pipeline::decide_hw_fullframe`), `sweep_frames` its
 ///   bands so far, `sweep_coarser` the steps they are coded coarser than the refresh,
+///   `sweep_pass` those its first pass of two adds, `sweep_opening` whether it is in that pass and
+///   `sweep_twice` whether a band of it was coded coarser, which has the second follow,
+///   `sweep_again` whether a cleanup fell due in the sweep, on a change it may have passed, which
+///   has one more pass follow it, `sweep_bytes` what its last band came to, `sweep_blocked` the
+///   frames in a row whose change nothing located, which it waited out, `sweep_beside` whether its
+///   frames hold a change beside their bands, `change_named` whether the source named one in the
+///   last frame, `change_cost` the bytes a
+///   change of the whole picture would come to at the paint-over quality and `change_held` what the
+///   last frame's band and the change beside it were to come to (`pipeline::change_steps`),
 ///   `sweep_held` whether the last frame was one of them, and `sweep_cost` the bytes the whole
 ///   picture would come to at the refresh's quantizer, by its bands so far (`sweep_first`, by its
 ///   first); `cleanup_debt` is the
@@ -1418,6 +1427,16 @@ pub struct StripeState {
     pub sweep: Option<(f64, f64)>,
     pub sweep_frames: u32,
     pub sweep_coarser: u32,
+    pub sweep_pass: u32,
+    pub sweep_opening: bool,
+    pub sweep_twice: bool,
+    pub sweep_again: bool,
+    pub sweep_bytes: Option<usize>,
+    pub sweep_blocked: u32,
+    pub sweep_beside: bool,
+    pub change_named: bool,
+    pub change_cost: f64,
+    pub change_held: Option<(f64, f64)>,
     pub sweep_cost: f64,
     pub sweep_first: f64,
     pub sweep_held: bool,
@@ -2006,6 +2025,7 @@ pub fn encode_cpu_from(
                 reopens: false,
                 keys: true,
                 band: None,
+                coarse_pass: 0,
                 measures: false,
                 psnr: None,
                 refit: None,
@@ -2261,6 +2281,7 @@ pub fn encode_cpu_from(
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,

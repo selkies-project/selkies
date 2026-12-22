@@ -82,13 +82,29 @@ pub mod svtav1 {
     /// (`HAS_EVENTS`): the constant-rate target in bits per second and the preset from that
     /// picture on, and the ids of the anchors to store the picture as, to release, and to predict
     /// it from alone; zero leaves each out.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Events {
         pub target_bit_rate: u32,
         pub store: u32,
         pub clear: u32,
         pub predict_from: u32,
         pub preset: i8,
+        /// The region map from this picture on, the `SvtAv1RoiMapEvt` of a `ROI_MAP_EVENT`, which
+        /// the library reads until another replaces it; null leaves the last.
+        pub regions: *mut std::os::raw::c_void,
+    }
+
+    impl Default for Events {
+        fn default() -> Self {
+            Self {
+                target_bit_rate: 0,
+                store: 0,
+                clear: 0,
+                predict_from: 0,
+                preset: 0,
+                regions: std::ptr::null_mut(),
+            }
+        }
     }
 
     /// `svt_av1_enc_send_picture`, with `events` attached where the release takes them.
@@ -120,7 +136,7 @@ pub mod svtav1 {
             let mut preset = SvtAv1PresetInfo {
                 enc_mode: events.preset,
             };
-            let mut nodes = Vec::with_capacity(5);
+            let mut nodes = Vec::with_capacity(6);
             if events.target_bit_rate != 0 {
                 nodes.push(node(RATE_CHANGE_EVENT, &mut rate));
             }
@@ -134,6 +150,14 @@ pub mod svtav1 {
                 if cmd.pic_id != 0 {
                     nodes.push(node(node_type, cmd));
                 }
+            }
+            if !events.regions.is_null() {
+                nodes.push(EbPrivDataNode {
+                    node_type: ROI_MAP_EVENT,
+                    data: events.regions,
+                    size: std::mem::size_of::<*mut SvtAv1RoiMapEvt>() as u32,
+                    next: std::ptr::null_mut(),
+                });
             }
             for i in 1..nodes.len() {
                 let next: *mut EbPrivDataNode = &mut nodes[i];

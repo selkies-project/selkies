@@ -118,6 +118,7 @@ const PATCHED: &[(&str, &str, &str)] = &[
         "svtav1_sequence_qp",
         "SVT_AV1_QP_FILE_KEEPS_SEQUENCE",
     ),
+    ("svtav1", "svtav1_roi_refines", "SVT_AV1_ROI_QINDEX"),
 ];
 
 fn main() {

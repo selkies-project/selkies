@@ -44,12 +44,16 @@
 //! the budget. An SVT-AV1 a distribution packages copies every picture whole and analyses every
 //! superblock.
 //!
-//! The session refines no blocks (`FrameEncoder::refines`): the library's region map sets a
-//! segment's quantizer under a constant quantizer alone, its constant rate never setting up
-//! segmentation, and the mode decision keeps the frame's lambda for every segment, so a still
-//! block skips whatever its segment's quantizer. Half a still 720p picture mapped 150 quantizer
-//! index steps finer than its qp 50 key frame came out at the map's 17 bytes a frame more, at
-//! presets 4 to 11 (SVT-AV1 2.3).
+//! A constant rate holds a band of a frame at a quantizer through the library's region map
+//! (`band_size`, `band_regions`; the patches apply it under a constant rate, code a still
+//! superblock of a refined region in full, and take a region's quantizer index as it is), so a
+//! still screen is swept a band a frame, each within the rate, in two passes (`COARSE_PASS`):
+//! 1080p text at 8 Mbit/s came to 50.1 dB in frames of 38 kB at most, where the key frame that
+//! cleaned it up before was 659 kB and came to 30.8. The rate control's own frames leave such a
+//! screen as the motion did, 14 dB at 2 Mbit/s: its light mode decision skips a still superblock
+//! whatever the quantizer. An SVT-AV1 without the patches ends the cleanup on that key frame.
+//!
+//! The session refines no blocks beside motion (`FrameEncoder::refines`).
 
 use std::ffi::CString;
 use std::ptr;
@@ -96,6 +100,19 @@ const ANCHOR_PRESET: i8 = 10;
 /// session's first key frame and every other frame keep their own presets: the library takes a
 /// picture's preset change within the open one's and faster.
 const KEY_PRESET: i8 = 9;
+
+/// How many quality steps finer than asked a band is held (`band_size`): what leaves a swept screen
+/// no coarser than any the library's own cleanup reached, 46.6 dB at most on text at 720p and
+/// 1080p whatever the rate. A band comes to 50.1 here, and at six steps to 46.6, which in the page
+/// at 4 Mbit/s stood 1.5 dB under the key frame's.
+const BAND_FINER: i32 = 8;
+
+/// How many quality steps coarser than the refresh a sweep's first pass is held at, so the whole
+/// screen reads early and the second pass brings it to the refresh. 1080p60 text at 2 Mbit/s passes
+/// 30 dB 3.6 s after it stops, its bytes over a link at that rate, against 3.8 for one key frame
+/// and 6.1 for a sweep of one pass that ended at 42.8 dB. Two steps finer it passes at 4.2 s, and
+/// two coarser at 3.8, its first pass ending under 30 dB.
+pub const COARSE_PASS: u32 = 15;
 
 /// The highest constant-rate target the library takes, at open and live alike.
 const MAX_BITRATE_BPS: u64 = 100_000_000;
@@ -148,6 +165,17 @@ pub struct SvtAv1Encoder {
     pending: Pending,
     /// The quantizer the next frame is held at whatever the rate control (`hold_quantizer`).
     held: Option<u32>,
+    /// The share of the picture, from and to in raster order, the held quantizer covers
+    /// (`band_size`); `None` the whole of it.
+    held_band: Option<(f64, f64)>,
+    /// The 64x64 blocks that changed in the next frame, and the quantizer they are held at beside
+    /// its band (`hold_change`); none where the vector is empty.
+    held_change: (u32, Vec<bool>),
+    /// The bytes of the last held frame, 0 before one (`band_size`).
+    held_bytes: usize,
+    /// The region map of a held band (`band_regions`), which the library reads in place.
+    #[cfg(svtav1_roi_refines)]
+    regions: Box<Regions>,
     /// Whether the frame after a held key frame of a constant-rate session restates its target.
     restate_target: bool,
     /// The 16x16 blocks of the next picture that held still and are clean, one byte each in
@@ -168,6 +196,17 @@ pub struct SvtAv1Encoder {
     /// The quality index the session codes at (`quality`), from which a forced finer quality
     /// is measured (`forced_level`).
     quality_index: u32,
+}
+
+/// The library's region map of a held band, one segment id a 64x64 block: 1 inside the band, 2 what
+/// changed outside it (`SvtAv1Encoder::hold_change`), 0 the rest. `band` and `none`, which ends it, are what its events point at.
+#[cfg(svtav1_roi_refines)]
+struct Regions {
+    segments: Vec<u8>,
+    band: SvtAv1RoiMapEvt,
+    none: SvtAv1RoiMapEvt,
+    /// Whether the library holds `band`.
+    set: bool,
 }
 
 /// The id an anchor is stored under: its timestamp, off the zero the library reserves.
@@ -233,6 +272,16 @@ impl SvtAv1Encoder {
             next_pts: 0,
             pending: Pending::default(),
             held: None,
+            held_band: None,
+            held_change: (0, Vec::new()),
+            held_bytes: 0,
+            #[cfg(svtav1_roi_refines)]
+            regions: Box::new(Regions {
+                segments: Vec::new(),
+                band: unsafe { std::mem::zeroed() },
+                none: unsafe { std::mem::zeroed() },
+                set: false,
+            }),
             restate_target: false,
             constant: Vec::new(),
             last_quality: None,
@@ -310,6 +359,10 @@ impl SvtAv1Encoder {
                 let vbv = u64::from(rate.vbv()).max(bps / 50);
                 cfg.maximum_buffer_size_ms = (vbv * 1000 / bps.max(1)) as i64;
             }
+            #[cfg(svtav1_roi_refines)]
+            {
+                cfg.enable_roi_map = tracks;
+            }
             if tracks {
                 set_managed_refs(cfg, MANAGED_REFS);
             }
@@ -355,6 +408,10 @@ impl SvtAv1Encoder {
         header.n_alloc_len = self.planes.byte_len() as u32;
         self.fresh = true;
         self.events = Events::default();
+        #[cfg(svtav1_roi_refines)]
+        {
+            self.regions.set = false;
+        }
         self.references = tracks.then(ReferenceSlots::new);
         self.anchors.clear();
         self.bound_since_open = self.peak.is_some_and(|p| p.offset > 0.0);
@@ -441,9 +498,12 @@ impl SvtAv1Encoder {
         self.rate.cbr && HAS_EVENTS
     }
 
-    /// The quality index the rate control last coded a frame at, held frames aside.
+    /// The quality index the rate control last coded a frame at, held frames aside. A session that
+    /// holds a band (`band_size`) says none: a still superblock is skipped whatever the quantizer,
+    /// which runs finer with every such frame and so says nothing of the picture. Read as finer
+    /// than the refresh, it left 1080p text at 8 Mbit/s with no cleanup, at 25.9 dB.
     pub fn last_quality(&self) -> Option<u32> {
-        self.last_quality
+        self.last_quality.filter(|_| self.band_size().is_none())
     }
 
     /// Leave frame `frame_id` and every frame after it out of the predictions where the session
@@ -464,10 +524,6 @@ impl SvtAv1Encoder {
         }
     }
 
-    /// Encode the next frame at the quantizer the quality index `crf` selects, leaving the
-    /// session's own quantizer for the frame after: the cleanup of a still screen, at a constant
-    /// rate, where a held key picture is planned with a raised target (`holds_quantizer`). A
-    /// constant-quantizer session codes the frame at its own quantizer.
     /// Mark the blocks of the next picture, in raster order, that held still and are clean
     /// (`BlockLedger::constant`): the library copies only the other blocks, and those changed
     /// since its buffer last held the picture, into the buffers it codes from
@@ -486,8 +542,83 @@ impl SvtAv1Encoder {
         }
     }
 
-    pub fn hold_quantizer(&mut self, crf: u32) {
-        self.held = Some(Codec::Av1.quantizer(crf as i32));
+    /// Encode the next frame at the quantizer the quality index `crf` selects, leaving the
+    /// session's own quantizer for the frame after: the cleanup of a still screen, at a constant
+    /// rate, where a held key picture is planned with a raised target (`holds_quantizer`). A
+    /// constant-quantizer session codes the frame at its own quantizer.
+    /// `band`, the share of the picture from and to in raster order, confines the quantizer to the
+    /// 64x64 superblocks it covers, in a predicted frame, where the session holds a band
+    /// (`band_size`); the rest is held at the coarsest, which leaves a still one as it stands. An
+    /// empty band holds that alone.
+    pub fn hold_quantizer(&mut self, crf: u32, band: Option<(f64, f64)>) {
+        self.held_band = band.filter(|_| self.band_size().is_some());
+        let finer = self.held_band.map_or(0, |_| BAND_FINER);
+        self.held = Some(Codec::Av1.quantizer(crf as i32 - finer));
+    }
+
+    /// Hold the 16x16 blocks of the next frame that `changed`, in raster order, at the quantizer the
+    /// quality index `crf` selects, by the superblocks they lie in, where it holds a band: the
+    /// rest of the frame is held at the coarsest, which would code them at that.
+    pub fn hold_change(&mut self, crf: u32, changed: &[bool]) {
+        let (cols, rows) = (
+            self.planes.width.div_ceil(16),
+            self.planes.height.div_ceil(16),
+        );
+        let blocks = &mut self.held_change.1;
+        blocks.clear();
+        if self.held_band.is_none() || changed.len() != cols * rows {
+            return;
+        }
+        self.held_change.0 = Codec::Av1.quantizer(crf as i32);
+        blocks.resize(cols.div_ceil(4) * rows.div_ceil(4), false);
+        for (i, _) in changed.iter().enumerate().filter(|(_, changed)| **changed) {
+            blocks[i / cols / 4 * cols.div_ceil(4) + i % cols / 4] = true;
+        }
+    }
+
+    /// The bytes of the last held frame (0 before one), where the session holds a band of a frame
+    /// at a quantizer: at a constant rate, through the region map of a library that codes a still
+    /// superblock's residual at its region's quantizer (`patches/svtav1`).
+    pub fn band_size(&self) -> Option<usize> {
+        (cfg!(svtav1_roi_refines) && self.holds_quantizer()).then_some(self.held_bytes)
+    }
+
+    /// Point the next picture's events at the region map of a band held at quantizer index
+    /// `qindex`, or end the last one's.
+    #[cfg(svtav1_roi_refines)]
+    fn band_regions(&mut self, band: Option<((f64, f64), u32)>) {
+        let regions = &mut *self.regions;
+        let Some(((from, to), qindex)) = band else {
+            if std::mem::take(&mut regions.set) {
+                self.events.regions = (&raw mut regions.none).cast();
+            }
+            return;
+        };
+        let blocks = self.planes.width.div_ceil(64) * self.planes.height.div_ceil(64);
+        let first = ((from.clamp(0.0, 1.0) * blocks as f64) as usize).min(blocks - 1);
+        let last = if to > from {
+            ((to.clamp(0.0, 1.0) * blocks as f64).ceil() as usize).clamp(first + 1, blocks)
+        } else {
+            first
+        };
+        regions.segments.clear();
+        regions.segments.resize(blocks, 0);
+        for (segment, _) in regions
+            .segments
+            .iter_mut()
+            .zip(&self.held_change.1)
+            .filter(|(_, changed)| **changed)
+        {
+            *segment = 2;
+        }
+        regions.segments[first..last].fill(1);
+        regions.band.b64_seg_map = regions.segments.as_mut_ptr();
+        regions.band.seg_qp[..3].copy_from_slice(
+            &[255, qindex, self.held_change.0].map(|q| (SVT_AV1_ROI_QINDEX + q) as i16),
+        );
+        regions.band.max_seg_id = if regions.segments.contains(&2) { 2 } else { 1 };
+        regions.set = true;
+        self.events.regions = (&raw mut regions.band).cast();
     }
 
     /// The quantizer level a capped constant quantizer forces the next picture at, or 0 for the
@@ -713,6 +844,15 @@ impl SvtAv1Encoder {
             }
             self.events.clear = if key { 0 } else { released.unwrap_or(0) };
         }
+        // A key frame asked for where a band was due goes at the rate control's quality rather than
+        // whole at the band's quantizer.
+        let mut band = self.held_band.take();
+        if key && band.take().is_some() {
+            self.held = None;
+        }
+        #[cfg(svtav1_roi_refines)]
+        self.band_regions(band.zip(self.held));
+        self.held_change.1.clear();
         #[cfg(svtav1_sequence_qp)]
         let forced = self.forced_level(crf);
         {
@@ -819,7 +959,9 @@ impl SvtAv1Encoder {
             let bytes =
                 unsafe { std::slice::from_raw_parts(p.p_buffer, p.n_filled_len as usize) }.to_vec();
             let packet_pts = p.pts.max(0) as u64;
-            if !held {
+            if held {
+                self.held_bytes = bytes.len();
+            } else {
                 self.last_quality =
                     Some(Codec::Av1.quality_index(u32::from(VPX_QINDEX[(p.qp as usize).min(63)])));
             }
@@ -1215,13 +1357,149 @@ mod tests {
         enc.encode_host(&frame, 64 * 4, false, 1, 30, false)
             .expect("a frame");
         assert_ne!(enc.preset, KEY_PRESET);
-        enc.hold_quantizer(10);
+        enc.hold_quantizer(10, None);
         enc.encode_host(&frame, 64 * 4, false, 2, 30, true)
             .expect("held key frame");
         assert_eq!(enc.preset, KEY_PRESET);
         enc.encode_host(&frame, 64 * 4, false, 3, 30, false)
             .expect("the frame after");
         assert_ne!(enc.preset, KEY_PRESET);
+    }
+
+    /// A band of a still page held at a fine quantizer comes to the page in its superblocks and
+    /// leaves every other one as it stood, and no map is left on the frame after; a key frame asked
+    /// for where a band was due is the rate control's.
+    #[test]
+    #[cfg(svtav1_roi_refines)]
+    fn a_held_band_codes_its_superblocks_alone() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        const W: usize = 640;
+        const H: usize = 384;
+        let settings = CaptureSettings {
+            width: W as i32,
+            height: H as i32,
+            target_fps: 30.0,
+            codec: Codec::Av1,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 100,
+            ..Default::default()
+        };
+        let page = crate::encoders::scrolled_text(W, H, 0);
+        let source = crate::cleanup_bench::source_luma(&page, Codec::Av1);
+        let mut enc = SvtAv1Encoder::new(&settings, false).expect("session");
+        let mut dec = VideoDecoder::new(Codec::Av1).expect("decoder");
+        let mut n = 0;
+        let mut code = |enc: &mut SvtAv1Encoder, key: bool| {
+            let data = enc
+                .encode_host(&page, W * 4, false, n, 25, key)
+                .expect("frame");
+            n += 1;
+            assert!(dec.decode(&data[VIDEO_HEADER_LEN..]).expect("decode"));
+            let pic = dec.frame().expect("picture");
+            let luma: Vec<u8> = pic
+                .y
+                .chunks(pic.y_stride)
+                .take(H)
+                .flat_map(|row| row[..W].iter().copied())
+                .collect();
+            (data.len() - VIDEO_HEADER_LEN, luma)
+        };
+        let off = |a: &[u8], b: &[u8], rows: std::ops::Range<usize>| {
+            let (a, b) = (
+                &a[rows.start * W..rows.end * W],
+                &b[rows.start * W..rows.end * W],
+            );
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| f64::from(x.abs_diff(y)))
+                .sum::<f64>()
+                / a.len() as f64
+        };
+        for t in 0..20 {
+            code(&mut enc, t == 0);
+        }
+        let (_, before) = code(&mut enc, false);
+        assert_eq!(enc.band_size(), Some(0), "no frame held yet");
+        // The second of the six rows of ten superblocks
+        enc.hold_quantizer(10, Some((1.0 / 6.0, 2.0 / 6.0)));
+        let (bytes, after) = code(&mut enc, false);
+        assert_eq!(enc.band_size(), Some(bytes));
+        let (was, is) = (
+            off(&before, &source, 64..128),
+            off(&after, &source, 64..128),
+        );
+        assert!(is < 2.0 && is < was / 4.0, "the band: {was:.2} to {is:.2}");
+        for rest in [0..56, 136..H] {
+            let moved = off(&before, &after, rest);
+            assert!(moved < 0.1, "the rest moved by {moved:.3}");
+        }
+        let (next, _) = code(&mut enc, false);
+        assert!(next * 8 < bytes, "{next} bytes after a band of {bytes}");
+        enc.hold_quantizer(10, Some((0.0, 1.0)));
+        code(&mut enc, true);
+        assert_eq!(enc.band_size(), Some(bytes), "the key frame was not held");
+    }
+
+    /// What changed in a frame that holds a band elsewhere is coded beside it at the quality
+    /// `hold_change` names, where the rest of the frame alone would code it at the coarsest.
+    #[test]
+    #[cfg(svtav1_roi_refines)]
+    fn a_change_beside_a_held_band_is_coded() {
+        use crate::webcam::decode::{Decoder as _, VideoDecoder};
+        const W: usize = 640;
+        const H: usize = 384;
+        let settings = CaptureSettings {
+            width: W as i32,
+            height: H as i32,
+            target_fps: 30.0,
+            codec: Codec::Av1,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 1000,
+            ..Default::default()
+        };
+        let mark = (200..232, 400..432);
+        let off = |named: bool| {
+            let mut page = crate::encoders::scrolled_text(W, H, 0);
+            let mut enc = SvtAv1Encoder::new(&settings, false).expect("session");
+            let mut dec = VideoDecoder::new(Codec::Av1).expect("decoder");
+            for n in 0..21 {
+                if n == 20 {
+                    let text = crate::encoders::scrolled_text(W, H, 5);
+                    for y in mark.0.clone() {
+                        let row = (y * W + mark.1.start) * 4..(y * W + mark.1.end) * 4;
+                        for (to, from) in page[row.clone()].iter_mut().zip(&text[row]) {
+                            *to = !from;
+                        }
+                    }
+                    enc.hold_quantizer(10, Some((0.0, 1.0 / 6.0)));
+                    if named {
+                        let changed: Vec<bool> = (0..(W / 16) * (H / 16))
+                            .map(|i| (i % (W / 16), i / (W / 16)))
+                            .map(|(x, y)| (12..15).contains(&y) && (25..27).contains(&x))
+                            .collect();
+                        enc.hold_change(18, &changed);
+                    }
+                }
+                let data = enc
+                    .encode_host(&page, W * 4, false, n, 25, n == 0)
+                    .expect("frame");
+                assert!(dec.decode(&data[VIDEO_HEADER_LEN..]).expect("decode"));
+            }
+            let source = crate::cleanup_bench::source_luma(&page, Codec::Av1);
+            let pic = dec.frame().expect("picture");
+            let mut sum = 0.0;
+            for y in mark.0.clone() {
+                for x in mark.1.clone() {
+                    sum += f64::from(pic.y[y * pic.y_stride + x].abs_diff(source[y * W + x]));
+                }
+            }
+            sum / (mark.0.len() * mark.1.len()) as f64
+        };
+        let (coarsest, held) = (off(false), off(true));
+        assert!(
+            held < 4.0 && held < coarsest / 3.0,
+            "{coarsest:.2} to {held:.2}"
+        );
     }
 
     /// A 640x360 session at 30 fps and quality 25, capped at `peak_kbps` where one is given.

@@ -357,8 +357,7 @@ through its map of a delta a tree block, and VA-API's H.264 through the driver's
 interest, a region a run of blocks along a row and at most ten steps finer than the frame, on X11 (XShm, the shared framebuffer, DRI3) and Wayland; a
 constant rate whose frames already run over it refines nothing. NvFBC, whose driver says only
 that a frame is new, VP9, which skips a block whose source has not changed whatever its
-quantizer, VA-API's HEVC, whose regions Intel's iHD codes into a worse picture, SVT-AV1, whose
-mode decision skips a still block whatever its segment's quantizer, and the
+quantizer, VA-API's HEVC, whose regions Intel's iHD codes into a worse picture, SVT-AV1, and the
 other encoders keep the region-wide cleanup alone. Under a constant quality the cleanup moves the session's quality to the
 paint-over one until the region moves again (`pipeline::decide_constant_quality`, and x264's
 rate factor in `encode_cpu`), as main's paint-over did, and no key frame follows on either path:
@@ -381,9 +380,14 @@ on every band, so the screen is refreshed at once in one held frame coarsened to
 `HELD_KEY_BUDGET_S` at those frames' size.
 Elsewhere under a constant rate the frame is held at that quantizer through
 `FrameEncoder::hold_quantizer`:
-libvpx's VP8 pins its bounds, and SVT-AV1 raises the target for a key frame, bounded to
-`HELD_KEY_BUDGET_S` of the target. There is no cleanup where the encoder's last quantizer
-(`last_quality`) is already finer, since that rate control refines a still screen itself. Where a
+libvpx's VP8 pins its bounds, a band a frame through its region-of-interest map, and SVT-AV1 holds
+the same bands through its region map, which the patches under `patches/svtav1` apply under a
+constant rate and have code a still superblock's residual at its region's quantizer, in a coarse
+pass that has the whole screen read early and a finer one (`FrameEncoder::coarse_pass`), the first
+at the rate the path carries and no coarser than that asks (`pipeline::coarse_rate`); an SVT-AV1
+without them raises the target for a key frame, bounded to `HELD_KEY_BUDGET_S` of the target. There
+is no cleanup where the encoder's last quantizer (`last_quality`) is already finer, since that rate
+control refines a still screen itself. Where a
 constant-rate session cannot hold a quantizer (`holds_quantizer`: VA-API, x265, kvazaar, and
 libvpx's VP9, whose held refresh was one frame of 80 budgets at 2 Mbit/s) but reports its frames'
 bytes, its frames flow through the rate control until the picture is done and no key frame is
