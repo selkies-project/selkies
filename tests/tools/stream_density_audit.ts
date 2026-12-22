@@ -289,7 +289,7 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
             containerWidth: 1920, containerHeight: 1080,
             targetWidth: 1920, targetHeight: 1080, dpr: 1,
         });
-        const expectedOffset = Math.round(gap / 2);
+        const expectedOffset = Math.floor(gap / 2); // an odd pixel goes right and down
         check(`autoStreamBox ${gap}px short draws 1:1 and centers`,
             short.exact && short.width === 1920 - gap && short.height === 1080 - gap
             && short.left === expectedOffset && short.top === expectedOffset,
@@ -315,7 +315,7 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
         && Math.abs(fractional.width * 1.5 - 2504) < 1e-6
         && Math.abs(fractional.height * 1.5 - 1404) < 1e-6
         && Math.abs(fractional.left * 1.5 - 2) < 1e-6
-        && Math.abs(fractional.top * 1.5 - 1) < 1e-6;
+        && Math.abs(fractional.top) < 1e-6;
     check('autoStreamBox fractional DPR snaps 1:1 size and centering to whole device pixels',
         fracOk, JSON.stringify(fractional));
 

@@ -59,7 +59,7 @@ interface Page {
  * @returns The stream's size, whether it maps through the box, and the mapping.
  */
 function layOut({ transport, density, alignment, css, realized, floor = 0 }: Page):
-        { stream: number[]; diverged: unknown; map: (x: number, y: number) => number[] } {
+        { stream: number[]; diverged: unknown; map: (x: number, y: number) => number[]; sink: Record<string, string>; overlay: Record<string, string> } {
     const align = (size: number): number => Math.floor(size / alignment) * alignment;
     const floorRequest = (size: number[]): number[] => floorStreamSize(size[0], size[1], floor, alignment);
     const [width, height] = css;
@@ -72,22 +72,25 @@ function layOut({ transport, density, alignment, css, realized, floor = 0 }: Pag
         width: webSocket ? 0 : stream[0], height: webSocket ? 0 : stream[1],
         ...(webSocket ? {} : { videoWidth: stream[0], videoHeight: stream[1] }),
         offsetWidth: width, offsetHeight: height,
-        style: { objectFit: 'fill' }, parentElement: null,
+        style: { objectFit: 'fill' } as Record<string, string>, parentElement: null,
         getBoundingClientRect: () => rect,
     };
+    const overlay: Record<string, string> = {};
     const page = { devicePixelRatio: density, streamResolutionDiverged: undefined } satisfies StandIn<Window>;
     Object.assign(globalThis, {
         window: page,
-        document: { getElementById: (id: string) => id === (webSocket ? 'videoCanvas' : 'stream') ? sink : null,
+        document: { getElementById: (id: string) => id === 'overlayInput' ? { style: overlay }
+            : id === (webSocket ? 'videoCanvas' : 'stream') ? sink : null,
             pointerLockElement: null } satisfies StandIn<Document>,
     });
     const log = console.log;
     console.log = (): void => {};
     if (webSocket) {
         const nothing = (): void => {};
+        const placeAutoCanvas = coreFunction(CORE, 'placeAutoCanvas', { canvas: sink, streamFillsBox, STREAM_FILL_TOLERANCE });
         coreFunction(CORE, 'resetCanvasStyle', {
             canvas: sink, lastDrawnJpegStripeFrameId: {}, canvasGeomDirty: false, streamDensity: () => density,
-            alignResolution: align, floorRequest, syncWireGeom: nothing, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE,
+            alignResolution: align, floorRequest, syncWireGeom: nothing, autoStreamBox, placeAutoCanvas,
             isSharedMode: false, updateCanvasImageRendering: nothing, syncSinkToCanvasStyle: nothing,
         })(width, height);
     } else {
@@ -102,7 +105,7 @@ function layOut({ transport, density, alignment, css, realized, floor = 0 }: Pag
         isSharedMode: false, useCssScaling: false, _streamDensity: density, cursorDiv: { style: { display: 'none' } },
     });
     return {
-        stream: [sink.width, sink.height], diverged: page.streamResolutionDiverged,
+        stream: [sink.width, sink.height], diverged: page.streamResolutionDiverged, sink: sink.style, overlay,
         map: (x, y) => {
             input._calculateTouchCoordinates({ clientX: rect.left + x, clientY: rect.top + y });
             return [input.x, input.y];
@@ -145,6 +148,18 @@ for (const transport of ['WebSocket', 'WebRTC'] as const) {
             stream.join('x') === '1776x720' && diverged === true && Math.max(...off) <= 0.5,
             `${stream.join('x')}, diverged ${String(diverged)}, off by ${Math.max(...off)}`);
     }
+}
+
+{
+    // A window of an odd size: the stream is a pixel short, and the input overlay still reaches
+    // every edge, so a mouse thrown there is heard and clamped to the stream.
+    const { sink, overlay, diverged, map } = layOut({ transport: 'WebSocket', density: 1, alignment: 2, css: [1281, 721] });
+    const box = (style: Record<string, string>): string => [style.left, style.top, style.width, style.height].join();
+    check('WebSocket: a stream a pixel short is drawn 1:1 from the corner under an overlay over the whole window',
+        box(sink) === '0px,0px,1280px,720px' && box(overlay) === '0px,0px,1281px,721px' && diverged === true,
+        `canvas ${box(sink)}, overlay ${box(overlay)}, diverged ${String(diverged)}`);
+    check('WebSocket: the window\'s corners are the stream\'s', map(0, 0).join() === '0,0' && map(1281, 721).join() === '1280,720',
+        `${map(0, 0).join()} ${map(1281, 721).join()}`);
 }
 
 {

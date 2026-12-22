@@ -202,7 +202,7 @@ export interface AutoStreamBox {
  * When `allowExact` is true and the realized stream fits within the alignment
  * margin (`-0.5..16` device px under the container), returns exact 1:1 physical
  * pixel CSS dimensions (`streamWidth / dpr` x `streamHeight / dpr`) centered
- * on whole device pixels rather than stretching across the alignment gap.
+ * on whole device pixels, an odd one going to the right and bottom, rather than stretching across the alignment gap.
  * Otherwise falls back to the rounded target box centered within the
  * container (clamped to `0` when the target fills or exceeds it) so oversized
  * streams scale down rather than clipping edges.
@@ -226,8 +226,8 @@ export function autoStreamBox(input: AutoStreamBoxInput): AutoStreamBox {
     && dh >= -STREAM_FILL_TOLERANCE && dh <= AUTO_ALIGNMENT_MARGIN;
   const width = exact ? streamWidth / dpr : Math.round(targetWidth);
   const height = exact ? streamHeight / dpr : Math.round(targetHeight);
-  const left = Math.max(0, Math.round(((containerWidth - width) / 2) * dpr) / dpr) || 0;
-  const top = Math.max(0, Math.round(((containerHeight - height) / 2) * dpr) / dpr) || 0;
+  const left = Math.max(0, Math.floor(((containerWidth - width) / 2) * dpr + 1e-6) / dpr) || 0;
+  const top = Math.max(0, Math.floor(((containerHeight - height) / 2) * dpr + 1e-6) / dpr) || 0;
   return { width, height, left, top, exact };
 }
 

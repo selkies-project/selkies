@@ -1651,10 +1651,10 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const box = videoElement.getBoundingClientRect();
 		if (!(videoWidth > 0 && videoHeight > 0 && box.width > 0 && box.height > 0)) return;
 		const dpr = window.devicePixelRatio || 1;
-		const shifted = Math.abs((parseFloat(videoElement.style.left) || 0) * dpr) > STREAM_FILL_TOLERANCE
-			|| Math.abs((parseFloat(videoElement.style.top) || 0) * dpr) > STREAM_FILL_TOLERANCE;
+		const container = videoElement.parentElement?.getBoundingClientRect() ?? box;
+		const margin = Math.max(container.width - box.width, container.height - box.height) * dpr;
 		window.streamResolutionDiverged =
-			shifted || !streamFillsBox(videoWidth, videoHeight, box.width, box.height, streamDensity());
+			margin > STREAM_FILL_TOLERANCE || !streamFillsBox(videoWidth, videoHeight, box.width, box.height, streamDensity());
 	}
 
 	/**
