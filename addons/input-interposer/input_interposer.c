@@ -1987,10 +1987,12 @@ static int udyn_write_desc(int num, const udyn_desc_t *d) {
 /* Holds the socket directory's lock while a dynamic node is claimed, so two
  * creators, Selkies' server among them, never write the descriptor of one
  * number. Closing the descriptor, or dying, gives it up; -1 where the directory
- * cannot be opened. */
+ * cannot be opened. A claim takes a moment, so a lock still held after a second
+ * is a stopped process's, and the claim goes on without it. */
 static int udyn_lock_dir(const char *dir) {
     int fd = real_open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    while (fd >= 0 && flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+    for (int i = 0; fd >= 0 && i < 100 && flock(fd, LOCK_EX | LOCK_NB) != 0; i++)
+        usleep(10 * 1000);
     return fd;
 }
 

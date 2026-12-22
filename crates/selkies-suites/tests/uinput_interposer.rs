@@ -236,6 +236,46 @@ fn a_node_is_claimed_whole_and_once() {
     checks.finish("");
 }
 
+#[test]
+fn a_stopped_creators_lock_holds_nobody_up() {
+    let mut checks = Checks::new("uinput-interposer");
+    let work = scratch("stopped");
+    let (lib, tool) = build(&work);
+    let sockets = work.join("stopped");
+    std::fs::create_dir_all(&sockets).expect("the socket directory");
+    let held = std::fs::File::open(&sockets).expect("the socket directory");
+    held.lock().expect("its lock");
+    let mut creator = Command::new(&tool)
+        .arg("hold")
+        .env_remove("SDL_JOYSTICK_DEVICE")
+        .env("LD_PRELOAD", &lib)
+        .env("SELKIES_JS_SOCKET_PATH", &sockets)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("a device's creator");
+    let socket_there = || {
+        std::fs::read_dir(&sockets)
+            .expect("the socket directory")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".sock"))
+    };
+    let start = std::time::Instant::now();
+    while !socket_there() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let made = socket_there();
+    let _ = creator.kill();
+    let _ = creator.wait();
+    let _ = std::fs::remove_dir_all(&work);
+    checks.check(
+        "a device is made though another process keeps the lock",
+        made,
+        format!("after {:?}", start.elapsed()),
+    );
+    checks.finish("");
+}
+
 /// What the scanner lists through fake-udev for the devices served from `sockets`.
 fn scan(scanner: &Path, fake: &Path, sockets: &Path) -> String {
     run_within(

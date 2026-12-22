@@ -353,13 +353,18 @@ impl VirtualInputDevice {
     }
 
     /// Hold the socket directory's lock while a node is claimed, as the interposer does, so two
-    /// creators never write the descriptor of one number.
+    /// creators never write the descriptor of one number. A claim takes a moment: a lock still
+    /// held after a second is a stopped process's, and the claim goes on without it.
     async fn lock_dir(dir: &Path) -> Option<Flock<std::fs::File>> {
-        let dir = std::fs::File::open(dir).ok()?;
-        tokio::task::spawn_blocking(move || Flock::lock(dir, FlockArg::LockExclusive).ok())
-            .await
-            .ok()
-            .flatten()
+        let mut dir = std::fs::File::open(dir).ok()?;
+        for _ in 0..100 {
+            match Flock::lock(dir, FlockArg::LockExclusiveNonblock) {
+                Ok(held) => return Some(held),
+                Err((back, _)) => dir = back,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        None
     }
 
     /// Claim a dynamic node: descriptor first, so a reader that sees the socket always finds
