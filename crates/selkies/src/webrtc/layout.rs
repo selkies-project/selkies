@@ -177,35 +177,9 @@ impl WebRtcService {
             .await;
         match realized {
             Some((realized_w, realized_h)) => {
-                if (realized_w, realized_h) != (target_w, target_h) {
-                    info!(target: "webrtc", "resize_display realized {realized_w}x{realized_h} for request {target_w}x{target_h}");
-                }
-                let (stream_w, stream_h) = if (realized_w, realized_h) != (target_w, target_h)
-                    && realized_w >= target_w
-                    && realized_h >= target_h
-                {
-                    // A mode rounded past the request (RandR's 8-pixel cells) streams the requested
-                    // size from its origin, so the page draws it 1:1 rather than scaled by the
-                    // rounding.
-                    pipeline
-                        .update_capture_region(0, 0, target_w, target_h)
-                        .await;
-                    (target_w, target_h)
-                } else {
-                    pipeline.follow_root().await;
-                    (realized_w, realized_h)
-                };
-                let (_, _, region) = pipeline.geometry();
-                pipeline.set_geometry(stream_w, stream_h, region);
-                {
-                    let mut st = self.st.lock();
-                    st.last_resize_success = true;
-                    st.last_resize_request = Some((target_w, target_h));
-                    if let Some(d) = st.displays.get_mut("primary") {
-                        d.width = stream_w;
-                        d.height = stream_h;
-                    }
-                }
+                let (stream_w, stream_h) = self
+                    .apply_realized_primary(&pipeline, target_w, target_h, realized_w, realized_h)
+                    .await;
                 self.engine
                     .send_remote_resolution(&format!("{stream_w}x{stream_h}"), "primary");
             }
@@ -215,6 +189,44 @@ impl WebRtcService {
             }
         }
         pipeline.revive_screen().await;
+    }
+
+    /// Point the primary's X11 capture at what `resize_display` realized for `(target_w, target_h)`:
+    /// a mode rounded past the request (RandR's 8-pixel cells) streams the requested size from its
+    /// origin so the page draws it 1:1, while an exact or clamped mode follows the root.
+    async fn apply_realized_primary(
+        &self,
+        pipeline: &Arc<dyn MediaPipeline>,
+        target_w: i32,
+        target_h: i32,
+        realized_w: i32,
+        realized_h: i32,
+    ) -> (i32, i32) {
+        if (realized_w, realized_h) != (target_w, target_h) {
+            info!(target: "webrtc", "resize_display realized {realized_w}x{realized_h} for request {target_w}x{target_h}");
+        }
+        let (stream_w, stream_h) = if (realized_w, realized_h) != (target_w, target_h)
+            && realized_w >= target_w
+            && realized_h >= target_h
+        {
+            pipeline
+                .update_capture_region(0, 0, target_w, target_h)
+                .await;
+            (target_w, target_h)
+        } else {
+            pipeline.follow_root().await;
+            (realized_w, realized_h)
+        };
+        let (_, _, region) = pipeline.geometry();
+        pipeline.set_geometry(stream_w, stream_h, region);
+        let mut st = self.st.lock();
+        st.last_resize_success = true;
+        st.last_resize_request = Some((target_w, target_h));
+        if let Some(d) = st.displays.get_mut("primary") {
+            d.width = stream_w;
+            d.height = stream_h;
+        }
+        (stream_w, stream_h)
     }
 
     /// Grow first, shrink after: before the X11 root changes to `root_w`x`root_h`, move each live
@@ -543,14 +555,25 @@ impl WebRtcService {
             .display
             .resize_display(&format!("{p_w}x{p_h}"), pipeline.framerate())
             .await;
-        let (p_w, p_h) = realized.unwrap_or((p_w, p_h));
-        pipeline.set_geometry(p_w, p_h, None);
-        if pipeline.is_running() {
-            pipeline.restart_screen().await;
-        }
+        let (stream_w, stream_h) = match realized {
+            Some((realized_w, realized_h)) => {
+                self.apply_realized_primary(pipeline, p_w, p_h, realized_w, realized_h)
+                    .await
+            }
+            None => {
+                error!(target: "webrtc", "resize_display('{p_w}x{p_h}') reported failure");
+                self.st.lock().last_resize_success = false;
+                pipeline.follow_root().await;
+                pipeline.set_geometry(p_w, p_h, None);
+                if pipeline.is_running() {
+                    pipeline.restart_screen().await;
+                }
+                (p_w, p_h)
+            }
+        };
         pipeline.revive_screen().await;
         let mut layouts = Layouts::new();
-        layouts.insert("primary".to_string(), Layout::new(0, 0, p_w, p_h));
+        layouts.insert("primary".to_string(), Layout::new(0, 0, stream_w, stream_h));
         self.push_layout_geometry(&layouts);
     }
 
