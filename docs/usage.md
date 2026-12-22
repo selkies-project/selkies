@@ -47,7 +47,7 @@ Beside the soft `Ctrl`, `Alt`, `Win`, `Tab`, and `Esc` keys, **More keys** opens
 
 ## Pen
 
-On a Wayland session a pen, such as a Surface Pen or an Apple Pencil, reaches the session as a graphics tablet: drawing applications get its pressure, tilt and twist, and its eraser end as an eraser, both natively and as X11 applications through Xwayland. Each browser's pen is a tool of its own, and an application that takes no tablet gets the pen as the mouse. A capture of another compositor gets it as a kernel tablet where `/dev/uinput` is writable, with pressure and tilt. On X11 sessions, and captures without `/dev/uinput`, a pen is the mouse, its tip the left button.
+On a Wayland session a pen, such as a Surface Pen or an Apple Pencil, reaches the session as a graphics tablet: drawing applications get its pressure, tilt and twist, and its eraser end as an eraser, both natively and as X11 applications through Xwayland. Each browser's pen is a tool of its own, and an application that takes no tablet gets the pen as the mouse. A capture of another compositor gets it as a kernel tablet where `/dev/uinput` is writable, with pressure and tilt. An X11 session on the container images' Xvfb gives it to applications as an XInput stylus and eraser, one browser's pen at a time: while one touches, another's waits. On any other X server, and captures without `/dev/uinput`, a pen is the mouse, its tip the left button.
 
 ## Clipboard
 

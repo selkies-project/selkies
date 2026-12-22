@@ -21,19 +21,25 @@
 //! thread (`x11_worker`) and never from the runtime.
 
 use std::collections::HashMap;
+use std::io::IoSlice;
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
 
 use log::debug;
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, Keysym};
-use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
+
+use super::x11_pen::{PenAxes, PenEvent};
+
+/// The names the images' Xvfb gives its pen devices.
+const PEN_DEVICES: [&[u8]; 2] = [b"Xvfb pen stylus", b"Xvfb pen eraser"];
 
 /// Levels 0-3 are what Shift and AltGr reach; deeper levels are not injectable.
 pub const XKB_INJECTABLE_LEVELS: usize = 4;
@@ -84,6 +90,16 @@ pub trait XLink: Send + Sync {
     fn fake_motion(&self, x: i16, y: i16, relative: bool);
     /// XTEST button press or release, queued and not flushed.
     fn fake_button(&self, button: u8, down: bool);
+    /// Whether the server has the pen and eraser devices.
+    fn has_pen(&self) -> bool {
+        false
+    }
+    /// The root window's size, asked of the server: a session's screen is resized as it runs.
+    fn root_size(&self) -> Option<(u16, u16)> {
+        None
+    }
+    /// XTEST event of the pen device, or of the eraser, with its axes, queued and not flushed.
+    fn fake_pen(&self, _eraser: bool, _event: PenEvent, _axes: PenAxes) {}
     /// Write out every queued request.
     fn flush(&self);
     /// Round trip to the server, so the requests before it have been processed.
@@ -138,8 +154,17 @@ pub struct X11Link {
     root: xproto::Window,
     keymap: Mutex<Keymap>,
     xkb: Option<XkbState>,
+    pen: Option<PenDevices>,
     xfixes_negotiated: Mutex<bool>,
     broken: Mutex<bool>,
+}
+
+/// The server's pen devices, as XTEST names them.
+struct PenDevices {
+    /// The XInput ids of the pen and the eraser.
+    ids: [u8; 2],
+    xtest_opcode: u8,
+    xinput_event: u8,
 }
 
 /// The XKEYBOARD link's identity on the connection.
@@ -166,11 +191,13 @@ impl X11Link {
             syms: reply.keysyms,
         };
         let xkb = Self::open_xkb(&conn);
+        let pen = Self::find_pen(&conn);
         Ok(Self {
             conn,
             root,
             keymap: Mutex::new(keymap),
             xkb,
+            pen,
             xfixes_negotiated: Mutex::new(false),
             broken: Mutex::new(false),
         })
@@ -208,6 +235,30 @@ impl X11Link {
         let _ = conn.flush();
         Some(XkbState {
             core_device: state.device_id,
+        })
+    }
+
+    /// The server's pen devices, where it has both.
+    fn find_pen(conn: &RustConnection) -> Option<PenDevices> {
+        let xinput = conn
+            .extension_information(xinput::X11_EXTENSION_NAME)
+            .ok()??;
+        let xtest = conn
+            .extension_information(xtest::X11_EXTENSION_NAME)
+            .ok()??;
+        let devices = conn
+            .xinput_xi_query_device(xinput::Device::ALL)
+            .ok()?
+            .reply()
+            .ok()?;
+        let id = |name: &[u8]| {
+            let device = devices.infos.iter().find(|d| d.name == name)?;
+            u8::try_from(device.deviceid).ok()
+        };
+        Some(PenDevices {
+            ids: [id(PEN_DEVICES[0])?, id(PEN_DEVICES[1])?],
+            xtest_opcode: xtest.major_opcode,
+            xinput_event: xinput.first_event,
         })
     }
 
@@ -417,6 +468,56 @@ impl XLink for X11Link {
         if self
             .conn
             .xtest_fake_input(kind, button, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
+            .is_err()
+        {
+            self.mark_broken();
+        }
+    }
+
+    fn has_pen(&self) -> bool {
+        self.pen.is_some()
+    }
+
+    fn root_size(&self) -> Option<(u16, u16)> {
+        let reply = self
+            .check(
+                self.conn
+                    .get_geometry(self.root)
+                    .map_err(ReplyError::from)
+                    .and_then(|c| c.reply()),
+            )
+            .ok()?;
+        Some((reply.width, reply.height))
+    }
+
+    fn fake_pen(&self, eraser: bool, event: PenEvent, axes: PenAxes) {
+        let Some(pen) = &self.pen else { return };
+        let device = pen.ids[usize::from(eraser)];
+        let (kind, detail) = match event {
+            PenEvent::ProximityIn => (xinput::PROXIMITY_IN_EVENT, 0),
+            PenEvent::ProximityOut => (xinput::PROXIMITY_OUT_EVENT, 0),
+            PenEvent::Motion => (xinput::DEVICE_MOTION_NOTIFY_EVENT, 0),
+            PenEvent::Button(button, true) => (xinput::DEVICE_BUTTON_PRESS_EVENT, button),
+            PenEvent::Button(button, false) => (xinput::DEVICE_BUTTON_RELEASE_EVENT, button),
+        };
+        // XTestFakeInput with a DeviceValuator event behind its own, which x11rb's request
+        // cannot carry; 17 words in all.
+        let mut request = [0u8; 68];
+        request[0] = pen.xtest_opcode;
+        request[1] = xtest::FAKE_INPUT_REQUEST;
+        request[2..4].copy_from_slice(&17u16.to_ne_bytes());
+        request[4] = pen.xinput_event + kind;
+        request[5] = detail;
+        request[35] = device;
+        request[36] = pen.xinput_event + xinput::DEVICE_VALUATOR_EVENT;
+        request[37] = device;
+        request[42] = axes.len() as u8;
+        for (field, axis) in request[44..].as_chunks_mut().0.iter_mut().zip(axes) {
+            *field = axis.to_ne_bytes();
+        }
+        if self
+            .conn
+            .send_request_without_reply(&[IoSlice::new(&request)], Vec::new())
             .is_err()
         {
             self.mark_broken();

@@ -212,7 +212,7 @@ pub(crate) struct State {
     /// The highest pointer message number each connection has sent.
     pub pointer_seq: HashMap<ConnId, u64>,
     /// Each connection that sent a pen sample, and whether its pen is in range: the pen's tools
-    /// on the seat's tablet go when the connection does.
+    /// on the tablet go when the connection does.
     pub pens: HashMap<ConnId, bool>,
     pub pointer_echoes: HashMap<ConnId, PointerEcho>,
     /// The last caret message the pages were told, `caret,none` among them, for a page that
@@ -1089,10 +1089,15 @@ impl Dispatcher {
     }
 
     /// Whether this session takes a pen's pressure, tilt and eraser (`pn`): Wayland, whose seat
-    /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`).
-    /// The display config tells the page (`pen`); elsewhere a pen is the mouse.
+    /// has a tablet, other than a host session without a uinput one (`InputConfig::pen_tablet`),
+    /// and an X server with the images' pen devices (`XLink::has_pen`). The display config tells
+    /// the page (`pen`); elsewhere a pen is the mouse.
     pub fn pen_available(&self) -> bool {
-        self.finger_scroll_available() && self.cfg.pen_tablet
+        if self.cfg.is_wayland {
+            self.seat.is_some() && self.cfg.pen_tablet
+        } else {
+            self.x().is_some_and(|x| x.has_pen())
+        }
     }
 
     /// A touchpad's scroll on the Wayland seat, or its end with None, behind any key still

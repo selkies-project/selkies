@@ -237,8 +237,8 @@ pub struct PointerTracker {
     pub button_mask: u32,
     pub last_x: i32,
     pub last_y: i32,
-    /// Whether a delta moved the tracked position since the last absolute message, so the next
-    /// absolute position warps unconditionally.
+    /// Whether a delta, or a pen on the X server's tablet, moved the pointer since the last
+    /// absolute message, so the next absolute position warps unconditionally.
     pub stale: bool,
 }
 

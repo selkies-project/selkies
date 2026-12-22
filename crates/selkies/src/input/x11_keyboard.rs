@@ -981,6 +981,7 @@ pub(crate) mod testing {
     use std::time::Instant;
 
     use super::super::x11_link::{KeymapEvent, XCursorImage, XLink, XkbPlacement};
+    use super::super::x11_pen::{PenAxes, PenEvent};
 
     /// What a fake link records.
     #[derive(Default)]
@@ -996,6 +997,8 @@ pub(crate) mod testing {
         pub flushes: usize,
         pub motions: Vec<(i16, i16, bool)>,
         pub buttons: Vec<(u8, bool)>,
+        /// Every pen event as `(eraser, event, axes)`.
+        pub pens: Vec<(bool, PenEvent, PenAxes)>,
     }
 
     /// A fake X connection over a core keymap.
@@ -1005,6 +1008,8 @@ pub(crate) mod testing {
         pub recorded: Arc<Mutex<Recorded>>,
         pub start: Mutex<Instant>,
         pub pointer: Mutex<(i16, i16, u16)>,
+        /// The screen a pen's tablet spans; None for a server without one.
+        pub tablet: Option<(u16, u16)>,
     }
 
     impl FakeLink {
@@ -1020,6 +1025,7 @@ pub(crate) mod testing {
                 recorded: Arc::new(Mutex::new(Recorded::default())),
                 start: Mutex::new(Instant::now()),
                 pointer: Mutex::new((0, 0, 0)),
+                tablet: None,
             }
         }
 
@@ -1146,6 +1152,22 @@ pub(crate) mod testing {
         }
 
         fn xkb_lock_group(&self, _group: u8) {}
+
+        fn has_pen(&self) -> bool {
+            self.tablet.is_some()
+        }
+
+        fn root_size(&self) -> Option<(u16, u16)> {
+            self.tablet
+        }
+
+        fn fake_pen(&self, eraser: bool, event: PenEvent, axes: PenAxes) {
+            self.recorded
+                .lock()
+                .unwrap()
+                .pens
+                .push((eraser, event, axes));
+        }
 
         fn query_pointer(&self) -> Result<(i16, i16, u16), String> {
             Ok(*self.pointer.lock().unwrap())

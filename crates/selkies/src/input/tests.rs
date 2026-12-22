@@ -1679,7 +1679,7 @@ async fn pointer_echo_x11() {
 }
 
 /// A pen's sample: on the Wayland seat's tablet, its values held to their ranges, out of range
-/// when its connection leaves; on X11 the mouse a pen was before.
+/// when its connection leaves; on an X server without a tablet the mouse a pen was before.
 #[tokio::test]
 async fn pen() {
     let seat = Arc::new(FakeSeat::new(""));
@@ -1811,12 +1811,124 @@ async fn pen() {
 
     let link = Arc::new(FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]));
     let (h, _) = x11(link.clone());
-    assert!(!h.pen_available(), "X11 has no tablet to give a pen");
+    assert!(
+        !h.pen_available(),
+        "a stock X server has no tablet to give a pen"
+    );
     send(&h, &["pn,10,20,0.5,0,0,0,1,0", "pn,12,20,0.5,0,0,0,0,0"], A).await;
     assert_eq!(
         link.recorded.lock().unwrap().buttons,
         [(1, true), (1, false)],
         "the pen's contact is the left button there"
+    );
+}
+
+/// A pen on the X server's tablet: its axes over the whole screen, the tip and the barrel its
+/// buttons, the eraser a device of its own, and one pen at a time.
+#[tokio::test]
+async fn pen_on_x11() {
+    use super::x11_pen::PenEvent::{Button, Motion, ProximityIn, ProximityOut};
+    let mut link = FakeLink::new(us_core_keymap(), vec![50, 62, 37, 108]);
+    link.tablet = Some((2560, 720));
+    let link = Arc::new(link);
+    let (h, _) = x11(link.clone());
+    assert!(h.pen_available(), "the server's tablet takes a pen");
+    let pens = async |h: &Arc<Dispatcher>| {
+        h.x().unwrap().drain().await;
+        std::mem::take(&mut link.recorded.lock().unwrap().pens)
+    };
+    let events = |recorded: &[(bool, _, _)]| -> Vec<_> {
+        recorded
+            .iter()
+            .map(|(eraser, e, _)| (*eraser, *e))
+            .collect()
+    };
+
+    send(&h, &["pn,1280,360,0,0,0,0,0,0"], A).await;
+    let hover = [131_072, 131_072, 0, 0, 0, 450];
+    assert_eq!(
+        pens(&h).await,
+        [(false, ProximityIn, hover), (false, Motion, hover)],
+        "a hover comes into range and moves the pointer"
+    );
+    send(
+        &h,
+        &["pn,0,719,0.6,30,-20,45,1,1", "pn,2559,0,0.6,30,-20,135,1,1"],
+        A,
+    )
+    .await;
+    let (down, held) = (
+        [0, 261_780, 39_321, 30, -20, 675],
+        [262_042, 0, 39_321, 30, -20, -675],
+    );
+    assert_eq!(
+        pens(&h).await,
+        [
+            (false, Motion, down),
+            (false, Button(1, true), down),
+            (false, Button(3, true), down),
+            (false, Motion, held),
+        ],
+        "the contact is button 1 and the barrel the right button, with the axes"
+    );
+    send(&h, &["pn,5,5,0.5,0,0,0,1,0"], Some(2)).await;
+    assert!(
+        pens(&h).await.is_empty(),
+        "another browser's pen waits for the one that touches"
+    );
+    send(&h, &["pn,10,10,0.5,0,0,0,3,0"], A).await;
+    assert_eq!(
+        events(&pens(&h).await),
+        [
+            (false, Button(1, false)),
+            (false, Button(3, false)),
+            (false, ProximityOut),
+            (true, ProximityIn),
+            (true, Motion),
+            (true, Button(1, true)),
+        ],
+        "a pen turned over leaves as the pen and comes back as the eraser"
+    );
+    h.release_conn(2);
+    assert!(
+        pens(&h).await.is_empty(),
+        "another connection's leaving leaves the pen"
+    );
+    h.release_conn(A.unwrap());
+    assert_eq!(
+        events(&pens(&h).await),
+        [(true, Button(1, false)), (true, ProximityOut)],
+        "a pen's connection leaving takes it out of range"
+    );
+    send(&h, &["pn,5,5,0,0,0,0,0,0"], Some(2)).await;
+    send(&h, &["pn,6,6,0,0,0,0,0,0"], A).await;
+    assert_eq!(
+        events(&pens(&h).await),
+        [
+            (false, ProximityIn),
+            (false, Motion),
+            (false, ProximityOut),
+            (false, ProximityIn),
+            (false, Motion),
+        ],
+        "a pen that only hovers gives way to another"
+    );
+    h.release_mouse_buttons().await;
+    assert_eq!(
+        events(&pens(&h).await),
+        [(false, ProximityOut)],
+        "releasing held input takes the pen out of range"
+    );
+
+    send(&h, &["m,100,100,0,0", "pn,300,300,0,0,0,0,0,0"], A).await;
+    link.recorded.lock().unwrap().motions.clear();
+    send(&h, &["m,100,100,0,0"], A).await;
+    h.x().unwrap().drain().await;
+    let recorded = link.recorded.lock().unwrap();
+    assert_eq!(
+        (recorded.motions.as_slice(), recorded.buttons.as_slice()),
+        ([(100, 100, false)].as_slice(), [].as_slice()),
+        "the mouse returns to its position after a pen, which presses no button of the mouse's"
     );
 }
 

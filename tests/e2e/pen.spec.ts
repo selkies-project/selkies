@@ -7,10 +7,11 @@
 // A browser's pen on the session's tablet: Chromium's DevTools input drives a
 // pen with pressure, tilt and twist over the stream, and a Wayland client
 // bound to the seat's tablet reports what its tool got. A client that bound
-// no tablet gets the same pen as the pointer, and an X11 session, which has no
-// tablet, does not ask the page for pens at all. Under the window manager,
+// no tablet gets the same pen as the pointer. Under the window manager,
 // Xwayland turns the tablet into XInput2 devices whose valuators carry the
-// pressure to X11 applications.
+// pressure to X11 applications. An X11 session gives the pen to the devices the
+// images' Xvfb has for it; on a server without them it does not ask the page
+// for pens at all.
 import { spawn, spawnSync } from 'node:child_process';
 
 import type { CDPSession, Page } from '@playwright/test';
@@ -26,6 +27,8 @@ const WL_SOCKET = 'wayland-1';
 // The tablet-v2 tool types the observer reports.
 const PEN = 0x140, ERASER = 0x141;
 const PRESSURE_MAX = 65535;
+// The devices the images' Xvfb has for a pen (addons/base/patches/xvfb-tablet.patch).
+const X11_PEN = 'Xvfb pen stylus', X11_ERASER = 'Xvfb pen eraser';
 
 /** An eraser's stroke over the stream, its events dispatched where the page listens. */
 const ERASER_JS = `(() => {
@@ -186,24 +189,101 @@ async function runXwayland(res: Checks, host: Host): Promise<void> {
     }
 }
 
-async function runX11(res: Checks, host: Host): Promise<void> {
-    const { url } = await host.start({ label: 'x11', mode: 'websockets' });
-    const [page, close] = await openPage(url, 'websockets');
+/** An XInput event of a pen device: its kind and its axes in order, x, y, pressure, tilt x and y, and wheel. */
+interface PenDeviceEvent { kind: string; axes: number[] }
+
+/** Follow a pen device's XInput events, proximity among them, which XInput2 does not report. */
+function followPenDevice(name: string, env: NodeJS.ProcessEnv): { events: () => PenDeviceEvent[]; kill: () => void } {
+    const child = spawn('xinput', ['test', '-proximity', name], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => { out += chunk.toString(); });
+    return {
+        events: () => out.split('\n').filter((line) => line.includes('a[0]')).map((line) => ({
+            kind: line.slice(0, line.indexOf('a[0]')).trim().replace(/\s+/g, ' '),
+            axes: [...line.matchAll(/a\[\d\]=(-?\d+)/g)].map((m) => Number(m[1])),
+        })),
+        kill: () => { child.kill(); },
+    };
+}
+
+/** The screen pixel a pen device's x and y axes name. */
+async function screenPixel(host: Host, axes: readonly number[]): Promise<[number, number]> {
+    const [width, height] = (await host.rootSize()) ?? [0, 0];
+    return [Math.floor(((axes[0] ?? 0) * width) / 262144), Math.floor(((axes[1] ?? 0) * height) / 262144)];
+}
+
+async function runX11(res: Checks, host: Host, mode: string): Promise<void> {
+    const label = `x11-${mode}`;
+    const { url } = await host.start({ label, mode });
+    const env = { ...process.env, DISPLAY: process.env.E2E_DISPLAY };
+    const listing = spawnSync('xinput', ['list', '--name-only'], { env, encoding: 'utf8' }).stdout ?? '';
+    const tablet = listing.includes(X11_PEN) && listing.includes(X11_ERASER);
+    const [page, close] = await openPage(url, mode);
+    let closed = false;
+    const watched = tablet ? [X11_PEN, X11_ERASER].map((name) => followPenDevice(name, env)) : [];
+    const [tip, eraser] = watched;
     try {
-        res.check('x11: video flowing', Boolean(await waitVideo(page, 'websockets')));
-        res.check('x11: the page keeps pens on the mouse path', (await pagePen(page)) === false);
-    } finally {
+        res.check(`${label}: video flowing`, Boolean(await waitVideo(page, mode)));
+        res.check(`${label}: the page sends pens as pens where the server has a tablet`, (await pagePen(page)) === tablet, listing.split('\n'));
+        if (!tip || !eraser) {
+            res.skip(`${label}: the pen's strokes`, `the X server has no ${X11_PEN}`);
+            return;
+        }
+        const cdp = await page.context().newCDPSession(page);
+        const core = await host.watchInput();
+        await stroke(cdp, 0.6);
+        const drawn = tip.events();
+        const kinds = drawn.map((e) => e.kind);
+        res.check(`${label}: the pen comes into proximity, touches and lifts`,
+            kinds[0] === 'proximity in' && kinds.includes('button press 1') && kinds.includes('button release 1'), kinds);
+        const down = drawn.find((e) => e.kind === 'button press 1')?.axes ?? [];
+        res.check(`${label}: the tip touches with its pressure, tilt and twist`,
+            near(down[2], 0.6 * PRESSURE_MAX, 2) && down[3] === 30 && down[4] === -20 && down[5] === (45 + 90) * 5, down);
+        const pixel = await screenPixel(host, down);
+        res.check(`${label}: where the page's pen is`, near(pixel[0], 640, 1) && near(pixel[1], 360, 1), pixel);
+        const at = await host.pointer();
+        res.check(`${label}: the pointer follows it`, near(at?.[0], 700, 1) && near(at?.[1], 380, 1), at);
+        const buttons = (await core.events()).filter((e) => e.kind.startsWith('Button'));
+        res.check(`${label}: a client that knows no tablet gets the left button`,
+            buttons.map((e) => `${e.kind} ${e.detail}`).join() === 'ButtonPress 1,ButtonRelease 1', buttons);
+        await core.release();
+
+        await cdp.send('Runtime.evaluate', { expression: ERASER_JS });
+        await sleep(300);
+        res.check(`${label}: the eraser end touches as the eraser`,
+            eraser.events().some((e) => e.kind === 'button press 1' && near(e.axes[2], 0.5 * PRESSURE_MAX, 2)), eraser.events());
+        await pen(cdp, 'mouseMoved', 500, 300);
+        await sleep(300);
+        res.check(`${label}: and leaves proximity as the pen comes back`,
+            eraser.events().at(-1)?.kind === 'proximity out' && tip.events().at(-1)?.kind === 'motion',
+            [eraser.events().at(-1), tip.events().at(-1)]);
+
+        const second = await page.context().newPage();
+        await second.goto(`${url}/#display2-right`, { waitUntil: 'load' });
+        res.check(`${label}: video flowing on a second display`, Boolean(await waitVideo(second, mode)) && (await pagePen(second)) === true);
+        const from = tip.events().length;
+        await stroke(await second.context().newCDPSession(second), 0.6);
+        const there = tip.events().slice(from).find((e) => e.kind === 'button press 1')?.axes ?? [];
+        const beside = await screenPixel(host, there);
+        res.check(`${label}: a second display's pen touches on that display`, near(beside[0], 1280 + 640, 1) && near(beside[1], 360, 1), beside);
+
+        closed = true;
         await close();
+        for (const until = Date.now() + 15_000; tip.events().at(-1)?.kind !== 'proximity out' && Date.now() < until;) await sleep(250);
+        res.check(`${label}: the page leaving takes its pen out of proximity`, tip.events().at(-1)?.kind === 'proximity out', tip.events().at(-1));
+    } finally {
+        for (const device of watched) device.kill();
+        if (!closed) await close();
         await host.stop();
     }
 }
 
-for (const which of ['wl-websockets', 'wl-webrtc', 'xwayland', 'x11']) {
+for (const which of ['wl-websockets', 'wl-webrtc', 'xwayland', 'x11-websockets', 'x11-webrtc']) {
     test(which, async () => {
         const res = new Checks(`pen-${which}`);
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            if (which === 'x11') await runX11(res, host);
+            if (which.startsWith('x11-')) await runX11(res, host, which.slice(4));
             else if (which === 'xwayland') await runXwayland(res, host);
             else await runWayland(res, host, which.slice(3));
         } finally {

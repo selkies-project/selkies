@@ -6416,8 +6416,8 @@ export class Input {
 
     /**
      * Sets whether the session takes a pen as a pen: the display config's
-     * `pen`, a Wayland session's, whose seat has a tablet. There a pen's
-     * events go out as `pn` with its pressure, tilt, twist and eraser
+     * `pen`, where the Wayland seat or the X server has a tablet. There a
+     * pen's events go out as `pn` with its pressure, tilt, twist and eraser
      * (`_penFields`); elsewhere, and under pointer lock, a pen stays the mouse.
      * @param enabled
      */

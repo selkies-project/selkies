@@ -67,6 +67,7 @@ pub mod seat;
 pub mod wayland_keymap;
 pub mod x11_keyboard;
 pub mod x11_link;
+pub mod x11_pen;
 pub mod x11_worker;
 
 #[cfg(test)]

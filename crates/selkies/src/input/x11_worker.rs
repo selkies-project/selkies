@@ -31,20 +31,28 @@ use tokio::sync::oneshot;
 
 use super::x11_keyboard::XTestKeyboard;
 use super::x11_link::XLink;
+use super::x11_pen::XPen;
 
 /// X reply wait on the input connection. Generous: no healthy round trip comes near it, so it
 /// fires only on an unresponsive server (bounded stall and reconnect).
 pub const X_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The state the X thread owns: the keyboard shim over the shared connection.
+/// The state the X thread owns: the keyboard shim over the shared connection, and the pen in
+/// range of the server's tablet.
 pub struct XState {
     pub keyboard: XTestKeyboard<Arc<dyn XLink>>,
+    pub pen: XPen,
 }
 
 impl XState {
     /// The connection, for pointer, cursor, and query jobs.
     pub fn link(&self) -> &Arc<dyn XLink> {
         self.keyboard.link()
+    }
+
+    /// Report a pen's sample on the server's tablet.
+    pub fn pen_sample(&mut self, sample: &pixelflux::PenSample) {
+        self.pen.sample(&**self.keyboard.link(), sample);
     }
 }
 
@@ -89,6 +97,20 @@ impl<T: XLink + ?Sized> XLink for Arc<T> {
     }
     fn fake_button(&self, button: u8, down: bool) {
         (**self).fake_button(button, down)
+    }
+    fn has_pen(&self) -> bool {
+        (**self).has_pen()
+    }
+    fn root_size(&self) -> Option<(u16, u16)> {
+        (**self).root_size()
+    }
+    fn fake_pen(
+        &self,
+        eraser: bool,
+        event: super::x11_pen::PenEvent,
+        axes: super::x11_pen::PenAxes,
+    ) {
+        (**self).fake_pen(eraser, event, axes)
     }
     fn flush(&self) {
         (**self).flush()
@@ -149,6 +171,7 @@ impl XWorker {
             .spawn(move || {
                 let mut state = XState {
                     keyboard: XTestKeyboard::new(link),
+                    pen: XPen::default(),
                 };
                 loop {
                     let wait = state
@@ -188,6 +211,11 @@ impl XWorker {
     /// Whether the connection has broken, read without a job, so a hung thread cannot hide it.
     pub fn broken(&self) -> bool {
         self.link.broken()
+    }
+
+    /// Whether the server has a tablet to give a pen.
+    pub fn has_pen(&self) -> bool {
+        self.link.has_pen()
     }
 
     /// Give the connection up now: a job blocked on a reply wakes with an error, so a hung
