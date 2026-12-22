@@ -546,8 +546,18 @@ impl Rig {
     }
 
     /// A real peer of the service's engine, stopping at its offer; `begin` gives it a signaling
-    /// client, whose relay finds no such peer and drops the offer.
+    /// client, whose relay finds no such peer and drops the offer. That client connects in its own
+    /// time, and an offer it cannot take ends the peer, so one it can is waited for.
     async fn peer(&self, id: &str, client_type: ClientType, display: &str) {
+        for _ in 0..1000 {
+            if EngineHost::send_sdp(&*self.service, "offer", "", id)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.service
             .engine
             .start_rtc_connection(PeerRequest::new(id, client_type, display))
