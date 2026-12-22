@@ -144,7 +144,8 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import type { AutoStreamBox } from './lib/stream-density.ts';
 import {
   createFileUploader
 } from './lib/file-upload.ts';
@@ -3651,9 +3652,17 @@ const updateCanvasImageRendering = (): void => {
     return;
   }
   const dpr = window.devicePixelRatio || 1;
-  if (isSharedMode || window.manual_resolution || Math.abs(streamDensity() - dpr) > 1e-6) {
+  const box = canvas.getBoundingClientRect();
+  const cssWidth = box.width > 0 ? box.width : (parseFloat(canvas.style.width) || 0);
+  const cssHeight = box.height > 0 ? box.height : (parseFloat(canvas.style.height) || 0);
+  const isOneToOne = !isSharedMode && !window.manual_resolution
+    && Math.abs(streamDensity() - dpr) <= 1e-6
+    && canvas.width > 0 && canvas.height > 0
+    && cssWidth > 0 && cssHeight > 0
+    && streamFillsBox(canvas.width, canvas.height, cssWidth, cssHeight, dpr);
+  if (!isOneToOne) {
     if (canvas.style.imageRendering !== 'auto') {
-      console.log("Smoothing enabled for manual resolution, high-DPR scaling, or shared mode.");
+      console.log("Smoothing enabled for manual resolution, high-DPR scaling, alignment mismatch, or shared mode.");
       canvas.style.imageRendering = 'auto';
     }
   } else {
@@ -4493,13 +4502,47 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
 }
 
 /**
+ * Lays the canvas over `box` (`autoStreamBox`). At exact 1:1 (`box.exact`),
+ * the input overlay is placed over the whole container so a mouse thrown to
+ * the window's edge still reaches the session there, clamped to the stream;
+ * otherwise the overlay follows `box`. Sets `streamResolutionDiverged` when
+ * the container margin or the buffer-to-box fill exceeds `STREAM_FILL_TOLERANCE`.
+ * @param box Where the canvas goes.
+ * @param containerWidth In CSS pixels.
+ * @param containerHeight In CSS pixels.
+ * @param density Stream pixels per CSS pixel the request was built with.
+ */
+function placeAutoCanvas(box: AutoStreamBox, containerWidth: number, containerHeight: number, density: number): void {
+  if (!canvas) return;
+  const place = (style: CSSStyleDeclaration, left: number, top: number, width: number, height: number): void => {
+    style.position = 'absolute';
+    style.left = `${left}px`;
+    style.top = `${top}px`;
+    style.width = `${width}px`;
+    style.height = `${height}px`;
+  };
+  place(canvas.style, box.left, box.top, box.width, box.height);
+  canvas.style.objectFit = 'fill';
+  canvas.style.display = 'block';
+  const overlayInput = document.getElementById('overlayInput');
+  if (overlayInput) {
+    if (box.exact) place(overlayInput.style, 0, 0, containerWidth, containerHeight);
+    else place(overlayInput.style, box.left, box.top, box.width, box.height);
+  }
+  const margin = Math.max(containerWidth - box.width, containerHeight - box.height) * (window.devicePixelRatio || 1);
+  window.streamResolutionDiverged = margin > STREAM_FILL_TOLERANCE
+    || !streamFillsBox(canvas.width, canvas.height, box.width, box.height, density);
+}
+
+/**
  * Sizes the canvas for the stream's own resolution: the backing buffer at the
  * DPR-scaled size, raised to the operator's floor as the request is
- * (`floorRequest`), and the CSS box at the stream size, centered in the
- * container, with the overlay input following. Where the buffer's alignment
- * leaves it short of the box, or the floor past it, input maps through the box
- * (`streamResolutionDiverged`). The per-row JPEG stripe ids are reset as in
- * applyManualCanvasStyle.
+ * (`floorRequest`), and the CSS box centered in the container via
+ * `placeAutoCanvas` (with the overlay covering the whole container at exact 1:1
+ * or following the box otherwise). Where the container margin, buffer
+ * alignment, or floor leaves the stream short of or past the box, input maps
+ * through the box (`streamResolutionDiverged`). The per-row JPEG stripe ids
+ * are reset as in applyManualCanvasStyle.
  * @param streamWidth
  * @param streamHeight
  */
@@ -4513,6 +4556,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
   canvasGeomDirty = true;
 
   const dpr = streamDensity();
+  const deviceDpr = window.devicePixelRatio || 1;
   const [internalBufferWidth, internalBufferHeight] =
     floorRequest([alignResolution(streamWidth * dpr), alignResolution(streamHeight * dpr)]);
 
@@ -4522,53 +4566,23 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
     console.log(`Canvas internal buffer reset to: ${internalBufferWidth}x${internalBufferHeight}`);
     syncWireGeom();
   }
-  window.streamResolutionDiverged =
-    !streamFillsBox(internalBufferWidth, internalBufferHeight, streamWidth, streamHeight, dpr);
-
-  const cssWidth = `${streamWidth}px`;
-  const cssHeight = `${streamHeight}px`;
-
-  canvas.style.width = cssWidth;
-  canvas.style.height = cssHeight;
-
-  const overlayInput = document.getElementById('overlayInput');
-  if (overlayInput) {
-      overlayInput.style.width = cssWidth;
-      overlayInput.style.height = cssHeight;
-      overlayInput.style.position = 'absolute';
-  }
-
   const container = canvas.parentElement;
-  if (container) {
-    const containerWidth = container.clientWidth;
-    const containerHeight = container.clientHeight;
+  const containerRect = container?.getBoundingClientRect();
+  const containerWidth = containerRect && containerRect.width > 0 ? containerRect.width : streamWidth;
+  const containerHeight = containerRect && containerRect.height > 0 ? containerRect.height : streamHeight;
+  const box = autoStreamBox({
+    streamWidth: internalBufferWidth,
+    streamHeight: internalBufferHeight,
+    containerWidth,
+    containerHeight,
+    targetWidth: streamWidth,
+    targetHeight: streamHeight,
+    dpr: deviceDpr,
+    allowExact: !isSharedMode && !window.manual_resolution && Math.abs(dpr - deviceDpr) <= 1e-6,
+  });
 
-    const leftOffset = Math.floor((containerWidth - streamWidth) / 2);
-    const topOffset = Math.floor((containerHeight - streamHeight) / 2);
-
-    canvas.style.position = 'absolute';
-    canvas.style.top = `${topOffset}px`;
-    canvas.style.left = `${leftOffset}px`;
-    
-    if (overlayInput) {
-        overlayInput.style.top = `${topOffset}px`;
-        overlayInput.style.left = `${leftOffset}px`;
-    }
-
-    console.log(`Reset canvas CSS to ${streamWidth}px x ${streamHeight}px, Pos ${leftOffset},${topOffset}, object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
-  } else {
-    canvas.style.position = 'absolute';
-    canvas.style.top = '0px';
-    canvas.style.left = '0px';
-    if (overlayInput) {
-        overlayInput.style.top = '0px';
-        overlayInput.style.left = '0px';
-    }
-    console.log(`Reset canvas CSS to ${streamWidth}px x ${streamHeight}px, Pos 0,0 (no parent metrics), object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
-  }
-
-  canvas.style.objectFit = 'fill';
-  canvas.style.display = 'block';
+  placeAutoCanvas(box, containerWidth, containerHeight, dpr);
+  console.log(`Reset canvas CSS to ${box.width}px x ${box.height}px, Pos ${box.left},${box.top}, object-fit: fill. Buffer: ${internalBufferWidth}x${internalBufferHeight}`);
   updateCanvasImageRendering();
   syncSinkToCanvasStyle();
 
@@ -9611,16 +9625,48 @@ class WorkerWebSocket {
                    resetCanvasStyle(lastRequestedStreamRes![2], lastRequestedStreamRes![3]);
                  } else {
                    console.log(`Server realized stream resolution ${appliedWidth}x${appliedHeight} (canvas buffer ${canvas.width}x${canvas.height}); reconciling.`);
-                   // CSS times the density no longer equals server pixels: input routes through the canvas box.
-                   window.streamResolutionDiverged = true;
                    if (window.manual_resolution) {
+                     window.streamResolutionDiverged = true;
                      manual_width = bufferWidth;
                      manual_height = bufferHeight;
                      applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
                    } else {
-                     // +0.5 keeps the divide/multiply round trip on a fractional density
-                     // from flooring one even step below the realized size.
-                     applyManualCanvasStyle((bufferWidth + 0.5) / dprUsed, (bufferHeight + 0.5) / dprUsed, true);
+                     const deviceDpr = window.devicePixelRatio || 1;
+                     const container = canvas.parentElement;
+                     const containerRect = container?.getBoundingClientRect();
+                     const fallbackW = (bufferWidth + 0.5) / dprUsed;
+                     const fallbackH = (bufferHeight + 0.5) / dprUsed;
+                     const containerW = containerRect && containerRect.width > 0 ? containerRect.width : fallbackW;
+                     const containerH = containerRect && containerRect.height > 0 ? containerRect.height : fallbackH;
+                     const box = autoStreamBox({
+                       streamWidth: bufferWidth,
+                       streamHeight: bufferHeight,
+                       containerWidth: containerW,
+                       containerHeight: containerH,
+                       targetWidth: fallbackW,
+                       targetHeight: fallbackH,
+                       dpr: deviceDpr,
+                       allowExact: !isSharedMode && Math.abs(dprUsed - deviceDpr) <= 1e-6,
+                     });
+                     if (box.exact) {
+                       lastDrawnJpegStripeFrameId = {};
+                       canvasGeomDirty = true;
+                       canvas.width = bufferWidth;
+                       canvas.height = bufferHeight;
+                       syncWireGeom();
+                       placeAutoCanvas(box, containerW, containerH, dprUsed);
+                       updateCanvasImageRendering();
+                       syncSinkToCanvasStyle();
+                       if (window.webrtcInput && typeof window.webrtcInput.resize === 'function') {
+                         window.webrtcInput.resize();
+                       }
+                     } else {
+                       // CSS times the density no longer equals server pixels: input routes through the canvas box.
+                       window.streamResolutionDiverged = true;
+                       // +0.5 keeps the divide/multiply round trip on a fractional density
+                       // from flooring one even step below the realized size.
+                       applyManualCanvasStyle(fallbackW, fallbackH, true);
+                     }
                    }
                  }
                }

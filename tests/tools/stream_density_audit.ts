@@ -21,7 +21,7 @@ const page = { devicePixelRatio: 2 } satisfies StandIn<Window>;
 Object.assign(globalThis, { window: page });
 
 const { streamDensity, publishedScale, autoScalingDpi, resolutionScalingDpi,
-        DPI_STOPS, capStreamSize, floorStreamSize, STREAM_SIDE_CAP } = await import(
+        DPI_STOPS, capStreamSize, floorStreamSize, autoStreamBox, STREAM_SIDE_CAP } = await import(
     '../../web/selkies-web-core/lib/stream-density.ts');
 
 let failed = 0;
@@ -271,6 +271,92 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
         }
     }
     check('across sizes: the floor reached or the cap met, within the cap, aligned, the aspect ratio kept to a step a side', worst === '', worst);
+}
+
+{
+    const exact = autoStreamBox({
+        streamWidth: 1920, streamHeight: 1080,
+        containerWidth: 1920, containerHeight: 1080,
+        targetWidth: 1920, targetHeight: 1080, dpr: 1,
+    });
+    check('autoStreamBox exact fit keeps 1:1 size at (0, 0)',
+        exact.exact && exact.width === 1920 && exact.height === 1080 && exact.left === 0 && exact.top === 0,
+        JSON.stringify(exact));
+
+    for (const gap of [1, 8, 15]) {
+        const short = autoStreamBox({
+            streamWidth: 1920 - gap, streamHeight: 1080 - gap,
+            containerWidth: 1920, containerHeight: 1080,
+            targetWidth: 1920, targetHeight: 1080, dpr: 1,
+        });
+        const expectedOffset = Math.floor(gap / 2); // an odd pixel goes right and down
+        check(`autoStreamBox ${gap}px short draws 1:1 and centers`,
+            short.exact && short.width === 1920 - gap && short.height === 1080 - gap
+            && short.left === expectedOffset && short.top === expectedOffset,
+            JSON.stringify(short));
+    }
+
+    const outside = autoStreamBox({
+        streamWidth: 1920 - 17, streamHeight: 1080,
+        containerWidth: 1920, containerHeight: 1080,
+        targetWidth: 1920, targetHeight: 1080, dpr: 1,
+    });
+    check('autoStreamBox >16px short falls back to target box',
+        !outside.exact && outside.width === 1920 && outside.height === 1080 && outside.left === 0 && outside.top === 0,
+        JSON.stringify(outside));
+
+    // Fractional DPR: 1672x937 CSS @ 1.5 DPR = 2508x1405.5 device px; realized 2504x1404 (gap 4x1.5 px).
+    const fractional = autoStreamBox({
+        streamWidth: 2504, streamHeight: 1404,
+        containerWidth: 1672, containerHeight: 937,
+        targetWidth: 1672, targetHeight: 937, dpr: 1.5,
+    });
+    const fracOk = fractional.exact
+        && Math.abs(fractional.width * 1.5 - 2504) < 1e-6
+        && Math.abs(fractional.height * 1.5 - 1404) < 1e-6
+        && Math.abs(fractional.left * 1.5 - 2) < 1e-6
+        && Math.abs(fractional.top) < 1e-6;
+    check('autoStreamBox fractional DPR snaps 1:1 size and centering to whole device pixels',
+        fracOk, JSON.stringify(fractional));
+
+    // Fractional DPR rounding tolerance (-0.5 device px): 1406 vs 1405.5 device px.
+    const fracHalfOver = autoStreamBox({
+        streamWidth: 2508, streamHeight: 1406,
+        containerWidth: 1672, containerHeight: 937,
+        targetWidth: 1672, targetHeight: 937, dpr: 1.5,
+    });
+    check('autoStreamBox allows -0.5 device px fractional-DPR rounding without clamping to fallback',
+        fracHalfOver.exact && fracHalfOver.top === 0, JSON.stringify(fracHalfOver));
+
+    // Larger than container (e.g. floored stream or pre-resize shrink) falls back to target box.
+    const larger = autoStreamBox({
+        streamWidth: 1280, streamHeight: 720,
+        containerWidth: 1000, containerHeight: 600,
+        targetWidth: 1000, targetHeight: 600, dpr: 1,
+    });
+    check('autoStreamBox stream larger than container falls back to target box',
+        !larger.exact && larger.width === 1000 && larger.height === 600 && larger.left === 0 && larger.top === 0,
+        JSON.stringify(larger));
+
+    const disallowed = autoStreamBox({
+        streamWidth: 1908, streamHeight: 1072,
+        containerWidth: 1920, containerHeight: 1080,
+        targetWidth: 1920, targetHeight: 1080, dpr: 1, allowExact: false,
+    });
+    check('autoStreamBox allowExact=false falls back to target box',
+        !disallowed.exact && disallowed.width === 1920 && disallowed.height === 1080,
+        JSON.stringify(disallowed));
+
+    // Capped auto-resolution target smaller than container centers the fallback box.
+    const cappedFallback = autoStreamBox({
+        streamWidth: 4080, streamHeight: 2096,
+        containerWidth: 2560, containerHeight: 1316,
+        targetWidth: 2040, targetHeight: 1048, dpr: 2,
+    });
+    check('autoStreamBox capped fallback centers within larger container',
+        !cappedFallback.exact && cappedFallback.width === 2040 && cappedFallback.height === 1048
+        && cappedFallback.left === 260 && cappedFallback.top === 134,
+        JSON.stringify(cappedFallback));
 }
 
 console.log(`\n[stream-density] ${failed ? 'FAILED' : 'OK'}`);

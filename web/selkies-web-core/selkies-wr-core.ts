@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -1154,13 +1154,13 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/**
 	 * Picks the video's `image-rendering`: pixelated with anti-aliasing off or
-	 * at 1:1, `auto` (smoothed) when scaled. 1:1 is the stream's own size
-	 * matching the box in device pixels to within the resize alignment (a
-	 * mode's cell, the 16-pixel aligned request), so a pinned resolution, one
-	 * not yet realized, or a manual one scaled to fit stays smoothed. Only
-	 * Chromium takes it: its compositor resamples a smoothed video every frame,
-	 * which costs a software compositor a frame of latency, while Firefox's
-	 * draws a nearest-sampled video slower than a smoothed one.
+	 * when the video is genuinely 1:1 with its box in device pixels (within
+	 * 0.5 px, matching `streamFillsBox`), `auto` (smoothed) when scaled.
+	 * Allowing a larger tolerance here causes Chromium's nearest-neighbor
+	 * scaling to duplicate or drop rows/columns across a few-pixel alignment
+	 * gap. Only Chromium takes it: its compositor resamples a smoothed video
+	 * every frame, which costs a software compositor a frame of latency, while
+	 * Firefox's draws a nearest-sampled video slower than a smoothed one.
 	 */
 	function updateVideoImageRendering(): void{
 		if (!videoElement) return;
@@ -1173,8 +1173,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		const dpr = window.devicePixelRatio || 1;
 		const box = videoElement.getBoundingClientRect();
-		const isOneToOne = isChromium && Math.abs(videoElement.videoWidth - box.width * dpr) <= 16
-			&& Math.abs(videoElement.videoHeight - box.height * dpr) <= 16;
+		const isOneToOne = isChromium
+			&& streamFillsBox(videoElement.videoWidth, videoElement.videoHeight, box.width, box.height, dpr);
 		if (isOneToOne) {
 			if (videoElement.style.imageRendering !== 'pixelated') {
 				console.log("Setting video rendering to 'pixelated' for sharp display.");
@@ -1647,10 +1647,51 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function updateStreamDivergence(): void {
 		if (!videoElement) return;
-		const { videoWidth, videoHeight, offsetWidth, offsetHeight } = videoElement;
-		if (!(videoWidth > 0 && videoHeight > 0 && offsetWidth > 0 && offsetHeight > 0)) return;
+		const { videoWidth, videoHeight } = videoElement;
+		const box = videoElement.getBoundingClientRect();
+		if (!(videoWidth > 0 && videoHeight > 0 && box.width > 0 && box.height > 0)) return;
+		const dpr = window.devicePixelRatio || 1;
+		const container = videoElement.parentElement?.getBoundingClientRect() ?? box;
+		const margin = Math.max(container.width - box.width, container.height - box.height) * dpr;
 		window.streamResolutionDiverged =
-			!streamFillsBox(videoWidth, videoHeight, offsetWidth, offsetHeight, streamDensity());
+			margin > STREAM_FILL_TOLERANCE || !streamFillsBox(videoWidth, videoHeight, box.width, box.height, streamDensity());
+	}
+
+	/**
+	 * Applies CSS box geometry for the auto-resolution `<video>` element.
+	 * When a decoded frame fits within the alignment margin (0..16 device px
+	 * under the container, allowing -0.5 px for fractional-DPR rounding), sizes
+	 * the box to exact 1:1 physical pixels (`videoWidth / dpr` x `videoHeight / dpr`,
+	 * snapped to whole device pixels and centered) rather than stretching with
+	 * `object-fit: fill`, eliminating nearest-neighbor column/row duplication
+	 * while keeping sharp 1:1 rendering. Frames larger than the container fall
+	 * back to filling the target box (smoothed via `image-rendering: auto`)
+	 * rather than overflowing and clipping edges.
+	 */
+	function applyAutoVideoStyle(targetWidth: number, targetHeight: number): void {
+		if (!videoElement) return;
+		const dpr = window.devicePixelRatio || 1;
+		const container = videoElement.parentElement;
+		const containerRect = container?.getBoundingClientRect();
+		const containerW = containerRect && containerRect.width > 0 ? containerRect.width : targetWidth;
+		const containerH = containerRect && containerRect.height > 0 ? containerRect.height : targetHeight;
+		const { videoWidth, videoHeight } = videoElement;
+		const box = autoStreamBox({
+			streamWidth: videoWidth,
+			streamHeight: videoHeight,
+			containerWidth: containerW,
+			containerHeight: containerH,
+			targetWidth,
+			targetHeight,
+			dpr,
+			allowExact: !isSharedMode && !window.manualResolution && Math.abs(streamDensity() - dpr) <= 1e-6,
+		});
+		videoElement.style.position = 'absolute';
+		videoElement.style.width = `${box.width}px`;
+		videoElement.style.height = `${box.height}px`;
+		videoElement.style.top = `${box.top}px`;
+		videoElement.style.left = `${box.left}px`;
+		videoElement.style.objectFit = 'fill';
 	}
 
 	/**
@@ -1677,12 +1718,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			console.log(`Video Element set to: ${logicalWidth}x${logicalHeight}`);
 		}
 
-		videoElement.style.position = 'absolute';
-		videoElement.style.width = `${Math.round(targetWidth)}px`;
-		videoElement.style.height = `${Math.round(targetHeight)}px`;
-		videoElement.style.top = '0px';
-		videoElement.style.left = '0px';
-		videoElement.style.objectFit = 'fill';
+		applyAutoVideoStyle(targetWidth, targetHeight);
 		updateStreamDivergence();
 		updateVideoImageRendering();
 		console.log(`Resized to window resolution: ${logicalWidth}x${logicalHeight} (css ${targetWidth}x${targetHeight})`);
@@ -3201,6 +3237,11 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				updateStatusDisplay();
 			});
 			videoElement.addEventListener('resize', (): void => {
+				if (!isSharedMode && !window.manualResolution && input) {
+					const raw = input.getWindowResolution();
+					const capped = capStreamSize(raw[0], raw[1], STREAM_SIDE_CAP / streamDensity());
+					applyAutoVideoStyle(capped[0], capped[1]);
+				}
 				updateStreamDivergence();
 				if (!isSharedMode) updateVideoImageRendering();
 				// The realized buffer just settled. A resize that did not change the
