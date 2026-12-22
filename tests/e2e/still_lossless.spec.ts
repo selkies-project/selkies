@@ -25,7 +25,8 @@
 // leaves unscaled. The tiles' canvas is held to the box of the element showing
 // the video as well. A -toggled suffix leaves the server on its default (off)
 // and turns the setting on from the page, as the dashboard's switch does: the
-// display's capture restarts with the tiles.
+// display's capture restarts with the tiles; and off again at the end, where
+// the tiles both pages show go at once rather than cover the video for good.
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -167,6 +168,16 @@ async function colorAt(page: Page, place: Placement, dpr: number, x: number, y: 
     return rgbAt(shot, 0, 0);
 }
 
+/** Turns the setting on or off from the page, as the dashboard's switch does. */
+async function setLossless(page: Page, on: boolean): Promise<void> {
+    await within(page.evaluate((video_lossless_still: boolean) =>
+        window.postMessage({ type: 'settings', settings: { video_lossless_still } }, window.location.origin), on));
+}
+
+/** The server's line once the switch restarts the display's capture. */
+const restarts = (mode: string, on: boolean): string => mode === 'webrtc'
+    ? `video_lossless_still -> ${on}; restarting screen capture` : 'Restarting its capture stream';
+
 async function drive(res: Checks, host: Host, url: string, tag: string, engine: Engine, mode: string, wayland: boolean, on: boolean, dpr: number, toggle: boolean): Promise<void> {
     const background = wayland ? WL_FILL : 0;
     // Firefox answers an H.264 m-line only from the profile carrying the OpenH264 plugin.
@@ -194,9 +205,8 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         if (!oneToOne(place, dpr)) return;
         if (toggle) {
             const from = await host.mark();
-            await within(page.evaluate("window.postMessage({type: 'settings', settings: {video_lossless_still: true}}, window.location.origin)"));
-            const restart = mode === 'webrtc' ? 'video_lossless_still -> true; restarting screen capture' : 'Restarting its capture stream';
-            res.check(`[${tag}] the page's switch restarts the display's capture`, await host.saw(restart, 10, from), restart);
+            await setLossless(page, true);
+            res.check(`[${tag}] the page's switch restarts the display's capture`, await host.saw(restarts(mode, true), 10, from), restarts(mode, true));
             await sleep(2000);
         }
 
@@ -267,6 +277,23 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         const [joinedExact, seenJoined] = await waitExact(second, there, dpr, changed, background, EXACT_S + SLACK_S + 5);
         res.check(`[${tag}] a second page joining shows the exact colors within ${EXACT_S + SLACK_S} s`,
             joinedExact !== null && joinedExact <= EXACT_S + SLACK_S, { joinedExact, ...seenJoined });
+        if (!toggle) return;
+
+        // Off again: the capture restarts without the tiles, and the pages show its video alone.
+        const from = await host.mark();
+        await setLossless(page, false);
+        res.check(`[${tag}] the page's switch off restarts the display's capture`, await host.saw(restarts(mode, false), 10, from), restarts(mode, false));
+        await sleep(2000);
+        // The pattern's first picture again, over the change the tiles hold.
+        held.push(await paint(host, wayland, first));
+        await sleep(2000);
+        for (const [name, shownOn, at] of [['the page', page, place], ['the second page', second, there]] as const) {
+            const overlay = (await placement(shownOn))?.overlay ?? null;
+            const [cx2, cy2, cw2, ch2] = CHANGE;
+            const got = await colorAt(shownOn, at, dpr, cx2 + (cw2 >> 1), cy2 + (ch2 >> 1));
+            const stale = got.every((v, i) => Math.abs(v - want[i]) <= 40);
+            res.check(`[${tag}] with the setting off again ${name} shows the video, no tile left over it`, overlay === null && !stale, { overlay, got });
+        }
     } finally {
         for (const h of held) await h.release();
         const closer = browser ?? ctx;
@@ -281,7 +308,7 @@ const SELECTORS = ['x11-ws-chromium', 'x11-ws-firefox', 'x11-ws-webkit', 'x11-wr
     'wl-ws-chromium', 'wl-ws-firefox', 'wl-ws-webkit', 'wl-wr-chromium', 'wl-wr-firefox', 'wl-wr-webkit',
     'x11-ws-chromium-cpu', 'x11-wr-chromium-cpu', 'x11-ws-chromium-dpr2', 'x11-wr-firefox-dpr2', 'x11-ws-firefox-dpr2',
     'x11-ws-webkit-dpr2', 'x11-wr-chromium-dpr2', 'x11-ws-chromium-off', 'wl-wr-chromium-off',
-    'x11-ws-chromium-toggled', 'x11-wr-chromium-toggled'];
+    'x11-ws-chromium-toggled', 'x11-wr-chromium-toggled', 'wl-ws-chromium-toggled', 'wl-wr-chromium-toggled'];
 
 for (const selector of SELECTORS) {
     test(selector, async () => {

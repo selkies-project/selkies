@@ -20,8 +20,10 @@
  * such quadruples, big-endian. The stamp makes the order the updates arrive in
  * irrelevant: the page notes for each `BLOCK`-pixel block the latest clear
  * that reached it, and a tile drawn after a later clear, or decoded across
- * one, is cleared again where that clear reached. A reset drops everything and
- * starts the stamps over from its own.
+ * one, is cleared again where that clear reached. A reset drops everything,
+ * whatever arrives after it with an earlier stamp included. Every capture
+ * opens with one, so the tiles of a capture replaced by one that sends none,
+ * as when the setting is turned off, go with it.
  *
  * A page that says `_stillparts,1` first is sent a tile's message in parts,
  * so little of it stands in a slow path ahead of a frame: kind 4, a byte of
@@ -111,6 +113,8 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
   let frameHeight = 0;
   let cols = 0;
   let clearedAt = new Uint32Array(0);
+  /** The stamp of the last reset: what was read from an earlier frame is stale, at any size. */
+  let resetAt = 0;
   /** Which blocks hold a tile's pixels, and how many. */
   let held = new Uint8Array(0);
   let heldCount = 0;
@@ -305,9 +309,11 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
       const width = v.getUint16(6);
       const height = v.getUint16(8);
       if (kind === 2) {
+        resetAt = stamp;
         resize(width, height, stamp);
         return;
       }
+      if (stamp < resetAt) return;
       if (width !== frameWidth || height !== frameHeight) resize(width, height, 0);
       if ((kind === 0 || kind === 3) && data.byteLength > HEADER + 8) {
         const [x, y, w, h] = [0, 2, 4, 6].map((o: number): number => v.getUint16(HEADER + o));
@@ -325,6 +331,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     },
     reset(): void {
       parts = [];
+      resetAt = 0;
       resize(0, 0, 0);
     },
   };
