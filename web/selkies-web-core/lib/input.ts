@@ -1928,6 +1928,8 @@ export class Input {
     displayId!: string;
     _echo!: { display: string; x: number; y: number; scale: number; seq: number; maxX: number; maxY: number; } | null;
     _serverCaret!: { x: number; y: number; w: number; h: number; } | null;
+    _anchor!: { x: number; y: number; line: number; } | null;
+    _paddedFor!: [number, number];
     _echoDeltas!: EchoDelta[];
     _echoComposited!: boolean;
     fingerScroll!: boolean;
@@ -2104,6 +2106,10 @@ export class Input {
         this._echoDeltas = [];
         /** The remote text caret on this page's display, in server pixels (`onCaret`). */
         this._serverCaret = null;
+        /** Where on the overlay its caret lies, as shares of its size, and the caret's line (`_padToAnchor`). */
+        this._anchor = null;
+        /** The overlay's size that its padding was made for. */
+        this._paddedFor = [0, 0];
         /** Whether this page has the server composite the cursor, where no echo came. */
         this._echoComposited = false;
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
@@ -2736,16 +2742,40 @@ export class Input {
         const el = this.element;
         if (this.isComposing || !el || !el.style || typeof el.getBoundingClientRect !== 'function') return;
         const rect = el.getBoundingClientRect();
-        const width = el.offsetWidth || rect.width;
-        const height = el.offsetHeight || rect.height;
-        if (!(rect.width > 0 && rect.height > 0 && width > 0 && height > 0)) return;
-        const x = Math.min(Math.max((clientX - rect.left) * width / rect.width, 0), width - 1);
-        const y = (clientY - rect.top) * height / rect.height;
-        const top = Math.min(Math.max(y - line / 2, 0), Math.max(height - line, 0));
+        if (!(rect.width > 0 && rect.height > 0)) return;
+        this._anchor = { x: (clientX - rect.left) / rect.width, y: (clientY - rect.top) / rect.height, line };
+        this._padToAnchor();
+    }
+
+    /**
+     * Pads the overlay so its caret lies at `_anchor`, a share of its width
+     * and height, which a resize keeps, during a composition too: padding
+     * from a taller overlay would hold it at the old height, past the window,
+     * and WebKit scrolls the focused field into view, the stream with it.
+     */
+    _padToAnchor(): void {
+        const el = this.element;
+        if (!this._anchor || !el || !el.style) return;
+        const { line } = this._anchor;
         el.style.setProperty('box-sizing', 'border-box');
+        // Measured without the padding, which the box is never smaller than.
+        el.style.setProperty('padding', '0');
+        const width = el.offsetWidth;
+        const height = el.offsetHeight;
+        const x = Math.min(Math.max(this._anchor.x * width, 0), Math.max(width - 1, 0));
+        const top = Math.min(Math.max(this._anchor.y * height - line / 2, 0), Math.max(height - line, 0));
         el.style.setProperty('font-size', `${line * 2 / 3}px`);
         el.style.setProperty('line-height', `${line}px`);
         el.style.setProperty('padding', `${top}px 0 ${Math.max(height - top - line, 0)}px ${x}px`);
+        this._paddedFor = [width, height];
+    }
+
+    /** Pads the overlay anew where its size is no longer the one it was padded for. */
+    _followOverlaySize(): void {
+        const el = this.element;
+        if (!this._anchor || (el.offsetWidth === this._paddedFor[0] && el.offsetHeight === this._paddedFor[1])) return;
+        this._padToAnchor();
+        this._placeServerCaret();
     }
 
     /**
@@ -5068,7 +5098,11 @@ export class Input {
      */
     _watchCursorScale(): void {
         if (typeof ResizeObserver !== 'undefined') {
-            this._cursorResizeObserver = new ResizeObserver((): void => this._refreshCursorScale());
+            this._cursorResizeObserver = new ResizeObserver((): void => {
+                this._refreshCursorScale();
+                // A frame later: the padding resizes what is observed here.
+                requestAnimationFrame(() => this._followOverlaySize());
+            });
             this._cursorResizeObserver.observe(this.element);
         }
         if (typeof MutationObserver !== 'undefined') {

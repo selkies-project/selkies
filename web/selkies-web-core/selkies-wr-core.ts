@@ -208,7 +208,9 @@ function InitUI(): void {
 		height: 100%;
 		width: 100%;
 		position: relative;
+		/* Clipped, not hidden, where the browser knows it: focus and the caret scroll a hidden box too. */
 		overflow: hidden;
+		overflow: clip;
 	}
 
 	.video-container video,
