@@ -81,7 +81,7 @@ pub const NATIVE: &[Native] = &[
                   non-GPL build and the virtual camera's H.264 decoder",
         }),
         wheel: Some(Text {
-            library: "Cisco OpenH264 2.6 (vendored source)",
+            library: "Cisco OpenH264 2.7 (vendored source)",
             license: "BSD-2-Clause",
             how: "compiled from vendored source and linked statically",
         }),

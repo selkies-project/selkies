@@ -125,6 +125,8 @@ updates:
       # implement
       - dependency-name: "rtc-*"
       - dependency-name: sansio
+      # The OpenH264 crates move with the copy crates/pixelflux/vendor patches
+      - dependency-name: "openh264*"
 
   # The devcontainers updater discovers `.devcontainer/**/devcontainer.json`
   # itself; naming the per-image directories makes it report them as not found
