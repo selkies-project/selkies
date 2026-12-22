@@ -424,12 +424,13 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install the display server, audio, and GPU userspace
-        timeout-minutes: 30
+        timeout-minutes: 50
         run: |
-          # A mirror that stops sending holds apt for good: a connection gives up in 30 s, and a
-          # download that takes 5 minutes is asked for anew, before anything is installed
+          # A mirror that stops sending holds apt for good, and one may send 9 MB a minute: a
+          # connection gives up in 30 s, and a download is asked for anew every 2 minutes, which
+          # goes on from what is there, for 40 minutes at most and before anything is installed
           printf 'Acquire::%s::Timeout "30";\n' http https | sudo tee /etc/apt/apt.conf.d/99timeout > /dev/null
-          scripts/ci/retry.sh 3 10 sudo timeout -k 10 300 apt-get update
+          scripts/ci/retry.sh 3 10 sudo timeout -k 10 120 apt-get update
           # Ubuntu 26.04 names libxml2's package by its soname
           libxml2=libxml2
           if apt-cache show libxml2-16 > /dev/null 2>&1; then libxml2="libxml2-16"; fi
@@ -450,7 +451,7 @@ jobs:
             libgles2 libxcb-composite0 libxcb-ewmh2 libxcb-icccm4
             libxcb-render-util0 libxcb-res0 libxcb-xinput0
           )
-          scripts/ci/retry.sh 3 10 sudo timeout -k 10 300 \
+          scripts/ci/retry.sh 20 2 sudo timeout -k 10 120 \
             apt-get install --no-install-recommends --download-only -y "${packages[@]}"
           sudo apt-get install --no-install-recommends -y "${packages[@]}"
       # KWin 6 casts the screen only while it composites with OpenGL, which its
