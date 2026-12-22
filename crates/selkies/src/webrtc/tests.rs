@@ -619,6 +619,51 @@ async fn capture_region_grow_moves_after_the_root() {
     assert!(region_past_root(&steps, (1920, 1000), &[("primary", (0, 0, 1918, 1000))]).is_empty());
 }
 
+#[tokio::test]
+async fn retiring_secondary_crops_non_8_aligned_primary_to_requested_size() {
+    let rig = Rig::new((3792, 1406), quick());
+    rig.set_primary(
+        FakePipeline::new(&rig.log, "primary", 2506, 1406, Some((1280, 0))).capturing(),
+    );
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let mut primary_entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        primary_entry.width = 2506;
+        primary_entry.height = 1406;
+        st.displays.insert("primary".into(), primary_entry);
+        st.primary_dims = Some((2506, 1406));
+        st.layouts
+            .insert("primary".into(), Layout::new(1280, 0, 2506, 1406));
+        st.layouts
+            .insert("display2".into(), Layout::new(0, 0, 1280, 1024));
+    }
+
+    rig.service.reconfigure_displays().await;
+
+    let steps = rig.steps();
+    assert!(
+        region_past_root(&steps, (3792, 1406), &[("primary", (1280, 0, 2506, 1406))]).is_empty(),
+        "primary capture never lies past the shrinking root: {steps:?}"
+    );
+    assert_eq!(
+        *rig.plane.root.lock(),
+        (2512, 1406),
+        "X11 mode-set rounds 2506 up to 2512 (8-pixel cell)"
+    );
+    assert_eq!(
+        rig.primary().geometry(),
+        (2506, 1406, Some((0, 0))),
+        "primary stream stays cropped 1:1 to 2506x1406 instead of streaming 2512x1406"
+    );
+    let st = rig.service.st.lock();
+    assert_eq!(st.last_resize_request, Some((2506, 1406)));
+    assert_eq!(
+        st.displays.get("primary").map(|d| (d.width, d.height)),
+        Some((2506, 1406))
+    );
+}
+
 // A change beside a layout pass.
 
 /// A lone primary whose secondary just left, its layout still standing: the pass that retires
