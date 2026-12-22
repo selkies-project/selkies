@@ -110,7 +110,12 @@ export const STREAM_SIDE_CAP = 4080;
 export function capStreamSize(width: number, height: number, cap: number = STREAM_SIDE_CAP): [number, number] {
   const scale = Math.min(1, cap / width, cap / height);
   if (!(scale < 1)) return [width, height];
-  return [Math.floor(width * scale), Math.floor(height * scale)];
+  // The 1e-9 epsilon keeps `width * (cap / width)` from landing 1 ULP below
+  // `cap` (e.g. 4079.9999999999995 -> 4079) and dropping an alignment step.
+  return [
+    Math.min(cap, Math.floor(width * scale + 1e-9)),
+    Math.min(cap, Math.floor(height * scale + 1e-9)),
+  ];
 }
 
 /**

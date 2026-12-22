@@ -9509,6 +9509,15 @@ class WorkerWebSocket {
               } else {
                   console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
                   enableAutoResize();
+                  // initializeInput runs on MODE before server_settings arrives, so a
+                  // pinned primary (enable_resize=false) was styled with the capped box
+                  // while window.enable_resize was still undefined; restyle uncapped now.
+                  if (!isSharedMode && window.enable_resize === false && displayId !== 'display2') {
+                      const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
+                      if (currentWindowRes[0] > 0 && currentWindowRes[1] > 0) {
+                          resetCanvasStyle(currentWindowRes[0], currentWindowRes[1]);
+                      }
+                  }
                   // The connect's request went out before the floor was known.
                   if (floorMoved) handleResizeUI_globalRef?.();
               }

@@ -381,5 +381,14 @@ const noop = (): void => {};
         { styled, sentRes });
 }
 
+// 6. Float-ULP stability in capStreamSize: 4166 * (4080 / 4166) is 4079.9999999999995
+// in IEEE 754; without the epsilon it floors to 4079 and aligns down to 4064.
+{
+    const [cappedW, cappedH] = capStreamSize(4166, 2343, STREAM_SIDE_CAP);
+    check('capStreamSize keeps exact cap on 4166x2343 without ULP floor drop',
+        cappedW === STREAM_SIDE_CAP && cappedH === 2294,
+        { cappedW, cappedH });
+}
+
 console.log(failed ? `\n[resolution-alignment] ${failed} check(s) failed` : '\n[resolution-alignment] OK');
 process.exit(failed ? 1 : 0);
