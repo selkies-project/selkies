@@ -29,7 +29,9 @@
 //! nor that of a transport is relied on: a tile is dropped here where damage reached one of its
 //! blocks after the frame it was read from, and the consumer drops one that a clear stamped later
 //! than it reaches. A resize or a requested key frame (a page joining or resynchronizing) starts
-//! over with [`StillUpdate::Reset`], as a capture's first frame does.
+//! over with [`StillUpdate::Reset`], as a capture's first frame does. Every capture hands its
+//! consumer one ahead of its first frame too ([`opening`]), whether it sends tiles or not: the
+//! consumer may still show those of the capture it replaced.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
@@ -142,6 +144,20 @@ pub enum StillUpdate {
     Reset { stamp: u32, width: u16, height: u16 },
 }
 
+/// What a `width` x `height` capture hands its consumer first: nothing an earlier one sent holds.
+pub fn opening(width: i32, height: i32) -> Vec<StillUpdate> {
+    vec![StillUpdate::Reset {
+        stamp: next_stamp(),
+        width: wire(width),
+        height: wire(height),
+    }]
+}
+
+/// The stamp of the next frame of any capture.
+fn next_stamp() -> u32 {
+    FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
 /// Where a capture hands its updates, on its encode thread.
 pub type StillSink = Box<dyn FnMut(Vec<StillUpdate>) + Send>;
 
@@ -233,7 +249,7 @@ impl StillRefresh {
         restart: bool,
         now: Instant,
     ) -> Vec<StillUpdate> {
-        self.stamp = FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.stamp = next_stamp();
         let mut out = Vec::new();
         let (w, h) = (wire(width), wire(height));
         if width != self.width || height != self.height || restart {
@@ -901,5 +917,21 @@ mod tests {
         still.settle();
         let whole = still.frame(W, H, Some(&[]), px, false, t + STILL_AFTER);
         assert_eq!(area(&tiles(&whole, &a)), (W * H) as u32);
+    }
+
+    /// A capture that sends no tiles still opens by dropping those of the one it replaced, with a
+    /// stamp later than any of theirs.
+    #[test]
+    fn a_capture_opens_with_a_reset_past_every_earlier_stamp() {
+        let mut still = StillRefresh::default();
+        let first = still.frame(320, 192, None, None, false, Instant::now());
+        let StillUpdate::Reset { stamp: shown, .. } = first[0] else {
+            panic!("a first frame resets: {first:?}");
+        };
+        let opened = opening(320, 192);
+        assert!(
+            matches!(opened[..], [StillUpdate::Reset { stamp, width: 320, height: 192 }] if stamp > shown),
+            "{opened:?}"
+        );
     }
 }

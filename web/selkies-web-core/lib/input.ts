@@ -262,6 +262,8 @@ interface TwoFingerGesture {
     span0: number;
     /** What the gesture turned out to be, null until the fingers moved. */
     kind: 'pinch' | 'scroll' | null;
+    /** Whether the pointer goes to the midpoint once the gesture is one: on a touchscreen, not a trackpad. */
+    place: boolean;
     /** The axis a scroll is held to, null until it is one. */
     rail: 'x' | 'y' | 'xy' | null;
     /** Horizontal scroll travel not yet sent as notches. */
@@ -571,6 +573,17 @@ const TWO_FINGER_SLOP_PX = 10;
  * desktop application zooms by for a doubling.
  */
 const PINCH_NOTCH_RATIO = 1.14;
+
+/**
+ * How long the Control a pinch holds outlives its last notch, in ms. A
+ * touchpad pinch reaches a page as Ctrl+wheel steps with no end it can see,
+ * so its Control is let go once the steps stop; a touchscreen pinch lets go
+ * as its fingers lift.
+ */
+const ZOOM_CONTROL_IDLE_MS = 200;
+
+/** The `_keyDownList` entry of the Control a pinch holds, a code no key has. */
+const ZOOM_CONTROL_CODE = 'ZoomControl';
 
 /**
  * Largest pixel `deltaY` of one wheel event that is taken as a step of a
@@ -2002,6 +2015,8 @@ export class Input {
     _KEY_HEARTBEAT_INTERVAL!: number;
     _altGrArmed!: boolean;
     _altGrTimeout!: ReturnType<typeof setTimeout> | null;
+    /** Lets go of the Control a pinch holds once its steps stop (`_sendZoomNotches`). */
+    _zoomControlTimer: ReturnType<typeof setTimeout> | undefined;
     _altGrCtrlTime!: number;
     _isSynth!: boolean;
     _altKeysymByCode!: Map<string, number | null>;
@@ -2023,6 +2038,7 @@ export class Input {
     _assistComposing!: boolean;
     _activeTouches!: Map<number, ActiveTouch>;
     _activeTouchIdentifier!: number | null;
+    _joinedDrag!: { id: number; clientX: number; clientY: number } | null;
     _isTwoFingerGesture!: boolean;
     _twoFinger!: TwoFingerGesture | null;
     _TAP_THRESHOLD_DISTANCE_SQ!: number;
@@ -2260,6 +2276,8 @@ export class Input {
 
         this._activeTouches = new Map();
         this._activeTouchIdentifier = null;
+        /** A direct-touch drag a second finger joined, its button still held, and where its finger was then (`_endTouchDrag`); else null. */
+        this._joinedDrag = null;
         this._isTwoFingerGesture = false;
         /** The scroll or pinch in progress (`_twoFingerStart`): two fingers in either touch mode, or one under `setTouchScrollMode`; else null. */
         this._twoFinger = null;
@@ -2577,7 +2595,10 @@ export class Input {
      * Sends a key press or release, translating keypad keysyms to their main
      * keyboard equivalents, and tracks it in `_keyDownList` so the release
      * sends whatever the press did; a release for a code that is not held is
-     * dropped.
+     * dropped. The server keeps a set of keysyms held, not a count of presses,
+     * so a release whose keysym another held entry still holds (the user's
+     * Control under a pinch's, `_sendZoomNotches`) only forgets its own entry:
+     * sent, it would let go of the other's too.
      * @param keysym
      * @param code Physical `event.code`.
      * @param down
@@ -2599,8 +2620,9 @@ export class Input {
             finalKeysymToSend = this._keyDownList[code];
             delete this._keyDownList[code];
             if (this._newestKey?.code === code) this._trustChordKey(this._newestKey);
+            if (this._keysymHeld(finalKeysymToSend)) return;
         }
-        
+
         this.send((down ? "kd," : "ku,") + finalKeysymToSend);
         if (down) {
             this._noteChordKey(finalKeysymToSend, code);
@@ -2951,6 +2973,7 @@ export class Input {
     _resetPointerState(): void {
         if (this._activeTouches) this._activeTouches.clear();
         this._activeTouchIdentifier = null;
+        this._joinedDrag = null;
         this._isTwoFingerGesture = false;
         this._twoFinger = null;
         if (this._longPressTimer) {
@@ -3051,6 +3074,7 @@ export class Input {
      * still streams to the remote desktop.
      */
     _handleKeyDown(event: KeyboardEvent): void {
+        if (!event.ctrlKey) this._releaseZoomControl();
         this._noteKeyPress(event);
         if (this._escapeHatch(event)) {
             _stopEvent(event);
@@ -3458,6 +3482,7 @@ export class Input {
      * @returns `newText`, to keep as the typed state.
      */
     _streamTextDiff(oldText: string, newText: string, asCommit: boolean = false): string {
+        this._releaseZoomControl();
         const oldChars = Array.from(oldText);
         const newChars = Array.from(newText);
         let diff_start = 0;
@@ -3533,6 +3558,7 @@ export class Input {
         this._pendingChord = null;
         if (chord === null) return;
         if (performance.now() - chord.at > 500) return;
+        this._releaseZoomControl();
         const mods = [];
         if (chord.ctrl) mods.push(KeyTable.XK_Control_L);
         if (chord.alt) mods.push(KeyTable.XK_Alt_L);
@@ -3658,6 +3684,7 @@ export class Input {
      * @param text
      */
     _typeText(text: string): void {
+        this._releaseZoomControl();
         const typed: [string, number][] = [];
         for (const char of text) {
             const keysym = Keysyms.lookup(char.codePointAt(0)!);
@@ -3835,6 +3862,18 @@ export class Input {
             if (keysym === KeyTable.XK_Alt_L || keysym === KeyTable.XK_Alt_R) return false;
         }
         return true;
+    }
+
+    /**
+     * True when a key the user holds holds one of the keysyms: the Control the
+     * page pressed for a pinch (`_sendZoomNotches`) is no key, so a Ctrl+wheel
+     * under it is the same pinch going on.
+     */
+    _userHoldsKeysym(...keysyms: number[]): boolean {
+        for (const code in this._keyDownList) {
+            if (code !== ZOOM_CONTROL_CODE && keysyms.includes(this._keyDownList[code])) return true;
+        }
+        return false;
     }
 
     /** True when any of the given keysyms is currently held server-side. */
@@ -5525,8 +5564,11 @@ export class Input {
     /**
      * Direct touch: a tap clicks at the touch point, a drag beyond the tap
      * threshold holds the left button, a long press right-clicks, two fingers
-     * scroll or pinch (`_twoFingerMove`), and a third finger releases
-     * everything. Under `setTouchScrollMode` a drag scrolls instead: the
+     * scroll or pinch with the pointer between them (`_twoFingerMove`), and a
+     * third finger releases everything. A drag that more fingers join ends
+     * where its own finger is (`_endTouchDrag`), not at the page's pointer
+     * position, which already follows the finger that just landed. Under
+     * `setTouchScrollMode` a drag scrolls instead: the
      * pointer goes once to where the finger landed, for the scroll to reach
      * the window there, and the finger's travel runs through the two-finger
      * scroll with both points on it, which can never read as a pinch. A finger
@@ -5541,6 +5583,7 @@ export class Input {
      * path sends nothing, so there the stylus is a finger on the trackpad.
      */
     _handleTouchEvent(event: TouchEvent): void {
+        if (event.type === 'touchstart' || event.touches.length < 2) this._releaseZoomControl();
         if (this._trackpadMode) {
             this._handleTrackpadEvent(event);
             return;
@@ -5597,16 +5640,23 @@ export class Input {
                     if (!this.use_browser_cursors) {
                         this.cursorDiv.style.visibility = 'hidden';
                     }
-                    this._isTwoFingerGesture = true; this._activeTouchIdentifier = null;
+                    const dragging = this._activeTouchIdentifier === null ? undefined
+                        : this._activeTouches.get(this._activeTouchIdentifier);
+                    if ((this.buttonMask & 1) === 1 && dragging) {
+                        this._joinedDrag = { id: dragging.identifier, clientX: dragging.currentX, clientY: dragging.currentY };
+                    } else {
+                        // A mouse holds the button, not a finger: the scroll or zoom must not carry it.
+                        this.buttonMask &= ~1;
+                    }
+                    this._activeTouchIdentifier = null;
+                    this._isTwoFingerGesture = true;
                     const [a, b] = this._activeTouches.values();
-                    this._twoFingerStart(a.currentX, a.currentY, b.currentX, b.currentY);
-                    if ((this.buttonMask & 1) === 1) this.buttonMask &= ~1;
+                    this._twoFingerStart(a.currentX, a.currentY, b.currentX, b.currentY, true);
                     preventDefault = true;
                 } else if (touchCount > 2) {
                     if (this._isTwoFingerGesture) this._isTwoFingerGesture = false;
-                    if (this._activeTouchIdentifier !== null) {
-                        this.buttonMask &= ~1; this._sendMouseState(); this._activeTouchIdentifier = null;
-                    }
+                    this._endTouchDrag();
+                    this._activeTouchIdentifier = null;
                 }
                 if (touchCount !== 1) { this._longPressTouchIdentifier = null; }
             }
@@ -5682,6 +5732,7 @@ export class Input {
                     preventDefault = true; continue;
                 }
                 startData.currentX = endedTouch.clientX; startData.currentY = endedTouch.clientY;
+                if (identifier === this._joinedDrag?.id) this._endTouchDrag();
                 const duration = now - startData.startTime;
                 const deltaX = startData.currentX - startData.startX;
                 const deltaY = startData.currentY - startData.startY;
@@ -5730,7 +5781,10 @@ export class Input {
                     if (this._longPressTimer) clearTimeout(this._longPressTimer);
                     this._longPressTimer = null; this._longPressTouchIdentifier = null;
                 }
-                if (remainingTouchCount === 1) {
+                if (remainingTouchCount === 1 && this._joinedDrag !== null) {
+                    this._activeTouchIdentifier = this._joinedDrag.id;
+                    this._joinedDrag = null;
+                } else if (remainingTouchCount === 1) {
                     const [newSingleTouchID] = this._activeTouches.keys();
                     if (this._longPressTouchIdentifier !== newSingleTouchID) {
                         if (this._longPressTimer) clearTimeout(this._longPressTimer);
@@ -5807,13 +5861,38 @@ export class Input {
         }, 50);
     }
 
-    /** Starts a two-finger gesture at two touch points, in client coordinates. */
-    _twoFingerStart(ax: number, ay: number, bx: number, by: number): void {
+    /**
+     * Releases a direct-touch drag that more fingers joined, where the drag
+     * last held the pointer: the page's pointer position has since followed
+     * the finger that landed. Such a drag stays held (`_joinedDrag`) until the
+     * fingers become a scroll or a pinch, which moves the pointer between
+     * them, or its own finger lifts, so a finger brushing the glass mid-drag
+     * neither drops what the drag carries nor restarts it; a third finger ends
+     * it at once.
+     */
+    _endTouchDrag(): void {
+        let at = this._joinedDrag;
+        this._joinedDrag = null;
+        if (!at && this._activeTouchIdentifier !== null) {
+            const dragging = this._activeTouches.get(this._activeTouchIdentifier);
+            if (dragging) at = { id: dragging.identifier, clientX: dragging.currentX, clientY: dragging.currentY };
+        }
+        if (!at || (this.buttonMask & 1) !== 1) return;
+        this._calculateTouchCoordinates(at);
+        this.buttonMask &= ~1;
+        this._sendMouseState();
+    }
+
+    /**
+     * Starts a two-finger gesture at two touch points, in client coordinates.
+     * @param place Whether the pointer goes between the fingers once the gesture is a scroll or a pinch.
+     */
+    _twoFingerStart(ax: number, ay: number, bx: number, by: number, place = false): void {
         const x = (ax + bx) / 2;
         const y = (ay + by) / 2;
         const span = Math.hypot(ax - bx, ay - by);
         this._twoFinger = { x, y, x0: x, y0: y, span, span0: span,
-                            kind: null, rail: null, accX: 0, accY: 0, zoom: 0 };
+                            kind: null, place, rail: null, accX: 0, accY: 0, zoom: 0 };
     }
 
     /**
@@ -5832,6 +5911,12 @@ export class Input {
      *
      * A pinch is Ctrl+wheel (`_sendZoomNotches`), one notch per
      * `PINCH_NOTCH_RATIO` of change in the spacing, the fraction carried.
+     *
+     * On a touchscreen the pointer goes between the fingers as the gesture
+     * becomes one, since the desktop scrolls or zooms whatever is under the
+     * pointer: left where the last tap put it, the wheel would scroll another
+     * window, or switch a browser's tabs over its tab strip. A trackpad's
+     * gesture acts at its pointer, as a touchpad's does.
      */
     _twoFingerMove(ax: number, ay: number, bx: number, by: number): void {
         const g = this._twoFinger;
@@ -5850,6 +5935,11 @@ export class Input {
             } else {
                 g.kind = 'scroll';
                 g.rail = panY >= 2 * panX ? 'y' : (panX >= 2 * panY ? 'x' : 'xy');
+            }
+            if (g.place) {
+                this._endTouchDrag();
+                this._calculateTouchCoordinates({ clientX: x, clientY: y });
+                this._sendMouseState();
             }
         }
         if (g.kind === 'pinch') {
@@ -5892,23 +5982,54 @@ export class Input {
 
     /**
      * Sends zoom notches the way a desktop application reads a pinch, as
-     * Ctrl+wheel; positive zooms in. Control goes down and up around the
-     * clicks unless the page already holds it, since a pinch comes with no
-     * key of its own.
-     * @param notches
+     * Ctrl+wheel; positive zooms in. A pinch comes with no key of its own, so
+     * unless the page already holds Control it presses one before the first
+     * notch and holds it for the rest of the gesture.
+     *
+     * Holding it, rather than pressing and releasing it around each notch, is
+     * what makes the notches zoom under mutter: it sends a Wayland client the
+     * modifiers from a snapshot of its keyboard taken as it handles each key,
+     * not from the key, so a Control released a millisecond after its notch is
+     * often already up in the snapshot of its own press, and the client scrolls
+     * the notch without it (`meta_wayland_keyboard_handle_event`). The Control
+     * is an entry of `_keyDownList`, so the key heartbeat keeps it and the
+     * reset on blur or a hidden page lets it go like any key. A key, a press or
+     * a wheel event whose event says Control is up releases it first (a press
+     * through `_releaseDesyncedModifiers`), and so do a touch and the end of
+     * the steps (`_releaseZoomControl`).
+     * @param notches Whole zoom steps, positive to zoom in (wheel up), negative to zoom out.
      */
     _sendZoomNotches(notches: number): void {
         if (notches === 0) return;
         const control = KeyTable.XK_Control_L;
-        const wrap = !this._keysymHeld(control, KeyTable.XK_Control_R);
-        if (wrap) this.send('kd,' + control);
+        const ours = ZOOM_CONTROL_CODE in this._keyDownList;
+        if (!ours && !this._keysymHeld(control, KeyTable.XK_Control_R)) {
+            this._sendKeyEvent(control, ZOOM_CONTROL_CODE, true);
+        }
         let left = Math.abs(notches);
         while (left > 0) {
             const burst = Math.min(left, this._scrollMagnitude);
             this._triggerMouseWheel(notches > 0 ? 'up' : 'down', burst);
             left -= burst;
         }
-        if (wrap) this.send('ku,' + control);
+        if (ZOOM_CONTROL_CODE in this._keyDownList) {
+            clearTimeout(this._zoomControlTimer);
+            this._zoomControlTimer = setTimeout(() => this._releaseZoomControl(), ZOOM_CONTROL_IDLE_MS);
+        }
+    }
+
+    /**
+     * Lets go of the Control a pinch holds (`_sendZoomNotches`), if it holds
+     * one; where the user holds a Control meanwhile, `_sendKeyEvent` only
+     * forgets the pinch's, and the user's own release lets go. A touch that
+     * leaves fewer than two fingers lets go, since what one finger does next
+     * is no pinch, and so does text sent without a keydown (`_typeText`,
+     * `_streamTextDiff`, `_flushPendingChord`), which no key handler sees.
+     */
+    _releaseZoomControl(): void {
+        clearTimeout(this._zoomControlTimer);
+        this._zoomControlTimer = undefined;
+        this._sendKeyEvent(KeyTable.XK_Control_L, ZOOM_CONTROL_CODE, false);
     }
 
     /**
@@ -6109,11 +6230,15 @@ export class Input {
      * discrete wheel's at its learned one. Line and page mode bypass the
      * classifier, being always a discrete wheel (trackpads report pixels).
      *
-     * A wheel event reporting a Control no held key accounts for is a
-     * touchpad pinch, which the engines deliver as Ctrl+wheel, and goes to
-     * `_pinchWheel` instead. A macOS wheel's detent bypasses the classifier
-     * too, as one notch (`_isDetentWheel`), and so do a WebKitGTK wheel's
-     * notches, as many as it reports (`_webKitGtkWheelNotches`).
+     * A wheel event reporting a Control no held key accounts for
+     * (`_userHoldsKeysym`) is a touchpad pinch, which the engines deliver as
+     * Ctrl+wheel, and goes to `_pinchWheel` instead. A macOS wheel's detent
+     * bypasses the classifier too, as one notch (`_isDetentWheel`), and so do
+     * a WebKitGTK wheel's notches, as many as it reports
+     * (`_webKitGtkWheelNotches`).
+     *
+     * A wheel event without Control first ends a pinch's hold of it
+     * (`_releaseZoomControl`), so a scroll right after a pinch stays a scroll.
      */
     _mouseWheelWrapper(event: WheelEvent): void {
         // One idle second is longer than any intra-gesture gap (momentum
@@ -6123,7 +6248,8 @@ export class Input {
             this._resetWheelLearning();
         }
         this._lastWheelEventTs = nowTs;
-        if (event.ctrlKey && !this._keysymHeld(KeyTable.XK_Control_L, KeyTable.XK_Control_R)) {
+        if (!event.ctrlKey) this._releaseZoomControl();
+        if (event.ctrlKey && !this._userHoldsKeysym(KeyTable.XK_Control_L, KeyTable.XK_Control_R)) {
             this._pinchWheel(event);
             event.preventDefault();
             return;
@@ -7115,6 +7241,7 @@ export class Input {
         this.resetKeyboard();
         this._activeTouches.clear();
         this._activeTouchIdentifier = null;
+        this._joinedDrag = null;
         this._isTwoFingerGesture = false;
         clearTimeout(this._trackpadReleaseTimer);
         this._trackpadReleaseTimer = null;

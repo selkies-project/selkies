@@ -31,7 +31,8 @@ pub trait FrameSink: Send + Sync + 'static {
 
     /// The exact pixels of the still screen and where they went stale
     /// (`CaptureSettings::still_lossless`), handed over before the stripes of the frame they
-    /// are stamped with. A consumer that lays no picture over the video takes none.
+    /// are stamped with, a reset ahead of a capture's first frame whether it sends any or not. A
+    /// consumer that lays no picture over the video takes none.
     fn still(&self, updates: Vec<StillUpdate>) {
         let _ = updates;
     }

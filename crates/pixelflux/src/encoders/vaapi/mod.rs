@@ -1207,7 +1207,8 @@ pub struct VaapiEncoder {
     /// The reorder bound the H.264 stream is held to. A driver may write its own sequence
     /// parameter set in place of the session's (radeonsi's VCE did before Mesa 25.0, declaring no
     /// restriction or a depth of three), and the session submits every picture in the order it
-    /// is shown, so the bound is written whatever the driver's picture order count.
+    /// is shown, so the bound is written whatever the driver's picture order count. Such a set is
+    /// written to allow gaps in `frame_num` too, as the session's own does.
     reorder: NoReorder,
 }
 
@@ -1538,7 +1539,7 @@ impl VaapiEncoder {
             declared_level: 0,
             omit_headers: settings.omit_stripe_headers,
             fresh: true,
-            reorder: NoReorder::new("The VA-API driver", true),
+            reorder: NoReorder::new("The VA-API driver", true).with_gaps(),
         };
         let (align_w, align_h) = {
             let (aw, ah) = arm.alignment();

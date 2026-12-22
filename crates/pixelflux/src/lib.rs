@@ -4176,6 +4176,7 @@ fn start_capture_on_display(
         let discard = Arc::new(AtomicBool::new(false));
         let thread_discard = discard.clone();
         let predecessor = prior_deliver_join;
+        let (width, height) = (settings.width, settings.height);
         // With no consumer (internal recorder-owned capture) the delivery thread
         // only drains the channel: the recorder already consumed the frames at the
         // delivery-layer tap, upstream of this per-consumer handoff.
@@ -4190,6 +4191,11 @@ fn start_capture_on_display(
             match cb {
                 Some(cb) => {
                     crate::boost_thread_priority(-10);
+                    if !thread_discard.load(Ordering::Relaxed) && !SHUTDOWN.load(Ordering::Relaxed)
+                    {
+                        // Stamped here, past every tile the predecessor delivered.
+                        cb.still(crate::still::opening(width, height));
+                    }
                     while let Ok(delivery) = rx.recv() {
                         if thread_discard.load(Ordering::Relaxed)
                             || SHUTDOWN.load(Ordering::Relaxed)
@@ -12559,8 +12565,10 @@ impl ScreenCapture {
         // in-flight frame: a slower consumer backpressures the encoder by exactly
         // one frame instead of growing a queue, and no frame is ever dropped.
         let (deliver_tx, deliver_rx) = std::sync::mpsc::sync_channel::<Delivery>(1);
+        let opening = crate::still::opening(rs.width, rs.height);
         let deliver_handle = thread::spawn(move || {
             crate::boost_thread_priority(-10);
+            cb.still(opening);
             while let Ok(delivery) = deliver_rx.recv() {
                 if SHUTDOWN.load(Ordering::Relaxed) {
                     continue;

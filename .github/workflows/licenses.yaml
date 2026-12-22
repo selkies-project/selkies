@@ -80,3 +80,17 @@ jobs:
         # licenses and sources, pcmflux to permissive licenses, and the
         # advisories of both, by the deny.toml beside each.
         run: scripts/ci/crate-licenses.sh
+
+  # One check for a branch rule to require.
+  gate:
+    name: Licenses gate
+    needs: [licenses, advisories, crates]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'map_values(.result) | ., (all(. == "success") or error("not every job passed"))' <<< "${NEEDS}"
