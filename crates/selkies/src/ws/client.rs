@@ -1088,12 +1088,13 @@ impl Client {
 
     /// Ping the page as its handshake starts, whose round trip (`opening_rtt_ms`) is then the
     /// path's own: no video has crossed it yet, where the first acked frames have stood in
-    /// whatever queue the stream opened with.
-    pub fn ping_opening(&self) {
+    /// whatever queue the stream opened with. `answered` is called as its pong is read.
+    pub fn ping_opening(&self, answered: impl FnOnce(&Client) + Send + 'static) {
         let me = self.me.clone();
         self.ping_behind_answered(Box::new(move |rtt_s| {
             if let Some(client) = me.upgrade() {
                 let _ = client.opening_rtt_ms.set(rtt_s * 1_000.0);
+                answered(&client);
             }
         }));
     }

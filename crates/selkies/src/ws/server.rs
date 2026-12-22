@@ -246,6 +246,30 @@ impl WsService {
         self.reg.lock().links.get(display_id).cloned()
     }
 
+    /// Give the link of the display `client` owns the round trip of its socket's opening ping for
+    /// its floor: as the page takes the display, or as the pong comes behind that, its ping still
+    /// written before any video. A display that waited for it and has sent no frame yet goes to
+    /// the rate its page kept.
+    pub(crate) fn seed_floor(&self, client: &Client) {
+        let Some(rtt_ms) = client.opening_rtt_ms() else {
+            return;
+        };
+        let owned = {
+            let reg = self.reg.lock();
+            let mut owned = reg.owners.iter().filter(|(_, owner)| **owner == client.id);
+            owned.find_map(|(id, _)| Some((id.clone(), reg.links.get(id)?.clone())))
+        };
+        let Some((display_id, link)) = owned else {
+            return;
+        };
+        let kept = link.lock().seed_floor(rtt_ms, now());
+        debug!(target: "ws", "Path of {} answered its opening ping in {rtt_ms:.1} ms: the round trip floor of '{display_id}'.", client.remote);
+        if let Some(kbps) = kept {
+            info!(target: "ws", "Congestion control[{display_id}]: starting at {kbps:.0} kbps, from the rate its page last held");
+            self.retarget_capture(&display_id);
+        }
+    }
+
     /// The display's capture, running or starting: pixelflux takes rate, tunable and key-frame
     /// requests while a capture starts.
     pub(crate) fn capture_of(&self, display_id: &str) -> Option<Arc<dyn CaptureHandle>> {

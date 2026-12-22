@@ -240,6 +240,8 @@ pub struct DisplayLink {
     pub(super) peak_settled: bool,
     /// The rate congestion control holds the display at, under its target.
     pub link_kbps: Option<f64>,
+    /// The rate the page kept, waiting for its opening ping's pong (`seed_floor`).
+    pub kept_kbps: Option<f64>,
     pub link_hold: RateHold,
     /// The padding written to the owner (counted in `sent_bytes` too), and its count at the
     /// last steer tick.
@@ -496,9 +498,13 @@ impl DisplayLink {
 
     /// Fold the round trip of a ping written before any video was into the floor. The least
     /// round trip among the first acked frames has the queue the stream opened with in it, and a
-    /// floor learned from those alone reads that queue as the path's own.
-    pub fn seed_floor(&mut self, rtt_ms: f64, now: f64) {
+    /// floor learned from those alone reads that queue as the path's own. The rate the page kept
+    /// waited for it: the link goes there now, and gives it, where no frame has gone out yet.
+    pub fn seed_floor(&mut self, rtt_ms: f64, now: f64) -> Option<f64> {
         self.rtt_floor_ms = Some(self.rtt_floors.observe(rtt_ms, now));
+        let kept = self.kept_kbps.take().filter(|_| !self.has_sent_any_frame);
+        self.link_kbps = kept.or(self.link_kbps);
+        kept
     }
 
     /// The acked frames' round trips less their own crossing times (`queued_round_trips`). The
@@ -559,6 +565,7 @@ impl DisplayLink {
     pub fn forget_path(&mut self) {
         self.rtt_floors = FloorHistory::default();
         self.rtt_floor_ms = None;
+        self.kept_kbps = None;
         self.link_acks.clear();
         self.link_acks_from = self.sent_bytes;
         self.link_steer = None;

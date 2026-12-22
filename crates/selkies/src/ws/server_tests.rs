@@ -3350,7 +3350,8 @@ fn pings(page: &RigPage) -> Vec<Bytes> {
 /// The rate a page kept starts its display only where the socket's opening ping was answered
 /// before the first frame, the round trip then the link's floor: with the page's SETTINGS, or
 /// once its pong comes behind them, the running capture then moved to it. One answered later is
-/// the floor still, no video having gone out before the ping.
+/// the floor still, no video having gone out before the ping. What waited for one page's pong is
+/// not the next one's.
 #[tokio::test]
 async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
     use crate::ws::steer::START_KBPS;
@@ -3371,11 +3372,11 @@ async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
     }
     let mut owner = rig.controller().await;
     let opening = pings(&owner).first().cloned().expect("an opening ping");
-    owner.conn.handle_pong(&opening);
+    owner.client().note_pong(&opening);
     owner.say(KEPT).await;
     assert_eq!((started(&rig), coded(&rig)), ((Some(2000.0), true), 2000));
 
-    for sent in [false, true] {
+    for (sent, handed) in [(false, false), (true, false), (false, true)] {
         let rig = Rig::new();
         let mut owner = rig.controller().await;
         owner.say(KEPT).await;
@@ -3384,50 +3385,65 @@ async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
             (started(&rig), coded(&rig)),
             ((Some(START_KBPS), false), start)
         );
+        let link = rig.service.link(PRIMARY_DISPLAY).expect("a link");
         if sent {
-            let link = rig.service.link(PRIMARY_DISPLAY).expect("a link");
             link.lock().note_send(1, 1000, crate::ws::now());
         }
+        if handed {
+            link.lock().forget_path();
+        }
         let opening = pings(&owner).first().cloned().expect("an opening ping");
-        owner.conn.handle_pong(&opening);
-        let kbps = if sent { START_KBPS } else { 2000.0 };
+        owner.client().note_pong(&opening);
+        let kbps = if sent || handed { START_KBPS } else { 2000.0 };
         assert_eq!(
             (started(&rig), coded(&rig)),
             ((Some(kbps), true), kbps as i32),
-            "a frame sent before the pong: {sent}"
+            "a frame sent before the pong: {sent}, the display handed on: {handed}"
         );
     }
 }
 
-/// A pong that lands while the capture starts for another page's sake moves the encoder once it
-/// runs: the start itself was given the rate from before.
+/// The pong that comes behind the page's first SETTINGS is read while those start the capture:
+/// timed as it arrives, and its kept rate brought to the encoder once that runs, the start itself
+/// having been given the rate from before.
 #[tokio::test]
-async fn a_kept_rate_taken_while_the_capture_starts_reaches_the_encoder() {
+async fn a_pong_behind_the_first_settings_is_read_while_they_start_the_capture() {
     use crate::ws::host::CaptureFactory;
+    use tokio_websockets::Message;
     let rig = Rig::new();
     if !crate::settings::settings().congestion_control().on {
         return;
     }
     let _ = rig.captures.capture("spare");
     let capture = rig.captures.of("spare").unwrap();
-    *capture.fail_start.lock() = true;
-    rig.service
+    *capture.start_delay.lock() = Duration::from_millis(600);
+    let service = rig.service.clone();
+    service
         .st
         .lock()
         .persistent
         .insert(PRIMARY_DISPLAY.to_string(), capture.clone());
+    let asked = std::time::Instant::now();
     let mut owner = rig.controller().await;
-    owner
-        .say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc","ccStartKbps":2000}"#)
-        .await;
-    *capture.fail_start.lock() = false;
-    *capture.start_delay.lock() = Duration::from_millis(200);
-    let service = rig.service.clone();
-    let pass = tokio::spawn(async move { service.reconfigure_displays().await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let client = owner.client().clone();
     let opening = pings(&owner).first().cloned().expect("an opening ping");
-    owner.conn.handle_pong(&opening);
-    pass.await.unwrap();
+    let (tx, mut socket) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+    let pong = tokio::spawn(async move {
+        while !service.st.lock().starting.contains_key(PRIMARY_DISPLAY) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tx.unbounded_send(Ok(Message::pong(opening))).unwrap();
+        tx
+    });
+    let mut early = Default::default();
+    let settings = owner.conn.handle_text(
+        r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc","ccStartKbps":2000}"#,
+    );
+    let _ = crate::ws::handler::read_beside(&client, &mut socket, &mut early, settings).await;
+    let _open = pong.await.unwrap();
+    let rtt_ms = client.opening_rtt_ms().expect("the pong was read");
+    let all_ms = asked.elapsed().as_secs_f64() * 1_000.0;
+    assert!(rtt_ms < all_ms - 300.0, "{rtt_ms} of {all_ms} ms");
     let started = capture.starts.lock()[0].video_bitrate_kbps;
     assert_eq!(started, crate::ws::steer::START_KBPS as i32);
     let calls = capture.calls.lock().clone();
@@ -3463,8 +3479,9 @@ async fn the_opening_pong_is_timed_beside_a_handshake_that_waits() {
         tokio::time::sleep(Duration::from_millis(600)).await;
         true
     };
-    let (welcomed, early) =
-        crate::ws::handler::read_beside(page.client(), &mut socket, waits).await;
+    let mut early = Default::default();
+    let welcomed =
+        crate::ws::handler::read_beside(page.client(), &mut socket, &mut early, waits).await;
     assert!(welcomed);
     let rtt_ms = page.client().opening_rtt_ms().expect("the pong was read");
     assert!(rtt_ms < 400.0, "{rtt_ms} ms holds the handshake");
