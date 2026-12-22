@@ -379,6 +379,26 @@ const noop = (): void => {};
     check('WebRTC loadLastSessionSettings keeps uncapped CSS box for pinned primary (enable_resize=false)',
         styled?.[0] === 3400 && styled?.[1] === 1920 && !sentRes,
         { styled, sentRes });
+
+    const wsRestyled: Array<[number, number]> = [];
+    const wsRestylePinned = bindFunction(CORE, wsSource, 'restylePinnedPrimaryOnInitialServerSettings', {
+        isSharedMode: false,
+        displayId: 'primary',
+        resetCanvasStyle: (w: number, h: number) => { wsRestyled.push([w, h]); },
+        window: {
+            enable_resize: false,
+            innerWidth: 3400,
+            innerHeight: 1920,
+            webrtcInput: {
+                getWindowResolution: () => [3400, 1920],
+            },
+        },
+    });
+    wsRestylePinned(true);
+    wsRestylePinned(false);
+    check('WebSockets pinned-primary restyle runs on initial server_settings only (skips second payload)',
+        wsRestyled.length === 1 && wsRestyled[0][0] === 3400 && wsRestyled[0][1] === 1920,
+        { wsRestyled });
 }
 
 // 6. Float-ULP stability in capStreamSize: 4166 * (4080 / 4166) is 4079.9999999999995
