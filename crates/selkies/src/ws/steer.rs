@@ -271,6 +271,9 @@ impl CongestionSteer {
     pub const LIFT_RISE_S: f64 = 0.003;
     pub const LIFT_KEEP: f64 = 0.95;
     pub const SHARED_BACK_S: f64 = 10.0;
+    /// How many times a raised ceiling the path's burst delivery holds before a stream takes it
+    /// at once (`raised_kbps`).
+    pub const RAISE_ROOM: f64 = 2.0;
 
     /// Whether the stream is held to its target past what its encoder meets it by (over WebRTC
     /// the bridge's budget, `PipelineBridge::set_budget`): until the path has carried it
@@ -691,6 +694,42 @@ impl CongestionSteer {
         }
         self.mark_kbps = None;
         self.lift = None;
+    }
+
+    /// Where a stream at `current` kbps starts its climb to a ceiling raised to `ceiling`: at the
+    /// ceiling where the path never queued and `room_kbps`, what it delivered bursts at, holds
+    /// `RAISE_ROOM` of it, else at [`START_KBPS`], as a stream opens. A rate under the old ceiling
+    /// is the path's reading rather than the ceiling's, and stays.
+    pub fn raised_kbps(
+        &self,
+        current: f64,
+        old_ceiling: f64,
+        ceiling: f64,
+        room_kbps: Option<f64>,
+    ) -> f64 {
+        if current.round() < old_ceiling.round() {
+            return current;
+        }
+        if !self.met_queue && room_kbps.is_some_and(|room| room >= ceiling * Self::RAISE_ROOM) {
+            return ceiling;
+        }
+        current.max(START_KBPS).min(ceiling)
+    }
+
+    /// Climb from here as a stream that has met no queue does, its ceiling raised from a rate the
+    /// path was only asked that much of: what the steer read there is no reading of what the path
+    /// carries past it.
+    pub fn raise_ceiling(&mut self, now: f64) {
+        self.forget_wall();
+        self.capacity_kbps = None;
+        self.cruise_kbps = None;
+        self.restore_kbps = None;
+        self.landed_cap = None;
+        self.landed_until = 0.0;
+        self.hold_until = self.hold_until.min(now);
+        self.drain_until = self.drain_until.min(now);
+        self.strikes = 0;
+        self.congested = false;
     }
 
     /// Learn from a queue backoff the stream forced at `current` kbps while the path delivered
@@ -1410,6 +1449,48 @@ pub(crate) mod tests {
             [current, CEILING, FLOOR, goodput, loss, now],
             [queue, offered, None, None],
         ))
+    }
+
+    /// A raised ceiling is taken at once over a path that never queued and shows the room, and
+    /// climbed to from the start rate anywhere else; a rate the path set stays.
+    #[test]
+    fn a_raised_ceiling_is_climbed_to_as_a_stream_opens() {
+        let mut steer = CongestionSteer::default();
+        let wide = Some(200_000.0);
+        assert_eq!(steer.raised_kbps(8000.0, 8000.0, 50000.0, wide), 50000.0);
+        assert_eq!(
+            steer.raised_kbps(8000.0, 8000.0, 50000.0, Some(60_000.0)),
+            8000.0,
+            "bursts cross little faster than the ceiling"
+        );
+        assert_eq!(steer.raised_kbps(100.0, 100.0, 16000.0, None), START_KBPS);
+        assert_eq!(steer.raised_kbps(100.0, 100.0, 2000.0, None), 2000.0);
+        assert_eq!(
+            steer.raised_kbps(3000.0, 8000.0, 16000.0, wide),
+            3000.0,
+            "the path's rate, not the old ceiling's"
+        );
+        // A queue over a 100 kbit/s path, then the ceiling raised.
+        let ceiling =
+            |steer: &mut CongestionSteer, now: f64, current: f64, queue: f64, bps: f64| {
+                steer.target(tick_of(
+                    [current, 16000.0, FLOOR, bps, 0.0, now],
+                    [Some(queue), Some(current * 1_000.0), None, None],
+                ))
+            };
+        ceiling(&mut steer, 10.0, 110.0, 0.4, 90_000.0);
+        assert!(steer.met_queue && steer.holding(10.5));
+        let start = steer.raised_kbps(100.0, 100.0, 16000.0, wide);
+        assert_eq!(
+            start, START_KBPS,
+            "a path that queued is not taken at its bursts"
+        );
+        steer.raise_ceiling(10.5);
+        assert_eq!(
+            ceiling(&mut steer, 11.0, start, 0.0, 4_000_000.0),
+            2.0 * START_KBPS,
+            "climbs as at the start, past the old path's capacity, hold and drain"
+        );
     }
 
     /// The first still-screen probe after a landing is skipped where it comes after the

@@ -639,6 +639,8 @@ impl AppDisplay {
 impl Display for AppDisplay {
     async fn ensure_window_manager(&self, _display_count: usize) {}
     async fn retire_displays(&self) {}
+    async fn ensure_virtual_primary(&self) {}
+    async fn restore_virtual_primary(&self) {}
 
     async fn current_root_size(&self) -> Option<(i32, i32)> {
         Some(self.size())

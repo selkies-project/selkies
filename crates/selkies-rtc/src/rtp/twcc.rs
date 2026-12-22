@@ -728,6 +728,21 @@ impl TwccSender {
         })
     }
 
+    /// Read the path afresh from the next packet to leave: what was released so far shows the
+    /// rate asked of the path until now, and the queue that stood under it, neither of which the
+    /// next window is to answer for.
+    pub fn restart_window(&mut self, now: f64) {
+        for sent in self.history.values_mut() {
+            if sent.released.is_some() {
+                sent.size = 0;
+            }
+        }
+        self.window = WindowAcc::zero(now);
+        self.window_id += 1;
+        self.queued_delivery = None;
+        self.feedback_queue_s = 0.0;
+    }
+
     /// Drain the feedback accumulated since the last call: loss, goodput and the rate sent
     /// over the interval, the standing queue, the queue still building, and the depth, or
     /// `None` when no feedback arrived in it. Aggregate goodput spans the earliest through
@@ -1179,6 +1194,27 @@ mod tests {
         closed.dropped(101);
         assert_eq!(first.lost, 1);
         assert!(closed.take_window(0.0).is_none());
+    }
+
+    #[test]
+    fn a_restarted_window_reads_only_what_leaves_after_it() {
+        let mut tr = TwccSender::new(0.0);
+        for i in 0..4 {
+            let at = f64::from(i) / 10.0;
+            assert_eq!(tr.next(1000, at), i);
+            tr.released(i, at);
+        }
+        feedback(&mut tr, 0, &[t(10.0), t(900.0)]);
+        assert_eq!(tr.window().received, 2);
+        tr.restart_window(0.4);
+        assert_eq!(tr.feedback_queue_s(), 0.0);
+        assert!(feedback(&mut tr, 2, &[t(1900.0), None]).is_none());
+        assert!(tr.take_window(0.5).is_none(), "sent before, and not lost");
+        assert_eq!(tr.next(1200, 0.5), 4);
+        tr.released(4, 0.5);
+        feedback(&mut tr, 4, &[t(2000.0)]);
+        let window = tr.take_window(0.6).expect("sent since");
+        assert_eq!((window.received, window.bytes_acked), (1, 1200));
     }
 
     #[test]

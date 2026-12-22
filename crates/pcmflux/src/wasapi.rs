@@ -372,7 +372,23 @@ pub(crate) fn capture_run(
             sounding: false,
             tail_sounding: false,
             lookahead: lookahead.max(0) as usize,
-            companion: None,
+            companion: if channels > 2 {
+                match PcmEncoder::new(
+                    settings.sample_rate,
+                    2,
+                    settings.use_vbr,
+                    settings.opus_bitrate,
+                    settings.opus_complexity,
+                ) {
+                    Ok(e) => Some((e, vec![0f32; frame_size_per_channel * 2])),
+                    Err(e) => {
+                        elog!("[pcmflux] stereo companion unavailable: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            },
             companion_bitrate: settings.opus_bitrate,
             total_samples_processed: 0,
             ogg: None,
