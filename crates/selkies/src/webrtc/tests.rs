@@ -65,6 +65,8 @@ struct FakePipeline {
     watch: Mutex<Option<Arc<StreamWatch>>>,
     fail_start: AtomicBool,
     fps: Mutex<f64>,
+    /// The Wayland screen as it stands, where the capture has yet to take its size.
+    standing: Mutex<Option<(i32, i32)>>,
 }
 
 impl FakePipeline {
@@ -89,6 +91,7 @@ impl FakePipeline {
             watch: Mutex::new(None),
             fail_start: AtomicBool::new(false),
             fps: Mutex::new(60.0),
+            standing: Mutex::new(None),
         })
     }
 
@@ -258,7 +261,11 @@ impl MediaPipeline for FakePipeline {
     }
 
     async fn realized_geometry(&self, _output: u32) -> Option<(i32, i32, f64)> {
-        Some((*self.width.lock(), *self.height.lock(), 1.0))
+        let (w, h) = self
+            .standing
+            .lock()
+            .unwrap_or((*self.width.lock(), *self.height.lock()));
+        Some((w, h, 1.0))
     }
 
     async fn capture_state(&self, _output: u32) -> (String, Option<String>) {
@@ -2257,6 +2264,57 @@ async fn wayland_a_shrinking_primary_fits_its_screen_before_the_secondary_is_pla
             "{res}: {steps:?}"
         );
     }
+}
+
+/// A Wayland primary fits its screen at the end of its start, after its sound: a second display
+/// opened before then is placed beside a screen fitted to the picture that runs already, not
+/// refused for overlapping the size the screen began at.
+#[tokio::test]
+async fn wayland_a_second_display_does_not_wait_out_the_first_ones_start() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.policy.lock().wayland = true;
+    rig.set_primary(FakePipeline::new(&rig.log, "primary", 1280, 720, None).capturing());
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let mut entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        entry.width = 1280;
+        entry.height = 720;
+        st.displays.insert("display2".into(), entry);
+    }
+    rig.service.reconfigure_displays().await;
+    let steps = rig.steps();
+    let at = |step: &str| steps.iter().position(|s| s == step);
+    let (fit, placed) = (at("fit-screen 1280 720"), at("wayland-before"));
+    assert!(fit.is_some() && fit < placed, "{steps:?}");
+}
+
+/// A second display laid out before the first one's capture runs stands beside the screen as it
+/// is, and moves up to the picture once that capture took its size.
+#[tokio::test]
+async fn wayland_a_second_display_opened_with_the_first_moves_up_once_it_runs() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.policy.lock().wayland = true;
+    let primary = FakePipeline::new(&rig.log, "primary", 1920, 1080, None);
+    *primary.standing.lock() = Some((1920, 1080));
+    rig.set_primary(primary.clone());
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let mut entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        entry.width = 1280;
+        entry.height = 720;
+        st.displays.insert("display2".into(), entry);
+    }
+    let left = || rig.service.st.lock().layouts.get("display2").map(|l| l.x);
+    rig.service.on_resize_handler("1280x720", "primary").await;
+    assert_eq!(left(), Some(1920), "{:?}", rig.steps());
+    assert_eq!(primary.geometry().0, 1280, "the capture starts at its size");
+    // Its capture took the size.
+    let primary = primary.capturing();
+    *primary.standing.lock() = None;
+    rig.service.reconfigure_displays().await;
+    assert_eq!(left(), Some(1280), "{:?}", rig.steps());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

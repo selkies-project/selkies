@@ -348,17 +348,22 @@ impl WebRtcService {
         };
         let count = self.st.lock().displays.len();
         self.deps.display.ensure_window_manager(count).await;
+        let realized = if wayland {
+            primary_pipeline
+                .realized_geometry(wayland_output_id(Some("primary")))
+                .await
+                .map(|(w, h, _)| (w, h))
+        } else {
+            None
+        };
         let dims = self.st.lock().primary_dims;
         let dims = match dims {
             Some(dims) => dims,
             None => {
                 let (mut w, mut h, _) = primary_pipeline.geometry();
-                if wayland
-                    && let Some(realized) = primary_pipeline
-                        .realized_geometry(wayland_output_id(Some("primary")))
-                        .await
-                {
-                    (w, h, _) = realized;
+                // Past the size asked for, what stands is the screen its capture has yet to take.
+                if let Some(realized) = realized.filter(|r| r.0 <= w && r.1 <= h || w <= 0) {
+                    (w, h) = realized;
                 }
                 if w <= 0 || h <= 0 {
                     if wayland {
@@ -381,7 +386,18 @@ impl WebRtcService {
             clamp_primary_feedback(dims, Some(&st.layouts).filter(|l| !l.is_empty()), &position)
         };
         self.st.lock().primary_dims = Some(dims);
-        let (mut layouts, total_w, total_h) = compute_dual_layout(dims, (sec_w, sec_h), &position);
+        // A Wayland primary takes its size, and its screen gives up the room past it, only once its
+        // capture runs. Until then the secondary is laid out beside the screen as it stands, not
+        // refused for overlapping it; `start_primary_media` lays it out again.
+        let (geom_w, geom_h, region) = primary_pipeline.geometry();
+        let capturing = primary_pipeline.is_screen_capturing();
+        let narrows = capturing && (geom_w > dims.0 || geom_h > dims.1);
+        let standing = realized.filter(|r| !narrows && (r.0 > dims.0 || r.1 > dims.1));
+        if standing.is_some() && !capturing {
+            primary_pipeline.set_geometry(dims.0, dims.1, region);
+        }
+        let (mut layouts, total_w, total_h) =
+            compute_dual_layout(standing.unwrap_or(dims), (sec_w, sec_h), &position);
         if let Some(rect) = layouts.remove("secondary") {
             layouts.insert(did.clone(), rect);
         }
@@ -391,7 +407,9 @@ impl WebRtcService {
             // primary that narrows or shortens where it stands takes its rectangle, and has its
             // screen fitted, before the secondary is placed in the room it frees. A screen the
             // rectangle outgrows in the other dimension is grown ahead of the capture, which it
-            // must hold.
+            // must hold. A primary that starts fits its screen once its sound runs too, seconds
+            // later where the sound server is slow: its screen is fitted here where its capture
+            // carries the rectangle already.
             let previous = self.st.lock().layouts.get("primary").copied();
             if let Some(p) = layouts.get("primary").copied() {
                 let (w, h, _) = primary_pipeline.geometry();
@@ -404,6 +422,8 @@ impl WebRtcService {
                         .update_capture_region(p.x, p.y, p.w, p.h)
                         .await;
                     self.settle_wayland_primary().await;
+                } else if standing.is_none() && realized == Some((p.w, p.h)) {
+                    self.size_wayland_screen(p.w, p.h, false).await;
                 }
             }
             if let Some(refusal) = self.apply_wayland_extension(&did, &mut layouts).await {
@@ -457,7 +477,7 @@ impl WebRtcService {
         };
         if wayland {
             let (w, h, _) = primary_pipeline.geometry();
-            if (w, h) != (p.w, p.h) {
+            if (w, h) != (p.w, p.h) && standing.is_none() {
                 primary_pipeline
                     .update_capture_region(p.x, p.y, p.w, p.h)
                     .await;

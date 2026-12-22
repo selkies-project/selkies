@@ -1085,6 +1085,10 @@ impl WebRtcService {
         }
         if starting && pipeline.is_screen_capturing() {
             self.settle_wayland_primary().await;
+            // A secondary laid out meanwhile stands beside the screen as it was (`reconfigure_displays`).
+            if self.st.lock().displays.keys().any(|d| d != "primary") {
+                self.reconfigure_displays().await;
+            }
         }
         if self.refresh_second_screen_capacity().await {
             self.broadcast_server_settings();
