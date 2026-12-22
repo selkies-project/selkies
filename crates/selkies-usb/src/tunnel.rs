@@ -412,7 +412,7 @@ mod tests {
         assert_eq!(
             encode_frame(&frame(
                 0x0011_2233_4455_6677,
-                TunnelBody::Credit(0x0102_0304)
+                TunnelBody::Credit(0x0000_BEEF)
             ))
             .expect("a valid frame encodes"),
             [
@@ -432,10 +432,10 @@ mod tests {
                 0,
                 0,
                 4,
-                1,
-                2,
-                3,
-                4,
+                0,
+                0,
+                0xBE,
+                0xEF,
             ]
         );
     }

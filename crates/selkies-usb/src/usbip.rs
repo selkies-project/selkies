@@ -1215,7 +1215,7 @@ mod tests {
         );
         assert_eq!(&encoded[..4], &[0x01, 0x11, 0x00, 0x05]);
         assert_eq!(&encoded[8..12], &2u32.to_be_bytes());
-        assert_eq!(&encoded[12..12 + 11], b"/sys/devices");
+        assert_eq!(&encoded[12..12 + 12], b"/sys/devices");
         let busid_end = 12 + PATH_FIELD;
         assert_eq!(&encoded[busid_end..busid_end + 3], b"3-2");
         let busnum_at = busid_end + BUSID_FIELD;
