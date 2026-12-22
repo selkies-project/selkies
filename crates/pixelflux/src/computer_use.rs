@@ -197,6 +197,11 @@ impl ReadbackSlot {
     }
 
     pub(crate) fn copy_out(&self, len: usize) -> Result<ScreenshotBuffer, String> {
+        self.read(len, ScreenshotBuffer::copy_of)
+    }
+
+    /// `f` of the first `len` bytes, under the lock that keeps them mapped.
+    fn read<R>(&self, len: usize, f: impl FnOnce(&[u8]) -> R) -> Result<R, String> {
         let mapped = self.mapped.lock().unwrap();
         if !*mapped {
             return Err("Screenshot compositor stopped".to_string());
@@ -205,8 +210,9 @@ impl ReadbackSlot {
             return Err("Screenshot readback produced incomplete pixels".to_string());
         }
         // SAFETY: the mapping stays readable while `mapped` is held set (see `new`).
-        let pixels = unsafe { std::slice::from_raw_parts(self.ptr as *const u8, len) };
-        Ok(ScreenshotBuffer::copy_of(pixels))
+        Ok(f(unsafe {
+            std::slice::from_raw_parts(self.ptr as *const u8, len)
+        }))
     }
 }
 
@@ -220,13 +226,22 @@ pub struct GpuReadback {
 impl GpuReadback {
     /// Wait for the readback until `deadline`, then copy the pixels out of the slot.
     fn resolve(self, deadline: Instant) -> Result<ScreenshotBuffer, String> {
+        self.read(deadline, ScreenshotBuffer::copy_of)
+    }
+
+    /// Wait for the readback until `deadline`, then take `f` of the pixels in the slot.
+    pub(crate) fn read<R>(
+        self,
+        deadline: Instant,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, String> {
         while !self.sync.is_reached() {
             if Instant::now() >= deadline {
                 return Err("Screenshot timed out".to_string());
             }
             thread::sleep(Duration::from_micros(200));
         }
-        self.slot.copy_out(self.len)
+        self.slot.read(self.len, f)
     }
 }
 

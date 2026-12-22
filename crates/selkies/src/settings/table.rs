@@ -1773,7 +1773,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
         name: "video_lossless_still",
         kind: Kind::Bool,
         default: "False",
-        help: "Send the exact pixels of a still screen beside a video stream whose chroma is subsampled (not full color), which the page lays over the video until that part of the screen changes: once the screen holds still for 300 ms, at most every 500 ms, lossless PNG tiles of what changed since, the whole screen first, a refresh past 4 MiB left to the video. Captures that hold their frames on the host and are told every change send them: Wayland's readback and shared-memory frames and an X server that shares its framebuffer (the images' Xvfb); a zero-copy session and an X server read through XShm and XDamage do not.",
+        help: "Send the exact pixels of a still screen beside a video stream whose chroma is subsampled (not full color), which the page lays over the video until that part of the screen changes: once the screen holds still for 300 ms, at most every 500 ms, lossless PNG tiles of what changed since, the whole screen first, a refresh past 4 MiB left to the video. Captures told every change their screen makes send them: every Wayland one, whose zero-copy session reads the still picture back from the GPU once, and an X server that shares its framebuffer (the images' Xvfb); an X server read through XShm and XDamage does not.",
         env_vars: &[],
         allowed: &[],
         value_range: None,

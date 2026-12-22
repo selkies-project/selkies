@@ -1207,6 +1207,8 @@ pub struct AppState {
     /// Screenshot readback buffers, ahead of the renderer: dropped first, they forget their
     /// mappings while its GL context still holds them.
     pub(crate) screenshot_readbacks: crate::ScreenshotReadbacks,
+    /// Those a zero-copy session's still screen is read back into.
+    pub(crate) still_readbacks: crate::ScreenshotReadbacks,
     pub gles_renderer: Option<GlesRenderer>,
     pub pixman_renderer: Option<PixmanRenderer>,
 

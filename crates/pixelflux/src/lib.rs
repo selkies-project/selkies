@@ -575,11 +575,10 @@ pub struct CaptureSettings {
     /// said, which keeps the cleanup to the session's rate. Live, through `update_link_rate`.
     pub video_link_kbps: i32,
     /// Whether a video session whose chroma is subsampled hands its consumer the exact pixels of
-    /// a still screen as well (`FrameSink::still`, the `still` module). Only a capture holding
-    /// its frames on the host and told every change its source made sends them: Wayland's
-    /// readback and shared-memory frames and the X11 shared framebuffer's; a zero-copy session
-    /// holds no copy to read, and XDamage misses directly rendered GL, which would leave a tile
-    /// standing over a change.
+    /// a still screen as well (`FrameSink::still`, the `still` module). Only a capture told every
+    /// change its source made sends them: every Wayland one, whose zero-copy session reads the
+    /// still frame back once, and the X11 shared framebuffer's; XDamage misses directly rendered
+    /// GL, which would leave a tile standing over a change.
     pub still_lossless: bool,
     /// Seconds between scheduled recovery keyframes; `<= 0` keeps the GOP infinite
     /// (IDRs only on demand: client join / reset, recorder connect).
@@ -1547,6 +1546,9 @@ pub struct WlEncodeControls {
     /// rarely, read only when the dirty flag says so).
     tunables_dirty: AtomicBool,
     tunables: Mutex<Option<LiveTunables>>,
+    /// The refresh of a still screen a zero-copy session's encode thread wants read, which the
+    /// render ticks read (`read_still`).
+    still_read: Mutex<Option<still::StillRead>>,
 }
 
 impl WlEncodeControls {
@@ -1567,9 +1569,15 @@ impl WlEncodeControls {
             reference_reports: Mutex::new(Vec::new()),
             tunables_dirty: AtomicBool::new(false),
             tunables: Mutex::new(None),
+            still_read: Mutex::new(None),
         };
         controls.publish_scanout(encoder);
         controls
+    }
+
+    /// The refresh waiting to be read, which the caller puts back while bands of it are left.
+    fn take_still_read(&self) -> Option<still::StillRead> {
+        self.still_read.lock().unwrap().take()
     }
 
     /// Publish what a client buffer handed to `encoder` as it stands has to be
@@ -1952,10 +1960,9 @@ fn wayland_encode_loop<B: WlPayload>(
                 .is_some_and(|s| s.should_force_idr());
 
         if settings.still_lossless {
-            // A zero-copy session holds no copy of the frame to read (`still_lossless`).
-            let live = zero_copy.is_none()
-                && settings.codec.is_video()
+            let subsampled = settings.codec.is_video()
                 && !encoders::session_fullcolor(video_encoder.as_ref(), &settings);
+            let live = zero_copy.is_none() && subsampled;
             let changed = (!f.is_animated).then_some(&f.damage[..]);
             let at = Instant::now();
             let stride = (width.max(0) as usize) * 4;
@@ -1977,6 +1984,12 @@ fn wayland_encode_loop<B: WlPayload>(
             };
             if !updates.is_empty() {
                 let _ = cfg.deliver_tx.send(Delivery::Still(updates));
+            }
+            if zero_copy.is_some()
+                && subsampled
+                && let Some(read) = still.read_back(at)
+            {
+                *cfg.controls.still_read.lock().unwrap() = Some(read);
             }
         }
 
@@ -2548,6 +2561,7 @@ fn end_zero_copy(cap: &mut wayland::frontend::WlCapture) -> bool {
     cap.zero_copy = None;
     cap.gpu_ring.clear();
     cap.host_still = None;
+    cap.encode_controls.take_still_read();
     release_scanout_inflight(cap, true);
     true
 }
@@ -4533,20 +4547,37 @@ const READBACK_SLOTS_MAX: usize = computer_use::MAX_SCREENSHOT_REQUESTS;
 /// How long an unused pixel-pack buffer is kept for the next screenshot.
 const READBACK_SLOT_IDLE: Duration = Duration::from_secs(10);
 
-/// The persistently mapped pixel-pack buffers GLES screenshots are read back into, so the
-/// compositor only issues the transfer and the caller copies the pixels out once the GPU has
-/// written them. Without `GL_EXT_buffer_storage`, or with `PIXELFLUX_SCREENSHOT_SYNC` set, the
-/// compositor reads back synchronously into the caller's buffer instead. Declared ahead of the
-/// renderer in [`AppState`](wayland::frontend::AppState), so its drop forgets every mapping, waiting
-/// out a copy under way, before the GL context goes away.
+/// The persistently mapped pixel-pack buffers GLES screenshots, and the refreshes of a zero-copy
+/// session's still screen in a set of their own, are read back into, so the compositor only issues
+/// the transfer and the caller copies the pixels out once the GPU has written them. Without
+/// `GL_EXT_buffer_storage`, or with `PIXELFLUX_SCREENSHOT_SYNC` set, the compositor reads a
+/// screenshot back synchronously into the caller's buffer instead, and leaves a still screen to the
+/// video. Declared ahead of the renderer in [`AppState`](wayland::frontend::AppState), so its drop
+/// forgets every mapping, waiting out a copy under way, before the GL context goes away.
 #[derive(Default)]
 pub(crate) struct ScreenshotReadbacks {
     slots: Vec<(Arc<computer_use::ReadbackSlot>, Instant)>,
     /// The entry point, once looked up: `None` before the first GLES screenshot.
     storage: Option<Option<BufferStorageFn>>,
+    /// The bytes a buffer has at least, so reads of differing small sizes share one.
+    least: usize,
 }
 
 impl ScreenshotReadbacks {
+    /// Whether the renderer was found to have no such buffers.
+    fn unavailable(&self) -> bool {
+        matches!(self.storage, Some(None))
+    }
+
+    /// The set still screens are read back into.
+    fn of_stills() -> Self {
+        Self {
+            slots: Vec::new(),
+            storage: None,
+            least: still::BAND_BYTES,
+        }
+    }
+
     fn lookup(gl: &smithay::backend::renderer::gles::ffi::Gles2) -> Option<BufferStorageFn> {
         if std::env::var_os("PIXELFLUX_SCREENSHOT_SYNC").is_some_and(|v| !v.is_empty() && v != "0")
         {
@@ -4588,6 +4619,7 @@ impl ScreenshotReadbacks {
         now: Instant,
     ) -> Option<Arc<computer_use::ReadbackSlot>> {
         let storage = (*self.storage.get_or_insert_with(|| Self::lookup(gl)))?;
+        let len = len.max(self.least);
         if let Some((slot, used)) = self
             .slots
             .iter_mut()
@@ -4675,17 +4707,18 @@ impl Drop for ScreenshotReadbacks {
     }
 }
 
-/// Start reading the bound target back into a pixel-pack buffer and return the readback the
-/// caller waits for, or `None` where the buffers are unavailable.
+/// Start reading `rect` of the bound target of `width` x `height` back into a pixel-pack buffer
+/// and return the readback the caller waits for, or `None` where the buffers are unavailable.
 fn read_back_rgba_async(
     renderer: &mut GlesRenderer,
     readbacks: &mut ScreenshotReadbacks,
     target: &mut smithay::backend::renderer::gles::GlesTarget<'_>,
     width: i32,
     height: i32,
+    rect: Rectangle<i32, Physical>,
 ) -> Option<Result<computer_use::GpuReadback, String>> {
     use smithay::backend::renderer::gles::ffi;
-    let len = screenshot_len(width, height)?;
+    let len = screenshot_len(rect.size.w, rect.size.h)?;
     let now = Instant::now();
     let slot = renderer
         .with_context(|gl| readbacks.acquire(gl, len, now))
@@ -4698,10 +4731,10 @@ fn read_back_rgba_async(
             .with_context(|gl| unsafe {
                 gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, slot.id);
                 gl.ReadPixels(
-                    0,
-                    0,
-                    width,
-                    height,
+                    rect.loc.x,
+                    rect.loc.y,
+                    rect.size.w,
+                    rect.size.h,
                     ffi::RGBA,
                     ffi::UNSIGNED_BYTE,
                     std::ptr::null_mut(),
@@ -4719,6 +4752,40 @@ fn read_back_rgba_async(
             .map_err(|e| format!("Screenshot readback failed: {e:?}"))?;
         Ok(computer_use::GpuReadback { slot, sync, len })
     })())
+}
+
+/// Read the next band of a still screen's refresh back from the bound target, a frame that
+/// changed nothing since the encode thread asked for it, and keep the refresh for the next tick
+/// while bands are left. Where every buffer is still taken, the band waits for the next tick;
+/// where there can be none, the screen is left to the video.
+fn read_still(
+    renderer: &mut GlesRenderer,
+    readbacks: &mut ScreenshotReadbacks,
+    target: &mut smithay::backend::renderer::gles::GlesTarget<'_>,
+    cap: &wayland::frontend::WlCapture,
+    mut read: still::StillRead,
+) {
+    let period = capture_period(cap);
+    let Some(band) = read.next_band(period) else {
+        return;
+    };
+    let (width, height) = (cap.settings.width, cap.settings.height);
+    match read_back_rgba_async(renderer, readbacks, target, width, height, band) {
+        Some(Ok(pixels)) => read.push(band, pixels),
+        Some(Err(e)) => {
+            crate::log::debug!("[Still] {e}.");
+            return;
+        }
+        None if readbacks.unavailable() => return read.leave(),
+        None => {}
+    }
+    if read.next_band(period).is_some() {
+        cap.encode_controls
+            .still_read
+            .lock()
+            .unwrap()
+            .get_or_insert(read);
+    }
 }
 
 /// Screenshot reads also check GL errors before any pixels can be handed to the caller.
@@ -5718,6 +5785,18 @@ fn render_node_tick(
                 })());
             }
         }
+        // A still screen's refresh reads the frame the encoder is given; a change gives it up.
+        if let Some(cap) = node.capture.as_ref()
+            && let Some(read) = cap.encode_controls.take_still_read()
+            && !fresh
+            && !cursor_moved
+            && !wm_animated
+            && let Some(mut shown) = source_dmabuf.clone()
+            && let Some(renderer) = state.gles_renderer.as_mut()
+            && let Ok(mut target) = renderer.bind(&mut shown)
+        {
+            read_still(renderer, &mut state.still_readbacks, &mut target, cap, read);
+        }
         if wm_drawn && let Some(rect) = node.overlay_state.damage_rect(width, height) {
             damage_rects.push(rect);
         }
@@ -5851,6 +5930,31 @@ fn render_node_tick(
                 scale: output_scale_val,
             };
             let elements = composition_elements(renderer, &scene);
+            // What changed since the last frame, for a zero-copy session's encoder, whatever the
+            // target's age.
+            let changed = slot_id
+                .and_then(|_| {
+                    node.content_tracker
+                        .get_or_insert_with(|| {
+                            OutputDamageTracker::from_mode_source(
+                                node.damage_tracker.mode().clone(),
+                            )
+                        })
+                        .damage_output(1, &elements)
+                        .ok()
+                })
+                .map(|(damage, _)| damage.cloned().unwrap_or_default());
+            // A still screen's refresh reads the composite; a change, or a frame the encoder
+            // missed, gives it up.
+            let still_read = slot_id
+                .and(cap.as_deref())
+                .and_then(|c| c.encode_controls.take_still_read())
+                .filter(|_| !needs_full && changed.as_ref().is_some_and(Vec::is_empty));
+            let direct_wanted = if still_read.is_some() {
+                Err("a still screen is read back")
+            } else {
+                direct_wanted
+            };
             // Only a zero-copy session imports a client's buffer; the readback path composites.
             let direct = match (direct_wanted, slot_id) {
                 (Ok(()), Some(_)) => {
@@ -5881,18 +5985,7 @@ fn render_node_tick(
                     // the composite reads it from; the output's tracker records the frame as
                     // well, so a slot composited later is repainted for everything since the
                     // frame it last took.
-                    damage_rects = node
-                        .content_tracker
-                        .get_or_insert_with(|| {
-                            OutputDamageTracker::from_mode_source(
-                                node.damage_tracker.mode().clone(),
-                            )
-                        })
-                        .damage_output(1, &elements)
-                        .map_or_else(
-                            |_| vec![full],
-                            |(damage, _)| damage.cloned().unwrap_or_default(),
-                        );
+                    damage_rects = changed.unwrap_or_else(|| vec![full]);
                     let _ = node.damage_tracker.damage_output(1, &elements);
                     render_success = true;
                     source_dmabuf = Some(client);
@@ -5927,20 +6020,6 @@ fn render_node_tick(
                                 if let Some(c) = cap.as_deref_mut() {
                                     note_target_bind(c, false);
                                 }
-                                // What changed since the last frame, for the encoder,
-                                // whatever the target's age.
-                                let changed = slot_id
-                                    .and_then(|_| {
-                                        node.content_tracker
-                                            .get_or_insert_with(|| {
-                                                OutputDamageTracker::from_mode_source(
-                                                    node.damage_tracker.mode().clone(),
-                                                )
-                                            })
-                                            .damage_output(1, &elements)
-                                            .ok()
-                                    })
-                                    .map(|(damage, _)| damage.cloned().unwrap_or_default());
                                 match node.damage_tracker.render_output(
                                     renderer,
                                     &mut frame,
@@ -5981,8 +6060,8 @@ fn render_node_tick(
                                             }
                                         }
                                         if render_success
-                                            && let Some(changed) =
-                                                changed.filter(|_| render_age > 1)
+                                            && let Some(changed) = changed
+                                                .filter(|_| render_age > 1 || still_read.is_some())
                                         {
                                             damage_rects = changed;
                                         }
@@ -5996,6 +6075,18 @@ fn render_node_tick(
                                     c.render_seq += 1;
                                     c.pool_last_render[id] =
                                         if render_success { c.render_seq } else { 0 };
+                                }
+                                if render_success
+                                    && let Some(read) = still_read
+                                    && let Some(c) = cap.as_deref()
+                                {
+                                    read_still(
+                                        renderer,
+                                        &mut state.still_readbacks,
+                                        &mut frame,
+                                        c,
+                                        read,
+                                    );
                                 }
                                 if let Some(c) = cap {
                                     if !damage_rects.is_empty() {
@@ -6014,6 +6105,7 @@ fn render_node_tick(
                                                 &mut frame,
                                                 width,
                                                 height,
+                                                Rectangle::from_size((width, height).into()),
                                             )
                                             .map(|readback| readback.map(ShotPixels::Gpu));
                                         }
@@ -6049,6 +6141,7 @@ fn render_node_tick(
                                         &mut frame,
                                         width,
                                         height,
+                                        Rectangle::from_size((width, height).into()),
                                     )
                                     .map(|readback| readback.map(ShotPixels::Gpu));
                                 }
@@ -6077,9 +6170,12 @@ fn render_node_tick(
                                 eprintln!("Failed to bind buffer: {:?}", e);
                                 if slot_id.is_some()
                                     && let Some(c) = cap
-                                    && note_target_bind(c, true)
                                 {
-                                    refused_target = Some(format!("{e:?}"));
+                                    // The content tracker counts this tick's changes as shown.
+                                    c.needs_full_render = true;
+                                    if note_target_bind(c, true) {
+                                        refused_target = Some(format!("{e:?}"));
+                                    }
                                 }
                             }
                         }
@@ -7653,6 +7749,7 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
         auto_gpu_selected,
         pending_screenshots: wayland::frontend::ScreenshotQueue::default(),
         screenshot_readbacks: ScreenshotReadbacks::default(),
+        still_readbacks: ScreenshotReadbacks::of_stills(),
         command_rx: None,
         last_input_at: None,
         pointer_motion_at: None,
@@ -9117,11 +9214,12 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
                     i += 1;
                 }
             }
-            if state.screenshot_readbacks.has_idle(Instant::now())
-                && let Some(renderer) = state.gles_renderer.as_mut()
-            {
-                let readbacks = &mut state.screenshot_readbacks;
-                let _ = renderer.with_context(|gl| readbacks.reap_idle(gl, Instant::now()));
+            for readbacks in [&mut state.screenshot_readbacks, &mut state.still_readbacks] {
+                if readbacks.has_idle(Instant::now())
+                    && let Some(renderer) = state.gles_renderer.as_mut()
+                {
+                    let _ = renderer.with_context(|gl| readbacks.reap_idle(gl, Instant::now()));
+                }
             }
             let loop_start_time = Instant::now();
             state.space.refresh();
