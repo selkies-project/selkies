@@ -14,13 +14,16 @@
 //!   identity and that the event stream arrives byte for byte.
 //! - udev: a gamepad-capable device is discovered through fake-udev with its ID_INPUT_JOYSTICK
 //!   class, and vanishes once its creator exits.
+//! - claim: a node's descriptor is in place before its socket appears, which is what fake-udev
+//!   announces a device by, and creators that start together each get a node of their own.
 //!
 //! These need only a C compiler, make and libudev's headers, so they run with `cargo test
 //! --workspace`.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use selkies_suites::server::run_within;
@@ -130,6 +133,104 @@ fn a_device_created_in_one_process_is_read_in_another() {
         "create-consume-round-trip",
         line.starts_with("PASS"),
         format!("{line} | {err}"),
+    );
+    let _ = std::fs::remove_dir_all(&work);
+    checks.finish("");
+}
+
+/// What happens to the names in a directory, in order, as `(mask, name)`.
+struct Watch(OwnedFd);
+
+impl Watch {
+    fn new(dir: &Path) -> Self {
+        let dir = std::ffi::CString::new(text(dir)).expect("a path without NUL");
+        // SAFETY: plain system calls on a fresh descriptor and a live C string.
+        let fd = unsafe {
+            let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            assert!(fd >= 0, "inotify");
+            let mask = libc::IN_CREATE | libc::IN_MOVED_TO;
+            assert!(libc::inotify_add_watch(fd, dir.as_ptr(), mask) >= 0);
+            OwnedFd::from_raw_fd(fd)
+        };
+        Self(fd)
+    }
+
+    fn names(&self) -> Vec<String> {
+        let (mut names, mut buf) = (Vec::new(), [0u8; 8192]);
+        let mut file = std::fs::File::from(self.0.try_clone().expect("a second descriptor"));
+        while let Ok(n) = file.read(&mut buf) {
+            let mut at = 0;
+            // struct inotify_event: wd, mask, cookie, len, then len bytes of name.
+            while at + 16 <= n {
+                let len =
+                    u32::from_ne_bytes([buf[at + 12], buf[at + 13], buf[at + 14], buf[at + 15]]);
+                let end = at + 16 + len as usize;
+                let name = String::from_utf8_lossy(&buf[at + 16..end]);
+                names.push(name.trim_end_matches('\0').to_owned());
+                at = end;
+            }
+        }
+        names
+    }
+}
+
+#[test]
+fn a_node_is_claimed_whole_and_once() {
+    let mut checks = Checks::new("uinput-interposer");
+    let work = scratch("claim");
+    let (lib, tool) = build(&work);
+    let sockets = work.join("claim");
+    std::fs::create_dir_all(&sockets).expect("the socket directory");
+    let watch = Watch::new(&sockets);
+    let mut creators: Vec<Child> = (0..8)
+        .map(|_| {
+            Command::new(&tool)
+                .arg("hold")
+                .env_remove("SDL_JOYSTICK_DEVICE")
+                .env("LD_PRELOAD", &lib)
+                .env("SELKIES_JS_SOCKET_PATH", &sockets)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("a device's creator")
+        })
+        .collect();
+    let mut nodes: Vec<String> = creators
+        .iter_mut()
+        .map(|creator| {
+            let mut line = String::new();
+            let stdout = creator.stdout.as_mut().expect("its stdout");
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            line.trim().to_owned()
+        })
+        .collect();
+    let names = watch.names();
+    for creator in &mut creators {
+        let _ = creator.kill();
+        let _ = creator.wait();
+    }
+    nodes.sort();
+    nodes.dedup();
+    checks.check(
+        "each creator has a node of its own",
+        nodes.len() == 8 && nodes.iter().all(|n| n.starts_with("event")),
+        format!("{nodes:?}"),
+    );
+    let at = |name: String| names.iter().position(|n| *n == name);
+    let late: Vec<&String> = nodes
+        .iter()
+        .filter(|n| {
+            let (desc, sock) = (
+                at(format!("selkies_{n}.desc")),
+                at(format!("selkies_{n}.sock")),
+            );
+            desc.is_none() || sock.is_none() || desc > sock
+        })
+        .collect();
+    checks.check(
+        "its descriptor is there before its socket",
+        late.is_empty(),
+        format!("late: {late:?} of {names:?}"),
     );
     let _ = std::fs::remove_dir_all(&work);
     checks.finish("");

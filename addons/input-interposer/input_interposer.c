@@ -72,6 +72,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include <linux/ioctl.h>
 #include <sys/epoll.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -1983,8 +1984,19 @@ static int udyn_write_desc(int num, const udyn_desc_t *d) {
     return 0;
 }
 
-/* UI_DEV_CREATE: bind the first free dynamic node's socket, write its
- * descriptor, and start the accept thread. Holds udyn_mutex. */
+/* Holds the socket directory's lock while a dynamic node is claimed, so two
+ * creators, Selkies' server among them, never write the descriptor of one
+ * number. Closing the descriptor, or dying, gives it up; -1 where the directory
+ * cannot be opened. */
+static int udyn_lock_dir(const char *dir) {
+    int fd = real_open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    while (fd >= 0 && flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+    return fd;
+}
+
+/* UI_DEV_CREATE: claim the first free dynamic node and start the accept thread.
+ * The descriptor is written before the socket is bound, so whoever sees the
+ * socket finds the identity behind it. Holds udyn_mutex. */
 static int udyn_create_device_locked(udyn_creator_t *c) {
     if (c->created) return 0;
     char dir[sizeof(interposers[0].socket_path)];
@@ -1995,46 +2007,41 @@ static int udyn_create_device_locked(udyn_creator_t *c) {
         return -1;
     }
     int listen_fd = -1, chosen = -1;
-    for (int i = 0; i < UDYN_MAX; i++) {
-        int num = UDYN_EVENT_BASE + i;
-        char sock[PATH_MAX];
+    char sock[PATH_MAX], desc[PATH_MAX];
+    int lock = udyn_lock_dir(dir);
+    for (int num = UDYN_EVENT_BASE; num < UDYN_EVENT_BASE + UDYN_MAX; num++) {
+        /* A socket some creator accepts on means the number is taken; a stale
+         * one from a dead creator is replaced, descriptor included. */
+        if (udyn_node_accepting(num)) continue;
         udyn_sock_path(num, sock, sizeof(sock));
+        udyn_desc_path(num, desc, sizeof(desc));
+        unlink(sock);
+        if (udyn_write_desc(num, &c->desc) != 0) continue;
         int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) return -1;
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, sock, sizeof(addr.sun_path) - 1);
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-            /* A socket some creator accepts on means the number is taken; a
-             * stale one from a dead creator is replaced, descriptor included. */
-            if (errno == EADDRINUSE && !udyn_node_accepting(num)) {
-                char desc[PATH_MAX];
-                udyn_desc_path(num, desc, sizeof(desc));
-                unlink(sock);
-                unlink(desc);
-                if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { real_close(fd); continue; }
-            } else { real_close(fd); continue; }
+        if (fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            if (listen(fd, 8) == 0) { listen_fd = fd; chosen = num; break; }
+            unlink(sock);
         }
-        if (listen(fd, 8) < 0) { real_close(fd); unlink(sock); continue; }
-        listen_fd = fd; chosen = num; break;
+        if (fd >= 0) real_close(fd);
+        unlink(desc);
     }
+    if (lock >= 0) real_close(lock);
     if (listen_fd < 0) { errno = ENOSPC; return -1; }
 
-    char sock[PATH_MAX];
-    udyn_sock_path(chosen, sock, sizeof(sock));
-    if (udyn_write_desc(chosen, &c->desc) != 0) { real_close(listen_fd); unlink(sock); errno = EIO; return -1; }
     if (pipe2(c->stop_pipe, O_CLOEXEC) != 0) {
-        char desc[PATH_MAX]; udyn_desc_path(chosen, desc, sizeof(desc));
-        real_close(listen_fd); unlink(sock); unlink(desc); errno = EIO; return -1;
+        unlink(desc); unlink(sock); real_close(listen_fd); errno = EIO; return -1;
     }
     c->listen_fd = listen_fd; c->event_num = chosen; c->created = 1;
     if (pthread_create(&c->thread, NULL, udyn_server_thread, c) != 0) {
-        char desc[PATH_MAX]; udyn_desc_path(chosen, desc, sizeof(desc));
         real_close(c->stop_pipe[0]); real_close(c->stop_pipe[1]);
         c->stop_pipe[0] = c->stop_pipe[1] = -1;
+        unlink(desc); unlink(sock);
         real_close(listen_fd); c->listen_fd = -1; c->created = 0;
-        unlink(sock); unlink(desc); errno = EIO; return -1;
+        errno = EIO; return -1;
     }
     c->thread_started = 1;
     sji_log_info("Virtual uinput device created as /dev/input/event%d ('%s').", chosen, c->desc.name);
@@ -2073,11 +2080,13 @@ static void udyn_destroy_created(udyn_creator_t *c) {
     for (int i = 0; i < nclients; i++) real_close(clients[i]);
     if (sp0 >= 0) real_close(sp0);
     if (sp1 >= 0) real_close(sp1);
-    if (listen_fd >= 0) real_close(listen_fd);
+    /* The number is another creator's once its socket refuses or is gone, so
+     * nothing of it is touched after that. */
     char sock[PATH_MAX], desc[PATH_MAX];
     udyn_sock_path(num, sock, sizeof(sock));
     udyn_desc_path(num, desc, sizeof(desc));
-    unlink(sock); unlink(desc);
+    unlink(desc); unlink(sock);
+    if (listen_fd >= 0) real_close(listen_fd);
     pthread_mutex_lock(&udyn_mutex);
 }
 

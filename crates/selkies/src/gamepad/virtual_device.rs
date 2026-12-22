@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use log::{debug, info, warn};
+use nix::fcntl::{Flock, FlockArg};
 use parking_lot::Mutex;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -351,6 +352,16 @@ impl VirtualInputDevice {
         std::os::unix::net::UnixStream::connect(path).is_err()
     }
 
+    /// Hold the socket directory's lock while a node is claimed, as the interposer does, so two
+    /// creators never write the descriptor of one number.
+    async fn lock_dir(dir: &Path) -> Option<Flock<std::fs::File>> {
+        let dir = std::fs::File::open(dir).ok()?;
+        tokio::task::spawn_blocking(move || Flock::lock(dir, FlockArg::LockExclusive).ok())
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Claim a dynamic node: descriptor first, so a reader that sees the socket always finds
     /// the identity behind it.
     #[expect(
@@ -370,6 +381,7 @@ impl VirtualInputDevice {
             warn!(target: "gamepad", "{}: cannot create {}: {e}", self.name, self.sock_dir.display());
             return false;
         }
+        let _claim = Self::lock_dir(&self.sock_dir).await;
         for num in UDYN_EVENT_BASE..UDYN_EVENT_BASE + UDYN_MAX {
             let sock = self.sock_dir.join(format!("selkies_event{num}.sock"));
             if sock.exists()
@@ -490,21 +502,11 @@ impl VirtualInputDevice {
 
     /// Retire the device and remove everything it published.
     pub async fn close(&self) {
-        let (tasks, event_num) = {
-            let mut inner = self.inner.lock();
-            if let Some(fd) = inner.kernel.take() {
-                let _ = ioctl_int(fd.as_raw_fd(), UI_DEV_DESTROY, 0);
-            }
-            inner.cancel.cancel();
-            inner.readers.clear();
-            inner.node = None;
-            (std::mem::take(&mut inner.tasks), inner.event_num.take())
-        };
-        for task in tasks {
-            let _ = task.await;
-        }
+        // The number is another creator's once its socket refuses or is gone, so the descriptor
+        // goes first and the listener last.
+        let event_num = self.inner.lock().event_num.take();
         if let Some(num) = event_num {
-            for suffix in [".sock", ".desc"] {
+            for suffix in [".desc", ".sock"] {
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the node's socket and descriptor in the gamepad socket directory, numbered by the server"
@@ -514,6 +516,19 @@ impl VirtualInputDevice {
                 )
                 .await;
             }
+        }
+        let tasks = {
+            let mut inner = self.inner.lock();
+            if let Some(fd) = inner.kernel.take() {
+                let _ = ioctl_int(fd.as_raw_fd(), UI_DEV_DESTROY, 0);
+            }
+            inner.cancel.cancel();
+            inner.readers.clear();
+            inner.node = None;
+            std::mem::take(&mut inner.tasks)
+        };
+        for task in tasks {
+            let _ = task.await;
         }
     }
 }
