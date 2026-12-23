@@ -88,7 +88,7 @@ impl Message {
     }
 }
 
-/// What a listener would be left holding if the input fell silent: the keys that are down on each
+/// What a listener may be left holding if the input fell silent: the keys that are down on each
 /// channel, and the pedals.
 #[derive(Default)]
 pub(super) struct Held {
@@ -97,18 +97,25 @@ pub(super) struct Held {
 }
 
 impl Held {
-    /// Take in a message the listeners were given.
-    pub(super) fn follow(&mut self, message: &Message) {
+    /// Take in a message given to the listeners. One that a listener may have missed is not
+    /// `heard`: a key or pedal it lets go of stays held, to be let go of again with the rest.
+    pub(super) fn follow(&mut self, message: &Message, heard: bool) {
         let &[status, first, second] = message.bytes() else {
             return;
         };
         let channel = usize::from(status & 0x0F);
         match status & 0xF0 {
-            NOTE_ON if second > 0 => self.keys[channel] |= 1 << first,
-            NOTE_ON | NOTE_OFF => self.keys[channel] &= !(1 << first),
+            kind @ (NOTE_ON | NOTE_OFF) => {
+                let key = 1 << first;
+                if kind == NOTE_ON && second > 0 || !heard {
+                    self.keys[channel] |= key;
+                } else {
+                    self.keys[channel] &= !key;
+                }
+            }
             CONTROL_CHANGE => {
                 if let Some(pedal) = PEDALS.iter().position(|p| *p == first) {
-                    self.pedals[channel][pedal] = second >= 64;
+                    self.pedals[channel][pedal] = second >= 64 || !heard;
                 }
             }
             _ => {}
@@ -232,12 +239,37 @@ mod tests {
             &[0xF8],
         ];
         for bytes in messages {
-            held.follow(&Message::new(bytes).unwrap());
+            held.follow(&Message::new(bytes).unwrap(), true);
         }
         let released = held.release();
         let released: Vec<&[u8]> = released.iter().map(Message::bytes).collect();
         let expected: [&[u8]; 3] = [&[0x80, 64, 64], &[0xB0, 64, 0], &[0x8F, 0, 64]];
         assert_eq!(released, expected);
         assert!(held.release().is_empty(), "nothing is let go twice");
+    }
+
+    #[test]
+    fn a_release_a_listener_missed_is_made_again() {
+        let mut held = Held::default();
+        let messages: [(&[u8], bool); 5] = [
+            (&[0x90, 60, 100], true),
+            (&[0x80, 60, 0], false),
+            (&[0xB0, 64, 127], true),
+            (&[0xB0, 64, 0], false),
+            (&[0xB0, 7, 0], false),
+        ];
+        for (bytes, heard) in messages {
+            held.follow(&Message::new(bytes).unwrap(), heard);
+        }
+        let expected: [&[u8]; 2] = [&[0x80, 60, 64], &[0xB0, 64, 0]];
+        for heard in [false, true] {
+            let released = held.release();
+            let bytes: Vec<&[u8]> = released.iter().map(Message::bytes).collect();
+            assert_eq!(bytes, expected);
+            for message in &released {
+                held.follow(message, heard);
+            }
+        }
+        assert!(held.release().is_empty(), "until it is heard");
     }
 }

@@ -256,15 +256,14 @@ impl Player {
         if self.lacks_node() && Instant::now() >= self.retry_at {
             let _ = self.open_sinks();
         }
-        self.held.follow(&event.message);
         self.last_due = self.last_due.max(event.due);
         event.due = self.last_due;
+        let message = event.message.clone();
         if self.port.is_some() {
             self.waiting.push_back(event.clone());
         }
-        if let Some(node) = &mut self.node {
-            node.send(event);
-        }
+        let heard = self.node.as_mut().is_none_or(|node| node.send(event));
+        self.held.follow(&message, heard);
     }
 
     /// Let go of what is held, after everything given to the sinks so far.

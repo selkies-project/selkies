@@ -469,20 +469,21 @@ impl Node {
     }
 
     /// Hand a message to the graph, which plays it one cycle after it is due, waiting for room
-    /// while the graph takes messages at all. It is lost while nothing is linked to the node, as a
-    /// key pressed on an instrument nobody plugged in.
-    pub fn send(&mut self, event: Event) {
+    /// while the graph takes messages at all. False where it is lost: while nothing is linked to
+    /// the node, as a key pressed on an instrument nobody plugged in, or the graph stands still.
+    pub fn send(&mut self, event: Event) -> bool {
         self.tell_lost();
-        let run = self.shared.run.load(Ordering::Acquire);
-        let mut queued = Queued { event, run };
+        let mut queued = Queued { event, run: 0 };
         let mut last = (self.cycles(), Instant::now());
         while self.state() == PW_FILTER_STATE_STREAMING {
+            // After the state, since a run is counted before the node is seen to stream.
+            queued.run = self.shared.run.load(Ordering::Acquire);
             // Counted first, since the graph may play it before this returns.
             self.shared.waiting.fetch_add(1, Ordering::Release);
             match self.queue.try_send(queued) {
                 Ok(()) => {
                     self.stalled = false;
-                    return;
+                    return true;
                 }
                 Err(TrySendError::Full(back) | TrySendError::Disconnected(back)) => queued = back,
             }
@@ -492,10 +493,11 @@ impl Node {
             }
             if self.stalled || last.1.elapsed() >= STALL {
                 self.stalled = true;
-                return;
+                return false;
             }
             thread::sleep(Duration::from_millis(1));
         }
+        false
     }
 
     /// Log the messages the process callback found too long for a buffer, which may not log itself.
