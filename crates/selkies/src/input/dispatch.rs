@@ -468,6 +468,13 @@ impl Dispatcher {
             "js" => {
                 self.gamepads.handle(conn.unwrap_or_default(), msg);
             }
+            "midi" => {
+                if let Some(midi) = self.midi.get() {
+                    let host = self.host.clone();
+                    let answer = move |action: &str| host.send_system_action(conn, action);
+                    midi.handle(conn.unwrap_or_default(), msg, answer)?;
+                }
+            }
             "cws" | "cbs" | "cwd" | "cbd" | "cwe" | "cbe" | "cw" | "cb" | "cr"
             | "REQUEST_CLIPBOARD" | "_ebc" => {
                 self.clipboard().handle(conn.unwrap_or_default(), msg).await;
@@ -604,15 +611,18 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// Disassociate every gamepad slot this transport connection associated, forget its pointer
-    /// message count and echo, and take its pen out of the tablet's range: the ungraceful path,
-    /// since a tab that dies mid-press never sends `js,d`, and only the transport knows the
-    /// connection is gone.
+    /// Disassociate every gamepad slot this transport connection associated, let go of what its
+    /// MIDI inputs hold, forget its pointer message count and echo, and take its pen out of the
+    /// tablet's range: the ungraceful path, since a tab that dies mid-press never sends `js,d` or
+    /// a key's release, and only the transport knows the connection is gone.
     pub fn release_conn(&self, conn: ConnId) {
         self.state.lock().pointer_seq.remove(&conn);
         self.release_pen(Some(conn));
         self.drop_pointer_echo(conn);
         self.gamepads.release_conn(conn);
+        if let Some(midi) = self.midi.get() {
+            midi.release_conn(conn);
+        }
     }
 
     /// Disassociate the one-based `slots` this connection's pads drive: a token table that

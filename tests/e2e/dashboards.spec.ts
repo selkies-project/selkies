@@ -497,7 +497,7 @@ async function sidebarLayoutCheck(page: Page, res: Checks): Promise<void> {
             keyRowIcons: [...document.querySelectorAll('.sidebar-mobile-key-actions svg')].filter((s) => !s.closest('.key-palette-toggle')).length,
         };
     }));
-    res.check('the five stream tiles stand in one row at one width', tiles.n === 5 && tiles.rows === 1 && spread(tiles.widths) <= 1, tiles);
+    res.check('the six stream tiles stand in one row at one width', tiles.n === 6 && tiles.rows === 1 && spread(tiles.widths) <= 1, tiles);
     res.check('the key row holds the five soft keys and no icon buttons', tiles.keyRow === 5 && tiles.keyRowIcons === 0, tiles);
 
     let opened = false;

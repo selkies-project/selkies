@@ -5,8 +5,9 @@
  */
 
 //! Run-time binding to `libpipewire-0.3` and the SPA pod encoding shared by every PipeWire user
-//! in pixelflux: the webcam sink (a `Video/Source` node) and the portal screen capture (a
-//! `Video/Input` stream). The library is loaded with dlopen, so pixelflux keeps no build-time or
+//! in pixelflux: the webcam sink (a `Video/Source` node), the portal screen capture (a
+//! `Video/Input` stream), and the MIDI inputs (`Midi/Source` nodes). The library is loaded with
+//! dlopen, so pixelflux keeps no build-time or
 //! load-time dependency on PipeWire and each user simply stays off where the library or the
 //! daemon is absent. Pods are built and read by hand against the SPA wire layout: 8-byte aligned
 //! `size, type, payload` cells, objects carrying `key, flags, cell` properties, and a choice
@@ -21,9 +22,11 @@ use libloading::Library;
 pub const SPA_TYPE_ID: u32 = 3;
 pub const SPA_TYPE_INT: u32 = 4;
 pub const SPA_TYPE_LONG: u32 = 5;
+pub const SPA_TYPE_BYTES: u32 = 9;
 pub const SPA_TYPE_RECTANGLE: u32 = 10;
 pub const SPA_TYPE_FRACTION: u32 = 11;
 pub const SPA_TYPE_OBJECT: u32 = 15;
+pub const SPA_TYPE_SEQUENCE: u32 = 16;
 pub const SPA_TYPE_CHOICE: u32 = 19;
 pub const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
 pub const SPA_TYPE_OBJECT_PARAM_BUFFERS: u32 = 0x40004;
@@ -40,8 +43,10 @@ pub const SPA_FORMAT_VIDEO_SIZE: u32 = 0x20003;
 pub const SPA_FORMAT_VIDEO_FRAMERATE: u32 = 0x20004;
 pub const SPA_FORMAT_VIDEO_MAX_FRAMERATE: u32 = 0x20005;
 pub const SPA_MEDIA_TYPE_VIDEO: u32 = 2;
+pub const SPA_MEDIA_TYPE_APPLICATION: u32 = 6;
 pub const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
 pub const SPA_MEDIA_SUBTYPE_MJPG: u32 = 0x20002;
+pub const SPA_MEDIA_SUBTYPE_CONTROL: u32 = 0x60001;
 pub const SPA_VIDEO_FORMAT_I420: u32 = 2;
 pub const SPA_VIDEO_FORMAT_YUY2: u32 = 4;
 pub const SPA_VIDEO_FORMAT_RGBX: u32 = 7;
@@ -87,6 +92,16 @@ pub const PW_STREAM_STATE_CONNECTING: c_int = 1;
 pub const PW_STREAM_STATE_PAUSED: c_int = 2;
 pub const PW_STREAM_STATE_STREAMING: c_int = 3;
 pub const PW_VERSION_STREAM_EVENTS: u32 = 2;
+/// A sequence's control carrying one MIDI 1.0 message as raw bytes.
+pub const SPA_CONTROL_MIDI: u32 = 2;
+pub const PW_FILTER_FLAG_RT_PROCESS: u32 = 1 << 2;
+pub const PW_FILTER_PORT_FLAG_MAP_BUFFERS: u32 = 1;
+pub const PW_FILTER_STATE_ERROR: c_int = -1;
+pub const PW_FILTER_STATE_UNCONNECTED: c_int = 0;
+pub const PW_FILTER_STATE_CONNECTING: c_int = 1;
+pub const PW_FILTER_STATE_PAUSED: c_int = 2;
+pub const PW_FILTER_STATE_STREAMING: c_int = 3;
+pub const PW_VERSION_FILTER_EVENTS: u32 = 1;
 
 #[repr(C)]
 pub struct PwStreamEvents {
@@ -122,6 +137,65 @@ impl PwStreamEvents {
             trigger_done: None,
         }
     }
+}
+
+/// The events of a `pw_filter`, a node whose ports the application makes and fills itself. Where
+/// a callback takes a port, it is the `port_data` that `filter_add_port` returned, null for the
+/// filter's own.
+#[repr(C)]
+pub struct PwFilterEvents {
+    pub version: u32,
+    pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub state_changed: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int, *const c_char)>,
+    pub io_changed: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32)>,
+    pub param_changed: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_void)>,
+    pub add_buffer: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut PwBuffer)>,
+    pub remove_buffer: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut PwBuffer)>,
+    pub process: Option<unsafe extern "C" fn(*mut c_void, *const SpaIoClock)>,
+    pub drained: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub command: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+}
+
+impl PwFilterEvents {
+    /// An event table with every callback unset; users fill in the ones they serve.
+    pub const fn empty() -> Self {
+        Self {
+            version: PW_VERSION_FILTER_EVENTS,
+            destroy: None,
+            state_changed: None,
+            io_changed: None,
+            param_changed: None,
+            add_buffer: None,
+            remove_buffer: None,
+            process: None,
+            drained: None,
+            command: None,
+        }
+    }
+}
+
+/// `spa_fraction`: a rate, or the unit positions and durations are counted in.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaFraction {
+    pub num: u32,
+    pub denom: u32,
+}
+
+/// The head of `spa_io_clock`, which opens the `spa_io_position` a filter's process callback is
+/// handed: when this graph cycle began and how long it is. What follows these fields has grown
+/// over PipeWire's releases and is not read.
+#[repr(C)]
+pub struct SpaIoClock {
+    pub flags: u32,
+    pub id: u32,
+    pub name: [c_char; 64],
+    /// The cycle's start, in `CLOCK_MONOTONIC` nanoseconds.
+    pub nsec: u64,
+    /// The unit of `position` and `duration`, in seconds: 1/48000 for a graph at 48 kHz.
+    pub rate: SpaFraction,
+    pub position: u64,
+    pub duration: u64,
 }
 
 #[repr(C)]
@@ -236,6 +310,18 @@ type PwStreamTriggerProcess = unsafe extern "C" fn(*mut c_void) -> c_int;
 type PwStreamSetActive = unsafe extern "C" fn(*mut c_void, bool) -> c_int;
 type PwStreamVoid = unsafe extern "C" fn(*mut c_void);
 type PwStreamInt = unsafe extern "C" fn(*mut c_void) -> c_int;
+type PwFilterAddListener =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *const PwFilterEvents, *mut c_void);
+type PwFilterAddPort = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    u32,
+    usize,
+    *mut c_void,
+    *mut *const c_void,
+    u32,
+) -> *mut c_void;
+type PwFilterConnect = unsafe extern "C" fn(*mut c_void, u32, *mut *const c_void, u32) -> c_int;
 
 /// Entry points resolved from `libpipewire-0.3.so.0`.
 #[derive(Clone, Copy)]
@@ -264,6 +350,14 @@ pub struct Api {
     pub stream_set_active: PwStreamSetActive,
     pub stream_disconnect: PwStreamInt,
     pub stream_destroy: PwStreamVoid,
+    pub filter_new: PwStreamNew,
+    pub filter_add_listener: PwFilterAddListener,
+    pub filter_add_port: PwFilterAddPort,
+    pub filter_connect: PwFilterConnect,
+    pub filter_dequeue_buffer: PwStreamDequeueBuffer,
+    pub filter_queue_buffer: PwStreamQueueBuffer,
+    pub filter_disconnect: PwStreamInt,
+    pub filter_destroy: PwStreamVoid,
 }
 
 /// The library handle is kept for the life of the process: PipeWire's own globals (pw_init) make
@@ -305,6 +399,14 @@ pub fn api() -> Result<&'static Api, String> {
             stream_set_active: sym!("pw_stream_set_active", PwStreamSetActive),
             stream_disconnect: sym!("pw_stream_disconnect", PwStreamInt),
             stream_destroy: sym!("pw_stream_destroy", PwStreamVoid),
+            filter_new: sym!("pw_filter_new", PwStreamNew),
+            filter_add_listener: sym!("pw_filter_add_listener", PwFilterAddListener),
+            filter_add_port: sym!("pw_filter_add_port", PwFilterAddPort),
+            filter_connect: sym!("pw_filter_connect", PwFilterConnect),
+            filter_dequeue_buffer: sym!("pw_filter_dequeue_buffer", PwStreamDequeueBuffer),
+            filter_queue_buffer: sym!("pw_filter_queue_buffer", PwStreamQueueBuffer),
+            filter_disconnect: sym!("pw_filter_disconnect", PwStreamInt),
+            filter_destroy: sym!("pw_filter_destroy", PwStreamVoid),
         };
         init(ptr::null_mut(), ptr::null_mut());
         mem::forget(lib);
@@ -539,6 +641,11 @@ mod tests {
         assert_eq!(mem::size_of::<SpaMetaBitmap>(), 20);
         assert_eq!(cursor_meta_size(64, 64), 28 + 20 + 64 * 64 * 4);
         assert_eq!(mem::offset_of!(PwStreamEvents, process), 64);
+        assert_eq!(mem::size_of::<PwFilterEvents>(), 80);
+        assert_eq!(mem::offset_of!(PwFilterEvents, process), 56);
+        assert_eq!(mem::offset_of!(SpaIoClock, nsec), 72);
+        assert_eq!(mem::offset_of!(SpaIoClock, rate), 80);
+        assert_eq!(mem::offset_of!(SpaIoClock, duration), 96);
         assert_eq!(mem::offset_of!(SpaData, data), 24);
         assert_eq!(mem::offset_of!(SpaData, chunk), 32);
     }

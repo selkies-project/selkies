@@ -143,6 +143,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "midi_enabled",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Play the MIDI devices of the client's machine in the session. Each becomes a PipeWire MIDI source, \"Selkies MIDI <device>\", which applications reach through PipeWire's JACK interface and patchbays, and an ALSA sequencer port of the same name where the session can open /dev/snd/seq. The browser asks its user first; Safari has no Web MIDI and is not offered the switch. Clients may override per user unless the value is locked.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "video_on_start",
         kind: Kind::Bool,
         default: "True",
@@ -3013,6 +3027,10 @@ impl Settings {
 
     pub fn webcam_enabled(&self) -> BoolSetting {
         self.bool_setting("webcam_enabled")
+    }
+
+    pub fn midi_enabled(&self) -> BoolSetting {
+        self.bool_setting("midi_enabled")
     }
 
     pub fn video_on_start(&self) -> BoolSetting {

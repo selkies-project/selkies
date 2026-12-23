@@ -3349,3 +3349,45 @@ async fn a_message_without_a_transport_gate_is_held_to_the_table() {
     );
     assert!(h.state.lock().pressed_keys.is_empty(), "no key was pressed");
 }
+
+/// The MIDI verbs reach the session's inputs from a controller alone, a page is told where an
+/// input can be published nowhere, and a connection's end lets go of what its own inputs hold.
+#[tokio::test]
+async fn midi_inputs_follow_their_connection() {
+    // "Keys" and, as the recording table names the input it refuses, "Nowhere".
+    const KEYS: &str = "midi,c,0,S2V5cw==";
+    const NOWHERE: &str = "midi,c,1,Tm93aGVyZQ==";
+    let (h, rec) = dispatcher(InputConfig::default(), None);
+    let (midi, calls) = crate::midi::testing::table();
+    h.set_midi(Some(midi));
+
+    let controller = std::mem::replace(
+        &mut *rec.sender.lock().unwrap(),
+        Sender {
+            role: Some(Role::Viewer),
+            ..Default::default()
+        },
+    );
+    assert_ne!(
+        h.on_message(KEYS, "primary", B).await,
+        Admission::Allowed,
+        "a viewer plays nothing"
+    );
+    assert!(calls.take().is_empty());
+    *rec.sender.lock().unwrap() = controller;
+
+    send(&h, &[KEYS, "midi,m,0,1000,903c64"], A).await;
+    assert_eq!(calls.take(), ["open Keys", "[90, 3c, 64] Keys"]);
+    assert!(rec.sent.lock().unwrap().is_empty());
+    send(&h, &[NOWHERE], A).await;
+    assert_eq!(
+        *rec.sent.lock().unwrap(),
+        [(A, "midi_unavailable".to_string())]
+    );
+    calls.take();
+
+    h.release_conn(B.unwrap());
+    assert!(calls.take().is_empty(), "another connection's end");
+    h.release_conn(A.unwrap());
+    assert_eq!(calls.take(), ["release Keys", "release Nowhere"]);
+}

@@ -208,6 +208,7 @@ pub async fn run() -> Result<(), String> {
     use crate::gamepad::GamepadSlots;
     use crate::http::{self, AppState, HttpConfig, Server};
     use crate::input::{Dispatcher, GamepadSink, InputConfig, WaylandSeat};
+    use crate::midi::MidiInputs;
     use crate::session_screens::{AppScreens, SessionScreens};
     use crate::webrtc::WebRtcService;
     use crate::webrtc::host::{PixelPipelines, ServerPlane, WebRtcDeps};
@@ -333,6 +334,7 @@ pub async fn run() -> Result<(), String> {
     let gamepads = GamepadSlots::from_settings();
     gamepads.start().await;
     gamepads.run_sweeper();
+    let midi = MidiInputs::from_settings();
     let devices = Arc::new(stack::PublishedDevices::default());
     let pointer = stack::WsPointerSink(service.clone().into());
     let apps = Arc::new(crate::session_screens::AppsRunner::default());
@@ -348,6 +350,7 @@ pub async fn run() -> Result<(), String> {
         Some(devices.clone()),
         apps.clone(),
     );
+    dispatcher.set_midi(midi.clone());
     screens.attach(&dispatcher);
     let clipboard = Clipboard::new(
         service.clone(),
@@ -369,8 +372,8 @@ pub async fn run() -> Result<(), String> {
         stop: tokio::sync::Notify::new(),
     }));
 
-    // The WebRTC transport has its own input stack and clipboard over the same seat, gamepads, and
-    // devices, and a session ladder of its own; only one transport runs at a time.
+    // The WebRTC transport has its own input stack and clipboard over the same seat, gamepads,
+    // MIDI inputs, and devices, and a session ladder of its own; only one transport runs at a time.
     let rtc_screens = SessionScreens::new(
         is_wayland.then(|| screens_backend.clone() as Arc<dyn AppScreens>),
         is_wayland,
@@ -417,6 +420,7 @@ pub async fn run() -> Result<(), String> {
         websockets: Arc::downgrade(&dispatcher),
         webrtc: Arc::downgrade(&rtc_dispatcher),
     }));
+    rtc_dispatcher.set_midi(midi.clone());
     rtc_screens.attach(&rtc_dispatcher);
     let rtc_clipboard = Clipboard::new(
         RtcClipboardHost::new(rtc_service.engine().clone()),
@@ -553,6 +557,9 @@ pub async fn run() -> Result<(), String> {
     }
     server.stop().await;
     gamepads.close().await;
+    if let Some(midi) = midi {
+        tokio::task::spawn_blocking(move || midi.close()).await.ok();
+    }
     crate::webcam::stop_shared_webcam().await;
     http::audit::close().await;
     tokio::task::spawn_blocking(pixelflux::shutdown).await.ok();

@@ -1,6 +1,6 @@
 ---
 title: Usage
-description: Keyboard shortcuts, clipboard, file transfers, the microphone and webcam uplinks, and the command-line options and environment variables.
+description: Keyboard shortcuts, clipboard, file transfers, the microphone and webcam uplinks, MIDI devices, and the command-line options and environment variables.
 ---
 
 ## Shortcuts
@@ -181,6 +181,19 @@ Both send a local device into the session, are off by default, and need a secure
 - **Microphone** (`--microphone-enabled` / `SELKIES_MICROPHONE_ENABLED`) publishes the browser's microphone as an ordinary PulseAudio source in the session, so applications record it like any capture device. It rides the audio path, so `--audio-enabled=false` disables it as well.
 - **Webcam** (`--webcam-enabled` / `SELKIES_WEBCAM_ENABLED`) publishes the browser's camera as a V4L2 capture device. How applications reach it, and what each of its sinks needs, is in [V4L2 Interposer](components/v4l2-interposer.md).
 
+## MIDI Devices
+
+The MIDI keyboards and controllers connected to the client's machine can be played in the session. This is off by default (`--midi-enabled` / `SELKIES_MIDI_ENABLED`) and turned on from the side menu's **MIDI Devices** button, which the browser remembers. The browser asks before it hands the devices over, and does so only in a secure context (HTTPS, or `localhost`). Safari has no Web MIDI, so the button is not there.
+
+Each MIDI input the browser lists appears in the session as `Selkies MIDI <device>`:
+
+- **PipeWire** has it as a MIDI source, like a device connected to the machine itself. JACK applications (Ardour, Carla, Bitwig Studio, REAPER, Qsynth) find it among the MIDI inputs of PipeWire's JACK interface, and a patchbay such as `qpwgraph` connects it by hand. This needs no device passed into a container.
+- **The ALSA sequencer** has it as a port, for applications that read ALSA MIDI alone, where the session can open `/dev/snd/seq`: `--device=/dev/snd/seq` for a container, on a host with the `snd-seq` module loaded. The sequencer belongs to the host's kernel, so every container and user given the device sees the port.
+
+A phrase keeps the timing it was played with. Every message carries the browser's time stamp and is held for as long as the network has lately delayed the slowest one, 20 ms at most, which on a local network is close to nothing. Notes, controllers, pitch bend, clock, and SysEx of up to 16 KiB are carried. MIDI output to the client's devices and MIDI 2.0 are not.
+
+An input stays in the session while its page reloads or reconnects, with its held notes released, so what it was connected to stays connected. It goes when the device is disconnected or the button turned off. Firefox does not tell the page of a device connected or disconnected in the meantime: there, turn the button off and on again. A button that turns itself off again was refused by the browser, or found neither a PipeWire daemon nor a sequencer in the session, which the server's log then says.
+
 ## Media Player
 
 The side menu's **Media Player** section, a button of its own in the toolbar, is for the media player that runs in the session (Spotify, VLC, a browser playing a video, or any other that speaks MPRIS on the session bus). It shows the track with its artwork and controls it: play, pause, stop, next, previous, the place in the track, and shuffle, repeat, and the player's own volume where the player has them. Which player it is can be picked there. The last pick is gone back to whenever that application runs, for as long as the server does. Under **Automatic**, the default, and while the one picked is not running, it is the player that last started playing with sound, through its pauses too; another that is paused, or that plays without a sound, is left alone until it is picked. Viewers of a shared session are not shown what plays. The server fetches the artwork, for a page that has **Fetch artwork** on (the default, `--media-artwork` / `SELKIES_MEDIA_ARTWORK`). `--media-player=false` (`SELKIES_MEDIA_PLAYER`) turns the feature off.
@@ -189,7 +202,7 @@ The side menu's **Media Player** section, a button of its own in the toolbar, is
 
 ## What a Session Starts With
 
-A session starts with video, audio, and gamepad input on, and the microphone and webcam off; each is then toggled from the side menu. The `--video-on-start`, `--audio-on-start`, `--microphone-on-start`, `--webcam-on-start`, and `--gamepad-on-start` settings (`SELKIES_VIDEO_ON_START` and so on) change that start state for a session's primary page: an image that should open silent sets `--audio-on-start=false`, one that should ask for the camera at once sets `--webcam-on-start=true` alongside `--webcam-enabled=true`. Whatever starts off is not captured at all until it is turned on, on either transport: no screen or audio capture runs for a page that does not receive it, a microphone or webcam is not asked for, and gamepads are not polled. A toggle made during the session wins over the start state, a shared viewer and a second display page always start their stream, and the gamepad toggle's choice is remembered by the browser.
+A session starts with video, audio, and gamepad input on, and the microphone and webcam off; each is then toggled from the side menu. The `--video-on-start`, `--audio-on-start`, `--microphone-on-start`, `--webcam-on-start`, and `--gamepad-on-start` settings (`SELKIES_VIDEO_ON_START` and so on) change that start state for a session's primary page: an image that should open silent sets `--audio-on-start=false`, one that should ask for the camera at once sets `--webcam-on-start=true` alongside `--webcam-enabled=true`. Whatever starts off is not captured at all until it is turned on, on either transport: no screen or audio capture runs for a page that does not receive it, a microphone or webcam is not asked for, and gamepads are not polled. A toggle made during the session wins over the start state, a shared viewer and a second display page always start their stream, and the choices of the gamepad and MIDI toggles are remembered by the browser.
 
 `--webcam-on-start=demand` and `--microphone-on-start=demand` replace that start state with the session's own use of the device: the browser is asked for the camera while an application holds the virtual V4L2 device open, and for the microphone while one records from the virtual source, and released a few seconds after the last one lets go, so the light beside the user's camera follows the desktop rather than the session. A toggle made during the session still wins, a shared viewer is never asked, and only one page is asked at a time. Neither policy defaults to it because any process on the desktop can then cause a permission prompt; every ask and release is logged with the reader's name and sent to the audit webhook as `capture.demand`. What the sinks report is an open handle rather than an active stream, so an application that keeps the camera open or holds a live recording stream while muted in software keeps the device asked for.
 

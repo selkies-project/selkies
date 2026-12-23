@@ -23,7 +23,7 @@ Selkies is designed for researchers studying Agentic AI, Graphical AI, Robotics,
 
 While designed for clustered or unprivileged containerized environments, Selkies can also be deployed in desktop computers, and any performance issue that would be problematic in cloud gaming platforms is also considered a bug.
 
-The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (text and images), low-latency zero-copy video rendering, automatic GPU selection, resilient keyboard, mouse, and gamepad input, and microphone and webcam forwarding into the session.
+The HTML5 client runs on Chromium, Firefox, and Safari, with two-way clipboard (text and images), low-latency zero-copy video rendering, automatic GPU selection, resilient keyboard, mouse, and gamepad input, and microphone, webcam, and MIDI device forwarding into the session.
 
 Video is H.264, H.265, VP8, VP9, or AV1, chosen from the dashboard, encoded on the GPU wherever it carries the codec (NVENC, VA-API, the Jetson and V4L2 engines) and in software where it does not, with 4:4:4 chroma where both ends carry it, and Motion JPEG as the path that plays everywhere; the same menu drives both transports, and a codec a browser cannot play is stepped past rather than shown as a black screen. Screen capture and encoding are the work of [pixelflux](components/pixelflux.md) and audio of [pcmflux](components/pcmflux.md), two Rust libraries of the same workspace with references at [pixelflux](/rustdoc/pixelflux/index.html) and [pcmflux](/rustdoc/pcmflux/index.html). [Sealskin](https://github.com/selkies-project/sealskin) orchestrates the desktop containers one per user on a single server, an example of building a service on them.
 

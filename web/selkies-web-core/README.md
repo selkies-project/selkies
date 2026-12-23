@@ -122,6 +122,9 @@ All messages sent to the client must be JavaScript objects with a `type` propert
 *   **`mediaPanelOpen`**
     *   **Payload:** `{ type: 'mediaPanelOpen', open: <boolean> }`
     *   **Description:** Whether a media player panel is on screen, which has the page ask for the artwork of what plays. A dashboard says it as the panel opens and closes, and again with each `mediaPlayer` message while it is open, since the core may have started after it.
+*   **`setMidi`**
+    *   **Payload:** `{ type: 'setMidi', value: <boolean> }`
+    *   **Description:** Whether the page hands the client's MIDI devices to the session, for which the browser asks the user. Persisted as the user's `midi_enabled` choice; the `midi` of `pipelineStatusUpdate` says whether the page has them.
 *   **`touchinput:trackpad` / `touchinput:touch`**
     *   **Payload:** `{ type: 'touchinput:trackpad' }` or `{ type: 'touchinput:touch' }`
     *   **Description:** Switches touch interaction between relative trackpad mode and absolute touch mode.
@@ -171,10 +174,10 @@ The client pushes state changes and telemetry back to the parent window (`window
         *   `isVideoPipelineActive`, `isAudioPipelineActive`, `isMicrophoneActive`: Current pipeline states.
         *   `encoderName`: The actively negotiated video encoder.
 *   **`pipelineStatusUpdate`**
-    *   **Payload:** `{ type: 'pipelineStatusUpdate', video?: <boolean>, audio?: <boolean>, microphone?: <boolean>, gamepad?: <boolean> }`
+    *   **Payload:** `{ type: 'pipelineStatusUpdate', video?: <boolean>, audio?: <boolean>, microphone?: <boolean>, gamepad?: <boolean>, midi?: <boolean> }`
     *   **Description:** Sent whenever a media pipeline starts, stops, or errors out. Use this to keep UI toggle buttons in sync.
 *   **`sidebarButtonStatusUpdate`**
-    *   **Payload:** `{ type: 'sidebarButtonStatusUpdate', video: <boolean>, audio: <boolean>, microphone: <boolean>, gamepad: <boolean> }`
+    *   **Payload:** `{ type: 'sidebarButtonStatusUpdate', video: <boolean>, audio: <boolean>, microphone: <boolean>, gamepad: <boolean>, midi: <boolean> }`
     *   **Description:** Similar to `pipelineStatusUpdate`, explicitly formatted for updating external UI buttons.
 *   **`clientRoleUpdate`**
     *   **Payload:** `{ type: 'clientRoleUpdate', role: <string> }`

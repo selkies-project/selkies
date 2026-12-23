@@ -473,6 +473,10 @@ Each is documented in full where named; read that before changing the subsystem.
 - The webcam uplink mirrors the microphone: nothing about a frame is decoded or copied in the server
   (`web/selkies-web-core/lib/webcam-capture.ts` header, `crates/selkies/src/webcam` module docblock,
   `addons/v4l2-interposer/v4l2_interposer.c` header for the interposer's locking rules).
+- A client's MIDI message is heard by the browser's time stamp, never on arrival, so that a phrase keeps its spacing
+  over an uneven path: the wait that takes follows the path up to a limit that is not felt in the playing, and
+  PipeWire is handed a message early enough to place it on its own frame (`crates/selkies/src/midi` and
+  `crates/pixelflux/src/midi/pipewire.rs` module docblocks).
 - What a session starts with is one rule both transports read (`Settings::pipeline_starts_on`, the
   `*_on_start` settings): the server captures only what a page receives and the page requests only what
   the policy or the user turned on, so nothing is started only to be stopped and a capture nobody receives

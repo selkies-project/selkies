@@ -4,8 +4,9 @@
 - Selkies streams a Linux desktop to a browser: a Rust server on the tokio runtime (`crates/selkies`, the `selkies`
   executable, with its WebRTC stack in `crates/selkies-rtc`) with a JavaScript web client compiled into it
   (`web/selkies-web-core`, dashboards in `web/selkies-dashboard*`). One desktop user runs it; it injects
-  keyboard, mouse, touch and gamepad input, syncs the clipboard both ways, serves files under a configured root, and
-  plays audio, microphone and webcam through LD_PRELOAD interposers (`addons/*-interposer`, `addons/fake-udev`).
+  keyboard, mouse, touch, gamepad and MIDI input, syncs the clipboard both ways, serves files under a configured
+  root, and plays audio, microphone and webcam through LD_PRELOAD interposers (`addons/*-interposer`,
+  `addons/fake-udev`).
   Screen capture, video encode, virtual-webcam decode, and Computer Use live in `crates/pixelflux`; audio capture,
   Opus encode/decode, RFC 2198 RED, and Ogg output live in `crates/pcmflux`. Both are Rust libraries by default,
   with optional PyO3 bridges used only by their standalone wheels.
@@ -79,6 +80,12 @@
   in it, redirected to http(s) only, each within a size and a time. The bytes go to the `image` crate's decoders, one
   picture at a time within a bound of its sides and memory, and `GET /api/media/artwork/{id}` (controller-only) serves
   a new image of the decoded pixels. Serving bytes it did not encode, or a file through a redirect, is a defect.
+- The client's MIDI devices (`midi_enabled`, off by default; `midi/mod.rs`, `crates/pixelflux/src/midi`): the
+  `midi,` verb (controller-only, held to secure mode's input token like `cmd`) names an input, up to 32 a session,
+  and plays whole MIDI messages of up to 16 KiB into it. The name is cut to 64 characters, control characters taken
+  out, and names nothing but the input: a PipeWire node of the session and, where the session was given
+  `/dev/snd/seq`, a port of the host kernel's sequencer, which every account and container given that device sees
+  and can read. Nothing the session or another reader of the sequencer sends reaches the client's devices.
 - Under `--wm` (`crates/selkies-wm`, installed in the compositor through `crates/pixelflux/src/wm.rs`): the
   openbox-format `rc.xml` and `menu.xml` the session user's configuration directory or `/etc/xdg` carries are
   parsed (`selkies-wm/src/config`), as is the user's key bind override file the desktop shell's shortcut editor
