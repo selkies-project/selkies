@@ -1096,25 +1096,6 @@ impl IceConnection {
         }
     }
 
-    /// The point a selected local candidate rides: its own, or for a server-reflexive one the
-    /// host point it was derived from.
-    fn point_of(&self, local: &Candidate) -> Option<Arc<LocalPoint>> {
-        let found = self.points.iter().find(|p| {
-            p.candidate.foundation == local.foundation
-                && p.candidate.transport == local.transport
-                && p.candidate.port == local.port
-        });
-        found
-            .or_else(|| {
-                self.points.iter().find(|p| {
-                    p.candidate.transport == local.transport
-                        && local.related_address.as_deref() == Some(p.candidate.host.as_str())
-                        && local.related_port == Some(p.candidate.port)
-                })
-            })
-            .cloned()
-    }
-
     /// Send the agent's datagrams and translate its events.
     fn drain(&mut self) {
         while let Some(Outbound {
@@ -1145,12 +1126,20 @@ impl IceConnection {
                     }
                     self.events.push_back(ConnectionEvent::State(state));
                 }
-                AgentEvent::SelectedPair { local, remote } => {
-                    match (self.point_of(&local), remote.addr()) {
-                        (Some(point), Some(peer)) => {
+                AgentEvent::SelectedPair {
+                    local,
+                    remote,
+                    bound,
+                } => {
+                    let point = self.point_index(bound, local.transport);
+                    match (point, remote.addr()) {
+                        (Some(index), Some(peer)) => {
+                            let point = self.points[index].clone();
                             *self.selected.lock().unwrap() = Some(SelectedPath { point, peer });
-                            self.events
-                                .push_back(ConnectionEvent::SelectedPair { local, remote });
+                            self.events.push_back(ConnectionEvent::SelectedPair {
+                                local,
+                                remote: *remote,
+                            });
                         }
                         _ => {
                             debug!(target: "ice.agent", "{} selected pair names no local point: {local}", self.name)
