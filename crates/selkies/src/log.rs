@@ -197,6 +197,10 @@ const OWN_TARGETS: &[&str] = &[
     "access",
     "ice",
     "wm",
+    "qemu",
+    "qmp",
+    "wayland",
+    "clipboard",
 ];
 
 /// Whether a record's target is Selkies' own rather than a third-party crate's.
@@ -207,6 +211,7 @@ fn is_own(target: &str) -> bool {
         || target == "selkies"
         || target.starts_with("selkies::")
         || target.starts_with("selkies_rtc")
+        || target.starts_with("selkies_qemu")
 }
 
 /// Whether a record's target is smithay's, whose warnings and errors are logged as DEBUG.

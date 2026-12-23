@@ -16,10 +16,12 @@ pub const DEFAULT_DBUS_DESTINATION: &str = "org.qemu";
 
 /// Usage printed by `--help`.
 pub const USAGE: &str = "\
-Usage: selkies-qemu (--dbus-addr ADDRESS | --qmp PATH | --dbus-fd FD) [OPTIONS]
-       selkies-qemu --print-selkies-env [TRANSPORT] [OPTIONS]
+Usage: selkies qemu (--dbus-addr ADDRESS | --qmp PATH | --dbus-fd FD) [QEMU_OPTIONS] [SELKIES_OPTIONS]
+       selkies qemu --attach (--dbus-addr ADDRESS | --qmp PATH | --dbus-fd FD) [QEMU_OPTIONS]
+       selkies qemu --print-selkies-env [TRANSPORT] [QEMU_OPTIONS]
 
-Connect a running QEMU D-Bus display to the running session compositor, or print a
+Stream a running QEMU D-Bus VM through Selkies' embedded Wayland server in one command,
+attach to an already-running Wayland compositor (--attach / --wayland-display), or print a
 QEMU-tailored SELKIES_* environment profile (probing QEMU when a transport is given).
 
 Connection (exactly one transport for normal run; optional for --print-selkies-env):
@@ -30,9 +32,11 @@ Connection (exactly one transport for normal run; optional for --print-selkies-e
   --dbus-fd FD              Inherited connected P2P D-Bus socket descriptor (QEMU_DBUS_FD)
   --wait                    Wait for QEMU to become reachable before connecting (QEMU_WAIT)
 
-Options:
-  --wayland-display NAME    Wayland socket name or absolute path [wayland-0]
-  --runtime-dir PATH        Directory for a named Wayland socket [XDG_RUNTIME_DIR]
+Bridge options:
+  --attach                  Attach to an already-running Wayland compositor instead of starting
+                            Selkies' embedded streaming server
+  --wayland-display NAME    Wayland socket name or absolute path (implies --attach) [wayland-0]
+  --runtime-dir PATH        Directory for the Wayland socket [XDG_RUNTIME_DIR]
   --consoles N              Number of QEMU graphic consoles to attach, 1 or 2 [1]
   --audio-mode MODE         pulse, stdout, null, or off [pulse]
   --audio-sink NAME         PulseAudio playback sink [server default]
@@ -42,15 +46,17 @@ Options:
   --no-clipboard            Disable QEMU D-Bus clipboard bridging
   --no-dmabuf               Disable zero-copy DMA-BUF scanouts
   --no-shm                  Disable zero-copy shared-memory scanouts
+  --fixed-resolution WxH    Lock Selkies manual resolution in integrated mode or --print-selkies-env
   --print-selkies-env       Print SELKIES_* env vars tailored to this VM and exit
   --env-format FORMAT       shell or dotenv for --print-selkies-env [shell]
-  --fixed-resolution WxH    Lock Selkies manual resolution in --print-selkies-env
   --log-level LEVEL         error, warn, info, or debug [info]
-  --help                    Print this help
+  -h, --help                Print this help
   --version                 Print the version
 
-Audio stdout is raw negotiated PCM, not WAV. PulseAudio mode uses pacat and
-parec from the session's PATH and never starts a sound server.
+In integrated mode (default), any other flags (or arguments after `--`) are forwarded to
+Selkies' streaming server (run `selkies --help` for server options). Audio stdout is raw
+negotiated PCM, not WAV. PulseAudio mode uses pacat and parec from PATH and never starts a
+sound server.
 ";
 
 /// How `selkies-qemu` reaches QEMU's `org.qemu.Display1` control endpoint.
@@ -123,6 +129,7 @@ pub struct Config {
     pub clipboard: bool,
     pub dmabuf: bool,
     pub shared_map: bool,
+    pub fixed_resolution: Option<(u32, u32)>,
     pub log_level: String,
 }
 
@@ -176,6 +183,9 @@ impl Config {
             .map(|arg| arg.as_ref().to_owned())
             .peekable();
         while let Some(arg) = args.next() {
+            if arg == "-h" {
+                return Ok(Action::Help);
+            }
             let option = arg
                 .strip_prefix("--")
                 .ok_or_else(|| format!("unexpected positional argument {arg:?}"))?;
@@ -286,10 +296,6 @@ impl Config {
             })));
         }
 
-        if fixed_resolution.is_some() {
-            return Err("--fixed-resolution is only valid with --print-selkies-env".to_owned());
-        }
-
         let Some(transport) = transport else {
             return Err(
                 "one of --dbus-addr (QEMU_DBUS_ADDR), --qmp (QEMU_QMP_SOCKET), or --dbus-fd (QEMU_DBUS_FD) is required"
@@ -311,6 +317,7 @@ impl Config {
             clipboard,
             dmabuf,
             shared_map,
+            fixed_resolution,
             log_level,
         };
         config.validate()?;
@@ -339,6 +346,29 @@ impl Config {
             log::warn!(target: "qemu", "both zero-copy scanout paths are disabled; using inline frames");
         }
         Ok(())
+    }
+
+    /// Builds a capability probe request corresponding to this bridge configuration.
+    ///
+    /// Inherited connected socket descriptors (`Transport::Fd`) are single-use and cannot be
+    /// consumed twice, so they fall back to a static profile without opening the descriptor early.
+    pub fn profile_request(&self) -> ProfileRequest {
+        let transport = match &self.transport {
+            Transport::Fd { .. } => None,
+            other => Some(other.clone()),
+        };
+        ProfileRequest {
+            transport,
+            wait_for_qemu: self.wait_for_qemu,
+            consoles: self.consoles,
+            audio_mode: self.audio_mode,
+            microphone: self.microphone,
+            pulse_server: self.pulse_server.clone(),
+            clipboard: self.clipboard,
+            fixed_resolution: self.fixed_resolution,
+            format: EnvFormat::Dotenv,
+            log_level: self.log_level.clone(),
+        }
     }
 
     /// Resolves the Wayland display as an absolute path or beneath the runtime directory.
@@ -542,13 +572,28 @@ mod tests {
                     "--dbus-addr",
                     "unix:path=/qemu",
                     "--fixed-resolution",
-                    "1920x1080",
+                    "10x10",
                 ],
                 none,
             )
             .is_err()
         );
+        let Action::Run(fixed) = Config::parse(
+            [
+                "--dbus-addr",
+                "unix:path=/qemu",
+                "--fixed-resolution",
+                "1920x1080",
+            ],
+            none,
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(fixed.fixed_resolution, Some((1920, 1080)));
+        assert_eq!(fixed.profile_request().fixed_resolution, Some((1920, 1080)));
         assert!(Config::parse(["--dbus-addr", "unix:path=/qemu"], none).is_ok());
+        assert_eq!(Config::parse(["-h"], none).unwrap(), Action::Help);
     }
 
     #[test]

@@ -4114,6 +4114,7 @@ dependencies = [
  "rmp-serde",
  "rustls",
  "selkies-draw",
+ "selkies-qemu",
  "selkies-rtc",
  "selkies-wm",
  "serde",

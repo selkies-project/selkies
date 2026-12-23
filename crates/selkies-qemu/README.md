@@ -1,9 +1,20 @@
 # selkies-qemu
 
-`selkies-qemu` is a standalone session client that connects a running QEMU
-`org.qemu.Display1` VM to the running Selkies Wayland compositor. It is an
-ordinary Wayland application: it does not start or supervise QEMU, the Selkies
-server, or a compositor, and it leaves the container desktop stack untouched.
+`selkies-qemu` is the QEMU `org.qemu.Display1` D-Bus display, input, clipboard,
+and audio client library integrated directly into the `selkies` binary as
+`selkies qemu`.
+
+- **Integrated single-command mode (default):** `selkies qemu` probes the
+  target QEMU VM, applies a pruned QEMU-tailored `SELKIES_*` server profile
+  (without overriding explicit user flags or environment variables), starts
+  Selkies' embedded Wayland streaming server, and runs the QEMU D-Bus ↔ Wayland
+  bridge in the same process with unified signal shutdown.
+- **External compositor attach mode (`--attach` / `--wayland-display`):**
+  attaches only the QEMU bridge to an already-running Wayland compositor
+  without starting a streaming server.
+- **Profile generator (`--print-selkies-env`):** probes QEMU (or uses static
+  flags) and prints the tailored `SELKIES_*` environment variables for scripts
+  and container orchestration.
 
 The crate is licensed under MPL-2.0. Every Rust source file carries the
 `SPDX-License-Identifier: MPL-2.0` marker as well as the workspace license
@@ -95,20 +106,21 @@ Selkies captures audio from a PulseAudio or PipeWire-Pulse null sink named
    ```sh
    pactl load-module module-null-sink sink_name=output rate=48000 channels=2
    ```
-3. Point both `selkies` and `selkies-qemu` at the same `PULSE_SERVER` and pass
-   `--audio-sink output` to `selkies-qemu` (plus `--microphone --audio-source output.SelkiesVirtualMic`
+3. Point `selkies qemu` at the same `PULSE_SERVER` and pass
+   `--audio-sink output` (plus `--microphone --audio-source output.SelkiesVirtualMic`
    if microphone forwarding is enabled).
 
-## Pruning container-only Selkies UI (`--print-selkies-env`)
+## Pruning container-only Selkies UI (automatic & `--print-selkies-env`)
 
 Selkies' dashboard is designed for container desktops and includes features
 that cannot reach inside a VM (host `/dev/uinput` gamepads, host V4L2 webcam,
 host filesystem transfer, `proot-apps`, container CUPS printing, host DPI/CSS
 scaling, and window-manager color schemes).
 
-`selkies-qemu --print-selkies-env` generates a ready-to-use `SELKIES_*`
-environment profile that disables and hides every non-functional menu section
-without modifying the core Selkies server or web dashboard:
+In default integrated mode, `selkies qemu` automatically probes QEMU and applies
+this pruned profile as server defaults (any explicit CLI flag or `SELKIES_*`
+environment variable still wins). You can also print the exact profile without
+starting the server via `selkies qemu --print-selkies-env`:
 
 - **Live capability probe** (when `--qmp`, `--dbus-addr`, or `--p2p` is given):
   probes QEMU's `org.qemu.Display1` tree (and `query-chardev` over QMP) plus
@@ -159,19 +171,23 @@ qemu-system-x86_64 \
   -device virtserialport,chardev=vdagent0,name=com.redhat.spice.0
 ```
 
-Probe QEMU for the tailored Selkies environment, launch `selkies --wayland`, and
-attach `selkies-qemu`:
+Stream the VM in one command (embedded Wayland Selkies server + QEMU bridge +
+automatic capability-pruned dashboard profile):
 
 ```sh
-eval "$(selkies-qemu --print-selkies-env --qmp /run/user/$UID/qemu-qmp.sock --wait)"
-selkies --wayland &
-selkies-qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output
+```
+
+Pass any Selkies server flags right alongside (or after `--`), for example:
+
+```sh
+selkies qemu --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output \
+  --port 8080 --enable-basic-auth=false
 ```
 
 For a guest that does not auto-resize on EDID hotplug (for example, a live ISO
-or installer running at `1920x1080`), add `--fixed-resolution 1920x1080` to the
-`--print-selkies-env` call (and `--no-clipboard` if the guest does not run
-`spice-vdagent`).
+or installer running at `1920x1080`), add `--fixed-resolution 1920x1080` (and
+`--no-clipboard` if the guest does not run `spice-vdagent`).
 
 ### Mode 2: libvirt or a `dbus-daemon` message bus (`--dbus-addr`)
 
@@ -179,16 +195,26 @@ With libvirt `<graphics type='dbus'/>` (which runs a private per-VM
 `dbus-daemon`) or standalone QEMU `-display dbus,addr=unix:path=...`:
 
 ```sh
-eval "$(selkies-qemu --print-selkies-env --dbus-addr unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock)"
-selkies --wayland &
-selkies-qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --audio-sink output
+selkies qemu --dbus-addr "unix:path=/run/libvirt/qemu/dbus/my-vm-dbus.sock" --audio-sink output
 ```
 
 Use `--dbus-dest NAME` if QEMU owns a bus name other than `org.qemu`, `--p2p`
 for a direct P2P listener address, or `--dbus-fd N` when a launcher (such as
 `virDomainOpenGraphicsFD`) passes an already-connected socket descriptor.
 
-Run `selkies-qemu --help` for every option and environment variable.
+### Mode 3: Attach to an external Wayland compositor (`--attach`)
+
+To run the Selkies server and QEMU bridge as separate processes (or attach to
+another Wayland compositor for debugging), use `--print-selkies-env` and
+`--attach` (or an explicit `--wayland-display NAME`):
+
+```sh
+eval "$(selkies qemu --print-selkies-env --qmp /run/user/$UID/qemu-qmp.sock --wait)"
+selkies --wayland &
+selkies qemu --attach --qmp /run/user/$UID/qemu-qmp.sock --wait --audio-sink output
+```
+
+Run `selkies qemu --help` for every option and environment variable.
 
 ## Tests
 
