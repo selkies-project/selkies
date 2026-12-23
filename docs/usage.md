@@ -187,6 +187,8 @@ The side menu's **Media Player** section, a button of its own in the toolbar, is
 
 **Control media with this device's media keys**, off by default (`--media-keys` / `SELKIES_MEDIA_KEYS`), hands the client's media keys to that player, whichever window has the focus, and shows its track in the client system's own media controls. The browser may ask for a click or a key on the page first. Media Session, the browser interface behind it, has no shuffle or repeat, so those stay in the section.
 
+Without it, and over WebSockets, Safari shows a page that plays sound in those controls itself (Control Center on an iPad or a Mac). Pause there silences the page until Play or the next press in it, except while the microphone is on, when the sound may be a call's.
+
 ## What a Session Starts With
 
 A session starts with video, audio, and gamepad input on, and the microphone and webcam off; each is then toggled from the side menu. The `--video-on-start`, `--audio-on-start`, `--microphone-on-start`, `--webcam-on-start`, and `--gamepad-on-start` settings (`SELKIES_VIDEO_ON_START` and so on) change that start state for a session's primary page: an image that should open silent sets `--audio-on-start=false`, one that should ask for the camera at once sets `--webcam-on-start=true` alongside `--webcam-enabled=true`. Whatever starts off is not captured at all until it is turned on, on either transport: no screen or audio capture runs for a page that does not receive it, a microphone or webcam is not asked for, and gamepads are not polled. A toggle made during the session wins over the start state, a shared viewer and a second display page always start their stream, and the gamepad toggle's choice is remembered by the browser.
