@@ -598,8 +598,8 @@ async function listen(page: Page, ms = 3000): Promise<Heard> {
  * the page's AudioContext for Pause in the system's media controls and resumes
  * it for Play, which the page reads off the context's state alone. No browser
  * here has the controls, so the test does the same to the context, in a
- * Chromium given WebKit's audio session. A context suspended with the
- * microphone on, or left so by a call, plays the next sound.
+ * Chromium given WebKit's audio session. With the microphone on, whichever came
+ * first, and after a call, the next sound plays.
  */
 async function pauseBlock(host: Host, engine: Engine): Promise<Checks> {
     const res = new Checks(`pause-${engine}`);
@@ -637,6 +637,13 @@ async function pauseBlock(host: Host, engine: Engine): Promise<Checks> {
             await pause();
             heard = await listen(page);
             res.check(`[${engine}] with the microphone on, the next sound does`, plays(heard), heard);
+            await within(page.evaluate(() => { window.__playback?.microphone(false); }));
+
+            await pause();
+            await sleep(1000);
+            await within(page.evaluate(() => { window.__playback?.microphone(true); }));
+            heard = await listen(page);
+            res.check(`[${engine}] as it does once the microphone goes on after the pause`, plays(heard), heard);
             await within(page.evaluate(() => { window.__playback?.microphone(false); }));
 
             await within(page.evaluate(() => { window.__playback?.call(true); }));

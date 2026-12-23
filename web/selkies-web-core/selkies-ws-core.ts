@@ -480,6 +480,8 @@ let clientRole: string | null = null;
 let clientSlot: number | number[] | null | undefined = null;
 let isTokenAuthMode = false;
 let audioContext: AudioContext | null;
+/** Whether the playback context was suspended as it ran, and has not run since. */
+let playbackSuspended = false;
 /**
  * Whether the playback context was paused from outside the page, so that sound
  * arriving leaves it paused until the system's own play or the next press in
@@ -489,12 +491,15 @@ let audioContext: AudioContext | null;
  * answers a pause there by suspending the running context, which the page
  * learns from the state alone. Sound arriving still resumes a context that is
  * suspended for another reason: by a call, before which the state was
- * `interrupted`; while the microphone is on, when the sound may be a call's
- * own; and in an engine without an audio session, where no such control
- * reaches the page and Chromium suspends the context itself as it changes the
- * output device.
+ * `interrupted`; and in an engine without an audio session, where no such
+ * control reaches the page and Chromium suspends the context itself as it
+ * changes the output device. It resumes a paused one too while the microphone
+ * is on, even if that went on after the pause, as the sound may be a call's.
+ * @returns Whether it was, and is to stay so.
  */
-let playbackPaused = false;
+function playbackPaused(): boolean {
+  return playbackSuspended && navigator.audioSession?.type === 'playback';
+}
 let audioWorkletNode: AudioWorkletNode | null;
 let audioGainNode: GainNode;
 let currentVolume = 1.0;
@@ -7693,7 +7698,7 @@ class WorkerWebSocket {
       if (m.type === 'buffered') { this._buffered = m.amount; return; }
       if (m.type === 'pagePong') { pagePings.answered(m.key); return; }
       if (m.type === 'audioTick') {
-        if (audioContext && audioContext.state !== 'running' && !playbackPaused) {
+        if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
           audioContext.resume().catch((): void => {});
         }
         return;
@@ -7975,15 +7980,15 @@ class WorkerWebSocket {
       console.log('Playback AudioContext initialized. Actual sampleRate:', audioContext.sampleRate, 'Initial state:', audioContext.state);
       const context = audioContext;
       let was = context.state;
-      playbackPaused = false;
+      playbackSuspended = false;
       context.onstatechange = (): void => {
         if (context !== audioContext) return;
         console.log(`Playback AudioContext state changed to: ${context.state}`);
         if (context.state === 'running') {
-          playbackPaused = false;
+          playbackSuspended = false;
           void applyOutputDevice();
-        } else if (context.state === 'suspended' && was === 'running' && navigator.audioSession?.type === 'playback') {
-          playbackPaused = true;
+        } else if (context.state === 'suspended' && was === 'running') {
+          playbackSuspended = true;
         }
         was = context.state;
       };
@@ -8927,7 +8932,7 @@ class WorkerWebSocket {
 
         if ((isAudioPipelineActive || isSharedMode) && !workersBlocked()) {
           if (audioDecoderWorker) {
-            if (audioContext && audioContext.state !== 'running' && !playbackPaused) {
+            if (audioContext && audioContext.state !== 'running' && !playbackPaused()) {
               audioContext.resume().catch((e: unknown): void => console.error("Error resuming audio context", e));
             }
             const quiet = (new Uint8Array(arrayBuffer, 1, 1)[0] & AUDIO_QUIET) !== 0;
