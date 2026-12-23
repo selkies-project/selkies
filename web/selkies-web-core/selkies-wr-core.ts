@@ -109,6 +109,7 @@ import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit,
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
+import { onPageLeave } from './lib/page-leave.ts';
 import { createPagePings } from './lib/page-ping.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
@@ -3404,6 +3405,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				location.reload();
 			};
 			webrtc = new WebRTCClient(signaling, videoElement, 1);
+			onPageLeave((): void => {
+				// The recovery timers stand down on it.
+				fatalConnectionHalt = true;
+				clearResumeWatchdog();
+				if (pcRecoveryTimer !== null) clearTimeout(pcRecoveryTimer);
+				stopWebcamCapture();
+				void releaseWakeLock();
+				webrtc?.close();
+			});
 			// WebKit's Linux ports ask for no still tiles over WebRTC: a refresh's draws there hold a change's clear back.
 			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
 			webrtc.ondatachannelclose = (): void => {

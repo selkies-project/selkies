@@ -255,6 +255,20 @@ pub static SUITES: &[Suite] = &[
         name: None,
     },
     Suite {
+        path: "e2e/page_leave.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &[
+            "ws-chromium",
+            "ws-firefox",
+            "ws-webkit",
+            "wr-chromium",
+            "wr-firefox",
+            "wr-webkit",
+        ],
+        name: None,
+    },
+    Suite {
         path: "e2e/decode_pace.spec.ts",
         tier: "e2e",
         timeout: 300,

@@ -419,8 +419,8 @@ async function uiRoundTrip(res: Checks, page: Page, dashboard: string, mode: str
     const [found, downloaded] = await rowDownload(page, dialog, name);
     res.check(`${dashboard}: the file manager lists the upload`, found);
     res.check(`${dashboard}: the row's Download action hands over the same bytes`, downloaded === sha(payload), `${name} -> ${downloaded ?? 'None'}`);
-    // A download that navigates the tab fires beforeunload, on which the core
-    // closes the session even though the attachment keeps the page.
+    // A download that navigates the tab fires beforeunload on a page that the
+    // attachment keeps.
     await sleep(2000);
     res.check(`${dashboard}: the download leaves the stream running`, (await framesSeen(page, mode)) > chunks);
     // The folder the manager shows is where its Upload sends the picked

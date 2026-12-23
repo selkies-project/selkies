@@ -200,6 +200,7 @@ import type { PrintDocument } from './lib/webrtc.ts';
 import { isCursorData, isDisplayConfig } from './lib/webrtc.ts';
 import { createResumedFrame } from './lib/resumed-frame.ts';
 import { createStillOverlay } from './lib/still-overlay.ts';
+import { onPageLeave } from './lib/page-leave.ts';
 import { createPagePings } from './lib/page-ping.ts';
 import { asError, elementByTag, errorName, fields, isRecord, messageOf, numberOr, stringOr } from './lib/narrow.ts';
 
@@ -11264,7 +11265,7 @@ function stopWebcamCapture(): void {
   }
 }
 
-/** Tears everything down on unload: timers, capture, socket, audio, decoders, and buffers, then resets the UI state. */
+/** Tears everything down as the page goes away: timers, capture, socket, audio, decoders, and buffers, then resets the UI state. */
 function cleanup(): void {
   if (metricsIntervalId) {
     clearInterval(metricsIntervalId);
@@ -11565,6 +11566,6 @@ function pinJpegEncoder(): void {
     storeFallbackEncoder('jpeg', 'no WebCodecs VideoDecoder');
 }
 
-window.addEventListener('beforeunload', cleanup);
+onPageLeave(cleanup);
 window.webrtcInput = null;
 }
