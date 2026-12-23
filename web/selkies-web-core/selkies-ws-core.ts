@@ -969,11 +969,12 @@ let screenWatch: ScreenWatch | null = null;
  */
 function followScreenScaling(screenId: string, previous: string): void {
   if (isSharedMode || clientRole === 'viewer') return;
-  clearPinnedStreamFit(canvas?.parentElement);
+  const dpr = window.devicePixelRatio || 1;
+  if (dpr !== lastFollowedDpr) clearPinnedStreamFit(canvas?.parentElement);
   const dpi = operatorScalingDpi(lastServerSettings)
     ?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
   const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
-  lastFollowedDpr = window.devicePixelRatio || 1;
+  lastFollowedDpr = dpr;
   console.log(`Screen changed from ${previous} to ${screenId}: scaling_dpi ${dpi}, HiDPI ${css ? 'off' : 'on'}.`);
   const dpiChanged = dpi !== scalingDPI;
   scalingDPI = dpi;
