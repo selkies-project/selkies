@@ -50,8 +50,9 @@
  * its stream: in WebKit's Linux ports on a software GL, a canvas surface
  * allocated or drawn while the video's player waits for its first frame can
  * leave the player presenting nothing more while the stream keeps decoding.
- * Tiles that come before that frame are drawn once it is presented; a sink
- * that is not a `<video>` is presenting already.
+ * Tile draws and explicit refresh ends wait for that first frame and run
+ * in arrival order so an end cannot overtake its tiles. A reset discards
+ * both. Other sinks accept draws and refresh ends immediately.
  *
  * A tile is decoded off the page's thread before it is drawn, so a refresh's
  * tiles never hold back the clear of a change behind them. Chromium decodes
@@ -188,7 +189,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     awaitFrame();
   };
 
-  /** Holds the canvas's draws, where the shown sink is a `<video>` that presented no frame yet, until it does. */
+  /** Discards pending draws and refresh ends and waits for the video sink's first frame if needed. */
   const awaitFrame = (): void => {
     waiting = [];
     const sink = shownSink();

@@ -154,9 +154,12 @@ impl StillTiles {
 
     /// Queue a tile if it adds coverage or closes a refresh the page needs.
     ///
-    /// An earlier tile in this FIFO, or one already sent, supplies every block already in
-    /// `held`. Only a clear can invalidate that coverage, and it reaches both tiles. Counting
-    /// those blocks again would keep a whole series of strips for their unchanged margins.
+    /// An earlier tile in this FIFO, or one already sent, supplies each block in `held`.
+    /// Counting the same blocks again would keep a whole series of strips for their
+    /// unchanged margins. A clear invalidates the changed blocks for both tiles.
+    ///
+    /// [`Self::miss`] clears `held` but leaves the queue in place. The next restart resets
+    /// the page and drops any tiles still queued.
     fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
         let [x, y, w, h] = rect.map(usize::from);
         let (x0, y0) = (x / BLOCK, y / BLOCK);
