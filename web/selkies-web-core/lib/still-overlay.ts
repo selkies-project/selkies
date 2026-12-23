@@ -123,7 +123,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
   let container: HTMLElement | null = null;
   /** Whether the shown sink presents: it is not a `<video>`, or one that presented a frame of its stream. */
   let presented = false;
-  /** The draws of the tiles that came before that frame. */
+  /** The draws and refresh ends that came before that frame, in arrival order. */
   let waiting: (() => void)[] = [];
   /** The refresh whose tiles are decoding, and their draws, which its last tile runs together. */
   let refresh = -1;
@@ -277,6 +277,12 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     if (!more) flush();
   };
 
+  /** An explicit refresh end waits behind its tiles until the video presents its first frame. */
+  const finish = (stamp: number): void => {
+    if (!presented) waiting.push((): void => finish(stamp));
+    else if (stamp === refresh) flush();
+  };
+
   /** Adds a part to the message being joined, and receives it once whole. */
   const join = (flags: number, part: Uint8Array<ArrayBuffer>): void => {
     if (flags & 1) parts = [];
@@ -301,7 +307,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
         return;
       }
       if (kind === 5 && data.byteLength >= 6) {
-        if (v.getUint32(2) === refresh) flush();
+        finish(v.getUint32(2));
         return;
       }
       if (data.byteLength < HEADER) return;
