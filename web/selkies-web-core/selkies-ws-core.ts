@@ -144,7 +144,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import type { AutoStreamBox } from './lib/stream-density.ts';
 import {
   createFileUploader
@@ -969,10 +969,12 @@ let screenWatch: ScreenWatch | null = null;
  */
 function followScreenScaling(screenId: string, previous: string): void {
   if (isSharedMode || clientRole === 'viewer') return;
+  const dpr = window.devicePixelRatio || 1;
+  if (dpr !== lastFollowedDpr) clearPinnedStreamFit(canvas?.parentElement);
   const dpi = operatorScalingDpi(lastServerSettings)
     ?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
   const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
-  lastFollowedDpr = window.devicePixelRatio || 1;
+  lastFollowedDpr = dpr;
   console.log(`Screen changed from ${previous} to ${screenId}: scaling_dpi ${dpi}, HiDPI ${css ? 'off' : 'on'}.`);
   const dpiChanged = dpi !== scalingDPI;
   scalingDPI = dpi;
@@ -4604,6 +4606,30 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
   }
 }
 
+/** Resets the backing store and stripe tracking when the server changes the stream size. */
+function setRealizedBuffer(width: number, height: number): void {
+  if (!canvas) return;
+  lastDrawnJpegStripeFrameId = {};
+  canvasGeomDirty = true;
+  canvas.width = width;
+  canvas.height = height;
+  syncWireGeom();
+}
+
+/** Fits the realized buffer and its input overlay without clearing a static picture. */
+function fitPinnedCanvas(): void {
+  if (!canvas?.parentElement?.parentElement || !canvas.width || !canvas.height) return;
+  const container = canvas.parentElement;
+  const density = streamDensity();
+  const box = pinnedStreamBox(container, canvas.width, canvas.height,
+    Math.abs(density - (window.devicePixelRatio || 1)) <= 1e-6);
+  placeAutoCanvas(box, container.clientWidth, container.clientHeight, density);
+  window.streamResolutionDiverged = true;
+  updateCanvasImageRendering();
+  syncSinkToCanvasStyle();
+  window.webrtcInput?.resize();
+}
+
 /**
  * Restyles a pinned primary display (`enable_resize=false`) to uncapped window
  * dimensions on the initial `server_settings` payload. `initializeInput` runs on
@@ -5516,13 +5542,11 @@ const initializeInput = (): void => {
   }
 
   /**
-   * Automatic resize: sends the aligned, capped viewport size and restyles
-   * the canvas. Skipped in shared and manual mode, and on the primary when
-   * `enable_resize=false` pins its resolution server-side (a secondary's
-   * resize is its layout bring-up and stays allowed, matching the server).
-   * The page's decoder is closed first, to be rebuilt by the key frame at
-   * the new geometry, and the divergence flag is reset for stream_resolution
-   * to re-flag.
+   * Sends the aligned, capped viewport size and restyles the canvas in auto
+   * mode. A pinned primary fits its existing buffer locally. Secondary
+   * displays still request their layout. A new request closes the decoder
+   * until a key frame arrives and resets the divergence flag for the next
+   * `stream_resolution`.
    */
   const handleResizeUI = (): void => {
     if (!initializationComplete) {
@@ -5540,7 +5564,7 @@ const initializeInput = (): void => {
       return;
     }
     if (window.enable_resize === false && displayId !== 'display2') {
-      console.log("handleResizeUI: Auto-resize skipped, dynamic resizing is disabled.");
+      fitPinnedCanvas();
       return;
     }
 
@@ -9212,6 +9236,7 @@ class WorkerWebSocket {
         if (clientRole === 'viewer') {
             console.log("Token-based client is a 'viewer'. Applying shared mode compatibility settings.");
             isSharedMode = true;
+            clearPinnedStreamFit(canvas?.parentElement);
             if (window.webrtcInput) {
                 window.webrtcInput.setSharedMode(true);
             }
@@ -9509,6 +9534,9 @@ class WorkerWebSocket {
               // Deployment policy the resize paths read; absent keeps resizing enabled.
               const er = obj.settings && obj.settings.enable_resize;
               if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+              if (window.enable_resize !== false || obj.settings.manual_resolution?.value === true) {
+                clearPinnedStreamFit(canvas?.parentElement);
+              }
               const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
               const floorMoved = floor !== resizeMinShortSide;
               resizeMinShortSide = floor;
@@ -9684,7 +9712,10 @@ class WorkerWebSocket {
                if (canvas && bufferWidth > 0 && bufferHeight > 0 &&
                    (canvas.width !== bufferWidth || canvas.height !== bufferHeight)) {
                  clearAllVncStripeDecoders();
-                 if (requested) {
+                 if (!window.manual_resolution && window.enable_resize === false && displayId !== 'display2') {
+                   setRealizedBuffer(bufferWidth, bufferHeight);
+                   fitPinnedCanvas();
+                 } else if (requested) {
                    // This page's own request, which the buffer has not caught up with.
                    resetCanvasStyle(lastRequestedStreamRes![2], lastRequestedStreamRes![3]);
                  } else {
@@ -9713,11 +9744,7 @@ class WorkerWebSocket {
                        allowExact: !isSharedMode && Math.abs(dprUsed - deviceDpr) <= 1e-6,
                      });
                      if (box.exact) {
-                       lastDrawnJpegStripeFrameId = {};
-                       canvasGeomDirty = true;
-                       canvas.width = bufferWidth;
-                       canvas.height = bufferHeight;
-                       syncWireGeom();
+                       setRealizedBuffer(bufferWidth, bufferHeight);
                        placeAutoCanvas(box, containerW, containerH, dprUsed);
                        updateCanvasImageRendering();
                        syncSinkToCanvasStyle();
