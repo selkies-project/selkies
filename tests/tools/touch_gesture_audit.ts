@@ -1525,4 +1525,259 @@ function styledOverlay(own: Record<string, [value: string, priority: string]> = 
           attached === 'none' && inline('touch-action') === 'unset', `attached ${attached}, after ${inline('touch-action')}`);
 }
 
+// --- a gesture that ever had two fingers never presses the left button -------
+// Chromium on ChromeOS and Android ends a multi-finger touch with one touchend per finger, even
+// when the fingers lift in the same millisecond; the finger still down after the first is the
+// gesture's, not a new one-finger touch, however far it has moved from where it landed.
+
+/** Two fingers that spread from 200 to 400 px apart, then lift one at a time, `gap` ms apart. */
+function pinchLiftedApart(input: Input, gap: number, drift = 0): void {
+    const at = (d: number): Finger[] => [touch(1, 600 - d / 2, 400), touch(2, 600 + d / 2, 400)];
+    fire(input, 'touchstart', [at(200)[0]], [at(200)[0]]);
+    advance(20);
+    fire(input, 'touchstart', [at(200)[1]], at(200));
+    for (let i = 1; i <= 20; i++) {
+        advance(12);
+        fire(input, 'touchmove', at(200 + 10 * i), at(200 + 10 * i));
+    }
+    const [a, b] = at(400);
+    advance(12);
+    fire(input, 'touchend', [b], [a]);
+    advance(gap);
+    const left = touch(1, a.clientX - drift, a.clientY);
+    if (drift) fire(input, 'touchmove', [left], [left]);
+    fire(input, 'touchend', [left], []);
+    advance(1000);
+}
+for (const [gap, drift] of [[0, 0], [30, 0], [30, 40]]) {
+    const { input, sent } = makeInput(false);
+    pinchLiftedApart(input, gap, drift);
+    const z = zooms(sent);
+    const c = clicks(sent);
+    check(`direct touch: a pinch whose fingers lift ${gap} ms apart${drift ? `, the last moving ${drift} px` : ''} zooms and clicks nothing`,
+          z.in >= 4 && c.left === '' && c.right === '', `${JSON.stringify(z)} left ${c.left} right ${c.right}`);
+}
+{
+    // Pinch, then rest the finger left behind past a long press
+    const { input, sent } = makeInput(false);
+    const at = (d: number): Finger[] => [touch(1, 600 - d / 2, 400), touch(2, 600 + d / 2, 400)];
+    fire(input, 'touchstart', [at(200)[0]], [at(200)[0]]);
+    advance(20);
+    fire(input, 'touchstart', [at(200)[1]], at(200));
+    for (let i = 1; i <= 10; i++) {
+        advance(12);
+        fire(input, 'touchmove', at(200 - 10 * i), at(200 - 10 * i));
+    }
+    const [a, b] = at(100);
+    advance(12);
+    fire(input, 'touchend', [b], [a]);
+    advance(1500);
+    fire(input, 'touchend', [a], []);
+    advance(500);
+    const c = clicks(sent);
+    check('direct touch: the finger a pinch leaves, rested past a long press, is no right click',
+          c.left === '' && c.right === '', `left ${c.left} right ${c.right}`);
+}
+{
+    // A finger that rested 300 ms, then a second lands and the two pinch, the first lifting first
+    const { input, sent } = makeInput(false);
+    const a0 = touch(1, 500, 400);
+    fire(input, 'touchstart', [a0], [a0]);
+    advance(300);
+    const at = (d: number): Finger[] => [touch(1, 500, 400), touch(2, 500 + d, 400)];
+    fire(input, 'touchstart', [at(150)[1]], at(150));
+    for (let i = 1; i <= 15; i++) {
+        advance(12);
+        fire(input, 'touchmove', at(150 + 10 * i), at(150 + 10 * i));
+    }
+    advance(12);
+    fire(input, 'touchend', [touch(1, 500, 400)], [touch(2, 800, 400)]);
+    advance(10);
+    fire(input, 'touchend', [touch(2, 800, 400)], []);
+    advance(1000);
+    const c = clicks(sent);
+    check('direct touch: a pinch begun on a finger that rested first clicks nothing',
+          zooms(sent).in > 0 && c.left === '' && c.right === '', `left ${c.left} right ${c.right}`);
+}
+for (const fingers of [2, 3]) {
+    // A tap with two or three fingers, lifted one at a time
+    const { input, sent } = makeInput(false);
+    const down: Finger[] = [];
+    for (let i = 0; i < fingers; i++) {
+        down.push(touch(i + 1, 400 + 60 * i, 500));
+        fire(input, 'touchstart', [down[i]], [...down]);
+        advance(5);
+    }
+    advance(60);
+    while (down.length) {
+        const f = down.pop()!;
+        fire(input, 'touchend', [f], [...down]);
+        advance(15);
+    }
+    advance(1000);
+    check(`direct touch: a ${fingers}-finger tap lifted one finger at a time is no left click`,
+          clicks(sent).left === '', `left ${clicks(sent).left} right ${clicks(sent).right}`);
+}
+{
+    // Touch-scroll mode: a two-finger tap lifted one finger at a time
+    const { input, sent } = scrollInput();
+    const a = touch(1, 400, 500);
+    const b = touch(2, 460, 500);
+    fire(input, 'touchstart', [a], [a]);
+    advance(5);
+    fire(input, 'touchstart', [b], [a, b]);
+    advance(60);
+    fire(input, 'touchend', [b], [a]);
+    advance(15);
+    fire(input, 'touchend', [a], []);
+    advance(1000);
+    check('one-finger scroll: the finger a two-finger tap leaves taps nothing as it lifts',
+          clicks(sent).left === '' && clicks(sent).right === '', `left ${clicks(sent).left}`);
+}
+
+// --- a canceled touch clicks nothing, and ends only its own finger -----------
+// The browser cancels a touch it takes for itself (an edge swipe, a palm, a scroll that began
+// before the page could refuse it); the finger did not lift where the page last saw it.
+{
+    const { input, sent } = makeInput(false);
+    const t = touch(1, 400, 300);
+    fire(input, 'touchstart', [t], [t]);
+    advance(80);
+    fire(input, 'touchcancel', [t], []);
+    advance(1000);
+    check('direct touch: a touch canceled before it moved is no click', clicks(sent).left === '' && clicks(sent).right === '',
+          `left ${clicks(sent).left} right ${clicks(sent).right}`);
+}
+{
+    const { input, sent } = makeInput(false);
+    drag(input, 400, 300, []);
+    sent.length = 0;
+    fire(input, 'touchstart', [touch(1, 400, 300)], [touch(1, 400, 300)]);
+    const path = line(400, 300, 100, 0, 10);
+    for (const [x, y] of path) {
+        advance(16);
+        fire(input, 'touchmove', [touch(1, x, y)], [touch(1, x, y)]);
+    }
+    advance(16);
+    fire(input, 'touchcancel', [touch(1, 3, 300)], []);
+    advance(1000);
+    const moves = sent.filter(([, m]) => m.startsWith('m,')).map(([, m]) => m.split(','));
+    const up = moves.findIndex((p, i) => i > 0 && (Number(moves[i - 1][3]) & 1) && !(Number(p[3]) & 1));
+    const where = up > 0 ? `${moves[up - 1].slice(1, 3).join(',')} then ${moves[up].slice(1, 3).join(',')}` : 'no release';
+    check('direct touch: a drag whose touch is canceled lets go where the finger last was',
+          clicks(sent).left === 'down,up' && up > 0 && moves[up][1] === moves[up - 1][1] && moves[up][2] === moves[up - 1][2],
+          `left ${clicks(sent).left}, ${where}`);
+}
+{
+    // A palm the system rejects arrives as a start and a cancel beside a tap
+    const { input, sent } = makeInput(false);
+    const a = touch(1, 400, 300);
+    const palm = touch(2, 700, 600);
+    fire(input, 'touchstart', [a], [a]);
+    advance(20);
+    fire(input, 'touchstart', [palm], [a, palm]);
+    advance(40);
+    fire(input, 'touchcancel', [palm], [a]);
+    advance(40);
+    fire(input, 'touchend', [a], []);
+    advance(1000);
+    check('direct touch: a tap beside a palm the system canceled still clicks', clicks(sent).left === 'down,up',
+          `left ${clicks(sent).left} right ${clicks(sent).right}`);
+}
+{
+    // And a long press beside one is still a right click, timed from its own landing
+    const { input, sent } = makeInput(false);
+    const a = touch(1, 400, 300);
+    const palm = touch(2, 700, 600);
+    const landed = now;
+    fire(input, 'touchstart', [a], [a]);
+    advance(20);
+    fire(input, 'touchstart', [palm], [a, palm]);
+    advance(40);
+    fire(input, 'touchcancel', [palm], [a]);
+    advance(1200);
+    const c = clicks(sent);
+    fire(input, 'touchend', [a], []);
+    advance(500);
+    check('direct touch: a long press beside a palm the system canceled is a right click at 750 ms',
+          c.right === 'down,up' && c.left === '' && c.rightAt === landed + 750, `right ${c.right} at ${c.rightAt === undefined ? '-' : c.rightAt - landed} ms, left ${c.left}`);
+}
+
+{
+    // A drag that comes back near where it began, joined by a second finger, then its own finger canceled
+    const { input, sent } = makeInput(false);
+    const path: Array<[number, number]> = [...line(400, 300, 100, 0, 10), ...line(500, 300, -97, 0, 10)];
+    fire(input, 'touchstart', [touch(1, 400, 300)], [touch(1, 400, 300)]);
+    for (const [x, y] of path) { advance(16); fire(input, 'touchmove', [touch(1, x, y)], [touch(1, x, y)]); }
+    advance(16);
+    const f1 = touch(1, 403, 300);
+    const f2 = touch(2, 700, 600);
+    fire(input, 'touchstart', [f2], [f1, f2]);
+    advance(40);
+    fire(input, 'touchcancel', [f1], [f2]);
+    advance(40);
+    fire(input, 'touchend', [f2], []);
+    advance(1000);
+    check('direct touch: a joined drag whose own finger is canceled near where it began lets the button go',
+          clicks(sent).left === 'down,up' && input.buttonMask === 0,
+          `left ${clicks(sent).left} right ${clicks(sent).right} mask ${input.buttonMask}`);
+}
+{
+    // The same drag, both fingers canceled in one event with the dragging one listed first
+    const { input, sent } = makeInput(false);
+    const path: Array<[number, number]> = [...line(400, 300, 100, 0, 10), ...line(500, 300, -97, 0, 10)];
+    fire(input, 'touchstart', [touch(1, 400, 300)], [touch(1, 400, 300)]);
+    for (const [x, y] of path) { advance(16); fire(input, 'touchmove', [touch(1, x, y)], [touch(1, x, y)]); }
+    advance(16);
+    const f1 = touch(1, 403, 300);
+    const f2 = touch(2, 700, 600);
+    fire(input, 'touchstart', [f2], [f1, f2]);
+    advance(40);
+    fire(input, 'touchcancel', [f1, f2], []);
+    advance(1000);
+    check('direct touch: a joined drag whose two fingers are canceled together lets the button go',
+          clicks(sent).left === 'down,up' && input.buttonMask === 0,
+          `left ${clicks(sent).left} right ${clicks(sent).right} mask ${input.buttonMask}`);
+}
+for (const rest of [1200, 100]) {
+    // Two fingers, one lifts, a third lands and is canceled as a palm; the first rests, then lifts
+    const { input, sent } = makeInput(false);
+    const a = touch(1, 400, 300);
+    const b = touch(2, 460, 300);
+    const c = touch(3, 700, 600);
+    fire(input, 'touchstart', [a], [a]);
+    advance(5);
+    fire(input, 'touchstart', [b], [a, b]);
+    advance(40);
+    fire(input, 'touchend', [b], [a]);
+    advance(20);
+    fire(input, 'touchstart', [c], [a, c]);
+    advance(20);
+    fire(input, 'touchcancel', [c], [a]);
+    advance(rest);
+    fire(input, 'touchend', [a], []);
+    advance(1000);
+    const k = clicks(sent);
+    check(`direct touch: a finger left by a two-finger touch clicks nothing beside a canceled palm (lifted after ${rest} ms)`,
+          k.left === '' && k.right === '', `left ${k.left} right ${k.right}`);
+}
+{
+    // A long press completes, then a palm lands and is canceled
+    const { input, sent } = makeInput(false);
+    const a = touch(1, 400, 300);
+    fire(input, 'touchstart', [a], [a]);
+    advance(1000);
+    const x0 = input.x, y0 = input.y;
+    const palm = touch(2, 700, 600);
+    fire(input, 'touchstart', [palm], [a, palm]);
+    advance(40);
+    fire(input, 'touchcancel', [palm], [a]);
+    advance(40);
+    const x1 = input.x, y1 = input.y;
+    fire(input, 'touchend', [a], []);
+    advance(500);
+    check('direct touch: a palm canceled after a long press leaves the pointer on the long-pressed finger',
+          x1 === x0 && y1 === y0, `before ${x0},${y0} after ${x1},${y1} right ${clicks(sent).right}`);
+}
+
 process.exit(failed === 0 ? 0 : 1);
