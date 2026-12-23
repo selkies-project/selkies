@@ -128,27 +128,35 @@ function createTileDecoder(): TileDecoder {
   const maxPending = 160;
   const deadlineMs = 2000;
   let worker: Worker | null = null;
+  let scriptURL: string | null = null;
   let disabled = false;
   let nextId = 0;
   const pending = new Map<number, (bitmap?: ImageBitmap, cancel?: boolean) => void>();
 
+  /** The worker fetches its script asynchronously. Keep the URL until its first reply or shutdown. */
+  const releaseScript = (): void => {
+    if (scriptURL === null) return;
+    URL.revokeObjectURL(scriptURL);
+    scriptURL = null;
+  };
   /** Cancel on reset or retry locally on failure. Ignore late events from a replaced worker. */
   const stop = (current: Worker, cancel: boolean): void => {
     if (worker !== current) return;
     worker = null;
     if (!cancel) disabled = true;
     current.terminate();
+    releaseScript();
     for (const finish of pending.values()) finish(undefined, cancel);
     pending.clear();
   };
   /** Start only on the first tile. Ownership of a late bitmap still passes to the page. */
   const start = (): Worker => {
-    const url = URL.createObjectURL(new Blob([PNG_WORKER_SRC], { type: 'text/javascript' }));
-    let current: Worker;
-    try { current = new Worker(url); }
-    finally { URL.revokeObjectURL(url); }
+    scriptURL = URL.createObjectURL(new Blob([PNG_WORKER_SRC], { type: 'text/javascript' }));
+    const current = new Worker(scriptURL);
     current.onmessage = ({ data }: MessageEvent<{ id: number; bitmap?: ImageBitmap }>): void => {
-      const finish = worker === current && pending.get(data.id);
+      if (worker !== current) { data.bitmap?.close(); return; }
+      releaseScript();
+      const finish = pending.get(data.id);
       if (!finish) { data.bitmap?.close(); return; }
       pending.delete(data.id);
       finish(data.bitmap);
@@ -163,7 +171,7 @@ function createTileDecoder(): TileDecoder {
     }
     let current: Worker;
     try { current = worker ??= start(); }
-    catch { disabled = true; return decodeTile(png, true); }
+    catch { releaseScript(); disabled = true; return decodeTile(png, true); }
     return new Promise((resolve, reject) => {
       const id = nextId++;
       const timer = setTimeout((): void => stop(current, false), deadlineMs);
