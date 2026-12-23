@@ -21,17 +21,21 @@ use libloading::Library;
 pub const SPA_TYPE_ID: u32 = 3;
 pub const SPA_TYPE_INT: u32 = 4;
 pub const SPA_TYPE_LONG: u32 = 5;
+pub const SPA_TYPE_STRING: u32 = 8;
 pub const SPA_TYPE_RECTANGLE: u32 = 10;
 pub const SPA_TYPE_FRACTION: u32 = 11;
+pub const SPA_TYPE_STRUCT: u32 = 14;
 pub const SPA_TYPE_OBJECT: u32 = 15;
 pub const SPA_TYPE_CHOICE: u32 = 19;
 pub const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
 pub const SPA_TYPE_OBJECT_PARAM_BUFFERS: u32 = 0x40004;
 pub const SPA_TYPE_OBJECT_PARAM_META: u32 = 0x40005;
+pub const SPA_TYPE_OBJECT_PARAM_TAG: u32 = 0x4000d;
 pub const SPA_PARAM_ENUM_FORMAT: u32 = 3;
 pub const SPA_PARAM_FORMAT: u32 = 4;
 pub const SPA_PARAM_BUFFERS: u32 = 5;
 pub const SPA_PARAM_META: u32 = 6;
+pub const SPA_PARAM_TAG: u32 = 17;
 pub const SPA_FORMAT_MEDIA_TYPE: u32 = 1;
 pub const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 2;
 pub const SPA_FORMAT_VIDEO_FORMAT: u32 = 0x20001;
@@ -59,6 +63,8 @@ pub const SPA_PARAM_BUFFERS_ALIGN: u32 = 5;
 pub const SPA_PARAM_BUFFERS_DATATYPE: u32 = 6;
 pub const SPA_PARAM_META_TYPE: u32 = 1;
 pub const SPA_PARAM_META_SIZE: u32 = 2;
+pub const SPA_PARAM_TAG_DIRECTION: u32 = 1;
+pub const SPA_PARAM_TAG_INFO: u32 = 2;
 pub const SPA_META_HEADER: u32 = 1;
 pub const SPA_META_VIDEO_CROP: u32 = 2;
 pub const SPA_META_VIDEO_DAMAGE: u32 = 3;
@@ -73,6 +79,7 @@ pub const SPA_CHOICE_NONE: u32 = 0;
 pub const SPA_CHOICE_RANGE: u32 = 1;
 pub const SPA_CHOICE_ENUM: u32 = 3;
 pub const SPA_CHOICE_FLAGS: u32 = 4;
+pub const SPA_POD_PROP_FLAG_HINT_DICT: u32 = 1 << 2;
 pub const SPA_POD_PROP_FLAG_MANDATORY: u32 = 1 << 3;
 pub const SPA_POD_PROP_FLAG_DONT_FIXATE: u32 = 1 << 4;
 pub const PW_DIRECTION_INPUT: c_int = 0;
@@ -342,6 +349,12 @@ pub fn pod_int(v: &mut Vec<u8>, x: i32) {
     pod_prim(v, SPA_TYPE_INT, &x.to_ne_bytes());
 }
 
+pub fn pod_string(v: &mut Vec<u8>, x: &str) {
+    let mut bytes = x.as_bytes().to_vec();
+    bytes.push(0);
+    pod_prim(v, SPA_TYPE_STRING, &bytes);
+}
+
 pub fn pod_rect(v: &mut Vec<u8>, w: u32, h: u32) {
     let mut p = Vec::new();
     push_u32(&mut p, w);
@@ -512,6 +525,27 @@ impl PodProp<'_> {
             .then(|| Some((u32_at(b, 0)?, u32_at(b, 4)?)))
             .flatten()
     }
+}
+
+/// The strings of a struct cell, in order, its other members skipped: the dictionary a tag
+/// carries (`spa_tag_build_add_dict`) is its entry count, then each key and value as a string.
+pub fn struct_strings(prop: &PodProp<'_>) -> Option<Vec<String>> {
+    if prop.ty != SPA_TYPE_STRUCT {
+        return None;
+    }
+    let mut strings = Vec::new();
+    let mut off = 0;
+    while off + 8 <= prop.payload.len() {
+        let size = u32_at(prop.payload, off)? as usize;
+        let ty = u32_at(prop.payload, off + 4)?;
+        let body = prop.payload.get(off + 8..off + 8 + size)?;
+        if ty == SPA_TYPE_STRING {
+            let text = body.split(|b| *b == 0).next()?;
+            strings.push(String::from_utf8_lossy(text).into_owned());
+        }
+        off += 8 + size.div_ceil(8) * 8;
+    }
+    Some(strings)
 }
 
 /// The property `key` of an object pod's property list.

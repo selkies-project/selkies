@@ -35,7 +35,8 @@
 //! through the user's own PipeWire socket. Mutter calls these interfaces private and keeps their
 //! `Version` while methods come and go, so the methods themselves are read by introspection. The
 //! virtual monitor is recorded as a platform monitor (`is-platform`), as the shell needs to treat
-//! it as its screen. Mutter takes the pointer's absolute position in the stream's pixels.
+//! it as its screen. Its scale travels with its size, as a tag on the stream
+//! (`pwcapture::scale_tag`). Mutter takes the pointer's absolute position in the stream's pixels.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;

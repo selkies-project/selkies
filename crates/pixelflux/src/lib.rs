@@ -3715,6 +3715,26 @@ fn start_capture_on_display(
     // A failed connect leaves this display compositing locally, so its frames follow the
     // local renderer again.
     let host_capture = host_capture && state.host.is_some();
+    // A directly driven Mutter scales its monitor as the display is scaled, with a scale it
+    // offers for the size, which gives up a few pixels where that takes it. Asked only once the
+    // host is connected: connecting is what finds the Mutter it drives.
+    let monitor_scale = (host_capture
+        && state.host.as_ref().is_some_and(|h| h.drives_mutter()))
+    .then(|| {
+        let (size, scale) = crate::wayland::mutterclient::fit_scale(
+            (settings.width, settings.height),
+            settings.scale,
+            settings.codec.is_video(),
+        );
+        if size != (settings.width, settings.height) || f64::from(scale) != settings.scale {
+            println!(
+                "[HostCapture] display {display_id}: {}x{} at scale {:.3} asked for; Mutter gets {}x{} at {scale:.3}.",
+                settings.width, settings.height, settings.scale, size.0, size.1
+            );
+        }
+        (settings.width, settings.height) = size;
+        scale
+    });
     if host_capture && let Some(host) = &state.host {
         // The node's layout offset rides along so the host's heads mirror
         // selkies' union layout (input coordinates already assume it).
@@ -3992,11 +4012,11 @@ fn start_capture_on_display(
     if host_capture && let Some(host) = &state.host {
         let epoch = host.start_capture(
             display_id,
-            settings.width,
-            settings.height,
+            (settings.width, settings.height),
             video_encoder.as_ref().map(FrameEncoder::dmabuf_reader),
             settings.capture_cursor,
             settings.target_fps,
+            monitor_scale,
         );
         state.host_layout_pending.insert(
             display_id,

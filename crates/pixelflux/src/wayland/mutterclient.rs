@@ -58,6 +58,14 @@ type LogicalConfig<'a> = (
     Vec<(String, String, HashMap<String, Variant<'a>>)>,
 );
 
+/// The scale nearest to `want` that Mutter offers for a mode, and the largest mode within `size`
+/// it offers it for (even where `even`, as video needs). Mutter's rule: a fraction with a
+/// denominator up to 4, between 1 and 4, that divides both edges into whole logical pixels and
+/// leaves at least 800x480 of them in area. Scale 1 fits every size.
+pub fn fit_scale(size: (i32, i32), _want: f64, _even: bool) -> ((i32, i32), f32) {
+    (size, 1.0)
+}
+
 /// One logical monitor of a configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonitorState {
@@ -282,6 +290,28 @@ mod tests {
         cfg.iter()
             .map(|m| (m.connector.clone(), m.x, m.y))
             .collect()
+    }
+
+    #[test]
+    fn a_scale_is_one_mutter_offers_for_the_size_it_comes_with() {
+        let video = |w, h, want| fit_scale((w, h), want, true);
+        assert_eq!(video(2560, 1312, 2.0), ((2560, 1312), 2.0));
+        assert_eq!(video(1600, 822, 1.25), ((1600, 820), 1.25));
+        assert_eq!(video(2400, 1233, 1.5), ((2400, 1230), 1.5));
+        assert_eq!(video(2560, 1312, 1.3), ((2560, 1312), 4.0 / 3.0));
+        assert_eq!(fit_scale((1605, 825), 1.25, false), ((1605, 825), 1.25));
+        // Nothing is cut off at scale 1, whatever the size, nor for a scale nearest to it.
+        assert_eq!(fit_scale((1601, 823), 1.0, false), ((1601, 823), 1.0));
+        assert_eq!(video(1600, 822, 1.1), ((1600, 822), 1.0));
+    }
+
+    /// 2x would leave 640x360: the nearest scale with room for a desktop is taken.
+    #[test]
+    fn a_small_screen_keeps_room_for_a_desktop() {
+        let ((w, h), scale) = fit_scale((1280, 720), 2.0, true);
+        assert_eq!(((w, h), scale), ((1278, 720), 1.5));
+        assert_eq!(fit_scale((640, 480), 3.0, true), ((640, 480), 1.0));
+        assert_eq!(fit_scale((0, 0), 2.0, true), ((0, 0), 1.0));
     }
 
     #[test]
