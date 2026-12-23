@@ -271,6 +271,14 @@ interface FittedViewport {
 
 const fittedViewports = new WeakMap<HTMLElement, FittedViewport>();
 
+/** Releases the fitted viewport when the screen or the server's resize policy changes. */
+export function clearPinnedStreamFit(container: HTMLElement | null | undefined): void {
+  if (!container || !fittedViewports.delete(container)) return;
+  container.style.minWidth = '';
+  container.style.minHeight = '';
+  if (container.parentElement) container.parentElement.style.overflow = '';
+}
+
 /**
  * Fits a fixed desktop to its page without changing the remote resolution.
  *
@@ -278,8 +286,9 @@ const fittedViewports = new WeakMap<HTMLElement, FittedViewport>();
  * the previous fit in CSS pixels while the device size holds, allowing for
  * the browser rounding the viewport to whole CSS pixels. A window resize
  * or a change of display density that changes the device size fits anew.
- * Scroll the whole video container, so the picture, input overlay, and still
- * tiles move together. The container itself keeps clipping the input caret.
+ * The parent viewport scrolls the entire video container so the picture,
+ * input overlay, and still tiles move together. The container keeps its
+ * own overflow clipped to prevent caret focus from scrolling it.
  * @param container The stream's positioned parent inside the page viewport.
  * @param streamWidth Realized stream width in pixels.
  * @param streamHeight Realized stream height in pixels.
@@ -295,13 +304,14 @@ export function pinnedStreamBox(container: HTMLElement, streamWidth: number, str
     fit = { width, height, dpr };
     fittedViewports.set(container, fit);
   }
-  const zoomed = dpr > fit.dpr;
+  const zoomed = dpr !== fit.dpr;
+  const enlarged = dpr > fit.dpr;
   const scale = Math.min((zoomed ? fit.width : width) / streamWidth, (zoomed ? fit.height : height) / streamHeight);
   const targetWidth = streamWidth * scale;
   const targetHeight = streamHeight * scale;
-  viewport.style.overflow = zoomed ? 'auto' : '';
-  container.style.minWidth = zoomed ? `${targetWidth}px` : '';
-  container.style.minHeight = zoomed ? `${targetHeight}px` : '';
+  viewport.style.overflow = enlarged ? 'auto' : '';
+  container.style.minWidth = enlarged ? `${targetWidth}px` : '';
+  container.style.minHeight = enlarged ? `${targetHeight}px` : '';
   const rect = container.getBoundingClientRect();
   return autoStreamBox({
     streamWidth, streamHeight, containerWidth: rect.width, containerHeight: rect.height,

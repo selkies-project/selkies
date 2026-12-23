@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -1816,6 +1816,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function followScreenScaling(screenId: string, previous: string): void {
 		if (isSharedMode || clientRole === CLIENT_VIEWER) return;
+		clearPinnedStreamFit(videoElement?.parentElement);
 		const dpi = operatorScalingDpi(lastServerSettings)
 			?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
 		const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
@@ -4035,6 +4036,9 @@ perms = parsed;
 				}
 				const er = obj.settings && obj.settings.enable_resize;
 				if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+				if (window.enable_resize !== false || obj.settings.manual_resolution?.value === true) {
+					clearPinnedStreamFit(videoElement?.parentElement);
+				}
 				const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
 				const floorMoved = floor !== resizeMinShortSide;
 				resizeMinShortSide = floor;

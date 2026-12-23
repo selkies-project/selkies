@@ -577,9 +577,8 @@ async function pinnedBlock(browser: Browser, run: Run): Promise<void> {
         if (!video) return;
         const root = await host.rootSize();
         const seen = (await resSent(page)).length;
-        for (const [width, height] of [[VIEW_W, VIEW_H], [RESIZED_W, RESIZED_H]]) {
-            await page.setViewportSize({ width, height });
-            const scale = Math.min(width / video.w, height / video.h);
+        const checkFit = async (width: number, height: number, zoom = 1): Promise<void> => {
+            const scale = Math.min(width / video.w, height / video.h) * zoom;
             const fits = (b: Box | null): boolean => b !== null &&
                 Math.abs(b.width - video.w * scale) <= 1 && Math.abs(b.height - video.h * scale) <= 1 &&
                 Math.abs(b.left - (width - b.width) / 2) <= 1 && Math.abs(b.top - (height - b.height) / 2) <= 1;
@@ -588,14 +587,23 @@ async function pinnedBlock(browser: Browser, run: Run): Promise<void> {
                 await sleep(100);
                 box = await sinkBox(page, mode);
             }
-            res.check(`pinned: centered and proportional at ${width}x${height}`, fits(box), box);
-        }
+            res.check(`pinned: centered and proportional at ${width}x${height}, zoom ${zoom}`, fits(box), box);
+        };
+        await checkFit(VIEW_W, VIEW_H);
+        await page.setViewportSize({ width: RESIZED_W, height: RESIZED_H });
+        await checkFit(RESIZED_W, RESIZED_H);
 
-        // Twice the density and half the CSS viewport keep the device size unchanged.
+        // Page zoom preserves the screen and the device-pixel viewport.
         const cdp = await page.context().newCDPSession(page);
-        await cdp.send('Emulation.setDeviceMetricsOverride', {
-            width: RESIZED_W / 2, height: RESIZED_H / 2, deviceScaleFactor: DPR * 2, mobile: false,
-        });
+        const screen = await within(page.evaluate(() => ({ screenWidth: window.screen.width, screenHeight: window.screen.height })));
+        const setZoom = async (zoom: number): Promise<void> => {
+            await cdp.send('Emulation.setDeviceMetricsOverride', {
+                ...screen, width: RESIZED_W / zoom, height: RESIZED_H / zoom, deviceScaleFactor: DPR * zoom, mobile: false,
+            });
+        };
+        await setZoom(0.5);
+        await checkFit(RESIZED_W * 2, RESIZED_H * 2, 0.5);
+        await setZoom(2);
         await page.waitForFunction(() => {
             const app = document.getElementById('app');
             return app && getComputedStyle(app).overflow === 'auto' &&

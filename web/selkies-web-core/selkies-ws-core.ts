@@ -144,7 +144,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import type { AutoStreamBox } from './lib/stream-density.ts';
 import {
   createFileUploader
@@ -969,6 +969,7 @@ let screenWatch: ScreenWatch | null = null;
  */
 function followScreenScaling(screenId: string, previous: string): void {
   if (isSharedMode || clientRole === 'viewer') return;
+  clearPinnedStreamFit(canvas?.parentElement);
   const dpi = operatorScalingDpi(lastServerSettings)
     ?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
   const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
@@ -9234,6 +9235,7 @@ class WorkerWebSocket {
         if (clientRole === 'viewer') {
             console.log("Token-based client is a 'viewer'. Applying shared mode compatibility settings.");
             isSharedMode = true;
+            clearPinnedStreamFit(canvas?.parentElement);
             if (window.webrtcInput) {
                 window.webrtcInput.setSharedMode(true);
             }
@@ -9531,6 +9533,9 @@ class WorkerWebSocket {
               // Deployment policy the resize paths read; absent keeps resizing enabled.
               const er = obj.settings && obj.settings.enable_resize;
               if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+              if (window.enable_resize !== false || obj.settings.manual_resolution?.value === true) {
+                clearPinnedStreamFit(canvas?.parentElement);
+              }
               const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
               const floorMoved = floor !== resizeMinShortSide;
               resizeMinShortSide = floor;
