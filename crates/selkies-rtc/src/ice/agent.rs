@@ -14,7 +14,10 @@
 //! inbound datagram to a local candidate by address, so `FullAgent` translates between the
 //! bound address a datagram arrives on and the address the candidate advertises (a public one
 //! behind 1:1 NAT), remembering per peer which bound address a check came in on so the answer
-//! leaves from the same socket.
+//! leaves from the same socket, and the media with it once the pair is selected. Host addresses
+//! that share a public address and a mux port are one candidate to the core, which keeps the
+//! first and takes the rest for repeats of it, so only that memory tells which of them the peer
+//! reached.
 //!
 //! As the controlled side, `rtc_ice` neither answers a nominating check until its own triggered
 //! check on that pair has succeeded nor remembers the nomination afterward, so a peer that got
@@ -77,10 +80,12 @@ impl IceState {
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     State(IceState),
-    /// The pair media rides from now on.
+    /// The pair media rides from now on, and the address its socket is bound on: `local` tells
+    /// only what the peer was offered, which several sockets share behind 1:1 NAT.
     SelectedPair {
         local: Candidate,
-        remote: Candidate,
+        remote: Box<Candidate>,
+        bound: SocketAddr,
     },
 }
 
@@ -586,9 +591,13 @@ impl IceAgent {
                             }
                         }
                         Event::SelectedCandidatePairChange(local, remote) => {
+                            let (at, peer) = (local.addr(), remote.addr());
+                            let (local, remote) = (from_rtc(&local), Box::new(from_rtc(&remote)));
+                            let bound = a.bound(at, peer, local.transport);
                             return Some(AgentEvent::SelectedPair {
-                                local: from_rtc(&local),
-                                remote: from_rtc(&remote),
+                                local,
+                                remote,
+                                bound,
                             });
                         }
                         Event::RoleChange(controlling) => {
