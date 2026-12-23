@@ -49,9 +49,21 @@ enum Kind {
 #[derive(Default)]
 pub(crate) struct Multipart {
     transfer: Option<Transfer>,
+    /// The transfer whose frames are being ignored, which is said once: a client sends every
+    /// chunk of a transfer that was refused, thousands for a large one.
+    ignored: Option<String>,
 }
 
 impl Multipart {
+    /// Ignore the rest of transfer `id`; whether that is news.
+    fn ignore(&mut self, id: &str) -> bool {
+        let news = self.ignored.as_deref() != Some(id);
+        if news {
+            self.ignored = Some(id.to_string());
+        }
+        news
+    }
+
     /// Whether a transfer is open.
     #[cfg(test)]
     pub(super) fn in_progress(&self) -> bool {
@@ -101,6 +113,9 @@ impl Clipboard {
                     policy.inbound() && (!binary || mime == Some(FLAVORS_MIME) || policy.binary);
                 if !allowed {
                     warn!(target: "input", "Rejecting multi-part clipboard write: inbound clipboard disabled.");
+                    if let Some(id) = toks.get(1) {
+                        self.inbound.lock().ignore(id);
+                    }
                     return true;
                 }
                 let size_tok = if binary { toks.get(3) } else { toks.get(2) };
@@ -121,9 +136,11 @@ impl Clipboard {
                         target: "input",
                         "Rejecting multi-part clipboard write: declared size {declared} out of bounds (max {MULTIPART_MAX_BYTES})."
                     );
+                    self.inbound.lock().ignore(id);
                     return true;
                 }
                 let mut inbound = self.inbound.lock();
+                inbound.ignored = None;
                 if let Some(previous) = &inbound.transfer
                     && previous.id != *id
                 {
@@ -164,7 +181,9 @@ impl Clipboard {
                     .as_mut()
                     .filter(|t| t.id == toks[1] && t.kind == expected)
                 else {
-                    warn!(target: "input", "Ignoring mismatched clipboard chunk ({}): id/kind does not match active transfer.", toks[0]);
+                    if inbound.ignore(toks[1]) {
+                        warn!(target: "input", "Ignoring mismatched clipboard chunks ({}): id/kind does not match active transfer.", toks[0]);
+                    }
                     return true;
                 };
                 match BASE64.decode(toks[2]) {
@@ -200,7 +219,9 @@ impl Clipboard {
                         .as_ref()
                         .is_some_and(|t| t.id == toks[1] && t.kind == expected);
                     if !matches {
-                        warn!(target: "input", "Ignoring mismatched clipboard end ({}): id/kind does not match active transfer.", toks[0]);
+                        if inbound.ignore(toks[1]) {
+                            warn!(target: "input", "Ignoring mismatched clipboard end ({}): id/kind does not match active transfer.", toks[0]);
+                        }
                         return true;
                     }
                     inbound.transfer.take()
