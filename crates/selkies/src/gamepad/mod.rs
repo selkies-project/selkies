@@ -48,6 +48,7 @@ pub mod virtual_device;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -66,8 +67,16 @@ pub const HEARTBEAT_WINDOW: Duration = Duration::from_secs(2);
 /// How often lapsed heartbeats are swept.
 pub const HEARTBEAT_SWEEP: Duration = Duration::from_millis(100);
 
-/// A transport's identity for one client connection.
+/// A transport's identity for one client connection. No two connections of the process share one,
+/// whichever transport carries them ([`next_conn_id`]): the slots here and the session's MIDI
+/// inputs outlive a transport, and know who drives them by it.
 pub type ConnId = u64;
+
+/// The identity of a connection that begins.
+pub fn next_conn_id() -> ConnId {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// What a connection may do with gamepad slots, as the transport knows it.
 #[derive(Clone, Debug)]

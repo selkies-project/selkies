@@ -458,7 +458,6 @@ pub struct RtcEngine {
     pub(crate) last_cursor: Mutex<Option<Json>>,
     common: Mutex<HashMap<(String, bool), CommonFrames<u64>>>,
     recovery_times: Mutex<HashMap<(String, &'static str), f64>>,
-    next_conn: std::sync::atomic::AtomicU64,
 }
 
 impl RtcEngine {
@@ -482,7 +481,6 @@ impl RtcEngine {
             last_cursor: Mutex::new(None),
             common: Mutex::new(HashMap::new()),
             recovery_times: Mutex::new(HashMap::new()),
-            next_conn: std::sync::atomic::AtomicU64::new(1),
         }))
     }
 
@@ -898,9 +896,7 @@ impl RtcEngine {
             debug!(target: "webrtc", "Peer {peer_id} reached this server at {entry}, which its host candidates advertise.");
         }
         ice.label = Some(peer_id.to_string());
-        let conn = self
-            .next_conn
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let conn = crate::gamepad::next_conn_id();
         let hooks = VideoSenderHooks {
             engine: self.me.clone(),
             peer: peer_id.to_string(),
