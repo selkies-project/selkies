@@ -2398,6 +2398,41 @@ async fn a_writes_edge_is_spent_even_when_its_read_came_back_empty() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_transfers_chunks_are_said_once_at_most() {
+    let _serial = SERIAL.lock().await;
+    record_logs();
+    let h = wayland_handler(controller(), FakeCompositor::new(), true);
+    for (start, said) in [
+        (
+            format!("cws,big,{}", super::verbs::MULTIPART_MAX_BYTES + 1),
+            0,
+        ),
+        ("cws,other,4".to_string(), 1),
+    ] {
+        clear_logs();
+        h.on_message(1, &start).await;
+        for _ in 0..50 {
+            h.on_message(1, &format!("cwd,big,{}", BASE64.encode(b"abc")))
+                .await;
+        }
+        h.on_message(1, "cwe,big").await;
+        assert_eq!(lines_with("Ignoring mismatched").len(), said, "{start}");
+    }
+    let off = Clipboard::new(
+        controller(),
+        FakeSession::wayland(false, "wayland-1"),
+        Some(FakeCompositor::new()),
+        policy("out", true),
+    );
+    clear_logs();
+    off.on_message(1, "cws,big,4").await;
+    off.on_message(1, "cwd,big,YWJj").await;
+    off.on_message(1, "cwe,big").await;
+    assert!(lines_with("Ignoring mismatched").is_empty());
+    assert_eq!(lines_with("Rejecting multi-part").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn typing_with_nothing_to_restore_leaves_no_cached_text() {
     let (h, comp) = typing_handler(None, false);
     let keys = FakeKeys::new(&[], None);
