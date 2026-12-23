@@ -63,6 +63,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/clipboard_stream_audit.ts", "unit", 120),
     suite("tools/clipboard_digest_audit.ts", "unit", 120),
     suite("tools/clipboard_incoming_audit.ts", "unit", 120),
+    suite("tools/clipboard_stale_write_audit.ts", "unit", 120),
     Suite {
         path: "tools/clipboard_secret_audit.ts",
         tier: "unit",

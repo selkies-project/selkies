@@ -6833,6 +6833,7 @@ function initWebsockets(): void {
     getSendInFlight: (): Promise<void> | null => localClipboardSender!.getSendInFlight(),
     getDeferredWriteLanding: (): Promise<boolean> | null => deferredClipboardWriter.getLanding(),
     hasPendingServerWrite: (): boolean => deferredClipboardWriter.hasPending(),
+    writer: deferredClipboardWriter,
     readLocalClipboard: readLocalClipboardAndSend,
   });
   clipboardGestures.wire();
