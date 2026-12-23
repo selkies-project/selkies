@@ -1409,6 +1409,8 @@ pub struct StripeState {
     /// Whether the last cleanup was a key frame (`pipeline::lost_frame` repeats its kind).
     pub cleanup_keyed: bool,
     pub motion: f32,
+    /// Whether a shallower reference depth waits for the picture to move.
+    pub depth_waits: bool,
     pub burst_held: bool,
     pub clean_quality: bool,
     pub rc_bytes: usize,
@@ -2481,11 +2483,23 @@ pub fn encode_cpu_from(
                 cfg_if::cfg_if! {
                     if #[cfg(feature = "gpl")] {
                 let needs_reinit = if let Some(ref enc) = stripe_state.h264_encoder {
+                    // The reopen's key frame blurs a picture that holds still until its cleanup
+                    // is through again, so a depth given back for its cost to code and decode
+                    // waits for a key frame or a region in motion. One taken back meanwhile asks
+                    // for the key frame of a reopen all the same: it answers a run of frames left
+                    // out.
+                    let depth = settings.video_reference_frames;
+                    let shallower = depth > 0 && (enc.reference_frames == 0 || depth < enc.reference_frames);
+                    let waits = shallower
+                        && !force_idr
+                        && !(is_dirty && stripe_state.motion > crate::pipeline::LOW_MOTION_SHARE);
+                    let taken_back = std::mem::replace(&mut stripe_state.depth_waits, waits) && !waits;
                     enc.width != width_usize as i32
                         || enc.height != actual_height as i32
                         || enc.is_i444 != video_fullcolor
                         || enc.bit_depth != bit_depth
-                        || enc.reference_frames != settings.video_reference_frames
+                        || (enc.reference_frames != depth && !waits)
+                        || taken_back
                 } else {
                     true
                 };
@@ -5536,6 +5550,25 @@ mod qp_bound_sweep {
             FRAME_DELTA,
             "and codes on"
         );
+        // Given back, the depth waits for the picture to move; taken again before it did, it
+        // codes the key frame a reopen would have.
+        settings.video_reference_frames = 1;
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_DELTA);
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_DELTA);
+        settings.video_reference_frames = 0;
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_KEY);
+        settings.video_reference_frames = 1;
+        let moving: Vec<_> = (4..90).map(|i| encode(&settings, i)).collect();
+        let keys: Vec<_> = moving
+            .iter()
+            .filter(|f| h264_frame_type(f) == FRAME_KEY)
+            .collect();
+        assert_eq!(
+            keys.len(),
+            1,
+            "a picture that moves takes it on one key frame"
+        );
+        assert_eq!(h264_max_num_ref_frames(keys[0]), Some(1));
     }
 
     /// x264 counts `frame_num` in sixteen values and the stream in 4096 (`WideFrameNum`): a loss

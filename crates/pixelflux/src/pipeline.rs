@@ -53,7 +53,7 @@ const KEY_STILL_TRIGGERS: u32 = 4;
 /// on an average over as many frames (`StripeState::motion`), so the motion that went before
 /// (a scroll) ages out of it while a caret blinks.
 const LOW_MOTION_TRIGGERS: u32 = 4;
-const LOW_MOTION_SHARE: f32 = 0.25;
+pub(crate) const LOW_MOTION_SHARE: f32 = 0.25;
 
 /// A constant-rate cleanup that runs through the rate control keeps the frames flowing until the
 /// rate control codes the region at the paint-over quantizer or finer in a frame under this share
