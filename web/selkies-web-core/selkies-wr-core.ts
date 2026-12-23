@@ -921,6 +921,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/** The client's MIDI devices, handed to the session (lib/midi.ts). */
 	const midi = createMidi({
+		plays: (): boolean => storageDisplayId === 'primary' && !isSharedMode && clientRole !== CLIENT_VIEWER,
 		send: (message: string): void => { webrtc?.sendDataChannelMessage(message); },
 		readStored: (key: string): string | null => getStringParam(key, null),
 		store: setBoolParam,
@@ -4072,7 +4073,7 @@ perms = parsed;
 				inputToggles.resolve(obj.settings);
 				mediaKeys.resolve(obj.settings);
 				mediaPlayer.resolve(obj.settings);
-				if (!isSharedMode && displayId === 'primary') midi.resolve(obj.settings);
+				midi.resolve(obj.settings);
 				const cssScaling = resolvedCssScaling(obj.settings);
 				if (cssScaling !== useCssScaling) {
 					window.postMessage({ type: 'setUseCssScaling', value: cssScaling }, window.location.origin);

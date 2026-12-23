@@ -10,10 +10,10 @@
  * with the rest, and the rest alone where only SysEx is withheld; each input
  * named to the server with the tab's id, its messages sent with their time
  * stamps, and the input taken back as its device goes or the setting turns off;
- * all of them named again to a server the page connects to anew; and the setting
- * turned off, until the user turns it on, where the browser refuses or the
- * session has nowhere to publish them. The browser's Web MIDI is a stand-in the
- * checks step by hand.
+ * all of them named again to a server the page connects to anew; none on a page
+ * that is not to play them; and the setting turned off, until the user turns it
+ * on, where the browser refuses or the session has nowhere to publish them. The
+ * browser's Web MIDI is a stand-in the checks step by hand.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -75,7 +75,8 @@ const { createMidi } = await import('../../web/selkies-web-core/lib/midi.ts');
 const sent: string[] = [];
 const stored = new Map<string, string>();
 let changes = 0;
-const page = (): ReturnType<typeof createMidi> => createMidi({
+const page = (plays = true): ReturnType<typeof createMidi> => createMidi({
+    plays: () => plays,
     send: (message) => { sent.push(message); },
     readStored: (key) => stored.get(key) ?? null,
     store: (key, on) => { stored.set(key, String(on)); },
@@ -160,6 +161,14 @@ midi.resolve(settings(false));
 await settle();
 check('a core torn down gives them back and leaves the choice', !midi.held() && pads.closed === open + 1 && pads.onmidimessage === null
     && said() === '' && stored.get('midi_enabled') === 'true', [...stored]);
+
+midi = page(false);
+asked.length = 0;
+midi.push({ midi_enabled: true });
+midi.resolve(settings(true, true));
+midi.pick('setMidi', true);
+await settle();
+check('a second display\'s page or a viewer\'s asks for none, however the setting is on', asked.length === 0 && !midi.held(), asked);
 
 midi = page();
 asked.length = 0;

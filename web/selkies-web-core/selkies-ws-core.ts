@@ -2114,6 +2114,7 @@ const mediaPlayer = createMediaPlayer({
 
 /** The client's MIDI devices, handed to the session (lib/midi.ts). */
 const midi = createMidi({
+  plays: (): boolean => displayId === 'primary' && !isSharedMode && clientRole !== 'viewer',
   send: (message: string): void => { if (websocket && websocket.readyState === WebSocket.OPEN) websocket.send(message); },
   readStored: (key: string): string | null => getStringParam(key, null),
   store: setBoolParam,
@@ -9577,7 +9578,7 @@ class WorkerWebSocket {
               inputToggles.resolve(obj.settings);
               mediaKeys.resolve(obj.settings);
               mediaPlayer.resolve(obj.settings);
-              if (!isSharedMode && displayId === 'primary') midi.resolve(obj.settings);
+              midi.resolve(obj.settings);
               // After the gates above, so the one-time initial push honors them.
               void maybeSendInitialClipboard();
               titleFromSettings(obj.settings);

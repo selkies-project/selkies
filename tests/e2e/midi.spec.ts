@@ -16,7 +16,9 @@
 // goes with a key down must leave none sounding, and what an input was linked
 // to must stay linked for the page that comes back: through a reload and, over
 // WebSockets, past a connection that died without the server hearing of it.
-// Where there is no daemon to publish to, the switch must go off again.
+// Where there is no daemon to publish to, the switch must go off again. Where the
+// operator has the setting on, only the primary display's page may take the
+// devices: a second display's is another page of the same browser.
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { accessSync, constants, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -54,11 +56,13 @@ const EVEN_MS = 2;
 
 /**
  * Web MIDI as the page finds it. `__midi.play` has a device give the page one
- * message, received at `at` by the page's clock.
+ * message, received at `at` by the page's clock, and `__midi.told` is whether
+ * the page has acted on the server's settings.
  */
 const WEB_MIDI = `
   window.__midi = {
     asked: 0,
+    told: false,
     inputs: new Map(Object.entries(${JSON.stringify(DEVICES)}).map(([id, name]) =>
       [id, { id, name, state: 'connected', onmidimessage: null, close() { return Promise.resolve(this); } }])),
     play(id, bytes, at = performance.now()) {
@@ -71,6 +75,7 @@ const WEB_MIDI = `
   };
   window.__midi.access = { inputs: window.__midi.inputs, onstatechange: null };
   navigator.requestMIDIAccess = () => { window.__midi.asked++; return Promise.resolve(window.__midi.access); };
+  window.addEventListener('message', ({ data }) => { if (data?.type === 'serverSettings') window.__midi.told = true; });
 `;
 
 /** A note as the reader heard it: whether it began or ended, the key by its name, and when, in ms. */
@@ -166,8 +171,11 @@ const midiSwitch = (page: Page, on: boolean): ReturnType<Page['locator']> =>
     page.locator(`button[title="${on ? 'Disable' : 'Enable'} MIDI Devices"]`);
 const reads = (page: Page, on: boolean): Promise<boolean> => waitFor(async () => (await midiSwitch(page, on).count()) === 1, 10);
 
+const launch = (url: string, transport: string, hash = ''): Promise<Client> =>
+    launchClient(url, { mode: transport, hash, prepare: async (context) => { await context.addInitScript({ content: WEB_MIDI }); } });
+
 async function open(url: string, transport: string): Promise<Client> {
-    const client = await launchClient(url, { mode: transport, prepare: async (context) => { await context.addInitScript({ content: WEB_MIDI }); } });
+    const client = await launch(url, transport);
     await (transport === 'websockets' ? waitWsVideo(client.page) : waitWrVideo(client.page));
     await sidebarOpen(client.page);
     return client;
@@ -262,6 +270,26 @@ async function nowhereRound(host: Host, res: Checks, transport: string): Promise
     }
 }
 
+/** The pages of a session where the operator has the setting on. */
+async function pagesRound(host: Host, res: Checks, transport: string): Promise<void> {
+    const { url } = await host.start({
+        label: `${transport}-pages`, mode: transport,
+        env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, SELKIES_MIDI_ENABLED: 'true' },
+    });
+    const asked: Record<string, unknown> = {};
+    for (const hash of ['', '#display2', '#shared']) {
+        const { browser, page } = await launch(url, transport, hash);
+        try {
+            const told = await waitFor(async () => (await inPage(page, 'window.__midi.told')) === true, 30);
+            asked[hash || 'primary'] = told ? await inPage(page, 'window.__midi.asked') : 'not told the settings';
+        } finally {
+            await browser.close();
+        }
+    }
+    await host.stop();
+    res.check("on by the operator's word, the primary display's page alone asks", JSON.stringify(Object.values(asked)) === '[1,0,0]', asked);
+}
+
 for (const transport of ['websockets', 'webrtc']) {
     test(transport, async () => {
         const res = new Checks(`midi-${transport}`);
@@ -272,6 +300,7 @@ for (const transport of ['websockets', 'webrtc']) {
             if (why) res.skip('the inputs in the session', why);
             else await playedRound(host, graph, res, transport);
             await nowhereRound(host, res, transport);
+            await pagesRound(host, res, transport);
         } finally {
             graph.stop();
             await host.close();

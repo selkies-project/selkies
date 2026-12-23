@@ -24,7 +24,8 @@
  * without a PipeWire daemon only for a time.
  *
  * A second display's page is the same browser, in which each note would be
- * played twice, so a core hands only the primary display's settings here.
+ * played twice, and the server takes no viewer's input. Neither has the inputs,
+ * however the setting comes to be on there.
  * @module
  */
 import { stringToBase64 } from './clipboard-codec.ts';
@@ -77,13 +78,14 @@ async function requestAccess(): Promise<MIDIAccess> {
 /**
  * The MIDI inputs of one page, held while the setting is on.
  * @param io The core's side.
+ * @param io.plays Whether the page is one that plays them: the primary display's, and no viewer's.
  * @param io.send Sends one input message to the server.
  * @param io.readStored Reads a stored setting.
  * @param io.store Persists a pick.
  * @param io.changed Called as the inputs are taken and given back.
  * @returns The hold.
  */
-export function createMidi(io: StoredPicks & { send: (message: string) => void; changed: () => void }): Midi {
+export function createMidi(io: StoredPicks & { plays: () => boolean; send: (message: string) => void; changed: () => void }): Midi {
   const setting = createSettingToggle(MIDI_ENABLED_SPEC, PICK, io, apply);
   let access: MIDIAccess | null = null;
   let asking = false;
@@ -150,7 +152,7 @@ export function createMidi(io: StoredPicks & { send: (message: string) => void; 
 
   /** Takes the inputs or gives them back, as the setting says. */
   function apply(): void {
-    if (setting.on()) {
+    if (setting.on() && io.plays()) {
       if (!access && !asking && !refused && 'requestMIDIAccess' in navigator) void take();
     } else if (access) {
       access.onstatechange = null;
