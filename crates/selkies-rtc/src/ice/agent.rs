@@ -122,8 +122,8 @@ pub struct FullAgent {
     bound_of: HashMap<(SocketAddr, Protocol), SocketAddr>,
     /// Advertised address of each bound address.
     advertised_of: HashMap<(SocketAddr, Protocol), SocketAddr>,
-    /// The bound address a peer's datagram last arrived on, per advertised address.
-    arrived_on: HashMap<(SocketAddr, SocketAddr), SocketAddr>,
+    /// The bound address a peer's datagram last arrived on, per advertised address and transport.
+    arrived_on: HashMap<(SocketAddr, SocketAddr, Protocol), SocketAddr>,
     state: IceState,
     local_pwd: String,
     /// Answers to nominating checks the agent left unanswered.
@@ -183,7 +183,7 @@ impl FullAgent {
 
     fn bound(&self, advertised: SocketAddr, peer: SocketAddr, protocol: Protocol) -> SocketAddr {
         self.arrived_on
-            .get(&(advertised, peer))
+            .get(&(advertised, peer, protocol))
             .or_else(|| self.bound_of.get(&(advertised, protocol)))
             .copied()
             .unwrap_or(advertised)
@@ -198,7 +198,7 @@ impl FullAgent {
         raw: &[u8],
     ) {
         let advertised = self.advertised(local, protocol);
-        self.arrived_on.insert((advertised, peer), local);
+        self.arrived_on.insert((advertised, peer, protocol), local);
         let tagged = TaggedBytesMut {
             now,
             transport: TransportContext {
@@ -453,7 +453,7 @@ impl IceAgent {
         match self {
             IceAgent::Lite(a) => a.forget_peer(peer),
             IceAgent::Full(a) => {
-                a.arrived_on.retain(|&(_, p), _| p != peer);
+                a.arrived_on.retain(|&(_, p, _), _| p != peer);
                 a.agent.forget_peer_reflexive(peer);
             }
         }
@@ -716,5 +716,31 @@ mod tests {
             agent.get_selected_candidate_pair().is_none(),
             "and the nomination selects nothing"
         );
+    }
+
+    /// One mux port can take a peer's UDP on one interface and its TCP on another, both from the
+    /// same address and port, as a NAT may map the two: each is answered from where it arrives.
+    #[test]
+    fn a_source_s_transports_arrive_apart() {
+        let now = Instant::now();
+        let at = |host: &str| -> SocketAddr { format!("{host}:59000").parse().unwrap() };
+        let (advertised, peer) = (at("127.0.0.1"), at("127.0.0.9"));
+        let arrivals = [
+            (Protocol::Udp, at("127.0.0.2")),
+            (Protocol::Tcp, at("127.0.0.3")),
+        ];
+        let password = "serverpasswordserverpass";
+        let mut agent = FullAgent::new(now, "test", "serverfr", password, false).unwrap();
+        for (protocol, local) in arrivals {
+            agent.advertised_of.insert((local, protocol), advertised);
+            agent.feed(now, local, peer, protocol, &[]);
+        }
+        for (protocol, local) in arrivals {
+            assert_eq!(
+                agent.bound(advertised, peer, protocol),
+                local,
+                "{protocol:?}"
+            );
+        }
     }
 }
