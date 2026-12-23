@@ -25,7 +25,7 @@ MAJOR=1 MINOR=4 MICRO=2
 SHA256="4712aada64b9b49ad41fbb8b440914481432a560f2619ffbdd49461f8d22994f"
 WORK="$(mktemp -d)"
 sh "${REPO}/scripts/ci/fetch.sh" \
-    "https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/${MAJOR}.${MINOR}.${MICRO}/pipewire-${MAJOR}.${MINOR}.${MICRO}.tar.gz" \
+    "https://github.com/PipeWire/pipewire/archive/refs/tags/${MAJOR}.${MINOR}.${MICRO}.tar.gz" \
     "${WORK}/pipewire.tar.gz" "${SHA256}"
 mkdir -p "${WORK}/src" "${PREFIX}/include/pipewire-0.3" "${PREFIX}/include/spa-0.2"
 tar -xzf "${WORK}/pipewire.tar.gz" -C "${WORK}/src" --strip-components=1

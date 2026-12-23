@@ -35,7 +35,7 @@ EGL_X11_SHA256="370870b0dea12dde0ddac0b77594ff94215cf2694ac0a5ded98f5d2f9864f6e0
 PLATFORM_TAG="1.2.1"
 PLATFORM_SHA256="5089ceb054ca50c85837f015756a3d0f2f75cf2a98c9e5fbcbcfb8206137f76e"
 GLVND_TAG="v1.7.0"
-GLVND_SHA256="2b6e15b06aafb4c0b6e2348124808cbd9b291c647299eaaba2e3202f51ff2f3d"
+GLVND_SHA256="073e7292788d4d3eeb45ea6c7bdcce9bfdb3b3eef8d7dbd47f2f30dce046ef98"
 LIBDRM_VERSION="2.4.125"
 LIBDRM_SHA256="d4bae92797a50f81a93524762e0410a49cd84cfa0f997795bc0172ac8fb1d96a"
 WORK="$(mktemp -d)"
@@ -51,7 +51,7 @@ fetch() {
 
 # The EGL API version libglvnd's egl.pc carries, which egl-x11's build requires
 if ! pkg-config --exists 'egl >= 1.5' || ! pkg-config --exists 'egl < 2'; then
-    fetch "https://gitlab.freedesktop.org/glvnd/libglvnd/-/archive/${GLVND_TAG}/libglvnd-${GLVND_TAG}.tar.gz" \
+    fetch "https://github.com/NVIDIA/libglvnd/archive/refs/tags/${GLVND_TAG}.tar.gz" \
         "${GLVND_SHA256}" "${WORK}/glvnd"
     mkdir -p "${WORK}/headers/include" "${WORK}/headers/pkgconfig"
     cp -r "${WORK}/glvnd/include/EGL" "${WORK}/glvnd/include/KHR" "${WORK}/headers/include/"
