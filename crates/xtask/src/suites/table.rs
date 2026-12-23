@@ -729,6 +729,8 @@ pub static SUITES: &[Suite] = &[
             "inuse-wr",
             "older",
             "frozen-wr",
+            "homescreen",
+            "homescreen-wr",
         ],
         name: None,
     },

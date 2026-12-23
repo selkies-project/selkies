@@ -1297,6 +1297,31 @@ async fn another_tab_joins_beside_the_owner() {
     assert!(rig.primary_capture().has("tunables"), "a crf applies live");
 }
 
+/// A page beside the owner that comes back while its old connection lingers takes that one's
+/// place; pages of other tabs, the owner's among them, stay.
+#[tokio::test]
+async fn a_tab_joining_beside_again_replaces_the_page_it_left() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    let mut pages = Vec::new();
+    for tab in ["b", "c", "b"] {
+        let mut page = rig.controller().await;
+        page.say(&format!(
+            r#"SETTINGS,{{"tabId":"{tab}","initialClientWidth":640,"initialClientHeight":480}}"#
+        ))
+        .await;
+        settle().await;
+        pages.push(page);
+    }
+    let killed = |texts: Vec<String>| texts.iter().any(|t| t.starts_with("KILL "));
+    assert!(killed(pages[0].texts().await), "the page it left is closed");
+    assert!(!killed(pages[1].texts().await), "another tab's stays");
+    assert!(!killed(pages[2].texts().await));
+    assert!(!killed(owner.texts().await), "and so does the owner's");
+    let reg = rig.service.reg.lock();
+    assert!(reg.owns(owner.id(), PRIMARY_DISPLAY) && reg.is_beside(pages[2].id()));
+}
+
 /// A page joining beside the owner is sent one key frame: its relay asks for one at the first
 /// delta it drops, and the join asks only where the relay has not.
 #[tokio::test]

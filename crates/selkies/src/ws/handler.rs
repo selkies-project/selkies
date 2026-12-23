@@ -979,15 +979,25 @@ impl Connection {
         let service = self.service.clone();
         let id = self.client.id;
         let tab = self.tab_id.clone();
-        let fresh = {
+        let (fresh, left) = {
             let mut reg = service.reg.lock();
             if reg.is_beside(id) {
-                false
+                (false, None)
             } else {
+                let left = reg
+                    .co_controllers
+                    .iter()
+                    .find(|(_, of)| tab.is_some() && *of == tab)
+                    .and_then(|(c, _)| reg.clients.get(c).cloned());
                 reg.co_controllers.push((id, tab.clone()));
-                true
+                (true, left)
             }
         };
+        if let Some(left) = left.filter(|c| !c.closed()) {
+            info!(target: "ws", "Controller {} takes the place of its own tab's page at {}.",
+                self.client.remote, left.remote);
+            supersede(&left, "a new page of this tab connected").await;
+        }
         if !fresh {
             service.take_pick_beside_owner(&self.client, parsed).await;
             return;
@@ -1017,7 +1027,7 @@ impl Connection {
     }
 
     /// A second controller of the same tab, or of none, takes an owned display over: the old
-    /// socket is killed, each step bounded since it is the one most likely frozen. The entry is
+    /// socket is killed (`supersede`). The entry is
     /// repointed before the close yields, so the superseded handler's teardown finds nothing it
     /// owns and does not stop the capture being taken over.
     async fn kill_superseded(&mut self, display_id: &str) {
@@ -1060,13 +1070,7 @@ impl Connection {
         warn!(target: "ws", "Killing old client for '{display_id}' at {}. Reason: {reason} (tab {}, the new page's {})",
             old.remote, short(&old_tab), short(&self.tab_id));
         service.apply_decode_pace(display_id, None);
-        if old
-            .send_bounded(Frame::text(format!("KILL {reason}")), BOUNDED_SEND_SECONDS)
-            .await
-            .is_ok()
-        {
-            old.close(1000, "Superseded by new client").await;
-        }
+        supersede(&old, &reason).await;
     }
 
     /// A new secondary deactivates an existing different one: exactly one secondary at a time.
@@ -1660,6 +1664,14 @@ pub(crate) async fn teardown_if_unclaimed(
         service.st.lock().capture_cursor = false;
         service.st.lock().last_keyframe_request.clear();
         service.shutdown_pipelines().await;
+    }
+}
+
+/// Close a page another takes the place of, each step bounded: it is the one most likely frozen.
+async fn supersede(old: &Client, reason: &str) {
+    let kill = Frame::text(format!("KILL {reason}"));
+    if old.send_bounded(kill, BOUNDED_SEND_SECONDS).await.is_ok() {
+        old.close(1000, "Superseded by new client").await;
     }
 }
 
