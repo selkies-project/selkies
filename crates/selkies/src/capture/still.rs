@@ -10,9 +10,10 @@
 //!
 //! A tile is up to 80 kB, a quarter of a second of a 3 Mbit/s path, and a refresh of a whole
 //! screen a megabyte, so what a page joins back together (`_stillparts,1`) goes as parts, few
-//! enough on the path that a frame behind them waits `QUEUE_S` for them at most. A tile whose
-//! every block changed before it went is dropped, the rest of one on its way as well. A page that
-//! joins none takes whole tiles, each once it took the one before.
+//! enough on the path that a frame behind them waits `QUEUE_S` for them at most. Each block needs
+//! only the first tile to cover it since its last clear. When all the blocks a tile adds change
+//! again, the rest of that tile can be dropped, even if its edges are still on screen. A page
+//! that joins no parts takes whole tiles, each once it took the one before.
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
@@ -63,8 +64,9 @@ struct Queued {
     stamp: u32,
     /// It ends its refresh.
     ends: bool,
-    /// The tile's place in blocks, and which of them hold what the screen still shows.
+    /// The tile's place in blocks.
     at: [usize; 4],
+    /// Blocks first supplied by this tile and still current. Only an end marker has no mask.
     fresh: Vec<bool>,
     /// The bytes of it that went.
     sent: usize,
@@ -120,23 +122,10 @@ impl StillTiles {
             StillUpdate::Tile {
                 stamp, rect, more, ..
             } => {
-                let mut queue = self.queue.lock();
-                let fresh = blocks(*rect).fold(false, |fresh, b| queue.held.insert(b) | fresh);
-                // The page shows a refresh once the tile that ends it came.
-                let ends = !more && queue.begun == Some(*stamp);
-                if fresh || ends {
-                    queue.begun = more.then_some(*stamp);
-                    drop(queue);
-                    self.push(message.clone(), *stamp, *rect, *more);
-                }
+                self.push(message.clone(), *stamp, *rect, *more);
                 false
             }
             StillUpdate::Clear { stamp, rects, .. } => {
-                let mut queue = self.queue.lock();
-                for b in rects.iter().copied().flat_map(blocks) {
-                    queue.held.remove(&b);
-                }
-                drop(queue);
                 self.clear(*stamp, rects);
                 true
             }
@@ -163,20 +152,34 @@ impl StillTiles {
         }
     }
 
-    /// Queue a tile's `message`, the pixels of `rect` at frame `stamp`; `more` of its refresh
-    /// follow.
+    /// Queue a tile if it adds coverage or closes a refresh the page needs.
+    ///
+    /// An earlier tile in this FIFO, or one already sent, supplies every block already in
+    /// `held`. Only a clear can invalidate that coverage, and it reaches both tiles. Counting
+    /// those blocks again would keep a whole series of strips for their unchanged margins.
     fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
         let [x, y, w, h] = rect.map(usize::from);
         let (x0, y0) = (x / BLOCK, y / BLOCK);
         let (x1, y1) = ((x + w).div_ceil(BLOCK), (y + h).div_ceil(BLOCK));
-        self.queue.lock().tiles.push_back(Queued {
+        let mut queue = self.queue.lock();
+        let mut fresh = vec![false; (x1 - x0) * (y1 - y0)];
+        for (slot, b) in fresh.iter_mut().zip(blocks(rect)) {
+            *slot = queue.held.insert(b);
+        }
+        let ends = !more && queue.begun == Some(stamp);
+        if !ends && !fresh.contains(&true) {
+            return;
+        }
+        queue.begun = more.then_some(stamp);
+        queue.tiles.push_back(Queued {
             message,
             stamp,
             ends: !more,
             at: [x0, y0, x1, y1],
-            fresh: vec![true; (x1 - x0) * (y1 - y0)],
+            fresh,
             sent: 0,
         });
+        drop(queue);
         self.wake.notify_one();
     }
 
@@ -190,17 +193,28 @@ impl StillTiles {
         queue.follows = true;
     }
 
-    /// Frame `stamp` changed `rects`: drop the tiles nothing of which shows any more, for a page
-    /// that joins parts. A refresh that loses its last tile so is ended behind what is left of it.
+    /// Invalidate the changed blocks and, for a page that joins parts, drop tiles that no
+    /// longer supply any block. End a refresh that loses its last tile behind what remains.
     fn clear(&self, stamp: u32, rects: &[[u16; 4]]) {
         let mut queue = self.queue.lock();
+        for b in rects.iter().copied().flat_map(blocks) {
+            queue.held.remove(&b);
+        }
         if !queue.parts {
             return;
         }
-        let mut ends = Vec::new();
+        // A refresh is contiguous in the FIFO. Keep its end only while a complete tile
+        // has already gone or one before it survives this clear.
+        let mut open = queue.open;
         queue.tiles.retain_mut(|tile| {
+            if tile.fresh.is_empty() {
+                let needed = open == Some(tile.stamp);
+                open = None;
+                return needed;
+            }
             // Stamps count up and wrap.
-            if tile.fresh.is_empty() || (stamp.wrapping_sub(tile.stamp) as i32) <= 0 {
+            if (stamp.wrapping_sub(tile.stamp) as i32) <= 0 {
+                open = (!tile.ends).then_some(tile.stamp);
                 return true;
             }
             let [x0, y0, x1, y1] = tile.at;
@@ -211,31 +225,21 @@ impl StillTiles {
                     }
                 }
             }
-            let keep = tile.fresh.contains(&true);
-            if !keep && tile.ends {
-                ends.push(tile.stamp);
+            if tile.fresh.contains(&true) {
+                open = (!tile.ends).then_some(tile.stamp);
+                return true;
             }
-            keep
-        });
-        for stamp in ends {
-            let last = queue.tiles.iter().rposition(|t| t.stamp == stamp);
-            if last.is_none() && queue.open != Some(stamp) {
-                continue;
+            if !tile.ends || open != Some(tile.stamp) {
+                return false;
             }
             let mut message = vec![OPCODE, KIND_END];
-            message.extend_from_slice(&stamp.to_be_bytes());
-            queue.tiles.insert(
-                last.map_or(0, |i| i + 1),
-                Queued {
-                    message: message.into(),
-                    stamp,
-                    ends: true,
-                    at: [0; 4],
-                    fresh: Vec::new(),
-                    sent: 0,
-                },
-            );
-        }
+            message.extend_from_slice(&tile.stamp.to_be_bytes());
+            tile.message = message.into();
+            tile.fresh = Vec::new();
+            tile.sent = 0;
+            open = None;
+            true
+        });
     }
 
     /// Wait for a tile; false once `open` says the page's path closed.
@@ -511,6 +515,117 @@ mod tests {
         );
     }
 
+    fn damage(stamp: u32, rect: [u16; 4]) -> StillUpdate {
+        StillUpdate::Clear {
+            stamp,
+            width: 64,
+            height: 48,
+            rects: vec![rect],
+        }
+    }
+
+    #[test]
+    fn unchanged_edges_do_not_keep_every_refresh_of_the_middle_queued() {
+        for delivered in [false, true] {
+            let page = StillTiles::default();
+            page.set_parts();
+            taken(&page, &[tile(1, 0, false)]);
+            if delivered {
+                assert_eq!(joined(&rest(&page, 50)).0.len(), 1);
+            }
+            for stamp in (3..=101).step_by(2) {
+                taken(
+                    &page,
+                    &[damage(stamp - 1, [16, 0, 32, 16]), tile(stamp, 0, false)],
+                );
+            }
+            let mut expected = Vec::new();
+            if !delivered {
+                expected.push(crate::ws::protocol::still_message(&tile(1, 0, false)));
+            }
+            expected.push(crate::ws::protocol::still_message(&tile(101, 0, false)));
+            assert_eq!(joined(&rest(&page, 50)), (expected, vec![]));
+        }
+    }
+
+    #[test]
+    fn a_partly_sent_replacement_ends_its_refresh_when_its_only_new_block_changes() {
+        let page = StillTiles::default();
+        page.set_parts();
+        taken(&page, &[tile(1, 16, false)]);
+        let _ = rest(&page, 50);
+        taken(
+            &page,
+            &[
+                damage(2, [16, 16, 16, 16]),
+                tile(3, 0, true),
+                tile(3, 16, false),
+            ],
+        );
+        let mut sent = vec![page.part(200).unwrap(), page.part(40).unwrap()];
+        taken(&page, &[damage(4, [16, 16, 16, 16]), tile(5, 16, false)]);
+        sent.extend(rest(&page, 50));
+        assert_eq!(
+            joined(&sent),
+            (
+                vec![
+                    crate::ws::protocol::still_message(&tile(3, 0, true)),
+                    crate::ws::protocol::still_message(&tile(5, 16, false)),
+                ],
+                vec![3],
+            )
+        );
+        assert_eq!(sent[2][1], KIND_END);
+        assert_eq!(sent[3][2], FIRST);
+    }
+
+    #[test]
+    fn a_replacement_keeps_its_other_new_block_until_that_block_changes_too() {
+        let page = StillTiles::default();
+        page.set_parts();
+        let wide = StillUpdate::Tile {
+            stamp: 3,
+            width: 64,
+            height: 48,
+            rect: [16, 16, 48, 32],
+            png: vec![3; 100],
+            more: false,
+        };
+        taken(&page, &[tile(1, 16, true), tile(1, 32, false)]);
+        let _ = rest(&page, 200);
+        taken(
+            &page,
+            &[
+                damage(2, [16, 16, 16, 16]),
+                damage(2, [48, 32, 16, 16]),
+                wide,
+            ],
+        );
+        taken(&page, &[damage(4, [16, 16, 16, 16])]);
+        assert_eq!(page.queue.lock().tiles.len(), 1);
+        taken(&page, &[damage(5, [48, 32, 16, 16])]);
+        assert!(page.part(200).is_none());
+    }
+
+    #[test]
+    fn an_end_waits_only_while_something_of_its_refresh_will_reach_the_page() {
+        for started in [false, true] {
+            let page = StillTiles::default();
+            page.set_parts();
+            taken(&page, &[tile(1, 0, true), tile(1, 16, false)]);
+            if started {
+                assert_eq!(page.part(200).unwrap()[2], FIRST | LAST);
+            }
+            taken(&page, &[damage(2, [0, 16, 64, 16])]);
+            assert_eq!(page.queue.lock().tiles.back().unwrap().message[1], KIND_END);
+            taken(&page, &[damage(3, [0, 0, 64, 16])]);
+            if started {
+                assert_eq!(page.part(200).unwrap()[1], KIND_END);
+            }
+            assert!(page.part(200).is_none());
+        }
+    }
+
     #[test]
     fn a_tile_wholly_changed_before_it_went_is_dropped_and_its_refresh_ended() {
         let tiles = StillTiles::default();
@@ -535,6 +650,7 @@ mod tests {
         let sent = rest(&tiles, 100);
         assert_eq!(joined(&sent).1, [] as [u32; 0], "its own last tile ends it");
 
+        tiles.clear(9, &[[0, 0, 64, 16]]);
         tiles.push(message(6, 100), 9, [0, 0, 64, 16], false);
         tiles.clear(9, &[[0, 0, 64, 16]]);
         assert_eq!(
