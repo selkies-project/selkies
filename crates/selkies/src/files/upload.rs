@@ -35,6 +35,11 @@
 //! they replace onto the replacement ([`carry_destination_mode`]) and are refused for
 //! view-only credentials. A chunked transfer is tracked by its destination, so a slice for a
 //! path whose staging file another slice is still writing is refused rather than interleaved.
+//!
+//! A page's own larger uploads take [`crate::files::upload_socket`] once one posted here wanted a
+//! window past what the kernel sizes and no proxy says it is in front: its answer says so for the
+//! next (`X-Upload-Credit`), unless the kernel does not count the segments out of order (before
+//! Linux 5.4), by which a path that loses packets is told while a file is under way.
 
 use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -42,7 +47,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use nix::fcntl::AtFlags;
@@ -54,7 +59,9 @@ use tokio::io::AsyncWriteExt;
 
 use super::confine::FileRoot;
 use super::confine::WalkError;
-use super::pacing::{SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged};
+use super::pacing::{
+    SmallUploads, TRANSFER_MIN_GAUGED_BYTES, UplinkGauge, monotonic, pace_gauged, segments,
+};
 use super::{ChunkState, FilesState, RequestAuth, json_error, strerror};
 use crate::http::auth::Grant;
 use crate::http::listen::ConnInfo;
@@ -114,11 +121,11 @@ fn remove_quietly(dir_fd: &OwnedFd, leaf: &str) {
 /// the staging file, and a chunked entry only while that entry is still busy on this file; the
 /// paths that settle leave nothing for it (a staging file finalized under its new name, an entry
 /// released, discarded or done), so it does nothing after them.
-struct Unsettled<'a> {
-    state: &'a FilesState,
-    dir_fd: &'a OwnedFd,
-    leaf: &'a str,
-    chunked: Option<&'a Path>,
+pub(super) struct Unsettled<'a> {
+    pub state: &'a FilesState,
+    pub dir_fd: &'a OwnedFd,
+    pub leaf: &'a str,
+    pub chunked: Option<&'a Path>,
 }
 
 impl Drop for Unsettled<'_> {
@@ -137,12 +144,17 @@ impl Drop for Unsettled<'_> {
     }
 }
 
-/// Refuse the transfer, recording the attempt and why it was refused.
-fn failed(state: &FilesState, rel: &str, message: &str, status: StatusCode) -> Response {
+/// Record an upload that failed or was refused, and why.
+pub(super) fn record_failure(state: &FilesState, rel: &str, message: &str) {
     state.audit(
         "file.upload.error",
         json!({"filename": rel, "error": message}),
     );
+}
+
+/// Refuse the transfer, recording the attempt and why it was refused.
+fn failed(state: &FilesState, rel: &str, message: &str, status: StatusCode) -> Response {
+    record_failure(state, rel, message);
     json_error(status, message)
 }
 
@@ -174,6 +186,83 @@ pub async fn refuse_viewer(
     )
 }
 
+/// Where an upload goes: its destination under a root, and that split into the directories down
+/// to it, its leaf, and the name it is recorded by.
+pub(super) struct Target {
+    pub dest: PathBuf,
+    dirs: Vec<String>,
+    pub leaf: String,
+    pub name: String,
+}
+
+impl Target {
+    /// The target `rel` names under `root`, or the refusal.
+    pub fn of(
+        root: &FileRoot,
+        enabled: bool,
+        rel: &str,
+    ) -> Result<Target, (StatusCode, &'static str)> {
+        const INVALID: (StatusCode, &str) = (StatusCode::BAD_REQUEST, "invalid upload path");
+        if !enabled {
+            return Err((StatusCode::FORBIDDEN, "uploads disabled"));
+        }
+        let mut dirs = super::file_parts(rel).ok_or(INVALID)?;
+        let mut dest = root.base().to_path_buf();
+        dest.extend(&dirs);
+        let name = dirs.join("/");
+        let leaf = dirs.pop().ok_or(INVALID)?;
+        if !root.within(&dest) || root.at_file_root(&dest) {
+            return Err(INVALID);
+        }
+        Ok(Target {
+            dest,
+            dirs,
+            leaf,
+            name,
+        })
+    }
+
+    /// Open the directory the target is in, making what is missing of it.
+    pub async fn open(&self, root: &FileRoot) -> Result<Arc<OwnedFd>, (StatusCode, String)> {
+        let (root, dirs) = (root.clone(), self.dirs.clone());
+        match tokio::task::spawn_blocking(move || root.open_dir_fd(&dirs, true)).await {
+            Ok(Ok(fd)) => Ok(Arc::new(fd)),
+            Ok(Err(WalkError::Escape(_))) => {
+                Err((StatusCode::BAD_REQUEST, "path escape rejected".to_string()))
+            }
+            Ok(Err(WalkError::Io(e))) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("mkdir failed: {}", strerror(&e)),
+            )),
+            Err(_) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "mkdir failed".to_string(),
+            )),
+        }
+    }
+}
+
+/// Rename a whole upload's staging file onto its destination, or remove it and say why not.
+pub(super) async fn settle(dir_fd: &Arc<OwnedFd>, staging: &str, leaf: &str) -> Result<(), String> {
+    let (fd, staging, leaf) = (dir_fd.clone(), staging.to_string(), leaf.to_string());
+    let settled = tokio::task::spawn_blocking(move || {
+        finalize_upload(&fd, &staging, &leaf).inspect_err(|_| remove_quietly(&fd, &staging))
+    })
+    .await;
+    match settled {
+        Ok(Err(e)) => Err(format!("finalize failed: {}", strerror(&e))),
+        _ => Ok(()),
+    }
+}
+
+/// Record a finished upload.
+pub(super) fn finished(state: &FilesState, name: &str, bytes: u64) {
+    state.audit(
+        "file.upload.end",
+        json!({"filename": name, "size_bytes": bytes}),
+    );
+}
+
 /// The handler (module docs).
 pub async fn handle_upload(
     State(state): State<Arc<FilesState>>,
@@ -183,6 +272,32 @@ pub async fn handle_upload(
     let enabled = state.config.uploads && !state.config.file_manager_path.is_empty();
     let root = state.root.clone();
     upload_into(&state, &root, enabled, request).await
+}
+
+/// Whether a proxy says it passed the request on.
+fn proxied(headers: &HeaderMap) -> bool {
+    ["forwarded", "via", "x-forwarded-for", "x-real-ip"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+/// Whether an upload over a connection like `socket`, opened with `headers`, may go on credit: no
+/// proxy is in front, and the kernel tells the path that loses packets, where credit is let go
+/// ([`Losses`](super::credit::Losses)).
+fn takes_credit(headers: &HeaderMap, socket: Option<RawFd>) -> bool {
+    !proxied(headers) && socket.is_some_and(|fd| segments(fd).is_some())
+}
+
+/// The answer to an upload that is through: where the receive window was `short` of what its
+/// path carries, it tells the page to send the next one on credit.
+fn answered(body: serde_json::Value, short: bool) -> Response {
+    let mut response = axum::Json(body).into_response();
+    if short {
+        response
+            .headers_mut()
+            .insert("x-upload-credit", HeaderValue::from_static("1"));
+    }
+    response
 }
 
 /// An upload of either shape (module docs) under `root`, which `X-Upload-Path` is relative to;
@@ -200,9 +315,8 @@ pub async fn upload_into(
         .and_then(|conn| conn.fd);
     let headers = request.headers().clone();
     // A proxy's connection is not its clients' path, nor one client's alone.
-    let proxied = ["forwarded", "via", "x-forwarded-for", "x-real-ip"]
-        .iter()
-        .any(|name| headers.contains_key(*name));
+    let proxied = proxied(&headers);
+    let takes_credit = takes_credit(&headers, socket);
     let small = request
         .extensions()
         .get::<Arc<SmallUploads>>()
@@ -217,22 +331,10 @@ pub async fn upload_into(
                 .into_owned()
         })
         .unwrap_or_default();
-    if !enabled {
-        return failed(state, &rel, "uploads disabled", StatusCode::FORBIDDEN);
-    }
-    let parts = match super::file_parts(&rel) {
-        Some(parts) if !parts.is_empty() => parts,
-        _ => return failed(state, &rel, "invalid upload path", StatusCode::BAD_REQUEST),
+    let target = match Target::of(root, enabled, &rel) {
+        Ok(target) => target,
+        Err((status, message)) => return failed(state, &rel, message, status),
     };
-    let mut dest = root.base().to_path_buf();
-    for part in &parts {
-        dest.push(part);
-    }
-    if !root.within(&dest) || root.at_file_root(&dest) {
-        return failed(state, &rel, "invalid upload path", StatusCode::BAD_REQUEST);
-    }
-    let leaf = parts.last().cloned().unwrap_or_default();
-    let name = parts.join("/");
 
     let upload_id = headers
         .get("x-upload-id")
@@ -283,30 +385,16 @@ pub async fn upload_into(
         }
     }
 
-    let root = root.clone();
-    let dirs: Vec<String> = parts[..parts.len() - 1].to_vec();
-    let parent_fd = match tokio::task::spawn_blocking(move || root.open_dir_fd(&dirs, true)).await {
-        Ok(Ok(fd)) => Arc::new(fd),
-        Ok(Err(WalkError::Escape(_))) => {
-            return failed(state, &rel, "path escape rejected", StatusCode::BAD_REQUEST);
-        }
-        Ok(Err(WalkError::Io(e))) => {
-            return failed(
-                state,
-                &rel,
-                &format!("mkdir failed: {}", strerror(&e)),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
-        }
-        Err(_) => {
-            return failed(
-                state,
-                &rel,
-                "mkdir failed",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
-        }
+    let parent_fd = match target.open(root).await {
+        Ok(fd) => fd,
+        Err((status, message)) => return failed(state, &rel, &message, status),
     };
+    let Target {
+        dest,
+        dirs,
+        leaf,
+        name,
+    } = target;
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -321,38 +409,27 @@ pub async fn upload_into(
             leaf: &staging,
             chunked: None,
         };
-        let written = match stream_upload_body(
+        let (written, short) = match stream_upload_body(
             state, &auth, socket, small, declared, body, &staging, &parent_fd, false,
         )
         .await
         {
-            Ok(written) => written,
+            Ok(received) => received,
             Err(e) => {
                 let (fd, leaf) = (parent_fd.clone(), staging.clone());
                 let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
                 return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
             }
         };
-        let (fd, staging_leaf, dest_leaf) = (parent_fd.clone(), staging.clone(), leaf.clone());
-        if let Ok(Err(e)) =
-            tokio::task::spawn_blocking(move || finalize_upload(&fd, &staging_leaf, &dest_leaf))
-                .await
-        {
-            let (fd, leaf) = (parent_fd.clone(), staging.clone());
-            let _ = tokio::task::spawn_blocking(move || remove_quietly(&fd, &leaf)).await;
-            return failed(
-                state,
-                &rel,
-                &format!("finalize failed: {}", strerror(&e)),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
+        if let Err(message) = settle(&parent_fd, &staging, &leaf).await {
+            return failed(state, &rel, &message, StatusCode::INTERNAL_SERVER_ERROR);
         }
         log::info!(target: "server", "HTTP upload finished: {} ({written} bytes)", dest.display());
-        state.audit(
-            "file.upload.end",
-            json!({"filename": name, "size_bytes": written}),
+        finished(state, &name, written);
+        return answered(
+            json!({"status": "success", "bytes": written}),
+            short && takes_credit,
         );
-        return axum::Json(json!({"status": "success", "bytes": written})).into_response();
     };
 
     expire_stale_chunked_uploads(state);
@@ -378,7 +455,7 @@ pub async fn upload_into(
                     id: upload_id.clone(),
                     offset: 0,
                     ts: monotonic(),
-                    dirs: parts[..parts.len() - 1].to_vec(),
+                    dirs,
                     part: part.clone(),
                     busy: true,
                 },
@@ -424,7 +501,7 @@ pub async fn upload_into(
         leaf: &part_leaf,
         chunked: Some(&dest),
     };
-    let written = match stream_upload_body(
+    let (written, short) = match stream_upload_body(
         state,
         &auth,
         socket,
@@ -437,7 +514,7 @@ pub async fn upload_into(
     )
     .await
     {
-        Ok(written) => written,
+        Ok(received) => received,
         Err(e) => {
             discard_chunked_upload(state, &dest, &parent_fd, &part_leaf);
             return failed(state, &rel, &e, StatusCode::BAD_REQUEST);
@@ -456,8 +533,10 @@ pub async fn upload_into(
         entry.offset
     };
     if !final_slice {
-        return axum::Json(json!({"status": "success", "bytes": received, "complete": false}))
-            .into_response();
+        return answered(
+            json!({"status": "success", "bytes": received, "complete": false}),
+            short && takes_credit,
+        );
     }
     if total.is_some_and(|t| t != received) {
         discard_chunked_upload(state, &dest, &parent_fd, &part_leaf);
@@ -485,11 +564,11 @@ pub async fn upload_into(
     }
     state.chunked.lock().remove(&dest);
     log::info!(target: "server", "HTTP chunked upload finished: {} ({received} bytes)", dest.display());
-    state.audit(
-        "file.upload.end",
-        json!({"filename": name, "size_bytes": received}),
-    );
-    axum::Json(json!({"status": "success", "bytes": received, "complete": true})).into_response()
+    finished(state, &name, received);
+    answered(
+        json!({"status": "success", "bytes": received, "complete": true}),
+        short && takes_credit,
+    )
 }
 
 /// Drop a chunked transfer's tracking entry and its `.part` file in `dir_fd` together.
@@ -517,6 +596,33 @@ fn expire_stale_chunked_uploads(state: &FilesState) {
     }
 }
 
+/// Open the staging file `leaf` in `dir_fd`: a new one, or to `append` to the one there.
+pub(super) async fn open_staging(
+    dir_fd: &Arc<OwnedFd>,
+    leaf: &str,
+    append: bool,
+) -> Result<tokio::fs::File, String> {
+    let mut flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    flags |= if append {
+        OFlag::O_APPEND
+    } else {
+        OFlag::O_EXCL
+    };
+    let (fd, leaf_name) = (dir_fd.clone(), leaf.to_string());
+    let raw = tokio::task::spawn_blocking(move || {
+        openat(
+            fd.as_fd(),
+            leaf_name.as_str(),
+            flags,
+            Mode::from_bits_truncate(0o644),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(tokio::fs::File::from_std(std::fs::File::from(raw)))
+}
+
 /// Stream a request body into the file `leaf` names in the open directory `dir_fd`.
 ///
 /// Creates the file when `append` is false, refusing one that already exists, and appends when
@@ -536,7 +642,8 @@ fn expire_stale_chunked_uploads(state: &FilesState) {
 /// is gone. The chunks arrive as the HTTP stack delivers them, often hundreds of KiB at once,
 /// so a gauged chunk is paced in pieces with a verdict for each ([`pace_gauged`]).
 ///
-/// Returns the byte count written, or the failure's message; the caller owns removal of the
+/// Returns the byte count written and whether the window fell short of the path, or the
+/// failure's message; the caller owns removal of the
 /// target file.
 #[allow(clippy::too_many_arguments)]
 async fn stream_upload_body(
@@ -549,31 +656,12 @@ async fn stream_upload_body(
     leaf: &str,
     dir_fd: &Arc<OwnedFd>,
     append: bool,
-) -> Result<u64, String> {
+) -> Result<(u64, bool), String> {
     let cap = state
         .transfer_cap
         .active()
         .then(|| state.transfer_cap.clone());
-    let mut flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    flags |= if append {
-        OFlag::O_APPEND
-    } else {
-        OFlag::O_EXCL
-    };
-    let (fd, leaf_name) = (dir_fd.clone(), leaf.to_string());
-    let raw = tokio::task::spawn_blocking(move || {
-        openat(
-            fd.as_fd(),
-            leaf_name.as_str(),
-            flags,
-            Mode::from_bits_truncate(0o644),
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    let std_file = std::fs::File::from(raw);
-    let mut file = tokio::fs::File::from_std(std_file);
+    let mut file = open_staging(dir_fd, leaf, append).await?;
     // Past everything that can fail before the body: an upload that takes the connection's
     // held window reaches the end below, where it is given back or kept.
     let large = declared.is_some_and(|d| d >= TRANSFER_MIN_GAUGED_BYTES);
@@ -623,12 +711,13 @@ async fn stream_upload_body(
         }
         small.keep(path);
     }
+    let short = gauge.as_ref().is_some_and(UplinkGauge::window_short);
     if let Some(gauge) = &mut gauge {
         gauge.release_window();
     }
     streamed?;
     file.flush().await.map_err(|e| e.to_string())?;
-    Ok(written)
+    Ok((written, short))
 }
 
 #[cfg(test)]
@@ -660,6 +749,28 @@ mod tests {
     /// Whether the process sized the socket's receive buffer (`SO_BUF_LOCK`'s receive bit).
     fn sized(fd: RawFd) -> bool {
         socket_option(fd, libc::SOL_SOCKET, SO_BUF_LOCK).expect("a socket") & SOCK_RCVBUF_LOCK != 0
+    }
+
+    #[test]
+    fn credit_is_offered_to_a_page_of_its_own_connection_alone() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (far, _) = listener.accept().unwrap();
+        let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut headers = HeaderMap::new();
+        let counts = segments(far.as_raw_fd()).is_some();
+        assert_eq!(takes_credit(&headers, Some(far.as_raw_fd())), counts);
+        assert!(!takes_credit(&headers, Some(local.as_raw_fd())));
+        assert!(!takes_credit(&headers, None));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.7"));
+        assert!(!takes_credit(&headers, Some(far.as_raw_fd())));
+        let offers = |short| {
+            answered(json!({}), short)
+                .headers()
+                .contains_key("x-upload-credit")
+        };
+        assert!(offers(true) && !offers(false));
     }
 
     #[tokio::test]

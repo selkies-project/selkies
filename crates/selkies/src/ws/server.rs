@@ -246,6 +246,30 @@ impl WsService {
         self.reg.lock().links.get(display_id).cloned()
     }
 
+    /// Give the link of the display `client` owns the round trip of its socket's opening ping for
+    /// its floor: as the page takes the display, or as the pong comes behind that, its ping still
+    /// written before any video. A display that waited for it and has sent no frame yet goes to
+    /// the rate its page kept.
+    pub(crate) fn seed_floor(&self, client: &Client) {
+        let Some(rtt_ms) = client.opening_rtt_ms() else {
+            return;
+        };
+        let owned = {
+            let reg = self.reg.lock();
+            let mut owned = reg.owners.iter().filter(|(_, owner)| **owner == client.id);
+            owned.find_map(|(id, _)| Some((id.clone(), reg.links.get(id)?.clone())))
+        };
+        let Some((display_id, link)) = owned else {
+            return;
+        };
+        let kept = link.lock().seed_floor(rtt_ms, now());
+        debug!(target: "ws", "Path of {} answered its opening ping in {rtt_ms:.1} ms: the round trip floor of '{display_id}'.", client.remote);
+        if let Some(kbps) = kept {
+            info!(target: "ws", "Congestion control[{display_id}]: starting at {kbps:.0} kbps, from the rate its page last held");
+            self.retarget_capture(&display_id);
+        }
+    }
+
     /// The display's capture, running or starting: pixelflux takes rate, tunable and key-frame
     /// requests while a capture starts.
     pub(crate) fn capture_of(&self, display_id: &str) -> Option<Arc<dyn CaptureHandle>> {
@@ -1086,6 +1110,18 @@ impl WsService {
             .insert(display_id.to_string(), kbps);
     }
 
+    /// Hold the display's running encoder to the rate its link was just given (`held_kbps`).
+    pub(crate) fn retarget_capture(&self, display_id: &str) {
+        let known = self.st.lock().displays.get(display_id).cloned();
+        let (Some(d), Some(capture)) = (known, self.capture_of(display_id)) else {
+            return;
+        };
+        let kbps = kbps_i32(self.held_kbps(display_id, &d));
+        if capture.update_video_bitrate(kbps).is_ok() {
+            self.track_capture(display_id, |cs| cs.video_bitrate_kbps = kbps);
+        }
+    }
+
     /// The rate a display's encoder is held to, a CBR target or a CRF peak: its ceiling
     /// `target`, held down to what its path carries while congestion control steers it.
     pub(crate) fn video_bitrate_kbps(&self, display_id: &str, target: f64) -> f64 {
@@ -1657,10 +1693,11 @@ impl WsService {
             warn!(target: "display", "Client attempted to resize to {resolution} but server is in manual resolution mode. Request ignored.");
             return;
         }
-        let Some((mut w, mut h)) = parse_resize_dims(resolution) else {
+        let Some(asked) = parse_resize_dims(resolution) else {
             error!(target: "display", "Invalid resize request: {resolution}. Ignoring.");
             return;
         };
+        let (mut w, mut h) = asked;
         let lone_wayland = {
             let mut st = self.st.lock();
             let lone = st.displays.len() <= 1;
@@ -1671,13 +1708,13 @@ impl WsService {
             if d.force_aligned_resolution {
                 (w, h) = align_dims_16(w, h);
             }
-            if d.width == w && d.height == h {
+            if d.requested_size() == (w, h) {
+                d.reask(asked, (w, h));
                 debug!(target: "display", "Redundant resize request for {display_id} to {w}x{h}. No action.");
                 return;
             }
             info!(target: "display", "Resize requested for display '{display_id}' with resolution: {w}x{h}");
-            d.width = w;
-            d.height = h;
+            d.ask(asked, (w, h));
             if display_id == PRIMARY_DISPLAY {
                 st.seeds.display_width = w;
                 st.seeds.display_height = h;
@@ -1797,6 +1834,10 @@ impl WsService {
             let mut st = self.st.lock();
             if let Some(d) = st.displays.get_mut(display_id) {
                 if d.laid_out.is_none_or(|laid| laid == (d.width, d.height)) {
+                    let held = (d.width, d.height);
+                    if let Some(r) = d.request.as_mut().filter(|r| r.holds == held) {
+                        r.holds = (w, h);
+                    }
                     d.width = w;
                     d.height = h;
                     d.laid_out = Some((w, h));
@@ -1888,7 +1929,7 @@ impl WsService {
 
     /// Update the realized stream resolution of `display_id` from an application-driven resize
     /// (for example a renderer changing internal scale) and broadcast `stream_resolution` to
-    /// connected clients.
+    /// connected clients. The page's request ends there: the size is the application's now.
     pub async fn set_stream_resolution(&self, display_id: &str, width: i32, height: i32) {
         if width <= 0 || height <= 0 {
             return;
@@ -1899,6 +1940,7 @@ impl WsService {
             if let Some(d) = st.displays.get_mut(display_id) {
                 d.width = width;
                 d.height = height;
+                d.request = None;
                 known = true;
             }
             if let Some(layout) = st.layouts.get_mut(display_id) {
@@ -2534,14 +2576,19 @@ impl WsService {
             };
             let old_params = d.video_params();
             let old_dpi = d.scaling_dpi.clone();
+            // A size the payload does not carry is the page's last request, never what was
+            // realized of it, except where the desktop keeps its own geometry.
+            let standing = d.standing().filter(|_| !keeps_geometry);
+            let (from_w, from_h) = standing.map_or((d.width, d.height), |r| r.asked);
             let mut w = target_w
                 .map(|v| v as i32)
                 .filter(|v| *v > 0)
-                .unwrap_or(if d.width > 0 { d.width } else { 1024 });
+                .unwrap_or(if from_w > 0 { from_w } else { 1024 });
             let mut h = target_h
                 .map(|v| v as i32)
                 .filter(|v| *v > 0)
-                .unwrap_or(if d.height > 0 { d.height } else { 768 });
+                .unwrap_or(if from_h > 0 { from_h } else { 768 });
+            let asked = (w, h);
             w -= w % 2;
             h -= h % 2;
             if let Some(v) = s.force_aligned_resolution {
@@ -2559,17 +2606,21 @@ impl WsService {
             if align {
                 (w, h) = align_dims_16(w, h);
             }
-            let resolution_changed = w != d.width || h != d.height;
+            let resolution_changed = (w, h) != standing.map_or((d.width, d.height), |r| r.size);
             let position_changed = s
                 .display_position
                 .as_ref()
                 .is_some_and(|p| *p != d.position);
             if resolution_changed || position_changed {
-                d.width = w;
-                d.height = h;
+                d.ask(asked, (w, h));
                 if let Some(p) = &s.display_position {
                     d.position.clone_from(p);
                 }
+            } else {
+                d.reask(asked, (w, h));
+            }
+            if keeps_geometry {
+                d.request = None;
             }
             let mut scale_changed = false;
             if let Some(scale) = s.display_scale
@@ -2692,7 +2743,7 @@ impl WsService {
             let st = self.st.lock();
             (
                 st.layouts.contains_key(did),
-                st.displays.get(did).map(|d| (d.width, d.height)),
+                st.displays.get(did).map(DisplayState::requested_size),
             )
         };
         if did == PRIMARY_DISPLAY || in_layout {
@@ -3065,6 +3116,7 @@ impl WsService {
             .insert(display_id.to_string(), cs.clone());
         let fanout = tokio::spawn(self.arc().run_fanout(display_id.to_string(), rx));
         let starting = capture.clone();
+        let start_kbps = cs.video_bitrate_kbps;
         let start_cs = cs.clone();
         let result = tokio::task::spawn_blocking(move || starting.start(start_cs)).await;
         let registered = {
@@ -3095,6 +3147,12 @@ impl WsService {
             }
         }
         self.reg.lock().running.insert(display_id.to_string());
+        // The start ran on the rate it was given: one the link took meanwhile is still to reach
+        // the encoder.
+        let known = self.st.lock().displays.get(display_id).cloned();
+        if known.is_some_and(|d| kbps_i32(self.held_kbps(display_id, &d)) != start_kbps) {
+            self.retarget_capture(display_id);
+        }
         self.spawn_first_frame_watch(display_id, &capture);
         // The X11 start already raised on failure; a Wayland start only enqueues a command.
         let (live, last_error) = self.wayland_start_verdict(&capture, display_id).await;
@@ -3477,6 +3535,14 @@ impl WsService {
                     for relay in group {
                         relay.drop_for_lag();
                     }
+                    {
+                        let reg = self.reg.lock();
+                        for id in reg.streams_to(&display_id) {
+                            if let Some(client) = reg.clients.get(&id) {
+                                client.still_tiles.miss();
+                            }
+                        }
+                    }
                     self.schedule_idr(&display_id, KeyFrameCause::FanoutLag);
                     continue;
                 }
@@ -3603,12 +3669,21 @@ impl WsService {
     }
 
     /// Hand a display's still screen updates to each page it streams to that lays them over its
-    /// video (`_still,1`): a clear or a reset at once, ahead of the frame it is stamped with, a
-    /// reset dropping the tiles still queued; a tile to the page's queue, which waits for the
-    /// page to take the one before (`run_still_tiles`).
+    /// video (`_still,1`): a clear or a reset at once, ahead of the frame it is stamped with; a
+    /// tile the page does not hold to its queue (`StillTiles::take`), which waits for the
+    /// page to take the one before (`run_still_tiles`). A page that paused the primary's video
+    /// misses them.
     fn still_out(&self, display_id: &str, updates: &[StillUpdate]) {
         let clients: Vec<Arc<Client>> = {
             let reg = self.reg.lock();
+            if display_id == PRIMARY_DISPLAY {
+                let secondary = reg.secondary_owners();
+                for id in reg.video_paused.difference(&secondary) {
+                    if let Some(client) = reg.clients.get(id) {
+                        client.still_tiles.miss();
+                    }
+                }
+            }
             reg.streams_to(display_id)
                 .iter()
                 .filter_map(|id| reg.clients.get(id))
@@ -3619,24 +3694,14 @@ impl WsService {
         if clients.is_empty() {
             return;
         }
+        for client in &clients {
+            client.still_tiles.follow(display_id);
+        }
         for update in updates {
             let message = still_message(update);
             for client in &clients {
-                match update {
-                    StillUpdate::Tile {
-                        stamp, rect, more, ..
-                    } => client
-                        .still_tiles
-                        .push(message.clone(), *stamp, *rect, *more),
-                    _ => {
-                        match update {
-                            StillUpdate::Clear { stamp, rects, .. } => {
-                                client.still_tiles.clear(*stamp, rects);
-                            }
-                            _ => client.still_tiles.reset(),
-                        }
-                        let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
-                    }
+                if client.still_tiles.take(update, &message) {
+                    let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
                 }
             }
         }
@@ -4677,7 +4742,9 @@ impl WsService {
 
     /// The union layout from all display clients, and the fastest stream: a real display's
     /// refresh caps what a vsynced application shows, so its modes never run slower than that.
-    /// Each display's size is marked laid out (`DisplayState::laid_out`).
+    /// Each display's size is marked laid out (`DisplayState::laid_out`), and a primary the
+    /// feedback guard clamps no longer stands on its page's request, which asked for the size
+    /// refused.
     fn compute_layouts(&self) -> Option<(Layouts, i32, i32, f64)> {
         let mut st = self.st.lock();
         let primary = st.displays.get(PRIMARY_DISPLAY);
@@ -4687,6 +4754,7 @@ impl WsService {
             .find(|(d, _)| d.as_str() != PRIMARY_DISPLAY);
         let mut layouts = Layouts::new();
         let (mut total_w, mut total_h) = (0, 0);
+        let mut clamped = false;
         match (primary, secondary) {
             (Some(p), None) if p.width > 0 && p.height > 0 => {
                 layouts.insert(
@@ -4704,6 +4772,7 @@ impl WsService {
                 // Auto-resize feedback guard, shared with the WebRTC layout engine.
                 let previous = (!st.layouts.is_empty()).then_some(&st.layouts);
                 let (pw, ph) = clamp_primary_feedback((p.width, p.height), previous, position);
+                clamped = (pw, ph) != (p.width, p.height);
                 if pw > 0 && ph > 0 && s.width > 0 && s.height > 0 {
                     let (computed, w, h) =
                         compute_dual_layout((pw, ph), (s.width, s.height), position);
@@ -4730,6 +4799,9 @@ impl WsService {
                     .unwrap_or(st.seeds.framerate)
             })
             .fold(0.0, f64::max);
+        if clamped && let Some(p) = st.displays.get_mut(PRIMARY_DISPLAY) {
+            p.request = None;
+        }
         for d in st.displays.values_mut() {
             d.laid_out = Some((d.width, d.height));
         }

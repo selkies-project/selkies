@@ -65,6 +65,8 @@ struct FakePipeline {
     watch: Mutex<Option<Arc<StreamWatch>>>,
     fail_start: AtomicBool,
     fps: Mutex<f64>,
+    /// The Wayland screen as it stands, where the capture has yet to take its size.
+    standing: Mutex<Option<(i32, i32)>>,
 }
 
 impl FakePipeline {
@@ -89,6 +91,7 @@ impl FakePipeline {
             watch: Mutex::new(None),
             fail_start: AtomicBool::new(false),
             fps: Mutex::new(60.0),
+            standing: Mutex::new(None),
         })
     }
 
@@ -229,6 +232,10 @@ impl MediaPipeline for FakePipeline {
         self.note("idr".into());
     }
 
+    fn request_still(&self) {
+        self.note("still".into());
+    }
+
     fn idr_pending(&self) -> bool {
         false
     }
@@ -241,7 +248,9 @@ impl MediaPipeline for FakePipeline {
 
     fn set_link_rate(&self, _kbps: i64) {}
 
-    fn shed_framerate(&self, _fps: Option<f64>) {}
+    fn shed_framerate(&self, fps: Option<f64>) {
+        self.note(format!("shed {fps:?}"));
+    }
 
     fn set_scale(&self, _scale: f64) {}
 
@@ -256,7 +265,11 @@ impl MediaPipeline for FakePipeline {
     }
 
     async fn realized_geometry(&self, _output: u32) -> Option<(i32, i32, f64)> {
-        Some((*self.width.lock(), *self.height.lock(), 1.0))
+        let (w, h) = self
+            .standing
+            .lock()
+            .unwrap_or((*self.width.lock(), *self.height.lock()));
+        Some((w, h, 1.0))
     }
 
     async fn capture_state(&self, _output: u32) -> (String, Option<String>) {
@@ -533,8 +546,18 @@ impl Rig {
     }
 
     /// A real peer of the service's engine, stopping at its offer; `begin` gives it a signaling
-    /// client, whose relay finds no such peer and drops the offer.
+    /// client, whose relay finds no such peer and drops the offer. That client connects in its own
+    /// time, and an offer it cannot take ends the peer, so one it can is waited for.
     async fn peer(&self, id: &str, client_type: ClientType, display: &str) {
+        for _ in 0..1000 {
+            if EngineHost::send_sdp(&*self.service, "offer", "", id)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.service
             .engine
             .start_rtc_connection(PeerRequest::new(id, client_type, display))
@@ -615,6 +638,59 @@ async fn capture_region_grow_moves_after_the_root() {
     assert!(steps[0].starts_with("root "), "{steps:?}");
     assert!(steps[1].starts_with("region "), "{steps:?}");
     assert!(region_past_root(&steps, (1920, 1000), &[("primary", (0, 0, 1918, 1000))]).is_empty());
+}
+
+#[tokio::test]
+async fn retiring_secondary_crops_non_8_aligned_primary_to_requested_size() {
+    let rig = Rig::new((3792, 1406), quick());
+    rig.set_primary(
+        FakePipeline::new(&rig.log, "primary", 2506, 1406, Some((1280, 0))).capturing(),
+    );
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let mut primary_entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        primary_entry.width = 2506;
+        primary_entry.height = 1406;
+        st.displays.insert("primary".into(), primary_entry);
+        let mut secondary_entry = crate::ws::state::DisplayState::new(&seeds, None, false, None);
+        secondary_entry.width = 1280;
+        secondary_entry.height = 1024;
+        st.displays.insert("display2".into(), secondary_entry);
+        st.pipelines.insert(
+            "display2".into(),
+            FakePipeline::new(&rig.log, "display2", 1280, 1024, Some((0, 0))).capturing(),
+        );
+        st.primary_dims = Some((2506, 1406));
+        st.layouts
+            .insert("primary".into(), Layout::new(1280, 0, 2506, 1406));
+        st.layouts
+            .insert("display2".into(), Layout::new(0, 0, 1280, 1024));
+    }
+
+    rig.service.stop_display_media("display2").await;
+
+    let steps = rig.steps();
+    assert!(
+        region_past_root(&steps, (3792, 1406), &[("primary", (1280, 0, 2506, 1406))]).is_empty(),
+        "primary capture never lies past the shrinking root: {steps:?}"
+    );
+    assert_eq!(
+        *rig.plane.root.lock(),
+        (2512, 1406),
+        "X11 mode-set rounds 2506 up to 2512 (8-pixel cell)"
+    );
+    assert_eq!(
+        rig.primary().geometry(),
+        (2506, 1406, Some((0, 0))),
+        "primary stream stays cropped 1:1 to 2506x1406 instead of streaming 2512x1406"
+    );
+    let st = rig.service.st.lock();
+    assert_eq!(st.last_resize_request, Some((2506, 1406)));
+    assert_eq!(
+        st.displays.get("primary").map(|d| (d.width, d.height)),
+        Some((2506, 1406))
+    );
 }
 
 // A change beside a layout pass.
@@ -801,6 +877,7 @@ struct FakePipelineHost;
 impl PipelineHost for FakePipelineHost {
     fn video_frame(&self, _display_id: &str, _frame: Arc<selkies_rtc::rtp::EncodedFrame>) {}
     fn still(&self, _display_id: &str, _updates: &[pixelflux::sink::StillUpdate]) {}
+    fn still_missed(&self, _display_id: &str) {}
     fn audio_sample(&self, _stereo: bool, _sample: crate::webrtc::peer::AudioSample) {}
     fn encoder_demoted(&self, _display_id: &str, _encoder: &str) {}
     fn stream_info(&self, _display_id: &str, _info: serde_json::Map<String, Json>) {}
@@ -1034,6 +1111,9 @@ impl EngineHost for RecordingHost {
         self.messages.lock().push((peer.to_string(), msg));
     }
     async fn request_idr(&self, display: &str) {
+        self.key_frames.lock().push(display.to_string());
+    }
+    async fn request_fresh_idr(&self, display: &str) {
         self.key_frames.lock().push(display.to_string());
     }
     fn data_healed(&self, peer: &str, _channel: &ChannelTx) {
@@ -1303,14 +1383,16 @@ async fn a_channel_takes_still_updates_once_asked_clears_at_once_and_tiles_as_it
 
 /// What a display sent while a page's path was cut never reaches it, and on a still screen nothing
 /// follows: a path that heals on the same connection asks for a key frame, which brings the video
-/// up to date and resets the still screen's tiles, where the display sent anything through the cut;
-/// a first connection, a repeated one, and a heal through which nothing was sent do not.
+/// up to date and resets the still screen's tiles, where the display sent anything through the cut.
+/// So does a first connection, whose page a running capture's still screen would otherwise show
+/// nothing; a repeated one, and a heal through which nothing was sent, do not.
 #[tokio::test]
-async fn a_peer_whose_path_heals_asks_its_display_for_a_key_frame() {
+async fn a_peer_that_connects_or_heals_asks_its_display_for_a_key_frame() {
     use crate::webrtc::peer::PeerState;
     let (engine, host) = engine_rig();
     start(&engine, "p", ClientType::Controller, "primary").await;
     engine.on_connection_state("p", PeerState::Connected).await;
+    assert_eq!(std::mem::take(&mut *host.key_frames.lock()), ["primary"]);
     engine.on_connection_state("p", PeerState::Connected).await;
     engine
         .on_connection_state("p", PeerState::Disconnected)
@@ -1509,6 +1591,52 @@ async fn start_rate_seeds_the_only_controller() {
         [format!("bitrate {START_KBPS:.0}")],
         "nothing remembered climbs from the start rate"
     );
+}
+
+/// A raised bitrate reaches a steered display's encoder as a start to climb from, where the path
+/// has shown no room for it, and whole where nothing steers it or no page streams it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_raised_bitrate_climbs_from_the_start_rate() {
+    settings_installed();
+    let raised = async |steered: bool, watched: bool, current: f64, to: i64| {
+        let rig = Rig::new((1920, 1080), quick());
+        rig.service.policy.lock().congestion_control = steered;
+        rig.service.begin().await.unwrap();
+        rig.service
+            .st
+            .lock()
+            .displays
+            .get_mut("primary")
+            .unwrap()
+            .video_bitrate = 1000.0;
+        *rig.factory.made.lock()["primary"].bitrate.lock() = current;
+        rig.service.st.lock().shed_fps.insert("primary".into(), 2.0);
+        if watched {
+            rig.peer("me", ClientType::Controller, "primary").await;
+        }
+        rig.log.lock().clear();
+        rig.service.handle_video_bitrate_change(to, "primary").await;
+        let steps: Vec<String> = rig
+            .steps()
+            .into_iter()
+            .filter(|s| s.contains("bitrate") || s.starts_with("shed"))
+            .collect();
+        rig.service.shutdown().await;
+        steps
+    };
+    assert_eq!(
+        raised(true, true, 1000.0, 16000).await,
+        ["shed None".to_string(), format!("bitrate {START_KBPS:.0}")],
+        "at the configured frame rate again"
+    );
+    assert_eq!(
+        raised(true, true, 1000.0, 2000).await,
+        ["shed None", "bitrate 2000"]
+    );
+    assert!(raised(true, true, 600.0, 16000).await.is_empty());
+    let whole = ["set video_bitrate 16000"];
+    assert_eq!(raised(false, true, 1000.0, 16000).await, whole);
+    assert_eq!(raised(true, false, 1000.0, 16000).await, whole);
 }
 
 /// A display's capture leaves the cursor to the page, which draws it from the cursor updates,
@@ -2204,6 +2332,57 @@ async fn wayland_a_shrinking_primary_fits_its_screen_before_the_secondary_is_pla
             "{res}: {steps:?}"
         );
     }
+}
+
+/// A Wayland primary fits its screen at the end of its start, after its sound: a second display
+/// opened before then is placed beside a screen fitted to the picture that runs already, not
+/// refused for overlapping the size the screen began at.
+#[tokio::test]
+async fn wayland_a_second_display_does_not_wait_out_the_first_ones_start() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.policy.lock().wayland = true;
+    rig.set_primary(FakePipeline::new(&rig.log, "primary", 1280, 720, None).capturing());
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let mut entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        entry.width = 1280;
+        entry.height = 720;
+        st.displays.insert("display2".into(), entry);
+    }
+    rig.service.reconfigure_displays().await;
+    let steps = rig.steps();
+    let at = |step: &str| steps.iter().position(|s| s == step);
+    let (fit, placed) = (at("fit-screen 1280 720"), at("wayland-before"));
+    assert!(fit.is_some() && fit < placed, "{steps:?}");
+}
+
+/// A second display laid out before the first one's capture runs stands beside the screen as it
+/// is, and moves up to the picture once that capture took its size.
+#[tokio::test]
+async fn wayland_a_second_display_opened_with_the_first_moves_up_once_it_runs() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.policy.lock().wayland = true;
+    let primary = FakePipeline::new(&rig.log, "primary", 1920, 1080, None);
+    *primary.standing.lock() = Some((1920, 1080));
+    rig.set_primary(primary.clone());
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let mut entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        entry.width = 1280;
+        entry.height = 720;
+        st.displays.insert("display2".into(), entry);
+    }
+    let left = || rig.service.st.lock().layouts.get("display2").map(|l| l.x);
+    rig.service.on_resize_handler("1280x720", "primary").await;
+    assert_eq!(left(), Some(1920), "{:?}", rig.steps());
+    assert_eq!(primary.geometry().0, 1280, "the capture starts at its size");
+    // Its capture took the size.
+    let primary = primary.capturing();
+    *primary.standing.lock() = None;
+    rig.service.reconfigure_displays().await;
+    assert_eq!(left(), Some(1280), "{:?}", rig.steps());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

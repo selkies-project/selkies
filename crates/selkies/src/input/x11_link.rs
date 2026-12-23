@@ -21,19 +21,43 @@
 //! thread (`x11_worker`) and never from the runtime.
 
 use std::collections::HashMap;
+use std::io::IoSlice;
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
 
 use log::debug;
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, Keysym};
-use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
+
+use super::x11_pen::{PenAxes, PenEvent};
+
+/// The names the images' Xvfb gives its pen devices.
+const PEN_DEVICES: [&[u8]; 2] = [b"Xvfb pen stylus", b"Xvfb pen eraser"];
+
+/// The name of the uinput tablet (`pixelflux::uinput::Pen`), which the names its X devices get
+/// from the server's driver start with.
+const KERNEL_PEN: &[u8] = b"Selkies Virtual Pen";
+
+/// The matrix of a tablet that spans the screen.
+const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+/// How far the server has taken the uinput tablet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelPenState {
+    /// Not at all, or it has the device switched off.
+    Unseen,
+    /// It has the device, none of whose tools has come into range yet.
+    Opened,
+    /// Its applications have a pen with pressure.
+    Ready,
+}
 
 /// Levels 0-3 are what Shift and AltGr reach; deeper levels are not injectable.
 pub const XKB_INJECTABLE_LEVELS: usize = 4;
@@ -61,6 +85,16 @@ pub enum KeymapEvent {
     Modifier,
 }
 
+/// What the server reported on the input connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkEvent {
+    Keymap(KeymapEvent),
+    /// Input devices came, went, or were switched on or off (`XLink::watch_devices`).
+    Devices {
+        enabled: bool,
+    },
+}
+
 /// The connection to the X server, as the shim and the pointer logic use it.
 pub trait XLink: Send + Sync {
     /// The server's keycode range.
@@ -84,6 +118,34 @@ pub trait XLink: Send + Sync {
     fn fake_motion(&self, x: i16, y: i16, relative: bool);
     /// XTEST button press or release, queued and not flushed.
     fn fake_button(&self, button: u8, down: bool);
+    /// Whether the server has the pen and eraser devices.
+    fn has_pen(&self) -> bool {
+        false
+    }
+    /// The root window's size, asked of the server: a session's screen is resized as it runs.
+    fn root_size(&self) -> Option<(u16, u16)> {
+        None
+    }
+    /// XTEST event of the pen device, or of the eraser, with its axes, queued and not flushed.
+    fn fake_pen(&self, _eraser: bool, _event: PenEvent, _axes: PenAxes) {}
+    /// Whether the server is an Xvfb, which reads no device of the kernel's.
+    fn is_xvfb(&self) -> bool {
+        true
+    }
+    /// How far the server has taken the uinput tablet.
+    fn kernel_pen(&self) -> KernelPenState {
+        KernelPenState::Unseen
+    }
+    /// The screen's size while the server reads the uinput tablet; None while it has it switched
+    /// off, as a server does whose virtual terminal is not in front.
+    fn kernel_pen_screen(&self) -> Option<(u16, u16)> {
+        None
+    }
+    /// Have changes of the server's input devices reported ([`LinkEvent::Devices`]).
+    fn watch_devices(&self) {}
+    /// Span the uinput tablet's X devices over the whole screen, where a desktop mapped one to a
+    /// monitor: the pen is where the page shows it, on whichever display that is.
+    fn span_kernel_pen(&self) {}
     /// Write out every queued request.
     fn flush(&self);
     /// Round trip to the server, so the requests before it have been processed.
@@ -108,9 +170,9 @@ pub trait XLink: Send + Sync {
     fn autorepeat(&self) -> Option<(u16, u16)>;
     /// Whether the server reads kernel input devices itself.
     fn reads_kernel_input(&self) -> bool;
-    /// Block until the server sends a keymap event; None once the connection is gone, or at
+    /// Block until the server sends an event of [`LinkEvent`]; None once the connection is gone, or at
     /// once on a link that delivers no events.
-    fn wait_keymap_event(&self) -> Option<KeymapEvent>;
+    fn wait_event(&self) -> Option<LinkEvent>;
     /// Whether the connection has broken.
     fn broken(&self) -> bool;
     /// Shut the socket down, waking a thread blocked on the connection with an error, so an
@@ -138,8 +200,17 @@ pub struct X11Link {
     root: xproto::Window,
     keymap: Mutex<Keymap>,
     xkb: Option<XkbState>,
+    pen: Option<PenDevices>,
     xfixes_negotiated: Mutex<bool>,
     broken: Mutex<bool>,
+}
+
+/// The server's pen devices, as XTEST names them.
+struct PenDevices {
+    /// The XInput ids of the pen and the eraser.
+    ids: [u8; 2],
+    xtest_opcode: u8,
+    xinput_event: u8,
 }
 
 /// The XKEYBOARD link's identity on the connection.
@@ -166,11 +237,13 @@ impl X11Link {
             syms: reply.keysyms,
         };
         let xkb = Self::open_xkb(&conn);
+        let pen = Self::find_pen(&conn);
         Ok(Self {
             conn,
             root,
             keymap: Mutex::new(keymap),
             xkb,
+            pen,
             xfixes_negotiated: Mutex::new(false),
             broken: Mutex::new(false),
         })
@@ -209,6 +282,54 @@ impl X11Link {
         Some(XkbState {
             core_device: state.device_id,
         })
+    }
+
+    /// The server's pen devices, where it has both.
+    fn find_pen(conn: &RustConnection) -> Option<PenDevices> {
+        let xinput = conn
+            .extension_information(xinput::X11_EXTENSION_NAME)
+            .ok()??;
+        let xtest = conn
+            .extension_information(xtest::X11_EXTENSION_NAME)
+            .ok()??;
+        let devices = conn
+            .xinput_xi_query_device(xinput::Device::ALL)
+            .ok()?
+            .reply()
+            .ok()?;
+        let id = |name: &[u8]| {
+            let device = devices.infos.iter().find(|d| d.name == name)?;
+            u8::try_from(device.deviceid).ok()
+        };
+        Some(PenDevices {
+            ids: [id(PEN_DEVICES[0])?, id(PEN_DEVICES[1])?],
+            xtest_opcode: xtest.major_opcode,
+            xinput_event: xinput.first_event,
+        })
+    }
+
+    /// The uinput tablet's X devices.
+    fn kernel_pen_devices(&self) -> Vec<xinput::XIDeviceInfo> {
+        let mut devices = self.devices();
+        devices.retain(|d| d.name.starts_with(KERNEL_PEN));
+        devices
+    }
+
+    fn devices(&self) -> Vec<xinput::XIDeviceInfo> {
+        let query = self.conn.xinput_xi_query_device(xinput::Device::ALL);
+        self.check(query.map_err(ReplyError::from).and_then(|c| c.reply()))
+            .map(|reply| reply.infos)
+            .unwrap_or_default()
+    }
+
+    /// An atom that exists already.
+    fn atom(&self, name: &[u8]) -> Option<xproto::Atom> {
+        let query = self.conn.intern_atom(true, name);
+        let atom = self
+            .check(query.map_err(ReplyError::from).and_then(|c| c.reply()))
+            .ok()?
+            .atom;
+        (atom != x11rb::NONE).then_some(atom)
     }
 
     fn mark_broken(&self) {
@@ -420,6 +541,136 @@ impl XLink for X11Link {
             .is_err()
         {
             self.mark_broken();
+        }
+    }
+
+    fn has_pen(&self) -> bool {
+        self.pen.is_some()
+    }
+
+    fn root_size(&self) -> Option<(u16, u16)> {
+        let reply = self
+            .check(
+                self.conn
+                    .get_geometry(self.root)
+                    .map_err(ReplyError::from)
+                    .and_then(|c| c.reply()),
+            )
+            .ok()?;
+        Some((reply.width, reply.height))
+    }
+
+    fn fake_pen(&self, eraser: bool, event: PenEvent, axes: PenAxes) {
+        let Some(pen) = &self.pen else { return };
+        let device = pen.ids[usize::from(eraser)];
+        let (kind, detail) = match event {
+            PenEvent::ProximityIn => (xinput::PROXIMITY_IN_EVENT, 0),
+            PenEvent::ProximityOut => (xinput::PROXIMITY_OUT_EVENT, 0),
+            PenEvent::Motion => (xinput::DEVICE_MOTION_NOTIFY_EVENT, 0),
+            PenEvent::Button(button, true) => (xinput::DEVICE_BUTTON_PRESS_EVENT, button),
+            PenEvent::Button(button, false) => (xinput::DEVICE_BUTTON_RELEASE_EVENT, button),
+        };
+        // XTestFakeInput with a DeviceValuator event behind its own, which x11rb's request
+        // cannot carry; 17 words in all.
+        let mut request = [0u8; 68];
+        request[0] = pen.xtest_opcode;
+        request[1] = xtest::FAKE_INPUT_REQUEST;
+        request[2..4].copy_from_slice(&17u16.to_ne_bytes());
+        request[4] = pen.xinput_event + kind;
+        request[5] = detail;
+        request[35] = device;
+        request[36] = pen.xinput_event + xinput::DEVICE_VALUATOR_EVENT;
+        request[37] = device;
+        request[42] = axes.len() as u8;
+        for (field, axis) in request[44..].as_chunks_mut().0.iter_mut().zip(axes) {
+            *field = axis.to_ne_bytes();
+        }
+        if self
+            .conn
+            .send_request_without_reply(&[IoSlice::new(&request)], Vec::new())
+            .is_err()
+        {
+            self.mark_broken();
+        }
+    }
+
+    fn is_xvfb(&self) -> bool {
+        self.devices().iter().any(|d| d.name == b"Xvfb mouse")
+    }
+
+    fn kernel_pen(&self) -> KernelPenState {
+        let devices = self.kernel_pen_devices();
+        if !reads(&devices) {
+            return KernelPenState::Unseen;
+        }
+        let Some(pressure) = self.atom(b"Abs Pressure") else {
+            return KernelPenState::Opened;
+        };
+        let has_pressure = |d: &xinput::XIDeviceInfo| {
+            d.classes.iter().any(
+                |c| matches!(&c.data, xinput::DeviceClassData::Valuator(v) if v.label == pressure),
+            )
+        };
+        if devices.iter().any(has_pressure) {
+            KernelPenState::Ready
+        } else {
+            KernelPenState::Opened
+        }
+    }
+
+    fn kernel_pen_screen(&self) -> Option<(u16, u16)> {
+        reads(&self.kernel_pen_devices())
+            .then(|| self.root_size())
+            .flatten()
+    }
+
+    fn watch_devices(&self) {
+        let mask = xinput::EventMask {
+            deviceid: xinput::Device::ALL.into(),
+            mask: vec![xinput::XIEventMask::HIERARCHY],
+        };
+        let select = self.conn.xinput_xi_select_events(self.root, &[mask]);
+        if select.is_err() || self.conn.flush().is_err() {
+            self.mark_broken();
+        }
+    }
+
+    fn span_kernel_pen(&self) {
+        let (Some(matrix), Some(float)) = (
+            self.atom(b"Coordinate Transformation Matrix"),
+            self.atom(b"FLOAT"),
+        ) else {
+            return;
+        };
+        let identity = IDENTITY.map(f32::to_bits);
+        for device in self.kernel_pen_devices() {
+            let query = self.conn.xinput_xi_get_property(
+                device.deviceid,
+                false,
+                matrix,
+                float,
+                0,
+                IDENTITY.len() as u32,
+            );
+            let Ok(reply) = self.check(query.map_err(ReplyError::from).and_then(|c| c.reply()))
+            else {
+                continue;
+            };
+            let set = reply.items.as_data32();
+            if set.is_none_or(|m| m.as_slice() == identity) {
+                continue;
+            }
+            let change = self.conn.xinput_xi_change_property(
+                device.deviceid,
+                xproto::PropMode::REPLACE,
+                matrix,
+                float,
+                IDENTITY.len() as u32,
+                &xinput::XIChangePropertyAux::Data32(identity.to_vec()),
+            );
+            if change.is_err() {
+                self.mark_broken();
+            }
         }
     }
 
@@ -635,12 +886,16 @@ impl XLink for X11Link {
         })
     }
 
-    fn wait_keymap_event(&self) -> Option<KeymapEvent> {
+    fn wait_event(&self) -> Option<LinkEvent> {
         loop {
             match self.conn.wait_for_event() {
+                Ok(Event::XinputHierarchy(e)) => {
+                    let enabled = e.flags.contains(xinput::HierarchyMask::DEVICE_ENABLED);
+                    return Some(LinkEvent::Devices { enabled });
+                }
                 Ok(event) => {
                     if let Some(e) = self.keymap_event(event) {
-                        return Some(e);
+                        return Some(LinkEvent::Keymap(e));
                     }
                 }
                 Err(_) => {
@@ -662,6 +917,11 @@ impl XLink for X11Link {
             nix::sys::socket::Shutdown::Both,
         );
     }
+}
+
+/// Whether the server reads the uinput tablet these are the devices of.
+fn reads(devices: &[xinput::XIDeviceInfo]) -> bool {
+    !devices.is_empty() && devices.iter().all(|d| d.enabled)
 }
 
 /// The X server's pointer, asked on a connection of its own, so a display server slow to answer

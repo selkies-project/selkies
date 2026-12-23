@@ -1297,6 +1297,31 @@ async fn another_tab_joins_beside_the_owner() {
     assert!(rig.primary_capture().has("tunables"), "a crf applies live");
 }
 
+/// A page beside the owner that comes back while its old connection lingers takes that one's
+/// place; pages of other tabs, the owner's among them, stay.
+#[tokio::test]
+async fn a_tab_joining_beside_again_replaces_the_page_it_left() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    let mut pages = Vec::new();
+    for tab in ["b", "c", "b"] {
+        let mut page = rig.controller().await;
+        page.say(&format!(
+            r#"SETTINGS,{{"tabId":"{tab}","initialClientWidth":640,"initialClientHeight":480}}"#
+        ))
+        .await;
+        settle().await;
+        pages.push(page);
+    }
+    let killed = |texts: Vec<String>| texts.iter().any(|t| t.starts_with("KILL "));
+    assert!(killed(pages[0].texts().await), "the page it left is closed");
+    assert!(!killed(pages[1].texts().await), "another tab's stays");
+    assert!(!killed(pages[2].texts().await));
+    assert!(!killed(owner.texts().await), "and so does the owner's");
+    let reg = rig.service.reg.lock();
+    assert!(reg.owns(owner.id(), PRIMARY_DISPLAY) && reg.is_beside(pages[2].id()));
+}
+
 /// A page joining beside the owner is sent one key frame: its relay asks for one at the first
 /// delta it drops, and the join asks only where the relay has not.
 #[tokio::test]
@@ -3347,6 +3372,153 @@ fn pings(page: &RigPage) -> Vec<Bytes> {
         .collect()
 }
 
+/// The rate a page kept starts its display only where the socket's opening ping was answered
+/// before the first frame, the round trip then the link's floor: with the page's SETTINGS, or
+/// once its pong comes behind them, the running capture then moved to it. One answered later is
+/// the floor still, no video having gone out before the ping. What waited for one page's pong is
+/// not the next one's.
+#[tokio::test]
+async fn a_kept_rate_starts_a_display_whose_path_the_opening_ping_has_read() {
+    use crate::ws::steer::START_KBPS;
+    const KEPT: &str = r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc","ccStartKbps":2000}"#;
+    let started = |rig: &Rig| {
+        let link = rig.service.link(PRIMARY_DISPLAY).expect("a link");
+        let link = link.lock();
+        (link.link_kbps, link.rtt_floor_ms.is_some())
+    };
+    let coded = |rig: &Rig| {
+        let st = rig.service.st.lock();
+        st.instances[PRIMARY_DISPLAY].settings.video_bitrate_kbps
+    };
+
+    let rig = Rig::new();
+    if !crate::settings::settings().congestion_control().on {
+        return;
+    }
+    let mut owner = rig.controller().await;
+    let opening = pings(&owner).first().cloned().expect("an opening ping");
+    owner.client().note_pong(&opening);
+    owner.say(KEPT).await;
+    assert_eq!((started(&rig), coded(&rig)), ((Some(2000.0), true), 2000));
+
+    for (sent, handed) in [(false, false), (true, false), (false, true)] {
+        let rig = Rig::new();
+        let mut owner = rig.controller().await;
+        owner.say(KEPT).await;
+        let start = START_KBPS as i32;
+        assert_eq!(
+            (started(&rig), coded(&rig)),
+            ((Some(START_KBPS), false), start)
+        );
+        let link = rig.service.link(PRIMARY_DISPLAY).expect("a link");
+        if sent {
+            link.lock().note_send(1, 1000, crate::ws::now());
+        }
+        if handed {
+            link.lock().forget_path();
+        }
+        let opening = pings(&owner).first().cloned().expect("an opening ping");
+        owner.client().note_pong(&opening);
+        let kbps = if sent || handed { START_KBPS } else { 2000.0 };
+        assert_eq!(
+            (started(&rig), coded(&rig)),
+            ((Some(kbps), true), kbps as i32),
+            "a frame sent before the pong: {sent}, the display handed on: {handed}"
+        );
+    }
+}
+
+/// The pong that comes behind the page's first SETTINGS is read while those start the capture:
+/// timed as it arrives, and its kept rate brought to the encoder once that runs, the start itself
+/// having been given the rate from before.
+#[tokio::test]
+async fn a_pong_behind_the_first_settings_is_read_while_they_start_the_capture() {
+    use crate::ws::host::CaptureFactory;
+    use tokio_websockets::Message;
+    let rig = Rig::new();
+    if !crate::settings::settings().congestion_control().on {
+        return;
+    }
+    let _ = rig.captures.capture("spare");
+    let capture = rig.captures.of("spare").unwrap();
+    *capture.start_delay.lock() = Duration::from_millis(600);
+    let service = rig.service.clone();
+    service
+        .st
+        .lock()
+        .persistent
+        .insert(PRIMARY_DISPLAY.to_string(), capture.clone());
+    let asked = std::time::Instant::now();
+    let mut owner = rig.controller().await;
+    let client = owner.client().clone();
+    let opening = pings(&owner).first().cloned().expect("an opening ping");
+    let (tx, mut socket) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+    let pong = tokio::spawn(async move {
+        while !service.st.lock().starting.contains_key(PRIMARY_DISPLAY) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tx.unbounded_send(Ok(Message::pong(opening))).unwrap();
+        tx
+    });
+    let mut early = Default::default();
+    let settings = owner.conn.handle_text(
+        r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a","encoder":"h264enc","ccStartKbps":2000}"#,
+    );
+    let _ = crate::ws::handler::read_beside(&client, &mut socket, &mut early, settings).await;
+    let _open = pong.await.unwrap();
+    let rtt_ms = client.opening_rtt_ms().expect("the pong was read");
+    let all_ms = asked.elapsed().as_secs_f64() * 1_000.0;
+    assert!(rtt_ms < all_ms - 300.0, "{rtt_ms} of {all_ms} ms");
+    let started = capture.starts.lock()[0].video_bitrate_kbps;
+    assert_eq!(started, crate::ws::steer::START_KBPS as i32);
+    let calls = capture.calls.lock().clone();
+    let at = |call: &str| calls.iter().rposition(|c| c.starts_with(call));
+    assert!(
+        at("bitrate 2000") > at("start "),
+        "after the start, not only before it: {calls:?}"
+    );
+    let st = rig.service.st.lock();
+    let coded = st.instances[PRIMARY_DISPLAY].settings.video_bitrate_kbps;
+    assert_eq!(coded, 2000);
+}
+
+/// The opening ping's pong is timed as it arrives, not once the handshake lets the read loop
+/// run, and what the page sent ahead of it is kept in order.
+#[tokio::test]
+async fn the_opening_pong_is_timed_beside_a_handshake_that_waits() {
+    use futures::StreamExt;
+    use tokio_websockets::Message;
+    let rig = Rig::new();
+    let page = rig.controller().await;
+    let opening = pings(&page).first().cloned().expect("an opening ping");
+    let (tx, mut socket) = futures::channel::mpsc::unbounded::<Result<Message, ()>>();
+    for message in [
+        Message::text("SETTINGS,{}"),
+        Message::text("_gz,1"),
+        Message::pong(opening),
+        Message::text("_pad,1"),
+    ] {
+        tx.unbounded_send(Ok(message)).unwrap();
+    }
+    let waits = async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        true
+    };
+    let mut early = Default::default();
+    let welcomed =
+        crate::ws::handler::read_beside(page.client(), &mut socket, &mut early, waits).await;
+    assert!(welcomed);
+    let rtt_ms = page.client().opening_rtt_ms().expect("the pong was read");
+    assert!(rtt_ms < 400.0, "{rtt_ms} ms holds the handshake");
+    let said: Vec<String> = early
+        .iter()
+        .filter_map(|m| m.as_ref()?.as_ref().ok()?.as_text().map(str::to_string))
+        .collect();
+    assert_eq!(said, ["SETTINGS,{}", "_gz,1"]);
+    let next = socket.next().await.unwrap().unwrap();
+    assert_eq!(next.as_text(), Some("_pad,1"), "left for the read loop");
+}
+
 #[tokio::test]
 async fn a_bulk_window_for_a_client_gone_waits_on_nothing() {
     use crate::clipboard::outbound::ClipboardHost;
@@ -3735,6 +3907,188 @@ fn a_request_during_a_pass_outlives_its_realized_read() {
     crate::session_screens::testing::run_isolated(
         "ws::server_tests::a_request_during_a_pass_in_its_process",
         &[],
+    );
+}
+
+/// A compositor that realizes a size other than the one asked for, as Mutter does for a scaled
+/// virtual monitor, leaves the display asking for the page's size: a later `SETTINGS` without a
+/// size neither aligns what was realized again nor keeps the alignment it turns off, and the
+/// page asking for its size again is no new request.
+#[tokio::test]
+#[ignore = "run by a_cut_the_compositor_makes_is_not_asked_for_again, in a process of its own"]
+async fn a_cut_the_compositor_makes_in_its_process() {
+    if !crate::session_screens::testing::isolated() {
+        return;
+    }
+    crate::settings::install(crate::settings::Settings::parse(
+        &["--wayland=true".to_string()],
+        &|_| None,
+    ));
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(
+        r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"force_aligned_resolution":true,"tabId":"a"}"#,
+    )
+    .await;
+    let capture = rig.primary_capture();
+
+    // Aligned, 2254x1390 asks for 2240x1376; at scale 1.25 the compositor makes 2240x1370 of it.
+    *capture.geometry.lock() = Ok(Some((2240, 1370, 1.25)));
+    rig.service
+        .handle_resize("2254x1390", PRIMARY_DISPLAY)
+        .await;
+    sized(&rig);
+    page.say(r#"SETTINGS,{"scaling_dpi":120}"#).await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().all(|c| !c.contains("1360")),
+        "what the compositor realized is not aligned again: {asked:?}"
+    );
+    assert!(
+        asked.iter().any(|c| c.contains("(2240, 1376)")),
+        "the new density is applied at the size the page asked for: {asked:?}"
+    );
+
+    // Alignment off asks for the page's own size again.
+    *capture.geometry.lock() = Ok(Some((2250, 1390, 1.25)));
+    page.say(r#"SETTINGS,{"force_aligned_resolution":false}"#)
+        .await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().any(|c| c.contains("2254x1390")),
+        "alignment off is the page's size, not the aligned one kept: {asked:?}"
+    );
+
+    // The page asking for its size again, now realized as 2250x1390, changes nothing.
+    rig.service
+        .handle_resize("2254x1390", PRIMARY_DISPLAY)
+        .await;
+    let asked = sized(&rig);
+    assert!(
+        asked.is_empty(),
+        "a size the page already asked for is no new request: {asked:?}"
+    );
+}
+
+#[test]
+fn a_cut_the_compositor_makes_is_not_asked_for_again() {
+    crate::session_screens::testing::run_isolated(
+        "ws::server_tests::a_cut_the_compositor_makes_in_its_process",
+        &[],
+    );
+}
+
+/// A primary page that reports the whole extended screen is clamped to its own place in the
+/// layout, and the clamp ends its request: a later density change sizes the screen as it was laid
+/// out, never at the size the clamp refused.
+#[tokio::test]
+#[ignore = "run by a_density_change_keeps_a_clamped_primary_clamped, in a process of its own"]
+async fn a_density_change_keeps_a_clamped_primary_clamped_in_its_process() {
+    if !crate::session_screens::testing::isolated() {
+        return;
+    }
+    crate::settings::install(crate::settings::Settings::parse(
+        &["--wayland=true".to_string()],
+        &|_| None,
+    ));
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    settle().await;
+    *rig.primary_capture().geometry.lock() = Ok(Some((1280, 720, 1.0)));
+    let mut second = rig.controller().await;
+    second.say(&secondary_settings("display2", "right")).await;
+    settle().await;
+    rig.service.handle_resize("2080x720", PRIMARY_DISPLAY).await;
+    settle().await;
+    sized(&rig);
+    page.say(r#"SETTINGS,{"scaling_dpi":120}"#).await;
+    settle().await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().any(|c| c.starts_with("realize 120 primary")),
+        "the density reached the screen: {asked:?}"
+    );
+    assert!(
+        asked.iter().all(|c| !c.contains("2080")),
+        "the density is applied at the size the layout gave: {asked:?}"
+    );
+}
+
+#[test]
+fn a_density_change_keeps_a_clamped_primary_clamped() {
+    crate::session_screens::testing::run_isolated(
+        "ws::server_tests::a_density_change_keeps_a_clamped_primary_clamped_in_its_process",
+        &[],
+    );
+}
+
+/// Where the desktop keeps its own geometry no page asks for a size, so a density change sizes
+/// the screen at the size last read back from the desktop, not at the one it had at the start.
+#[tokio::test]
+#[ignore = "run by a_desktop_keeping_its_size_is_sized_as_read_back, in a process of its own"]
+async fn a_desktop_keeping_its_size_is_sized_as_read_back_in_its_process() {
+    if !crate::session_screens::testing::isolated() {
+        return;
+    }
+    crate::settings::install(crate::settings::Settings::parse(
+        &[
+            "--wayland=true".to_string(),
+            "--enable_resize=false".to_string(),
+        ],
+        &|_| None,
+    ));
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    settle().await;
+    *rig.primary_capture().geometry.lock() = Ok(Some((1600, 900, 1.0)));
+    rig.service
+        .sync_wayland_realized_geometry(PRIMARY_DISPLAY, false)
+        .await;
+    sized(&rig);
+    page.say(r#"SETTINGS,{"scaling_dpi":120}"#).await;
+    settle().await;
+    let asked = sized(&rig);
+    assert!(
+        asked.iter().any(|c| c.contains("(1600, 900)")),
+        "the density is applied at the desktop's own size: {asked:?}"
+    );
+}
+
+#[test]
+fn a_desktop_keeping_its_size_is_sized_as_read_back() {
+    crate::session_screens::testing::run_isolated(
+        "ws::server_tests::a_desktop_keeping_its_size_is_sized_as_read_back_in_its_process",
+        &[],
+    );
+}
+
+/// A size an application sets ends the page's request, even one equal to what that request
+/// holds: turning alignment off then keeps the application's size.
+#[tokio::test]
+async fn a_size_an_application_sets_ends_the_pages_request() {
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(
+        r#"SETTINGS,{"initialClientWidth":1366,"initialClientHeight":768,"force_aligned_resolution":true,"tabId":"a"}"#,
+    )
+    .await;
+    settle().await;
+    rig.service
+        .set_stream_resolution(PRIMARY_DISPLAY, 1360, 768)
+        .await;
+    page.say(r#"SETTINGS,{"force_aligned_resolution":false}"#)
+        .await;
+    settle().await;
+    let st = rig.service.st.lock();
+    let d = &st.displays[PRIMARY_DISPLAY];
+    assert_eq!(
+        (d.width, d.height),
+        (1360, 768),
+        "the application's size is kept"
     );
 }
 

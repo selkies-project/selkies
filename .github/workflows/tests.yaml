@@ -424,27 +424,36 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install the display server, audio, and GPU userspace
+        timeout-minutes: 50
         run: |
-          sudo apt-get update
+          # A mirror that stops sending holds apt for good, and one may send 9 MB a minute: a
+          # connection gives up in 30 s, and a download is asked for anew every 2 minutes, which
+          # goes on from what is there, for 40 minutes at most and before anything is installed
+          printf 'Acquire::%s::Timeout "30";\n' http https | sudo tee /etc/apt/apt.conf.d/99timeout > /dev/null
+          scripts/ci/retry.sh 3 10 sudo timeout -k 10 120 apt-get update
           # Ubuntu 26.04 names libxml2's package by its soname
           libxml2=libxml2
           if apt-cache show libxml2-16 > /dev/null 2>&1; then libxml2="libxml2-16"; fi
-          sudo apt-get install --no-install-recommends -y \
-            xvfb x11-xserver-utils x11-utils xauth wmctrl mesa-utils \
-            wl-clipboard libsdl2-2.0-0 openbox kwin-x11 kwin-wayland kwin-common \
-            pulseaudio pulseaudio-utils \
-            dbus pipewire pipewire-pulse wireplumber xdg-desktop-portal xdg-desktop-portal-kde qtwayland5 qt6-wayland \
-            mutter libgtk-3-dev libxrandr-dev at-spi2-core xdotool xinput \
-            pkg-config libx11-dev libxkbcommon-dev x11-xkb-utils \
-            libudev-dev libpipewire-0.3-dev ffmpeg v4l-utils \
-            libxcb-shm0 libxcb-xfixes0 libxcb-randr0 libxcb-dri3-0 \
-            libxkbcommon0 libxdamage1 libxfixes3 libxtst6 \
-            libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 libdrm2 libva2 libva-drm2 mesa-va-drivers \
-            coturn cups-daemon cups-client cups-filters \
-            xwayland libinput10 libseat1 librsvg2-2 liblcms2-2 "$libxml2" libvulkan1 \
-            libpixman-1-0 libwayland-server0 libwayland-cursor0 libwayland-egl1 \
-            libgles2 libxcb-composite0 libxcb-ewmh2 libxcb-icccm4 \
+          packages=(
+            xvfb x11-xserver-utils x11-utils xauth wmctrl mesa-utils
+            wl-clipboard libsdl2-2.0-0 openbox kwin-x11 kwin-wayland kwin-common
+            pulseaudio pulseaudio-utils
+            dbus pipewire pipewire-pulse wireplumber xdg-desktop-portal xdg-desktop-portal-kde qtwayland5 qt6-wayland
+            mutter libgtk-3-dev libxrandr-dev at-spi2-core xdotool xinput
+            pkg-config libx11-dev libxkbcommon-dev x11-xkb-utils
+            libudev-dev libpipewire-0.3-dev ffmpeg v4l-utils
+            libxcb-shm0 libxcb-xfixes0 libxcb-randr0 libxcb-dri3-0
+            libxkbcommon0 libxdamage1 libxfixes3 libxtst6
+            libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri libgbm1 libdrm2 libva2 libva-drm2 mesa-va-drivers
+            coturn cups-daemon cups-client cups-filters
+            xwayland libinput10 libseat1 librsvg2-2 liblcms2-2 "$libxml2" libvulkan1
+            libpixman-1-0 libwayland-server0 libwayland-cursor0 libwayland-egl1
+            libgles2 libxcb-composite0 libxcb-ewmh2 libxcb-icccm4
             libxcb-render-util0 libxcb-res0 libxcb-xinput0
+          )
+          scripts/ci/retry.sh 20 2 sudo timeout -k 10 120 \
+            apt-get install --no-install-recommends --download-only -y "${packages[@]}"
+          sudo apt-get install --no-install-recommends -y "${packages[@]}"
       # KWin 6 casts the screen only while it composites with OpenGL, which its
       # virtual backend does on a render node alone: vgem gives the runner a
       # software one, which Mesa's llvmpipe draws on. KWin 5 composites on

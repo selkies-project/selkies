@@ -91,7 +91,9 @@ Object.defineProperty(globalThis, 'navigator', {
     }),
 });
 
-const { createClipboardGestures, createClipboardSync, createLocalClipboardSender } = await import(
+const {
+    createClipboardGestures, createClipboardSync, createDeferredClipboardWriter, createLocalClipboardSender,
+} = await import(
     '../../web/selkies-web-core/lib/clipboard-sync.ts');
 const { WebRTCClient } = await import('../../web/selkies-web-core/lib/webrtc.ts');
 registerHooks({
@@ -159,6 +161,7 @@ function wire({ isChromium = true, hold = null, permission = null }: { isChromiu
         canWrite: () => true,
         binaryEnabled: () => false,
         getSendInFlight: () => null,
+        writer: createDeferredClipboardWriter(),
         readLocalClipboard: () => {
             reads.push(Date.now());
             return hold ? hold.promise : Promise.resolve();
@@ -338,7 +341,7 @@ function session(isChromium: boolean, pasteHoldMaxMs?: number): { line: ReturnTy
     };
     const shared = { isChromium, clipboardSync, sendClipboardData, canSync: () => true, canRead: () => true, binaryEnabled: () => false };
     const sender = createLocalClipboardSender({ ...shared, isSharedMode: () => false });
-    const g = createClipboardGestures({ ...shared, canWrite: () => true, getSendInFlight: sender.getSendInFlight, readLocalClipboard: sender.readAndSend, pasteHoldMaxMs });
+    const g = createClipboardGestures({ ...shared, canWrite: () => true, writer: createDeferredClipboardWriter(), getSendInFlight: sender.getSendInFlight, readLocalClipboard: sender.readAndSend, pasteHoldMaxMs });
     g.wire();
     return { line, clipboardSync, focus: () => { void sender.readAndSend(); }, unwire: () => g.unwire() };
 }

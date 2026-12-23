@@ -26,6 +26,7 @@ exclude = [
     "crates/pixelflux/codec-sys",
     "crates/pixelflux/va-sys",
     "crates/pixelflux/nvcodec-sys",
+    "crates/pixelflux/vendor/openh264-sys2",
     # The shell's end-to-end tools, each a workspace of its own built where the checks run.
     "crates/selkies-desktop/tests/driver",
     "crates/selkies-desktop/tests/trayicon",
@@ -78,7 +79,12 @@ opt-level = 3
 # Selkies' behaviour on purpose: an ERROR chunk still ends an association being established, a TSN
 # exactly 2^31 away is a duplicate, and the inconsistent-state errors of a stream reset end the
 # association rather than being tolerated as chunk errors.
+#
+# openh264-sys2 carries a fix in the OpenH264 it builds, until it lands upstream: a picture the
+# decoder hands over on a flush gives its buffer back
+# (crates/pixelflux/vendor/openh264-sys2/openh264-sys2-selkies.patch).
 [patch.crates-io]
+openh264-sys2 = { path = "crates/pixelflux/vendor/openh264-sys2" }
 rtc-dtls = { path = "crates/selkies-rtc/vendor/rtc-dtls" }
 rtc-ice = { path = "crates/selkies-rtc/vendor/rtc-ice" }
 rtc-sctp = { path = "crates/selkies-rtc/vendor/rtc-sctp" }

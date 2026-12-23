@@ -130,7 +130,7 @@ openh264 = ["codec-sys/kvazaar"]
 # Selkies' fork: upstream 928d4a9b with the commits of its `selkies` branch on top.
 [dependencies.smithay]
 git = "https://github.com/selkies-project/smithay"
-rev = "6012d9ac817dbb108064fc167b3ceb5b799227f4"
+rev = "58744067e6e5d975f1e62a6616e4e59020fe2eb2"
 default-features = false
 features = [
     "backend_drm",
@@ -145,6 +145,11 @@ features = [
     "wayland_frontend",
     "xwayland",
 ]
+
+# OpenH264 with the decoder's fix, for a build of this crate alone; the workspace's manifest names
+# it for every other.
+[patch.crates-io]
+openh264-sys2 = { path = "vendor/openh264-sys2" }
 
 [profile.release]
 opt-level = 3

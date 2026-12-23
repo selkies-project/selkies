@@ -3485,6 +3485,7 @@ fn a_report_on_an_older_sender_report_measures_the_round_trip() {
             })
             .unwrap()
     };
+    h.s.rtp_instant_ns = 1;
     let first = lsr_of(&h.s.rtcp_report(h.clock));
     let _newer = h.s.rtcp_report(h.clock + 0.7);
     let rr = RtcpPacket::Rr {
@@ -3504,6 +3505,30 @@ fn a_report_on_an_older_sender_report_measures_the_round_trip() {
         h.s.rtt()
             .expect("the report on the older sender report measured nothing");
     assert!((rtt - 1.4).abs() < 0.01, "round trip {rtt}");
+}
+
+/// A sender's reports before its first frame map no clock, so a page echoes the same zeros for any
+/// of them: measured against the first, the reload of a page onto a still screen read as a round
+/// trip of the seconds it had waited, and its waits after (`still_request`) as failed decodes.
+#[test]
+fn an_echo_of_a_report_before_any_frame_measures_no_round_trip() {
+    let mut h = Harness::selective();
+    h.s.rtcp_report(h.clock);
+    h.s.rtcp_report(h.clock + 1.0);
+    let rr = RtcpPacket::Rr {
+        ssrc: 99,
+        reports: vec![ReceiverInfo {
+            ssrc: h.s.ssrc,
+            fraction_lost: 0,
+            packets_lost: 0,
+            highest_sequence: 0,
+            jitter: 0,
+            lsr: 0,
+            dlsr: 6554, // 0.1 s
+        }],
+    };
+    h.s.handle_rtcp(&rr, &mut h.tr, h.clock + 1.1);
+    assert_eq!(h.s.rtt(), None);
 }
 
 // ---- A page beside the owner on a narrow path

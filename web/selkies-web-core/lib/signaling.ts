@@ -495,17 +495,22 @@ export class WebRTCSignaling {
      * reconnect as after a server-side drop.
      */
     reconnect(): void {
+        this.leave();
+        this.resume_key = randomId();
+        this._resuming = false;
+        this._resume_lines = [];
+        if (this.ondisconnect !== null) this.ondisconnect(true);
+    }
+
+    /** Closes the socket for good and reports nothing more, its close included. */
+    leave(): void {
         this._forget_socket();
         if (this._retry_timer) {
             clearTimeout(this._retry_timer);
             this._retry_timer = null;
         }
-        this.resume_key = randomId();
-        this._resuming = false;
-        this._resume_lines = [];
         try { if (this._ws_conn) this._ws_conn.close(); } catch (e) { /* already closing */ }
         this.state = 'disconnected';
-        if (this.ondisconnect !== null) this.ondisconnect(true);
     }
 
     /** Closes the socket; the close is reported as `ondisconnect(false)`, not as a drop. */

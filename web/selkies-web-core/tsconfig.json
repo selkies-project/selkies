@@ -17,6 +17,7 @@
     "selkies-ws-core.ts",
     "selkies-wr-core.ts",
     "clipboard-worker.ts",
+    "upload-worker.ts",
     "lib/**/*.ts"
   ]
 }

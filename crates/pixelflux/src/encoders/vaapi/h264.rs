@@ -134,7 +134,8 @@ impl Arm {
         w.ue(LOG2_MAX_FRAME_NUM_MINUS4);
         w.ue(2);
         w.ue(self.dpb);
-        w.flag(false);
+        // Gaps in frame_num, which a frame predicting past ones a client was not sent leaves.
+        w.flag(true);
         w.ue(self.mb_width - 1);
         w.ue(self.mb_height - 1);
         w.flag(true);

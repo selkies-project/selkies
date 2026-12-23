@@ -913,7 +913,7 @@ impl TegraEncoder {
             keyframe_every: 0,
             since_key: 0,
             resync: false,
-            reorder: super::sps::NoReorder::new("The Tegra encoder", false),
+            reorder: super::sps::NoReorder::new("The Tegra encoder", false).with_gaps(),
         };
         if let Err(e) = me.setup(settings, fps, bitrate_bps, rgba, coded) {
             return Err(format!("{opened}: {e}"));

@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seungmin Kim <8457324+ehfd@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:55:01 +0900
+Subject: [PATCH 5/5] Refine the superblocks a region map names on a still picture
+
+A ROI map set a segment's quantizer and nothing else followed it: the mode decision kept the
+picture's lambda, and a superblock that had not moved went down the light paths, its depths removed
+and its residual skipped, whatever its segment. A band of a still 1080p page mapped 120 quantizer
+index steps finer than its picture came out at the 39 bytes of a frame that skips everything.
+
+A superblock whose segment is finer than the rest now takes its lambda at the quantizer it is coded
+at, the regular mode decision, and blocks of 32 at most, a 64-point transform keeping a quarter of
+its coefficients. Such a picture runs no CDEF, whose strength follows the picture's quantizer and
+which would blur the region, no cyclic refresh, and no second pass at a coarser picture quantizer,
+which leaves the region's bits where they were.
+
+The offsets are from a quantizer the caller does not know under a rate control, so a segment may
+name its own index instead, from SVT_AV1_ROI_QINDEX on. An event whose map is NULL ends the last
+one, and a picture without a map codes no segmentation though its buffers held one with.
+
+A session given no map codes the same stream bit for bit, enable_roi_map on or off.
+---
+ Source/API/EbSvtAv1.h                         |  6 +++
+ Source/Lib/Codec/enc_mode_config.c            | 20 ++++++++--
+ Source/Lib/Codec/md_process.c                 | 11 ++++++
+ Source/Lib/Codec/rc_process.c                 |  3 ++
+ Source/Lib/Codec/rc_rtc_cbr.c                 | 12 ++++++
+ .../Lib/Codec/resource_coordination_process.c |  4 +-
+ Source/Lib/Codec/segmentation.c               | 37 ++++++++++++++++++-
+ Source/Lib/Codec/segmentation.h               |  9 +++++
+ 8 files changed, 96 insertions(+), 6 deletions(-)
+
+diff --git a/Source/API/EbSvtAv1.h b/Source/API/EbSvtAv1.h
+index fe1b468..175172e 100644
+--- a/Source/API/EbSvtAv1.h
++++ b/Source/API/EbSvtAv1.h
+@@ -280,6 +280,12 @@ typedef struct EbRefFrameScale {
+     uint32_t scale_kf_denom; // scaling denominator for key frame, from 8~16
+ } EbRefFrameScale;
+ 
++/* The region map a ROI_MAP_EVENT hands over, read from the caller's memory for its picture and every one after
++ * it until another event, one whose b64_seg_map is NULL ending it. A segment's seg_qp is a quantizer index
++ * offset from the picture's or, from SVT_AV1_ROI_QINDEX on, that much under it, a quantizer index of its own.
++ * A segment of a negative offset, or of an index finer than segment 0's, has the residual of its blocks coded
++ * though the picture stands still. */
++#define SVT_AV1_ROI_QINDEX 1024
+ typedef struct SvtAv1RoiMapEvt {
+     uint64_t                start_picture_number;
+     uint8_t*                b64_seg_map;
+diff --git a/Source/Lib/Codec/enc_mode_config.c b/Source/Lib/Codec/enc_mode_config.c
+index 83fbc3e..68a04d0 100644
+--- a/Source/Lib/Codec/enc_mode_config.c
++++ b/Source/Lib/Codec/enc_mode_config.c
+@@ -6,6 +6,7 @@
+ #include "mode_decision.h"
+ #include "coding_loop.h"
+ #include "deblocking_filter.h"
++#include "segmentation.h"
+ 
+ #define LOW_8x8_DIST_VAR_TH 25000
+ #define HIGH_8x8_DIST_VAR_TH 50000
+@@ -2390,6 +2391,12 @@ void svt_aom_sig_deriv_multi_processes_rtc(SequenceControlSet* scs, PictureParen
+         }
+     }
+ 
++    // The filter takes its strength from the picture's quantizer and runs over the blocks coded with a
++    // residual, which in a region a map refines it would blur by the picture's.
++    if (svt_aom_roi_refines(pcs)) {
++        cdef_search_level = 0;
++    }
++
+     set_cdef_search_controls(pcs, cdef_search_level);
+     pcs->cdef_level = cdef_search_level;
+ 
+@@ -7257,7 +7264,10 @@ void svt_aom_sig_deriv_enc_dec_common(SequenceControlSet* scs, PictureControlSet
+ 
+     // pic_pred_depth_only shouldn't be changed after this point
+     ctx->pred_depth_only = ctx->pic_pred_depth_only = (ctx->depth_refinement_ctrls.mode == PD0_DEPTH_PRED_PART_ONLY);
+-    set_pd0_ctrls(ctx, pcs->pic_pd0_lvl);
++    // A superblock a region map refines is coded for the residual the light paths and the depths removed for
++    // its little motion would leave out.
++    const bool roi_refines = svt_aom_roi_refines_b64(pcs->ppcs, ctx->sb_index);
++    set_pd0_ctrls(ctx, roi_refines ? MIN(1, pcs->pic_pd0_lvl) : pcs->pic_pd0_lvl);
+ 
+     B64Geom* b64_geom                             = &pcs->ppcs->b64_geom[ctx->sb_index];
+     ctx->depth_removal_ctrls.disallow_below_64x64 = 0;
+@@ -7291,7 +7301,11 @@ void svt_aom_sig_deriv_enc_dec_common(SequenceControlSet* scs, PictureControlSet
+     allintra       ? get_max_block_size_allintra(pcs, ctx)
+         : rtc_tune ? get_max_block_size_rtc(pcs, ctx)
+                    : get_max_block_size_default(pcs, ctx);
+-    set_depth_removal_level_controls(pcs, ctx, pcs->pic_depth_removal_level);
++    // A 64-point transform keeps a quarter of its coefficients, which leaves text blurred at any quantizer
++    if (roi_refines && b64_geom->is_complete_b64) {
++        ctx->max_block_size = 32;
++    }
++    set_depth_removal_level_controls(pcs, ctx, roi_refines ? 0 : pcs->pic_depth_removal_level);
+     if (rtc_tune) {
+         int lpd1_lvl = pcs->pic_lpd1_lvl;
+         // For cyclic-refresh SBs signaled by negative delta-QP, use a conservative LPD1
+@@ -7299,7 +7313,7 @@ void svt_aom_sig_deriv_enc_dec_common(SequenceControlSet* scs, PictureControlSet
+             lpd1_lvl = MAX(0, lpd1_lvl - 2);
+             lpd1_lvl = MIN(lpd1_lvl, is_base ? 2 : 4);
+         }
+-        set_lpd1_ctrls(ctx, lpd1_lvl);
++        set_lpd1_ctrls(ctx, roi_refines ? 0 : lpd1_lvl);
+     } else if (enc_mode <= ENC_M10) {
+         set_lpd1_ctrls(ctx, pcs->pic_lpd1_lvl);
+     } else {
+diff --git a/Source/Lib/Codec/md_process.c b/Source/Lib/Codec/md_process.c
+index 12435f8..06d806d 100644
+--- a/Source/Lib/Codec/md_process.c
++++ b/Source/Lib/Codec/md_process.c
+@@ -13,6 +13,7 @@
+ 
+ #include "utility.h"
+ #include "md_process.h"
++#include "segmentation.h"
+ #include "lambda_rate_tables.h"
+ #include "rc_process.h"
+ #include "enc_mode_config.h"
+@@ -812,7 +813,17 @@ void svt_aom_mode_decision_configure_sb(ModeDecisionContext* ctx, PictureControl
+ 
+     ctx->me_q_index = me_sb_qp;
+ 
++    // The quantizers add a block's segment offset to qp_index themselves; the lambda is taken at the
++    // quantizer they come to.
++    const uint8_t qp_index  = ctx->qp_index;
++    const int     roi_delta = svt_aom_roi_b64_q_offset(pcs->ppcs, ctx->sb_ptr->index);
++    if (roi_delta != 0) {
++        ctx->qp_index   = (uint8_t)CLIP3(1, MAXQ, ctx->qp_index + roi_delta);
++        ctx->me_q_index = (uint8_t)CLIP3(1, MAXQ, ctx->me_q_index + roi_delta);
++    }
+     av1_lambda_assign_md(pcs, ctx);
++    ctx->qp_index   = qp_index;
++    ctx->me_q_index = me_sb_qp;
+ 
+     ctx->hbd_pack_done = 0;
+ 
+diff --git a/Source/Lib/Codec/rc_process.c b/Source/Lib/Codec/rc_process.c
+index 7b2d743..b0f9dcd 100644
+--- a/Source/Lib/Codec/rc_process.c
++++ b/Source/Lib/Codec/rc_process.c
+@@ -869,6 +869,9 @@ EbErrorType svt_aom_rate_control_kernel_iter(void* context) {
+                 // A ROI map applies under every rate control mode, once base_q_idx is known.
+                 if (ppcs->roi_map_evt) {
+                     svt_aom_setup_segmentation(pcs, scs);
++                } else {
++                    // The picture's buffers may have held one with a map
++                    ppcs->frm_hdr.segmentation_params.segmentation_enabled = false;
+                 }
+             }
+             ppcs->picture_qp = clamp_qp(scs, (ppcs->frm_hdr.quantization_params.base_q_idx + 2) >> 2);
+diff --git a/Source/Lib/Codec/rc_rtc_cbr.c b/Source/Lib/Codec/rc_rtc_cbr.c
+index 56fb073..ea363da 100644
+--- a/Source/Lib/Codec/rc_rtc_cbr.c
++++ b/Source/Lib/Codec/rc_rtc_cbr.c
+@@ -15,6 +15,7 @@
+ 
+ #include "rc_process.h"
+ #include "enc_mode_config.h"
++#include "segmentation.h"
+ 
+ // Binary search evaluation function type
+ typedef double (*arg_eval_fn)(void* ctx, int arg);
+@@ -327,6 +328,11 @@ static void rtc_cyclic_refresh_init(PictureParentControlSet* ppcs) {
+         cr->apply_cyclic_refresh = 0;
+     }
+ 
++    // The caller names the superblocks to refresh itself
++    if (svt_aom_roi_refines(ppcs)) {
++        cr->apply_cyclic_refresh = 0;
++    }
++
+     cr->percent_refresh = 20;
+ 
+     if (cr->percent_refresh <= 0) {
+@@ -698,6 +704,12 @@ bool svt_av1_rc_recode_decision_rtc_cbr(PictureControlSet* pcs) {
+         return false;
+     }
+ 
++    // The bits are in the superblocks the caller refines at a quantizer of its choice, which a coarser
++    // picture around them leaves where it was
++    if (svt_aom_roi_refines(ppcs)) {
++        return false;
++    }
++
+     // Can't reduce frame size if already on worst quality
+     if (ppcs->frm_hdr.quantization_params.base_q_idx >= rc->worst_quality) {
+         return false;
+diff --git a/Source/Lib/Codec/resource_coordination_process.c b/Source/Lib/Codec/resource_coordination_process.c
+index e16cb06..1296580 100644
+--- a/Source/Lib/Codec/resource_coordination_process.c
++++ b/Source/Lib/Codec/resource_coordination_process.c
+@@ -846,7 +846,9 @@ static void update_roi_map_event(EbBufferHeaderType* input_ptr, SequenceControlS
+         if (node->node_type == ROI_MAP_EVENT) {
+             svt_aom_assert_err(node->size == sizeof(SvtAv1RoiMapEvt*) && node->data,
+                                "invalid private data of type ROI_MAP_EVENT");
+-            scs->enc_ctx->roi_map_evt = (SvtAv1RoiMapEvt*)node->data;
++            // An event without a map ends the last one
++            SvtAv1RoiMapEvt* roi_map  = (SvtAv1RoiMapEvt*)node->data;
++            scs->enc_ctx->roi_map_evt = roi_map->b64_seg_map != NULL ? roi_map : NULL;
+         }
+         node = node->next;
+     }
+diff --git a/Source/Lib/Codec/segmentation.c b/Source/Lib/Codec/segmentation.c
+index 8462729..b604ce7 100644
+--- a/Source/Lib/Codec/segmentation.c
++++ b/Source/Lib/Codec/segmentation.c
+@@ -133,6 +133,38 @@ static void roi_map_apply_segmentation_based_quantization(PictureControlSet* pcs
+            0);
+ }
+ 
++// Whether a segment is coded for its residual: finer than the picture, or at a quantizer index of its own
++// finer than segment 0's.
++static bool roi_segment_refines(const SvtAv1RoiMapEvt* roi_map, int segment_id) {
++    const int q = roi_map->seg_qp[segment_id], rest = roi_map->seg_qp[0];
++    return q < 0 || (q >= SVT_AV1_ROI_QINDEX && segment_id > 0 && (rest < SVT_AV1_ROI_QINDEX || q < rest));
++}
++
++bool svt_aom_roi_refines(const PictureParentControlSet* ppcs) {
++    const SvtAv1RoiMapEvt* roi_map = ppcs->roi_map_evt;
++    for (int i = 0; roi_map != NULL && i <= roi_map->max_seg_id; i++) {
++        if (roi_segment_refines(roi_map, i)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool svt_aom_roi_refines_b64(const PictureParentControlSet* ppcs, uint32_t b64_index) {
++    return ppcs->roi_map_evt != NULL && ppcs->frm_hdr.segmentation_params.segmentation_enabled &&
++        ppcs->scs->seq_header.sb_size == BLOCK_64X64 &&
++        roi_segment_refines(ppcs->roi_map_evt, ppcs->roi_map_evt->b64_seg_map[b64_index]);
++}
++
++int svt_aom_roi_b64_q_offset(const PictureParentControlSet* ppcs, uint32_t b64_index) {
++    if (ppcs->roi_map_evt == NULL || !ppcs->frm_hdr.segmentation_params.segmentation_enabled ||
++        ppcs->scs->seq_header.sb_size != BLOCK_64X64) {
++        return 0;
++    }
++    const int segment_id = ppcs->roi_map_evt->b64_seg_map[b64_index];
++    return ppcs->frm_hdr.segmentation_params.feature_data[segment_id][SEG_LVL_ALT_Q];
++}
++
+ void svt_aom_apply_segmentation_based_quantization(PictureControlSet* pcs, SuperBlock* sb_ptr, BlkStruct* blk_ptr,
+                                                    const BlockSize bsize, const int org_x, const int org_y) {
+     if (pcs->ppcs->roi_map_evt != NULL) {
+@@ -178,8 +210,9 @@ static void roi_map_setup_segmentation(PictureControlSet* pcs, SequenceControlSe
+     const int base_q_idx = pcs->ppcs->frm_hdr.quantization_params.base_q_idx;
+     for (int i = 0; i <= roi_map->max_seg_id; i++) {
+         segmentation_params->feature_enabled[i][SEG_LVL_ALT_Q] = 1;
+-        segmentation_params->feature_data[i][SEG_LVL_ALT_Q]    = CLIP3(
+-            1 - base_q_idx, MAXQ - base_q_idx, roi_map->seg_qp[i]);
++        const int offset = roi_map->seg_qp[i] >= SVT_AV1_ROI_QINDEX ? roi_map->seg_qp[i] - SVT_AV1_ROI_QINDEX - base_q_idx
++                                                                    : roi_map->seg_qp[i];
++        segmentation_params->feature_data[i][SEG_LVL_ALT_Q]    = CLIP3(1 - base_q_idx, MAXQ - base_q_idx, offset);
+         segmentation_params->feature_enabled[i][SEG_LVL_ALT_LF_Y_V] = 1;
+         segmentation_params->feature_enabled[i][SEG_LVL_ALT_LF_Y_H] = 1;
+         segmentation_params->feature_enabled[i][SEG_LVL_ALT_LF_U]   = 1;
+diff --git a/Source/Lib/Codec/segmentation.h b/Source/Lib/Codec/segmentation.h
+index 7699990..e6a823f 100644
+--- a/Source/Lib/Codec/segmentation.h
++++ b/Source/Lib/Codec/segmentation.h
+@@ -22,6 +22,15 @@
+ void svt_aom_apply_segmentation_based_quantization(PictureControlSet* pcs, SuperBlock* sb_ptr, BlkStruct* blk_ptr,
+                                                    const BlockSize bsize, const int org_x, const int org_y);
+ 
++// Whether the picture's region map has a segment coded for its residual, finer than the rest.
++bool svt_aom_roi_refines(const PictureParentControlSet* ppcs);
++
++// Whether that segment is a 64x64 superblock's, by its raster index.
++bool svt_aom_roi_refines_b64(const PictureParentControlSet* ppcs, uint32_t b64_index);
++
++// The quantizer index offset the picture's region map gives a 64x64 superblock 0 without one.
++int svt_aom_roi_b64_q_offset(const PictureParentControlSet* ppcs, uint32_t b64_index);
++
+ void svt_aom_setup_segmentation(PictureControlSet* pcs, SequenceControlSet* scs);
+ 
+ void find_segment_qps(SegmentationParams* segmentation_params, PictureControlSet* pcs);
+-- 
+2.53.0
+

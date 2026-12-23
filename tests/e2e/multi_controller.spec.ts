@@ -29,6 +29,8 @@
 // frozen-wr: an owner over WebRTC whose page never sends its STOP_VIDEO (a
 // phone frozen on hide): once the display goes to the page in view, the old
 // owner's feed pauses, and resumes when it is shown.
+// homescreen / homescreen-wr: an iPad's Home Screen app closed with its page
+// left running: opened again, it takes that page's place.
 //
 // Every server runs Turbo, so the still test display keeps each page's stream
 // moving for the checks that count its frames.
@@ -645,6 +647,64 @@ async function runFrozenWr(res: Checks, host: Host): Promise<void> {
     }
 }
 
+/**
+ * An app on an iPad's Home Screen, closed with its page left running and
+ * opened again: the new page takes the left one's place, whether that still
+ * holds the display or a page of another device took it over meanwhile.
+ */
+async function runHomeScreen(res: Checks, host: Host, mode: 'websockets' | 'webrtc'): Promise<void> {
+    const name = mode === 'webrtc' ? 'homescreen-wr' : 'homescreen';
+    const { url } = await host.start({ label: name, mode, env: TURBO });
+    const sessions = async (): Promise<number> => {
+        const listed: unknown = fields(await (await fetch(`${url}/api/sessions`)).json()).sessions;
+        return Array.isArray(listed) ? listed.length : -1;
+    };
+    const settled = async (count: number): Promise<number> => {
+        for (const until = Date.now() + 10_000; await sessions() !== count && Date.now() < until;) await sleep(100);
+        await sleep(3000);
+        return sessions();
+    };
+    const o = await launchClient(url, { mode });
+    try {
+        await o.page.close();
+        const app = await o.browser.newContext({ viewport: { width: 1024, height: 700 } });
+        await app.addInitScript(() => {
+            Object.defineProperty(Navigator.prototype, 'standalone', { configurable: true, get: () => true });
+            Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { configurable: true, get: () => 5 });
+        });
+        await app.addInitScript(`window.__SELKIES_STREAMING_MODE__ = '${mode}';`);
+        const open = async (): Promise<Page> => {
+            const page = await app.newPage();
+            page.on('dialog', (dialog) => { void dialog.dismiss(); });
+            await page.goto(url);
+            return page;
+        };
+        const left = await open();
+        res.check(`${name}: the app streams`, await video(left, mode) && await settled(1) === 1);
+        await hide(left, true);
+        const again = await open();
+        res.check(`${name}: opened again, it streams`, await video(again, mode));
+        let count = await settled(1);
+        res.check(`${name}: in the place of the page it left`, count === 1, `${count} sessions`);
+
+        const t = await launchClient(url, { mode });
+        res.check(`${name}: another device streams beside it`, await video(t.page, mode));
+        count = await settled(2);
+        res.check(`${name}: and both stay`, count === 2, `${count} sessions`);
+        await hide(again, true);
+        res.check(`${name}: with the app closed, that device takes the display`, await host.saw('owns the display now', 15));
+        const third = await open();
+        res.check(`${name}: opened a third time, it streams`, await video(third, mode));
+        count = await settled(2);
+        res.check(`${name}: again in the place of the page it left`, count === 2, `${count} sessions`);
+        res.check(`${name}: the other device's page goes on`, await streaming(t.page, mode));
+        await t.browser.close();
+    } finally {
+        await o.browser.close();
+        await host.stop();
+    }
+}
+
 const BLOCKS: Record<string, (res: Checks, host: Host) => Promise<void>> = {
     websockets: (r, h) => run(r, h, 'websockets'),
     webrtc: (r, h) => run(r, h, 'webrtc'),
@@ -657,6 +717,8 @@ const BLOCKS: Record<string, (res: Checks, host: Host) => Promise<void>> = {
     'inuse-wr': (r, h) => runInuse(r, h, 'webrtc'),
     older: runOlder,
     'frozen-wr': runFrozenWr,
+    homescreen: (r, h) => runHomeScreen(r, h, 'websockets'),
+    'homescreen-wr': (r, h) => runHomeScreen(r, h, 'webrtc'),
 };
 
 for (const [selector, block] of Object.entries(BLOCKS)) {

@@ -482,7 +482,13 @@ impl WebRtcService {
         {
             pipeline.set_video_bitrate(ceiling).await;
         }
-        if let Some(pipeline) = &pipeline {
+        let raised = key == "video_bitrate"
+            && self
+                .raise_to_ceiling(display, json_f64(&before).unwrap_or(0.0))
+                .await;
+        if let Some(pipeline) = &pipeline
+            && !raised
+        {
             pipeline.apply_setting(key, &value).await;
         }
         if key == "video_bitrate"
@@ -509,6 +515,88 @@ impl WebRtcService {
             s.set_str("encoder", value.as_str().unwrap_or("h264enc").to_string());
             s.encoder_client_set = true;
         }
+    }
+
+    /// Start a CBR display's stream toward a bitrate setting raised from `before` kbps, its pacers
+    /// sized for it ahead of the encoder; whether the raise was one, over a stream congestion
+    /// control steers to pages, which then sets the encoder's rate. Given the whole ceiling at
+    /// once, the encoder codes at it for up to a second against pacers sized for the old rate, and
+    /// then into a path that may carry a fraction of it.
+    async fn raise_to_ceiling(&self, display: &str, before: f64) -> bool {
+        let Some(pipeline) = self.pipeline(display) else {
+            return false;
+        };
+        let (lo, hi) = bitrate_range();
+        let before = before.clamp(lo, hi);
+        let steered = self.policy.lock().congestion_control;
+        let ceiling = self.rate_ceiling(display, steered, lo, hi);
+        if ceiling <= before {
+            return false;
+        }
+        let peers: Vec<(String, Peer)> = self
+            .engine
+            .peers
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.display_id == display)
+            .map(|(id, p)| (id.clone(), p.peer.clone()))
+            .collect();
+        for (_, peer) in &peers {
+            peer.set_encoder_bps((ceiling * 1000.0) as u64);
+        }
+        if peers.is_empty() || !steered || pipeline.rc_mode() != "cbr" {
+            return false;
+        }
+        let owned = peers.iter().any(|(id, _)| self.peer_owns(id));
+        let owners: Vec<&Peer> = peers
+            .iter()
+            .filter(|(id, _)| !owned || self.peer_owns(id))
+            .map(|(_, p)| p)
+            .collect();
+        // What the least of the owners' paths delivered bursts at, where each measured it.
+        let mut room = Some(f64::INFINITY);
+        for peer in &owners {
+            room = match (room, peer.burst().await) {
+                (Some(room), Some(burst)) => Some(room.min(burst)),
+                _ => None,
+            };
+        }
+        let current = pipeline.video_bitrate();
+        let counts = self.engine.video_budget_counts(display);
+        let (target, hold, shed) = {
+            let mut st = self.st.lock();
+            let steer = st.congestion.entry(display.to_string()).or_default();
+            let target = steer
+                .raised_kbps(current, before, ceiling, room.map(|bps| bps / 1000.0))
+                .round();
+            let hold = steer.holds_to_target();
+            let mut shed = None;
+            if current.round() >= before.round() {
+                steer.raise_ceiling(clock::monotonic());
+            }
+            if target > current.round() {
+                // The capture rate shed to the old rate's budget is no rate for this one's.
+                shed = st.shed_fps.remove(display);
+                if let Some(counts) = counts {
+                    st.budget_counts.insert(display.to_string(), counts);
+                }
+            }
+            (target, hold, shed)
+        };
+        if target <= current.round() {
+            return true;
+        }
+        for peer in &owners {
+            peer.raise_steered_bps((target * 1000.0) as u64);
+        }
+        if shed.is_some() {
+            pipeline.shed_framerate(None);
+        }
+        self.engine
+            .set_video_budget(display, Some(target * 1000.0), hold, pipeline.framerate());
+        info!(target: "webrtc", "Congestion control[{display}]: {current:.0} -> {target:.0} kbps toward a bitrate raised to {ceiling:.0}");
+        pipeline.set_video_bitrate(target).await;
+        true
     }
 
     /// Bring a display's stream down to a lowered bitrate setting at once, as its next congestion

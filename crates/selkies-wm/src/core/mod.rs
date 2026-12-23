@@ -675,6 +675,24 @@ impl Engine {
         }
     }
 
+    /// Carry an X11 client's pixel rectangle over to another scale, before the outputs are
+    /// published in its units: a rectangle placed from here on is in the new scale's pixels, and
+    /// the window is configured again even where its logical rectangle comes out the same.
+    pub(crate) fn x11_rescale(&mut self, id: WindowId, scale: i32, pixels: Rect) {
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let hints = win.pixel_resize.map(|grid| grid.hints).unwrap_or_default();
+        win.pixel_resize = (scale != 1).then(|| grab::PixelResize::new(scale, hints, pixels));
+        win.sent = None;
+    }
+
+    /// Whether a window's rectangle follows from its output: fullscreen, maximized, or tiled.
+    pub(crate) fn fitted(&self, id: WindowId) -> bool {
+        self.win(id)
+            .is_some_and(|win| win.fullscreen || win.maximized || win.tile.is_some())
+    }
+
     /// Place an X11 client's exact pixel rectangle when it carries a resize remainder.
     pub(crate) fn x11_place_pixels(&mut self, id: WindowId, rect: Rect) -> Option<Rect> {
         Some(self.windows.get_mut(&id)?.pixel_resize.as_mut()?.place(rect))
@@ -6966,6 +6984,51 @@ mod tests {
         pixels(&mut engine);
         engine.set_maximized(1, false);
         assert_eq!(pixels(&mut engine), odd);
+    }
+
+    /// A maximized window follows its output into another scale: the fit is placed in the new
+    /// scale's pixels, and configured though its logical rectangle stays the same.
+    #[test]
+    fn a_maximized_x11_window_is_placed_in_the_pixels_of_a_new_scale() {
+        for (logical, area) in [((1280, 720), "a wider output"), ((640, 360), "the same output")] {
+            let (mut engine, _) = engine();
+            engine.backend = Backend::X11;
+            let outputs = |w, h, scale| {
+                vec![OutputInfo {
+                    id: 0,
+                    rect: Rect::new(0, 0, w, h),
+                    workarea: Rect::new(0, 0, w, h),
+                    scale,
+                    primary: true,
+                }]
+            };
+            let mut out = Vec::new();
+            engine.handle(Event::Outputs(outputs(640, 360, 2.0)), &mut out);
+            open(&mut engine, 1, 300, 200);
+            engine.x11_size_hints(1, Default::default(), 2, Rect::new(20, 60, 600, 400));
+            engine.set_maximized(1, true);
+            let at_two = engine.windows[&1].rect;
+            let pixels = engine.x11_place_pixels(1, at_two).unwrap();
+            assert_eq!(pixels.w, 1280, "{area}");
+            assert!(engine.fitted(1));
+
+            engine.out.clear();
+            out.clear();
+            engine.x11_rescale(1, 1, pixels);
+            engine.handle(Event::Outputs(outputs(logical.0, logical.1, 1.0)), &mut out);
+            let fitted = engine.windows[&1].rect;
+            assert_eq!((fitted.w, fitted.bottom()), logical, "{area}");
+            assert!(
+                out.iter()
+                    .any(|c| matches!(c, Command::Configure { id: 1, rect, .. } if *rect == fitted)),
+                "{area}: configured again"
+            );
+            assert_eq!(
+                engine.x11_place_pixels(1, fitted),
+                None,
+                "{area}: a pixel is a logical unit"
+            );
+        }
     }
 
     /// A resize the engine drives itself configures once a stream frame: a motion inside the

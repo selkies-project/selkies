@@ -23,6 +23,7 @@
 #include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static const struct { unsigned short type, code; int value; } CYCLE[] = {
@@ -116,14 +117,14 @@ static int listed(const char *node) {
 }
 
 /* Whether `path`, and `fd` open on it, are the character device an evdev node
-   is, input major and the node's number as minor: SDL skips a node stat()
+   is, input major and the node's number from evdev's first minor: SDL skips a node stat()
    fails on and tells devices apart by st_rdev, and libinput matches an open
    fd to its node by fstat(). */
 static int forged(const char *path, int fd, int num) {
     struct stat by_path, by_link, by_fd;
     memset(&by_path, 0, sizeof by_path); memset(&by_link, 0, sizeof by_link); memset(&by_fd, 0, sizeof by_fd);
     int got = stat(path, &by_path) == 0 && lstat(path, &by_link) == 0 && fstat(fd, &by_fd) == 0;
-    dev_t want = makedev(13, (unsigned)num);
+    dev_t want = makedev(13, 64 + (unsigned)num);
     int ok = got && S_ISCHR(by_path.st_mode) && S_ISCHR(by_link.st_mode) && S_ISCHR(by_fd.st_mode) &&
              by_path.st_rdev == want && by_link.st_rdev == want && by_fd.st_rdev == want;
     dprintf(2, "node %s: stat %o %u:%u lstat %o %u:%u fstat %o %u:%u (%d)\n", path,
@@ -163,6 +164,9 @@ static int run_consumer(int rd, int wr) {
     dprintf(2, "identity: name='%s'(%d) vendor=%04x product=%04x(%d) BTN_A=%d absX[%d,%d](%d)\n",
             name, name_ok, id.vendor, id.product, id_ok, key_ok, ai.minimum, ai.maximum, abs_ok);
 
+    int clock = CLOCK_MONOTONIC;
+    int clock_ok = ioctl(fd, EVIOCSCLOCKID, &clock) == 0;
+
     char go = 1;
     if (write(wr, &go, 1) != 1) return 1;
 
@@ -183,24 +187,31 @@ static int run_consumer(int rd, int wr) {
                     { matched = 0; break; }
         }
     }
-    dprintf(2, "stream match=%d\n", matched);
+    /* Stamped as they were written, on the clock chosen above. */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long age = now.tv_sec - (long)win[NCYC - 1].input_event_sec;
+    clock_ok = clock_ok && age >= 0 && age <= 10;
+    dprintf(2, "stream match=%d age=%lds(%d)\n", matched, age, clock_ok);
     close(fd);
-    return (matched && name_ok && id_ok && key_ok && abs_ok && list_ok && node_ok) ? 0 : 1;
+    return (matched && clock_ok && name_ok && id_ok && key_ok && abs_ok && list_ok && node_ok) ? 0 : 1;
 }
 
 static volatile sig_atomic_t hold_stop;
 static void hold_onterm(int sig) { (void)sig; hold_stop = 1; }
 
-/* Creates a gamepad-capable device and holds it open, printing its node name,
+/* Creates a gamepad-capable device, or a tablet, and holds it open, printing its node name,
    so a separate udev/scan check can observe it. On a signal it closes the
    device (the graceful teardown that unlinks its socket) and exits. */
-static int run_hold(void) {
+static int run_hold(int tablet) {
     signal(SIGTERM, hold_onterm);
     signal(SIGINT, hold_onterm);
     int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK);
     if (fd < 0) { dprintf(2, "hold open: %s\n", strerror(errno)); return 1; }
     ioctl(fd, UI_SET_EVBIT, EV_KEY); ioctl(fd, UI_SET_EVBIT, EV_ABS); ioctl(fd, UI_SET_EVBIT, EV_SYN);
-    ioctl(fd, UI_SET_KEYBIT, BTN_GAMEPAD); ioctl(fd, UI_SET_KEYBIT, BTN_SOUTH); ioctl(fd, UI_SET_ABSBIT, ABS_X);
+    if (tablet) ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_PEN);
+    else { ioctl(fd, UI_SET_KEYBIT, BTN_GAMEPAD); ioctl(fd, UI_SET_KEYBIT, BTN_SOUTH); }
+    ioctl(fd, UI_SET_ABSBIT, ABS_X);
     struct uinput_setup us;
     memset(&us, 0, sizeof us);
     us.id.bustype = BUS_USB; us.id.vendor = 0x0aaa; us.id.product = 0x0bbb; us.id.version = 1;
@@ -281,7 +292,7 @@ static int run_watch(const char *self) {
    creator of one word size can be read by a consumer of the other, as the
    32-bit Steam client's virtual gamepads are read by 64-bit games. */
 int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "hold") == 0) return run_hold();
+    if (argc > 1 && strcmp(argv[1], "hold") == 0) return run_hold(argc > 2 && strcmp(argv[2], "tablet") == 0);
     if (argc > 1 && strcmp(argv[1], "watch") == 0) return run_watch(argv[0]);
     if (argc > 3 && strcmp(argv[1], "consume") == 0) return run_consumer(atoi(argv[2]), atoi(argv[3]));
     const char *peer = (argc > 2 && strcmp(argv[1], "peer") == 0) ? argv[2] : NULL;

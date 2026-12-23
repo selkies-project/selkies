@@ -336,6 +336,9 @@ impl InputHost for RtcInputHost {
         self.screens.compositor_adopted(self.service.clone());
     }
 
+    async fn input_capabilities_changed(&self) {
+        self.service.broadcast_display_config();
+    }
     fn session_screens_changed(&self) {
         let service = self.service.clone();
         tokio::spawn(async move {
@@ -502,7 +505,7 @@ async fn fetch(request: HttpRequest) -> Result<HttpResponse, String> {
     http.enforce_http(false);
     http.set_connect_timeout(Some(Duration::from_secs(5)));
     let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()
+        .with_provider_and_native_roots(rustls::crypto::aws_lc_rs::default_provider())
         .map_err(|e| e.to_string())?
         .https_or_http()
         .enable_http1()

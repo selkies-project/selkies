@@ -462,7 +462,8 @@ async fn the_wait_for_a_session_bus_ends_at_its_limit_in_its_process() {
     let started = tokio::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        apply_once_session_has_bus("xfce4-session".into(), 120, limit),
+        // No other test's session, which this one would find and write to.
+        apply_once_session_has_bus("no-such-session".into(), 120, limit),
     )
     .await
     .expect("the wait ends at its limit");

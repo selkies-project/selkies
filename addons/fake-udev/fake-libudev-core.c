@@ -106,8 +106,8 @@ static void fake_udev_logging_init_if_needed(void) {
 
 #define NUM_VIRTUAL_GAMEPADS 4
 #define VIRTUAL_EVENT_ID_BASE 1000
-#define INPUT_MAJOR 13
 #define EVDEV_MINOR_BASE 64
+#define INPUT_MAJOR 13
 
 #define FAKE_UDEV_SOCKET_DIR_FALLBACK "/tmp/selkies-%u"
 /* The inotify read buffer must hold at least one max-length record or read()
@@ -518,6 +518,7 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     def->id = num - VIRTUAL_EVENT_ID_BASE;
 
     int is_js = udyn_bit(d->keybits, BTN_GAMEPAD, KEY_MAX) || udyn_bit(d->keybits, BTN_JOYSTICK, KEY_MAX);
+    int is_tablet = udyn_bit(d->keybits, BTN_TOOL_PEN, KEY_MAX) && udyn_bit(d->absbits, ABS_X, ABS_MAX);
     int is_mouse = udyn_bit(d->evbits, EV_REL, EV_MAX) && udyn_bit(d->keybits, BTN_MOUSE, KEY_MAX);
     int is_key = udyn_bit(d->evbits, EV_KEY, EV_MAX) && udyn_bit(d->keybits, KEY_A, KEY_MAX);
     int is_accel = udyn_bit(d->propbits, INPUT_PROP_ACCELEROMETER, INPUT_PROP_MAX);
@@ -545,6 +546,7 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     def->input_parent_properties[0] = (key_value_pair_t){"ID_INPUT", "1"};
     def->input_parent_properties[1] = is_accel ? (key_value_pair_t){"ID_INPUT_ACCELEROMETER", "1"}
                                     : is_js ? (key_value_pair_t){"ID_INPUT_JOYSTICK", "1"}
+                                    : is_tablet ? (key_value_pair_t){"ID_INPUT_TABLET", "1"}
                                     : is_mouse ? (key_value_pair_t){"ID_INPUT_MOUSE", "1"}
                                     : is_key ? (key_value_pair_t){"ID_INPUT_KEYBOARD", "1"}
                                     : (key_value_pair_t){NULL, NULL};
@@ -563,6 +565,8 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
         def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_JOYSTICK", "1"};
         if (udyn_bit(d->keybits, BTN_GAMEPAD, KEY_MAX))
             def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_GAMEPAD", "1"};
+    } else if (is_tablet) {
+        def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_TABLET", "1"};
     } else if (is_mouse) {
         def->event_properties[k++] = (key_value_pair_t){"ID_INPUT_MOUSE", "1"};
     } else if (is_key) {
@@ -1164,6 +1168,13 @@ struct udev_device *udev_device_new_from_devnum(struct udev *udev, char type, de
             if (devnum == virtual_devnum(def, VIRTUAL_TYPE_EVENT)) {
                 return virtual_device_new(udev, def, VIRTUAL_TYPE_EVENT);
             }
+        }
+        char sysname[32];
+        virtual_device_node_type_t node;
+        snprintf(sysname, sizeof(sysname), "event%d", (int)minor(devnum) - EVDEV_MINOR_BASE);
+        const virtual_gamepad_definition_t *dyn = find_virtual_node_by_sysname(sysname, &node);
+        if (dyn && devnum == virtual_devnum(dyn, node)) {
+            return virtual_device_new(udev, dyn, node);
         }
     }
     if (!udev->real) {

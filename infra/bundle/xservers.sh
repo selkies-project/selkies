@@ -15,14 +15,16 @@
 # xvfb-hotplug-outputs gives the server spare outputs with CRTCs of their own
 # that Selkies plugs in as a display is added; xvfb-syncobj-present lets a DRI3
 # client synchronize its presents explicitly, as the NVIDIA driver's must;
-# xvfb-vblank-rate runs the vblank the server fakes at the rate the session is
-# captured at, to the millihertz; xvfb-vidmode tells a GLX client that rate
-# through XFree86-VidModeExtension, which Mesa's glXGetMscRateOML reads;
-# xvfb-zero-copy-semaphore signals a GPU semaphore the capture shares with
-# glamor after its blit, so the encoder waits for it on the GPU rather than on
-# the CPU; and xvfb-zero-copy-shared-framebuffer keeps a system-memory screen in
-# a memfd the capture reads in place, told where it changed without a round
-# trip. The bundle and the images run this one build (addons/base installs it).
+# xvfb-tablet adds a stylus and an eraser XTEST drives, so a browser's pen
+# keeps its pressure and tilt; xvfb-vblank-rate runs the vblank the server
+# fakes at the rate the session is captured at, to the millihertz;
+# xvfb-vidmode tells a GLX client that rate through XFree86-VidModeExtension,
+# which Mesa's glXGetMscRateOML reads; xvfb-zero-copy-semaphore signals a GPU
+# semaphore the capture shares with glamor after its blit, so the encoder
+# waits for it on the GPU rather than on the CPU; and
+# xvfb-zero-copy-shared-framebuffer keeps a system-memory screen in a memfd
+# the capture reads in place, told where it changed without a round trip. The
+# bundle and the images run this one build (addons/base installs it).
 #
 # The servers run beside the host's GPU driver in one process (glamor loads the
 # host's EGL, and with it the libraries that driver links), so they carry no
@@ -77,12 +79,12 @@ fetch() {
         case "$1" in
             # X.Org's CDN, and the host behind it, which answers GitHub's runners unevenly
             https://www.x.org/releases/*)
-                FETCH_ATTEMPTS=3 sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" \
+                FETCH_ATTEMPTS=3 sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" "$2" \
                     || sh "${REPO}/scripts/ci/fetch.sh" \
                         "https://xorg.freedesktop.org/archive/${1#https://www.x.org/releases/}" \
-                        "${CACHE}/${name}.part" || return 1
+                        "${CACHE}/${name}.part" "$2" || return 1
                 ;;
-            *) sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" || return 1 ;;
+            *) sh "${REPO}/scripts/ci/fetch.sh" "$1" "${CACHE}/${name}.part" "$2" || return 1 ;;
         esac
         mv "${CACHE}/${name}.part" "${CACHE}/${name}" || return 1
     fi
@@ -289,8 +291,10 @@ EOF
 # install under /etc and /usr/share, each finding the others beside it
 mkdir -p "${TREE}/lib/selkies"
 if [ "${LIBC}" = gnu ]; then
-    d="$(fetch https://gitlab.freedesktop.org/glvnd/libglvnd/-/archive/v1.7.0/libglvnd-v1.7.0.tar.gz \
-        2b6e15b06aafb4c0b6e2348124808cbd9b291c647299eaaba2e3202f51ff2f3d)"
+    # From its GitHub mirror, the same commit: GitLab makes the archive anew, and not all of its
+    # servers make the same bytes of it
+    d="$(fetch https://github.com/NVIDIA/libglvnd/archive/refs/tags/v1.7.0.tar.gz \
+        073e7292788d4d3eeb45ea6c7bdcce9bfdb3b3eef8d7dbd47f2f30dce046ef98 libglvnd-1.7.0)"
     meson setup "${d}/build" "${d}" --prefix=/usr --sysconfdir=/etc --libdir=lib \
         --buildtype=release --wrap-mode=nodownload -Dx11=disabled -Dglx=disabled -Dheaders=false
     DESTDIR="${BUILD}/glvnd" ninja -C "${d}/build" install > /dev/null

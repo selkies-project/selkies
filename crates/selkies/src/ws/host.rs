@@ -136,6 +136,9 @@ pub trait CaptureHandle: StreamSource + Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<Arc<FrameBatch>>;
     fn is_capturing(&self) -> bool;
     fn request_idr_frame(&self);
+    /// Every tile of the still screen again (`ScreenCapture::request_still`), of a capture that
+    /// sends any.
+    fn request_still(&self) {}
     /// A frame a client lost, or a relay `withheld`: the encoder predicts past it.
     fn invalidate_reference(&self, frame_id: u16, withheld: bool);
     /// Every client holds the frame, or where not `held` was handed it.

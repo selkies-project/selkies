@@ -17,15 +17,20 @@
 // what shows the check reads the overlay and not a video that happens to be
 // exact. WebKit's WebRTC cells hold it to the 4:2:0 picture with no tiles,
 // which its Linux ports do not ask for there. A Wayland session encodes in
-// software, since a zero-copy session sends no tiles; an X11 one on the encode
-// node, and on the software encoder with a -cpu suffix, where the capture
-// converts the shared framebuffer to planes and copies the pixels only for a
-// refresh. A -dpr2 suffix shows the stream on a page of two device pixels to
-// the CSS pixel, one stream pixel to each, on X11, whose screen a page's scale
-// leaves unscaled. The tiles' canvas is held to the box of the element showing
-// the video as well. A -toggled suffix leaves the server on its default (off)
+// software, and with a -gpu suffix on the encode node, where the capture is
+// zero-copy and the still frame is read back off the GPU, or skipped where the
+// host has no such session; an X11 one on the encode node, and on the software
+// encoder with a -cpu suffix, where the capture converts the shared framebuffer
+// to planes and copies the pixels only for a refresh. A -dpr2 suffix shows the
+// stream on a page of two device pixels to the CSS pixel, one stream pixel to
+// each: X11's screen a page's scale leaves unscaled, and Wayland's output takes
+// the scale, its client painting two pixels to each of its surface's. A -two
+// suffix opens a second display beside the first, each with a picture of its
+// own, and changes one of them: the other keeps its tiles. The tiles' canvas is
+// held to the box of the element showing the video as well. A -toggled suffix leaves the server on its default (off)
 // and turns the setting on from the page, as the dashboard's switch does: the
-// display's capture restarts with the tiles.
+// display's capture restarts with the tiles; and off again at the end, where
+// the tiles both pages show go at once rather than cover the video for good.
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -76,18 +81,31 @@ function expected(rects: readonly Rect[], background: number, x: number, y: numb
     return color;
 }
 
+/** Where a pattern is painted: on X11 at the display's place on the root window. */
+interface Target {
+    wayland: boolean;
+    /** The X display, where it is not the test display. */
+    display?: string;
+    /** The Wayland output's index, and the pixels it has to each of a surface's. */
+    output?: number;
+    scale?: number;
+    /** The X11 display's left edge on the root window. */
+    left?: number;
+}
+
 /** Paints the pattern on the server, until released. */
-async function paint(host: Host, wayland: boolean, rects: readonly Rect[]): Promise<Held> {
-    if (wayland) {
+async function paint(host: Host, target: Target, rects: readonly Rect[]): Promise<Held> {
+    if (target.wayland) {
         const hex = (c: number): string => `ff${c.toString(16).padStart(6, '0')}`;
         const obs = await host.observe(WL_SOCKET, {
             WLOBS_DURATION: '300', WLOBS_FILL: hex(WL_FILL),
+            WLOBS_OUTPUT: String(target.output ?? 0), WLOBS_SCALE: String(target.scale ?? 1),
             WLOBS_BLOCK: rects.map(([x, y, w, h, c]) => `${x},${y},${w},${h},${hex(c)}`).join(';'),
         });
         await obs.ready(20);
         return obs;
     }
-    return host.paint(rects.map(([x, y, w, h, c]) => [x, y, w, h, c]));
+    return host.paint(rects.map(([x, y, w, h, c]) => [x + (target.left ?? 0), y, w, h, c]), undefined, target.display);
 }
 
 interface Box { left: number; top: number; width: number; height: number }
@@ -167,8 +185,26 @@ async function colorAt(page: Page, place: Placement, dpr: number, x: number, y: 
     return rgbAt(shot, 0, 0);
 }
 
-async function drive(res: Checks, host: Host, url: string, tag: string, engine: Engine, mode: string, wayland: boolean, on: boolean, dpr: number, toggle: boolean): Promise<void> {
+/** Turns the setting on or off from the page, as the dashboard's switch does. */
+async function setLossless(page: Page, on: boolean): Promise<void> {
+    await within(page.evaluate((video_lossless_still: boolean) =>
+        window.postMessage({ type: 'settings', settings: { video_lossless_still } }, window.location.origin), on));
+}
+
+/** Whether the capture is rendered and encoded on one GPU, a skip where the host has none to do so. */
+async function zeroCopy(res: Checks, host: Host, tag: string): Promise<boolean> {
+    const ran = await host.saw('[Wayland] Zero-copy capture', 5);
+    if (!ran) res.skip(`[${tag}] a zero-copy session's still screen shows its exact colors`, 'the capture is not zero-copy here: no GPU to render and encode on');
+    return ran;
+}
+
+/** The server's line once the switch restarts the display's capture. */
+const restarts = (mode: string, on: boolean): string => mode === 'webrtc'
+    ? `video_lossless_still -> ${on}; restarting screen capture` : 'Restarting its capture stream';
+
+async function drive(res: Checks, host: Host, url: string, tag: string, engine: Engine, mode: string, wayland: boolean, on: boolean, dpr: number, toggle: boolean, gpu: boolean): Promise<void> {
     const background = wayland ? WL_FILL : 0;
+    const target: Target = { wayland, scale: dpr };
     // Firefox answers an H.264 m-line only from the profile carrying the OpenH264 plugin.
     const persistent = engine === 'firefox' && mode === 'webrtc';
     // A Firefox screenshot snapshots the worker's OffscreenCanvas from the page thread, and on the
@@ -188,20 +224,20 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         const video = await plays();
         res.check(`[${tag}] the stream plays`, Boolean(video), video);
         if (!video) return;
+        if (gpu && !await zeroCopy(res, host, tag)) return;
         // The stream at the page's own size, one pixel to each device pixel.
         let place = await fitted(page, dpr);
         res.check(`[${tag}] the stream shows one pixel to each device pixel`, oneToOne(place, dpr), place);
         if (!oneToOne(place, dpr)) return;
         if (toggle) {
             const from = await host.mark();
-            await within(page.evaluate("window.postMessage({type: 'settings', settings: {video_lossless_still: true}}, window.location.origin)"));
-            const restart = mode === 'webrtc' ? 'video_lossless_still -> true; restarting screen capture' : 'Restarting its capture stream';
-            res.check(`[${tag}] the page's switch restarts the display's capture`, await host.saw(restart, 10, from), restart);
+            await setLossless(page, true);
+            res.check(`[${tag}] the page's switch restarts the display's capture`, await host.saw(restarts(mode, true), 10, from), restarts(mode, true));
             await sleep(2000);
         }
 
         const first = pattern(false);
-        held.push(await paint(host, wayland, first));
+        held.push(await paint(host, target, first));
         if (!on || (engine === 'webkit' && mode === 'webrtc')) {
             await sleep(3000);
             const seen = await compare(page, place, dpr, first, background);
@@ -236,7 +272,7 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         // and is exact again once still.
         const changed = pattern(true);
         // X11 paints the change over the windows standing; Wayland's surface is replaced whole.
-        held.push(await paint(host, wayland, wayland ? changed : [CHANGE]));
+        held.push(await paint(host, target, wayland ? changed : [CHANGE]));
         if (wayland) await held.shift()?.release();
         const [cx, cy, cw, ch, cc] = CHANGE;
         const want = [cc >> 16, (cc >> 8) & 0xff, cc & 0xff];
@@ -255,18 +291,51 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
         res.check(`[${tag}] the changed pattern shows its exact colors again within ${EXACT_S + SLACK_S} s of going still`,
             again !== null && again <= EXACT_S + SLACK_S + (showsAfter ?? 0), { again, ...after });
 
-        // A second page joining the stream is sent the whole picture too, which the first holds already.
+        // A second page joining the stream is sent the whole picture too, which the first holds already
+        // and keeps through the key frame the second is given.
+        const firstPlace = place;
+        let joining = true;
+        const kept = (async (): Promise<Compared & { looks: number }> => {
+            let looks = 0;
+            for (;;) {
+                const was = await compare(page, firstPlace, dpr, changed, background);
+                looks++;
+                if (was.off > 0 || !joining) return { ...was, looks };
+                await sleep(30);
+            }
+        })();
         const second = await ctx.newPage();
         await second.goto(`${url}/`, { waitUntil: 'load' });
         const joined = mode === 'webrtc' ? await waitWrVideo(second, 45) : await waitWsVideo(second, 45);
         const there = joined ? await fitted(second, dpr) : null;
+        const [joinedExact, seenJoined] = oneToOne(there, dpr)
+            ? await waitExact(second, there, dpr, changed, background, EXACT_S + SLACK_S + 5) : [null, null];
+        joining = false;
+        const stood = await kept;
         if (!oneToOne(there, dpr)) {
             res.check(`[${tag}] a second page plays the stream, one pixel to each device pixel`, false, { joined, there });
             return;
         }
-        const [joinedExact, seenJoined] = await waitExact(second, there, dpr, changed, background, EXACT_S + SLACK_S + 5);
+        res.check(`[${tag}] the first page keeps its exact colors as a second one joins`, stood.off === 0, stood);
         res.check(`[${tag}] a second page joining shows the exact colors within ${EXACT_S + SLACK_S} s`,
             joinedExact !== null && joinedExact <= EXACT_S + SLACK_S, { joinedExact, ...seenJoined });
+        if (!toggle) return;
+
+        // Off again: the capture restarts without the tiles, and the pages show its video alone.
+        const from = await host.mark();
+        await setLossless(page, false);
+        res.check(`[${tag}] the page's switch off restarts the display's capture`, await host.saw(restarts(mode, false), 10, from), restarts(mode, false));
+        await sleep(2000);
+        // The pattern's first picture again, over the change the tiles hold.
+        held.push(await paint(host, target, first));
+        await sleep(2000);
+        for (const [name, shownOn, at] of [['the page', page, place], ['the second page', second, there]] as const) {
+            const overlay = (await placement(shownOn))?.overlay ?? null;
+            const [cx2, cy2, cw2, ch2] = CHANGE;
+            const got = await colorAt(shownOn, at, dpr, cx2 + (cw2 >> 1), cy2 + (ch2 >> 1));
+            const stale = got.every((v, i) => Math.abs(v - want[i]) <= 40);
+            res.check(`[${tag}] with the setting off again ${name} shows the video, no tile left over it`, overlay === null && !stale, { overlay, got });
+        }
     } finally {
         for (const h of held) await h.release();
         const closer = browser ?? ctx;
@@ -274,32 +343,80 @@ async function drive(res: Checks, host: Host, url: string, tag: string, engine: 
     }
 }
 
+/** Two displays side by side, each still screen exact, and one's change leaving the other's tiles. */
+async function driveTwo(res: Checks, host: Host, url: string, tag: string, mode: string, wayland: boolean, display: string | undefined, gpu: boolean): Promise<void> {
+    const background = wayland ? WL_FILL : 0;
+    const browser = await launchBrowser('chromium');
+    const held: Held[] = [];
+    try {
+        const shown: { name: string; page: Page; place: Placement; target: Target }[] = [];
+        for (const [i, [name, hash]] of ([['the first display', ''], ['the second display', '#display2-right']] as const).entries()) {
+            const ctx = await browser.newContext({ viewport: FRAME });
+            await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
+            const page = await ctx.newPage();
+            await page.goto(`${url}/${hash}`, { waitUntil: 'load' });
+            const video = mode === 'webrtc' ? await waitWrVideo(page, 45) : await waitWsVideo(page, 45);
+            const place = video ? await fitted(page, 1) : null;
+            res.check(`[${tag}] ${name} plays, one pixel to each device pixel`, oneToOne(place, 1), { video, place });
+            if (!oneToOne(place, 1)) return;
+            shown.push({ name, page, place, target: { wayland, output: i, left: i * FRAME.width, ...(display ? { display } : {}) } });
+        }
+        if (gpu && !await zeroCopy(res, host, tag)) return;
+        // The second display's picture is the other's with the change painted.
+        const pictures = [pattern(false), pattern(true)];
+        for (const [i, { target }] of shown.entries()) held.push(await paint(host, target, pictures[i]));
+        for (const [i, { name, page, place }] of shown.entries()) {
+            const [took, seen] = await waitExact(page, place, 1, pictures[i], background, EXACT_S + SLACK_S + 5);
+            res.check(`[${tag}] ${name} shows the exact colors of its own picture within ${EXACT_S + SLACK_S} s`, took !== null && took <= EXACT_S + SLACK_S, { took, ...seen });
+        }
+        // The first display changes to the second's picture: it alone clears its tiles and is exact again.
+        const [first, second] = shown;
+        held.push(await paint(host, first.target, wayland ? pictures[1] : [CHANGE]));
+        const kept = await compare(second.page, second.place, 1, pictures[1], background);
+        res.check(`[${tag}] ${second.name} keeps its exact colors as the first one changes`, kept.off === 0, kept);
+        const [again, after] = await waitExact(first.page, first.place, 1, pictures[1], background, EXACT_S + SLACK_S + 5);
+        res.check(`[${tag}] ${first.name} shows its exact colors again within ${EXACT_S + SLACK_S} s of the change`, again !== null && again <= EXACT_S + SLACK_S, { again, ...after });
+        const still = await compare(second.page, second.place, 1, pictures[1], background);
+        res.check(`[${tag}] ${second.name} still shows them`, still.off === 0, still);
+    } finally {
+        for (const h of held) await h.release();
+        await closeBrowser(browser);
+    }
+}
+
 // One backend, transport and engine per run, as the browser matrix is driven;
 // an -off suffix drives the setting off, a -cpu one the software encoder, a
-// -dpr2 one a page of two device pixels to the CSS pixel.
+// -dpr2 one a page of two device pixels to the CSS pixel, a -gpu one Wayland's
+// zero-copy session, a -two one two displays; -gpu goes with the others.
 const SELECTORS = ['x11-ws-chromium', 'x11-ws-firefox', 'x11-ws-webkit', 'x11-wr-chromium', 'x11-wr-firefox', 'x11-wr-webkit',
     'wl-ws-chromium', 'wl-ws-firefox', 'wl-ws-webkit', 'wl-wr-chromium', 'wl-wr-firefox', 'wl-wr-webkit',
     'x11-ws-chromium-cpu', 'x11-wr-chromium-cpu', 'x11-ws-chromium-dpr2', 'x11-wr-firefox-dpr2', 'x11-ws-firefox-dpr2',
     'x11-ws-webkit-dpr2', 'x11-wr-chromium-dpr2', 'x11-ws-chromium-off', 'wl-wr-chromium-off',
-    'x11-ws-chromium-toggled', 'x11-wr-chromium-toggled'];
+    'x11-ws-chromium-toggled', 'x11-wr-chromium-toggled', 'wl-ws-chromium-toggled', 'wl-wr-chromium-toggled',
+    'wl-ws-chromium-dpr2', 'wl-wr-chromium-dpr2', 'x11-ws-chromium-two', 'x11-wr-chromium-two', 'wl-ws-chromium-two', 'wl-wr-chromium-two',
+    'wl-ws-chromium-gpu', 'wl-wr-chromium-gpu', 'wl-ws-chromium-gpu-toggled', 'wl-wr-chromium-gpu-toggled',
+    'wl-ws-chromium-gpu-dpr2', 'wl-wr-chromium-gpu-dpr2', 'wl-ws-chromium-gpu-two', 'wl-wr-chromium-gpu-two'];
 
 for (const selector of SELECTORS) {
     test(selector, async () => {
-        const [backend, transport, engine, suffix] = selector.split('-');
-        const off = suffix === 'off';
+        const [backend, transport, engine, ...suffixes] = selector.split('-');
+        const [off, gpu, two, toggled] = ['off', 'gpu', 'two', 'toggled'].map((s) => suffixes.includes(s));
+        const dpr = suffixes.includes('dpr2') ? 2 : 1;
         const wayland = backend === 'wl';
         const mode = transport === 'wr' ? 'webrtc' : 'websockets';
         const res = new Checks(`still-lossless-${selector}`);
         const env: Record<string, string> = { SELKIES_ENCODER: 'h264enc' };
-        if (wayland || suffix === 'cpu') env.SELKIES_USE_CPU = 'true';
-        const toggled = suffix === 'toggled';
+        if ((wayland && !gpu) || suffixes.includes('cpu')) env.SELKIES_USE_CPU = 'true';
         if (!toggled) env.SELKIES_VIDEO_LOSSLESS_STILL = off ? 'false' : 'true';
         const host = new Host(suiteOf(import.meta.filename));
         try {
-            const { url } = await host.start({ label: selector, mode, wayland, env });
+            // Two X11 displays share one root window, which the test display may be too small for.
+            const xvfb = two && !wayland ? await host.xvfb(4096, 2160) : null;
+            const { url } = await host.start({ label: selector, mode, wayland, env, ...(xvfb ? { display: xvfb.display } : {}) });
             try {
                 const name: Engine = engine === 'firefox' ? 'firefox' : engine === 'webkit' ? 'webkit' : 'chromium';
-                await drive(res, host, url, selector, name, mode, wayland, !off, suffix === 'dpr2' ? 2 : 1, toggled);
+                if (two) await driveTwo(res, host, url, selector, mode, wayland, xvfb?.display, gpu);
+                else await drive(res, host, url, selector, name, mode, wayland, !off, dpr, toggled, gpu);
             } finally {
                 await host.stop();
             }

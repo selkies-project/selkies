@@ -796,13 +796,17 @@ fn nvenc_rate_ceiling(codec: Codec) -> u32 {
 /// where the driver's own choice splits only from 4K. HEVC splits from a 4K picture, which the
 /// driver's choice splits on Ada but not on Pascal: a GTX 1080 encodes the 2160p frame in 10.3 ms
 /// rather than 16.1, more than 5% of the 81 ms such a session measures glass to glass, for 2.5 dB
-/// of PSNR on scrolling text. Below 4K a split saves HEVC about a millisecond for up to 2.3 dB,
-/// so the driver decides there, and H.264 never splits. The forced mode cuts two strips on three
-/// engines as on two, so AV1 asks for three there: an L40S encodes a 1080p frame in 1.45 ms
-/// rather than 1.62 and a 2160p one in 4.2 rather than 5.3, coding better in five of six rows
-/// (up to 1.5 dB on text) and 0.5 dB worse in one, where HEVC's third strip saves nothing at 4K
-/// and costs 0.1 to 0.2 dB. Before API 12.1 the field's bits are another flag's, so an older
-/// session leaves them clear.
+/// of PSNR on scrolling text. Below 4K a split saves HEVC about a millisecond for up to 2.3 dB, so
+/// the driver decides there. H.264 is the driver's choice at every size: an L40 cuts it in two at
+/// 4K, 5.3 ms a frame rather than 8.7, and not at 3584x2016 or under. Forced in two at those
+/// sizes, it codes a frame sooner, in 1.6 ms rather than 2.4 at 1080p and 4.6 rather than 7.6 at
+/// 3584x2016, but 0.2 to 3.3 dB worse at the same target, a scrolling page the most, and the
+/// largest frame of a scrolling text up to 2.7 times the size. The forced mode cuts two strips on
+/// three engines as on two, so AV1 asks for three there: an L40S encodes a 1080p frame in 1.45 ms
+/// rather than 1.62 and a 2160p one in 4.2 rather than 5.3, coding better in five of six rows (up
+/// to 1.5 dB on text) and 0.5 dB worse in one, where HEVC's third strip saves nothing at 4K and
+/// costs 0.1 to 0.2 dB. Before API 12.1 the field's bits are another flag's, so an older session
+/// leaves them clear.
 fn split_mode(
     codec: Codec,
     width: u32,

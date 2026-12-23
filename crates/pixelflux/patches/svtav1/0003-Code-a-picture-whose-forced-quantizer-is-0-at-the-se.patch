@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: thelamer <ryankuba@gmail.com>
 Date: Wed, 11 Nov 2026 16:48:21 -0500
-Subject: [PATCH 3/3] Code a picture whose forced quantizer is 0 at the
+Subject: [PATCH 3/5] Code a picture whose forced quantizer is 0 at the
  sequence's
 
 use_qp_file forces the quantizer of every picture, so a caller that names one for some pictures

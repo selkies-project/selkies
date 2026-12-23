@@ -17,6 +17,7 @@ ignore:
   - crates/selkies-suites
   - crates/xtask
   - crates/selkies-rtc/vendor
+  - crates/pixelflux/vendor
   - "**/tests/**"
   - tests
   - docs

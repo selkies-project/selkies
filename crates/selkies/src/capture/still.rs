@@ -14,10 +14,11 @@
 //! every block changed before it went is dropped, the rest of one on its way as well. A page that
 //! joins none takes whole tiles, each once it took the one before.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 use bytes::Bytes;
+use pixelflux::sink::StillUpdate;
 
 /// The opcode of a still message (`ws::protocol::OPCODE_STILL`).
 const OPCODE: u8 = 0x08;
@@ -76,9 +77,24 @@ struct Queue {
     parts: bool,
     /// The refresh a tile of which went whole, until its end did.
     open: Option<u32>,
+    /// The blocks the page holds, or will once what is queued went.
+    held: HashSet<[usize; 2]>,
+    /// The page missed no update since its last reset, so it shows nothing `held` leaves out.
+    follows: bool,
+    /// The refresh a tile of which was queued, until its end was.
+    begun: Option<u32>,
+    /// The display the page follows (`follow`).
+    display: String,
 }
 
-/// A page's still tiles waiting for room on its path.
+/// The blocks a rectangle reaches.
+fn blocks(rect: [u16; 4]) -> impl Iterator<Item = [usize; 2]> + use<> {
+    let [x, y, w, h] = rect.map(usize::from);
+    let columns = x / BLOCK..(x + w).div_ceil(BLOCK);
+    (y / BLOCK..(y + h).div_ceil(BLOCK)).flat_map(move |by| columns.clone().map(move |bx| [bx, by]))
+}
+
+/// A page's still tiles waiting for room on its path, and what it holds of the still screen.
 #[derive(Default)]
 pub struct StillTiles {
     queue: parking_lot::Mutex<Queue>,
@@ -95,9 +111,61 @@ impl StillTiles {
         self.queue.lock().parts
     }
 
+    /// One update, as `message`: a tile is queued unless the page holds all of it, and the rest
+    /// go at once where this returns true. A reset drops the tiles queued, and so does a restart
+    /// for a page that missed an update, to which it is a reset; one that follows the screen
+    /// keeps what it holds, all of it still shown.
+    pub fn take(&self, update: &StillUpdate, message: &Bytes) -> bool {
+        match update {
+            StillUpdate::Tile {
+                stamp, rect, more, ..
+            } => {
+                let mut queue = self.queue.lock();
+                let fresh = blocks(*rect).fold(false, |fresh, b| queue.held.insert(b) | fresh);
+                // The page shows a refresh once the tile that ends it came.
+                let ends = !more && queue.begun == Some(*stamp);
+                if fresh || ends {
+                    queue.begun = more.then_some(*stamp);
+                    drop(queue);
+                    self.push(message.clone(), *stamp, *rect, *more);
+                }
+                false
+            }
+            StillUpdate::Clear { stamp, rects, .. } => {
+                let mut queue = self.queue.lock();
+                for b in rects.iter().copied().flat_map(blocks) {
+                    queue.held.remove(&b);
+                }
+                drop(queue);
+                self.clear(*stamp, rects);
+                true
+            }
+            StillUpdate::Restart { .. } if self.queue.lock().follows => false,
+            StillUpdate::Reset { .. } | StillUpdate::Restart { .. } => {
+                self.reset();
+                true
+            }
+        }
+    }
+
+    /// The page missed an update: the next restart resets it.
+    pub fn miss(&self) {
+        let mut queue = self.queue.lock();
+        queue.follows = false;
+        queue.held.clear();
+    }
+
+    /// The updates that follow are `display`'s: a page that followed another missed some.
+    pub fn follow(&self, display: &str) {
+        if self.queue.lock().display != display {
+            self.miss();
+            display.clone_into(&mut self.queue.lock().display);
+        }
+    }
+
     /// Queue a tile's `message`, the pixels of `rect` at frame `stamp`; `more` of its refresh
     /// follow.
-    pub fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
+    fn push(&self, message: Bytes, stamp: u32, rect: [u16; 4], more: bool) {
         let [x, y, w, h] = rect.map(usize::from);
         let (x0, y0) = (x / BLOCK, y / BLOCK);
         let (x1, y1) = ((x + w).div_ceil(BLOCK), (y + h).div_ceil(BLOCK));
@@ -113,15 +181,18 @@ impl StillTiles {
     }
 
     /// Drop every tile queued: a reset made them stale.
-    pub fn reset(&self) {
+    fn reset(&self) {
         let mut queue = self.queue.lock();
         queue.tiles.clear();
         queue.open = None;
+        queue.begun = None;
+        queue.held.clear();
+        queue.follows = true;
     }
 
     /// Frame `stamp` changed `rects`: drop the tiles nothing of which shows any more, for a page
     /// that joins parts. A refresh that loses its last tile so is ended behind what is left of it.
-    pub fn clear(&self, stamp: u32, rects: &[[u16; 4]]) {
+    fn clear(&self, stamp: u32, rects: &[[u16; 4]]) {
         let mut queue = self.queue.lock();
         if !queue.parts {
             return;
@@ -356,6 +427,87 @@ mod tests {
             joined(&sent).0,
             [message(1, 2500), message(2, 900)],
             "each whole, in order"
+        );
+    }
+
+    /// What the updates send at once, by kind, and how many tiles they leave queued.
+    fn taken(tiles: &StillTiles, updates: &[StillUpdate]) -> (Vec<u8>, usize) {
+        let before = tiles.queue.lock().tiles.len();
+        let sent = updates
+            .iter()
+            .filter_map(|u| {
+                let message = crate::ws::protocol::still_message(u);
+                tiles.take(u, &message).then(|| message[1])
+            })
+            .collect();
+        (sent, tiles.queue.lock().tiles.len().saturating_sub(before))
+    }
+
+    fn tile(stamp: u32, y: u16, more: bool) -> StillUpdate {
+        StillUpdate::Tile {
+            stamp,
+            width: 64,
+            height: 48,
+            rect: [0, y, 64, 16],
+            png: vec![1; 100],
+            more,
+        }
+    }
+
+    fn restart(stamp: u32) -> StillUpdate {
+        StillUpdate::Restart {
+            stamp,
+            width: 64,
+            height: 48,
+        }
+    }
+
+    #[test]
+    fn a_restart_sends_a_page_only_the_tiles_it_does_not_hold() {
+        let screen = |stamp| {
+            [
+                tile(stamp, 0, true),
+                tile(stamp, 16, true),
+                tile(stamp, 32, false),
+            ]
+        };
+        let page = StillTiles::default();
+        assert_eq!(
+            taken(&page, &[restart(1)]),
+            (vec![2], 0),
+            "a page that joins is reset"
+        );
+        assert_eq!(taken(&page, &screen(1)), (vec![], 3));
+        assert_eq!(taken(&page, &[restart(2)]), (vec![], 0), "then follows");
+        assert_eq!(
+            taken(&page, &screen(2)),
+            (vec![], 0),
+            "and holds every tile"
+        );
+        // A change behind the middle tile: it goes, and the end the page waits for with it.
+        let clear = StillUpdate::Clear {
+            stamp: 3,
+            width: 64,
+            height: 48,
+            rects: vec![[16, 16, 16, 16]],
+        };
+        assert_eq!(taken(&page, &[clear, restart(4)]), (vec![1], 0));
+        assert_eq!(taken(&page, &screen(4)), (vec![], 2));
+        assert_eq!(
+            page.queue.lock().tiles.back().map(|t| (t.stamp, t.ends)),
+            Some((4, true))
+        );
+        // A page that missed an update shows what nothing here knows of.
+        page.miss();
+        assert_eq!(taken(&page, &[restart(5)]), (vec![2], 0));
+        assert_eq!(taken(&page, &screen(5)), (vec![], 3));
+        page.follow("");
+        assert_eq!(taken(&page, &[restart(6)]), (vec![], 0));
+        page.follow("display2");
+        assert_eq!(
+            taken(&page, &[restart(7)]),
+            (vec![2], 0),
+            "another display's screen"
         );
     }
 

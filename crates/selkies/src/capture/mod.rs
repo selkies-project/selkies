@@ -163,6 +163,11 @@ impl DisplayCapture {
         self.capture.request_idr_frame()
     }
 
+    /// Every tile of the still screen again, without a key frame.
+    pub fn request_still(&self) -> Result<(), Error> {
+        self.capture.request_still()
+    }
+
     /// A frame a client could not decode: taken out of the encoder's references, so the
     /// stream predicts past it without a key frame (AGENTS.md invariant).
     pub fn invalidate_reference(&self, frame_id: u16, withheld: bool) -> Result<(), Error> {

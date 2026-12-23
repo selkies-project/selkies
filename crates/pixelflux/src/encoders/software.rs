@@ -1376,6 +1376,15 @@ impl H264EncoderWrapper {
 ///   and the last band's size, as shares of the picture) carries the band sweep a
 ///   full-frame refresh falls back to (`pipeline::decide_hw_fullframe`), `sweep_frames` its
 ///   bands so far, `sweep_coarser` the steps they are coded coarser than the refresh,
+///   `sweep_pass` those its first pass of two adds, `sweep_opening` whether it is in that pass and
+///   `sweep_twice` whether a band of it was coded coarser, which has the second follow,
+///   `sweep_again` whether a cleanup fell due in the sweep, on a change it may have passed, which
+///   has one more pass follow it, `sweep_bytes` what its last band came to, `sweep_blocked` the
+///   frames in a row whose change nothing located, which it waited out, `sweep_beside` whether its
+///   frames hold a change beside their bands, `change_named` whether the source named one in the
+///   last frame, `change_cost` the bytes a
+///   change of the whole picture would come to at the paint-over quality and `change_held` what the
+///   last frame's band and the change beside it were to come to (`pipeline::change_steps`),
 ///   `sweep_held` whether the last frame was one of them, and `sweep_cost` the bytes the whole
 ///   picture would come to at the refresh's quantizer, by its bands so far (`sweep_first`, by its
 ///   first); `cleanup_debt` is the
@@ -1400,6 +1409,8 @@ pub struct StripeState {
     /// Whether the last cleanup was a key frame (`pipeline::lost_frame` repeats its kind).
     pub cleanup_keyed: bool,
     pub motion: f32,
+    /// Whether a shallower reference depth waits for the picture to move.
+    pub depth_waits: bool,
     pub burst_held: bool,
     pub clean_quality: bool,
     pub rc_bytes: usize,
@@ -1418,6 +1429,16 @@ pub struct StripeState {
     pub sweep: Option<(f64, f64)>,
     pub sweep_frames: u32,
     pub sweep_coarser: u32,
+    pub sweep_pass: u32,
+    pub sweep_opening: bool,
+    pub sweep_twice: bool,
+    pub sweep_again: bool,
+    pub sweep_bytes: Option<usize>,
+    pub sweep_blocked: u32,
+    pub sweep_beside: bool,
+    pub change_named: bool,
+    pub change_cost: f64,
+    pub change_held: Option<(f64, f64)>,
     pub sweep_cost: f64,
     pub sweep_first: f64,
     pub sweep_held: bool,
@@ -2006,6 +2027,7 @@ pub fn encode_cpu_from(
                 reopens: false,
                 keys: true,
                 band: None,
+                coarse_pass: 0,
                 measures: false,
                 psnr: None,
                 refit: None,
@@ -2261,6 +2283,7 @@ pub fn encode_cpu_from(
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -2460,11 +2483,23 @@ pub fn encode_cpu_from(
                 cfg_if::cfg_if! {
                     if #[cfg(feature = "gpl")] {
                 let needs_reinit = if let Some(ref enc) = stripe_state.h264_encoder {
+                    // The reopen's key frame blurs a picture that holds still until its cleanup
+                    // is through again, so a depth given back for its cost to code and decode
+                    // waits for a key frame or a region in motion. One taken back meanwhile asks
+                    // for the key frame of a reopen all the same: it answers a run of frames left
+                    // out.
+                    let depth = settings.video_reference_frames;
+                    let shallower = depth > 0 && (enc.reference_frames == 0 || depth < enc.reference_frames);
+                    let waits = shallower
+                        && !force_idr
+                        && !(is_dirty && stripe_state.motion > crate::pipeline::LOW_MOTION_SHARE);
+                    let taken_back = std::mem::replace(&mut stripe_state.depth_waits, waits) && !waits;
                     enc.width != width_usize as i32
                         || enc.height != actual_height as i32
                         || enc.is_i444 != video_fullcolor
                         || enc.bit_depth != bit_depth
-                        || enc.reference_frames != settings.video_reference_frames
+                        || (enc.reference_frames != depth && !waits)
+                        || taken_back
                 } else {
                     true
                 };
@@ -5515,6 +5550,25 @@ mod qp_bound_sweep {
             FRAME_DELTA,
             "and codes on"
         );
+        // Given back, the depth waits for the picture to move; taken again before it did, it
+        // codes the key frame a reopen would have.
+        settings.video_reference_frames = 1;
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_DELTA);
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_DELTA);
+        settings.video_reference_frames = 0;
+        assert_eq!(h264_frame_type(&encode(&settings, 3)), FRAME_KEY);
+        settings.video_reference_frames = 1;
+        let moving: Vec<_> = (4..90).map(|i| encode(&settings, i)).collect();
+        let keys: Vec<_> = moving
+            .iter()
+            .filter(|f| h264_frame_type(f) == FRAME_KEY)
+            .collect();
+        assert_eq!(
+            keys.len(),
+            1,
+            "a picture that moves takes it on one key frame"
+        );
+        assert_eq!(h264_max_num_ref_frames(keys[0]), Some(1));
     }
 
     /// x264 counts `frame_num` in sixteen values and the stream in 4096 (`WideFrameNum`): a loss
@@ -5607,6 +5661,49 @@ mod qp_bound_sweep {
             encode(&mut enc, range + 3).1,
             Reference::Frame(range as u16 + 1)
         );
+    }
+
+    /// A frame predicting past ones a client was not sent decodes in OpenH264's decoder without
+    /// error concealment, which refuses a gap in `frame_num` the sequence parameter set does not
+    /// allow, and shows what a decoder that saw every frame does.
+    #[test]
+    #[cfg(feature = "gpl")]
+    fn a_strict_decoder_takes_the_frame_after_a_gap() {
+        use crate::encoders::reference::Reference;
+        use openh264::decoder::Decoder;
+        use openh264::formats::YUVSource as _;
+        let (w, h) = (320usize, 192usize);
+        let (u, v) = (vec![128u8; w * h / 4], vec![128u8; w * h / 4]);
+        let mut enc =
+            H264EncoderWrapper::new(w as i32, h as i32, 20, false, 60.0, 1, false, 0, 0, 0, 0)
+                .expect("x264 init");
+        let (mut whole, mut lossy) = (Decoder::new().unwrap(), Decoder::new().unwrap());
+        for i in 0..24usize {
+            if i == 8 || i == 18 {
+                assert!(enc.invalidate_reference(i as u16 - 3), "ahead of {i}");
+            }
+            let y: Vec<u8> = (0..w * h)
+                .map(|p| ((p % w + p / w + 3 * i) * 5 % 256) as u8)
+                .collect();
+            let mut out = Vec::new();
+            let (cw, first) = ((w / 2) as i32, i == 0);
+            assert!(enc.encode_with_headers(
+                &y, &u, &v, w as i32, cw, cw, i as u16, first, true, &mut out
+            ));
+            let full = whole.decode(&out).expect("decode").expect("a picture");
+            // Frames 5 to 7 and 15 to 17, the second run across x264's own wrap, are not sent.
+            if (5..8).contains(&i) || (15..18).contains(&i) {
+                continue;
+            }
+            if i == 8 || i == 18 {
+                assert_eq!(enc.last_reference(), Reference::Frame(i as u16 - 4));
+            }
+            let part = lossy
+                .decode(&out)
+                .unwrap_or_else(|e| panic!("frame {i}: {e}"))
+                .unwrap_or_else(|| panic!("frame {i}: no picture"));
+            assert!(part.y() == full.y(), "frame {i} shows another picture");
+        }
     }
 
     /// Mean absolute luma difference between two decoded pictures.

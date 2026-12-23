@@ -74,6 +74,8 @@ interface Landing {
     localSig: string | null;
     /** The text that landed. */
     text?: string;
+    /** The text or markup it carries, once it arrived. */
+    copy: WaitingCopy | null;
 }
 
 /** One transfer from the session, from its first message to its landing. */
@@ -104,6 +106,16 @@ interface LandingContent {
     mime?: string;
 }
 
+/** Text a write carries, for another way to the local clipboard to deliver in its place. */
+export interface WaitingCopy {
+    /** The text `ClipboardSync` keeps for this content. */
+    of: string;
+    /** Its plain text. */
+    text: string;
+    /** Its markup, where it has any. */
+    html?: string;
+}
+
 /** A write waiting for the engine to take it (`createDeferredClipboardWriter`). */
 interface PendingWrite {
     /** Performs the write. */
@@ -114,6 +126,8 @@ interface PendingWrite {
     onFailure?: (err: Error) => void;
     /** Settles once the content of the write is complete. */
     settled?: Promise<unknown>;
+    /** The text it carries, once known; an image has none. */
+    copy?: () => WaitingCopy | null;
     /** The write's sequence number. */
     seq: number;
 }
@@ -642,7 +656,7 @@ export function createLocalClipboardSender({
 
 export interface DeferredClipboardWriter {
   /** Runs an async clipboard write now, stashing it for the next gesture on */
-  write: (attempt: () => Promise<void>, options?: {onSuccess?: () => (Promise<unknown>|void), onFailure?: (err: Error) => void, settled?: Promise<unknown>}) => Promise<boolean>;
+  write: (attempt: () => Promise<void>, options?: {onSuccess?: () => (Promise<unknown>|void), onFailure?: (err: Error) => void, settled?: Promise<unknown>, copy?: () => (WaitingCopy|null)}) => Promise<boolean>;
   /** Retries the stashed write. */
   flush: () => void;
   /** The most recent */
@@ -651,8 +665,14 @@ export interface DeferredClipboardWriter {
   getLanding: () => (Promise<boolean>|null);
   /** Whether a write is stashed or in flight. */
   hasPending: () => boolean;
-  /** How many writes have been issued, which */
+  /** The number of the newest write, which `supersede` counts on as well. */
   issued: () => number;
+  /** The number of the newest write that landed. */
+  landed: () => number;
+  /** The text the stashed write carries, `null` where it is an image or nothing is stashed. */
+  waiting: () => (WaitingCopy|null);
+  /** Forgets every write not landed yet; `delivered` where the stashed one's content got there another way. */
+  supersede: (delivered?: boolean) => void;
 }
 
 /**
@@ -675,11 +695,23 @@ export interface DeferredClipboardWriter {
  * rides keydown and pointerdown, which carry a user activation, and focus and
  * visibilitychange, which land the write the instant Chromium accepts it
  * again, well before the user's next paste.
+ *
+ * A stash must never land over a newer local copy, and the page cannot see
+ * one made elsewhere: Firefox and WebKit show it the local clipboard only as
+ * a paste delivers it. So a stash the page still holds when the user leaves
+ * it (it loses the focus, or is hidden, which is all a phone may tell) is
+ * dropped, since whatever they copy from there on is newer, while one
+ * refused because they were already away waits for their return. A copy made
+ * in the page, or a stashed value delivered another way, retires the stash
+ * through `supersede`, and with it a write still under way, which a refusal
+ * would otherwise stash after the fact.
  * @returns
  */
 export function createDeferredClipboardWriter(): DeferredClipboardWriter {
     let pending: PendingWrite | null = null;
     let writeSeq = 0;
+    let landedSeq = 0;
+    let away = false;
     let inFlight: { promise: Promise<boolean>; settled: boolean; } | null = null;
 
     function isActivationError(err: Error | null): boolean {
@@ -708,7 +740,10 @@ export function createDeferredClipboardWriter(): DeferredClipboardWriter {
      */
     function attemptOnce(w: PendingWrite): Promise<boolean> {
         return Promise.resolve().then((): Promise<void> => w.attempt()).then(
-            (): Promise<boolean> => Promise.resolve(w.onSuccess && w.onSuccess()).then((): boolean => true, (): boolean => true),
+            (): Promise<boolean> => {
+                landedSeq = Math.max(landedSeq, w.seq);
+                return Promise.resolve(w.onSuccess && w.onSuccess()).then((): boolean => true, (): boolean => true);
+            },
             (err: Error): boolean => {
                 if (isActivationError(err)) {
                     if (w.seq === writeSeq) pending = w;
@@ -726,22 +761,53 @@ export function createDeferredClipboardWriter(): DeferredClipboardWriter {
         track(attemptOnce(w), w);
     }
 
-    for (const type of ['pointerdown', 'keydown', 'focus']) {
-        window.addEventListener(type, flush, true);
+    /**
+     * The user turned to something else. Only the first sign of it counts: a
+     * window losing the focus is often hidden a moment later, by when a copy
+     * made while they are away may be waiting.
+     */
+    function leave(): void {
+        if (!away) pending = null;
+        away = true;
     }
-    document.addEventListener('visibilitychange', (): void => { if (!document.hidden) flush(); }, true);
+
+    for (const type of ['pointerdown', 'keydown', 'focus']) {
+        window.addEventListener(type, (): void => {
+            away = false;
+            flush();
+        }, true);
+    }
+    document.addEventListener('visibilitychange', (): void => {
+        if (document.hidden) {
+            leave();
+            return;
+        }
+        if (document.hasFocus()) away = false;
+        flush();
+    }, true);
+    // An element losing the focus to another leaves the user in the page.
+    window.addEventListener('blur', (ev: Event): void => { if (ev.target === window) leave(); });
 
     /**
      * Runs `attempt` now; on an activation or focus rejection queues it for
      * the next gesture. `onSuccess` fires whenever the write eventually lands,
      * `onFailure` only for errors that are neither activation nor withdrawal.
      */
-    function write(attempt: () => Promise<void>, { onSuccess, onFailure, settled }: Omit<PendingWrite, 'attempt' | 'seq'> = {}): Promise<boolean> {
-        const w = { attempt, onSuccess, onFailure, settled, seq: ++writeSeq };
+    function write(attempt: () => Promise<void>, { onSuccess, onFailure, settled, copy }: Omit<PendingWrite, 'attempt' | 'seq'> = {}): Promise<boolean> {
+        const w = { attempt, onSuccess, onFailure, settled, copy, seq: ++writeSeq };
         pending = null;
         const p = attemptOnce(w);
         track(p, w);
         return p;
+    }
+
+    function supersede(delivered: boolean = false): void {
+        const w = pending;
+        pending = null;
+        writeSeq++;
+        if (!delivered) return;
+        landedSeq = writeSeq;
+        if (w && w.onSuccess) void w.onSuccess();
     }
 
     return {
@@ -751,6 +817,9 @@ export function createDeferredClipboardWriter(): DeferredClipboardWriter {
         getLanding: (): Promise<boolean> | null => (inFlight && inFlight.settled ? inFlight.promise : null),
         hasPending: (): boolean => !!pending || !!inFlight,
         issued: (): number => writeSeq,
+        landed: (): number => landedSeq,
+        waiting: (): WaitingCopy | null => pending?.copy?.() ?? null,
+        supersede,
     };
 }
 
@@ -999,7 +1068,7 @@ export function createIncomingClipboard({
         withdraw(lastLanding, 'superseded');
         const types = kind === 'image' ? ['image/png']
             : kind === 'text' ? ['text/plain'] : ['text/html', 'text/plain'];
-        const landing: Landing = { parts: {}, settled: false, withdrawn: false, failed: null, localSig: null };
+        const landing: Landing = { parts: {}, settled: false, withdrawn: false, failed: null, localSig: null, copy: null };
         for (const type of types) landing.parts[type] = settleable();
         const settled = Promise.all(types.map((t: string): Promise<Blob> => landing.parts[t].promise));
         settled.then((): void => { landing.settled = true; }, (): void => {});
@@ -1018,6 +1087,7 @@ export function createIncomingClipboard({
             }
         }, {
             settled,
+            copy: (): WaitingCopy | null => landing.copy,
             onSuccess: kind === 'image' ? (): void => onImageWritten(mime)
                 : (): void => {
                     clipboardSync.noteLocal(landing.localSig);
@@ -1047,11 +1117,13 @@ export function createIncomingClipboard({
         } else if (kind === 'text') {
             landing.localSig = clipboardSync.sig(content.text!);
             landing.text = content.text;
+            landing.copy = { of: content.text!, text: content.text! };
             landing.parts['text/plain'].resolve(new Blob([content.text!], { type: 'text/plain' }));
         } else {
+            const text = content.text || textOfMarkup(content.html!);
+            landing.copy = { of: content.text || content.html!, text, html: content.html! };
             landing.parts['text/html'].resolve(new Blob([content.html!], { type: 'text/html' }));
-            landing.parts['text/plain'].resolve(new Blob([content.text || textOfMarkup(content.html!)],
-                { type: 'text/plain' }));
+            landing.parts['text/plain'].resolve(new Blob([text], { type: 'text/plain' }));
         }
     }
 
@@ -1116,6 +1188,7 @@ export function createIncomingClipboard({
     /** Writes text locally through the writer, a secret into the guard's care. */
     function writeText(text: string, secret: boolean): Promise<boolean> {
         return writer.write((): Promise<void> => navigator.clipboard.writeText(text), {
+            copy: (): WaitingCopy => ({ of: text, text }),
             onSuccess: (): void => {
                 clipboardSync.noteLocal(clipboardSync.sig(text));
                 if (secret) guard.landed(text);
@@ -1261,7 +1334,7 @@ export interface ClipboardSync {
   /** Requests */
   request: (wantBinary: boolean) => Promise<string|Blob>;
   /** Last-resort copy through `execCommand`. */
-  copyViaExecCommand: (textPromise: Promise<string | Blob>) => Promise<void>;
+  copyViaExecCommand: (text: string, html?: string) => boolean;
   /** @property {Blob|null} lastBlob */
   lastText: string;
   /** @property {string} lastMime */
@@ -1560,19 +1633,14 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
     }
 
     /**
-     * Last-resort copy for browsers that reject `navigator.clipboard.write`
-     * (older Firefox and Safari): `execCommand('copy')` from a hidden
-     * textarea. Awaiting the promise first can outlive the Ctrl/Cmd+C
-     * transient activation, hence last resort. A rejected request or an empty
-     * value writes nothing: either would clobber the user's local clipboard
-     * with pre-copy content.
-     * @param textPromise The pending server text.
+     * Last-resort copy where `navigator.clipboard.write` is refused or absent:
+     * `execCommand('copy')` from a hidden textarea, whose copy event takes the
+     * markup beside the text. Needs a user activation as well.
+     * @param text The plain text.
+     * @param [html] Its markup.
+     * @returns Whether the local clipboard took it.
      */
-    async function copyViaExecCommand(textPromise: Promise<string | Blob>): Promise<void> {
-        let text: string | Blob;
-        try { text = await textPromise; } catch (_) { return; }
-        if (typeof text !== 'string') return;
-        if (!text) return;
+    function copyViaExecCommand(text: string, html?: string): boolean {
         const ta = document.createElement('textarea');
         ta.value = text;
         ta.setAttribute('readonly', '');
@@ -1580,6 +1648,14 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
         ta.style.top = '-9999px';
         ta.style.left = '-9999px';
         ta.style.opacity = '0';
+        ta.addEventListener('copy', (ev: ClipboardEvent): void => {
+            // The page's own listeners take a copy event for one of the user's.
+            ev.stopPropagation();
+            if (!html || !ev.clipboardData) return;
+            ev.clipboardData.setData('text/html', html);
+            ev.clipboardData.setData('text/plain', text);
+            ev.preventDefault();
+        });
         document.body.appendChild(ta);
         try {
             ta.focus();
@@ -1587,8 +1663,10 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
             ta.setSelectionRange(0, ta.value.length);
             const ok = document.execCommand('copy');
             if (!ok) console.warn('execCommand("copy") fallback returned false.');
+            return ok;
         } catch (err) {
             console.warn(`execCommand("copy") fallback threw: ${String(err && errorName(err))} - ${String(err && messageOf(err))}`);
+            return false;
         } finally {
             document.body.removeChild(ta);
         }
@@ -1637,6 +1715,8 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
  *   the server clipboard is written inside the copy gesture through a
  *   ClipboardItem whose blob is a Promise, with `execCommand('copy')` as last
  *   resort.
+ * - A copy the user makes in the page itself (the settings UI) is newer than
+ *   any session value still waiting for a gesture, which it retires.
  * - Non-Chromium paste-to-server: driven by the `paste` event's synchronous
  *   `clipboardData`. There is deliberately no Ctrl/Cmd+V `navigator.clipboard`
  *   read: WebKit rejects it from keydown, Firefox re-raises its paste prompt,
@@ -1665,6 +1745,8 @@ export function createClipboardSync({ sendRequest, digestBytes, isChromium = tru
  *     deferred writer's write whose data are complete, still landing.
  * @param hooks.hasPendingServerWrite Whether a session
  *     value has yet to land in the local clipboard.
+ * @param hooks.writer The local writer, whose write of a pushed copy a
+ *     Ctrl/Cmd+C shares the engine with.
  * @param hooks.readLocalClipboard Chromium's read
  *     and send of the local clipboard, which a paste chord starts.
  * @param hooks.pasteHoldMaxMs How long a held V
@@ -1682,9 +1764,10 @@ export function createClipboardGestures({
     getSendInFlight,
     getDeferredWriteLanding,
     hasPendingServerWrite,
+    writer,
     readLocalClipboard,
     pasteHoldMaxMs = 10000,
-}: { isChromium: boolean; clipboardSync: ClipboardSync; sendClipboardData: ClipboardSend; canSync: () => boolean; canRead: () => boolean; canWrite: () => boolean; binaryEnabled: () => boolean; getSendInFlight: () => Promise<void> | null; getDeferredWriteLanding?: () => Promise<boolean> | null; hasPendingServerWrite?: () => boolean; readLocalClipboard?: () => Promise<void>; pasteHoldMaxMs?: number }): { wire: () => void; unwire: () => void } {
+}: { isChromium: boolean; clipboardSync: ClipboardSync; sendClipboardData: ClipboardSend; canSync: () => boolean; canRead: () => boolean; canWrite: () => boolean; binaryEnabled: () => boolean; getSendInFlight: () => Promise<void> | null; getDeferredWriteLanding?: () => Promise<boolean> | null; hasPendingServerWrite?: () => boolean; writer: DeferredClipboardWriter; readLocalClipboard?: () => Promise<void>; pasteHoldMaxMs?: number }): { wire: () => void; unwire: () => void } {
     function inPageFormField(): boolean {
         const ae = document.activeElement;
         return !!(ae && ae.id !== 'overlayInput' &&
@@ -1871,25 +1954,67 @@ export function createClipboardGestures({
         if (inPageFormField()) return;
         const key = (event.key || '').toLowerCase();
         if (key === 'c' && canWrite()) {
+            const before = writer.issued();
             const textPromise = clipboardSync.request(false);
             const items = {
                 'text/plain': textPromise.then((t: string | Blob): Blob =>
                     new Blob([typeof t === 'string' ? t : (clipboardSync.lastText || '')], { type: 'text/plain' }))
             };
-            let writePromise: Promise<void> | null = null;
+            let writePromise: Promise<void>;
             try {
                 writePromise = navigator.clipboard.write([new ClipboardItem(items)]);
             } catch (err) {
-                console.warn(`navigator.clipboard.write unavailable on Ctrl+C, using execCommand: ${String(err && errorName(err))}`);
-                void clipboardSync.copyViaExecCommand(textPromise);
+                writePromise = Promise.reject(err instanceof Error ? err : new Error(String(err)));
             }
-            if (writePromise && writePromise.catch) {
-                writePromise.catch((err: Error | null): void => {
-                    console.warn(`navigator.clipboard.write rejected on Ctrl+C, using execCommand: ${err && err.name} - ${err && err.message}`);
-                    void clipboardSync.copyViaExecCommand(textPromise);
-                });
-            }
+            void writePromise.then((): boolean => true, (err: Error | null): boolean => {
+                console.warn(`navigator.clipboard.write rejected on Ctrl+C: ${err && err.name} - ${err && err.message}`);
+                return false;
+            }).then((landed: boolean): Promise<void> => finishCopy(textPromise, landed, before));
         }
+    }
+
+    /**
+     * Sees a Ctrl/Cmd+C through once its own write has ended.
+     *
+     * The session pushes the copy as well, through the writer, and an engine
+     * keeps one write at a time: the pushed one takes the place of the
+     * gesture's, whose refusal then says nothing about the copy. So the pushed
+     * write is waited for first, and `execCommand`, which would end it in
+     * turn, runs only where neither landed. What the writer has stashed is
+     * then this same copy, delivered: it is retired, or the next click would
+     * put it over whatever the user has copied since. A stash that holds
+     * anything else is newer and stays, and so does this copy's where the
+     * fallback fails too, for the next gesture to land.
+     * @param textPromise The session's text.
+     * @param landed Whether the gesture's own write landed, with the plain text alone.
+     * @param before The newest write issued before the gesture.
+     */
+    async function finishCopy(textPromise: Promise<string | Blob>, landed: boolean, before: number): Promise<void> {
+        let text: string | Blob;
+        try { text = await textPromise; } catch (_) { return; }
+        if (typeof text !== 'string' || !text) return;
+        for (let seen = -1; seen !== writer.issued();) {
+            seen = writer.issued();
+            await writer.getInFlight();
+        }
+        if (writer.landed() > before) return;
+        const waiting = writer.waiting();
+        if (waiting ? waiting.of !== text : writer.hasPending()) return;
+        if ((landed && !waiting?.html) || clipboardSync.copyViaExecCommand(waiting ? waiting.text : text, waiting?.html)) {
+            writer.supersede(true);
+        }
+    }
+
+    /**
+     * A copy or cut in the page that takes something puts a newer value on the
+     * local clipboard than any session value the writer still holds.
+     */
+    function onLocalCopy(): void {
+        const ae = document.activeElement;
+        const field = ae instanceof HTMLInputElement || ae instanceof HTMLTextAreaElement;
+        const takes = field ? ae.id !== 'overlayInput' && ae.selectionStart !== ae.selectionEnd
+            : window.getSelection()?.isCollapsed === false;
+        if (takes) writer.supersede();
     }
 
     /**
@@ -1943,6 +2068,8 @@ export function createClipboardGestures({
         window.addEventListener('keydown', holdPasteWhileClipboardInFlight, true);
         window.addEventListener('keyup', holdPasteWhileClipboardInFlight, true);
         window.addEventListener('paste', onPaste, true);
+        window.addEventListener('copy', onLocalCopy);
+        window.addEventListener('cut', onLocalCopy);
         if (!isChromium) window.addEventListener('keydown', onCopyKeydown, true);
         watchReadPermission();
     }
@@ -1952,6 +2079,8 @@ export function createClipboardGestures({
         window.removeEventListener('keydown', holdPasteWhileClipboardInFlight, true);
         window.removeEventListener('keyup', holdPasteWhileClipboardInFlight, true);
         window.removeEventListener('paste', onPaste, true);
+        window.removeEventListener('copy', onLocalCopy);
+        window.removeEventListener('cut', onLocalCopy);
         if (!isChromium) window.removeEventListener('keydown', onCopyKeydown, true);
     }
 

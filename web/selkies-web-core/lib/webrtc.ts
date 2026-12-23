@@ -417,6 +417,8 @@ export class WebRTCClient {
     element!: HTMLVideoElement;
     peer_id!: number;
     forceTurn!: boolean;
+    /** Whether `close` ended it, after which nothing connects it again. */
+    _closed = false;
     rtcPeerConfig!: PeerConfig;
     peerConnection!: RTCPeerConnection | null;
     _micTransceiver!: RTCRtpTransceiver | null | undefined;
@@ -1622,6 +1624,7 @@ export class WebRTCClient {
 	 * connects the signaling client, which starts the offer/answer exchange.
 	 */
 	connect(): void {
+		if (this._closed) return;
 		this.peerConnection = new RTCPeerConnection(this.rtcPeerConfig);
 		this.peerConnection.ontrack = this._ontrack.bind(this);
 		this.peerConnection.onicecandidate = this._onPeerICE.bind(this);
@@ -1641,6 +1644,17 @@ export class WebRTCClient {
 
 		this.signaling.peer_id = this.peer_id;
 		this.signaling.connect();
+	}
+
+	/** Ends the connection for good: the microphone, the media, and the signaling socket, with none of it reported as a drop. */
+	close(): void {
+		this._closed = true;
+		void this.setMicrophone(false);
+		this.signaling.leave();
+		if (this.peerConnection !== null) {
+			this.peerConnection.onconnectionstatechange = null;
+			this.peerConnection.close();
+		}
 	}
 
 	/**

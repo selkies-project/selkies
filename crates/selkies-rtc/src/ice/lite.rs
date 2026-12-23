@@ -311,8 +311,12 @@ impl LiteAgent {
             local.to_sdp(),
             remote.to_sdp()
         );
-        self.events
-            .push_back(AgentEvent::SelectedPair { local, remote });
+        let bound = self.locals[self.pairs[pair_index].local].bound;
+        self.events.push_back(AgentEvent::SelectedPair {
+            local,
+            remote: Box::new(remote),
+            bound,
+        });
         if first {
             self.consented_at = Some(now);
             self.next_consent_at = Some(now + self.jittered_interval());

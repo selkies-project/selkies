@@ -1282,11 +1282,14 @@ impl RtpSender {
         transport: &mut dyn SenderTransport,
         now: f64,
     ) -> bool {
-        // Whatever key frame was on its way, the reset may have dropped: the next request asks again.
-        self.key_requested = None;
-        self.response_history_pending = false;
-        self.key_wire = None;
-        self.key_sent_at = None;
+        // Whatever key frame was on its way, the reset may have dropped: the next request asks
+        // again, unless it is still leaving.
+        if !transport.pacer().is_some_and(|pacer| pacer.key_leaving()) {
+            self.key_requested = None;
+            self.response_history_pending = false;
+            self.key_wire = None;
+            self.key_sent_at = None;
+        }
         let Some(first_tag) = first_tag else {
             return false;
         };
@@ -1689,10 +1692,12 @@ impl RtpSender {
             twcc_seq,
             now,
         );
-        let preserve_history = matches!(&verdict, Verdict::Dropped)
-            && transport
-                .pacer()
-                .is_some_and(|pacer| pacer.receiver_recovery());
+        // The history of a key frame still leaving answers what the wire loses of it.
+        let preserve_history = matches!(&verdict, Verdict::Dropped | Verdict::Overflow { .. })
+            && transport.pacer().is_some_and(|pacer| {
+                pacer.key_leaving()
+                    || (matches!(&verdict, Verdict::Dropped) && pacer.receiver_recovery())
+            });
         let sent = match verdict {
             Verdict::SendNow => {
                 if transport.pacer().is_none()
@@ -2379,11 +2384,15 @@ impl RtpSender {
             reports: vec![],
         }
         .serialize();
-        if self.sr_sent.len() == SR_KEPT {
-            self.sr_sent.pop_front();
+        // Before any frame each report maps no clock (`sender_clock`) and all of them read alike:
+        // one echoed would be measured against the first, a round trip as long as the wait was.
+        if ntp_timestamp != 0 {
+            if self.sr_sent.len() == SR_KEPT {
+                self.sr_sent.pop_front();
+            }
+            self.sr_sent
+                .push_back((((ntp_timestamp >> 16) & 0xFFFF_FFFF) as u32, now));
         }
-        self.sr_sent
-            .push_back((((ntp_timestamp >> 16) & 0xFFFF_FFFF) as u32, now));
         if let Some(cname) = &self.cname {
             compound.extend(
                 RtcpPacket::Sdes {

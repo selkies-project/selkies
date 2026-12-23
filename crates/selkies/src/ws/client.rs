@@ -408,8 +408,12 @@ pub struct Client {
     primary: AtomicBool,
     /// The still screen's tiles waiting for room on the path (`WsService::run_still_tiles`).
     pub still_tiles: StillTiles,
-    /// The answers of the pings written by `ping_behind_answered`, by counter.
-    pong_answers: Mutex<Vec<(u64, PongAnswer)>>,
+    /// The answers of the pings written by `ping_behind_answered`, by counter, and when each
+    /// went.
+    pong_answers: Mutex<Vec<(u64, f64, PongAnswer)>>,
+    /// The round trip of the ping the socket opened with, in milliseconds
+    /// ([`Client::ping_opening`]).
+    opening_rtt_ms: OnceLock<f64>,
     tx: mpsc::UnboundedSender<Outgoing>,
     queued: AtomicUsize,
     closed: AtomicBool,
@@ -495,6 +499,7 @@ impl Client {
             primary: AtomicBool::new(false),
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
+            opening_rtt_ms: OnceLock::new(),
             stale_audio: AtomicU64::new(0),
             audio_written: AtomicU64::new(0),
             red: Mutex::new(RedShed::default()),
@@ -1062,24 +1067,45 @@ impl Client {
     /// crossing, the gate's held path), and a frame held has not. Its round trip then holds
     /// the hold, which says what it should: what was sent before it is not there yet.
     pub fn ping_behind(&self) -> u64 {
-        let payload = {
-            let mut uplink = self.uplink.lock();
-            uplink.ping_behind(now())
-        };
+        self.ping_behind_with(None)
+    }
+
+    /// `ping_behind`, with `answer` called with the round trip of its pong or of the first one
+    /// after it: a page that stalled may answer the newest ping alone, and the clock forgets
+    /// the oldest of many (`uplink::PENDING_MAX`), while the socket's order says the later pong
+    /// all the same.
+    pub fn ping_behind_answered(&self, answer: PongAnswer) -> u64 {
+        self.ping_behind_with(Some(answer))
+    }
+
+    /// The answer stands before the ping goes, which a near page answers at once.
+    fn ping_behind_with(&self, answer: Option<PongAnswer>) -> u64 {
+        let sent = now();
+        let payload = self.uplink.lock().ping_behind(sent);
         let counter = u64::from_be_bytes(payload[..8].try_into().unwrap_or([0; 8]));
+        if let Some(answer) = answer {
+            self.pong_answers.lock().push((counter, sent, answer));
+        }
         self.fire(Frame::Ping(Bytes::from(payload)));
         counter
     }
 
-    /// `ping_behind`, with `answer` called with the pong's round trip; answers whose ping fell
-    /// out of the clock's pending set are dropped.
-    pub fn ping_behind_answered(&self, answer: PongAnswer) -> u64 {
-        let counter = self.ping_behind();
-        let uplink = self.uplink.lock();
-        let mut answers = self.pong_answers.lock();
-        answers.retain(|(c, _)| uplink.ping_outstanding(*c));
-        answers.push((counter, answer));
-        counter
+    /// Ping the page as its handshake starts, whose round trip (`opening_rtt_ms`) is then the
+    /// path's own: no video has crossed it yet, where the first acked frames have stood in
+    /// whatever queue the stream opened with. `answered` is called as its pong is read.
+    pub fn ping_opening(&self, answered: impl FnOnce(&Client) + Send + 'static) {
+        let me = self.me.clone();
+        self.ping_behind_answered(Box::new(move |rtt_s| {
+            if let Some(client) = me.upgrade() {
+                let _ = client.opening_rtt_ms.set(rtt_s * 1_000.0);
+                answered(&client);
+            }
+        }));
+    }
+
+    /// The round trip of the socket's opening ping in milliseconds, `None` until its pong.
+    pub fn opening_rtt_ms(&self) -> Option<f64> {
+        self.opening_rtt_ms.get().copied()
     }
 
     /// The page's own clock, in milliseconds, as it sent the ack just read, and what the ack
@@ -1111,29 +1137,24 @@ impl Client {
         self.flight.lock().held_back(now())
     }
 
-    /// Resolve a received pong against the ping clocks: each ignores the other's payloads. A
-    /// ping written with an answer has it called with the round trip.
+    /// Resolve a received pong against the ping clocks: each ignores the other's payloads. The
+    /// answers of its ping and of those before it are called with their round trips.
     pub fn note_pong(&self, payload: &[u8]) -> bool {
         if let Some(clock) = self.transfer_clock.get() {
             clock.note_pong(payload);
         }
-        let (matched, rtt_us) = {
-            let mut uplink = self.uplink.lock();
-            (uplink.note_pong(payload, now()), uplink.rtt_us)
-        };
-        if !matched {
-            return false;
-        }
-        let counter = <[u8; 8]>::try_from(payload).map(u64::from_be_bytes);
-        let answer = counter.ok().and_then(|counter| {
+        let at = now();
+        let matched = self.uplink.lock().note_pong(payload, at);
+        // The transfers' counters lie below every one of these (`uplink::COUNTER_BASE`).
+        let counter = <[u8; 8]>::try_from(payload).map_or(0, u64::from_be_bytes);
+        let answered: Vec<_> = {
             let mut answers = self.pong_answers.lock();
-            let index = answers.iter().position(|(c, _)| *c == counter)?;
-            Some(answers.swap_remove(index).1)
-        });
-        if let (Some(answer), Some(rtt_us)) = (answer, rtt_us) {
-            answer(rtt_us as f64 / 1e6);
+            answers.extract_if(.., |(c, ..)| *c <= counter).collect()
+        };
+        for (_, sent, answer) in answered {
+            answer(at - sent);
         }
-        true
+        matched
     }
 
     /// Keep the transfers' clock on this socket to the path's own floor while no transfer
@@ -2610,6 +2631,35 @@ mod tests {
         held.await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(pings.lock().contains(&behind));
+        writer.abort();
+    }
+
+    /// A page that stalled answers the newest of many pings, or all once the clock forgot the
+    /// oldest: what waits on one of those is answered with it, not left to its own timeout.
+    #[tokio::test]
+    async fn a_pong_answers_the_pings_before_it_the_clock_forgot() {
+        let (client, _written, _pings, writer) = late_socket(7).await;
+        let answered = Arc::new(Mutex::new(Vec::new()));
+        let mut asked = Vec::new();
+        for n in 0..3 {
+            let answered = answered.clone();
+            asked.push(
+                client.ping_behind_answered(Box::new(move |rtt| answered.lock().push((n, rtt)))),
+            );
+        }
+        for _ in 0..crate::ws::uplink::PENDING_MAX {
+            client.ping_behind();
+        }
+        assert!(!client.note_pong(&7u64.to_be_bytes()), "a transfer's");
+        assert!(answered.lock().is_empty());
+        // Forgotten by the clock, which measures nothing on it.
+        assert!(!client.note_pong(&asked[0].to_be_bytes()));
+        assert_eq!(answered.lock().iter().map(|a| a.0).collect::<Vec<_>>(), [0]);
+        let newest = client.ping_behind();
+        assert!(client.note_pong(&newest.to_be_bytes()));
+        let answered = answered.lock();
+        assert_eq!(answered.iter().map(|a| a.0).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(answered.iter().all(|a| a.1 >= 0.0));
         writer.abort();
     }
 

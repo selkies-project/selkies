@@ -526,15 +526,22 @@ export function randomId(): string {
  * This browser tab's id, kept in its sessionStorage: a reload of the page keeps
  * it and another tab has its own, which is how the server tells a page taking
  * its own display back from another page joining it.
+ *
+ * An app on an iPhone's or iPad's Home Screen keeps it in localStorage, which
+ * is that app's alone. Such an app has one page, and closing it can leave that
+ * page running, sound and all, with no event to tell it: opened again, the app
+ * takes the place of the page it left rather than joining beside it.
  * @returns Null where the tab has no storage.
  */
 export function pageTabId(): string | null {
   const key = 'selkies_tab_id';
   try {
-    let id = window.sessionStorage.getItem(key);
+    const homeScreenApp = Reflect.get(navigator, 'standalone') === true && navigator.maxTouchPoints > 0;
+    const store = homeScreenApp ? window.localStorage : window.sessionStorage;
+    let id = store.getItem(key);
     if (!id) {
       id = randomId();
-      window.sessionStorage.setItem(key, id);
+      store.setItem(key, id);
     }
     return id;
   } catch (e) {
