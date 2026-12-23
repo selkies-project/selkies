@@ -44,9 +44,15 @@ struct ClipboardState {
 
 impl ClipboardState {
     /// Applies an incoming guest `Grab`, returning `true` when ownership transfers to the guest.
-    /// Per the QEMU D-Bus clipboard spec, same-serial ties belong to the client.
+    /// Per the QEMU D-Bus clipboard spec, same-serial ties belong to the client, and older
+    /// out-of-order serials are rejected regardless of the current owner.
     fn accept_guest_grab(&mut self, selection: u32, serial: u32) -> bool {
-        if serial <= self.serial && self.owners.get(&selection) == Some(&Owner::Client) {
+        let stale = if self.owners.get(&selection) == Some(&Owner::Client) {
+            serial <= self.serial
+        } else {
+            serial < self.serial
+        };
+        if stale {
             return false;
         }
         self.serial = serial;
@@ -54,13 +60,14 @@ impl ClipboardState {
         true
     }
 
-    /// Handles a guest `Register` (agent reconnect), returning a monotonic `(selection, serial)`
-    /// to re-announce when the client still owns the clipboard.
+    /// Handles a guest `Register` (agent reconnect): QEMU resets its clipboard serial counter on
+    /// `Register`, so reset the client serial and re-announce at serial `1` when the client still
+    /// owns the clipboard (or `0` otherwise) so subsequent guest grabs are accepted.
     fn handle_guest_register(&mut self) -> Option<(u32, u32)> {
         if self.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
             && self.local_text.contains_key(&CLIPBOARD_SELECTION_CLIPBOARD)
         {
-            self.serial = self.serial.wrapping_add(1);
+            self.serial = 1;
             Some((CLIPBOARD_SELECTION_CLIPBOARD, self.serial))
         } else {
             self.serial = 0;
@@ -353,7 +360,7 @@ struct ClipboardPeer {
     bridge: ClipboardBridge,
 }
 
-#[zbus::interface(name = "org.qemu.Display1.Clipboard")]
+#[zbus::interface(name = "org.qemu.Display1.Clipboard", spawn = false)]
 impl ClipboardPeer {
     fn register(&self) {
         self.bridge.on_guest_register();
@@ -423,19 +430,30 @@ mod tests {
         );
         assert_eq!(state.serial, 5);
 
-        // Reconnect re-announcement advances serial monotonically instead of regressing to 1.
+        // Guest Register resets QEMU's clipboard serial counter; client resets and re-announces at 1.
         assert_eq!(
             state.handle_guest_register(),
-            Some((CLIPBOARD_SELECTION_CLIPBOARD, 6))
+            Some((CLIPBOARD_SELECTION_CLIPBOARD, 1))
         );
-        assert_eq!(state.serial, 6);
+        assert_eq!(state.serial, 1);
 
-        // Strictly newer serial transfers ownership to the guest.
-        assert!(state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 7));
+        // Same-serial tie after reconnect still belongs to the client.
+        assert!(!state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 1));
+        assert_eq!(
+            state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD),
+            Some(&Owner::Client)
+        );
+
+        // Guest grab at serial 2 (lower than pre-reconnect serial 5) is now accepted.
+        assert!(state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 2));
         assert_eq!(
             state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD),
             Some(&Owner::Guest)
         );
-        assert_eq!(state.serial, 7);
+        assert_eq!(state.serial, 2);
+
+        // Strictly older guest grabs are rejected even when the guest already owns the clipboard.
+        assert!(!state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 1));
+        assert_eq!(state.serial, 2);
     }
 }

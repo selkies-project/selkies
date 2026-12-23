@@ -864,7 +864,7 @@ struct InputDriver {
     last_absolute: [(u32, u32); 2],
     last_surface_pointer: [Option<(f64, f64)>; 2],
     relative_remainder: [(f64, f64); 2],
-    requested_widths: [u32; 2],
+    requested_sizes: [(u32, u32); 2],
 }
 
 impl InputDriver {
@@ -878,7 +878,7 @@ impl InputDriver {
             last_absolute: [(0, 0); 2],
             last_surface_pointer: [None, None],
             relative_remainder: [(0.0, 0.0); 2],
-            requested_widths: [0, 0],
+            requested_sizes: [(0, 0); 2],
         }
     }
 
@@ -933,14 +933,28 @@ impl InputDriver {
                     self.set_absolute(console, gx, gy).await?;
                 } else if let Some(slot) = console_slot(console) {
                     // Guest is in relative mouse mode (e.g., BIOS/GRUB or no usb-tablet).
-                    // Re-anchor on pointer enter to avoid a jump; emit deltas on motion.
+                    // Re-anchor on pointer enter to avoid a jump; emit scaled deltas on motion.
                     let previous = self.last_surface_pointer[slot].replace((x, y));
                     if !enter && let Some((px, py)) = previous {
-                        self.send_relative(console, x - px, y - py).await?;
+                        let (dx, dy) = self.scale_relative(
+                            console,
+                            x - px,
+                            y - py,
+                            surface_width,
+                            surface_height,
+                        );
+                        self.send_relative(console, dx, dy).await?;
                     }
                 }
             }
-            InputEvent::PointerRelative { console, dx, dy } => {
+            InputEvent::PointerRelative {
+                console,
+                dx,
+                dy,
+                surface_width,
+                surface_height,
+            } => {
+                let (dx, dy) = self.scale_relative(console, dx, dy, surface_width, surface_height);
                 self.send_relative(console, dx, dy).await?;
             }
             InputEvent::PointerButton {
@@ -1017,10 +1031,10 @@ impl InputDriver {
                     return Ok(());
                 }
                 if let Some(slot) = console_slot(console) {
-                    self.requested_widths[slot] = width;
+                    self.requested_sizes[slot] = (width, height);
                 }
-                let primary_width = if self.requested_widths[0] > 0 {
-                    self.requested_widths[0]
+                let primary_width = if self.requested_sizes[0].0 > 0 {
+                    self.requested_sizes[0].0
                 } else {
                     self.state.size(0).0
                 };
@@ -1038,8 +1052,26 @@ impl InputDriver {
                     &(0_u16, 0_u16, x_offset, 0_i32, width, height),
                 )
                 .await?;
+                if console == 0 {
+                    let (secondary_w, secondary_h) = self.requested_sizes[1];
+                    if secondary_w > 0 && secondary_h > 0 {
+                        let secondary_x = i32::try_from(primary_width).unwrap_or(0);
+                        call_noreply(
+                            &self.control,
+                            self.destination.as_deref(),
+                            &self.path_for(1),
+                            CONSOLE_INTERFACE,
+                            "SetUIInfo",
+                            &(0_u16, 0_u16, secondary_x, 0_i32, secondary_w, secondary_h),
+                        )
+                        .await?;
+                    }
+                }
             }
             InputEvent::DisableOutput { console } => {
+                if let Some(slot) = console_slot(console) {
+                    self.requested_sizes[slot] = (0, 0);
+                }
                 if console > 0 {
                     call_noreply(
                         &self.control,
@@ -1052,6 +1084,7 @@ impl InputDriver {
                     .await?;
                 }
             }
+            InputEvent::ReleasePointerButtons => self.release_pointer_buttons().await,
             InputEvent::ReleaseAll => self.release_all().await,
         }
         Ok(())
@@ -1088,6 +1121,24 @@ impl InputDriver {
             .await?;
         }
         Ok(())
+    }
+
+    fn scale_relative(
+        &self,
+        console: u32,
+        dx: f64,
+        dy: f64,
+        surface_width: u32,
+        surface_height: u32,
+    ) -> (f64, f64) {
+        let (guest_width, guest_height) = self.state.size(console);
+        if guest_width == 0 || guest_height == 0 || surface_width == 0 || surface_height == 0 {
+            return (dx, dy);
+        }
+        (
+            dx * f64::from(guest_width) / f64::from(surface_width),
+            dy * f64::from(guest_height) / f64::from(surface_height),
+        )
     }
 
     fn scale_absolute(
@@ -1185,25 +1236,13 @@ impl InputDriver {
         Ok(())
     }
 
-    async fn release_all(&mut self) {
+    async fn release_pointer_buttons(&mut self) {
         self.last_surface_pointer = [None, None];
-        let keys: Vec<(u32, u32)> = self.keys.drain().map(|(_, held)| held).collect();
         let buttons: Vec<(u32, u32)> = self
             .buttons
             .drain()
             .map(|(button, console)| (console, button))
             .collect();
-        for (console, key) in keys {
-            let _ = call_noreply(
-                &self.control,
-                self.destination.as_deref(),
-                &self.path_for(console),
-                KEYBOARD_INTERFACE,
-                "Release",
-                &(key,),
-            )
-            .await;
-        }
         for (console, button) in buttons {
             let _ = call_noreply(
                 &self.control,
@@ -1215,6 +1254,22 @@ impl InputDriver {
             )
             .await;
         }
+    }
+
+    async fn release_all(&mut self) {
+        let keys: Vec<(u32, u32)> = self.keys.drain().map(|(_, held)| held).collect();
+        for (console, key) in keys {
+            let _ = call_noreply(
+                &self.control,
+                self.destination.as_deref(),
+                &self.path_for(console),
+                KEYBOARD_INTERFACE,
+                "Release",
+                &(key,),
+            )
+            .await;
+        }
+        self.release_pointer_buttons().await;
     }
 }
 
@@ -1304,9 +1359,20 @@ fn push_coalesced(batch: &mut Vec<InputEvent>, event: InputEvent) {
                 console: previous_console,
                 dx: previous_dx,
                 dy: previous_dy,
+                surface_width: previous_width,
+                surface_height: previous_height,
             }),
-            InputEvent::PointerRelative { console, dx, dy },
-        ) if *previous_console == console => {
+            InputEvent::PointerRelative {
+                console,
+                dx,
+                dy,
+                surface_width,
+                surface_height,
+            },
+        ) if *previous_console == console
+            && *previous_width == surface_width
+            && *previous_height == surface_height =>
+        {
             *previous_dx += dx;
             *previous_dy += dy;
         }
@@ -1383,12 +1449,16 @@ mod tests {
             console: 0,
             dx: 1.5,
             dy: -2.0,
+            surface_width: 100,
+            surface_height: 100,
         })
         .unwrap();
         tx.try_send(InputEvent::PointerRelative {
             console: 0,
             dx: 2.5,
             dy: 3.0,
+            surface_width: 100,
+            surface_height: 100,
         })
         .unwrap();
         let batch = coalesce_input_batch(

@@ -417,7 +417,7 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
         return Err("odd-length hex string in D-Bus SASL data".to_owned());
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair)
             .map_err(|error| format!("non-ASCII hex in D-Bus SASL data: {error}"))?;
         let byte = u8::from_str_radix(s, 16)
@@ -445,9 +445,9 @@ fn sha1_hex(input: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 80];
-    for chunk in msg.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

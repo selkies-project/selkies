@@ -877,6 +877,8 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
                 console: 0,
                 dx: 2.0,
                 dy: 3.0,
+                surface_width: 0,
+                surface_height: 0,
             })
             .await
             .unwrap();
@@ -889,12 +891,15 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
             }
         );
         // Console 1 has IsAbsolute == false: both PointerRelative and PointerAbsolute synthesize
-        // relative motion without issuing invalid SetAbsPosition calls.
+        // relative motion without issuing invalid SetAbsPosition calls, scaling from surface to
+        // guest geometry when surface dimensions are provided.
         input_sender
             .send(InputEvent::PointerRelative {
                 console: 1,
                 dx: -3.0,
                 dy: 4.0,
+                surface_width: 32,
+                surface_height: 16,
             })
             .await
             .unwrap();
@@ -904,6 +909,25 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
                 console: 1,
                 dx: -3,
                 dy: 4,
+            }
+        );
+        // Letterboxed/scaled surface (16x8 for a 32x16 guest) scales relative deltas 2x.
+        input_sender
+            .send(InputEvent::PointerRelative {
+                console: 1,
+                dx: 2.0,
+                dy: -1.0,
+                surface_width: 16,
+                surface_height: 8,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Relative {
+                console: 1,
+                dx: 4,
+                dy: -2,
             }
         );
         input_sender
@@ -1468,4 +1492,156 @@ async fn invalid_shared_map_is_rejected_and_inline_fallback_works() {
     })
     .await
     .expect("invalid-map peer test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start(&[0, 1]);
+        let (display_sender, _display_receiver) = display_channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let client = Arc::new(
+            QemuClient::connect(
+                &config(&peer, 2, AudioMode::Off, false),
+                display_sender,
+                AudioOut::new(),
+                Microphone::new(MICROPHONE_CAPACITY),
+                None,
+                stop_rx.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (input_sender, input_receiver) = mpsc::channel(32);
+        let input_client = Arc::clone(&client);
+        let input_shutdown = stop_rx.clone();
+        let input_task = tokio::spawn(async move {
+            input_client
+                .run_input(input_receiver, None, input_shutdown)
+                .await
+        });
+
+        // Hold both a key and a mouse button, then drop pointer capability: only the button
+        // is released; the held key remains pressed until shutdown.
+        input_sender
+            .send(InputEvent::Key {
+                console: 0,
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 0,
+                key: 30,
+                pressed: true,
+            }
+        );
+        input_sender
+            .send(InputEvent::PointerButton {
+                console: 0,
+                linux_button: 0x110,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Button {
+                console: 0,
+                button: 0,
+                pressed: true,
+            }
+        );
+        input_sender
+            .send(InputEvent::ReleasePointerButtons)
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Button {
+                console: 0,
+                button: 0,
+                pressed: false,
+            }
+        );
+
+        // Configure both heads, then resize primary console 0 -> console 1 x_offset updates too.
+        input_sender
+            .send(InputEvent::Resize {
+                console: 0,
+                width: 1920,
+                height: 1080,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Resize {
+                console: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+        input_sender
+            .send(InputEvent::Resize {
+                console: 1,
+                width: 1280,
+                height: 720,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Resize {
+                console: 1,
+                x: 1920,
+                y: 0,
+                width: 1280,
+                height: 720,
+            }
+        );
+        input_sender
+            .send(InputEvent::Resize {
+                console: 0,
+                width: 2560,
+                height: 1440,
+            })
+            .await
+            .unwrap();
+        let resizes = [peer.next_input().await, peer.next_input().await];
+        assert!(resizes.contains(&Observed::Resize {
+            console: 0,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }));
+        assert!(resizes.contains(&Observed::Resize {
+            console: 1,
+            x: 2560,
+            y: 0,
+            width: 1280,
+            height: 720,
+        }));
+
+        let _ = stop_tx.send(true);
+        drop(input_sender);
+        input_task.await.unwrap().unwrap();
+        // Shutdown releases the key that stayed held across pointer capability loss.
+        assert_eq!(
+            peer.next_input().await,
+            Observed::Key {
+                console: 0,
+                key: 30,
+                pressed: false,
+            }
+        );
+    })
+    .await
+    .expect("pointer button cap loss and resize test timed out");
 }

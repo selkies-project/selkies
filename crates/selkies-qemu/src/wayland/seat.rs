@@ -95,7 +95,11 @@ impl InputOutbox {
             if is_motion(&event) {
                 return;
             }
-            self.events.pop_front();
+            if let Some(pos) = self.events.iter().position(is_motion) {
+                self.events.remove(pos);
+            } else {
+                self.events.pop_front();
+            }
         }
         self.events.push_back(event);
     }
@@ -149,9 +153,20 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 console: last_console,
                 dx: last_dx,
                 dy: last_dy,
+                surface_width: last_width,
+                surface_height: last_height,
             },
-            InputEvent::PointerRelative { console, dx, dy },
-        ) if *last_console == *console => {
+            InputEvent::PointerRelative {
+                console,
+                dx,
+                dy,
+                surface_width,
+                surface_height,
+            },
+        ) if *last_console == *console
+            && *last_width == *surface_width
+            && *last_height == *surface_height =>
+        {
             *last_dx += *dx;
             *last_dy += *dy;
             true
@@ -195,7 +210,17 @@ pub(crate) struct ActiveTouch {
     y: f64,
 }
 
-/// Wheel, fractional-detent, and active touch state for one seat.
+/// Pending absolute pointer motion staged within the current `wl_pointer.frame`.
+#[derive(Debug, Clone, Copy)]
+struct PendingAbsoluteMotion {
+    console: u32,
+    x: f64,
+    y: f64,
+    surface_width: u32,
+    surface_height: u32,
+}
+
+/// Wheel, pointer-frame motion deduplication, fractional-detent, and active touch state for one seat.
 #[derive(Debug, Default)]
 pub(crate) struct SeatInputState {
     vertical_120: i32,
@@ -207,10 +232,107 @@ pub(crate) struct SeatInputState {
     frame_continuous_vertical: f64,
     frame_continuous_horizontal: f64,
     frame_discrete: bool,
+    frame_had_absolute: bool,
+    frame_emitted_relative: bool,
+    frame_absolute: Option<PendingAbsoluteMotion>,
+    frame_relative: Option<(f64, f64)>,
     touches: HashMap<i32, ActiveTouch>,
 }
 
 impl SeatInputState {
+    fn note_pointer_enter(&mut self) {
+        self.frame_had_absolute = true;
+        self.frame_emitted_relative = false;
+        self.frame_absolute = None;
+        self.frame_relative = None;
+    }
+
+    fn record_absolute_motion(
+        &mut self,
+        console: u32,
+        x: f64,
+        y: f64,
+        surface_width: u32,
+        surface_height: u32,
+    ) {
+        if self.frame_emitted_relative {
+            return;
+        }
+        self.frame_had_absolute = true;
+        self.frame_relative = None;
+        self.frame_absolute = Some(PendingAbsoluteMotion {
+            console,
+            x,
+            y,
+            surface_width,
+            surface_height,
+        });
+    }
+
+    fn record_relative_motion(&mut self, dx: f64, dy: f64) {
+        if self.frame_had_absolute || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        match &mut self.frame_relative {
+            Some((rx, ry)) => {
+                *rx += dx;
+                *ry += dy;
+            }
+            None => self.frame_relative = Some((dx, dy)),
+        }
+    }
+
+    /// Extracts pending motion before a discrete pointer event (such as a button press) while
+    /// preserving per-frame suppression flags until `wl_pointer.frame` so a trailing opposite-kind
+    /// motion event in the same frame cannot double-deliver movement.
+    fn take_pending_motion(
+        &mut self,
+        console: u32,
+        surface_width: u32,
+        surface_height: u32,
+    ) -> Option<InputEvent> {
+        if let Some(abs) = self.frame_absolute.take() {
+            self.frame_relative = None;
+            return Some(InputEvent::PointerAbsolute {
+                console: abs.console,
+                x: abs.x,
+                y: abs.y,
+                surface_width: abs.surface_width,
+                surface_height: abs.surface_height,
+                enter: false,
+            });
+        }
+        if !self.frame_had_absolute
+            && let Some((dx, dy)) = self.frame_relative.take()
+            && (dx != 0.0 || dy != 0.0)
+        {
+            self.frame_emitted_relative = true;
+            return Some(InputEvent::PointerRelative {
+                console,
+                dx,
+                dy,
+                surface_width,
+                surface_height,
+            });
+        }
+        None
+    }
+
+    fn finish_pointer_frame(
+        &mut self,
+        console: u32,
+        surface_width: u32,
+        surface_height: u32,
+    ) -> (Option<InputEvent>, Option<InputEvent>) {
+        let motion = self.take_pending_motion(console, surface_width, surface_height);
+        self.frame_had_absolute = false;
+        self.frame_emitted_relative = false;
+        self.frame_absolute = None;
+        self.frame_relative = None;
+        let axis = self.take_axis(console);
+        (motion, axis)
+    }
+
     fn axis_120(&mut self, axis: wl_pointer::Axis, value: i32) {
         self.frame_discrete = true;
         match axis {
@@ -288,6 +410,10 @@ impl SeatInputState {
         self.frame_continuous_vertical = 0.0;
         self.frame_continuous_horizontal = 0.0;
         self.frame_discrete = false;
+        self.frame_had_absolute = false;
+        self.frame_emitted_relative = false;
+        self.frame_absolute = None;
+        self.frame_relative = None;
     }
 }
 
@@ -327,7 +453,8 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                     relative.destroy();
                 }
                 pointer.release();
-                state.pointer_enter_serial = None;
+                state.pointer_leave();
+                state.emit_input(InputEvent::ReleasePointerButtons);
             }
 
             let keyboard = capabilities.contains(wl_seat::Capability::Keyboard);
@@ -343,7 +470,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 state.touch = Some(seat.get_touch(queue, ()));
             } else if !touch && let Some(touch) = state.touch.take() {
                 touch.release();
-                state.seat_state.touches.clear();
+                state.cancel_all_touches();
             }
         }
     }
@@ -357,6 +484,89 @@ impl WaylandState {
 
     fn keyboard_leave(&mut self) {
         self.emit_input(InputEvent::ReleaseAll);
+    }
+
+    fn flush_pointer_motion(&mut self) {
+        let console = self.pointer_console;
+        let (surface_width, surface_height) = self.pointer_surface_dimensions(console);
+        if let Some(motion) =
+            self.seat_state
+                .take_pending_motion(console, surface_width, surface_height)
+        {
+            self.emit_input(motion);
+        }
+    }
+
+    fn handle_pointer_motion(
+        &mut self,
+        console: u32,
+        x: f64,
+        y: f64,
+        surface_width: u32,
+        surface_height: u32,
+    ) {
+        if self.has_pointer_frame {
+            self.seat_state
+                .record_absolute_motion(console, x, y, surface_width, surface_height);
+        } else {
+            self.emit_input(InputEvent::PointerAbsolute {
+                console,
+                x,
+                y,
+                surface_width,
+                surface_height,
+                enter: false,
+            });
+        }
+    }
+
+    fn handle_relative_motion(&mut self, dx: f64, dy: f64) {
+        if self.has_pointer_frame {
+            self.seat_state.record_relative_motion(dx, dy);
+        } else if dx != 0.0 || dy != 0.0 {
+            let console = self.pointer_console;
+            let (surface_width, surface_height) = self.pointer_surface_dimensions(console);
+            self.emit_input(InputEvent::PointerRelative {
+                console,
+                dx,
+                dy,
+                surface_width,
+                surface_height,
+            });
+        }
+    }
+
+    fn flush_pointer_frame(&mut self) {
+        let console = self.pointer_console;
+        let (surface_width, surface_height) = self.pointer_surface_dimensions(console);
+        let (motion, axis) =
+            self.seat_state
+                .finish_pointer_frame(console, surface_width, surface_height);
+        if let Some(motion) = motion {
+            self.emit_input(motion);
+        }
+        if let Some(axis) = axis {
+            self.emit_input(axis);
+        }
+    }
+
+    fn cancel_all_touches(&mut self) {
+        let active: Vec<(i32, ActiveTouch)> = self.seat_state.touches.drain().collect();
+        for (id, touch) in active {
+            if let Ok(slot) = u64::try_from(id) {
+                let (_, _, surface_width, surface_height) =
+                    self.map_surface_coords(touch.console, touch.is_toplevel, touch.x, touch.y);
+                self.emit_input(InputEvent::Touch {
+                    console: touch.console,
+                    kind: TouchKind::Cancel,
+                    slot,
+                    x: touch.x,
+                    y: touch.y,
+                    surface_width,
+                    surface_height,
+                });
+            }
+        }
     }
 }
 
@@ -372,7 +582,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
         match event {
             wl_keyboard::Event::Enter { surface, .. } => {
                 if let Some(console) = state.surface_console(&surface) {
-                    state.focused_console = console;
+                    state.keyboard_console = console;
                 }
             }
             wl_keyboard::Event::Key {
@@ -386,7 +596,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     _ => return,
                 };
                 state.emit_input(InputEvent::Key {
-                    console: state.focused_console,
+                    console: state.keyboard_console,
                     evdev_code: key,
                     pressed,
                 });
@@ -417,12 +627,15 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 let Some((console, is_toplevel)) = state.surface_target(&surface) else {
                     return;
                 };
-                state.focused_console = console;
+                state.pointer_console = console;
                 state.pointer_surface_is_toplevel = is_toplevel;
                 state.pointer_enter_serial = Some(serial);
                 state.apply_cursor();
                 let (x, y, surface_width, surface_height) =
                     state.map_surface_coords(console, is_toplevel, surface_x, surface_y);
+                if state.has_pointer_frame {
+                    state.seat_state.note_pointer_enter();
+                }
                 state.emit_input(InputEvent::PointerAbsolute {
                     console,
                     x,
@@ -437,21 +650,14 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
-                let console = state.focused_console;
+                let console = state.pointer_console;
                 let (x, y, surface_width, surface_height) = state.map_surface_coords(
                     console,
                     state.pointer_surface_is_toplevel,
                     surface_x,
                     surface_y,
                 );
-                state.emit_input(InputEvent::PointerAbsolute {
-                    console,
-                    x,
-                    y,
-                    surface_width,
-                    surface_height,
-                    enter: false,
-                });
+                state.handle_pointer_motion(console, x, y, surface_width, surface_height);
             }
             wl_pointer::Event::Button {
                 button,
@@ -463,8 +669,9 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     wl_pointer::ButtonState::Released => false,
                     _ => return,
                 };
+                state.flush_pointer_motion();
                 state.emit_input(InputEvent::PointerButton {
-                    console: state.focused_console,
+                    console: state.pointer_console,
                     linux_button: button,
                     pressed,
                 });
@@ -472,22 +679,32 @@ impl Dispatch<WlPointer, ()> for WaylandState {
             wl_pointer::Event::AxisValue120 {
                 axis: WEnum::Value(axis),
                 value120,
-            } => state.seat_state.axis_120(axis, value120),
+            } => {
+                state.seat_state.axis_120(axis, value120);
+                if !state.has_pointer_frame {
+                    state.flush_pointer_frame();
+                }
+            }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
                 discrete,
-            } => state.seat_state.axis_discrete(axis, discrete),
+            } => {
+                state.seat_state.axis_discrete(axis, discrete);
+                if !state.has_pointer_frame {
+                    state.flush_pointer_frame();
+                }
+            }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
                 ..
-            } => state.seat_state.axis_continuous(axis, value),
-            wl_pointer::Event::Frame => {
-                let console = state.focused_console;
-                if let Some(event) = state.seat_state.take_axis(console) {
-                    state.emit_input(event);
+            } => {
+                state.seat_state.axis_continuous(axis, value);
+                if !state.has_pointer_frame {
+                    state.flush_pointer_frame();
                 }
             }
+            wl_pointer::Event::Frame => state.flush_pointer_frame(),
             wl_pointer::Event::Leave { .. } => state.pointer_leave(),
             _ => {}
         }
@@ -513,7 +730,7 @@ impl Dispatch<WlTouch, ()> for WaylandState {
                 let Ok(slot) = u64::try_from(id) else {
                     return;
                 };
-                state.focused_console = console;
+                state.pointer_console = console;
                 let (x, y, surface_width, surface_height) =
                     state.map_surface_coords(console, is_toplevel, x, y);
                 state.seat_state.touches.insert(
@@ -586,28 +803,7 @@ impl Dispatch<WlTouch, ()> for WaylandState {
                     surface_height,
                 });
             }
-            wl_touch::Event::Cancel => {
-                let active: Vec<(i32, ActiveTouch)> = state.seat_state.touches.drain().collect();
-                for (id, touch) in active {
-                    if let Ok(slot) = u64::try_from(id) {
-                        let (_, _, surface_width, surface_height) = state.map_surface_coords(
-                            touch.console,
-                            touch.is_toplevel,
-                            touch.x,
-                            touch.y,
-                        );
-                        state.emit_input(InputEvent::Touch {
-                            console: touch.console,
-                            kind: TouchKind::Cancel,
-                            slot,
-                            x: touch.x,
-                            y: touch.y,
-                            surface_width,
-                            surface_height,
-                        });
-                    }
-                }
-            }
+            wl_touch::Event::Cancel => state.cancel_all_touches(),
             _ => {}
         }
     }
@@ -631,13 +827,7 @@ impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
         } = event
         {
             let (dx, dy) = relative_delta(dx, dy, dx_unaccel, dy_unaccel);
-            if dx != 0.0 || dy != 0.0 {
-                state.emit_input(InputEvent::PointerRelative {
-                    console: state.focused_console,
-                    dx,
-                    dy,
-                });
-            }
+            state.handle_relative_motion(dx, dy);
         }
     }
 }
@@ -703,7 +893,8 @@ mod tests {
             pressed: true,
         });
         state.pointer_leave();
-        state.focused_console = 1;
+        state.pointer_console = 1;
+        assert_eq!(state.keyboard_console, 0);
         assert!(matches!(
             receiver.try_recv(),
             Ok(InputEvent::Key {
@@ -713,6 +904,237 @@ mod tests {
             })
         ));
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn pointer_frame_suppresses_relative_motion_when_absolute_motion_arrives() {
+        let mut seat = SeatInputState::default();
+        // Standard compositor order: wl_pointer.motion followed by relative_motion in one frame.
+        seat.record_absolute_motion(0, 120.0, 80.0, 1920, 1080);
+        seat.record_relative_motion(10.0, -5.0);
+        let (motion, axis) = seat.finish_pointer_frame(0, 1920, 1080);
+        assert!(axis.is_none());
+        assert_eq!(
+            motion,
+            Some(InputEvent::PointerAbsolute {
+                console: 0,
+                x: 120.0,
+                y: 80.0,
+                surface_width: 1920,
+                surface_height: 1080,
+                enter: false,
+            })
+        );
+
+        // Reversed order: relative_motion before wl_pointer.motion in the same frame.
+        seat.record_relative_motion(10.0, -5.0);
+        seat.record_absolute_motion(0, 130.0, 75.0, 1920, 1080);
+        let (motion, _) = seat.finish_pointer_frame(0, 1920, 1080);
+        assert_eq!(
+            motion,
+            Some(InputEvent::PointerAbsolute {
+                console: 0,
+                x: 130.0,
+                y: 75.0,
+                surface_width: 1920,
+                surface_height: 1080,
+                enter: false,
+            })
+        );
+
+        // Pointer lock: only relative_motion arrives in the frame -> forwarded with surface size.
+        seat.record_relative_motion(4.0, -2.5);
+        seat.record_relative_motion(1.5, 0.5);
+        let (motion, _) = seat.finish_pointer_frame(0, 960, 540);
+        assert_eq!(
+            motion,
+            Some(InputEvent::PointerRelative {
+                console: 0,
+                dx: 5.5,
+                dy: -2.0,
+                surface_width: 960,
+                surface_height: 540,
+            })
+        );
+    }
+
+    #[test]
+    fn pointer_button_flushes_motion_in_order_and_keeps_relative_suppressed_until_frame() {
+        let mut seat = SeatInputState::default();
+        seat.record_absolute_motion(0, 50.0, 60.0, 100, 100);
+        let before_button = seat.take_pending_motion(0, 100, 100);
+        assert_eq!(
+            before_button,
+            Some(InputEvent::PointerAbsolute {
+                console: 0,
+                x: 50.0,
+                y: 60.0,
+                surface_width: 100,
+                surface_height: 100,
+                enter: false,
+            })
+        );
+        // A trailing relative_motion in the same frame is still suppressed.
+        seat.record_relative_motion(8.0, 4.0);
+        let (at_frame, _) = seat.finish_pointer_frame(0, 100, 100);
+        assert!(at_frame.is_none());
+    }
+
+    #[test]
+    fn pointer_button_flushing_relative_suppresses_later_absolute_in_same_frame() {
+        let mut seat = SeatInputState::default();
+        // relative_motion -> button (flushes relative) -> wl_pointer.motion -> frame
+        seat.record_relative_motion(6.0, -3.0);
+        let before_button = seat.take_pending_motion(0, 1920, 1080);
+        assert_eq!(
+            before_button,
+            Some(InputEvent::PointerRelative {
+                console: 0,
+                dx: 6.0,
+                dy: -3.0,
+                surface_width: 1920,
+                surface_height: 1080,
+            })
+        );
+        // Trailing absolute motion in the same frame must not double-deliver movement.
+        seat.record_absolute_motion(0, 106.0, 97.0, 1920, 1080);
+        let (at_frame, _) = seat.finish_pointer_frame(0, 1920, 1080);
+        assert!(at_frame.is_none());
+
+        // Next frame starts fresh and delivers absolute motion normally.
+        seat.record_absolute_motion(0, 110.0, 95.0, 1920, 1080);
+        let (next_frame, _) = seat.finish_pointer_frame(0, 1920, 1080);
+        assert_eq!(
+            next_frame,
+            Some(InputEvent::PointerAbsolute {
+                console: 0,
+                x: 110.0,
+                y: 95.0,
+                surface_width: 1920,
+                surface_height: 1080,
+                enter: false,
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_seat_without_pointer_frame_dispatches_motion_immediately() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let mut state = WaylandState::new(1, sender, None);
+        state.has_pointer_frame = false;
+
+        state.handle_pointer_motion(0, 42.0, 24.0, 800, 600);
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            InputEvent::PointerAbsolute {
+                console: 0,
+                x: 42.0,
+                y: 24.0,
+                surface_width: 800,
+                surface_height: 600,
+                enter: false,
+            }
+        );
+
+        state.handle_relative_motion(-4.0, 7.0);
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            InputEvent::PointerRelative {
+                console: 0,
+                dx: -4.0,
+                dy: 7.0,
+                surface_width: 0,
+                surface_height: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn wayland_state_pointer_frame_emits_single_motion_event_for_dual_motion_frame() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let mut state = WaylandState::new(2, sender, None);
+        state.pointer_console = 0;
+        state
+            .seat_state
+            .record_absolute_motion(0, 400.0, 300.0, 1920, 1080);
+        state.seat_state.record_relative_motion(12.0, -7.0);
+        state.flush_pointer_frame();
+
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            InputEvent::PointerAbsolute {
+                console: 0,
+                x: 400.0,
+                y: 300.0,
+                surface_width: 1920,
+                surface_height: 1080,
+                enter: false,
+            }
+        );
+        assert!(receiver.try_recv().is_err());
+
+        // Relative-only frame (pointer lock) emits exactly one PointerRelative event.
+        state.pointer_console = 1;
+        state.seat_state.record_relative_motion(-5.0, 9.0);
+        state.flush_pointer_frame();
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            InputEvent::PointerRelative {
+                console: 1,
+                dx: -5.0,
+                dy: 9.0,
+                surface_width: 0,
+                surface_height: 0,
+            }
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn outbox_backlog_evicts_motion_before_discrete_events() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut outbox = InputOutbox::default();
+        // Fill channel so subsequent emits stage into outbox.
+        outbox.emit(
+            &sender,
+            InputEvent::Key {
+                console: 0,
+                evdev_code: 1,
+                pressed: true,
+            },
+        );
+        // Alternate motion and discrete key events until full, then push one more discrete release.
+        for i in 0..INPUT_BACKLOG {
+            let event = if i % 2 == 0 {
+                InputEvent::PointerAbsolute {
+                    console: 0,
+                    x: f64::from(u32::try_from(i).unwrap()),
+                    y: 0.0,
+                    surface_width: 100,
+                    surface_height: 100,
+                    enter: false,
+                }
+            } else {
+                InputEvent::Key {
+                    console: 0,
+                    evdev_code: 30,
+                    pressed: i % 4 == 1,
+                }
+            };
+            outbox.emit(&sender, event);
+        }
+        assert_eq!(outbox.len(), INPUT_BACKLOG);
+        let discrete_before = outbox.events.iter().filter(|e| !is_motion(e)).count();
+        outbox.emit(
+            &sender,
+            InputEvent::Key {
+                console: 0,
+                evdev_code: 30,
+                pressed: false,
+            },
+        );
+        let discrete_after = outbox.events.iter().filter(|e| !is_motion(e)).count();
+        assert_eq!(discrete_after, discrete_before + 1);
     }
 
     #[test]

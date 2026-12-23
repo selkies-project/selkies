@@ -204,6 +204,8 @@ pub enum InputEvent {
         console: u32,
         dx: f64,
         dy: f64,
+        surface_width: u32,
+        surface_height: u32,
     },
     PointerButton {
         console: u32,
@@ -232,6 +234,7 @@ pub enum InputEvent {
     DisableOutput {
         console: u32,
     },
+    ReleasePointerButtons,
     ReleaseAll,
 }
 

@@ -13,6 +13,7 @@
 //! without compositing. Damage updates are batched into one commit per console; a new scanout
 //! always damages the full buffer when earlier damage was superseded.
 
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -65,6 +66,18 @@ pub(crate) struct OutputInfo {
     pub(crate) scale: i32,
 }
 
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+struct PendingDmabuf {
+    console: u32,
+    generation: u64,
+    fds: Vec<OwnedFd>,
+    width: u32,
+    height: u32,
+    crop: Option<(u32, u32, u32, u32)>,
+    y0_top: bool,
+}
+
 /// Complete state dispatched on one Wayland connection.
 pub(crate) struct WaylandState {
     pub(crate) compositor: Option<WlCompositor>,
@@ -73,6 +86,11 @@ pub(crate) struct WaylandState {
     pub(crate) seat: Option<WlSeat>,
     pub(crate) outputs: Vec<OutputInfo>,
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
+    dmabuf_formats: HashSet<u32>,
+    dmabuf_modifiers: HashSet<(u32, u64)>,
+    next_dmabuf_id: u64,
+    pending_dmabufs: HashMap<u64, PendingDmabuf>,
+    dmabuf_generation: [u64; 2],
     pub(crate) viewporter: Option<WpViewporter>,
     pub(crate) subcompositor: Option<WlSubcompositor>,
     pub(crate) single_pixel: Option<WpSinglePixelBufferManagerV1>,
@@ -99,7 +117,9 @@ pub(crate) struct WaylandState {
     pub(crate) touch: Option<WlTouch>,
     pub(crate) pointer_enter_serial: Option<u32>,
     pub(crate) pointer_surface_is_toplevel: bool,
-    pub(crate) focused_console: u32,
+    pub(crate) has_pointer_frame: bool,
+    pub(crate) keyboard_console: u32,
+    pub(crate) pointer_console: u32,
     pub(crate) input_tx: mpsc::Sender<InputEvent>,
     pub(crate) input_outbox: InputOutbox,
     pub(crate) seat_state: SeatInputState,
@@ -118,6 +138,11 @@ impl WaylandState {
             seat: None,
             outputs: Vec::new(),
             dmabuf: None,
+            dmabuf_formats: HashSet::new(),
+            dmabuf_modifiers: HashSet::new(),
+            next_dmabuf_id: 0,
+            pending_dmabufs: HashMap::new(),
+            dmabuf_generation: [0; 2],
             viewporter: None,
             subcompositor: None,
             single_pixel: None,
@@ -144,7 +169,9 @@ impl WaylandState {
             touch: None,
             pointer_enter_serial: None,
             pointer_surface_is_toplevel: false,
-            focused_console: 0,
+            has_pointer_frame: true,
+            keyboard_console: 0,
+            pointer_console: 0,
             input_tx,
             input_outbox: InputOutbox::default(),
             seat_state: SeatInputState::default(),
@@ -341,6 +368,40 @@ impl WaylandState {
         (x, y, width, height)
     }
 
+    /// Logical content dimensions for relative-pointer delta scaling on `console`.
+    pub(crate) fn pointer_surface_dimensions(&self, console: u32) -> (u32, u32) {
+        let (_, _, width, height) =
+            self.map_surface_coords(console, self.pointer_surface_is_toplevel, 0.0, 0.0);
+        (width, height)
+    }
+
+    fn bump_dmabuf_generation(&mut self, console: u32) -> u64 {
+        if let Some(slot) = console_slot(console) {
+            self.dmabuf_generation[slot] = self.dmabuf_generation[slot].wrapping_add(1);
+            self.dmabuf_generation[slot]
+        } else {
+            0
+        }
+    }
+
+    fn dmabuf_format_supported(&self, fourcc: u32, modifier: u64) -> bool {
+        if !self.dmabuf_modifiers.is_empty() {
+            if modifier == DRM_FORMAT_MOD_INVALID {
+                return self.dmabuf_modifiers.iter().any(|&(fmt, _)| fmt == fourcc)
+                    || self.dmabuf_formats.contains(&fourcc);
+            }
+            return self.dmabuf_modifiers.contains(&(fourcc, modifier))
+                || self
+                    .dmabuf_modifiers
+                    .contains(&(fourcc, DRM_FORMAT_MOD_INVALID));
+        }
+        if !self.dmabuf_formats.is_empty() {
+            return self.dmabuf_formats.contains(&fourcc);
+        }
+        // Compositor advertises v4 feedback without legacy format/modifier events; let `create` decide.
+        true
+    }
+
     fn surface(&self, console: u32) -> Option<&DisplaySurface> {
         console_slot(console).and_then(|slot| self.surfaces[slot].as_ref())
     }
@@ -371,6 +432,7 @@ impl WaylandState {
                 format,
                 damage,
             } => {
+                self.bump_dmabuf_generation(console);
                 let damage = self.take_scanout_damage(console, damage);
                 self.handle_scanout_map(
                     console, fd, backing_id, offset, width, height, stride, format, damage, queue,
@@ -387,6 +449,7 @@ impl WaylandState {
                 format,
                 data,
             } => {
+                self.bump_dmabuf_generation(console);
                 self.clear_damage(console);
                 self.handle_scanout_inline(console, width, height, stride, format, &data, queue);
             }
@@ -779,6 +842,13 @@ impl WaylandState {
             }
             return;
         };
+        if !self.dmabuf_format_supported(fourcc, modifier) {
+            warn!(
+                target: "wayland",
+                "console {console} DMA-BUF fourcc=0x{fourcc:08x} modifier=0x{modifier:016x} not advertised by compositor; ignoring"
+            );
+            return;
+        }
         let cropped = crop.0 != 0 || crop.1 != 0 || crop.2 != backing.0 || crop.3 != backing.1;
         if cropped && self.viewporter.is_none() {
             warn!(
@@ -792,7 +862,11 @@ impl WaylandState {
         else {
             return;
         };
-        let params = dmabuf.create_params(queue, ());
+        let dmabuf = dmabuf.clone();
+        let generation = self.bump_dmabuf_generation(console);
+        self.next_dmabuf_id = self.next_dmabuf_id.wrapping_add(1);
+        let request_id = self.next_dmabuf_id;
+        let params = dmabuf.create_params(queue, request_id);
         let modifier_high = (modifier >> 32) as u32;
         let modifier_low = modifier as u32;
         for (plane, fd) in fds.iter().enumerate() {
@@ -809,38 +883,27 @@ impl WaylandState {
                 modifier_low,
             );
         }
-        let busy = new_buffer_busy();
-        // Use `wl_surface.set_buffer_transform(Flipped180)` when QEMU marks a DMA-BUF inverted
-        // (`y0_top == true`) instead of the deprecated `zwp_linux_buffer_params_v1::YInvert` flag
-        // so both GLES compositors and direct-scanout checks see the transform explicitly.
-        let buffer = params.create_immed(
-            backing_width,
-            backing_height,
-            fourcc,
-            zwp_linux_buffer_params_v1::Flags::empty(),
-            queue,
-            Arc::clone(&busy),
-        );
-        params.destroy();
-        self.install_buffer(
-            console,
-            ActiveBuffer::Dmabuf {
-                _fds: fds,
-                buffer,
-                busy,
+        self.pending_dmabufs.insert(
+            request_id,
+            PendingDmabuf {
+                console,
+                generation,
+                fds,
                 width: crop.2,
                 height: crop.3,
                 crop: cropped.then_some(crop),
                 y0_top,
             },
-            None,
-            queue,
         );
-        debug!(
-            target: "wayland",
-            "console {console} DMA-BUF scanout attached ({}x{}, cropped={cropped})",
-            crop.2,
-            crop.3
+        // Use asynchronous `create` instead of `create_immed` so a rejected DMA-BUF emits
+        // `Failed` without attaching or committing a destroyed `wl_buffer`. Use
+        // `wl_surface.set_buffer_transform(Flipped180)` for `y0_top == true` instead of the
+        // deprecated `YInvert` flag so GLES compositors and direct-scanout checks see it explicitly.
+        params.create(
+            backing_width,
+            backing_height,
+            fourcc,
+            zwp_linux_buffer_params_v1::Flags::empty(),
         );
     }
 
@@ -882,6 +945,7 @@ impl WaylandState {
     }
 
     fn disable(&mut self, console: u32) {
+        self.bump_dmabuf_generation(console);
         self.clear_damage(console);
         if let Some(slot) = console_slot(console) {
             if let Some(buffer) = self.pending_buffers[slot].take() {
@@ -960,7 +1024,7 @@ impl WaylandState {
             premultiply_cursor(data, buffer.mapping.as_mut_slice());
             if let Some(surface) = self.cursor_surface.as_ref() {
                 surface.attach(Some(&buffer.buffer), 0, 0);
-                surface.damage_buffer(0, 0, width, height);
+                damage_surface(surface, 0, 0, width, height);
                 surface.commit();
             }
         } else {
@@ -991,7 +1055,7 @@ impl WaylandState {
                 .cursor_surface
                 .get_or_insert_with(|| compositor.create_surface(queue, u32::MAX));
             surface.attach(Some(&buffer), 0, 0);
-            surface.damage_buffer(0, 0, width, height);
+            damage_surface(surface, 0, 0, width, height);
             surface.commit();
             if let Some(old) = self.cursor_buffer.replace(InlineShmBuffer {
                 mapping,
@@ -1030,6 +1094,7 @@ impl WaylandState {
 
     fn close_secondary(&mut self) {
         self.secondary_closed = true;
+        self.bump_dmabuf_generation(1);
         if let Some(display) = self.surfaces[1].take() {
             display.destroy();
         }
@@ -1040,8 +1105,11 @@ impl WaylandState {
             pool.destroy();
         }
         self.secondary_output = None;
-        if self.focused_console == 1 {
-            self.focused_console = 0;
+        if self.keyboard_console == 1 {
+            self.keyboard_console = 0;
+        }
+        if self.pointer_console == 1 {
+            self.pointer_console = 0;
         }
         self.emit_input(InputEvent::DisableOutput { console: 1 });
     }
@@ -1049,6 +1117,7 @@ impl WaylandState {
 
 impl Drop for WaylandState {
     fn drop(&mut self) {
+        self.pending_dmabufs.clear();
         self.clipboard.destroy();
         if let Some(pointer) = self.relative_pointer.take() {
             pointer.destroy();
@@ -1281,10 +1350,17 @@ impl DisplaySurface {
         }
 
         let (buffer, busy) = active.buffer_and_busy();
+        let (crop_x, crop_y) = active.crop_origin();
         busy.store(true, Ordering::Release);
         self.surface.attach(Some(buffer), 0, 0);
         for &(x, y, width, height) in damage {
-            self.surface.damage_buffer(x, y, width, height);
+            damage_surface(
+                &self.surface,
+                x.saturating_add(crop_x),
+                y.saturating_add(crop_y),
+                width,
+                height,
+            );
         }
         self.surface.commit();
     }
@@ -1391,10 +1467,17 @@ impl DisplaySurface {
         }
 
         let (buffer, busy) = active.buffer_and_busy();
+        let (crop_x, crop_y) = active.crop_origin();
         busy.store(true, Ordering::Release);
         layer.surface.attach(Some(buffer), 0, 0);
         for &(x, y, width, height) in damage {
-            layer.surface.damage_buffer(x, y, width, height);
+            damage_surface(
+                &layer.surface,
+                x.saturating_add(crop_x),
+                y.saturating_add(crop_y),
+                width,
+                height,
+            );
         }
         layer.surface.commit();
 
@@ -1421,7 +1504,7 @@ impl DisplaySurface {
                 self.opaque_size = Some((out_w_i32, out_h_i32));
             }
             self.surface.attach(Some(black_buffer), 0, 0);
-            self.surface.damage_buffer(0, 0, 1, 1);
+            damage_surface(&self.surface, 0, 0, 1, 1);
             self.surface.commit();
             self.backdrop_size = Some((out_w, out_h));
         }
@@ -1510,6 +1593,19 @@ impl ActiveBuffer {
         }
     }
 
+    fn crop_origin(&self) -> (i32, i32) {
+        match self {
+            Self::Dmabuf {
+                crop: Some((x, y, _, _)),
+                ..
+            } => (
+                i32::try_from(*x).unwrap_or(0),
+                i32::try_from(*y).unwrap_or(0),
+            ),
+            _ => (0, 0),
+        }
+    }
+
     fn dimensions(&self) -> (u32, u32) {
         match self {
             Self::Map { width, height, .. } | Self::Dmabuf { width, height, .. } => {
@@ -1525,6 +1621,14 @@ impl ActiveBuffer {
             Self::Inline(pair) => pair.destroy(),
             Self::Dmabuf { buffer, .. } => buffer.destroy(),
         }
+    }
+}
+
+fn damage_surface(surface: &WlSurface, x: i32, y: i32, width: i32, height: i32) {
+    if surface.version() >= 4 {
+        surface.damage_buffer(x, y, width, height);
+    } else {
+        surface.damage(x, y, width, height);
     }
 }
 
@@ -1557,7 +1661,9 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     state.wm_base = Some(registry.bind(name, version.min(7), queue, ()));
                 }
                 "wl_seat" if state.seat.is_none() => {
-                    state.seat = Some(registry.bind(name, version.min(9), queue, ()));
+                    let seat_version = version.min(9);
+                    state.has_pointer_frame = seat_version >= 5;
+                    state.seat = Some(registry.bind(name, seat_version, queue, ()));
                     state.ensure_data_control(queue);
                 }
                 "wl_output" => {
@@ -1817,29 +1923,90 @@ impl Dispatch<WlBuffer, BufferBusy> for WaylandState {
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for WaylandState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &ZwpLinuxDmabufV1,
-        _event: zwp_linux_dmabuf_v1::Event,
+        event: zwp_linux_dmabuf_v1::Event,
         _data: &(),
         _connection: &Connection,
         _queue: &QueueHandle<Self>,
     ) {
+        match event {
+            zwp_linux_dmabuf_v1::Event::Format { format } => {
+                state.dmabuf_formats.insert(format);
+            }
+            zwp_linux_dmabuf_v1::Event::Modifier {
+                format,
+                modifier_hi,
+                modifier_lo,
+            } => {
+                let modifier = (u64::from(modifier_hi) << 32) | u64::from(modifier_lo);
+                state.dmabuf_formats.insert(format);
+                state.dmabuf_modifiers.insert((format, modifier));
+            }
+            _ => {}
+        }
     }
 }
 
-impl Dispatch<ZwpLinuxBufferParamsV1, ()> for WaylandState {
+impl Dispatch<ZwpLinuxBufferParamsV1, u64> for WaylandState {
     fn event(
-        _state: &mut Self,
-        _proxy: &ZwpLinuxBufferParamsV1,
+        state: &mut Self,
+        params: &ZwpLinuxBufferParamsV1,
         event: zwp_linux_buffer_params_v1::Event,
-        _data: &(),
+        request_id: &u64,
         _connection: &Connection,
-        _queue: &QueueHandle<Self>,
+        queue: &QueueHandle<Self>,
     ) {
-        if matches!(event, zwp_linux_buffer_params_v1::Event::Failed) {
-            warn!(target: "wayland", "compositor rejected a DMA-BUF scanout");
+        let pending = state.pending_dmabufs.remove(request_id);
+        params.destroy();
+        match event {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                let Some(pending) = pending else {
+                    buffer.destroy();
+                    return;
+                };
+                if console_slot(pending.console)
+                    .is_some_and(|slot| state.dmabuf_generation[slot] != pending.generation)
+                {
+                    buffer.destroy();
+                    return;
+                }
+                let busy = buffer
+                    .data::<BufferBusy>()
+                    .cloned()
+                    .unwrap_or_else(new_buffer_busy);
+                let (width, height) = (pending.width, pending.height);
+                let cropped = pending.crop.is_some();
+                state.install_buffer(
+                    pending.console,
+                    ActiveBuffer::Dmabuf {
+                        _fds: pending.fds,
+                        buffer,
+                        busy,
+                        width,
+                        height,
+                        crop: pending.crop,
+                        y0_top: pending.y0_top,
+                    },
+                    None,
+                    queue,
+                );
+                debug!(
+                    target: "wayland",
+                    "console {} DMA-BUF scanout attached ({width}x{height}, cropped={cropped})",
+                    pending.console
+                );
+            }
+            zwp_linux_buffer_params_v1::Event::Failed => {
+                warn!(target: "wayland", "compositor rejected a DMA-BUF scanout");
+            }
+            _ => {}
         }
     }
+
+    wayland_client::event_created_child!(WaylandState, ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (WlBuffer, new_buffer_busy()),
+    ]);
 }
 
 delegate_noop!(WaylandState: ignore WlCompositor);
@@ -1898,5 +2065,23 @@ mod tests {
         assert_eq!(fit_rect(640, 480, 1920, 1080), (240, 0, 1440, 1080));
         assert_eq!(fit_rect(1920, 1080, 1920, 1200), (0, 60, 1920, 1080));
         assert_eq!(fit_rect(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn dmabuf_format_filter_respects_advertised_modifiers_and_allows_v4_feedback_only() {
+        let (sender, _receiver) = mpsc::channel(4);
+        let mut state = WaylandState::new(1, sender, None);
+        const XRGB8888: u32 = 0x3432_5258;
+        const ARGB8888: u32 = 0x3432_5241;
+        // Empty table (v4 feedback-only compositor): defer rejection to async params.create().
+        assert!(state.dmabuf_format_supported(XRGB8888, 0));
+
+        // Once compositor advertises legacy modifiers, reject unadvertised pairs up front.
+        state.dmabuf_formats.insert(XRGB8888);
+        state.dmabuf_modifiers.insert((XRGB8888, 0));
+        assert!(state.dmabuf_format_supported(XRGB8888, 0));
+        assert!(state.dmabuf_format_supported(XRGB8888, DRM_FORMAT_MOD_INVALID));
+        assert!(!state.dmabuf_format_supported(XRGB8888, 1));
+        assert!(!state.dmabuf_format_supported(ARGB8888, 0));
     }
 }

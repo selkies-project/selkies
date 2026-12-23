@@ -181,7 +181,7 @@ impl DisplayListener {
     }
 }
 
-#[zbus::interface(name = "org.qemu.Display1.Listener")]
+#[zbus::interface(name = "org.qemu.Display1.Listener", spawn = false)]
 impl DisplayListener {
     fn scanout(
         &self,
@@ -193,8 +193,9 @@ impl DisplayListener {
     ) -> Result<(), ListenerError> {
         let event = inline_scanout(self.console, width, height, stride, pixman_format, data)
             .map_err(ListenerError::failed)?;
+        self.send(event)?;
         self.state.set_size(self.console, width, height);
-        self.send(event)
+        Ok(())
     }
 
     #[expect(
@@ -256,8 +257,9 @@ impl DisplayListener {
             modifier,
             y0_top,
         };
+        self.send(event)?;
         self.state.set_size(self.console, width, height);
-        self.send(event)
+        Ok(())
     }
 
     #[zbus(name = "UpdateDMABUF")]
@@ -338,7 +340,7 @@ impl MapListener {
     }
 }
 
-#[zbus::interface(name = "org.qemu.Display1.Listener.Unix.Map")]
+#[zbus::interface(name = "org.qemu.Display1.Listener.Unix.Map", spawn = false)]
 impl MapListener {
     fn scanout_map(
         &self,
@@ -359,8 +361,8 @@ impl MapListener {
             pixman_format,
         )
         .map_err(ListenerError::failed)?;
-        self.state.set_size(self.console, width, height);
         if self.sender.push(event) {
+            self.state.set_size(self.console, width, height);
             Ok(())
         } else {
             Err(ListenerError::failed("display queue is full"))
@@ -393,7 +395,7 @@ impl Dmabuf2Listener {
     }
 }
 
-#[zbus::interface(name = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2")]
+#[zbus::interface(name = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2", spawn = false)]
 impl Dmabuf2Listener {
     #[zbus(name = "ScanoutDMABUF2")]
     #[expect(
@@ -448,7 +450,6 @@ impl Dmabuf2Listener {
             )));
         }
         let fds = dmabuf.into_iter().map(OwnedFd::from).collect();
-        self.state.set_size(self.console, width, height);
         if self.sender.push(DisplayEvent::ScanoutDmabuf {
             console: self.console,
             fds,
@@ -464,6 +465,7 @@ impl Dmabuf2Listener {
             modifier,
             y0_top,
         }) {
+            self.state.set_size(self.console, width, height);
             Ok(())
         } else {
             Err(ListenerError::failed("display queue is full"))

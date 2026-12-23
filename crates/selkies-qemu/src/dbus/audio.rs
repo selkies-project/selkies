@@ -331,7 +331,7 @@ impl AudioOutListener {
     }
 }
 
-#[zbus::interface(name = "org.qemu.Display1.AudioOutListener")]
+#[zbus::interface(name = "org.qemu.Display1.AudioOutListener", spawn = false)]
 impl AudioOutListener {
     #[expect(
         clippy::too_many_arguments,
@@ -611,7 +611,8 @@ impl Microphone {
             state.frame_bytes = usize::try_from(format.frame_bytes).unwrap_or(1).max(1);
             state.format = format;
         }
-        let _ = self.format.send(format);
+        // `send_replace` updates the stored value even when `run_microphone` has not subscribed yet.
+        self.format.send_replace(format);
     }
 
     fn clear(&self) {
@@ -623,6 +624,7 @@ impl Microphone {
 pub struct AudioInListener {
     microphone: Arc<Microphone>,
     active_id: Mutex<Option<u64>>,
+    volume: Mutex<Vec<u8>>,
     enabled: AtomicBool,
     muted: AtomicBool,
 }
@@ -633,6 +635,7 @@ impl AudioInListener {
         Self {
             microphone,
             active_id: Mutex::new(None),
+            volume: Mutex::new(Vec::new()),
             enabled: AtomicBool::new(true),
             muted: AtomicBool::new(false),
         }
@@ -646,7 +649,7 @@ impl AudioInListener {
     }
 }
 
-#[zbus::interface(name = "org.qemu.Display1.AudioInListener")]
+#[zbus::interface(name = "org.qemu.Display1.AudioInListener", spawn = false)]
 impl AudioInListener {
     #[expect(
         clippy::too_many_arguments,
@@ -678,6 +681,10 @@ impl AudioInListener {
             .active_id
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(id);
+        self.volume
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.microphone.set_format(format);
         self.enabled.store(true, Ordering::Release);
         self.muted.store(false, Ordering::Release);
@@ -718,10 +725,11 @@ impl AudioInListener {
         }
     }
 
-    fn set_volume(&self, id: u64, mute: bool, _volume: Vec<u8>) {
+    fn set_volume(&self, id: u64, mute: bool, volume: Vec<u8>) {
         if !self.matches_stream(id) {
             return;
         }
+        *self.volume.lock().unwrap_or_else(PoisonError::into_inner) = volume;
         self.muted.store(mute, Ordering::Release);
     }
 
@@ -735,7 +743,13 @@ impl AudioInListener {
         let requested = usize::try_from(size)
             .unwrap_or(MAX_READ_BYTES)
             .min(MAX_READ_BYTES);
-        self.microphone.read(requested)
+        let mut data = self.microphone.read(requested);
+        let volume = self.volume.lock().unwrap_or_else(PoisonError::into_inner);
+        if !volume.is_empty() && volume.iter().any(|&v| v != u8::MAX) {
+            let format = self.microphone.format();
+            apply_volume(format, &volume, &mut data);
+        }
+        data
     }
 
     #[zbus(property, name = "Interfaces")]
@@ -1208,5 +1222,32 @@ mod tests {
         apply_volume(f32be, &[128], &mut buf);
         let val = f32::from_be_bytes(buf.try_into().unwrap());
         assert!((val - (128.0 / 255.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn microphone_format_negotiated_before_subscribe_is_preserved() {
+        let mic = Microphone::new(64);
+        let negotiated = PcmFormat::new(16, true, false, 16_000, 1, 2, false).unwrap();
+        // No subscriber exists yet (mirrors AudioInListener::init arriving during connect).
+        mic.set_format(negotiated);
+        let mut rx = mic.subscribe_format();
+        assert_eq!(*rx.borrow_and_update(), negotiated);
+    }
+
+    #[test]
+    fn audio_in_listener_applies_per_channel_volume_gains() {
+        let mic = Microphone::new(64);
+        let listener = AudioInListener::new(Arc::clone(&mic));
+        listener
+            .init(1, 16, true, false, 48_000, 2, 4, 192_000, false)
+            .unwrap();
+        listener.set_volume(1, false, vec![128, 255]);
+        let sample = 2000_i16.to_le_bytes();
+        mic.push(&[sample[0], sample[1], sample[0], sample[1]]);
+        let out = listener.read(1, 4);
+        let left = i16::from_le_bytes([out[0], out[1]]);
+        let right = i16::from_le_bytes([out[2], out[3]]);
+        assert!((995..=1010).contains(&left));
+        assert_eq!(right, 2000);
     }
 }

@@ -242,6 +242,11 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     .and_then(OfferMimes::preferred_utf8)
                 else {
                     offer.destroy();
+                    if let Some(tx) = state.clipboard.to_qemu.as_ref() {
+                        let _ = tx.try_send(ClipboardEvent::Clear {
+                            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                        });
+                    }
                     return;
                 };
                 let Ok((read_end, write_end)) = cloexec_pipe() else {
