@@ -2048,6 +2048,8 @@ export class Input {
     _trackpadHandoffAt!: number;
     trackpadSpeed!: number;
     inputAttached!: boolean;
+    /** The overlay's own inline `touch-action`, value and priority, while `_holdTouchAction` holds it at `none`; else null. */
+    _touchActionBefore!: { value: string; priority: string } | null;
     _longPressTimer!: ReturnType<typeof setTimeout> | null;
     _longPressTouchIdentifier!: number | null;
     _longPressSince!: number;
@@ -2296,6 +2298,7 @@ export class Input {
         /** The dashboards' trackpad speed, scaling the accelerated travel (`setTrackpadSpeed`). */
         this.trackpadSpeed = 1;
         this.inputAttached = false;
+        this._touchActionBefore = null;
     }
 
     /** Sets whether this is a viewer-only session. */
@@ -7106,6 +7109,7 @@ export class Input {
         if (!this.isSharedMode) {
             this.attach_context();
         } else {
+            this._holdTouchAction();
             const preventDefaultHandler = (e: Event): void => e.preventDefault();
             this.listeners.push(addListener(this.element, 'touchstart', preventDefaultHandler, this));
             this.listeners.push(addListener(this.element, 'touchend', preventDefaultHandler, this));
@@ -7117,11 +7121,20 @@ export class Input {
         this.resyncGamepads();
     }
 
-    /** Attaches the keyboard, pointer, touch, wheel, and composition listeners and shows the cursor. */
+    /**
+     * Attaches the keyboard, pointer, touch, wheel, and composition listeners and shows the cursor.
+     *
+     * The touch listeners go on whatever the window advertises: desktop Chromium and Firefox leave
+     * `ontouchstart` off the window and still deliver a touchscreen's touches, which the browser turns
+     * into its own zoom and text selection where no listener cancels them. `touch-action: none` tells the
+     * browser so before the first touch: a busy main thread runs the listener too late to cancel a pinch
+     * the browser has already begun (`_holdTouchAction`).
+     */
     attach_context(): void {
         if (this.inputAttached) return;
         this._windowMath();
         this.element.style.setProperty('cursor', 'none', 'important');
+        this._holdTouchAction();
         if (this._cursorImageBitmap || this._cursorBase64Data) {
             if (this.use_browser_cursors) {
                 this._updateBrowserCursor();
@@ -7159,12 +7172,10 @@ export class Input {
         this.listeners_context.push(addListener(this.element, 'pointercancel', this._handlePointerUp, this));
         this.listeners_context.push(addListener(this.element, 'pointerleave', this._handlePointerLeave, this));
 
-        if ('ontouchstart' in window) {
-            this.listeners_context.push(addListener(this.element, 'touchstart', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchend', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchmove', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchcancel', this._handleTouchEvent, this, false));
-        }
+        this.listeners_context.push(addListener(this.element, 'touchstart', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchend', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchmove', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchcancel', this._handleTouchEvent, this, false));
         this.listeners_context.push(addListener(this.element, 'mousedown', this._mouseButtonMovement, this));
         if ('onpointerrawupdate' in window) {
             this.listeners_context.push(addListener(window, 'pointerrawupdate', this._handleRawPointerUpdate, this));
@@ -7236,6 +7247,28 @@ export class Input {
     }
 
     /**
+     * Holds the overlay at `touch-action: none`, for every page that cancels the touches on it: a busy
+     * main thread runs a listener too late to cancel a pinch or a pan the browser has already begun.
+     * The overlay's own inline value and priority are kept for `_releaseTouchAction`, since the page
+     * that hands the overlay over may have set one. Holding it twice keeps the first.
+     */
+    _holdTouchAction(): void {
+        if (this._touchActionBefore) return;
+        const style = this.element.style;
+        this._touchActionBefore = { value: style.getPropertyValue('touch-action'), priority: style.getPropertyPriority('touch-action') };
+        style.setProperty('touch-action', 'none');
+    }
+
+    /** Puts back the overlay's own inline `touch-action`, where `_holdTouchAction` holds it. */
+    _releaseTouchAction(): void {
+        const before = this._touchActionBefore;
+        if (!before) return;
+        if (before.value) this.element.style.setProperty('touch-action', before.value, before.priority);
+        else this.element.style.removeProperty('touch-action');
+        this._touchActionBefore = null;
+    }
+
+    /**
      * Removes the input context listeners, releases every key and button, and
      * exits pointer lock. A composition under way is dropped without a key:
      * its end will not be heard, and the keys after a new attach would be
@@ -7246,6 +7279,7 @@ export class Input {
         removeListeners(this.listeners_context);
         this.listeners_context = [];
         this.element.style.cursor = 'auto';
+        this._releaseTouchAction();
         this.cursorDiv.style.display = 'none';
         this._showCompositionBox("");
         this.isComposing = false;
