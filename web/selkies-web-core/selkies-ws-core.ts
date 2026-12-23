@@ -144,7 +144,7 @@ import {
   digestedPayload
 } from './lib/clipboard-sync.ts';
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from './lib/stream-density.ts';
 import type { AutoStreamBox } from './lib/stream-density.ts';
 import {
   createFileUploader
@@ -4293,8 +4293,10 @@ function getCurrentSettingsPayload(): Record<string, unknown> {
         const rect = videoContainer ? videoContainer.getBoundingClientRect() : { width: window.innerWidth, height: window.innerHeight };
         settingsToSend['manual_resolution'] = false;
         
-        const [initW, initH] = floorRequest(capStreamSize(alignResolution(rect.width * dpr), alignResolution(rect.height * dpr))
-          .map(alignResolution));
+        const [initW, initH] = floorRequest(
+          capStreamSize(Math.floor(rect.width * dpr + 1e-9), Math.floor(rect.height * dpr + 1e-9))
+            .map(alignResolution),
+        );
 
         settingsToSend['initialClientWidth'] = initW;
         settingsToSend['initialClientHeight'] = initH;
@@ -4328,18 +4330,19 @@ function sendResolutionToServer(width: number, height: number): void {
 
   let realWidth, realHeight;
   let dprUsed = 1;
+  let rawWidth, rawHeight;
 
   if (window.manual_resolution) {
-    realWidth = alignResolution(width);
-    realHeight = alignResolution(height);
+    rawWidth = Math.floor(width + 1e-9);
+    rawHeight = Math.floor(height + 1e-9);
   } else {
     dprUsed = streamDensity();
     appliedStreamDensity = dprUsed;
     if (window.webrtcInput && window.webrtcInput.setStreamDensity) {
       window.webrtcInput.setStreamDensity(dprUsed);
     }
-    realWidth = alignResolution(width * dprUsed);
-    realHeight = alignResolution(height * dprUsed);
+    rawWidth = Math.floor(width * dprUsed + 1e-9);
+    rawHeight = Math.floor(height * dprUsed + 1e-9);
     // A request at a density the last SETTINGS did not report: the layout
     // carries the reported scale to the other pages, so it is sent again.
     if (reportedStreamDensity > 0 && Math.abs(dprUsed - reportedStreamDensity) > 1e-6) {
@@ -4349,11 +4352,15 @@ function sendResolutionToServer(width: number, height: number): void {
 
   // A capped request no longer equals the CSS size times the density, so the
   // realized size counts as a divergence for it.
-  const capped = realWidth > STREAM_SIDE_CAP || realHeight > STREAM_SIDE_CAP;
+  const capped = rawWidth > STREAM_SIDE_CAP || rawHeight > STREAM_SIDE_CAP;
   if (capped) {
-    [realWidth, realHeight] = capStreamSize(realWidth, realHeight).map(alignResolution);
-  } else if (!window.manual_resolution) {
-    [realWidth, realHeight] = floorRequest([realWidth, realHeight]);
+    [realWidth, realHeight] = capStreamSize(rawWidth, rawHeight).map(alignResolution);
+  } else {
+    realWidth = alignResolution(rawWidth);
+    realHeight = alignResolution(rawHeight);
+    if (!window.manual_resolution) {
+      [realWidth, realHeight] = floorRequest([realWidth, realHeight]);
+    }
   }
   lastRequestedStreamRes = (window.manual_resolution || capped) ? null : [realWidth, realHeight, width, height];
 
@@ -4422,12 +4429,15 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
     console.warn(`Cannot apply manual canvas style: Invalid target dimensions ${targetWidth}x${targetHeight}`);
     return;
   }
-  canvasGeomDirty = true;
-  lastDrawnJpegStripeFrameId = {};
-
   const dpr = (isSharedMode || window.manual_resolution) ? 1 : streamDensity();
   const internalBufferWidth = alignResolution(targetWidth * dpr);
   const internalBufferHeight = alignResolution(targetHeight * dpr);
+  if (internalBufferWidth <= 0 || internalBufferHeight <= 0) {
+    console.warn(`Cannot apply manual canvas style: Aligned dimensions ${internalBufferWidth}x${internalBufferHeight} are invalid for ${targetWidth}x${targetHeight}`);
+    return;
+  }
+  canvasGeomDirty = true;
+  lastDrawnJpegStripeFrameId = {};
 
   if (canvas.width !== internalBufferWidth || canvas.height !== internalBufferHeight) {
     canvas.width = internalBufferWidth;
@@ -4442,7 +4452,7 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
   let cssWidthStr, cssHeightStr, topStr, leftStr;
 
   if (scaleToFit) {
-    const logicalAspectRatio = targetWidth / targetHeight;
+    const logicalAspectRatio = internalBufferWidth / internalBufferHeight;
     const containerAspectRatio = containerWidth / containerHeight;
     let cssWidth, cssHeight;
     if (logicalAspectRatio > containerAspectRatio) {
@@ -4469,8 +4479,8 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
     console.log(`Applied manual style (Scaled): CSS ${cssWidth.toFixed(2)}x${cssHeight.toFixed(2)}, Buffer ${internalBufferWidth}x${internalBufferHeight}, Pos ${leftOffset.toFixed(2)},${topOffset.toFixed(2)}`);
   } else {
     const pixelsPerCss = window.devicePixelRatio || 1;
-    const cssWidth = targetWidth / pixelsPerCss;
-    const cssHeight = targetHeight / pixelsPerCss;
+    const cssWidth = internalBufferWidth / pixelsPerCss;
+    const cssHeight = internalBufferHeight / pixelsPerCss;
     cssWidthStr = `${cssWidth}px`;
     cssHeightStr = `${cssHeight}px`;
     const topOffset = (containerHeight - cssHeight) / 2;
@@ -4590,6 +4600,23 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
 
   if (window.webrtcInput && typeof window.webrtcInput.resize === 'function') {
       window.webrtcInput.resize();
+  }
+}
+
+/**
+ * Restyles a pinned primary display (`enable_resize=false`) to uncapped window
+ * dimensions on the initial `server_settings` payload. `initializeInput` runs on
+ * `MODE` before `server_settings` sets `window.enable_resize`, so the initial
+ * styling used the capped box; subsequent `server_settings` broadcasts must not
+ * reset the canvas buffer after `stream_resolution` has reconciled it.
+ */
+function restylePinnedPrimaryOnInitialServerSettings(isInitialServerSettings: boolean): void {
+  if (!isInitialServerSettings || isSharedMode || window.enable_resize !== false || displayId === 'display2') {
+    return;
+  }
+  const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
+  if (currentWindowRes[0] > 0 && currentWindowRes[1] > 0) {
+    resetCanvasStyle(currentWindowRes[0], currentWindowRes[1]);
   }
 }
 
@@ -5518,24 +5545,19 @@ const initializeInput = (): void => {
 
     console.log("handleResizeUI: Auto-resize triggered (e.g., by window resize event).");
     const windowResolution = inputInstance.getWindowResolution();
-    let evenWidth = alignResolution(windowResolution[0]);
-    let evenHeight = alignResolution(windowResolution[1]);
-
     const dpr = streamDensity();
     appliedStreamDensity = dpr;
     if (inputInstance && inputInstance.setStreamDensity) inputInstance.setStreamDensity(dpr);
-    if (evenWidth * dpr > STREAM_SIDE_CAP || evenHeight * dpr > STREAM_SIDE_CAP) {
-        [evenWidth, evenHeight] = capStreamSize(evenWidth, evenHeight, STREAM_SIDE_CAP / dpr).map(alignResolution);
-    }
+    const [autoWidth, autoHeight] = capCssForStream(windowResolution[0], windowResolution[1], dpr);
 
-    if (evenWidth <= 0 || evenHeight <= 0) {
-      console.warn(`handleResizeUI: Calculated invalid dimensions (${evenWidth}x${evenHeight}). Skipping resize send.`);
+    if (alignResolution(autoWidth * dpr) <= 0 || alignResolution(autoHeight * dpr) <= 0) {
+      console.warn(`handleResizeUI: Calculated invalid dimensions (${autoWidth}x${autoHeight}). Skipping resize send.`);
       return;
     }
 
     clearAllVncStripeDecoders();
-    sendResolutionToServer(evenWidth, evenHeight);
-    resetCanvasStyle(evenWidth, evenHeight);
+    sendResolutionToServer(autoWidth, autoHeight);
+    resetCanvasStyle(autoWidth, autoHeight);
   };
 
   handleResizeUI_globalRef = handleResizeUI;
@@ -5583,17 +5605,13 @@ const initializeInput = (): void => {
   } else if (!window.manual_resolution) {
     console.log("initializeInput: Auto-resolution mode. Attaching 'resize' event listener for subsequent changes.");
     window.addEventListener('resize', originalWindowResizeHandler);
-    const videoContainer = document.querySelector('.video-container');
-    let currentAutoWidth, currentAutoHeight;
-    if (videoContainer) {
-      const rect = videoContainer.getBoundingClientRect();
-      currentAutoWidth = alignResolution(rect.width);
-      currentAutoHeight = alignResolution(rect.height);
-    } else {
-      currentAutoWidth = alignResolution(window.innerWidth);
-      currentAutoHeight = alignResolution(window.innerHeight);
-    }
-    if (currentAutoWidth <= 0 || currentAutoHeight <= 0) {
+    const dpr = streamDensity();
+    const initialWindowRes = inputInstance.getWindowResolution();
+    const canResize = window.enable_resize !== false || displayId === 'display2';
+    let [currentAutoWidth, currentAutoHeight] = canResize
+      ? capCssForStream(initialWindowRes[0], initialWindowRes[1], dpr)
+      : initialWindowRes;
+    if (alignResolution(currentAutoWidth * dpr) <= 0 || alignResolution(currentAutoHeight * dpr) <= 0) {
       console.warn(`initializeInput: Current auto-calculated dimensions are invalid (${currentAutoWidth}x${currentAutoHeight}). Defaulting canvas style to 1024x768 (logical) for initial setup. The resolution sent by onopen should prevail on the server.`);
       currentAutoWidth = 1024;
       currentAutoHeight = 768;
@@ -5918,8 +5936,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
           } else if (!isSharedMode) {
             if (window.enable_resize !== false || displayId === 'display2') {
               const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
-              const autoWidth = alignResolution(currentWindowRes[0]);
-              const autoHeight = alignResolution(currentWindowRes[1]);
+              const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
               sendResolutionToServer(autoWidth, autoHeight);
               resetCanvasStyle(autoWidth, autoHeight);
             }
@@ -6038,8 +6055,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
       setBoolParam('manual_resolution', false);
       if (window.enable_resize !== false || displayId === 'display2') {
         const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
-        const autoWidth = alignResolution(currentWindowRes[0]);
-        const autoHeight = alignResolution(currentWindowRes[1]);
+        const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
         resetCanvasStyle(autoWidth, autoHeight);
         if (isVideoEncoder(currentEncoderMode)) {
           console.log("Clearing VNC stripe decoders due to resolution reset to window.");
@@ -6687,6 +6703,18 @@ function handleSettingsMessage(settings: Record<string, unknown>, fromServer?: b
   }
   if (settingsChanged && send) {
     sendFullSettingsUpdateToServer('handleSettingsMessage', fromServer ? null : Object.keys(settings));
+  }
+  if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
+    if (window.manual_resolution && manual_width != null && manual_height != null) {
+      applyManualCanvasStyle(manual_width, manual_height, scaleLocallyManual);
+    } else if (window.enable_resize !== false || displayId === 'display2') {
+      const currentWindowRes = window.webrtcInput ? window.webrtcInput.getWindowResolution() : [window.innerWidth, window.innerHeight];
+      const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
+      if (send && initialSettingsSent) {
+        sendResolutionToServer(autoWidth, autoHeight);
+      }
+      resetCanvasStyle(autoWidth, autoHeight);
+    }
   }
 }
 
@@ -8678,7 +8706,8 @@ class WorkerWebSocket {
         };
         settingsToSend['manual_resolution'] = false;
         [settingsToSend['initialClientWidth'], settingsToSend['initialClientHeight']] =
-          floorRequest([alignResolution(rect.width * dpr), alignResolution(rect.height * dpr)]);
+          floorRequest(capStreamSize(Math.floor(rect.width * dpr + 1e-9), Math.floor(rect.height * dpr + 1e-9))
+            .map(alignResolution));
       }
 
       settingsToSend['scaling_dpi'] = effectiveScalingDpi();
@@ -9457,6 +9486,7 @@ class WorkerWebSocket {
               // The start policy reads the server values (same reasoning as
               // command_enabled) and runs before the held initial audio
               // request is resolved, so nothing is started only to be stopped.
+              const isInitialServerSettings = !serverSettingsReceived;
               if (!serverSettingsReceived) {
                 serverSettingsReceived = true;
                 applyStartPolicy(obj.settings);
@@ -9552,6 +9582,7 @@ class WorkerWebSocket {
               } else {
                   console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
                   enableAutoResize();
+                  restylePinnedPrimaryOnInitialServerSettings(isInitialServerSettings);
                   // The connect's request went out before the floor was known.
                   if (floorMoved) handleResizeUI_globalRef?.();
               }

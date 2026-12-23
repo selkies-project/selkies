@@ -110,7 +110,38 @@ export const STREAM_SIDE_CAP = 4080;
 export function capStreamSize(width: number, height: number, cap: number = STREAM_SIDE_CAP): [number, number] {
   const scale = Math.min(1, cap / width, cap / height);
   if (!(scale < 1)) return [width, height];
-  return [Math.floor(width * scale), Math.floor(height * scale)];
+  // The 1e-9 epsilon keeps `width * (cap / width)` from landing 1 ULP below
+  // `cap` (e.g. 4079.9999999999995 -> 4079) and dropping an alignment step.
+  return [
+    Math.min(cap, Math.floor(width * scale + 1e-9)),
+    Math.min(cap, Math.floor(height * scale + 1e-9)),
+  ];
+}
+
+/**
+ * Scales CSS dimensions down together when `density` times either side exceeds
+ * `cap`, capping in stream pixels first so fractional densities do not lose
+ * stream pixels to an early CSS floor, then dividing back to CSS pixels.
+ * @param width Uncapped CSS width.
+ * @param height Uncapped CSS height.
+ * @param density Stream pixels per CSS pixel (`streamDensity()`).
+ * @param cap Maximum stream side in pixels.
+ * @returns The CSS width and height whose scaled size fits within `cap`.
+ */
+export function capCssForStream(
+  width: number,
+  height: number,
+  density: number,
+  cap: number = STREAM_SIDE_CAP,
+): [number, number] {
+  if (!(density > 0) || !(width > 0 && height > 0)) return [width, height];
+  const rawW = width * density;
+  const rawH = height * density;
+  if (rawW <= cap && rawH <= cap) return [width, height];
+  const [cappedW, cappedH] = capStreamSize(rawW, rawH, cap);
+  // The epsilon keeps a `(px / density) * density` round-trip from landing
+  // 1 ULP below `cappedW` / `cappedH` and dropping an alignment step.
+  return [(cappedW + 1e-9) / density, (cappedH + 1e-9) / density];
 }
 
 /**
