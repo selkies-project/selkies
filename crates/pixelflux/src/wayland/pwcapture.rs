@@ -266,14 +266,26 @@ fn meta_stamp(pts: Option<i64>, arrival: i64, period_ns: i64) -> i64 {
 }
 
 /// A monitor of `size` pixels in logical ones at `scale`, which divides it, if it has one.
-pub(crate) fn logical_size(size: (i32, i32), _scale: Option<f32>) -> (i32, i32) {
-    size
+pub(crate) fn logical_size(size: (i32, i32), scale: Option<f32>) -> (i32, i32) {
+    let edge = |px: i32| scale.map_or(px, |s| (px as f32 / s).round() as i32);
+    (edge(size.0), edge(size.1))
 }
 
 /// The scale a tag param says the stream's monitor has: Mutter (50 and later) tags its virtual
 /// streams with `org.gnome.scale`, the scale it gave the monitor, whatever was asked for, and
 /// again after every change; one with no tag, or none of a scale, says nothing.
-pub(crate) fn reported_scale(_pod: &[u8]) -> Option<f32> {
+pub(crate) fn reported_scale(pod: &[u8]) -> Option<f32> {
+    let (ty, id, props) = object_props(pod)?;
+    if (ty, id) != (SPA_TYPE_OBJECT_PARAM_TAG, SPA_PARAM_TAG) {
+        return None;
+    }
+    let info = find_prop(&props, SPA_PARAM_TAG_INFO)?;
+    let mut entries = struct_strings(info)?.into_iter();
+    while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
+        if key == "org.gnome.scale" {
+            return value.parse().ok().filter(|s: &f32| *s >= 1.0);
+        }
+    }
     None
 }
 
@@ -425,7 +437,10 @@ fn enum_format_pod(spa_format: u32, modifiers: Option<&[u64]>, cfg: &StreamConfi
 /// to 0.001 Hz. A rate a hair lower for each scale above 1 makes a mode of every scale, so one
 /// that changes alone takes hold too.
 fn asked_milli(cfg: &StreamConfig) -> u32 {
-    cfg.fps_milli.max(1000)
+    let hair = cfg
+        .scale
+        .map_or(0, |s| ((s - 1.0) * 24.0).round().max(0.0) as u32);
+    cfg.fps_milli.saturating_sub(hair).max(1000)
 }
 
 /// The tag Mutter (50 and later) takes a virtual monitor's scale from when it next makes the
@@ -447,7 +462,9 @@ fn scale_tag(scale: f32) -> Vec<u8> {
 
 /// What a stream offers for `cfg`: its formats, and the scale where it sets one.
 fn offer_pods(cfg: &StreamConfig) -> Vec<Vec<u8>> {
-    enum_format_pods(cfg)
+    let mut pods = enum_format_pods(cfg);
+    pods.extend(cfg.scale.map(scale_tag));
+    pods
 }
 
 /// The `EnumFormat` list for `cfg`: modifier-bearing entries for every importable fourcc when
@@ -614,7 +631,13 @@ unsafe extern "C" fn on_state_changed(
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const c_void) {
     let shared = unsafe { &*(data as *const Shared) };
     if id == SPA_PARAM_TAG && !param.is_null() {
-        if let Some(scale) = reported_scale(unsafe { pod_bytes(param) }) {
+        if let Some(scale) = reported_scale(unsafe { pod_bytes(param) })
+            && shared.sink.monitor_scale() != Some(scale)
+        {
+            println!(
+                "[HostCapture] output {}: Mutter reports its monitor at scale {scale:.3}",
+                shared.sink.index
+            );
             shared.sink.set_monitor_scale(Some(scale));
         }
         return;

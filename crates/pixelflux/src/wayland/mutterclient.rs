@@ -62,8 +62,25 @@ type LogicalConfig<'a> = (
 /// it offers it for (even where `even`, as video needs). Mutter's rule: a fraction with a
 /// denominator up to 4, between 1 and 4, that divides both edges into whole logical pixels and
 /// leaves at least 800x480 of them in area. Scale 1 fits every size.
-pub fn fit_scale(size: (i32, i32), _want: f64, _even: bool) -> ((i32, i32), f32) {
-    (size, 1.0)
+pub fn fit_scale(size: (i32, i32), want: f64, even: bool) -> ((i32, i32), f32) {
+    let mut best = (size, 1.0);
+    for d in 1..=4i32 {
+        for n in d + 1..=4 * d {
+            if (2..=d).any(|f| n % f == 0 && d % f == 0) {
+                continue;
+            }
+            let step = if even && n % 2 != 0 { 2 * n } else { n };
+            let cut = (size.0 - size.0 % step, size.1 - size.1 % step);
+            let area = i64::from(cut.0 / n * d) * i64::from(cut.1 / n * d);
+            let scale = n as f32 / d as f32;
+            if area >= 800 * 480
+                && (f64::from(scale) - want).abs() < (f64::from(best.1) - want).abs()
+            {
+                best = (cut, scale);
+            }
+        }
+    }
+    best
 }
 
 /// One logical monitor of a configuration.
