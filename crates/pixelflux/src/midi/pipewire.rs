@@ -163,9 +163,10 @@ impl Cycle {
         if due >= self.ends {
             return None;
         }
-        let into = (due - self.begins).max(0) as u128;
-        let frame = into * u128::from(self.frames) / (self.ends - self.begins).max(1) as u128;
-        Some((frame as u32).min(self.frames - 1))
+        let into = i128::from((due - self.begins).max(0));
+        let length = i128::from((self.ends - self.begins).max(1));
+        let frame = u32::try_from(into * i128::from(self.frames) / length).unwrap_or(u32::MAX);
+        Some(frame.min(self.frames - 1))
     }
 }
 
@@ -183,32 +184,37 @@ struct Pending {
 }
 
 impl Pending {
-    /// Write the messages `cycle` plays into `out` and return the length of the pod and how many
-    /// messages are done with. A message of an earlier `run` was for a listener that is gone, and
-    /// is dropped with those no buffer could hold; without a cycle everything is played at once.
-    fn fill(&mut self, out: &mut [u8], cycle: Option<Cycle>, run: u32) -> (usize, usize) {
+    /// Write the messages `cycle` plays into `out` and return the length of the pod, how many
+    /// messages are done with, and how many of those no such buffer can hold, which are lost. A
+    /// message of an earlier `run` was for a listener that is gone, and is dropped; without a cycle
+    /// everything is played at once.
+    fn fill(&mut self, out: &mut [u8], cycle: Option<Cycle>, run: u32) -> (usize, usize, usize) {
         while self.ahead.len() < READY
             && let Ok(queued) = self.queue.try_recv()
         {
             self.ahead.push_back(queued);
         }
         let Some(mut pod) = Sequence::new(out) else {
-            return (0, 0);
+            return (0, 0, 0);
         };
         let mut done = 0;
+        let mut lost = 0;
         while let Some(Queued { event, run: of }) = self.ahead.front() {
             if *of == run {
                 let Some(frame) = cycle.map_or(Some(0), |c| c.frame(event.due)) else {
                     break;
                 };
-                if !pod.push(frame, event.message.bytes()) && !pod.is_empty() {
-                    break;
+                if !pod.push(frame, event.message.bytes()) {
+                    if !pod.is_empty() {
+                        break;
+                    }
+                    lost += 1;
                 }
             }
             self.ahead.pop_front();
             done += 1;
         }
-        (pod.finish(), done)
+        (pod.finish(), done, lost)
     }
 }
 
@@ -223,6 +229,8 @@ struct Shared {
     cycles: AtomicU32,
     /// Messages sent and not yet played.
     waiting: AtomicUsize,
+    /// Messages longer than the port's buffers, until [`Node::tell_lost`] has told of them.
+    lost: AtomicUsize,
     /// The process callback's alone.
     pending: UnsafeCell<Pending>,
 }
@@ -231,6 +239,10 @@ struct Shared {
 // once; everything else is atomic or never written after the node is made.
 unsafe impl Sync for Shared {}
 
+/// Follow the filter's state and count its runs.
+///
+/// # Safety
+/// `data` is the node's [`Shared`], which outlives the filter, and `error` a C string or null.
 unsafe extern "C" fn on_state_changed(
     data: *mut c_void,
     _old: c_int,
@@ -254,7 +266,14 @@ unsafe extern "C" fn on_state_changed(
     }
 }
 
+/// Play one cycle of the graph.
+///
+/// # Safety
+/// `data` is the node's [`Shared`], which outlives the filter, and `clock` the cycle's or null.
+/// PipeWire runs one cycle of a filter at a time.
 unsafe extern "C" fn on_process(data: *mut c_void, clock: *const SpaIoClock) {
+    // SAFETY: a buffer taken from the port is this function's until it is queued again, and its
+    // data, mapped as the port asks, is as long as its `maxsize` says.
     unsafe {
         let shared = &*(data as *const Shared);
         let port = shared.port.load(Ordering::Acquire);
@@ -272,7 +291,7 @@ unsafe extern "C" fn on_process(data: *mut c_void, clock: *const SpaIoClock) {
                 let out = slice::from_raw_parts_mut(d.data as *mut u8, d.maxsize as usize);
                 let cycle = clock.as_ref().and_then(Cycle::of);
                 let run = shared.run.load(Ordering::Acquire);
-                let (written, done) = (*shared.pending.get()).fill(out, cycle, run);
+                let (written, done, lost) = (*shared.pending.get()).fill(out, cycle, run);
                 *d.chunk = SpaChunk {
                     offset: 0,
                     size: written as u32,
@@ -280,6 +299,7 @@ unsafe extern "C" fn on_process(data: *mut c_void, clock: *const SpaIoClock) {
                     flags: 0,
                 };
                 shared.waiting.fetch_sub(done, Ordering::Release);
+                shared.lost.fetch_add(lost, Ordering::Relaxed);
             }
         }
         (shared.api.filter_queue_buffer)(port, buffer);
@@ -319,6 +339,7 @@ impl Node {
             run: AtomicU32::new(0),
             cycles: AtomicU32::new(0),
             waiting: AtomicUsize::new(0),
+            lost: AtomicUsize::new(0),
             pending: UnsafeCell::new(Pending {
                 queue: received,
                 ahead: VecDeque::with_capacity(READY),
@@ -451,6 +472,7 @@ impl Node {
     /// while the graph takes messages at all. It is lost while nothing is linked to the node, as a
     /// key pressed on an instrument nobody plugged in.
     pub fn send(&mut self, event: Event) {
+        self.tell_lost();
         let run = self.shared.run.load(Ordering::Acquire);
         let mut queued = Queued { event, run };
         let mut last = (self.cycles(), Instant::now());
@@ -476,6 +498,14 @@ impl Node {
         }
     }
 
+    /// Log the messages the process callback found too long for a buffer, which may not log itself.
+    fn tell_lost(&self) {
+        let lost = self.shared.lost.swap(0, Ordering::Relaxed);
+        if lost > 0 {
+            eprintln!("[midi] Messages longer than PipeWire's buffers, and lost: {lost}.");
+        }
+    }
+
     /// Wait until everything sent has been played and read, for `limit` at most.
     pub fn drain(&self, limit: Duration) {
         let deadline = Instant::now() + limit;
@@ -486,11 +516,12 @@ impl Node {
                 // The listener reads the last message in the cycle that plays it, and its node
                 // runs after this one.
                 if cycles.wrapping_sub(*last.get_or_insert(cycles)) >= 2 {
-                    return;
+                    break;
                 }
             }
             thread::sleep(Duration::from_millis(2));
         }
+        self.tell_lost();
     }
 }
 
@@ -653,7 +684,7 @@ mod tests {
             (nsec as i64 + 1, &[0x80, 60, 0], 1),
         ]);
         let mut out = vec![0xAA; 256];
-        let (len, done) = pending.fill(&mut out, cycle, 1);
+        let (len, done, _) = pending.fill(&mut out, cycle, 1);
         assert_eq!(done, 3);
         assert_eq!(
             read(&out[..len]),
@@ -663,10 +694,10 @@ mod tests {
                 (1023, vec![0xF8]),
             ]
         );
-        let (len, done) = pending.fill(&mut out, cycle, 1);
+        let (len, done, _) = pending.fill(&mut out, cycle, 1);
         assert_eq!((read(&out[..len]).len(), done), (0, 0), "nothing twice");
         let next = Cycle::of(&clock(nsec + 21_333_333));
-        let (len, done) = pending.fill(&mut out, next, 1);
+        let (len, done, _) = pending.fill(&mut out, next, 1);
         assert_eq!((read(&out[..len]).len(), done), (1, 1));
     }
 
@@ -674,8 +705,8 @@ mod tests {
     fn what_an_earlier_listener_was_to_hear_is_dropped() {
         let mut pending = pending(&[(0, &[0x90, 60, 100], 1), (0, &[0x90, 62, 100], 2)]);
         let mut out = [0; 64];
-        let (len, done) = pending.fill(&mut out, None, 2);
-        assert_eq!(done, 2);
+        let (len, done, lost) = pending.fill(&mut out, None, 2);
+        assert_eq!((done, lost), (2, 0));
         assert_eq!(read(&out[..len]), [(0, vec![0x90, 62, 100])]);
     }
 
@@ -690,11 +721,11 @@ mod tests {
         ]);
         // Room for the head and two short messages.
         let mut out = [0; 16 + 2 * 24];
-        let (len, done) = pending.fill(&mut out, None, 1);
-        assert_eq!(done, 3, "a message no buffer could hold is dropped");
+        let (len, done, lost) = pending.fill(&mut out, None, 1);
+        assert_eq!((done, lost), (3, 1), "a message no buffer could hold");
         assert_eq!(read(&out[..len]).len(), 2);
-        let (len, done) = pending.fill(&mut out, None, 1);
-        assert_eq!((read(&out[..len]).len(), done), (1, 1));
-        assert_eq!(pending.fill(&mut [0; 8], None, 1), (0, 0), "no room at all");
+        let (len, done, lost) = pending.fill(&mut out, None, 1);
+        assert_eq!((read(&out[..len]).len(), done, lost), (1, 1, 0));
+        assert_eq!(pending.fill(&mut [0; 8], None, 1), (0, 0, 0), "no room");
     }
 }

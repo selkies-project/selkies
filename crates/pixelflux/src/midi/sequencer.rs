@@ -77,7 +77,8 @@ const EVENT_DATA: usize = 16;
 /// sends them this size, and a longer event may not fit in a reader's queue.
 const SYSEX_PIECE: usize = 256;
 
-const NAME_LEN: usize = 64;
+/// What the kernel keeps a name in, the zero that ends it included.
+pub(super) const NAME_LEN: usize = 64;
 
 /// `struct snd_seq_client_info`.
 #[repr(C)]
@@ -210,7 +211,7 @@ fn encode(port: u8, message: &[u8], mut write: impl FnMut(&[u8])) {
     event[3] = QUEUE_DIRECT;
     // The source's port, then where the event goes; the kernel fills in the source's client.
     event[13..16].copy_from_slice(&[port, ADDRESS_SUBSCRIBERS, ADDRESS_UNKNOWN]);
-    if status == super::SYSEX {
+    if status == super::message::SYSEX {
         event[0] = EVENT_SYSEX;
         event[1] = LENGTH_VARIABLE;
         for piece in message.chunks(SYSEX_PIECE) {

@@ -49,20 +49,21 @@ class FakeInput implements StandIn<MIDIInput> {
 const asked: boolean[] = [];
 let answer: (sysex: boolean) => Promise<void> = () => Promise.resolve();
 let allowed: PermissionState = 'prompt';
-const inputs = new Map<string, FakeInput>();
-const access: { inputs: typeof inputs; onstatechange: (() => void) | null } = { inputs, onstatechange: null };
+const inputs = new Map<string, MIDIInput>();
+/** The access the browser gives, and what the page has it call as a device comes or goes. */
+const access = standIn<MIDIAccess>({ inputs: standIn<MIDIInputMap>({ values: () => inputs.values() }), onstatechange: null });
 /** Has the page look at the inputs again. */
-const plugged = (): void => { access.onstatechange?.(); };
+const plugged = (): void => { access.onstatechange?.(standIn<MIDIConnectionEvent>({})); };
 Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    value: {
-        requestMIDIAccess: async (options?: MIDIOptions): Promise<unknown> => {
+    value: standIn<Navigator>({
+        requestMIDIAccess: async (options?: MIDIOptions) => {
             asked.push(options?.sysex === true);
             await answer(options?.sysex === true);
             return access;
         },
-        permissions: { query: () => Promise.resolve({ state: allowed }) },
-    },
+        permissions: { query: () => Promise.resolve(standIn<PermissionStatus>({ state: allowed })) },
+    }),
 });
 
 /** The page's tab, as its storage has it. */
@@ -92,7 +93,7 @@ const refuse = (): Promise<void> => Promise.reject(new DOMException('no', 'NotAl
 const keys = new FakeInput('Clavier maître 61');
 const pads = new FakeInput('Pads');
 const looped = new FakeInput('Selkies MIDI Pads');
-inputs.set('a', keys).set('b', looped);
+inputs.set('a', standIn<MIDIInput>(keys)).set('b', standIn<MIDIInput>(looped));
 
 let midi = page();
 midi.resolve(settings(false));
@@ -110,7 +111,7 @@ check('its messages carry the browser\'s time in microseconds', said() === 'midi
 keys.play([0xfe], 1300);
 check('but Active Sensing is not sent', said() === '');
 
-inputs.set('c', pads);
+inputs.set('c', standIn<MIDIInput>(pads));
 plugged();
 plugged();
 check('an input connected later is named once', said() === named(1, 'Pads'));
@@ -146,6 +147,19 @@ check('and stay so', !midi.held() && said() === '' && stored.get('midi_enabled')
 midi.pick('setMidi', true);
 await settle();
 check('until the user tries again', midi.held() && said() !== '');
+midi.unavailable();
+said();
+midi = page();
+midi.resolve(settings(false));
+await settle();
+check('or the page is loaded anew', midi.held() && said() !== '');
+
+const open = pads.closed;
+midi.close();
+midi.resolve(settings(false));
+await settle();
+check('a core torn down gives them back and leaves the choice', !midi.held() && pads.closed === open + 1 && pads.onmidimessage === null
+    && said() === '' && stored.get('midi_enabled') === 'true', [...stored]);
 
 midi = page();
 asked.length = 0;

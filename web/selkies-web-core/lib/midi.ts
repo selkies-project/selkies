@@ -18,8 +18,10 @@
  * MIDI input of the session.
  *
  * The browser asks the user once, for SysEx along with the rest. Where it gives
- * nothing, or the session has nowhere to publish an input (`midi_unavailable`),
- * the setting goes off, and is not tried again until the user turns it on.
+ * nothing, the setting goes off until the user turns it on, on later pages too.
+ * It also goes off where the session has nowhere to publish an input
+ * (`midi_unavailable`), but the next page tries again, as a session can be
+ * without a PipeWire daemon only for a time.
  *
  * A second display's page is the same browser, in which each note would be
  * played twice, so a core hands only the primary display's settings here.
@@ -53,6 +55,8 @@ export interface Midi extends SettingToggle {
   unavailable: () => void;
   /** Tells that the connection is gone, and with it all the server was told. */
   disconnected: () => void;
+  /** Gives the machine's inputs back as the core is torn down, and leaves the user's pick. */
+  close: () => void;
 }
 
 /**
@@ -184,5 +188,9 @@ export function createMidi(io: StoredPicks & { send: (message: string) => void; 
       giveUp();
     },
     disconnected: () => { connected = false; },
+    close: () => {
+      connected = false;
+      giveUp();
+    },
   };
 }

@@ -36,7 +36,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use log::{debug, info, warn};
 use parking_lot::Mutex;
-use pixelflux::midi::{MAX_MESSAGE, Message, MidiInput};
+use pixelflux::midi::{Message, MidiInput, NAME_MAX};
 
 use crate::gamepad::ConnId;
 use crate::stats::now_ns;
@@ -47,8 +47,11 @@ pub const MAX_INPUTS: usize = 32;
 pub const HOLD_MAX: i64 = 20_000_000;
 /// A page's delays count for one to two of these, in nanoseconds.
 const SPAN: i64 = 10_000_000_000;
-/// The longest name an input is given, and the longest id of a tab, in characters.
-const NAME_MAX: usize = 64;
+/// The most of a name that is read as its page sends it, in base64, whatever its length: many times
+/// what is kept of it.
+const NAME_SENT_MAX: usize = 1024;
+/// The longest id of a tab, in characters.
+const TAB_MAX: usize = 64;
 /// The system action that tells a page its input could be published nowhere.
 const UNAVAILABLE: &str = "midi_unavailable";
 
@@ -163,7 +166,8 @@ fn publish(name: &str, failed: Failed) -> io::Result<Box<dyn Output>> {
 struct Source {
     /// The browser's name for the device.
     device: String,
-    /// The name it is published under: `device`, with a number where that was taken.
+    /// The name it is published under: `device`, with a number where that was taken
+    /// ([`numbered`]).
     name: String,
     output: Box<dyn Output>,
     /// The connection playing it and the page's number for it; none while it waits for a page.
@@ -181,7 +185,7 @@ struct Table {
 /// The session's MIDI inputs, and the pages playing them.
 pub struct MidiInputs {
     open: Opener,
-    table: Mutex<Table>,
+    table: Arc<Mutex<Table>>,
 }
 
 impl MidiInputs {
@@ -195,7 +199,7 @@ impl MidiInputs {
     fn with(open: Opener) -> Arc<MidiInputs> {
         Arc::new(MidiInputs {
             open,
-            table: Mutex::new(Table::default()),
+            table: Arc::default(),
         })
     }
 
@@ -215,8 +219,17 @@ impl MidiInputs {
         match verb {
             "c" => {
                 let name = device_name(field("name")?)?;
-                let tab: String = fields.next().unwrap_or("").chars().take(NAME_MAX).collect();
-                self.connect(player, tab, &name, Box::new(move || answer(UNAVAILABLE)))
+                let tab: String = fields.next().unwrap_or("").chars().take(TAB_MAX).collect();
+                let table = self.table.clone();
+                let failed = move || {
+                    // It can take seconds to show, in which the page may have gone.
+                    let its = |s: &Source| s.player == Some(player);
+                    let there = table.lock().sources.iter().any(its);
+                    if there {
+                        answer(UNAVAILABLE);
+                    }
+                };
+                self.connect(player, tab, &name, Box::new(failed))
             }
             "d" => {
                 self.table
@@ -227,10 +240,10 @@ impl MidiInputs {
             }
             "m" => {
                 let stamp: i64 = field("time stamp")?.parse().map_err(|_| "no time stamp")?;
-                let message = unhex(field("message")?)
-                    .and_then(|bytes| Message::new(&bytes))
-                    .ok_or("not one whole MIDI message")?;
-                self.play(player, stamp.saturating_mul(1_000), message, now_ns())
+                let message =
+                    Message::from_hex(field("message")?).ok_or("not one whole MIDI message")?;
+                self.play(player, stamp.saturating_mul(1_000), message, now_ns());
+                Ok(())
             }
             _ => Err("an unknown verb".into()),
         }
@@ -280,9 +293,9 @@ impl MidiInputs {
         let mut number = 1;
         while sources.iter().any(|s| s.name == name) {
             number += 1;
-            name = format!("{device} ({number})");
+            name = numbered(device, number);
         }
-        let output = (self.open)(&name, failed).map_err(|e| format!("no thread for it: {e}"))?;
+        let output = (self.open)(&name, failed).map_err(|e| format!("no room for it: {e}"))?;
         sources.push(Source {
             device: device.to_string(),
             name,
@@ -293,24 +306,18 @@ impl MidiInputs {
         Ok(())
     }
 
-    /// Have `player`'s input play `message`, stamped `stamp` by its page and here at `now`.
-    fn play(
-        &self,
-        player: (ConnId, u32),
-        stamp: i64,
-        message: Message,
-        now: i64,
-    ) -> Result<(), String> {
+    /// Have `player`'s input play `message`, stamped `stamp` by its page and here at `now`. It is
+    /// nobody's where the page's input was refused, or is another page's by now; the page goes on
+    /// sending in either case, so nothing is said of each message.
+    fn play(&self, player: (ConnId, u32), stamp: i64, message: Message, now: i64) {
         let Table { sources, clocks } = &mut *self.table.lock();
-        let source = sources
-            .iter_mut()
-            .find(|s| s.player == Some(player))
-            .ok_or("no input of that number")?;
+        let Some(source) = sources.iter_mut().find(|s| s.player == Some(player)) else {
+            return;
+        };
         let due = clocks.entry(player.0).or_default().due(stamp, now);
         if !source.output.send(due, message) {
             debug!(target: "midi", "MIDI input '{}' is behind and lost a message.", source.name);
         }
-        Ok(())
     }
 
     /// Let go of what `conn`'s inputs hold and leave them to the next page with their devices.
@@ -343,33 +350,32 @@ impl MidiInputs {
 /// Linux names a device by its port on the sequencer, `Pads:Pads MIDI 1 24:0`.
 fn device_name(encoded: &str) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
+        .decode(encoded.get(..NAME_SENT_MAX).unwrap_or(encoded))
         .map_err(|_| "a name that is not base64")?;
     let name: String = String::from_utf8_lossy(&bytes)
         .chars()
         .filter(|c| !c.is_control())
         .map(|c| if c == ':' { ' ' } else { c })
-        .take(NAME_MAX)
         .collect();
-    match name.trim() {
+    match cut(name.trim(), NAME_MAX).trim_end() {
         "" => Ok("input".to_string()),
         name => Ok(name.to_string()),
     }
 }
 
-/// The bytes `hex` spells, two digits each, up to the longest message there is.
-fn unhex(hex: &str) -> Option<Vec<u8>> {
-    let (pairs, []) = hex.as_bytes().as_chunks::<2>() else {
-        return None;
-    };
-    if pairs.len() > MAX_MESSAGE {
-        return None;
+/// `device` told apart from others of its name, by a number that is never what is cut off.
+fn numbered(device: &str, number: u32) -> String {
+    let number = format!(" ({number})");
+    format!("{}{number}", cut(device, NAME_MAX - number.len()))
+}
+
+/// The start of `name`, whole characters of at most `len` bytes together.
+fn cut(name: &str, len: usize) -> &str {
+    let mut end = name.len().min(len);
+    while !name.is_char_boundary(end) {
+        end -= 1;
     }
-    let digit = |b: u8| char::from(b).to_digit(16);
-    pairs
-        .iter()
-        .map(|&[high, low]| Some((digit(high)? << 4 | digit(low)?) as u8))
-        .collect()
+    &name[..end]
 }
 
 /// A table whose inputs record what is asked of them, for this module's tests and the dispatcher's.
@@ -379,11 +385,22 @@ pub(crate) mod testing {
 
     /// Every call a table made to the inputs it published, by their names.
     #[derive(Clone, Default)]
-    pub(crate) struct Calls(Arc<Mutex<Vec<String>>>);
+    pub(crate) struct Calls {
+        made: Arc<Mutex<Vec<String>>>,
+        /// What each input opened as [`NOWHERE`] has yet to call.
+        failures: Arc<Mutex<Vec<Failed>>>,
+    }
 
     impl Calls {
         pub(crate) fn take(&self) -> Vec<String> {
-            std::mem::take(&mut *self.0.lock())
+            std::mem::take(&mut *self.made.lock())
+        }
+
+        /// Have it turn out that the inputs opened as [`NOWHERE`] can be published nowhere.
+        pub(crate) fn fail(&self) {
+            for failed in std::mem::take(&mut *self.failures.lock()) {
+                failed();
+            }
         }
     }
 
@@ -394,7 +411,7 @@ pub(crate) mod testing {
 
     impl Recorder {
         fn note(&self, call: &str) {
-            self.calls.0.lock().push(format!("{call} {}", self.name));
+            self.calls.made.lock().push(format!("{call} {}", self.name));
         }
     }
 
@@ -427,7 +444,7 @@ pub(crate) mod testing {
         let recorded = calls.clone();
         let inputs = MidiInputs::with(Box::new(move |name, failed| {
             if name == NOWHERE {
-                failed();
+                recorded.failures.lock().push(failed);
             }
             let input = Recorder {
                 name: name.to_string(),
@@ -553,12 +570,12 @@ mod tests {
                 "[f0, 7e, 7f, 06, 01, f7] Keystation 49"
             ]
         );
-        assert!(handle(&inputs, 2, "midi,m,0,1000,903c64").is_err());
+        handle(&inputs, 2, "midi,m,0,1000,903c64").unwrap();
         handle(&inputs, 2, "midi,d,0").unwrap();
         assert!(calls.take().is_empty(), "another page's number is its own");
         handle(&inputs, 1, "midi,d,0").unwrap();
+        handle(&inputs, 1, "midi,m,0,2000,803c40").unwrap();
         assert_eq!(calls.take(), ["gone Keystation 49"]);
-        assert!(handle(&inputs, 1, "midi,m,0,2000,803c40").is_err());
     }
 
     #[test]
@@ -587,8 +604,8 @@ mod tests {
         connect(2, "other");
         assert_eq!(calls.take(), ["open Keys", "open Keys (2)"]);
         connect(3, "other");
+        handle(&inputs, 2, "midi,m,0,0,903c64").unwrap();
         assert_eq!(calls.take(), ["release Keys (2)"], "its own, let go of");
-        assert!(handle(&inputs, 2, "midi,m,0,0,903c64").is_err());
         inputs.release_conn(2);
         handle(&inputs, 3, "midi,m,0,0,903c64").unwrap();
         assert_eq!(calls.take(), ["[90, 3c, 64] Keys (2)"], "and kept");
@@ -616,16 +633,31 @@ mod tests {
 
     #[test]
     fn a_page_is_told_where_there_is_nowhere_to_publish() {
-        let (inputs, _calls) = table();
+        let (inputs, calls) = table();
         let (answer, answers) = std::sync::mpsc::channel();
         let name = base64::engine::general_purpose::STANDARD.encode(NOWHERE);
-        let answer = move |action: &str| answer.send(action.to_string()).unwrap();
-        inputs
-            .handle(1, &format!("midi,c,0,{name}"), answer)
-            .unwrap();
-        assert_eq!(answers.try_recv().as_deref(), Ok(UNAVAILABLE));
+        let nowhere = |conn: ConnId| {
+            let answer = answer.clone();
+            let answer = move |action: &str| answer.send((conn, action.to_string())).unwrap();
+            inputs
+                .handle(conn, &format!("midi,c,0,{name}"), answer)
+                .unwrap();
+        };
+        nowhere(1);
+        calls.fail();
+        assert_eq!(answers.try_recv(), Ok((1, UNAVAILABLE.to_string())));
         handle(&inputs, 1, "midi,d,0").unwrap();
         connect(&inputs, 1, 1, "Keys").unwrap();
+
+        nowhere(2);
+        nowhere(3);
+        inputs.release_conn(2);
+        handle(&inputs, 3, "midi,d,0").unwrap();
+        calls.fail();
+        assert!(
+            answers.try_recv().is_err(),
+            "a page gone, and one that turned MIDI off"
+        );
     }
 
     #[test]
@@ -654,7 +686,7 @@ mod tests {
         let (inputs, calls) = table();
         connect(&inputs, 1, 0, "Left").unwrap();
         inputs.release_conn(1);
-        for port in 1..MAX_INPUTS as u32 {
+        for port in (1..).take(MAX_INPUTS - 1) {
             connect(&inputs, 2, port, &format!("Input {port}")).unwrap();
         }
         calls.take();
@@ -689,7 +721,6 @@ mod tests {
         let (inputs, calls) = table();
         connect(&inputs, 1, 0, "Keys").unwrap();
         calls.take();
-        let long = format!("midi,m,0,0,f0{}f7", "00".repeat(MAX_MESSAGE));
         for msg in [
             "midi",
             "midi,m",
@@ -698,14 +729,11 @@ mod tests {
             "midi,m,0,0,",
             "midi,m,0,0,903c6",
             "midi,m,0,0,903c",
-            "midi,m,0,0,90 3c 64",
-            "midi,m,0,0,9\u{20ac}64",
             "midi,m,0,1.5,903c64",
             "midi,m,x,0,903c64",
             "midi,m,-1,0,903c64",
             "midi,c,1,not base64",
             "midi,h,0",
-            &long,
         ] {
             assert!(handle(&inputs, 1, msg).is_err(), "{msg:.40}");
         }
@@ -722,6 +750,28 @@ mod tests {
         assert_eq!(name("Pads:Pads MIDI 1 24:0"), "Pads Pads MIDI 1 24 0");
         assert_eq!(name(""), "input");
         assert_eq!(name("\n"), "input");
-        assert_eq!(name(&"é".repeat(200)).chars().count(), NAME_MAX);
+        assert_eq!(name(&"é".repeat(200)), "é".repeat(NAME_MAX / 2));
+        assert_eq!(name(&"Keys".repeat(NAME_SENT_MAX)).len(), NAME_MAX);
+    }
+
+    #[test]
+    fn long_names_are_told_apart_where_the_sequencer_cuts_them() {
+        let (inputs, calls) = table();
+        let device = "鍵盤".repeat(20);
+        for port in 0..3 {
+            connect(&inputs, 1, port, &device).unwrap();
+        }
+        connect(&inputs, 1, 3, &format!("{device} the other")).unwrap();
+        let mut names = calls.take();
+        assert!(
+            names
+                .iter()
+                .all(|name| name.len() <= "open ".len() + NAME_MAX),
+            "{names:?}"
+        );
+        assert!(names[1].ends_with(" (2)"), "{names:?}");
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 4);
     }
 }

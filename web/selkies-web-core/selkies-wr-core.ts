@@ -4258,7 +4258,7 @@ perms = parsed;
 			statWatchEnabled = false;
 			streamStats.disconnected();
 			mediaPlayer.disconnected();
-			midi.disconnected();
+			midi.close();
 			statsBaseline = null;
 			statsTick = null;
 			if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }

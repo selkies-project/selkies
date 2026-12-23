@@ -3380,6 +3380,7 @@ async fn midi_inputs_follow_their_connection() {
     assert_eq!(calls.take(), ["open Keys", "[90, 3c, 64] Keys"]);
     assert!(rec.sent.lock().unwrap().is_empty());
     send(&h, &[NOWHERE], A).await;
+    calls.fail();
     assert_eq!(
         *rec.sent.lock().unwrap(),
         [(A, "midi_unavailable".to_string())]
