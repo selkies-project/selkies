@@ -184,19 +184,18 @@ async function focusGesture(page: Page): Promise<void> {
 
 
 /**
- * The visible sink relative to its container. The WebSockets canvas can be
- * hidden behind a video or worker canvas, so the sink actually displayed is
- * measured: inline dimensions alone do not catch a stylesheet clamping the
- * video while leaving its centering offsets intact.
+ * The visible sink in viewport coordinates, including any scroll offset.
+ * A video or worker canvas can hide the WebSockets canvas. Measure the
+ * displayed element so the check catches a stylesheet clamping the video
+ * while leaving its centering offsets intact.
  */
 function sinkBox(page: Page, mode: string): Promise<Box | null> {
     const sinks = mode === 'webrtc' ? ['stream'] : ['videoStream', 'videoWorkerCanvas', 'videoCanvas'];
     return within(page.evaluate((ids): Box | null => {
         const el = ids.map((id) => document.getElementById(id)).find((e) => e !== null && getComputedStyle(e).display !== 'none' && e.getBoundingClientRect().width > 0);
-        if (!el?.parentElement) return null;
-        const box = el.getBoundingClientRect();
-        const parent = el.parentElement.getBoundingClientRect();
-        return { width: box.width, height: box.height, left: box.left - parent.left, top: box.top - parent.top };
+        if (!el) return null;
+        const { width, height, left, top } = el.getBoundingClientRect();
+        return { width, height, left, top };
     }, sinks));
 }
 
@@ -566,22 +565,65 @@ async function clipboardDisabledBlock(browser: Browser, run: Run): Promise<void>
 }
 
 /**
- * enable_resize=false: a manual resolution posted to the primary's page, as an
- * embedding front end posts one, is neither requested nor applied, and the
- * desktop keeps its size.
+ * A pinned primary fits on connect and window resize. Page zoom keeps the
+ * picture large and scrollable, and an embedding page cannot resize the desktop.
  */
 async function pinnedBlock(browser: Browser, run: Run): Promise<void> {
     const { res, host, mode } = run;
     const page = await newPage(browser, run);
     try {
-        res.check('pinned page: video flowing', Boolean(await waitVideo(page, mode)));
-        await sleep(1000);
+        const video = await waitVideo(page, mode);
+        res.check('pinned page: video flowing', video);
+        if (!video) return;
         const root = await host.rootSize();
         const seen = (await resSent(page)).length;
+        for (const [width, height] of [[VIEW_W, VIEW_H], [RESIZED_W, RESIZED_H]]) {
+            await page.setViewportSize({ width, height });
+            const scale = Math.min(width / video.w, height / video.h);
+            const fits = (b: Box | null): boolean => b !== null &&
+                Math.abs(b.width - video.w * scale) <= 1 && Math.abs(b.height - video.h * scale) <= 1 &&
+                Math.abs(b.left - (width - b.width) / 2) <= 1 && Math.abs(b.top - (height - b.height) / 2) <= 1;
+            let box = await sinkBox(page, mode);
+            for (const until = Date.now() + 5000; !fits(box) && Date.now() < until;) {
+                await sleep(100);
+                box = await sinkBox(page, mode);
+            }
+            res.check(`pinned: centered and proportional at ${width}x${height}`, fits(box), box);
+        }
+
+        // Twice the density and half the CSS viewport keep the device size unchanged.
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+            width: RESIZED_W / 2, height: RESIZED_H / 2, deviceScaleFactor: DPR * 2, mobile: false,
+        });
+        await page.waitForFunction(() => {
+            const app = document.getElementById('app');
+            return app && getComputedStyle(app).overflow === 'auto' &&
+                (app.scrollWidth > app.clientWidth || app.scrollHeight > app.clientHeight);
+        }, undefined, { timeout: 5000 });
+        await within(page.evaluate(() => {
+            const app = document.getElementById('app')!;
+            app.scrollTo(app.scrollWidth, app.scrollHeight);
+        }));
+        const scrolled = await sinkBox(page, mode);
+        res.check('pinned: zoomed picture scrolls to its far edge', scrolled &&
+            (scrolled.left < 0 || scrolled.top < 0) && scrolled.left + scrolled.width <= RESIZED_W / 2 + 1 &&
+            scrolled.top + scrolled.height <= RESIZED_H / 2 + 1, scrolled);
+        if (scrolled) {
+            await page.mouse.click(scrolled.left + scrolled.width * 0.9, scrolled.top + scrolled.height * 0.9);
+            const onTarget = (at: [number, number] | null): boolean => at !== null &&
+                Math.abs(at[0] - video.w * 0.9) <= 3 && Math.abs(at[1] - video.h * 0.9) <= 3;
+            let at = await host.pointer();
+            for (const until = Date.now() + 5000; !onTarget(at) && Date.now() < until;) {
+                await sleep(100);
+                at = await host.pointer();
+            }
+            res.check('pinned: click after scrolling lands on the stream', onTarget(at), at);
+        }
         await post(page, { type: 'setManualResolution', width: PRESET_W, height: PRESET_H });
         await sleep(4000);
         const sent = (await resSent(page)).slice(seen);
-        res.check('pinned: a manual resolution is not requested', sent.length === 0, sent);
+        res.check('pinned: no resize requested from the server', sent.length === 0, sent);
         const manual = await within(page.evaluate(() => window.manualResolution || window.manual_resolution || false));
         res.check('pinned: the page stays out of manual mode', manual === false, manual);
         const after = await host.rootSize();

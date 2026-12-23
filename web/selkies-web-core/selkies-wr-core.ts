@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -1649,8 +1649,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * Publishes `streamResolutionDiverged`: whether the decoded track, whose
 	 * intrinsic size is the resolution the server realized, is off the element's
 	 * CSS box times the density, be it by the request's own alignment or by a
-	 * mode the server chose instead. Input then maps through the video's fitted
-	 * box rather than window math. Nothing changes until a frame is decoded.
+	 * mode the server chose instead. A pinned desktop always maps input through
+	 * the video box so scrolling the page also moves the input origin.
 	 */
 	function updateStreamDivergence(): void {
 		if (!videoElement) return;
@@ -1661,6 +1661,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const container = videoElement.parentElement?.getBoundingClientRect() ?? box;
 		const margin = Math.max(container.width - box.width, container.height - box.height) * dpr;
 		window.streamResolutionDiverged =
+			(window.enable_resize === false && storageDisplayId !== 'display2' && !isSharedMode && !window.manualResolution) ||
 			margin > STREAM_FILL_TOLERANCE || !streamFillsBox(videoWidth, videoHeight, box.width, box.height, streamDensity());
 	}
 
@@ -1683,16 +1684,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const containerW = containerRect && containerRect.width > 0 ? containerRect.width : targetWidth;
 		const containerH = containerRect && containerRect.height > 0 ? containerRect.height : targetHeight;
 		const { videoWidth, videoHeight } = videoElement;
-		const box = autoStreamBox({
-			streamWidth: videoWidth,
-			streamHeight: videoHeight,
-			containerWidth: containerW,
-			containerHeight: containerH,
-			targetWidth,
-			targetHeight,
-			dpr,
-			allowExact: !isSharedMode && !window.manualResolution && Math.abs(streamDensity() - dpr) <= 1e-6,
-		});
+		const auto = !isSharedMode && !window.manualResolution;
+		const allowExact = auto && Math.abs(streamDensity() - dpr) <= 1e-6;
+		const box = auto && window.enable_resize === false && storageDisplayId !== 'display2'
+			&& container?.parentElement && videoWidth > 0 && videoHeight > 0
+			? pinnedStreamBox(container, videoWidth, videoHeight, allowExact)
+			: autoStreamBox({
+				streamWidth: videoWidth, streamHeight: videoHeight,
+				containerWidth: containerW, containerHeight: containerH,
+				targetWidth, targetHeight, dpr, allowExact,
+			});
 		videoElement.style.position = 'absolute';
 		videoElement.style.width = `${box.width}px`;
 		videoElement.style.height = `${box.height}px`;
@@ -1934,17 +1935,22 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * reset-to-window path.
 	 *
 	 * A manual preset applied while a debounce is pending is not overwritten
-	 * when it fires. `enable_resize` false pins the primary's resolution
-	 * server-side, so the resize the server ignores is neither requested nor
-	 * restyled onto; a secondary's stays allowed. The CSS size is scaled down,
-	 * both sides together, so the physical request stays within the 4080 cap
-	 * and the element box matches what the server realizes.
+	 * when it fires. With `enable_resize=false`, the primary fits the decoded
+	 * video locally and keeps its server resolution. Secondary displays still
+	 * request their size. Requests scale both sides together to stay within
+	 * the 4080 cap.
 	 */
 	function handleResizeUI(): void {
 		if (window.manualResolution) {
 			return;
 		}
 		if (window.enable_resize === false && storageDisplayId !== 'display2') {
+			if (input && !isSharedMode) {
+				const [width, height] = input.getWindowResolution();
+				applyAutoVideoStyle(width, height);
+				updateStreamDivergence();
+				updateVideoImageRendering();
+			}
 			return;
 		}
 		windowResolution = input!.getWindowResolution();
