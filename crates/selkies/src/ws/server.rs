@@ -3520,6 +3520,14 @@ impl WsService {
                     for relay in group {
                         relay.drop_for_lag();
                     }
+                    {
+                        let reg = self.reg.lock();
+                        for id in reg.streams_to(&display_id) {
+                            if let Some(client) = reg.clients.get(&id) {
+                                client.still_tiles.miss();
+                            }
+                        }
+                    }
                     self.schedule_idr(&display_id, KeyFrameCause::FanoutLag);
                     continue;
                 }
@@ -3646,12 +3654,21 @@ impl WsService {
     }
 
     /// Hand a display's still screen updates to each page it streams to that lays them over its
-    /// video (`_still,1`): a clear or a reset at once, ahead of the frame it is stamped with, a
-    /// reset dropping the tiles still queued; a tile to the page's queue, which waits for the
-    /// page to take the one before (`run_still_tiles`).
+    /// video (`_still,1`): a clear or a reset at once, ahead of the frame it is stamped with; a
+    /// tile the page does not hold to its queue (`StillTiles::take`), which waits for the
+    /// page to take the one before (`run_still_tiles`). A page that paused the primary's video
+    /// misses them.
     fn still_out(&self, display_id: &str, updates: &[StillUpdate]) {
         let clients: Vec<Arc<Client>> = {
             let reg = self.reg.lock();
+            if display_id == PRIMARY_DISPLAY {
+                let secondary = reg.secondary_owners();
+                for id in reg.video_paused.difference(&secondary) {
+                    if let Some(client) = reg.clients.get(id) {
+                        client.still_tiles.miss();
+                    }
+                }
+            }
             reg.streams_to(display_id)
                 .iter()
                 .filter_map(|id| reg.clients.get(id))
@@ -3662,24 +3679,14 @@ impl WsService {
         if clients.is_empty() {
             return;
         }
+        for client in &clients {
+            client.still_tiles.follow(display_id);
+        }
         for update in updates {
             let message = still_message(update);
             for client in &clients {
-                match update {
-                    StillUpdate::Tile {
-                        stamp, rect, more, ..
-                    } => client
-                        .still_tiles
-                        .push(message.clone(), *stamp, *rect, *more),
-                    _ => {
-                        match update {
-                            StillUpdate::Clear { stamp, rects, .. } => {
-                                client.still_tiles.clear(*stamp, rects);
-                            }
-                            _ => client.still_tiles.reset(),
-                        }
-                        let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
-                    }
+                if client.still_tiles.take(update, &message) {
+                    let _ = client.send_live_later(Frame::Binary(message.clone()), "Still");
                 }
             }
         }

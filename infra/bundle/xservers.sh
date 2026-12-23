@@ -291,8 +291,10 @@ EOF
 # install under /etc and /usr/share, each finding the others beside it
 mkdir -p "${TREE}/lib/selkies"
 if [ "${LIBC}" = gnu ]; then
-    d="$(fetch https://gitlab.freedesktop.org/glvnd/libglvnd/-/archive/v1.7.0/libglvnd-v1.7.0.tar.gz \
-        2b6e15b06aafb4c0b6e2348124808cbd9b291c647299eaaba2e3202f51ff2f3d)"
+    # From its GitHub mirror, the same commit: GitLab makes the archive anew, and not all of its
+    # servers make the same bytes of it
+    d="$(fetch https://github.com/NVIDIA/libglvnd/archive/refs/tags/v1.7.0.tar.gz \
+        073e7292788d4d3eeb45ea6c7bdcce9bfdb3b3eef8d7dbd47f2f30dce046ef98 libglvnd-1.7.0)"
     meson setup "${d}/build" "${d}" --prefix=/usr --sysconfdir=/etc --libdir=lib \
         --buildtype=release --wrap-mode=nodownload -Dx11=disabled -Dglx=disabled -Dheaders=false
     DESTDIR="${BUILD}/glvnd" ninja -C "${d}/build" install > /dev/null

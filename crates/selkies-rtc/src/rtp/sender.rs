@@ -2379,11 +2379,15 @@ impl RtpSender {
             reports: vec![],
         }
         .serialize();
-        if self.sr_sent.len() == SR_KEPT {
-            self.sr_sent.pop_front();
+        // Before any frame each report maps no clock (`sender_clock`) and all of them read alike:
+        // one echoed would be measured against the first, a round trip as long as the wait was.
+        if ntp_timestamp != 0 {
+            if self.sr_sent.len() == SR_KEPT {
+                self.sr_sent.pop_front();
+            }
+            self.sr_sent
+                .push_back((((ntp_timestamp >> 16) & 0xFFFF_FFFF) as u32, now));
         }
-        self.sr_sent
-            .push_back((((ntp_timestamp >> 16) & 0xFFFF_FFFF) as u32, now));
         if let Some(cname) = &self.cname {
             compound.extend(
                 RtcpPacket::Sdes {

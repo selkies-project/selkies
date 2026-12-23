@@ -32,8 +32,10 @@
 //! process, so a capture that replaced another never repeats one), and neither its own ordering
 //! nor that of a transport is relied on: a tile is dropped here where damage reached one of its
 //! blocks after the frame it was read from, and the consumer drops one that a clear stamped later
-//! than it reaches. A resize or a requested key frame (a page joining or resynchronizing) starts
-//! over with [`StillUpdate::Reset`], as a capture's first frame does. Every capture hands its
+//! than it reaches. A resize starts over with [`StillUpdate::Reset`], as a capture's first frame
+//! does. A requested key frame, or a request for the tiles alone, comes of a page joining or
+//! resynchronizing: every tile is sent again after a [`StillUpdate::Restart`], which leaves those
+//! on the pages that follow the screen standing. Every capture hands its
 //! consumer one ahead of its first frame too ([`opening`]), whether it sends tiles or not: the
 //! consumer may still show those of the capture it replaced.
 
@@ -99,6 +101,10 @@ pub enum StillUpdate {
     },
     /// Nothing held is valid from frame `stamp` on.
     Reset { stamp: u32, width: u16, height: u16 },
+    /// Every tile is sent again from frame `stamp` on, though nothing changed: a reset for a
+    /// consumer that joined since the last one or missed an update, and nothing to one that did
+    /// not, which holds what the tiles show.
+    Restart { stamp: u32, width: u16, height: u16 },
 }
 
 /// What a `width` x `height` capture hands its consumer first: nothing an earlier one sent holds.
@@ -249,8 +255,8 @@ impl Default for StillRefresh {
 
 impl StillRefresh {
     /// One captured `width` x `height` frame at `now`: the rectangles it changed (`None` for all
-    /// of it), its pixels where the host holds them, and whether a key frame was asked for. The
-    /// updates go to the consumer ahead of the frame's stripes.
+    /// of it), its pixels where the host holds them, and whether a key frame, or every tile again,
+    /// was asked for. The updates go to the consumer ahead of the frame's stripes.
     pub fn frame(
         &mut self,
         width: i32,
@@ -263,9 +269,18 @@ impl StillRefresh {
         self.stamp = next_stamp();
         let mut out = Vec::new();
         let (w, h) = (wire(width), wire(height));
-        if width != self.width || height != self.height || restart {
+        if width != self.width || height != self.height {
             self.restart(width, height);
             out.push(StillUpdate::Reset {
+                stamp: self.stamp,
+                width: w,
+                height: h,
+            });
+        } else if restart {
+            // What is covered stays so, for the clear a change owes the consumers holding it.
+            self.dirty.fill(true);
+            self.abandon();
+            out.push(StillUpdate::Restart {
                 stamp: self.stamp,
                 width: w,
                 height: h,
@@ -332,6 +347,11 @@ impl StillRefresh {
         self.dirty = vec![true; n];
         self.covered = vec![false; n];
         self.changed_at = vec![self.stamp; n];
+        self.abandon();
+    }
+
+    /// Give the refresh in flight up: it finishes for no one.
+    fn abandon(&mut self) {
         if let Some(job) = self.in_flight.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
@@ -877,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_or_a_requested_key_frame_starts_over() {
+    fn a_request_sends_every_tile_again_and_a_resize_starts_over() {
         let mut still = StillRefresh::default();
         let t = Instant::now();
         let a = picture(4);
@@ -887,7 +907,29 @@ mod tests {
         still.frame(W, H, Some(&[]), pixels(&a), false, t + STILL_AFTER);
         let before = still.stamp;
         let restarted = still.frame(W, H, Some(&[]), pixels(&a), true, t + STILL_AFTER * 2);
-        assert!(matches!(restarted[0], StillUpdate::Reset { stamp, .. } if stamp > before));
+        assert!(
+            matches!(restarted[..], [StillUpdate::Restart { stamp, .. }] if stamp > before),
+            "{restarted:?}"
+        );
+        // What consumers held before the request is still cleared where it changes.
+        let moved = still.frame(
+            W,
+            H,
+            Some(&[rect(50, 70, 10, 1)]),
+            pixels(&a),
+            false,
+            t + STILL_AFTER * 2,
+        );
+        assert!(
+            matches!(&moved[..], [StillUpdate::Clear { rects, .. }] if rects == &[[48, 64, 16, 16]]),
+            "{moved:?}"
+        );
+        let later = t + Duration::from_secs(1);
+        still.frame(W, H, Some(&[]), pixels(&a), false, later);
+        still.settle();
+        let whole = still.frame(W, H, Some(&[]), pixels(&a), false, later);
+        assert_eq!(area(&tiles(&whole, &a)), (W * H) as u32);
+        still.frame(W, H, Some(&[]), pixels(&a), true, later);
         // A refresh in flight across a restart is never handed over.
         let t = t + Duration::from_secs(2);
         still.frame(W, H, Some(&[]), pixels(&a), false, t);

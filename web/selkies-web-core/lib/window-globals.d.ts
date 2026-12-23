@@ -188,8 +188,8 @@ declare global {
   }
 
   interface FullscreenOptions {
-    /** Chromium's request to hold the system keys for the fullscreen it grants. */
-    keyboardLock?: string;
+    /** Whether the browser holds the system keys for the fullscreen it grants; ESLint's TypeScript 6 lacks it. */
+    keyboardLock?: 'browser' | 'none';
   }
 
   interface HTMLElement {

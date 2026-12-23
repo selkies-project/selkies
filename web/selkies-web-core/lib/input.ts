@@ -1928,6 +1928,8 @@ export class Input {
     displayId!: string;
     _echo!: { display: string; x: number; y: number; scale: number; seq: number; maxX: number; maxY: number; } | null;
     _serverCaret!: { x: number; y: number; w: number; h: number; } | null;
+    _anchor!: { x: number; y: number; line: number; } | null;
+    _paddedFor!: [number, number];
     _echoDeltas!: EchoDelta[];
     _echoComposited!: boolean;
     fingerScroll!: boolean;
@@ -2048,6 +2050,8 @@ export class Input {
     _trackpadHandoffAt!: number;
     trackpadSpeed!: number;
     inputAttached!: boolean;
+    /** The overlay's own inline `touch-action`, value and priority, while `_holdTouchAction` holds it at `none`; else null. */
+    _touchActionBefore!: { value: string; priority: string } | null;
     _longPressTimer!: ReturnType<typeof setTimeout> | null;
     _longPressTouchIdentifier!: number | null;
     _longPressSince!: number;
@@ -2106,6 +2110,10 @@ export class Input {
         this._echoDeltas = [];
         /** The remote text caret on this page's display, in server pixels (`onCaret`). */
         this._serverCaret = null;
+        /** Where on the overlay its caret lies, as shares of its size, and the caret's line (`_padToAnchor`). */
+        this._anchor = null;
+        /** The overlay's size that its padding was made for. */
+        this._paddedFor = [0, 0];
         /** Whether this page has the server composite the cursor, where no echo came. */
         this._echoComposited = false;
         /** Whether the session takes a touchpad's scroll as a finger's (`setFingerScroll`). */
@@ -2301,6 +2309,7 @@ export class Input {
         /** The dashboards' trackpad speed, scaling the accelerated travel (`setTrackpadSpeed`). */
         this.trackpadSpeed = 1;
         this.inputAttached = false;
+        this._touchActionBefore = null;
     }
 
     /** Sets whether this is a viewer-only session. */
@@ -2747,16 +2756,40 @@ export class Input {
         const el = this.element;
         if (this.isComposing || !el || !el.style || typeof el.getBoundingClientRect !== 'function') return;
         const rect = el.getBoundingClientRect();
-        const width = el.offsetWidth || rect.width;
-        const height = el.offsetHeight || rect.height;
-        if (!(rect.width > 0 && rect.height > 0 && width > 0 && height > 0)) return;
-        const x = Math.min(Math.max((clientX - rect.left) * width / rect.width, 0), width - 1);
-        const y = (clientY - rect.top) * height / rect.height;
-        const top = Math.min(Math.max(y - line / 2, 0), Math.max(height - line, 0));
+        if (!(rect.width > 0 && rect.height > 0)) return;
+        this._anchor = { x: (clientX - rect.left) / rect.width, y: (clientY - rect.top) / rect.height, line };
+        this._padToAnchor();
+    }
+
+    /**
+     * Pads the overlay so its caret lies at `_anchor`, a share of its width
+     * and height, which a resize keeps, during a composition too: padding
+     * from a taller overlay would hold it at the old height, past the window,
+     * and WebKit scrolls the focused field into view, the stream with it.
+     */
+    _padToAnchor(): void {
+        const el = this.element;
+        if (!this._anchor || !el || !el.style) return;
+        const { line } = this._anchor;
         el.style.setProperty('box-sizing', 'border-box');
+        // Measured without the padding, which the box is never smaller than.
+        el.style.setProperty('padding', '0');
+        const width = el.offsetWidth;
+        const height = el.offsetHeight;
+        const x = Math.min(Math.max(this._anchor.x * width, 0), Math.max(width - 1, 0));
+        const top = Math.min(Math.max(this._anchor.y * height - line / 2, 0), Math.max(height - line, 0));
         el.style.setProperty('font-size', `${line * 2 / 3}px`);
         el.style.setProperty('line-height', `${line}px`);
         el.style.setProperty('padding', `${top}px 0 ${Math.max(height - top - line, 0)}px ${x}px`);
+        this._paddedFor = [width, height];
+    }
+
+    /** Pads the overlay anew where its size is no longer the one it was padded for. */
+    _followOverlaySize(): void {
+        const el = this.element;
+        if (!this._anchor || (el.offsetWidth === this._paddedFor[0] && el.offsetHeight === this._paddedFor[1])) return;
+        this._padToAnchor();
+        this._placeServerCaret();
     }
 
     /**
@@ -5082,7 +5115,11 @@ export class Input {
      */
     _watchCursorScale(): void {
         if (typeof ResizeObserver !== 'undefined') {
-            this._cursorResizeObserver = new ResizeObserver((): void => this._refreshCursorScale());
+            this._cursorResizeObserver = new ResizeObserver((): void => {
+                this._refreshCursorScale();
+                // A frame later: the padding resizes what is observed here.
+                requestAnimationFrame(() => this._followOverlaySize());
+            });
             this._cursorResizeObserver.observe(this.element);
         }
         if (typeof MutationObserver !== 'undefined') {
@@ -7141,6 +7178,7 @@ export class Input {
         if (!this.isSharedMode) {
             this.attach_context();
         } else {
+            this._holdTouchAction();
             const preventDefaultHandler = (e: Event): void => e.preventDefault();
             this.listeners.push(addListener(this.element, 'touchstart', preventDefaultHandler, this));
             this.listeners.push(addListener(this.element, 'touchend', preventDefaultHandler, this));
@@ -7152,11 +7190,20 @@ export class Input {
         this.resyncGamepads();
     }
 
-    /** Attaches the keyboard, pointer, touch, wheel, and composition listeners and shows the cursor. */
+    /**
+     * Attaches the keyboard, pointer, touch, wheel, and composition listeners and shows the cursor.
+     *
+     * The touch listeners go on whatever the window advertises: desktop Chromium and Firefox leave
+     * `ontouchstart` off the window and still deliver a touchscreen's touches, which the browser turns
+     * into its own zoom and text selection where no listener cancels them. `touch-action: none` tells the
+     * browser so before the first touch: a busy main thread runs the listener too late to cancel a pinch
+     * the browser has already begun (`_holdTouchAction`).
+     */
     attach_context(): void {
         if (this.inputAttached) return;
         this._windowMath();
         this.element.style.setProperty('cursor', 'none', 'important');
+        this._holdTouchAction();
         if (this._cursorImageBitmap || this._cursorBase64Data) {
             if (this.use_browser_cursors) {
                 this._updateBrowserCursor();
@@ -7194,12 +7241,10 @@ export class Input {
         this.listeners_context.push(addListener(this.element, 'pointercancel', this._handlePointerUp, this));
         this.listeners_context.push(addListener(this.element, 'pointerleave', this._handlePointerLeave, this));
 
-        if ('ontouchstart' in window) {
-            this.listeners_context.push(addListener(this.element, 'touchstart', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchend', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchmove', this._handleTouchEvent, this, false));
-            this.listeners_context.push(addListener(this.element, 'touchcancel', this._handleTouchEvent, this, false));
-        }
+        this.listeners_context.push(addListener(this.element, 'touchstart', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchend', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchmove', this._handleTouchEvent, this, false));
+        this.listeners_context.push(addListener(this.element, 'touchcancel', this._handleTouchEvent, this, false));
         this.listeners_context.push(addListener(this.element, 'mousedown', this._mouseButtonMovement, this));
         if ('onpointerrawupdate' in window) {
             this.listeners_context.push(addListener(window, 'pointerrawupdate', this._handleRawPointerUpdate, this));
@@ -7271,6 +7316,28 @@ export class Input {
     }
 
     /**
+     * Holds the overlay at `touch-action: none`, for every page that cancels the touches on it: a busy
+     * main thread runs a listener too late to cancel a pinch or a pan the browser has already begun.
+     * The overlay's own inline value and priority are kept for `_releaseTouchAction`, since the page
+     * that hands the overlay over may have set one. Holding it twice keeps the first.
+     */
+    _holdTouchAction(): void {
+        if (this._touchActionBefore) return;
+        const style = this.element.style;
+        this._touchActionBefore = { value: style.getPropertyValue('touch-action'), priority: style.getPropertyPriority('touch-action') };
+        style.setProperty('touch-action', 'none');
+    }
+
+    /** Puts back the overlay's own inline `touch-action`, where `_holdTouchAction` holds it. */
+    _releaseTouchAction(): void {
+        const before = this._touchActionBefore;
+        if (!before) return;
+        if (before.value) this.element.style.setProperty('touch-action', before.value, before.priority);
+        else this.element.style.removeProperty('touch-action');
+        this._touchActionBefore = null;
+    }
+
+    /**
      * Removes the input context listeners, releases every key and button, and
      * exits pointer lock. A composition under way is dropped without a key:
      * its end will not be heard, and the keys after a new attach would be
@@ -7281,6 +7348,7 @@ export class Input {
         removeListeners(this.listeners_context);
         this.listeners_context = [];
         this.element.style.cursor = 'auto';
+        this._releaseTouchAction();
         this.cursorDiv.style.display = 'none';
         this._showCompositionBox("");
         this.isComposing = false;
@@ -7489,7 +7557,7 @@ export class Input {
         this._fullscreenKeyboardLock = false;
         const markRead = (): void => { this._fullscreenKeyboardLock = true; };
         return {
-            get keyboardLock(): string {
+            get keyboardLock(): 'browser' {
                 markRead();
                 return 'browser';
             },

@@ -23,6 +23,8 @@
 // (the page's side alone, a half-open connection) is ridden over the same way.
 // A reconnect that cannot be quick (the relay refuses connections for a
 // while) shows the notice once it has waited, and the stream comes back after.
+// So it does where the first new socket's worker never says a word, as one that
+// did not start: that attempt ends in time and the next one lands.
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
@@ -256,6 +258,28 @@ async function slowCut(s: Session): Promise<void> {
     res.check('slow: and sound plays again', loud.length > 10, loud.length);
 }
 
+/** The first new socket's worker stays silent: the attempt is given up and the stream comes back on the next. */
+async function muteWorkerCut(s: Session): Promise<void> {
+    const { res, page, relay } = s;
+    await page.evaluate(() => {
+        const Real = window.Worker;
+        window.Worker = class extends Real {
+            constructor(url: string | URL, options?: WorkerOptions) {
+                super(URL.createObjectURL(new Blob(['close();'], { type: 'text/javascript' })), options);
+                void url;
+                Object.assign(window, { muteWorkers: 1 });
+                window.Worker = Real;
+            }
+        };
+    });
+    const cutAt = await pageNow(page);
+    relay.cut();
+    await sleep(15_000);
+    res.check('mute: a worker of the new socket never spoke', (await page.evaluate((): unknown => Reflect.get(window, 'muteWorkers'))) === 1);
+    const moving = (await cutState(page)).frames.filter((f) => f[0] > cutAt + 11_000);
+    res.check('mute: the picture moves again', moving.length > 30, moving.length);
+}
+
 async function launch(engine: Engine): Promise<[Browser, BrowserContext]> {
     let browser: Browser;
     let ctx: BrowserContext;
@@ -315,6 +339,8 @@ async function session(engine: Engine): Promise<void> {
                 await togglesCut(s);
                 await sleep(STABLE_S * 1000);
                 await slowCut(s);
+                await sleep(STABLE_S * 1000);
+                await muteWorkerCut(s);
             }
             res.check('no page errors', errors.length === 0, errors.join('; ').slice(0, 300));
             await closeBrowser(browser);
