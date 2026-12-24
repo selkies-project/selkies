@@ -43,7 +43,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zbus::export::futures_core::Stream;
 use zbus::proxy::SignalStream;
@@ -70,6 +70,10 @@ const PASTES_MAX: usize = 8;
 /// [`Owner`] reads; Mutter makes them one at a time on the loop that answers the call, so no more
 /// of them come ahead of the reply than it made before it.
 const SIGNALS_MAX: usize = 256;
+/// How long a call on Mutter's session may wait for its reply. A caller waits as long for the
+/// worker, so a call past it has failed for its caller already; the session's connection sets no
+/// limit of its own.
+const CALL_TIMEOUT: Duration = IO_TIMEOUT;
 /// Types taken from one selection: a program announcing more is not one a page could use.
 const MIMES_MAX: usize = 256;
 /// The types Mutter's clipboard manager keeps a copy of a selection under, the one it prefers
@@ -878,6 +882,36 @@ impl Drop for Serving {
 struct MutterBus {
     remote: Proxy<'static>,
     signals: Signals,
+    /// Wakes a call at its deadline ([`deadlines`]); none where its thread could not start.
+    deadline: Option<mpsc::Sender<(Instant, Waker)>>,
+}
+
+/// A thread that wakes the waker it was last handed once its instant has passed, until the
+/// sender is dropped: the worker's calls follow one another, so one deadline is pending at a time.
+fn deadlines() -> Option<mpsc::Sender<(Instant, Waker)>> {
+    let (tx, rx) = mpsc::channel::<(Instant, Waker)>();
+    std::thread::Builder::new()
+        .name("pf-mutter-clip-deadline".into())
+        .spawn(move || {
+            let mut next: Option<(Instant, Waker)> = None;
+            loop {
+                let got = match &next {
+                    None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    Some((at, _)) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+                };
+                match got {
+                    Ok(deadline) => next = Some(deadline),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some((_, waker)) = next.take() {
+                            waker.wake();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
 }
 
 /// The session's signals: one stream of them all, since two would lose the order between a change
@@ -959,24 +993,38 @@ impl MutterBus {
                 queue: VecDeque::new(),
                 ended: false,
             },
+            deadline: deadlines(),
         })
     }
 
-    /// Call `method`, gathering signals until the reply is in and once more after it.
+    /// Call `method`, gathering signals until the reply is in and once more after it; a reply not
+    /// in by [`CALL_TIMEOUT`] fails the call.
     fn call<B>(&mut self, method: &'static str, body: &B) -> Result<Message, String>
     where
         B: serde::Serialize + zbus::DynamicType,
     {
-        let Self { remote, signals } = self;
+        let Self {
+            remote,
+            signals,
+            deadline,
+        } = self;
+        let at = Instant::now() + CALL_TIMEOUT;
+        let mut armed = false;
         zbus::block_on(async {
             let mut reply = pin!(remote.call_method(method, body));
             std::future::poll_fn(|cx| {
                 signals.gather(cx);
-                let reply = reply.as_mut().poll(cx);
-                if reply.is_ready() {
+                if let Poll::Ready(reply) = reply.as_mut().poll(cx) {
                     signals.gather(cx);
+                    return Poll::Ready(reply.map_err(|e| e.to_string()));
                 }
-                reply
+                if Instant::now() >= at {
+                    return Poll::Ready(Err("no reply in time".into()));
+                }
+                if !armed && let Some(deadline) = deadline {
+                    armed = deadline.send((at, cx.waker().clone())).is_ok();
+                }
+                Poll::Pending
             })
             .await
         })
