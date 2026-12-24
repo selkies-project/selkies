@@ -1,0 +1,506 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+//! The agent's Win32 operations: enumerate outputs, promote one to primary, put a
+//! saved layout back, and serve those operations on a named pipe.
+//!
+//! Promotion is one CCD apply (`SetDisplayConfig` on the queried paths and
+//! modes): the new primary's source mode takes the desktop origin and every
+//! other source shifts by its old offset. `ChangeDisplaySettingsEx` primary
+//! switching does not take effect on current Windows, so it is not used here.
+//! Nothing here installs a driver or touches an output's mode except to promote
+//! the virtual display or to restore what the snapshot recorded.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, QDC_ONLY_ACTIVE_PATHS,
+    QueryDisplayConfig, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+};
+use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, LUID};
+use windows::Win32::Graphics::Gdi::{
+    CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_RESTART,
+    DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY,
+    DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+    EnumDisplaySettingsExW,
+};
+use windows::Win32::Storage::FileSystem::{
+    FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_TYPE_BYTE,
+};
+use windows::core::PCWSTR;
+
+use crate::{OutputRec, PIPE_NAME, Snapshot, find_virtual_display, same_device_name};
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn current_devmode(name: &str) -> Option<DEVMODEW> {
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let name_wide = wide(name);
+    unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR::from_raw(name_wide.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+            Default::default(),
+        )
+    }
+    .as_bool()
+    .then_some(mode)
+}
+
+/// Every output Windows currently offers, with its adapter hardware id.
+pub fn enumerate() -> Vec<OutputRec> {
+    let mut out = Vec::new();
+    for index in 0..16u32 {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0) }.as_bool() {
+            break;
+        }
+        let name = String::from_utf16_lossy(&device.DeviceName)
+            .trim_end_matches('\0')
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let Some(mode) = current_devmode(&name) else {
+            continue;
+        };
+        out.push(OutputRec {
+            hardware_id: String::from_utf16_lossy(&device.DeviceID)
+                .trim_end_matches('\0')
+                .to_string(),
+            width: mode.dmPelsWidth,
+            height: mode.dmPelsHeight,
+            refresh_hz: mode.dmDisplayFrequency,
+            x: unsafe { mode.Anonymous1.Anonymous2.dmPosition.x },
+            y: unsafe { mode.Anonymous1.Anonymous2.dmPosition.y },
+            primary: device.StateFlags.contains(DISPLAY_DEVICE_PRIMARY_DEVICE),
+            name,
+        });
+    }
+    out
+}
+
+/// Whether a display-change status applied the change: `DISP_CHANGE_RESTART` applied
+/// it too, with a restart flagged for the driver to finish; callers that must know
+/// the realized result re-enumerate instead of trusting either value.
+fn applied(status: windows::Win32::Graphics::Gdi::DISP_CHANGE) -> bool {
+    status == DISP_CHANGE_SUCCESSFUL || status == DISP_CHANGE_RESTART
+}
+
+/// Set one output's mode transiently (`CDS_FULLSCREEN`), reporting the Win32 status:
+/// the form the virtual display driver accepts, where a persistent registry update
+/// of the same mode is refused.
+fn set_mode_transient(name: &str, width: u32, height: u32, refresh_hz: u32) -> Result<(), String> {
+    let mut mode =
+        current_devmode(name).ok_or_else(|| format!("{name} does not enumerate a current mode"))?;
+    mode.dmPelsWidth = width;
+    mode.dmPelsHeight = height;
+    mode.dmDisplayFrequency = refresh_hz;
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    let name_wide = wide(name);
+    let status = unsafe {
+        ChangeDisplaySettingsExW(
+            PCWSTR::from_raw(name_wide.as_ptr()),
+            Some(&mode),
+            None,
+            CDS_FULLSCREEN,
+            Some(std::ptr::null()),
+        )
+    };
+    if !applied(status) {
+        return Err(format!(
+            "ChangeDisplaySettingsExW({name}, {width}x{height}) status {status:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The active display paths and modes, as `SetDisplayConfig` consumes them.
+struct CcdConfig {
+    paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+    modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+}
+
+fn query_ccd() -> Result<CcdConfig, String> {
+    // Pre-sized buffers with preset capacities: null arrays are refused on
+    // current Windows, and an undersized buffer reports the required counts.
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); 64];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); 256];
+    for _ in 0..4 {
+        let mut num_paths = paths.len() as u32;
+        let mut num_modes = modes.len() as u32;
+        let err = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if err.0 == 0 {
+            paths.truncate(num_paths as usize);
+            modes.truncate(num_modes as usize);
+            return Ok(CcdConfig { paths, modes });
+        }
+        if err.0 != 122 {
+            return Err(format!(
+                "QueryDisplayConfig failed with WIN32_ERROR {}",
+                err.0
+            ));
+        }
+        paths.resize(
+            (num_paths as usize).max(paths.len() * 2),
+            DISPLAYCONFIG_PATH_INFO::default(),
+        );
+        modes.resize(
+            (num_modes as usize).max(modes.len() * 2),
+            DISPLAYCONFIG_MODE_INFO::default(),
+        );
+    }
+    Err("QueryDisplayConfig buffers kept coming back too small".to_string())
+}
+
+/// The GDI device name of one CCD source, where it has one.
+fn source_gdi_name(adapter_id: LUID, id: u32) -> Option<String> {
+    let mut packet = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: adapter_id,
+            id,
+        },
+        viewGdiDeviceName: [0; 32],
+    };
+    let ret = unsafe { DisplayConfigGetDeviceInfo(&mut packet.header as *mut _) };
+    if ret != 0 {
+        return None;
+    }
+    Some(
+        String::from_utf16_lossy(&packet.viewGdiDeviceName)
+            .trim_end_matches('\0')
+            .to_string(),
+    )
+}
+
+/// Move the named sources to the given desktop positions in one CCD apply.
+fn set_positions(targets: &[(String, i32, i32)]) -> Result<(), String> {
+    let mut config = query_ccd()?;
+    let mut moved = false;
+    for mode in &mut config.modes {
+        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            continue;
+        }
+        let Some(gdi) = source_gdi_name(mode.adapterId, mode.id) else {
+            continue;
+        };
+        if let Some((_, x, y)) = targets
+            .iter()
+            .find(|(name, _, _)| same_device_name(name, &gdi))
+        {
+            let (x, y) = (*x, *y);
+            mode.Anonymous.sourceMode.position.x = x;
+            mode.Anonymous.sourceMode.position.y = y;
+            moved = true;
+        }
+    }
+    if !moved {
+        return Err("no display paths matched the requested positions".to_string());
+    }
+    let ret = unsafe {
+        SetDisplayConfig(
+            Some(&config.paths),
+            Some(&config.modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE,
+        )
+    };
+    if ret != 0 {
+        return Err(format!("SetDisplayConfig failed with WIN32_ERROR {ret}"));
+    }
+    Ok(())
+}
+
+/// Make `name` the primary display, at the desktop origin, and verify Win32 agrees.
+///
+/// One CCD apply: the new primary's source mode takes the origin and every other
+/// source shifts by the new primary's old offset, so relative layout is preserved
+/// and exactly one output sits at the origin — the primary.
+pub fn promote(name: &str) -> Result<(), String> {
+    let outputs = enumerate();
+    let new_primary = outputs
+        .iter()
+        .find(|o| same_device_name(&o.name, name))
+        .cloned()
+        .ok_or_else(|| format!("{name} does not enumerate"))?;
+    if new_primary.primary {
+        return Ok(());
+    }
+    let targets: Vec<(String, i32, i32)> = outputs
+        .iter()
+        .map(|o| {
+            if same_device_name(&o.name, name) {
+                (o.name.clone(), 0, 0)
+            } else {
+                (o.name.clone(), o.x - new_primary.x, o.y - new_primary.y)
+            }
+        })
+        .collect();
+    set_positions(&targets)?;
+    let after = enumerate();
+    if after
+        .iter()
+        .find(|o| same_device_name(&o.name, name))
+        .is_some_and(|o| o.primary)
+    {
+        Ok(())
+    } else {
+        Err(format!("{name} did not become primary"))
+    }
+}
+
+/// Whether the active display paths form a clone topology: one source drives several targets.
+pub fn is_cloned() -> bool {
+    let Ok(config) = query_ccd() else {
+        return false;
+    };
+    let mut sources = HashSet::new();
+    config.paths.iter().any(|path| {
+        let key = (
+            path.sourceInfo.adapterId.HighPart,
+            path.sourceInfo.adapterId.LowPart,
+            path.sourceInfo.id,
+        );
+        !sources.insert(key)
+    })
+}
+
+/// Switch Windows to the duplicate (clone) topology.
+pub fn clone_topology() -> Result<(), String> {
+    if is_cloned() {
+        return Ok(());
+    }
+    let ret = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_CLONE) };
+    if ret != 0 {
+        return Err(format!(
+            "SetDisplayConfig(clone) failed with WIN32_ERROR {ret:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Switch Windows to the extend topology.
+pub fn extend_topology() -> Result<(), String> {
+    let ret = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if ret != 0 {
+        return Err(format!(
+            "SetDisplayConfig(extend) failed with WIN32_ERROR {ret:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// One line per output, plus what snapshot state the agent holds.
+pub fn status(state_path: &Path) -> String {
+    let mut lines: Vec<String> = enumerate()
+        .iter()
+        .map(|o| {
+            format!(
+                "{} {} {}x{}@{}Hz pos=({},{}){}{}",
+                o.name,
+                o.hardware_id,
+                o.width,
+                o.height,
+                o.refresh_hz,
+                o.x,
+                o.y,
+                if o.primary { " PRIMARY" } else { "" },
+                if o.is_virtual_display_driver() {
+                    " [virtual-display-driver]"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect();
+    match std::fs::read_to_string(state_path) {
+        Ok(text) => match Snapshot::parse(&text) {
+            Ok(snapshot) => lines.push(format!(
+                "saved snapshot: primary {} ({} outputs)",
+                snapshot.primary_name().unwrap_or("?"),
+                snapshot.outputs.len()
+            )),
+            Err(err) => lines.push(format!("saved snapshot: unreadable ({err})")),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            lines.push("saved snapshot: none".to_string());
+        }
+        Err(err) => lines.push(format!("saved snapshot: unreadable ({err})")),
+    }
+    lines.join("\n")
+}
+
+/// Snapshot the layout once, then promote the Virtual Display Driver output.
+pub fn use_virtual(state_path: &Path) -> Result<String, String> {
+    let outputs = enumerate();
+    let Some(virtual_output) = outputs
+        .iter()
+        .find(|output| output.is_virtual_display_driver() && output.primary)
+        .or_else(|| find_virtual_display(&outputs))
+        .cloned()
+    else {
+        return Err("no Virtual Display Driver output (Root\\MttVDD) enumerates".to_string());
+    };
+    if virtual_output.primary {
+        return Ok(format!("{} is already primary", virtual_output.name));
+    }
+    if !state_path.exists() {
+        if let Some(parent) = state_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("state directory could not be created: {err}"))?;
+        }
+        let text = Snapshot { outputs }
+            .serialize()
+            .map_err(|err| format!("snapshot could not be serialized: {err}"))?;
+        std::fs::write(state_path, text)
+            .map_err(|err| format!("snapshot could not be written: {err}"))?;
+    }
+    promote(&virtual_output.name)?;
+    Ok(format!("primary is now {}", virtual_output.name))
+}
+
+/// Put the saved layout back: saved primary first, then every dynamic output's
+/// saved position and mode. Physical outputs are never mode-set; the promotion
+/// already renormalized their positions. A dynamic output the driver re-enumerated
+/// under a new name is skipped, and the snapshot is removed after the restore.
+pub fn restore(state_path: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(state_path)
+        .map_err(|err| format!("snapshot could not be read: {err}"))?;
+    let snapshot = Snapshot::parse(&text)?;
+    let primary = snapshot
+        .primary_name()
+        .ok_or_else(|| "snapshot has no primary output".to_string())?
+        .to_string();
+    promote(&primary)?;
+    let available = enumerate();
+    for rec in &snapshot.outputs {
+        if !rec.primary
+            && rec.is_virtual_display_driver()
+            && available
+                .iter()
+                .any(|output| same_device_name(&output.name, &rec.name))
+        {
+            set_positions(&[(rec.name.clone(), rec.x, rec.y)])?;
+            set_mode_transient(&rec.name, rec.width, rec.height, rec.refresh_hz)?;
+        }
+    }
+    let _ = std::fs::remove_file(state_path);
+    Ok(format!("restored primary {primary}"))
+}
+
+fn result_line(result: Result<String, String>) -> String {
+    match result {
+        Ok(text) => text,
+        Err(err) => format!("error: {err}"),
+    }
+}
+
+/// One pipe request: dispatch it, and say whether the agent then quits (restoring first).
+fn dispatch(request: &str, state_path: &Path) -> (String, bool) {
+    match request.trim() {
+        "status" => (status(state_path), false),
+        "use-virtual" => (result_line(use_virtual(state_path)), false),
+        "restore" => (result_line(restore(state_path)), false),
+        "quit" => (format!("{}\nquit", result_line(restore(state_path))), true),
+        "" => (
+            "error: empty command (expected status, use-virtual, restore, or quit)".to_string(),
+            false,
+        ),
+        other => (
+            format!(
+                "error: unknown command '{other}' (expected status, use-virtual, restore, or quit)"
+            ),
+            false,
+        ),
+    }
+}
+
+/// Serve pipe commands until `quit`: one short text command per connection, one reply.
+pub fn serve(state_path: &Path) -> Result<(), String> {
+    let pipe_wide = wide(PIPE_NAME);
+    loop {
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR::from_raw(pipe_wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE,
+                255,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        if handle.is_invalid() {
+            return Err("the agent pipe could not be created".to_string());
+        }
+        match unsafe { ConnectNamedPipe(handle, None) } {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_PIPE_CONNECTED.into() => {}
+            Err(err) => {
+                let _ = unsafe { CloseHandle(handle) };
+                return Err(format!("the agent pipe could not be connected: {err}"));
+            }
+        }
+        let mut buffer = [0u8; 4096];
+        let mut read = 0u32;
+        let request = if unsafe { ReadFile(handle, Some(&mut buffer), Some(&mut read), None) }
+            .is_ok()
+            && read > 0
+        {
+            String::from_utf8_lossy(&buffer[..read as usize])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let (reply, quit) = dispatch(&request, state_path);
+        let mut written = 0u32;
+        let _ = unsafe { WriteFile(handle, Some(reply.as_bytes()), Some(&mut written), None) };
+        let _ = unsafe { FlushFileBuffers(handle) };
+        // Hold the instance until the client closes: disconnecting with the
+        // reply unread discards it, and the client reads a broken pipe instead.
+        let mut drain = [0u8; 1024];
+        loop {
+            let mut drained = 0u32;
+            match unsafe { ReadFile(handle, Some(&mut drain), Some(&mut drained), None) } {
+                Ok(()) if drained > 0 => {}
+                _ => break,
+            }
+        }
+        let _ = unsafe { DisconnectNamedPipe(handle) };
+        let _ = unsafe { CloseHandle(handle) };
+        if quit {
+            return Ok(());
+        }
+    }
+}

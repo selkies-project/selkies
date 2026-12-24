@@ -4204,6 +4204,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "selkies-display-agent"
+version = "0.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "selkies-draw"
 version = "0.0.0"
 dependencies = [
