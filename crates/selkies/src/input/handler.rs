@@ -619,10 +619,15 @@ impl Dispatcher {
             let monitor = std::thread::Builder::new()
                 .name("windows-cursor".into())
                 .spawn(move || {
-                    super::windows_link::follow_input_desktop();
+                    let mut desktop = super::windows_link::DesktopWatch::default();
                     let mut identity = None;
                     loop {
                         let Some(h) = me.upgrade() else { break };
+                        if desktop.moved()
+                            && let Some(x) = h.x()
+                        {
+                            x.send(|s| s.link().flush());
+                        }
                         if h.cfg.enable_cursors
                             && let Some(image) =
                                 super::windows_link::poll_windows_cursor(&mut identity)

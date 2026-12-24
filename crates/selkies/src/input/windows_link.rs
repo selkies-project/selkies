@@ -6,25 +6,34 @@
 
 //! Native Windows keyboard and pointer injection behind the [`XLink`] contract.
 //!
-//! The worker and keyboard shim used by X11 keep their ordering, shift
-//! synthesis, and Unicode overlay bindings. This module translates those calls
-//! to `SendInput`, ordered in one queue until `flush`. The virtual-key map uses
-//! the foreground window's keyboard layout because layouts are per thread. A
-//! pseudo-keycode allocated for an overlay is injected as Unicode, so text that
-//! the layout does not carry never requires a fictitious physical key. Every
-//! physical virtual-key event also carries its scan code, including extended
-//! keys and the numpad Enter distinction.
+//! The worker and keyboard shim used by X11 keep their ordering, shift synthesis, and Unicode
+//! overlay bindings. This module translates those calls to `SendInput`, ordered in one queue until
+//! `flush` ([`super::windows_queue`]), which follows the input from one desktop of the session to
+//! another. The virtual-key map uses the foreground window's keyboard layout because layouts are
+//! per thread, and the keys that carry no character are the ones [`windows_keys`] names. A
+//! pseudo-keycode allocated for an overlay is injected as Unicode, so text that the layout does
+//! not carry never requires a fictitious physical key; in a shortcut, which is made of keys, a
+//! Latin letter or a digit is the key named for it. Every physical virtual-key event also carries
+//! its scan code, and a key is released as it was pressed, whatever layout the window that has the
+//! focus by then uses.
 //!
-//! Absolute motion is expressed in the virtual desktop's pixels, with DPI
-//! awareness enabled on the injection thread. It is not scaled from the
-//! browser's requested video size; the capture's size is a separate concern.
+//! Absolute motion is expressed in the virtual desktop's pixels, with DPI awareness enabled on the
+//! injection thread. It is not scaled from the browser's requested video size; the capture's size
+//! is a separate concern.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use windows::Win32::Foundation::{GetLastError, HANDLE};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+    GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -35,6 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     WHEEL_DELTA,
 };
+
+use super::windows_keys::{self, Physical};
+use super::windows_queue::{Desktop, Event, Follow, Lost, Queue};
 
 /// Where a keysym sits in the XKB map: keycode, group, and level.
 pub type XkbPlacement = (u8, u8, u8);
@@ -133,123 +145,151 @@ pub fn prepare_input_thread() {
     }
 }
 
-/// Attach the calling thread to the input desktop, following voxl's Windows cursor
-/// thread: `GetCursorInfo` reports the pointer of the desktop the thread runs on, so
-/// a monitor started anywhere else would poll a desktop with no pointer.
-pub fn follow_input_desktop() {
-    use windows::Win32::System::StationsAndDesktops::{
-        CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop,
-        SetThreadDesktop,
-    };
-    // SAFETY: a failed attach closes the desktop handle it just opened; a successful
-    // one stays current for this thread's life, which is the point of the call.
+/// Every right to a desktop, which a thread that injects into it and reads its pointer is asked for
+/// piecemeal otherwise.
+const GENERIC_ALL: u32 = 0x1000_0000;
+
+/// How often the input was seen to move to another desktop, or back to one this process may use.
+static INPUT_MOVES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static ATTACHED: RefCell<AttachedDesktop> = const { RefCell::new(AttachedDesktop { opened: None, first: None }) };
+}
+
+/// The desktop the calling thread was attached to in place of the one it started on.
+struct AttachedDesktop {
+    /// The handle this thread opened and is attached to, closed once it is attached elsewhere.
+    opened: Option<HDESK>,
+    /// The desktop the thread started on, which is not this thread's to close.
+    first: Option<HDESK>,
+}
+
+/// The name of a desktop, which tells the ones of a session apart.
+fn desktop_name(desktop: HDESK) -> Option<Vec<u16>> {
+    let mut name = [0u16; 256];
+    let mut bytes = 0u32;
+    // SAFETY: the buffer's own size goes with it, and `bytes` receives what was written.
     unsafe {
-        let access = DESKTOP_ACCESS_FLAGS(0x1000_0000); // GENERIC_ALL
-        if let Ok(desktop) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access)
-            && SetThreadDesktop(desktop).is_err()
-        {
-            let _ = CloseDesktop(desktop);
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            std::mem::size_of_val(&name) as u32,
+            Some(&mut bytes),
+        )
+    }
+    .ok()?;
+    Some(name[..(bytes as usize / 2).min(name.len())].to_vec())
+}
+
+impl AttachedDesktop {
+    /// Attach the thread to the desktop that has the input, closing the handle of the one it
+    /// leaves.
+    fn follow(&mut self) -> Follow {
+        // SAFETY: the handle opened here is closed on every path that does not attach the thread to
+        // it, and the one it replaces only once the thread has left it. `GetThreadDesktop` hands
+        // out a handle that is not to be closed.
+        unsafe {
+            let access = DESKTOP_ACCESS_FLAGS(GENERIC_ALL);
+            let Ok(input) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) else {
+                return Follow::Closed;
+            };
+            let current = GetThreadDesktop(GetCurrentThreadId()).ok();
+            let here = current.and_then(desktop_name);
+            if here.is_some() && here == desktop_name(input) {
+                let _ = CloseDesktop(input);
+                return Follow::Same;
+            }
+            if SetThreadDesktop(input).is_err() {
+                let _ = CloseDesktop(input);
+                return Follow::Closed;
+            }
+            if let Some(left) = self.opened.replace(input) {
+                let _ = CloseDesktop(left);
+            } else {
+                self.first = current;
+            }
+            Follow::Moved
         }
     }
 }
 
-/// Non-character keys, and their virtual-key identity where the browser sends
-/// an XF86 media keysym instead of a function key.
-const MODIFIER_KEYSYMS: &[u32] = &[
-    0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe5, 0xffe9, 0xffea, 0xffeb, 0xffec, 0xfe03, 0xff7e, 0xff7f,
-    0xff14, 0xffe7, 0xffe8,
-];
-
-/// Keysym to virtual key. Keypad navigation deliberately uses the same virtual
-/// key as its non-numpad counterpart, so Num Lock changes navigation, not glyphs.
-fn named_vk(keysym: u32) -> Option<VIRTUAL_KEY> {
-    Some(match keysym {
-        0xff08 => VK_BACK,
-        0xff09 | 0xfe20 => VK_TAB,
-        0xff0d | 0xff8d => VK_RETURN,
-        0xff1b => VK_ESCAPE,
-        0xffff => VK_DELETE,
-        0xff50 => VK_HOME,
-        0xff51 => VK_LEFT,
-        0xff52 => VK_UP,
-        0xff53 => VK_RIGHT,
-        0xff54 => VK_DOWN,
-        0xff55 => VK_PRIOR,
-        0xff56 => VK_NEXT,
-        0xff57 => VK_END,
-        0xff63 => VK_INSERT,
-        0xff67 => VK_APPS,
-        0xff7f => VK_NUMLOCK,
-        0xffe1 => VK_LSHIFT,
-        0xffe2 => VK_RSHIFT,
-        0xffe3 => VK_LCONTROL,
-        0xffe4 => VK_RCONTROL,
-        0xffe5 => VK_CAPITAL,
-        0xffe9 => VK_LMENU,
-        0xffea | 0xfe03 | 0xff7e => VK_RMENU,
-        0xffeb | 0xffe7 => VK_LWIN,
-        0xffec | 0xffe8 => VK_RWIN,
-        0xff61 => VK_SNAPSHOT,
-        0xff14 => VK_SCROLL,
-        0xff13 => VK_PAUSE,
-        0x20 => VK_SPACE,
-        0xffb0..=0xffb9 => VIRTUAL_KEY(VK_NUMPAD0.0 + (keysym - 0xffb0) as u16),
-        0xff95 => VK_NUMPAD7,
-        0xff96 => VK_NUMPAD4,
-        0xff97 => VK_NUMPAD8,
-        0xff98 => VK_NUMPAD6,
-        0xff99 => VK_NUMPAD2,
-        0xff9a => VK_NUMPAD9,
-        0xff9b => VK_NUMPAD1,
-        0xff9c => VK_NUMPAD3,
-        0xff9d => VK_NUMPAD5,
-        0xff9e => VK_NUMPAD0,
-        0xff9f => VK_DECIMAL,
-        0xffaa => VK_MULTIPLY,
-        0xffab => VK_ADD,
-        0xffad => VK_SUBTRACT,
-        0xffae => VK_DECIMAL,
-        0xffaf => VK_DIVIDE,
-        0xffbe..=0xffd5 => VIRTUAL_KEY(VK_F1.0 + (keysym - 0xffbe) as u16),
-        0x1008ff11 => VK_VOLUME_DOWN,
-        0x1008ff12 => VK_VOLUME_MUTE,
-        0x1008ff13 => VK_VOLUME_UP,
-        0x1008ff14 => VK_MEDIA_PLAY_PAUSE,
-        0x1008ff15 => VK_MEDIA_STOP,
-        0x1008ff16 => VK_MEDIA_PREV_TRACK,
-        0x1008ff17 => VK_MEDIA_NEXT_TRACK,
-        _ => return None,
-    })
+impl Drop for AttachedDesktop {
+    fn drop(&mut self) {
+        if let (Some(opened), Some(first)) = (self.opened.take(), self.first) {
+            // SAFETY: a desktop in use cannot be closed, so the thread goes back to its first one.
+            unsafe {
+                let _ = SetThreadDesktop(first);
+                let _ = CloseDesktop(opened);
+            }
+        }
+    }
 }
 
-/// Whether a keysym needs `KEYEVENTF_EXTENDEDKEY` rather than just its E0 scan.
-fn extended(keysym: u32, vk: VIRTUAL_KEY) -> bool {
-    keysym == 0xff8d
-        || matches!(
-            vk,
-            VK_RCONTROL
-                | VK_RMENU
-                | VK_LWIN
-                | VK_RWIN
-                | VK_APPS
-                | VK_INSERT
-                | VK_DELETE
-                | VK_HOME
-                | VK_END
-                | VK_PRIOR
-                | VK_NEXT
-                | VK_LEFT
-                | VK_RIGHT
-                | VK_UP
-                | VK_DOWN
-                | VK_DIVIDE
-                | VK_NUMLOCK
-                | VK_SNAPSHOT
-        )
+/// Attach the calling thread to the desktop that has the input: `GetCursorInfo`, `GetCursorPos`,
+/// and `SendInput` all act on the desktop of their thread, and Windows shows a sign-in, a locked
+/// session, and an elevation prompt on one of their own.
+pub fn follow_input_desktop() -> Follow {
+    ATTACHED.with_borrow_mut(AttachedDesktop::follow)
+}
+
+/// Sees the input move from one desktop to another, for the thread that polls the pointer's image.
+#[derive(Default)]
+pub struct DesktopWatch {
+    closed: bool,
+}
+
+impl DesktopWatch {
+    /// Follow the input; true where it moved, or came back from a desktop this process may not use:
+    /// the injecting thread then has keys to release there ([`XLink::flush`]).
+    pub fn moved(&mut self) -> bool {
+        let follow = follow_input_desktop();
+        let back = std::mem::replace(&mut self.closed, follow == Follow::Closed);
+        let moved = follow == Follow::Moved || (back && follow == Follow::Same);
+        if moved {
+            INPUT_MOVES.fetch_add(1, Ordering::Release);
+        }
+        moved
+    }
+}
+
+/// Where the pointer is, on whichever desktop has the input.
+fn pointer_position() -> windows::core::Result<(i16, i16)> {
+    prepare_input_thread();
+    let mut point = windows::Win32::Foundation::POINT::default();
+    // SAFETY: `point` is writable for the length of each call.
+    unsafe {
+        if GetCursorPos(&mut point).is_err() {
+            follow_input_desktop();
+            GetCursorPos(&mut point)?;
+        }
+    }
+    Ok((point.x as i16, point.y as i16))
+}
+
+/// Whether Caps Lock is on.
+///
+/// `GetKeyState` tells a thread what the messages it has read say, and none of this module's
+/// threads reads any, so its answer there is as old as the thread. A thread's state starts as the
+/// session's, so one made for the question answers it. It asks for the key's state now first, which
+/// has Windows bring the thread's up to date where a new one is not.
+fn caps_locked() -> bool {
+    std::thread::spawn(|| {
+        follow_input_desktop();
+        let key = i32::from(VK_CAPITAL.0);
+        // SAFETY: each call takes a virtual key and returns its state.
+        unsafe {
+            GetAsyncKeyState(key);
+            GetKeyState(key) & 1 != 0
+        }
+    })
+    .join()
+    .unwrap_or(false)
 }
 
 /// One keyboard layout's character mapping and its pseudo-keycode records. The
-/// native virtual-key set distinguishes physical keys from Unicode overlays.
+/// native virtual-key set distinguishes physical keys from Unicode overlays. Keys are numbered as
+/// [`windows_keys`] numbers them.
 #[derive(Clone, Default)]
 struct Layout {
     tag: usize,
@@ -271,30 +311,30 @@ fn foreground_layout() -> HKL {
 
 /// Register an alias separately from the level rows, so AltGr and Mode_switch can share a
 /// virtual key without erasing one another.
-fn register_named(layout: &mut Layout, keysym: u32, vk: VIRTUAL_KEY) {
-    layout.aliases.insert(keysym, vk.0 as u8);
-    layout.native.insert(vk.0 as u8);
+fn register_named(layout: &mut Layout, keysym: u32, code: u8) {
+    layout.aliases.insert(keysym, code);
+    layout.native.insert(code);
     layout
         .syms
-        .entry(vk.0 as u8)
+        .entry(code)
         .or_insert_with(|| vec![keysym, keysym]);
 }
 
 /// Read the current layout's keys without promising XKB behavior that Windows
 /// does not share. Only the unshifted and Shifted columns are advertised, so
-/// Ctrl+Alt combinations become Unicode input rather than accidental chords.
+/// Ctrl+Alt combinations become Unicode input rather than accidental chords. The columns are the
+/// ones without Caps Lock, which a keyboard reset turns off; a dead key has no character of its
+/// own in its column.
 fn read_layout(tag: usize) -> Layout {
     let hkl = HKL(tag as *mut std::ffi::c_void);
     let mut result = Layout {
         tag,
         ..Default::default()
     };
-    for vk in 8u8..=255 {
+    for vk in (8u8..=255).filter(|vk| !windows_keys::on_keypad(*vk)) {
         let mut symbols = Vec::new();
         for shift in [false, true] {
             let mut state = [0u8; 256];
-            state[VK_CAPITAL.0 as usize] =
-                unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } as u8 & 1;
             if shift {
                 state[VK_SHIFT.0 as usize] = 0x80;
             }
@@ -302,96 +342,41 @@ fn read_layout(tag: usize) -> Layout {
             let mut text = [0u16; 4];
             let count =
                 unsafe { ToUnicodeEx(u32::from(vk), scan, &state, &mut text, 4, Some(hkl)) };
-            if count == 1 && text[0] != 0 {
-                symbols.push(u32::from(text[0]));
-            }
+            symbols.push(if count == 1 { u32::from(text[0]) } else { 0 });
         }
-        if !symbols.is_empty() {
+        if symbols.iter().any(|symbol| *symbol != 0) {
             result.syms.insert(vk, symbols);
             result.native.insert(vk);
         }
     }
-    for (keysym, vk) in [
-        (0xff08, VK_BACK),
-        (0xff09, VK_TAB),
-        (0xfe20, VK_TAB),
-        (0xff0d, VK_RETURN),
-        (0xff8d, VK_RETURN),
-        (0xff1b, VK_ESCAPE),
-        (0xffff, VK_DELETE),
-        (0xff50, VK_HOME),
-        (0xff51, VK_LEFT),
-        (0xff52, VK_UP),
-        (0xff53, VK_RIGHT),
-        (0xff54, VK_DOWN),
-        (0xff55, VK_PRIOR),
-        (0xff56, VK_NEXT),
-        (0xff57, VK_END),
-        (0xff63, VK_INSERT),
-        (0xff67, VK_APPS),
-        (0xff7f, VK_NUMLOCK),
-        (0xff61, VK_SNAPSHOT),
-        (0xff14, VK_SCROLL),
-        (0xff13, VK_PAUSE),
-        (0x20, VK_SPACE),
-    ] {
-        register_named(&mut result, keysym, vk);
-    }
-    for keysym in MODIFIER_KEYSYMS {
-        if let Some(vk) = named_vk(*keysym) {
-            register_named(&mut result, *keysym, vk);
-        }
-    }
-    for number in 0..24u32 {
-        register_named(
-            &mut result,
-            0xffbe + number,
-            VIRTUAL_KEY(VK_F1.0 + number as u16),
-        );
-    }
-    for number in 0..10u32 {
-        register_named(
-            &mut result,
-            0xffb0 + number,
-            VIRTUAL_KEY(VK_NUMPAD0.0 + number as u16),
-        );
-    }
-    for (keysym, vk) in [
-        (0xff95, VK_NUMPAD7),
-        (0xff96, VK_NUMPAD4),
-        (0xff97, VK_NUMPAD8),
-        (0xff98, VK_NUMPAD6),
-        (0xff99, VK_NUMPAD2),
-        (0xff9a, VK_NUMPAD9),
-        (0xff9b, VK_NUMPAD1),
-        (0xff9c, VK_NUMPAD3),
-        (0xff9d, VK_NUMPAD5),
-        (0xff9e, VK_NUMPAD0),
-        (0xff9f, VK_DECIMAL),
-        (0xffaa, VK_MULTIPLY),
-        (0xffab, VK_ADD),
-        (0xffad, VK_SUBTRACT),
-        (0xffae, VK_DECIMAL),
-        (0xffaf, VK_DIVIDE),
-        (0x1008ff11, VK_VOLUME_DOWN),
-        (0x1008ff12, VK_VOLUME_MUTE),
-        (0x1008ff13, VK_VOLUME_UP),
-        (0x1008ff14, VK_MEDIA_PLAY_PAUSE),
-        (0x1008ff15, VK_MEDIA_STOP),
-        (0x1008ff16, VK_MEDIA_PREV_TRACK),
-        (0x1008ff17, VK_MEDIA_NEXT_TRACK),
-    ] {
-        register_named(&mut result, keysym, vk);
+    for (keysym, code) in windows_keys::named() {
+        register_named(&mut result, keysym, code);
     }
     result
+}
+
+/// A key as it was pressed.
+struct Pressed {
+    /// What releases it; `None` for a key injected whole as it was pressed.
+    release: Option<Event>,
+    /// The layout it was pressed under, and the keysyms it had there.
+    tag: usize,
+    symbols: Vec<u32>,
 }
 
 /// One queued SendInput connection.
 pub struct X11Link {
     layout: Mutex<Layout>,
-    queue: Mutex<Vec<INPUT>>,
+    queue: Mutex<Queue>,
+    /// The keys down, by number.
+    pressed: Mutex<HashMap<u8, Pressed>>,
+    /// The [`INPUT_MOVES`] the injecting thread has followed.
+    moves: AtomicU64,
     closed: AtomicBool,
 }
+
+/// The Control, Alt, and Windows keys, which make a shortcut of the key pressed with them.
+const CHORD_KEYS: [u8; 6] = [0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
 
 impl X11Link {
     /// Start with the foreground window's layout and DPI-aware physical pixels.
@@ -399,7 +384,9 @@ impl X11Link {
         prepare_input_thread();
         Ok(Self {
             layout: Mutex::new(read_layout(foreground_layout().0 as usize)),
-            queue: Mutex::new(Vec::new()),
+            queue: Mutex::new(Queue::default()),
+            pressed: Mutex::new(HashMap::new()),
+            moves: AtomicU64::new(INPUT_MOVES.load(Ordering::Acquire)),
             closed: AtomicBool::new(false),
         })
     }
@@ -435,44 +422,141 @@ impl X11Link {
             .unwrap_or_default()
     }
 
-    fn enqueue(&self, input: INPUT) {
+    fn enqueue(&self, event: Event) {
         self.queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(input);
+            .push(event);
     }
 
-    #[cfg(test)]
-    fn queued_inputs(&self) -> Vec<INPUT> {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// Whether a key that makes a shortcut is down.
+    fn chording(&self) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.holds_key(&CHORD_KEYS)
     }
 
     fn flush_inputs(&self) -> Result<(), String> {
-        let inputs = {
-            let mut queued = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *queued)
-        };
-        if inputs.is_empty() {
-            return Ok(());
-        }
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
-        if sent != inputs.len() {
-            return Err(format!(
-                "SendInput delivered {sent} of {} events (UIPI or desktop access was refused)",
-                inputs.len()
-            ));
-        }
-        Ok(())
+        let moves = INPUT_MOVES.load(Ordering::Acquire);
+        let moved = self.moves.swap(moves, Ordering::AcqRel) != moves;
+        let mut injector = Injector { error: 0 };
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue
+            .flush(&mut injector, moved)
+            .map_err(|lost| refusal(lost, injector.error))
     }
 }
 
-/// One virtual-key event, scan code included for applications that inspect it.
-fn key_input(keysym: u32, vk: VIRTUAL_KEY, down: bool, layout: HKL) -> INPUT {
-    let scan = unsafe { MapVirtualKeyExW(u32::from(vk.0), MAPVK_VK_TO_VSC_EX, Some(layout)) };
-    let mut flags = KEYBD_EVENT_FLAGS(0);
-    if extended(keysym, vk) || scan & 0xe000 == 0xe000 {
-        flags |= KEYEVENTF_EXTENDEDKEY;
+/// Say why Windows took no input. An elevated window that refuses input from a program that is not
+/// does so silently: `SendInput` counts those events as taken.
+fn refusal(lost: Lost, error: u32) -> String {
+    let events = lost.events;
+    if lost.closed {
+        format!(
+            "{events} input events dropped: the input is on a desktop this process may not use, as \
+             a locked session's, a sign-in's, or an elevation prompt's is to a program that does \
+             not run as SYSTEM"
+        )
+    } else {
+        format!("{events} input events dropped: Windows refused them (error {error})")
     }
+}
+
+/// `SendInput` on the desktop the calling thread is attached to.
+struct Injector {
+    /// The error of the last short write.
+    error: u32,
+}
+
+impl Desktop for Injector {
+    fn send(&mut self, events: &[Event]) -> usize {
+        let inputs: Vec<INPUT> = events.iter().copied().map(native).collect();
+        // SAFETY: the inputs and the size of one are the structures the call reads.
+        let taken = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+        if taken < inputs.len() {
+            // SAFETY: the call reads the thread's last error.
+            self.error = unsafe { GetLastError() }.0;
+        }
+        taken
+    }
+
+    fn follow(&mut self) -> Follow {
+        follow_input_desktop()
+    }
+}
+
+/// An event as `SendInput` takes it.
+fn native(event: Event) -> INPUT {
+    match event {
+        Event::Key {
+            vk,
+            scan,
+            extended,
+            down,
+        } => {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            keyboard_input(VIRTUAL_KEY(u16::from(vk)), u16::from(scan), flags, down)
+        }
+        Event::Unicode { unit, down } => {
+            keyboard_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE, down)
+        }
+        Event::Button { button, down } => {
+            let (flags, data) = match (button, down) {
+                (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+                (1, false) => (MOUSEEVENTF_LEFTUP, 0),
+                (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+                (3, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+                (3, false) => (MOUSEEVENTF_RIGHTUP, 0),
+                (button, true) => (MOUSEEVENTF_XDOWN, i32::from(button) - 7),
+                (button, false) => (MOUSEEVENTF_XUP, i32::from(button) - 7),
+            };
+            mouse_input(0, 0, data, flags)
+        }
+        Event::Wheel { horizontal, delta } => {
+            let flags = if horizontal {
+                MOUSEEVENTF_HWHEEL
+            } else {
+                MOUSEEVENTF_WHEEL
+            };
+            mouse_input(0, 0, delta, flags)
+        }
+        Event::Move { x, y, absolute } => {
+            let flags = if absolute {
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+            } else {
+                MOUSEEVENTF_MOVE
+            };
+            mouse_input(x, y, 0, flags)
+        }
+    }
+}
+
+/// The press of the key numbered `code`, with the scan code `layout` gives it for applications that
+/// read one.
+fn key_press(code: u8, layout: HKL) -> Event {
+    let Physical {
+        vk,
+        extended,
+        twin,
+        scan,
+    } = windows_keys::physical(code);
+    // SAFETY: the call reads the layout it is given, or answers 0.
+    let mapped =
+        unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, Some(layout)) } as u16;
+    let [prefix, mapped] = mapped.to_be_bytes();
+    Event::Key {
+        vk,
+        scan: if mapped == 0 { scan } else { mapped },
+        extended: extended || (!twin && prefix == 0xe0),
+        down: true,
+    }
+}
+
+/// One keyboard event in SendInput's native representation.
+fn keyboard_input(vk: VIRTUAL_KEY, scan: u16, mut flags: KEYBD_EVENT_FLAGS, down: bool) -> INPUT {
     if !down {
         flags |= KEYEVENTF_KEYUP;
     }
@@ -481,27 +565,7 @@ fn key_input(keysym: u32, vk: VIRTUAL_KEY, down: bool, layout: HKL) -> INPUT {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: (scan & 0xff) as u16,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }
-}
-
-/// One Unicode UTF-16 code unit. Surrogate pairs occupy two ordered inputs.
-fn unicode_input(unit: u16, down: bool) -> INPUT {
-    let mut flags = KEYEVENTF_UNICODE;
-    if !down {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
-                wScan: unit,
+                wScan: scan,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
@@ -962,6 +1026,14 @@ impl XLink for X11Link {
         if let Some(keycode) = layout.aliases.get(&keysym) {
             return *keycode;
         }
+        // A key down since before the layout changed is the key it was then.
+        let pressed = self.pressed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((keycode, _)) = pressed
+            .iter()
+            .find(|(_, key)| key.tag != layout.tag && key.symbols.contains(&keysym))
+        {
+            return *keycode;
+        }
         (8u8..=255)
             .filter_map(|kc| {
                 let column = layout.syms.get(&kc)?.iter().position(|s| *s == keysym)?;
@@ -985,10 +1057,7 @@ impl XLink for X11Link {
     }
 
     fn modifier_mapping(&self) -> Result<Vec<u8>, String> {
-        Ok(MODIFIER_KEYSYMS
-            .iter()
-            .filter_map(|keysym| named_vk(*keysym).map(|vk| vk.0 as u8))
-            .collect())
+        Ok(windows_keys::modifiers().collect())
     }
 
     fn change_keyboard_mapping(&self, first: u8, rows: &[Vec<u32>]) -> Result<(), String> {
@@ -1006,80 +1075,89 @@ impl XLink for X11Link {
         Ok(())
     }
 
+    /// Press or release a key. One the layout lacks is typed whole as it is pressed, or in a
+    /// shortcut is the key its Latin letter or digit names, held as any other.
     fn fake_key(&self, keycode: u8, down: bool) {
+        let mut pressed = self.pressed.lock().unwrap_or_else(|e| e.into_inner());
+        if !down && let Some(key) = pressed.remove(&keycode) {
+            if let Some(release) = key.release {
+                self.enqueue(release);
+            }
+            return;
+        }
+        drop(pressed);
         self.sync_layout();
         let layout = self.layout.lock().unwrap_or_else(|e| e.into_inner());
-        let hkl = HKL(layout.tag as *mut std::ffi::c_void);
-        if layout.native.contains(&keycode) {
-            let keysym = layout
-                .syms
-                .get(&keycode)
-                .and_then(|row| row.first().copied())
-                .unwrap_or(0);
-            self.enqueue(key_input(
-                keysym,
-                VIRTUAL_KEY(u16::from(keycode)),
-                down,
-                hkl,
-            ));
-        } else if let Some(character) = layout
-            .syms
-            .get(&keycode)
-            .and_then(|row| row.first().copied())
-            .and_then(overlay_codepoint)
-            && down
-        {
-            let mut units = [0u16; 2];
-            for unit in character.encode_utf16(&mut units) {
-                self.enqueue(unicode_input(*unit, true));
-                self.enqueue(unicode_input(*unit, false));
+        let symbols = layout.syms.get(&keycode).cloned().unwrap_or_default();
+        let keysym = symbols.first().copied().unwrap_or(0);
+        let code = if layout.native.contains(&keycode) {
+            Some(keycode)
+        } else {
+            overlay_codepoint(keysym)
+                .and_then(|character| windows_keys::chord_key(u32::from(character)))
+                .filter(|_| down && self.chording())
+        };
+        let press = code.map(|code| key_press(code, HKL(layout.tag as *mut std::ffi::c_void)));
+        let release = press.and_then(Event::released);
+        if !down {
+            // Not a press of this connection's: one before it may have left the key down.
+            if let Some(release) = release {
+                self.enqueue(release);
+            }
+            return;
+        }
+        if let Some(press) = press {
+            self.enqueue(press);
+        } else if let Some(character) = overlay_codepoint(keysym) {
+            for unit in character.encode_utf16(&mut [0u16; 2]) {
+                self.enqueue(Event::Unicode {
+                    unit: *unit,
+                    down: true,
+                });
+                self.enqueue(Event::Unicode {
+                    unit: *unit,
+                    down: false,
+                });
             }
         }
+        let key = Pressed {
+            release,
+            tag: layout.tag,
+            symbols,
+        };
+        self.pressed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(keycode, key);
     }
 
     fn fake_motion(&self, x: i16, y: i16, relative: bool) {
-        if relative {
-            self.enqueue(mouse_input(i32::from(x), i32::from(y), 0, MOUSEEVENTF_MOVE));
-            return;
-        }
-        let (nx, ny) = absolute_motion(x, y);
-        self.enqueue(mouse_input(
-            nx,
-            ny,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        ));
+        let (x, y) = if relative {
+            (i32::from(x), i32::from(y))
+        } else {
+            absolute_motion(x, y)
+        };
+        self.enqueue(Event::Move {
+            x,
+            y,
+            absolute: !relative,
+        });
     }
 
+    /// Press or release an X button; the wheel's are 4 to 7, one notch at each press.
     fn fake_button(&self, button: u8, down: bool) {
-        if matches!(button, 4..=7) && !down {
-            return;
-        }
-        let (flags, data) = match (button, down) {
-            (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
-            (1, false) => (MOUSEEVENTF_LEFTUP, 0),
-            (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
-            (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
-            (3, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
-            (3, false) => (MOUSEEVENTF_RIGHTUP, 0),
-            (4 | 5, true) => (MOUSEEVENTF_WHEEL, 0),
-            (4 | 5, false) => (MOUSEEVENTF_WHEEL, 0),
-            (6 | 7, true) => (MOUSEEVENTF_HWHEEL, 0),
-            (6 | 7, false) => (MOUSEEVENTF_HWHEEL, 0),
-            (8, true) => (MOUSEEVENTF_XDOWN, 1),
-            (8, false) => (MOUSEEVENTF_XUP, 1),
-            (9, true) => (MOUSEEVENTF_XDOWN, 2),
-            (9, false) => (MOUSEEVENTF_XUP, 2),
+        let notch = WHEEL_DELTA as i32;
+        let (horizontal, delta) = match button {
+            1..=3 | 8 | 9 => return self.enqueue(Event::Button { button, down }),
+            4 => (false, notch),
+            5 => (false, -notch),
+            6 => (true, -notch),
+            7 => (true, notch),
             _ => return,
         };
-        let data = match button {
-            4 => WHEEL_DELTA as i32,
-            5 => -(WHEEL_DELTA as i32),
-            6 => -(WHEEL_DELTA as i32),
-            7 => WHEEL_DELTA as i32,
-            _ => data,
-        };
-        self.enqueue(mouse_input(0, 0, data, flags));
+        if down {
+            self.enqueue(Event::Wheel { horizontal, delta });
+        }
     }
 
     fn flush(&self) {
@@ -1112,9 +1190,7 @@ impl XLink for X11Link {
     fn xkb_lock_group(&self, _group: u8) {}
 
     fn query_pointer(&self) -> Result<(i16, i16, u16), String> {
-        prepare_input_thread();
-        let mut point = windows::Win32::Foundation::POINT::default();
-        unsafe { GetCursorPos(&mut point) }.map_err(|e| format!("GetCursorPos failed: {e}"))?;
+        let (x, y) = pointer_position().map_err(|e| format!("GetCursorPos failed: {e}"))?;
         let mut mask = 0u16;
         for (vk, bit) in [
             (VK_LBUTTON, 1 << 8),
@@ -1125,10 +1201,10 @@ impl XLink for X11Link {
                 mask |= bit;
             }
         }
-        if (unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1) != 0 {
+        if caps_locked() {
             mask |= 0x2;
         }
-        Ok((point.x as i16, point.y as i16, mask))
+        Ok((x, y, mask))
     }
 
     fn cursor_image(&self) -> Result<XCursorImage, String> {
@@ -1172,10 +1248,7 @@ impl XPointerReader {
 
     /// Read the current pointer without depending on the input worker's queue.
     pub fn read(&self) -> Option<(i16, i16)> {
-        prepare_input_thread();
-        let mut point = windows::Win32::Foundation::POINT::default();
-        unsafe { GetCursorPos(&mut point) }.ok()?;
-        Some((point.x as i16, point.y as i16))
+        pointer_position().ok()
     }
 
     pub fn close(&self) {}
@@ -1287,16 +1360,185 @@ mod tests {
         );
     }
 
+    /// What the queue holds, cleared.
+    fn queued(link: &X11Link) -> Vec<Event> {
+        std::mem::take(&mut *link.queue.lock().unwrap())
+            .pending()
+            .to_vec()
+    }
+
+    /// `(virtual key, extended, down)` of the one key event queued.
+    fn queued_key(link: &X11Link) -> (u8, bool, bool) {
+        match queued(link)[..] {
+            [
+                Event::Key {
+                    vk, extended, down, ..
+                },
+            ] => (vk, extended, down),
+            ref other => panic!("one key event, not {other:?}"),
+        }
+    }
+
     #[test]
-    fn named_keys_preserve_navigation_modifiers_keypad_and_media() {
-        assert_eq!(named_vk(0xff51), Some(VK_LEFT));
-        assert_eq!(named_vk(0xffe1), Some(VK_LSHIFT));
-        assert_eq!(named_vk(0xfe03), Some(VK_RMENU));
-        assert_eq!(named_vk(0xff95), Some(VK_NUMPAD7));
-        assert_eq!(named_vk(0x1008ff13), Some(VK_VOLUME_UP));
-        assert!(extended(0xff51, VK_LEFT));
-        assert!(extended(0xff8d, VK_RETURN));
-        assert!(!extended(0xff95, VK_NUMPAD7));
+    fn a_keypad_key_and_the_one_beside_it_are_told_apart() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        for (keysym, vk, extended) in [
+            (0xff0d, 0x0d, false),
+            (0xff8d, 0x0d, true),
+            (0xff50, 0x24, true),
+            (0xff95, 0x24, false),
+            (0xffff, 0x2e, true),
+            (0xff9f, 0x2e, false),
+            (0xffb7, 0x67, false),
+            (0xffaf, 0x6f, true),
+            (0xff13, 0x13, false),
+        ] {
+            let code = link.keysym_to_keycode(keysym);
+            for down in [true, false] {
+                link.fake_key(code, down);
+                assert_eq!(queued_key(&link), (vk, extended, down), "{keysym:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_character_is_never_the_keypads() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        for character in b"0123456789/*-+.," {
+            let code = link.keysym_to_keycode(u32::from(*character));
+            assert!(!windows_keys::on_keypad(code), "{}", *character as char);
+        }
+    }
+
+    #[test]
+    fn a_key_held_through_a_layout_change_is_released_as_it_was_pressed() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        let slash = u32::from(b'/');
+        let code = link.keysym_to_keycode(slash);
+        link.fake_key(code, true);
+        let (vk, extended, _) = queued_key(&link);
+        // The window that now has the focus uses a layout that has the character elsewhere.
+        {
+            let mut pressed = link.pressed.lock().unwrap();
+            pressed.get_mut(&code).unwrap().tag = usize::MAX;
+            let mut layout = link.layout.lock().unwrap();
+            layout.syms.remove(&code);
+            layout.native.remove(&code);
+            layout.syms.insert(0x37, vec![u32::from(b'7'), slash]);
+        }
+        assert_eq!(link.keysym_to_keycode(slash), code);
+        link.fake_key(code, false);
+        assert_eq!(queued_key(&link), (vk, extended, false));
+        assert_eq!(link.keysym_to_keycode(slash), 0x37, "the key is up");
+    }
+
+    #[test]
+    fn a_shortcut_of_a_letter_the_layout_lacks_is_that_letters_key() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        let spare = 0x0a;
+        let letter = 0x0100_0000 | u32::from(b'c');
+        link.change_keyboard_mapping(spare, &[vec![letter, letter]])
+            .unwrap();
+        link.fake_key(spare, true);
+        link.fake_key(spare, false);
+        let unit = u16::from(b'c');
+        assert_eq!(
+            queued(&link),
+            [true, false].map(|down| Event::Unicode { unit, down }),
+            "a letter by itself is text"
+        );
+        let control = link.keysym_to_keycode(0xffe3);
+        link.fake_key(control, true);
+        link.fake_key(spare, true);
+        link.fake_key(spare, false);
+        let keys: Vec<(u8, bool)> = queued(&link)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Key { vk, down, .. } => Some((vk, down)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, [(0xa2, true), (b'C', true), (b'C', false)]);
+    }
+
+    #[test]
+    fn a_layout_is_read_without_caps_lock() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        let layout = link.layout.lock().unwrap();
+        let row = layout.syms.get(&b'A').expect("the A key");
+        assert_eq!(row[..], [u32::from(b'a'), u32::from(b'A')]);
+    }
+
+    #[test]
+    #[ignore = "presses Caps Lock on the desktop it runs on"]
+    fn caps_lock_is_read_as_it_is_now() {
+        let link = X11Link::connect(None).expect("Windows input connection");
+        let before = caps_locked();
+        let caps = link.keysym_to_keycode(0xffe5);
+        for expected in [!before, before] {
+            link.fake_key(caps, true);
+            link.fake_key(caps, false);
+            link.flush_inputs().expect("the desktop takes input");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(caps_locked(), expected);
+        }
+    }
+
+    #[test]
+    fn a_thread_on_the_input_desktop_stays_there() {
+        let handles = || {
+            let mut count = 0;
+            // SAFETY: the pseudo handle of this process and a writable count.
+            unsafe {
+                windows::Win32::System::Threading::GetProcessHandleCount(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    &mut count,
+                )
+            }
+            .expect("a handle count");
+            count
+        };
+        follow_input_desktop();
+        let before = handles();
+        for _ in 0..200 {
+            assert_eq!(follow_input_desktop(), Follow::Same);
+        }
+        assert!(handles() < before + 100, "a handle per call is left open");
+        assert!(!DesktopWatch::default().moved());
+    }
+
+    #[test]
+    fn a_thread_moves_to_the_desktop_it_is_not_on_and_back() {
+        use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS};
+        use windows::core::w;
+        std::thread::spawn(|| {
+            // SAFETY: the desktop made here is the thread's until it follows the input, and closed
+            // after.
+            unsafe {
+                let other = CreateDesktopW(
+                    w!("selkies-test"),
+                    None,
+                    None,
+                    DESKTOP_CONTROL_FLAGS(0),
+                    GENERIC_ALL,
+                    None,
+                )
+                .expect("a desktop");
+                SetThreadDesktop(other).expect("the thread on it");
+                assert_eq!(follow_input_desktop(), Follow::Moved);
+                assert_eq!(follow_input_desktop(), Follow::Same);
+                CloseDesktop(other).expect("no thread is left on it");
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn what_windows_refused_is_said_as_it_is_known() {
+        let lost = |closed| Lost { events: 3, closed };
+        assert!(refusal(lost(true), 5).contains("desktop this process may not use"));
+        assert!(refusal(lost(false), 5).contains("error 5"));
     }
 
     #[test]
@@ -1309,7 +1551,6 @@ mod tests {
                 .unwrap()
                 .contains(&(VK_LSHIFT.0 as u8))
         );
-        link.fake_key(VK_LSHIFT.0 as u8, true);
     }
 
     #[test]
@@ -1328,11 +1569,11 @@ mod tests {
         for (button, expected) in [(4u8, 120i32), (5, -120), (6, -120), (7, 120)] {
             link.fake_button(button, true);
             link.fake_button(button, false);
-            let queued = link.queued_inputs();
+            let queued = queued(&link);
             assert_eq!(queued.len(), 1, "button {button} doubles its wheel");
-            let mouse = unsafe { queued[0].Anonymous.mi };
+            // SAFETY: a wheel event is of the mouse.
+            let mouse = unsafe { native(queued[0]).Anonymous.mi };
             assert_eq!(mouse.mouseData as i32, expected);
-            *link.queue.lock().unwrap() = Vec::new();
         }
     }
 
@@ -1350,7 +1591,7 @@ mod tests {
         let link = X11Link::connect(None).expect("Windows input connection");
         for keysym in [
             0xffe9, 0xffea, 0xfe03, 0xff7e, 0xffeb, 0xffec, 0xffbe, 0xffd5, 0xff95, 0xffaf, 0xff8d,
-            0x1008ff13,
+            0xff31, 0xff34, 0xff27, 0xff23, 0xff22, 0xff30, 0xff2a, 0x1008ff13,
         ] {
             assert_ne!(
                 link.keysym_to_keycode(keysym),

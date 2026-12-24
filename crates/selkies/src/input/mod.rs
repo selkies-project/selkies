@@ -54,7 +54,8 @@
 //!
 //! On Windows there is neither display server: [`windows_link`] stands in for the X server's
 //! connection behind [`x11_link::XLink`], over `SendInput`, so the keyboard shim and the worker keep
-//! their ordering and their overlay behavior.
+//! their ordering and their overlay behavior. `windows_queue` carries the events across the
+//! desktops of a session, and `windows_keys` names the keys.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -73,8 +74,12 @@ mod process;
 pub mod seat;
 #[cfg_attr(windows, path = "wayland_keymap_win.rs")]
 pub mod wayland_keymap;
+#[cfg(any(windows, test))]
+pub mod windows_keys;
 #[cfg(windows)]
 pub mod windows_link;
+#[cfg(any(windows, test))]
+pub mod windows_queue;
 pub mod x11_keyboard;
 #[cfg(target_os = "linux")]
 pub mod x11_link;
