@@ -30,7 +30,7 @@ A host without a monitor needs one to capture, and a virtual one can take the si
 
 The driver reads its settings from `C:\VirtualDisplayDriver\vdd_settings.xml`. **Manage displays** in the dashboard changes the number of monitors and the list of modes there. A version whose settings have an `<edid_integration>` section can take its modes from the EDID profile in `EDID\monitor_profile.xml` instead. Rewriting the settings and restarting the driver need a server that runs as administrator.
 
-`selkies-display-agent` makes a virtual monitor the primary display and puts the layout back afterwards. The server does this itself where it may. Where it may not, run `selkies-display-agent serve` as administrator in the same session, and the server asks it over a named pipe. `status`, `use-virtual`, and `restore` do each step by hand. The saved layout is in `%ProgramData%\Selkies`.
+`selkies-display-agent` makes a virtual monitor the primary display and puts the layout back afterwards. The server does this itself where it may. Where it may not, run `selkies-display-agent serve` as administrator in the same session, and the server asks it over a named pipe. The pipe takes commands from SYSTEM and one account alone, the agent's own unless `--user` names the server's, as it has to where another account is the administrator. `status`, `use-virtual`, and `restore` do each step by hand. The saved layout is in `%LOCALAPPDATA%\Selkies` of the account that saved it. One that a server left behind, because it crashed or Windows ended it, is put back when the next server starts.
 
 ## Printing
 

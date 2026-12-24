@@ -13,9 +13,11 @@
 //! All calls are made on whichever thread asks — `ChangeDisplaySettingsExW` is a blocking
 //! system call already, and the server reaches these entry points through `spawn_blocking`.
 
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use log::{debug, info, warn};
+use parking_lot::Mutex;
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -33,6 +35,9 @@ use super::{Layout, Layouts};
 
 /// The DPI the last `set_dpi` asked for; `None` before the first.
 static APPLIED_DPI: AtomicI32 = AtomicI32::new(0);
+
+/// This server's hold on the saved layout ([`hold_layout`]).
+static LAYOUT_HOLD: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 /// Whether a display agent snapshot on disk belongs to this session's promotion (or a prior
 /// server's), so restoring it when the session ends puts the user's saved layout back.
@@ -60,7 +65,7 @@ pub struct Output {
 /// screen adds rather than a left-hand console or physical monitor the driver enumerated first.
 pub fn outputs() -> Vec<Output> {
     let mut out: Vec<(Output, bool)> = Vec::new();
-    for index in 0..16u32 {
+    for index in 0.. {
         let mut device = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
@@ -236,7 +241,7 @@ pub fn is_basic_display_output(name: &str) -> bool {
 
 /// The adapter hardware id Win32 reports for the GDI device `name`, where one enumerates.
 fn adapter_hardware_id(name: &str) -> Option<String> {
-    for index in 0..16u32 {
+    for index in 0.. {
         let mut device = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
@@ -638,41 +643,70 @@ pub fn apply_duplicate(layouts: &mut Layouts) -> bool {
     true
 }
 
+/// Take this server's hold on the saved layout, a file of the state directory that one process at a
+/// time has open and the system closes with it: a layout that is saved while nobody holds it was
+/// left by a server that ended without putting it back. Whether this server has the hold.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a file of a fixed name in the state directory"
+)]
+fn hold_layout() -> bool {
+    let mut held = LAYOUT_HOLD.lock();
+    if held.is_none() {
+        *held = selkies_winsec::files::state_dir()
+            .and_then(|state| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(0)
+                    .open(state.join("display-layout.lock"))
+            })
+            .ok();
+    }
+    held.is_some()
+}
+
+/// Run `command` here, or through a serving display agent where this process cannot.
+fn agent(
+    command: &str,
+    here: impl FnOnce(&std::path::Path) -> Result<String, String>,
+) -> Result<String, String> {
+    use selkies_display_agent::win::{default_state_path, send_command};
+    let direct = default_state_path().and_then(|state| here(&state));
+    direct.or_else(|error| {
+        send_command(command).map_err(|pipe| format!("{error}; agent pipe: {pipe}"))
+    })
+}
+
+/// Whether a layout is saved that this server is to put back.
+fn layout_saved() -> bool {
+    selkies_display_agent::win::default_state_path().is_ok_and(|state| state.exists())
+        && hold_layout()
+}
+
 /// Make the installed Virtual Display Driver output the primary display while a session has
 /// clients. The display agent snapshots the prior physical layout when it first promotes; a host
 /// with no VDD output, or whose promotion fails, keeps its existing primary untouched. It is
 /// checked on every reconfiguration because a driver reload (for example after a settings save)
 /// can return Windows' primary to the Basic Display; the snapshot is kept across that promotion.
-/// A snapshot left by an earlier server that stopped before the session ended is also restored
-/// when this session's last client leaves.
 pub fn ensure_virtual_primary() {
-    let outputs = outputs();
-    if outputs
+    if outputs()
         .iter()
         .any(|output| output.primary && is_dynamic_output(&output.name))
     {
-        let state = selkies_display_agent::default_state_path();
-        if state.exists() {
+        if layout_saved() {
             VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
         }
         return;
     }
-    let state = selkies_display_agent::default_state_path();
-    let outcome = match selkies_display_agent::win::use_virtual(&state) {
-        Ok(reply) => Ok(reply),
-        Err(direct_error) => match selkies_display_agent::send_command("use-virtual") {
-            Ok(reply) => Ok(reply),
-            Err(pipe_error) => Err(format!("{direct_error}; agent pipe: {pipe_error}")),
-        },
-    };
-    match outcome {
+    match agent("use-virtual", selkies_display_agent::win::use_virtual) {
         Ok(reply) => {
-            if state.exists() {
-                VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
-            }
             if reply.contains("already primary") {
                 debug!(target: "display", "Virtual Display Driver output already primary ({reply}).");
             } else {
+                hold_layout();
+                VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
                 info!(target: "display", "Virtual Display Driver output made primary: {reply}");
             }
         }
@@ -694,15 +728,7 @@ pub fn restore_virtual_primary() {
         return;
     }
     leave_clone_topology();
-    let state = selkies_display_agent::default_state_path();
-    let outcome = match selkies_display_agent::win::restore(&state) {
-        Ok(reply) => Ok(reply),
-        Err(direct_error) => match selkies_display_agent::send_command("restore") {
-            Ok(reply) => Ok(reply),
-            Err(pipe_error) => Err(format!("{direct_error}; agent pipe: {pipe_error}")),
-        },
-    };
-    match outcome {
+    match agent("restore", selkies_display_agent::win::restore) {
         Ok(reply) => {
             info!(target: "display", "Virtual Display Driver session restored the saved layout: {reply}")
         }
@@ -710,6 +736,18 @@ pub fn restore_virtual_primary() {
             target: "display",
             "Virtual Display Driver saved layout could not be restored: {error}"
         ),
+    }
+    LAYOUT_HOLD.lock().take();
+}
+
+/// At a start, put back the layout a server that crashed, or that Windows ended, left behind: the
+/// user's own monitors would otherwise stay demoted until a client came and left. One another
+/// server still holds is that server's.
+pub fn restore_left_layout() {
+    if layout_saved() {
+        info!(target: "display", "The last server ended without putting the display layout back.");
+        VIRTUAL_SNAPSHOT_OWNED.store(true, Ordering::Release);
+        restore_virtual_primary();
     }
 }
 

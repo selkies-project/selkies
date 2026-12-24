@@ -15,7 +15,9 @@
 //! the virtual display or to restore what the snapshot recorded.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -24,22 +26,19 @@ use windows::Win32::Devices::Display::{
     QueryDisplayConfig, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
     SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, LUID};
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Gdi::{
     CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_RESTART,
     DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY,
     DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
     EnumDisplaySettingsExW,
 };
-use windows::Win32::Storage::FileSystem::{
-    FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
-};
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_TYPE_BYTE,
-};
 use windows::core::PCWSTR;
 
-use crate::{OutputRec, PIPE_NAME, Snapshot, find_virtual_display, same_device_name};
+use selkies_winsec::pipe::{self, Connection, Listener, MESSAGE};
+use selkies_winsec::{acl, files};
+
+use crate::{OutputRec, Snapshot, find_virtual_display, same_device_name};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -66,7 +65,7 @@ fn current_devmode(name: &str) -> Option<DEVMODEW> {
 /// Every output Windows currently offers, with its adapter hardware id.
 pub fn enumerate() -> Vec<OutputRec> {
     let mut out = Vec::new();
-    for index in 0..16u32 {
+    for index in 0.. {
         let mut device = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
@@ -342,21 +341,44 @@ pub fn status(state_path: &Path) -> String {
             )
         })
         .collect();
-    match std::fs::read_to_string(state_path) {
-        Ok(text) => match Snapshot::parse(&text) {
-            Ok(snapshot) => lines.push(format!(
-                "saved snapshot: primary {} ({} outputs)",
-                snapshot.primary_name().unwrap_or("?"),
-                snapshot.outputs.len()
-            )),
-            Err(err) => lines.push(format!("saved snapshot: unreadable ({err})")),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            lines.push("saved snapshot: none".to_string());
-        }
-        Err(err) => lines.push(format!("saved snapshot: unreadable ({err})")),
-    }
+    lines.push(match (state_path.exists(), saved(state_path)) {
+        (false, _) => "saved snapshot: none".to_string(),
+        (true, Ok(snapshot)) => format!(
+            "saved snapshot: primary {} ({} outputs)",
+            snapshot.primary_name().unwrap_or("?"),
+            snapshot.outputs.len()
+        ),
+        (true, Err(err)) => format!("saved snapshot: unreadable ({err})"),
+    });
     lines.join("\n")
+}
+
+/// The snapshot at `state_path`, refused where another account may have written it.
+fn saved(state_path: &Path) -> Result<Snapshot, String> {
+    let text = files::open_checked(state_path, files::Others::MayRead)
+        .and_then(std::io::read_to_string)
+        .map_err(|err| format!("snapshot could not be read: {err}"))?;
+    let snapshot = Snapshot::parse(&text)?;
+    if snapshot.primary_name().is_none() {
+        return Err("snapshot has no primary output".to_string());
+    }
+    Ok(snapshot)
+}
+
+/// Save `outputs` at `state_path`, whole or not at all: the file is written beside it and renamed.
+fn save(outputs: Vec<OutputRec>, state_path: &Path) -> Result<(), String> {
+    if let Some(parent) = state_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("state directory could not be created: {err}"))?;
+    }
+    let text = Snapshot { outputs }
+        .serialize()
+        .map_err(|err| format!("snapshot could not be serialized: {err}"))?;
+    let beside = state_path.with_extension("new");
+    files::create_private(&beside)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&beside, state_path))
+        .map_err(|err| format!("snapshot could not be written: {err}"))
 }
 
 /// Snapshot the layout once, then promote the Virtual Display Driver output.
@@ -373,16 +395,9 @@ pub fn use_virtual(state_path: &Path) -> Result<String, String> {
     if virtual_output.primary {
         return Ok(format!("{} is already primary", virtual_output.name));
     }
-    if !state_path.exists() {
-        if let Some(parent) = state_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("state directory could not be created: {err}"))?;
-        }
-        let text = Snapshot { outputs }
-            .serialize()
-            .map_err(|err| format!("snapshot could not be serialized: {err}"))?;
-        std::fs::write(state_path, text)
-            .map_err(|err| format!("snapshot could not be written: {err}"))?;
+    // One that cannot be read would keep the layout of now from being saved, and is of no use.
+    if saved(state_path).is_err() {
+        save(outputs, state_path)?;
     }
     promote(&virtual_output.name)?;
     Ok(format!("primary is now {}", virtual_output.name))
@@ -393,9 +408,7 @@ pub fn use_virtual(state_path: &Path) -> Result<String, String> {
 /// already renormalized their positions. A dynamic output the driver re-enumerated
 /// under a new name is skipped, and the snapshot is removed after the restore.
 pub fn restore(state_path: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(state_path)
-        .map_err(|err| format!("snapshot could not be read: {err}"))?;
-    let snapshot = Snapshot::parse(&text)?;
+    let snapshot = saved(state_path)?;
     let primary = snapshot
         .primary_name()
         .ok_or_else(|| "snapshot has no primary output".to_string())?
@@ -444,63 +457,146 @@ fn dispatch(request: &str, state_path: &Path) -> (String, bool) {
     }
 }
 
-/// Serve pipe commands until `quit`: one short text command per connection, one reply.
-pub fn serve(state_path: &Path) -> Result<(), String> {
-    let pipe_wide = wide(PIPE_NAME);
+/// The pipe a serving agent listens on.
+pub const PIPE_NAME: &str = r"\\.\pipe\selkies-display-agent";
+/// The longest command, its line end included.
+const COMMAND: usize = 256;
+/// How long a client has to say its command.
+const COMMAND_WAIT: Duration = Duration::from_secs(5);
+/// How long a client waits for the reply, a change of the layout before it included.
+const REPLY_WAIT: Duration = Duration::from_secs(30);
+
+/// Serve pipe commands until `quit`: one short text command per connection, one reply. `user` is
+/// the account that may send them beside SYSTEM, by name or SID, this process's own without one.
+pub fn serve(state_path: &Path, user: Option<&str>) -> Result<(), String> {
+    let user = match user {
+        Some(user) => {
+            acl::account_sid(user).map_err(|err| format!("no account '{user}': {err}"))?
+        }
+        None => acl::current_user().map_err(|err| format!("no account of this process: {err}"))?,
+    };
+    let listener = Listener::bind(PIPE_NAME, &user)
+        .map_err(|err| format!("the agent pipe could not be created: {err}"))?;
     loop {
-        let handle = unsafe {
-            CreateNamedPipeW(
-                PCWSTR::from_raw(pipe_wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE,
-                255,
-                4096,
-                4096,
-                0,
-                None,
-            )
-        };
-        if handle.is_invalid() {
-            return Err("the agent pipe could not be created".to_string());
-        }
-        match unsafe { ConnectNamedPipe(handle, None) } {
-            Ok(()) => {}
-            Err(err) if err.code() == ERROR_PIPE_CONNECTED.into() => {}
-            Err(err) => {
-                let _ = unsafe { CloseHandle(handle) };
-                return Err(format!("the agent pipe could not be connected: {err}"));
-            }
-        }
-        let mut buffer = [0u8; 4096];
-        let mut read = 0u32;
-        let request = if unsafe { ReadFile(handle, Some(&mut buffer), Some(&mut read), None) }
-            .is_ok()
-            && read > 0
-        {
-            String::from_utf8_lossy(&buffer[..read as usize])
-                .trim()
-                .to_string()
-        } else {
-            String::new()
-        };
-        let (reply, quit) = dispatch(&request, state_path);
-        let mut written = 0u32;
-        let _ = unsafe { WriteFile(handle, Some(reply.as_bytes()), Some(&mut written), None) };
-        let _ = unsafe { FlushFileBuffers(handle) };
-        // Hold the instance until the client closes: disconnecting with the
-        // reply unread discards it, and the client reads a broken pipe instead.
-        let mut drain = [0u8; 1024];
-        loop {
-            let mut drained = 0u32;
-            match unsafe { ReadFile(handle, Some(&mut drain), Some(&mut drained), None) } {
-                Ok(()) if drained > 0 => {}
-                _ => break,
-            }
-        }
-        let _ = unsafe { DisconnectNamedPipe(handle) };
-        let _ = unsafe { CloseHandle(handle) };
-        if quit {
+        let quit = listener
+            .serve_one(|client| answer(client, state_path))
+            .map_err(|err| format!("the agent pipe takes no more clients: {err}"))?;
+        if quit == Some(true) {
             return Ok(());
         }
+    }
+}
+
+/// Take one client's command and answer it; whether the agent then quits.
+fn answer(client: &Connection, state_path: &Path) -> bool {
+    let mut line = [0u8; COMMAND];
+    let (reply, quit) = match client.read(&mut line, Instant::now() + COMMAND_WAIT) {
+        Ok(0) => return false,
+        Ok(read) => dispatch(&String::from_utf8_lossy(&line[..read]), state_path),
+        Err(err) => (format!("error: no command: {err}"), false),
+    };
+    let reply = &reply.as_bytes()[..reply.len().min(MESSAGE)];
+    let by = Instant::now() + COMMAND_WAIT;
+    if client.write(reply, by).is_ok() {
+        // The client closes once it has read the reply, which goes with the connection.
+        let _ = client.read(&mut line, by);
+    }
+    quit
+}
+
+/// Send one command to a serving agent over its pipe, returning the trimmed reply. A reply that
+/// starts with `error:` is returned as an error, as are the pipe's failures, one another account
+/// serves among them.
+pub fn send_command(command: &str) -> Result<String, String> {
+    let by = Instant::now() + REPLY_WAIT;
+    let agent = pipe::connect(PIPE_NAME, &[], by)
+        .map_err(|err| format!("the agent pipe could not be opened: {err}"))?;
+    agent
+        .write(command.trim().as_bytes(), by)
+        .map_err(|err| format!("the command could not be sent: {err}"))?;
+    let mut buffer = vec![0u8; MESSAGE];
+    match agent.read(&mut buffer, by) {
+        Ok(0) => Err("the agent sent no reply".to_string()),
+        Ok(read) => {
+            let reply = String::from_utf8_lossy(&buffer[..read]).trim().to_string();
+            if reply.starts_with("error:") {
+                Err(reply)
+            } else {
+                Ok(reply)
+            }
+        }
+        Err(err) => Err(format!("the reply could not be read: {err}")),
+    }
+}
+
+/// The saved layout's file: `SELKIES_DISPLAY_AGENT_STATE`, else in the state directory of this
+/// process's user.
+pub fn default_state_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("SELKIES_DISPLAY_AGENT_STATE") {
+        return Ok(PathBuf::from(path));
+    }
+    files::state_dir()
+        .map(|dir| dir.join("display-layout.txt"))
+        .map_err(|err| format!("no state directory: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(name: &str, primary: bool) -> OutputRec {
+        OutputRec {
+            name: name.to_string(),
+            hardware_id: "PCI".to_string(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            x: 0,
+            y: 0,
+            primary,
+        }
+    }
+
+    #[test]
+    fn a_layout_is_saved_whole_and_one_without_a_primary_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s").join("layout.txt");
+        saved(&path).unwrap_err();
+        save(vec![rec("A", true), rec("B", false)], &path).unwrap();
+        assert_eq!(saved(&path).unwrap().primary_name(), Some("A"));
+        assert!(!path.with_extension("new").exists());
+        save(vec![rec("C", true)], &path).unwrap();
+        assert_eq!(saved(&path).unwrap().primary_name(), Some("C"));
+        save(vec![rec("B", false)], &path).unwrap();
+        saved(&path).unwrap_err();
+    }
+
+    #[test]
+    fn a_command_goes_to_the_agent_and_its_answer_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.txt");
+        let agent = std::thread::spawn(move || serve(&path, None));
+        let by = Instant::now() + Duration::from_secs(5);
+        let refused = loop {
+            match send_command("format-disk") {
+                Err(error) if error.contains("could not be opened") && Instant::now() < by => {}
+                answer => break answer,
+            }
+        };
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("unknown command 'format-disk'")
+        );
+        let long = send_command(&"x".repeat(COMMAND + 1)).unwrap_err();
+        assert!(long.contains("no command"), "{long}");
+        assert!(
+            send_command("status")
+                .unwrap()
+                .contains("saved snapshot: none")
+        );
+        // Nothing was saved, so the restore before the end says so.
+        send_command("quit").unwrap_err();
+        agent.join().unwrap().unwrap();
     }
 }

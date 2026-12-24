@@ -4212,6 +4212,8 @@ dependencies = [
 name = "selkies-display-agent"
 version = "0.0.0"
 dependencies = [
+ "selkies-winsec",
+ "tempfile",
  "windows",
 ]
 

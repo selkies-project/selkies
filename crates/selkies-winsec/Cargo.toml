@@ -4,7 +4,7 @@
 
 [package]
 name = "selkies-winsec"
-description = "Who may reach a file or a folder of Selkies on Windows: its access control lists, made and read. Empty on every other system."
+description = "Who may reach a file, a folder, or a pipe of Selkies on Windows: its access control lists, made and read. Empty on every other system."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,8 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
 

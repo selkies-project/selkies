@@ -10,15 +10,15 @@ license.workspace = true
 description = "Windows display agent: promotes a Virtual Display Driver output to primary and restores the saved layout"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+selkies-winsec = { path = "../selkies-winsec" }
 windows = { version = "0.62", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_Pipes",
 ] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -68,7 +68,11 @@
   under the RandR ceiling and never over another display's output: it is the session user's alone, as the X
   server `selkies resize` reaches on X11 is. On Windows `selkies-display-agent serve`
   (`crates/selkies-display-agent`) takes one-line commands on the named pipe `\\.\pipe\selkies-display-agent`, which
-  make a virtual monitor the primary display or restore the saved layout, from whoever the pipe's default rights admit. Native media entry
+  make a virtual monitor the primary display or restore the saved layout, from SYSTEM and the one account it serves:
+  the pipe (`crates/selkies-winsec/src/pipe.rs`) has a list of its own, is the first and only instance of its name,
+  refuses other machines, and takes one message of at most 256 bytes within five seconds of each client, and the
+  server speaks only to a pipe that its own user, SYSTEM, or the Administrators own, which learns who calls and
+  cannot act as the caller. Native media entry
   points include browser webcam bitstreams and H.264 SPS input in `crates/pixelflux/src/{webcam,encoders/sps.rs}`,
   microphone Opus and RED in `crates/pcmflux/src/red.rs`, the Computer Use action and recorder requests in
   `crates/pixelflux/src/computer_use.rs` (JSON a token holder sends), and untrusted Wayland buffers and local

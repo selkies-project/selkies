@@ -9,12 +9,16 @@
 //!
 //! [`acl`] reads and writes those lists, and [`files`] holds the rules the server's crates share:
 //! the one state directory ([`files::state_dir`]), a file only this user reads, and the check a key,
-//! a tokens file, or a configuration file passes before it is believed. The crate is empty on every other system.
+//! a tokens file, or a configuration file passes before it is believed. [`pipe`] has the two ends of
+//! a named pipe that make sure of each other. The crate is empty on every other system.
 
 #[cfg(windows)]
 pub mod acl;
 #[cfg(windows)]
 pub mod files;
+#[cfg(windows)]
+pub mod pipe;
+
 /// `error` as the standard library knows it, its kind included: a Win32 error arrives wrapped, which
 /// the plain conversion keeps wrapped.
 #[cfg(windows)]
