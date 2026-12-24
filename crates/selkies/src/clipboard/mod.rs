@@ -68,7 +68,7 @@
 //! clipboard restored once the focused application has fetched it ([`paste`]).
 //!
 //! On Windows `x11_win.rs` is the Win32 clipboard under the X11 monitor's calls, and there is no
-//! compositor beneath it.
+//! compositor beneath it; `windows_formats` is what the formats there hold.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -78,6 +78,8 @@ pub mod outbound;
 pub mod paste;
 pub mod png;
 pub mod verbs;
+#[cfg(any(windows, test))]
+pub mod windows_formats;
 #[cfg_attr(windows, path = "x11_win.rs")]
 pub mod x11;
 pub mod xclip;

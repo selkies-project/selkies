@@ -5,43 +5,57 @@
  */
 
 //! The Windows clipboard: the same backend contract the X11 monitor serves, on the Win32
-//! clipboard. A thread watches the clipboard sequence number for changes and raises an edge the
-//! monitor loop waits on; reads and writes open the clipboard for the duration of one transfer.
-//! Text goes through `CF_UNICODETEXT`, images through a registered PNG format and `CF_DIB`, so a
-//! client's image survives an application that only understands one of the two.
+//! clipboard. A thread owns the window the clipboard is opened with, whose messages tell of each
+//! change; reads and writes open the clipboard for the duration of one transfer. What a copy is
+//! made of, and what is offered for one, is [`super::windows_formats`]'s.
+//!
+//! What this server wrote is known by the clipboard's owner, which is that window until another
+//! program copies, so a client's copy never comes back to it as one of the session's.
 
-use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
+    GetClipboardData, GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE,
+};
+use windows::core::{HSTRING, w};
 
+use super::windows_formats::{self, Copied, Registered, Target};
 use super::{Entry, Payload};
 
-/// How often the clipboard sequence number is read for a change.
-const POLL: Duration = Duration::from_millis(250);
 /// How long a contender is given to release the clipboard before the transfer gives up.
 const OPEN_TRIES: usize = 20;
-/// Largest image passed through the clipboard.
-const MAX_IMAGE: usize = 64 << 20;
+/// Largest PNG read off the clipboard.
+const MAX_PNG: usize = 64 << 20;
 
-/// The registered PNG format, interned once for the process.
-fn png_format() -> u32 {
-    static FORMAT: OnceLock<u32> = OnceLock::new();
-    *FORMAT.get_or_init(|| {
-        let name: Vec<u16> = "PNG".encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe { RegisterClipboardFormatW(windows::core::PCWSTR::from_raw(name.as_ptr())) }
-    })
+/// The number of a format, registered once for the process.
+fn format_number(target: Target) -> u32 {
+    static NUMBERS: OnceLock<[u32; Registered::ALL.len()]> = OnceLock::new();
+    match target {
+        Target::Text => u32::from(CF_UNICODETEXT.0),
+        Target::Bitmap => u32::from(CF_DIBV5.0),
+        Target::Registered(format) => {
+            // SAFETY: the name is a NUL-terminated string for the length of the call.
+            let numbers = NUMBERS.get_or_init(|| {
+                Registered::ALL
+                    .map(|f| unsafe { RegisterClipboardFormatW(&HSTRING::from(f.name())) })
+            });
+            let at = Registered::ALL.iter().position(|f| *f == format);
+            at.map_or(0, |at| numbers[at])
+        }
+    }
 }
 
 /// A change edge: a watcher raises it, a consumer waits without consuming it and then takes it.
@@ -97,191 +111,181 @@ impl ChangeEdge {
 /// State shared by the monitor handle and the watching thread.
 struct Shared {
     changed: ChangeEdge,
-    stop: AtomicBool,
     alive: AtomicBool,
-    /// The sequence number just after our own last write, so it is not re-broadcast.
-    own_change: Mutex<Option<u32>>,
+    /// What this server offered last, which is the clipboard's while its window is the owner.
+    /// Held for the length of each transfer, so one never opens the clipboard under another.
+    offered: Mutex<Vec<Entry>>,
+}
+
+impl Shared {
+    fn transfer(&self) -> MutexGuard<'_, Vec<Entry>> {
+        self.offered.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The window the clipboard is opened with. A handle is good on every thread of the process.
+#[derive(Clone, Copy)]
+struct Window(isize);
+
+impl Window {
+    fn handle(self) -> HWND {
+        HWND(self.0 as *mut std::ffi::c_void)
+    }
+
+    /// Whether what the clipboard holds was put there with this window.
+    fn owns_clipboard(self) -> bool {
+        // SAFETY: the call only reads the clipboard's owner.
+        unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == self.handle())
+    }
 }
 
 /// An open clipboard, closed when the transfer ends.
 struct Open;
 
 impl Open {
-    fn acquire() -> Result<Self, String> {
+    fn acquire(window: Window) -> Result<Self, String> {
         for _ in 0..OPEN_TRIES {
-            if unsafe { OpenClipboard(None) }.is_ok() {
+            // SAFETY: the window is this process's; a destroyed one fails the call.
+            if unsafe { OpenClipboard(Some(window.handle())) }.is_ok() {
                 return Ok(Open);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         Err("the Windows clipboard stayed busy".to_string())
     }
+
+    /// Whether the clipboard has `format`, one Windows makes from another included.
+    fn has(&self, format: u32) -> bool {
+        // SAFETY: the call only looks the format up.
+        format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+    }
+
+    /// Hand the bytes of `format` to `read`; `None` where the clipboard has none. They are the
+    /// whole allocation, which may be larger than what its owner put there.
+    fn with<T>(&self, format: u32, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        if !self.has(format) {
+            return None;
+        }
+        // SAFETY: the clipboard is open, so the handle it gives stays valid until it closes, after
+        // `read`; every format asked for here is one held in global memory. The lock keeps the
+        // memory where it is while the slice over all of it is read, and is undone after.
+        unsafe {
+            let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
+            let at = GlobalLock(memory);
+            if at.is_null() {
+                return None;
+            }
+            let result = read(std::slice::from_raw_parts(at.cast(), GlobalSize(memory)));
+            let _ = GlobalUnlock(memory);
+            Some(result)
+        }
+    }
+
+    /// Put bytes on the clipboard under `format`. The clipboard owns the allocation only after
+    /// `SetClipboardData` succeeds; every failure path frees it here.
+    fn put(&self, format: u32, bytes: &[u8]) -> Result<(), String> {
+        // SAFETY: the allocation is as long as the bytes copied into it while it is locked, and is
+        // freed unless the clipboard took it.
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
+                .map_err(|e| format!("GlobalAlloc: {e}"))?;
+            let at = GlobalLock(memory);
+            let put = if at.is_null() {
+                Err("GlobalLock failed".to_string())
+            } else {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast(), bytes.len());
+                let _ = GlobalUnlock(memory);
+                SetClipboardData(format, Some(HANDLE(memory.0)))
+                    .map(|_| ())
+                    .map_err(|e| format!("SetClipboardData: {e}"))
+            };
+            if put.is_err() {
+                let _ = GlobalFree(Some(memory));
+            }
+            put
+        }
+    }
+
+    fn empty(&self) -> Result<(), String> {
+        // SAFETY: the clipboard is open.
+        unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard: {e}"))
+    }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
+        // SAFETY: this thread opened the clipboard.
         unsafe {
             let _ = CloseClipboard();
         };
     }
 }
 
-/// Read one clipboard format's bytes while the clipboard is open.
-fn get(format: u32) -> Option<Vec<u8>> {
-    let handle = unsafe { GetClipboardData(format) }.ok()?;
-    let ptr = unsafe { GlobalLock(HGLOBAL(handle.0)) };
-    if ptr.is_null() {
-        return None;
+/// Another program's copy.
+impl Copied for Open {
+    fn secret(&self) -> bool {
+        windows_formats::SECRET_MARKS.iter().any(|(mark, _)| {
+            self.with(format_number(Target::Registered(*mark)), |data| {
+                windows_formats::marks_secret(*mark, data)
+            })
+            .unwrap_or(false)
+        })
     }
-    let len = unsafe { GlobalSize(HGLOBAL(handle.0)) };
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
-    unsafe {
-        let _ = GlobalUnlock(HGLOBAL(handle.0));
-    };
-    Some(bytes)
-}
 
-/// Put bytes on the clipboard under `format`. The clipboard owns the allocation only after
-/// `SetClipboardData` succeeds; every failure path frees it here.
-fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
-    if bytes.is_empty() {
-        return Ok(());
+    fn text(&self) -> Option<String> {
+        self.with(format_number(Target::Text), |bytes| {
+            let range = windows_formats::text_range(bytes);
+            if range.is_none() {
+                log::debug!(target: "input", "a copied text is too long for the clients");
+            }
+            Some(windows_formats::text_from_windows(&bytes[range?]))
+        })
+        .flatten()
     }
-    let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
-        .map_err(|e| format!("GlobalAlloc: {e:?}"))?;
-    let ptr = unsafe { GlobalLock(mem) };
-    if ptr.is_null() {
-        unsafe {
-            let _ = GlobalFree(Some(mem));
+
+    fn html(&self) -> Option<String> {
+        self.with(
+            format_number(Target::Registered(Registered::Html)),
+            windows_formats::html_from_windows,
+        )
+        .flatten()
+    }
+
+    /// The PNG where the copy has one, else the bitmap its owner put there: Windows lists that one
+    /// before the one it would make from it.
+    fn picture(&self) -> Option<(String, Vec<u8>)> {
+        let png = self
+            .with(
+                format_number(Target::Registered(Registered::Png)),
+                |bytes| {
+                    (bytes.starts_with(b"\x89PNG") && bytes.len() <= MAX_PNG)
+                        .then(|| bytes.to_vec())
+                },
+            )
+            .flatten();
+        let bitmap = || {
+            let bitmaps = [u32::from(CF_DIB.0), u32::from(CF_DIBV5.0)];
+            let mut format = 0;
+            loop {
+                // SAFETY: the clipboard is open, and `format` is 0 or the last one it gave.
+                format = unsafe { EnumClipboardFormats(format) };
+                if format == 0 {
+                    return None;
+                }
+                if bitmaps.contains(&format) {
+                    return self.with(format, windows_formats::dib_to_png).flatten();
+                }
+            }
         };
-        return Err("GlobalLock failed".to_string());
+        png.or_else(bitmap)
+            .map(|picture| ("image/png".to_string(), picture))
     }
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len()) };
-    unsafe {
-        let _ = GlobalUnlock(mem);
-    };
-    let handle = HANDLE(mem.0);
-    match unsafe { SetClipboardData(format, Some(handle)) } {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            unsafe {
-                let _ = GlobalFree(Some(mem));
-            };
-            Err(format!("SetClipboardData: {e:?}"))
-        }
-    }
-}
-
-/// UTF-16LE text to a `Payload`, dropping the terminating NUL.
-fn text_payload(bytes: &[u8]) -> Payload {
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect();
-    let text = String::from_utf16_lossy(&units);
-    Payload::text(text.trim_end_matches('\0').to_string())
-}
-
-/// A top-down 32-bit BGRA DIB to PNG bytes.
-fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < 40 {
-        return None;
-    }
-    let le = |at: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?))
-    };
-    let width = le(4)?;
-    let raw_height = le(8)? as i32;
-    let bpp = u16::from_le_bytes(dib.get(14..16)?.try_into().ok()?) as usize;
-    let compression = le(16)?;
-    if width == 0 || width > 16384 || bpp != 32 || compression != 0 {
-        return None;
-    }
-    let height = raw_height.unsigned_abs();
-    // Compared in `u64` so a hostile height cannot overflow `usize` (32-bit) past the cap.
-    if height == 0
-        || u64::from(width) * u64::from(height) > u64::try_from(MAX_IMAGE).unwrap_or(u64::MAX)
-    {
-        return None;
-    }
-    let (width, height) = (width as usize, height as usize);
-    let stride = ((width * bpp).div_ceil(32)) * 4;
-    let pixels = dib.get(40..)?.get(..stride.checked_mul(height)?)?;
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        let row = if raw_height > 0 {
-            &pixels[(height - 1 - y) * stride..(height - y) * stride]
-        } else {
-            &pixels[y * stride..(y + 1) * stride]
-        };
-        for x in 0..width {
-            let b = row[x * 4];
-            let g = row[x * 4 + 1];
-            let r = row[x * 4 + 2];
-            let a = row[x * 4 + 3];
-            rgba.extend_from_slice(&[r, g, b, a]);
-        }
-    }
-    let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
-    let mut out = Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
-}
-
-/// PNG bytes to a bottom-up 32-bit BGRA DIB with a `BITMAPINFOHEADER`.
-fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
-    let decoded = image::load_from_memory(png).ok()?.to_rgba8();
-    let (width, height) = (decoded.width(), decoded.height());
-    // Compared in `u64` so the product cannot overflow `usize` (32-bit) past the cap.
-    if width == 0
-        || height == 0
-        || u64::from(width) * u64::from(height) > u64::try_from(MAX_IMAGE).unwrap_or(u64::MAX)
-    {
-        return None;
-    }
-    let (width, height) = (width as usize, height as usize);
-    let stride = width * 4;
-    let mut dib = Vec::with_capacity(40 + stride * height);
-    let header: [u8; 20] = [
-        40,
-        0,
-        0,
-        0, // biSize
-        (width as u32).to_le_bytes()[0],
-        (width as u32).to_le_bytes()[1],
-        (width as u32).to_le_bytes()[2],
-        (width as u32).to_le_bytes()[3],
-        (height as u32).to_le_bytes()[0],
-        (height as u32).to_le_bytes()[1],
-        (height as u32).to_le_bytes()[2],
-        (height as u32).to_le_bytes()[3],
-        1,
-        0, // biPlanes
-        32,
-        0, // biBitCount
-        0,
-        0,
-        0,
-        0, // biCompression BI_RGB
-    ];
-    dib.extend_from_slice(&header);
-    dib.resize(40, 0);
-    let size = (stride * height) as u32;
-    dib[20..24].copy_from_slice(&size.to_le_bytes());
-    for y in (0..height).rev() {
-        for p in decoded.pixels().skip(y * width).take(width) {
-            let [r, g, b, a] = p.0;
-            dib.extend_from_slice(&[b, g, r, a]);
-        }
-    }
-    Some(dib)
 }
 
 /// The Win32 selection monitor behind the `x11` backend name.
 pub struct X11Monitor {
     shared: Arc<Shared>,
+    window: Window,
 }
 
 impl X11Monitor {
@@ -290,32 +294,22 @@ impl X11Monitor {
     pub fn new(_display: Option<&str>) -> Result<X11Monitor, String> {
         let shared = Arc::new(Shared {
             changed: ChangeEdge::default(),
-            stop: AtomicBool::new(false),
-            alive: AtomicBool::new(false),
-            own_change: Mutex::new(None),
+            alive: AtomicBool::new(true),
+            offered: Mutex::new(Vec::new()),
         });
         let watcher = Arc::clone(&shared);
+        let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("WinClipboardMonitor".into())
             .spawn(move || {
-                watcher.alive.store(true, Ordering::Release);
-                let mut last = unsafe { GetClipboardSequenceNumber() };
-                while !watcher.stop.load(Ordering::Acquire) {
-                    std::thread::sleep(POLL);
-                    let now = unsafe { GetClipboardSequenceNumber() };
-                    if now == last {
-                        continue;
-                    }
-                    last = now;
-                    let own = *watcher.own_change.lock().unwrap_or_else(|e| e.into_inner());
-                    if own != Some(now) {
-                        watcher.changed.raise();
-                    }
-                }
+                watch(&watcher, &tx);
                 watcher.alive.store(false, Ordering::Release);
             })
             .map_err(|e| format!("clipboard watcher: {e}"))?;
-        Ok(X11Monitor { shared })
+        let window = rx
+            .recv()
+            .unwrap_or_else(|_| Err("clipboard watcher: it ended".to_string()))?;
+        Ok(X11Monitor { shared, window })
     }
 
     /// The change edge the monitor loop waits on.
@@ -330,103 +324,56 @@ impl X11Monitor {
 
     /// Whether the clipboard still holds our last write.
     pub fn owns_selection(&self) -> bool {
-        let own = *self
-            .shared
-            .own_change
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        own.is_some_and(|n| n == unsafe { GetClipboardSequenceNumber() })
+        self.window.owns_clipboard()
     }
 
     /// Stop the watching thread.
     pub fn close(&self) {
-        self.shared.stop.store(true, Ordering::Release);
+        // SAFETY: a window that is gone already fails the call.
+        unsafe {
+            let _ = PostMessageW(Some(self.window.handle()), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 
-    /// Read the clipboard as one payload, images before text as the X11 backend does.
-    pub fn read(&self, _use_binary: bool) -> Result<Option<Payload>, String> {
-        let _open = Open::acquire()?;
-        let png = png_format();
-        if unsafe { IsClipboardFormatAvailable(png) }.is_ok()
-            && let Some(bytes) = get(png)
-            && bytes.len() <= MAX_IMAGE
-        {
-            return Ok(Some(Payload::binary("image/png", Bytes::from(bytes))));
+    /// Read the clipboard as one payload, by the rule the X11 backend has. What this server
+    /// offered itself reads back as it was offered.
+    pub fn read(&self, use_binary: bool) -> Result<Option<Payload>, String> {
+        let offered = self.shared.transfer();
+        let open = Open::acquire(self.window)?;
+        if self.window.owns_clipboard() {
+            return Ok(windows_formats::payload(&offered[..], use_binary));
         }
-        if unsafe { IsClipboardFormatAvailable(u32::from(CF_DIB.0)) }.is_ok()
-            && let Some(bytes) = get(u32::from(CF_DIB.0))
-            && let Some(png) = dib_to_png(&bytes)
-        {
-            return Ok(Some(Payload::binary("image/png", Bytes::from(png))));
-        }
-        if unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_ok()
-            && let Some(bytes) = get(u32::from(CF_UNICODETEXT.0))
-        {
-            return Ok(Some(text_payload(&bytes)));
-        }
-        Ok(None)
+        Ok(windows_formats::payload(&open, use_binary))
     }
 
     /// Empty the clipboard if this server still owns its contents; false when another
     /// application wrote to it since.
     pub fn clear(&self) -> Result<bool, String> {
-        let own = *self
-            .shared
-            .own_change
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if own != Some(unsafe { GetClipboardSequenceNumber() }) {
+        let mut offered = self.shared.transfer();
+        let open = Open::acquire(self.window)?;
+        if !self.window.owns_clipboard() {
             return Ok(false);
         }
-        let _open = Open::acquire()?;
-        unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard: {e:?}"))?;
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        *self
-            .shared
-            .own_change
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(sequence);
+        open.empty()?;
+        offered.clear();
         Ok(true)
     }
 
-    /// Take the clipboard and serve `entries` until another application writes.
+    /// Take the clipboard and serve `entries` until another application writes. An error leaves
+    /// it empty rather than holding a part of them.
     pub fn offer(&self, entries: Vec<Entry>) -> Result<bool, String> {
-        let open = Open::acquire()?;
-        unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard: {e:?}"))?;
-        let png = png_format();
-        for (mime, bytes) in entries {
-            if mime == "image/png" {
-                if let Some(dib) = png_to_dib(&bytes) {
-                    put(u32::from(CF_DIB.0), &dib)?;
-                }
-                put(png, &bytes)?;
-            } else if mime.starts_with("text/") {
-                let wide: Vec<u16> = String::from_utf8_lossy(&bytes)
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let mut le = Vec::with_capacity(wide.len() * 2);
-                for unit in wide {
-                    le.extend_from_slice(&unit.to_le_bytes());
-                }
-                put(u32::from(CF_UNICODETEXT.0), &le)?;
-            } else {
-                let name: Vec<u16> = mime.encode_utf16().chain(std::iter::once(0)).collect();
-                let format = unsafe {
-                    RegisterClipboardFormatW(windows::core::PCWSTR::from_raw(name.as_ptr()))
-                };
-                if format != 0 {
-                    put(format, &bytes)?;
-                }
+        let formats = windows_formats::offers(&entries);
+        let mut offered = self.shared.transfer();
+        let open = Open::acquire(self.window)?;
+        open.empty()?;
+        offered.clear();
+        for (target, bytes) in &formats {
+            if let Err(e) = open.put(format_number(*target), bytes) {
+                let _ = open.empty();
+                return Err(e);
             }
         }
-        let sequence = unsafe { GetClipboardSequenceNumber() };
-        *self
-            .shared
-            .own_change
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(sequence);
-        drop(open);
+        *offered = entries;
         Ok(true)
     }
 }
@@ -434,6 +381,52 @@ impl X11Monitor {
 impl Drop for X11Monitor {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// The watching thread: make the window, say which through `made`, and raise the edge for each
+/// change another program made until the window is told to close.
+fn watch(shared: &Shared, made: &mpsc::Sender<Result<Window, String>>) {
+    // SAFETY: the window is of a class Windows has, made, listened with, and destroyed on this
+    // thread, whose loop also delivers what is sent to it.
+    unsafe {
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            None,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+        .and_then(|window| AddClipboardFormatListener(window).map(|()| window));
+        let window = match window {
+            Ok(window) => window,
+            Err(e) => {
+                let _ = made.send(Err(format!("clipboard watcher: {e}")));
+                return;
+            }
+        };
+        let own = Window(window.0 as isize);
+        let _ = made.send(Ok(own));
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            match message.message {
+                WM_CLIPBOARDUPDATE if !own.owns_clipboard() => shared.changed.raise(),
+                WM_CLIPBOARDUPDATE => {}
+                WM_CLOSE => break,
+                _ => {
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        let _ = RemoveClipboardFormatListener(window);
+        let _ = DestroyWindow(window);
     }
 }
 
@@ -457,4 +450,106 @@ pub fn display_is_xwayland(_display: &str) -> bool {
 /// There are no X11 URI lists on Windows.
 pub fn resolve_uri_list_image(_data: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::SECRET_HINTS;
+
+    fn text(text: &str) -> Vec<Entry> {
+        vec![("text/plain".to_string(), text.as_bytes().to_vec())]
+    }
+
+    /// Whether the edge is raised within a second, consumed.
+    fn raised(monitor: &X11Monitor) -> bool {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(monitor.changed().wait(Duration::from_secs(1)));
+        monitor.changed().take()
+    }
+
+    /// Two monitors are two programs to the clipboard, which tells them apart by their windows.
+    #[test]
+    #[ignore = "takes the clipboard of the desktop it runs on"]
+    fn a_copy_reaches_the_other_program_and_does_not_come_back() {
+        let ours = X11Monitor::new(None).expect("a monitor");
+        let theirs = X11Monitor::new(None).expect("another");
+        raised(&ours);
+        ours.offer(text("one\ntwo")).expect("the clipboard");
+        assert!(raised(&theirs) && !raised(&ours), "only the other is told");
+        assert!(ours.owns_selection() && !theirs.owns_selection());
+        for monitor in [&ours, &theirs] {
+            let read = monitor.read(true).unwrap().expect("a copy");
+            assert_eq!(
+                (read.text_lossy().as_str(), read.secret),
+                ("one\ntwo", false)
+            );
+        }
+        assert_eq!(theirs.clear(), Ok(false), "not theirs to empty");
+
+        let html = [
+            vec![("text/html".to_string(), b"<b>x</b> y".to_vec())],
+            text("x y"),
+        ]
+        .concat();
+        theirs.offer(html).unwrap();
+        assert!(raised(&ours));
+        let read = ours.read(true).unwrap().expect("a copy");
+        let flavors = crate::clipboard::flavors::flavors(&read.bytes).expect("an envelope");
+        assert!(String::from_utf8_lossy(&flavors[0].1).contains("<b>x</b> y"));
+        assert_eq!(flavors[1].1, b"x y");
+
+        assert_eq!(theirs.clear(), Ok(true));
+        assert_eq!(ours.read(true).unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "takes the clipboard of the desktop it runs on"]
+    fn a_secret_carries_the_marks_and_never_the_hint() {
+        let ours = X11Monitor::new(None).expect("a monitor");
+        let theirs = X11Monitor::new(None).expect("another");
+        let mut secret = text("hunter2");
+        secret.extend(SECRET_HINTS.map(|h| (h.to_string(), b"secret".to_vec())));
+        ours.offer(secret).unwrap();
+        let read = theirs.read(true).unwrap().expect("a copy");
+        assert!(read.secret && read.bytes == "hunter2");
+        for (mark, _) in windows_formats::SECRET_MARKS {
+            let open = Open::acquire(theirs.window).unwrap();
+            assert!(
+                open.has(format_number(Target::Registered(mark))),
+                "{mark:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "takes the clipboard of the desktop it runs on"]
+    fn a_picture_is_offered_as_every_kind_a_program_asks_for() {
+        let ours = X11Monitor::new(None).expect("a monitor");
+        let theirs = X11Monitor::new(None).expect("another");
+        let mut png = std::io::Cursor::new(Vec::new());
+        let picture = image::RgbImage::from_fn(5, 3, |x, y| image::Rgb([x as u8 * 50, y as u8, 9]));
+        picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        ours.offer(vec![("image/png".to_string(), png.get_ref().clone())])
+            .unwrap();
+        let read = theirs.read(true).unwrap().expect("a copy");
+        assert_eq!(
+            read.bytes,
+            png.get_ref().as_slice(),
+            "the PNG as it was given"
+        );
+        assert_eq!(theirs.read(false).unwrap(), None, "pictures are off");
+        let open = Open::acquire(theirs.window).unwrap();
+        for format in [CF_DIB, CF_DIBV5] {
+            let png = open
+                .with(u32::from(format.0), windows_formats::dib_to_png)
+                .flatten()
+                .unwrap_or_else(|| panic!("format {}", format.0));
+            let back = image::load_from_memory(&png).unwrap().into_rgb8();
+            assert_eq!(back, picture, "format {}", format.0);
+        }
+    }
 }
