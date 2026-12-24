@@ -663,6 +663,24 @@ fn a_change_of_owner_beside_a_clear_is_still_reported() {
     );
 }
 
+/// A reader told the desktop's types reads nothing of a selection this side wrote after: it
+/// judged a plain text, and this side's may be a password.
+#[test]
+fn a_read_never_gives_this_sides_selection_to_a_caller_told_of_another() {
+    let (rig, desk) = (Rig::new(), Desk::new());
+    let _session = rig.session(&desk);
+    desk.copy(&[(UTF8, b"plain")]);
+    rig.told();
+    assert_eq!(rig.hub.types().unwrap(), [UTF8]);
+    rig.hub.write(owned(SECRET)).unwrap();
+    assert_eq!(rig.hub.read(UTF8).unwrap(), None);
+    assert_eq!(rig.hub.types().unwrap(), [UTF8, HINT]);
+    assert_eq!(
+        rig.hub.read(UTF8).unwrap().as_deref(),
+        Some(&b"hunter2"[..])
+    );
+}
+
 /// What the desktop held before the session opened is for the watch to compare, not a copy,
 /// whether this side held something in a session before or not.
 #[test]
