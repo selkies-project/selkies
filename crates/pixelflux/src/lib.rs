@@ -6031,11 +6031,10 @@ fn render_node_tick(
                             .map(|(_, dmabuf)| dmabuf),
                     };
                     if let Some(dmabuf) = target {
-                        let render_age = if node.overlay_state.is_animated() || needs_full {
-                            0
-                        } else {
-                            slot_age.unwrap_or(1)
-                        };
+                        let whole = node.overlay_state.is_animated() || needs_full;
+                        let render_age = if whole { 0 } else { slot_age.unwrap_or(1) };
+                        // Drawn whole for the slot's sake, no render having taken it yet.
+                        let fresh = !whole && slot_age == Some(0);
                         match renderer.bind(dmabuf) {
                             Ok(mut frame) => {
                                 if let Some(c) = cap.as_deref_mut() {
@@ -6069,8 +6068,9 @@ fn render_node_tick(
                                             }
                                         }
                                         if render_success
-                                            && let Some(changed) = changed
-                                                .filter(|_| render_age > 1 || still_read.is_some())
+                                            && let Some(changed) = changed.filter(|_| {
+                                                render_age > 1 || fresh || still_read.is_some()
+                                            })
                                         {
                                             damage_rects = changed;
                                         }
@@ -6247,11 +6247,10 @@ fn render_node_tick(
             scale: output_scale_val,
         };
         let elements = composition_elements(renderer, &scene);
-        let render_age = if node.overlay_state.is_animated() || needs_full {
-            0
-        } else {
-            buf_age
-        };
+        let whole = node.overlay_state.is_animated() || needs_full;
+        let render_age = if whole { 0 } else { buf_age };
+        // Drawn whole for the slot's sake, no render having taken it yet.
+        let fresh = !whole && buf_age == 0 && pool_slot.is_some();
         let changed = node
             .content_tracker
             .get_or_insert_with(|| {
@@ -6328,7 +6327,7 @@ fn render_node_tick(
                                 if let Some(damage) = result.damage {
                                     damage_rects = damage.clone();
                                 }
-                                if let Some(changed) = changed.filter(|_| render_age > 1) {
+                                if let Some(changed) = changed.filter(|_| render_age > 1 || fresh) {
                                     damage_rects = changed;
                                 }
                             }
