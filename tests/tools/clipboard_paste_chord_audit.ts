@@ -140,7 +140,7 @@ function press(ev: FakeKey | KeyboardEvent): void {
 }
 
 /** Gestures wired on a fresh window, with a read that waits on `hold`. */
-function wire({ isChromium = true, hold = null, permission = null }: { isChromium?: boolean; hold?: ReturnType<typeof gate> | null; permission?: PermissionState | null } = {}):
+function wire({ isChromium = true, hold = null, permission = null, binary = false }: { isChromium?: boolean; hold?: ReturnType<typeof gate> | null; permission?: PermissionState | null; binary?: boolean } = {}):
     { reads: number[]; sent: unknown[]; unwire: () => void } {
     listeners.length = 0;
     replayed.length = 0;
@@ -159,7 +159,7 @@ function wire({ isChromium = true, hold = null, permission = null }: { isChromiu
         canSync: () => true,
         canRead: () => true,
         canWrite: () => true,
-        binaryEnabled: () => false,
+        binaryEnabled: () => binary,
         getSendInFlight: () => null,
         writer: createDeferredClipboardWriter(),
         readLocalClipboard: () => {
@@ -325,6 +325,32 @@ for (const permission of ['granted', 'prompt'] as const) {
     await new Promise((r) => setTimeout(r, 150));
     check(`... and its paste event sends nothing (${permission})`, sent.length === 0 && !pastePrevented,
           `sent=${JSON.stringify(sent)} prevented=${pastePrevented}`);
+    unwire();
+}
+
+// A paste event with a picture in it: an office application's text carries one of itself beside its
+// markup, where a copied picture's markup is only its img tag.
+Object.assign(globalThis, { DOMParser: class {
+    parseFromString(html: string) { return { body: { textContent: html.replace(/<[^>]*>/g, '') } }; }
+} });
+for (const [label, html, text, want] of [
+    ['text copied from an office application goes as text', '<p>Quarterly report</p>', 'Quarterly report', 'Quarterly report'],
+    ['a picture copied from a page goes as the picture', '<img src="a.png" alt="A chart">', 'https://example.com/a.png', 'bytes:9'],
+    ['a picture alone goes as the picture', '', '', 'bytes:9'],
+    ['a picture beside markup alone goes as the picture', '<p>Quarterly report</p>', '', 'bytes:9'],
+]) {
+    const { sent, unwire } = wire({ isChromium: false, binary: true });
+    const png = { type: 'image/png', arrayBuffer: () => Promise.resolve(new ArrayBuffer(9)) };
+    const data: Record<string, string> = { 'text/html': html, 'text/plain': text };
+    const paste = {
+        type: 'paste',
+        clipboardData: { items: [{ kind: 'file', type: 'image/png', getAsFile: () => png }], getData: (type: string) => data[type] ?? '' },
+        preventDefault() {},
+    };
+    for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(paste));
+    await settle();
+    const got = sent.map((s) => (s instanceof ArrayBuffer ? `bytes:${s.byteLength}` : s));
+    check(`by the paste event, ${label}`, got.length === 1 && got[0] === want, JSON.stringify(got));
     unwire();
 }
 

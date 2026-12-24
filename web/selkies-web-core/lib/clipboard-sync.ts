@@ -2020,7 +2020,9 @@ export function createClipboardGestures({
     /**
      * Non-Chromium paste-to-server from the event's synchronous clipboard
      * data, preferring an image when binary clipboard is on and the payload
-     * carries one. Only content the page has not seen on the local clipboard
+     * carries one, except the picture an office application's text carries of
+     * itself: where the markup has text the text goes, by the rule
+     * `readLocalClipboard` follows. Only content the page has not seen on the local clipboard
      * is sent: what it has seen there is older than whatever the session took
      * since, an upload or a copy made in the session.
      * @param event
@@ -2037,8 +2039,9 @@ export function createClipboardGestures({
         if (hasPendingServerWrite && hasPendingServerWrite()) return;
         const cd = event.clipboardData;
         if (!cd) return;
+        const text = cd.getData('text/plain');
         let content: Promise<[string | ArrayBuffer, string]> | null = null;
-        if (binaryEnabled() && cd.items) {
+        if (binaryEnabled() && cd.items && !(text && textOfMarkup(cd.getData('text/html')).trim())) {
             for (let i = 0; i < cd.items.length && !content; i++) {
                 const it = cd.items[i];
                 const file = it.kind === 'file' && it.type && it.type.startsWith('image/') ? it.getAsFile() : null;
@@ -2047,7 +2050,6 @@ export function createClipboardGestures({
             }
         }
         if (!content) {
-            const text = cd.getData('text/plain');
             if (!text) return;
             content = Promise.resolve([text, 'text/plain']);
         }
