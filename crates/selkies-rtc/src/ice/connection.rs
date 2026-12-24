@@ -864,8 +864,15 @@ impl IceConnection {
         }
         let packet = match inbound {
             Inbound::TcpStreamLost { peer, .. } => {
-                self.agent.peer_stream_lost(Instant::now(), peer);
-                self.drain();
+                // A UDP pair can hold the same address and port.
+                if self
+                    .agent
+                    .selected_pair()
+                    .is_some_and(|(local, _)| local.transport == Protocol::Tcp)
+                {
+                    self.agent.peer_stream_lost(Instant::now(), peer);
+                    self.drain();
+                }
                 return None;
             }
             Inbound::MuxClosed { local } => {

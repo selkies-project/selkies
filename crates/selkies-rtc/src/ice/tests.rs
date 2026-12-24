@@ -1717,6 +1717,57 @@ async fn the_streams_of_one_connection_are_bounded() {
     mux.close().await;
 }
 
+/// A TCP stream from the address and port of a peer connected over UDP ends without it.
+#[tokio::test]
+async fn a_closed_stream_leaves_a_udp_pair_of_its_address() {
+    let _no_fork = FORK.read().await;
+    let port = free_tcp_port();
+    let mux = Arc::new(TcpMux::new(port));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let mut server = Harness::new(tcp_config(&mux, false, true)).await;
+    let peer = FakePeer::new(&server.conn).await;
+    server.conn.set_remote_parameters(peer.parameters());
+    server
+        .conn
+        .add_remote_candidate(Instant::now(), Some(peer.candidate()));
+    server.conn.add_remote_candidate(Instant::now(), None);
+    server.start();
+    let addr = server_addr(&server);
+    let (answer, ()) = tokio::join!(
+        peer.check(addr, true, true),
+        server.run_for(Duration::from_millis(300))
+    );
+    assert_eq!(stun::class(&answer.expect("answered")), Class::Success);
+    assert!(server.completed());
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(peer.socket.local_addr().unwrap()).unwrap();
+    let mut stream = socket
+        .connect(SocketAddr::new(LOOPBACK, port))
+        .await
+        .unwrap();
+    let request = stun::binding_request(
+        &peer.server_ufrag,
+        &peer.ufrag,
+        1,
+        Role::Controlling(12345),
+        false,
+        &peer.server_pwd,
+    )
+    .unwrap();
+    let mut frame = u16::try_from(request.raw.len())
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    frame.extend_from_slice(&request.raw);
+    stream.write_all(&frame).await.unwrap();
+    server.run_for(Duration::from_millis(300)).await;
+    drop(stream);
+    server.run_for(Duration::from_millis(300)).await;
+    assert!(server.completed(), "{:?}", server.conn.state());
+    drop(server);
+    mux.close().await;
+}
+
 #[tokio::test]
 async fn tcp_mux_full_lite_strangers_and_port_in_use() {
     let port = free_tcp_port();
