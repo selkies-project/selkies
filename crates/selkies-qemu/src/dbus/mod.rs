@@ -488,9 +488,19 @@ impl QemuClient {
         outcome
     }
 
-    /// Waits for the control peer to disconnect.
+    /// Waits for QEMU to go: for the control connection, or for the first console's listener,
+    /// which ends with QEMU also where the control connection is to a bus that stays.
     pub async fn closed(&self) {
-        self.control.closed().await;
+        let listener = async {
+            match self.callbacks.first() {
+                Some(listener) => listener.closed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = self.control.closed() => {}
+            _ = listener => {}
+        }
     }
 }
 

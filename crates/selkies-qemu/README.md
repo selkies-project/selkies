@@ -240,7 +240,10 @@ Two containers that share a PID namespace (`docker run --pid=container:NAME`,
 
 A guest's reboot keeps the session. When QEMU itself ends, `selkies qemu` ends
 with exit status 1; whatever restarts both can use `--wait`, with which the
-bridge waits for QEMU's socket.
+bridge waits for QEMU's socket. With `--reconnect` the server and its browsers
+stay instead, and the picture returns when QEMU is started again. What the
+dashboard offers (sound, clipboard, second display) stays as the first QEMU had
+it.
 
 ## Tests
 

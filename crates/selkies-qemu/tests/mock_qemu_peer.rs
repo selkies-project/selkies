@@ -1317,6 +1317,30 @@ async fn a_caps_lock_left_on_in_the_guest_is_taken_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qemu_leaving_a_bus_that_stays_ends_the_session() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start(&[0]);
+        let (display_sender, _display_receiver) = display_channel();
+        let (_stop, stopped) = watch::channel(false);
+        let client = QemuClient::connect(
+            &config(&peer, 1, AudioMode::Off, false),
+            display_sender,
+            AudioOut::new(),
+            Microphone::new(MICROPHONE_CAPACITY),
+            None,
+            stopped,
+        )
+        .await
+        .unwrap();
+        // The control connection, a bus daemon's in this case, is still up.
+        peer.listener(0).await.close().await.unwrap();
+        client.closed().await;
+    })
+    .await
+    .expect("the end of QEMU went unnoticed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let peer = MockPeer::start_with(PeerOptions {
