@@ -6982,7 +6982,7 @@ pub(crate) fn run_wayland_thread(cfg: WaylandThreadConfig) {
                 callback,
                 settings,
             } => {
-                start_capture_on_display(state, display_id, callback, settings);
+                start_capture_on_display(state, display_id, callback, *settings);
             }
             ThreadCommand::StopCapture { display_id } => {
                 // Cursor and clipboard sinks deliberately SURVIVE StopCapture:

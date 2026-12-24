@@ -344,7 +344,7 @@ pub(crate) fn output_resized(id: u32, width: i32, height: i32, scale: f64) {
         let _ = tx.send(ThreadCommand::StartCapture {
             display_id: id,
             callback: None,
-            settings: settings.clone(),
+            settings: Box::new(settings.clone()),
         });
     }
 }
@@ -604,7 +604,7 @@ pub fn start(opts: RecordOptions) -> Result<RecordingStatus, String> {
                         .send(ThreadCommand::StartCapture {
                             display_id,
                             callback: None,
-                            settings,
+                            settings: Box::new(settings),
                         })
                         .map_err(|_| {
                             disarm_tap();

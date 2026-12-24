@@ -37,6 +37,7 @@
 //! | `python` | The Python bridge, with the `python` feature: the classes and functions `import pixelflux` sees |
 //! | [`computer_use`] | AI-agent desktop control (screenshots, input injection, the recorder's commands) |
 //! | [`nvgpufilter`] | Multi-GPU NVENC device filtering via ioctl |
+//! | [`vnc`] | A remote framebuffer captured over VNC in place of a local screen |
 //! | [`webcam`] | Virtual camera: client webcam uplink decoded into a V4L2 device (interposer ring, v4l2loopback, PipeWire node) |
 //!
 //! ## Data flow
@@ -115,6 +116,9 @@ pub mod still;
 /// Kernel uinput devices, the first rung of host-capture input injection.
 #[cfg(target_os = "linux")]
 pub mod uinput;
+/// A remote framebuffer captured over VNC (RFB).
+#[cfg(target_os = "linux")]
+pub mod vnc;
 /// Headless Wayland compositor and cursor rendering.
 #[cfg(target_os = "linux")]
 pub mod wayland;
@@ -334,6 +338,10 @@ pub struct CaptureSettings {
     /// directly and ignore these.
     pub video_min_qp: i32,
     pub video_max_qp: i32,
+    /// The VNC server whose picture is streamed in place of a local screen (`vnc`):
+    /// `tcp://host:port`, or `ws://host:port/path` behind a WebSocket bridge. Empty, the
+    /// default, captures the display and backend the other settings name.
+    pub vnc_url: String,
 }
 
 /// The per-frame decision/quality knobs every encoder re-reads from the settings on each
@@ -447,6 +455,7 @@ impl Default for CaptureSettings {
             keyframe_interval_s: 0.0,
             video_min_qp: 0,
             video_max_qp: 0,
+            vnc_url: String::new(),
         }
     }
 }

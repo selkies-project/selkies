@@ -227,6 +227,7 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
             .ok()
             .and_then(|v| v.extract::<i32>().ok())
             .unwrap_or(0),
+        vnc_url: text("vnc_url"),
         video_max_qp: settings
             .getattr("video_max_qp")
             .ok()
@@ -1064,6 +1065,10 @@ struct PyCaptureSettings {
     video_min_qp: i32,
     #[pyo3(get, set)]
     video_max_qp: i32,
+    /// VNC server to stream in place of a local screen, `tcp://host:port` or
+    /// `ws://host:port/path`; empty captures the display.
+    #[pyo3(get, set)]
+    vnc_url: String,
     #[pyo3(get, set)]
     auto_adjust_screen_capture_size: bool,
     /// Emit the bare encoded payload without the wire header; with H.264 each frame is one
@@ -1151,6 +1156,7 @@ impl PyCaptureSettings {
             keyframe_interval_s: 0.0,
             video_min_qp: 0,
             video_max_qp: 0,
+            vnc_url: String::new(),
             auto_adjust_screen_capture_size: false,
             omit_stripe_headers: false,
             acknowledge_references: false,

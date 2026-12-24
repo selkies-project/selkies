@@ -46,7 +46,7 @@ pub enum ThreadCommand {
     StartCapture {
         display_id: u32,
         callback: Option<Arc<dyn crate::sink::FrameSink>>,
-        settings: CaptureSettings,
+        settings: Box<CaptureSettings>,
     },
     /// Stop the capture bound to output `display_id` (other displays keep running).
     StopCapture {
@@ -472,7 +472,7 @@ impl Compositor {
         self.send(ThreadCommand::StartCapture {
             display_id,
             callback: Some(sink),
-            settings,
+            settings: Box::new(settings),
         })
         .map_err(|e| Error::Compositor(format!("Failed to send start command: {e}")))?;
         Ok(())
