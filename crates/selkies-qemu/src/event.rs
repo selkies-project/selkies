@@ -136,15 +136,15 @@ pub enum DisplayEvent {
         damage: Damage,
     },
     CursorDefine {
+        console: u32,
         width: i32,
         height: i32,
         hot_x: i32,
         hot_y: i32,
         data: Vec<u8>,
     },
-    CursorPosition {
-        x: i32,
-        y: i32,
+    CursorVisible {
+        console: u32,
         visible: bool,
     },
     Disable {
@@ -161,8 +161,9 @@ impl DisplayEvent {
             | Self::UpdateInline { console, .. }
             | Self::ScanoutDmabuf { console, .. }
             | Self::UpdateDmabuf { console, .. }
+            | Self::CursorDefine { console, .. }
+            | Self::CursorVisible { console, .. }
             | Self::Disable { console } => Some(*console),
-            Self::CursorDefine { .. } | Self::CursorPosition { .. } => None,
         }
     }
 
@@ -263,16 +264,16 @@ struct QueueState {
 
 impl QueueState {
     /// Keeps of a full queue what shows the newest state: a console's last scanout or disable
-    /// and what came after it, its damage as one rectangle, and the last cursor. Inline updates
+    /// and what came after it, its damage as one rectangle, and its last cursor. Inline updates
     /// stay, as nothing else holds their pixels.
     fn compact(&mut self) {
         let mut kept: VecDeque<DisplayEvent> = VecDeque::new();
         let mut replaced = Vec::new();
-        let (mut shape, mut position) = (false, false);
+        let (mut shapes, mut visible) = (Vec::new(), Vec::new());
         for event in self.events.drain(..).rev() {
             let stale = match &event {
-                DisplayEvent::CursorDefine { .. } => std::mem::replace(&mut shape, true),
-                DisplayEvent::CursorPosition { .. } => std::mem::replace(&mut position, true),
+                DisplayEvent::CursorDefine { console, .. } => seen(&mut shapes, *console),
+                DisplayEvent::CursorVisible { console, .. } => seen(&mut visible, *console),
                 _ => replaced.contains(&event.console()),
             };
             if stale {
@@ -294,6 +295,15 @@ impl QueueState {
         }
         self.events = kept;
     }
+}
+
+/// Whether `console` was in `consoles`, where it is afterwards.
+fn seen(consoles: &mut Vec<u32>, console: u32) -> bool {
+    let before = consoles.contains(&console);
+    if !before {
+        consoles.push(console);
+    }
+    before
 }
 
 /// The smallest rectangle holding both.
@@ -484,9 +494,8 @@ mod tests {
             damage: (0, 0, 8, 8),
         }));
         assert!(tx.push(scanout(0, 12_288)));
-        assert!(tx.push(DisplayEvent::CursorPosition {
-            x: 2,
-            y: 3,
+        assert!(tx.push(DisplayEvent::CursorVisible {
+            console: 0,
             visible: true,
         }));
         let events = rx.drain_now(8);
@@ -503,9 +512,8 @@ mod tests {
         assert!(tx.push(scanout(0, 0)));
         assert!(tx.push(scanout(1, 0)));
         assert!(tx.push(scanout(0, 8192)));
-        assert!(tx.push(DisplayEvent::CursorPosition {
-            x: 0,
-            y: 0,
+        assert!(tx.push(DisplayEvent::CursorVisible {
+            console: 0,
             visible: false,
         }));
         assert!(tx.push(scanout(0, 16_384)));
@@ -557,6 +565,7 @@ mod tests {
             damage: (0, 0, 8, 8),
         };
         let shape = |hot_x| DisplayEvent::CursorDefine {
+            console: 0,
             width: 1,
             height: 1,
             hot_x,

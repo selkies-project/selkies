@@ -29,7 +29,8 @@ use wayland_protocols::wp::viewporter::server::{
 use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_server::backend::{ClientData, GlobalId, ObjectId};
 use wayland_server::protocol::{
-    wl_buffer, wl_compositor, wl_output, wl_region, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_output, wl_pointer, wl_region, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
@@ -66,6 +67,11 @@ struct Stand {
     imports: Vec<(params::ZwpLinuxBufferParamsV1, Instant)>,
     /// How long an import takes.
     import_time: Duration,
+    /// The surface of each toplevel.
+    windows: Vec<wl_surface::WlSurface>,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// Whether the last `set_cursor` showed one.
+    cursor_shown: Option<bool>,
     device: Option<device::ExtDataControlDeviceV1>,
     selection: Option<source::ExtDataControlSourceV1>,
     /// The text the host's selection holds.
@@ -269,6 +275,45 @@ async fn the_right_half_of_a_shared_framebuffer_is_shown_from_whole_rows() {
         s.frames > 0 && s.source == Some((64.0, 0.0, 64.0, 64.0))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cursor_of_the_other_screen_does_not_hide_this_one() {
+    let rig = Rig::start(2);
+    rig.on_host(|_, dh| {
+        dh.create_global::<Stand, wl_output::WlOutput, _>(4, ());
+    })
+    .await;
+    rig.until("both consoles and a pointer", |s| {
+        s.windows.len() == 2 && s.pointer.is_some()
+    })
+    .await;
+    rig.on_host(|stand, _| {
+        let pointer = stand.pointer.as_ref().unwrap();
+        pointer.enter(7, &stand.windows[1], 1.0, 1.0);
+        pointer.frame();
+    })
+    .await;
+    rig.until("the pointer's first cursor", |s| s.cursor_shown.is_some())
+        .await;
+    // The guest's pointer crossed over: shown on the second screen, then hidden on the first,
+    // whose last shape QEMU sends again with that.
+    for (console, visible) in [(1, true), (0, false)] {
+        rig.display.push(DisplayEvent::CursorDefine {
+            console,
+            width: 1,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            data: vec![0xff; 4],
+        });
+        rig.display
+            .push(DisplayEvent::CursorVisible { console, visible });
+    }
+    rig.until("a cursor", |s| s.cursor_shown == Some(true))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rig.on_host(|stand, _| stand.cursor_shown).await, Some(true));
 }
 
 /// `page`, of which the console shows the right half.
@@ -499,13 +544,11 @@ ignore_requests!(
     wl_buffer::WlBuffer,
     wl_output::WlOutput,
     wl_region::WlRegion,
-    wl_seat::WlSeat,
 );
 plain_globals!(
     wl_compositor::WlCompositor,
     wl_shm::WlShm,
     xdg_wm_base::XdgWmBase,
-    wl_seat::WlSeat,
     dmabuf::ZwpLinuxDmabufV1,
     manager::ExtDataControlManagerV1,
     viewporter::WpViewporter,
@@ -521,6 +564,20 @@ impl GlobalDispatch<wl_output::WlOutput, ()> for Stand {
         init: &mut DataInit<'_, Self>,
     ) {
         state.outputs.push(init.init(resource, ()));
+    }
+}
+
+impl GlobalDispatch<wl_seat::WlSeat, ()> for Stand {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<wl_seat::WlSeat>,
+        (): &(),
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let seat = init.init(resource, ());
+        seat.capabilities(wl_seat::Capability::Pointer);
     }
 }
 
@@ -584,6 +641,16 @@ impl Dispatch<wl_surface::WlSurface, std::sync::atomic::AtomicBool> for Stand {
     }
 }
 
+requests!(wl_seat::WlSeat, |state, _it, request, init| {
+    if let wl_seat::Request::GetPointer { id } = request {
+        state.pointer = Some(init.init(id, ()));
+    }
+});
+requests!(wl_pointer::WlPointer, |state, _it, request, _init| {
+    if let wl_pointer::Request::SetCursor { surface, .. } = request {
+        state.cursor_shown = Some(surface.is_some());
+    }
+});
 requests!(wl_shm::WlShm, |state, _it, request, init| {
     if let wl_shm::Request::CreatePool { id, size, .. } = request {
         state.pool_size = size;
@@ -624,8 +691,9 @@ requests!(viewport::WpViewport, |state, _it, request, _init| {
         state.source = Some((x, y, width, height));
     }
 });
-requests!(xdg_wm_base::XdgWmBase, |_state, _it, request, init| {
-    if let xdg_wm_base::Request::GetXdgSurface { id, .. } = request {
+requests!(xdg_wm_base::XdgWmBase, |state, _it, request, init| {
+    if let xdg_wm_base::Request::GetXdgSurface { id, surface } = request {
+        state.windows.push(surface);
         init.init(id, ());
     }
 });

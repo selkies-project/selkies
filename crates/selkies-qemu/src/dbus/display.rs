@@ -280,10 +280,9 @@ impl DisplayListener {
         });
     }
 
-    fn mouse_set(&self, x: i32, y: i32, on: i32) {
-        self.push(DisplayEvent::CursorPosition {
-            x,
-            y,
+    fn mouse_set(&self, _x: i32, _y: i32, on: i32) {
+        self.push(DisplayEvent::CursorVisible {
+            console: self.console,
             visible: on != 0,
         });
     }
@@ -298,6 +297,7 @@ impl DisplayListener {
     ) -> Result<(), ListenerError> {
         validate_cursor(width, height, &data).map_err(ListenerError::failed)?;
         self.send(DisplayEvent::CursorDefine {
+            console: self.console,
             width,
             height,
             hot_x,

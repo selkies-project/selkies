@@ -771,6 +771,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
         assert!(matches!(
             display_event(&mut display_receiver).await,
             DisplayEvent::CursorDefine {
+                console: 0,
                 width: 2,
                 height: 2,
                 hot_x: 1,
@@ -790,9 +791,8 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
             .unwrap();
         assert!(matches!(
             display_event(&mut display_receiver).await,
-            DisplayEvent::CursorPosition {
-                x: 7,
-                y: 9,
+            DisplayEvent::CursorVisible {
+                console: 0,
                 visible: true,
             }
         ));
