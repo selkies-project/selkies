@@ -9,14 +9,15 @@
 //!
 //! Uses `ext_data_control_manager_v1` (advertised by Selkies' Smithay compositor alongside
 //! `wl_data_device`) so clipboard sync works regardless of keyboard focus or popups. Pipe reads
-//! and writes run on Tokio blocking tasks with bounded payload sizes so a slow reader or writer
-//! can never stall the Wayland event loop.
+//! and writes are Tokio tasks with bounded payload sizes, so a slow or silent peer stalls neither
+//! the Wayland event loop nor the exit.
 
-use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use log::debug;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::pipe;
 use tokio::sync::mpsc;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
@@ -178,10 +179,18 @@ impl Dispatch<ExtDataControlSourceV1, Arc<str>> for WaylandState {
                     return;
                 }
                 let text = Arc::clone(payload);
-                tokio::task::spawn_blocking(move || {
-                    let mut file = std::fs::File::from(fd);
-                    let _ = file.write_all(text.as_bytes());
-                });
+                // The reader decides when a pipe takes the text, so waiting for it must not hold
+                // a blocking thread, which the runtime would wait for at exit.
+                match pipe::Sender::from_owned_fd(fd) {
+                    Ok(mut sender) => {
+                        tokio::spawn(async move {
+                            let _ = sender.write_all(text.as_bytes()).await;
+                        });
+                    }
+                    Err(error) => {
+                        debug!(target: "clipboard", "a clipboard reader passed no pipe: {error}");
+                    }
+                }
             }
             ext_data_control_source_v1::Event::Cancelled => {
                 if state
@@ -256,11 +265,13 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 let Some(tx) = state.clipboard.to_qemu.clone() else {
                     return;
                 };
-                tokio::task::spawn_blocking(move || {
-                    let file = std::fs::File::from(read_end);
+                let Ok(receiver) = pipe::Receiver::from_owned_fd(read_end) else {
+                    return;
+                };
+                tokio::spawn(async move {
                     let mut bytes = Vec::new();
                     let limit = u64::try_from(MAX_CLIPBOARD_BYTES + 1).unwrap_or(u64::MAX);
-                    if let Err(error) = file.take(limit).read_to_end(&mut bytes) {
+                    if let Err(error) = receiver.take(limit).read_to_end(&mut bytes).await {
                         debug!(target: "clipboard", "Wayland clipboard pipe read failed: {error}");
                         return;
                     }

@@ -285,6 +285,41 @@ async fn the_host_can_copy_again_what_the_guest_copied_before() {
     }
 }
 
+#[test]
+fn a_client_that_never_reads_the_clipboard_does_not_hold_up_the_exit() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let reader = runtime.block_on(async {
+        let rig = Rig::start(1);
+        rig.until("a data control device", |s| s.device.is_some())
+            .await;
+        // More than a pipe holds.
+        rig.from_guest
+            .send(copied(&"x".repeat(200_000)))
+            .await
+            .unwrap();
+        rig.until("the guest's selection", |s| s.selection.is_some())
+            .await;
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        rig.on_host(move |stand, _| {
+            let source = stand.selection.as_ref().unwrap();
+            source.send("text/plain;charset=utf-8".to_owned(), writer.as_fd());
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        reader
+    });
+    let (exited, wait) = channel::channel();
+    thread::spawn(move || {
+        drop(runtime);
+        let _ = exited.send(());
+    });
+    assert!(
+        wait.recv_timeout(WAIT).is_ok(),
+        "the runtime waits for the pipe"
+    );
+    drop(reader);
+}
+
 macro_rules! ignore_requests {
     ($($interface:ty),* $(,)?) => {$(
         impl Dispatch<$interface, ()> for Stand {
