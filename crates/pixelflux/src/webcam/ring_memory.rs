@@ -4,31 +4,19 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-//! The ring's memory where no peer maps it: a file in the temporary directory.
+//! The ring's memory where no peer maps it: this process's own, which no file is behind.
 
 use std::io;
 
 use memmap2::MmapMut;
 
-/// The file behind the mapping.
-pub(super) struct Store(std::fs::File);
+/// Nothing beside the mapping.
+pub(super) struct Store;
 
 impl Store {
     /// `total` zeroed bytes, mapped for this writer.
     pub(super) fn new(total: usize) -> io::Result<(Self, MmapMut)> {
-        let path = std::env::temp_dir().join(format!(
-            "selkies-webcam-ring-{}-{total:x}",
-            std::process::id()
-        ));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(true)
-            .truncate(true)
-            .open(&path)?;
-        file.set_len(total as u64)?;
-        let map = unsafe { MmapMut::map_mut(&file)? };
-        Ok((Self(file), map))
+        MmapMut::map_anon(total).map(|map| (Self, map))
     }
 }
 
