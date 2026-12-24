@@ -665,7 +665,9 @@ fn policy_altgr(policy: &KeymapPolicy) -> Option<u32> {
 }
 
 /// Compile the compositor's keymap into a resolver over its base layout. The mmap is read once;
-/// a keymap that does not compile leaves keys to the raw-keycode path.
+/// a keymap that does not compile leaves keys to the raw-keycode path. The text ends at its first
+/// NUL or at the size EIS gives, whichever comes first: a server may count a terminating NUL in
+/// that size or send none, as Mutter does.
 fn keymap_policy(keymap: &reis::event::Keymap) -> Option<KeymapPolicy> {
     let map = unsafe {
         memmap2::MmapOptions::new()
@@ -673,11 +675,8 @@ fn keymap_policy(keymap: &reis::event::Keymap) -> Option<KeymapPolicy> {
             .map(keymap.fd.as_raw_fd())
             .ok()?
     };
-    let text = std::ffi::CStr::from_bytes_until_nul(&map)
-        .ok()?
-        .to_str()
-        .ok()?;
-    policy_from_text(text)
+    let end = map.iter().position(|&b| b == 0).unwrap_or(map.len());
+    policy_from_text(std::str::from_utf8(&map[..end]).ok()?)
 }
 
 /// A base-layout resolver over keymap text, or `None` when it does not compile.
