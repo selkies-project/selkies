@@ -28,6 +28,7 @@ import {
 } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host } from '../lib/host.ts';
+import { WIRE_TAP_JS } from '../lib/page.ts';
 import { waitWrVideo, waitWsVideo, within } from '../lib/stream.ts';
 
 const ev = <T>(page: Page, script: string): Promise<T> => within(page.evaluate<T>(script));
@@ -2503,6 +2504,50 @@ async function layoutToggleBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** A page of the sidebar layout whose messages to the server are kept (`sentKeys`), streaming. */
+async function tappedSidebar(host: Host, label: string, run: (page: Page) => Promise<void>): Promise<void> {
+    const url = await dashboardServer(host, label, 'default');
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'websockets');
+            await ctx.addInitScript({ content: WIRE_TAP_JS });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            await run(page);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+}
+
+/** The key messages the page has sent so far. */
+const sentKeys = (page: Page): Promise<string[]> =>
+    ev<string[]>(page, "(window.__wireSent || []).filter((d) => typeof d === 'string' && /^k[du],/.test(d))");
+
+/** The diagnostics dialog has the keyboard while it is open: Escape shuts it, and the session gets no key. */
+async function dialogKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('dialog-keys');
+    await tappedSidebar(host, 'dialog-keys', async (page) => {
+        await sidebarSection(page, 'Stats');
+        await page.locator('.sidebar button:has-text("Export diagnostics")').click();
+        const dialog = page.locator('[role="dialog"]');
+        await dialog.waitFor({ timeout: 5000 });
+        await sleep(500);
+        const mark = (await sentKeys(page)).length;
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Escape');
+        await sleep(800);
+        const sent = (await sentKeys(page)).slice(mark);
+        res.check('Escape shuts the diagnostics dialog', (await dialog.count()) === 0);
+        res.check('and no key pressed in it reaches the session', sent.length === 0, sent);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2539,6 +2584,7 @@ const RUNS: Record<string, Run> = {
     'dpi-resolution': perLayout(dpiForResolutionBlock),
     'second-screen': async (h) => [...await perLayout(secondScreenBlock)(h), await secondScreenAutoBlock(h, 'default')],
     layout: async (h) => [await layoutBlock(h)],
+    'dialog-keys': async (h) => [await dialogKeysBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));
