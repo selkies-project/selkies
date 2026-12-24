@@ -43,6 +43,8 @@ struct DeskState {
     gone: bool,
     /// A program copies this as Mutter starts serving the next read, which then reads it.
     copied_on_read: Option<Vec<Entry>>,
+    /// Mutter refuses `SetSelection` and leaves the selection as it was.
+    refuses_select: bool,
 }
 
 /// Mutter's selection, its clipboard manager, and one session on them.
@@ -66,6 +68,7 @@ impl Desk {
             idle: false,
             gone: false,
             copied_on_read: None,
+            refuses_select: false,
         })))
     }
 
@@ -225,6 +228,9 @@ impl Bus for Desk {
                 return Err("no such session".into());
             }
             d.calls.push(format!("select {}", mimes.join(",")));
+            if d.refuses_select {
+                return Err("refused".into());
+            }
             d.asked.clear();
         }
         if !mimes.is_empty() {
@@ -712,6 +718,32 @@ fn a_refused_clipboard_fails_until_another_session_opens() {
     let _session = rig.session(&desk);
     rig.hub.write(owned(COPY)).unwrap();
     assert_eq!(desk.pasted(UTF8), b"ours");
+}
+
+/// A write Mutter refuses is not made: a paste of the selection this side held before never gets
+/// its bytes, and neither does a read, as its caller was told it failed.
+#[test]
+fn a_refused_write_is_neither_pasted_nor_read_back() {
+    let (rig, desk) = (Rig::new(), Desk::new());
+    let _session = rig.session(&desk);
+    rig.hub.write(owned(COPY)).unwrap();
+    desk.lock().refuses_select = true;
+    assert!(rig.hub.write(owned(&[(UTF8, b"refused")])).is_err());
+    assert_ne!(desk.pasted(UTF8), b"refused");
+    assert_ne!(
+        rig.hub.read(UTF8).unwrap().as_deref(),
+        Some(&b"refused"[..])
+    );
+
+    let rig = Rig::new();
+    let link = Arc::new(Link::default());
+    rig.hub.link(&link);
+    rig.hub.refuse(&link, "no".into());
+    assert!(rig.hub.write(owned(COPY)).is_err());
+    assert!(
+        !matches!(rig.hub.read(UTF8), Ok(Some(_))),
+        "a write to a clipboard Mutter refused reads back"
+    );
 }
 
 /// Mutter documents `mime-types` as an array of strings and sends a structure holding one.
