@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{GetLastError, HANDLE};
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
     GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
@@ -39,10 +38,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetCursorPos,
-    GetForegroundWindow, GetIconInfo, GetSystemMetrics, GetWindowThreadProcessId, HCURSOR, HICON,
-    ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    WHEEL_DELTA,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
 };
 
 use super::windows_keys::{self, Physical};
@@ -226,14 +223,14 @@ impl Drop for AttachedDesktop {
     }
 }
 
-/// Attach the calling thread to the desktop that has the input: `GetCursorInfo`, `GetCursorPos`,
-/// and `SendInput` all act on the desktop of their thread, and Windows shows a sign-in, a locked
+/// Attach the calling thread to the desktop that has the input: `GetCursorPos` and `SendInput` act
+/// on the desktop of their thread, and Windows shows a sign-in, a locked
 /// session, and an elevation prompt on one of their own.
 pub fn follow_input_desktop() -> Follow {
     ATTACHED.with_borrow_mut(AttachedDesktop::follow)
 }
 
-/// Sees the input move from one desktop to another, for the thread that polls the pointer's image.
+/// Sees the input move from one desktop to another, for the thread that looks for that.
 #[derive(Default)]
 pub struct DesktopWatch {
     closed: bool,
@@ -600,397 +597,6 @@ fn mouse_input(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// The owned GDI objects needed to read one cursor image.
-#[derive(Default)]
-struct CursorResources {
-    icon: ICONINFO,
-    dc: HDC,
-    dib: HBITMAP,
-    previous: HGDIOBJ,
-}
-
-impl Drop for CursorResources {
-    fn drop(&mut self) {
-        // SAFETY: these are the owned handles this renderer acquired. Restoring the DC's old
-        // bitmap before deleting its DIB is required; predefined/shared cursor handles are not
-        // owned here and are deliberately not destroyed. Null and deleted handles are silent.
-        unsafe {
-            if !self.dc.0.is_null() && !self.previous.0.is_null() {
-                let _ = SelectObject(self.dc, self.previous);
-            }
-            for bitmap in [self.dib, self.icon.hbmColor, self.icon.hbmMask] {
-                if !bitmap.0.is_null() {
-                    let _ = DeleteObject(bitmap.into());
-                }
-            }
-            if !self.dc.0.is_null() {
-                let _ = DeleteDC(self.dc);
-            }
-        }
-    }
-}
-
-/// Read the dimensions of a bitmap, dividing a monochrome icon's doubled AND/XOR mask.
-///
-/// # Safety
-///
-/// `bitmap` must identify a live GDI bitmap for the duration of the call.
-unsafe fn bitmap_dimensions(bitmap: HBITMAP, monochrome: bool) -> Result<(u32, u32), String> {
-    // SAFETY: the caller guarantees the live bitmap handle; `GetObjectW` writes exactly the
-    // `BITMAP` allocation size passed to it, after which ordinary integer checks are safe.
-    unsafe {
-        let mut description = BITMAP::default();
-        let read = GetObjectW(
-            bitmap.into(),
-            std::mem::size_of::<BITMAP>() as i32,
-            Some((&mut description as *mut BITMAP).cast()),
-        );
-        if read != std::mem::size_of::<BITMAP>() as i32 {
-            return Err("GetObjectW could not describe the cursor bitmap".into());
-        }
-        let width = u32::try_from(description.bmWidth).map_err(|_| "invalid cursor width")?;
-        let full_height =
-            u32::try_from(description.bmHeight).map_err(|_| "invalid cursor height")?;
-        let height = if monochrome {
-            full_height / 2
-        } else {
-            full_height
-        };
-        if width == 0 || height == 0 || width > 4096 || height > 4096 {
-            return Err(format!("invalid cursor dimensions {width}x{height}"));
-        }
-        Ok((width, height))
-    }
-}
-
-/// Recover alpha for classic cursors whose `DrawIconEx` output has no alpha channel.
-///
-/// The upper monochrome AND mask marks transparent pixels with one bits and opaque pixels with
-/// zeros, including black outlines that color alone cannot distinguish from a transparent
-/// background. A true monochrome cursor's AND=1/XOR=1 pixels invert the screen instead, so
-/// they get an opaque inverted core with a contrasting outline. Other alpha values are preserved.
-///
-/// # Safety
-///
-/// `mask` must identify the icon's mask bitmap, and `pixels` must hold `width * height` output
-/// pixels of exactly `width` columns. Buffer lengths and row strides are checked before reading.
-unsafe fn restore_mask_alpha(
-    mask: HBITMAP,
-    width: u32,
-    height: u32,
-    monochrome: bool,
-    pixels: &mut [u32],
-) -> Result<(), String> {
-    // SAFETY: the live mask is described by `info`. A negative height requests top-down BGRA
-    // rows of the AND plane and, for monochrome cursors, the XOR plane beneath it. `bits` has
-    // room for both planes. The screen DC is released on both success and failure.
-    unsafe {
-        if pixels.len() != (width * height) as usize {
-            return Err("cursor output size does not match its mask".into());
-        }
-        let planes = if monochrome { 2usize } else { 1 };
-        let rows = height as usize * planes;
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(rows as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = vec![0u8; width as usize * rows * 4];
-        let dc = GetDC(None);
-        let read = if dc.0.is_null() {
-            0
-        } else {
-            GetDIBits(
-                dc,
-                mask,
-                0,
-                rows as u32,
-                Some(bits.as_mut_ptr().cast()),
-                &mut info,
-                DIB_RGB_COLORS,
-            )
-        };
-        if !dc.0.is_null() {
-            let _ = ReleaseDC(None, dc);
-        }
-        if read != rows as i32 {
-            return Err("GetDIBits could not read the cursor mask".into());
-        }
-        if !monochrome {
-            for (index, pixel) in pixels.iter_mut().enumerate() {
-                let color = &bits[index * 4..index * 4 + 3];
-                if color.iter().all(|channel| *channel == 0) {
-                    *pixel |= 0xff00_0000;
-                }
-            }
-            return Ok(());
-        }
-
-        let white = |index: usize| {
-            bits[index * 4..index * 4 + 3]
-                .iter()
-                .any(|channel| *channel != 0)
-        };
-        let area = width as usize * height as usize;
-        let mut inverted = vec![false; area];
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let index = y * width as usize + x;
-                match (white(index), white(area + index)) {
-                    (false, false) => pixels[index] = 0xff00_0000,
-                    (false, true) => pixels[index] = 0xffff_ffff,
-                    (true, true) => {
-                        pixels[index] = 0xff00_0000;
-                        inverted[index] = true;
-                    }
-                    (true, false) => pixels[index] = 0,
-                }
-            }
-        }
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let index = y * width as usize + x;
-                if inverted[index] || pixels[index] >> 24 != 0 {
-                    continue;
-                }
-                let near_inversion =
-                    (y.saturating_sub(1)..=(y + 1).min(height as usize - 1)).any(|ny| {
-                        (x.saturating_sub(1)..=(x + 1).min(width as usize - 1))
-                            .any(|nx| inverted[ny * width as usize + nx])
-                    });
-                if near_inversion {
-                    pixels[index] = 0xffff_ffff;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Read a color cursor bitmap's bits straight, for cursors `DrawIconEx` renders nothing
-/// for (hardware cursors on indirect displays): the bitmap's own BGRA words, whose colors are
-/// not multiplied by their alpha.
-///
-/// # Safety
-///
-/// `bitmap` must identify a live GDI bitmap for the call.
-unsafe fn color_bitmap_pixels(bitmap: HBITMAP, width: u32, height: u32) -> Option<Vec<u32>> {
-    // SAFETY: the caller guarantees the live bitmap; `bits` holds exactly width*height
-    // pixels and the screen DC is released on both paths.
-    unsafe {
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = vec![0u32; (width * height) as usize];
-        let dc = GetDC(None);
-        let read = if dc.0.is_null() {
-            0
-        } else {
-            GetDIBits(
-                dc,
-                bitmap,
-                0,
-                height,
-                Some(bits.as_mut_ptr().cast()),
-                &mut info,
-                DIB_RGB_COLORS,
-            )
-        };
-        if !dc.0.is_null() {
-            let _ = ReleaseDC(None, dc);
-        }
-        (read == height as i32).then_some(bits)
-    }
-}
-
-/// One ARGB pixel with its colors multiplied by its alpha.
-fn premultiplied(pixel: u32) -> u32 {
-    let [alpha, colors @ ..] = pixel.to_be_bytes();
-    let [red, green, blue] = colors.map(|c| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8);
-    u32::from_be_bytes([alpha, red, green, blue])
-}
-
-/// Rasterize one borrowed cursor handle into premultiplied ARGB pixels.
-///
-/// `DrawIconEx` handles the current cursor's color, its alpha channel where one exists, and its
-/// animated first frame. What it blends onto the empty bitmap is premultiplied as it lands. The monochrome mask supplies alpha only for legacy cursors where the
-/// renderer produced none. A transparent result is an error rather than an invisible cursor.
-///
-/// # Safety
-///
-/// `cursor` must remain a valid `HCURSOR` for this call. The function never owns or destroys it.
-unsafe fn render_cursor(cursor: HCURSOR) -> Result<XCursorImage, String> {
-    // SAFETY: the caller keeps the cursor handle alive. Every GDI object this creates is owned by
-    // `resources`, every bitmap read has validated dimensions and allocation size, and the DIB
-    // remains alive while its pixels are copied.
-    unsafe {
-        let mut resources = CursorResources::default();
-        GetIconInfo(HICON(cursor.0), &mut resources.icon)
-            .map_err(|e| format!("GetIconInfo failed: {e}"))?;
-        let monochrome = resources.icon.hbmColor.0.is_null();
-        let source = if monochrome {
-            resources.icon.hbmMask
-        } else {
-            resources.icon.hbmColor
-        };
-        let (width, height) = bitmap_dimensions(source, monochrome)?;
-        resources.dc = CreateCompatibleDC(None);
-        if resources.dc.0.is_null() {
-            return Err("CreateCompatibleDC failed".into());
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        resources.dib = CreateDIBSection(
-            Some(resources.dc),
-            &info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
-        )
-        .map_err(|e| format!("CreateDIBSection failed: {e}"))?;
-        if bits.is_null() {
-            return Err("CreateDIBSection returned no pixels".into());
-        }
-        resources.previous = SelectObject(resources.dc, resources.dib.into());
-        if resources.previous.0.is_null() {
-            return Err("SelectObject could not bind the cursor bitmap".into());
-        }
-        DrawIconEx(
-            resources.dc,
-            0,
-            0,
-            HICON(cursor.0),
-            width as i32,
-            height as i32,
-            0,
-            None,
-            DI_NORMAL,
-        )
-        .map_err(|e| format!("DrawIconEx failed: {e}"))?;
-
-        // SAFETY: the top-down DIB is exactly width * height 32-bit pixels, and remains selected and
-        // alive until this copy completes. Its little-endian BGRA words are the required ARGB words.
-        let mut pixels =
-            std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize).to_vec();
-        if (monochrome || pixels.iter().all(|pixel| pixel >> 24 == 0))
-            && !resources.icon.hbmMask.0.is_null()
-            && let Err(error) = restore_mask_alpha(
-                resources.icon.hbmMask,
-                width,
-                height,
-                monochrome,
-                &mut pixels,
-            )
-        {
-            log::debug!(target: "input", "Windows cursor alpha-mask recovery failed: {error}");
-        }
-        if pixels.iter().all(|pixel| pixel >> 24 == 0)
-            && !resources.icon.hbmColor.0.is_null()
-            && let Some(direct) = color_bitmap_pixels(resources.icon.hbmColor, width, height)
-            && direct.iter().any(|pixel| pixel >> 24 != 0)
-        {
-            pixels = direct;
-            for pixel in &mut pixels {
-                *pixel = premultiplied(*pixel);
-            }
-        }
-        if pixels.iter().all(|pixel| pixel >> 24 == 0) {
-            return Err("DrawIconEx returned no visible cursor pixels".into());
-        }
-        Ok(XCursorImage {
-            width,
-            height,
-            xhot: resources.icon.xHotspot as i32,
-            yhot: resources.icon.yHotspot as i32,
-            serial: 1,
-            pixels,
-        })
-    }
-}
-
-/// Read the shared Windows cursor state, including its visibility and borrowed handle.
-fn cursor_information() -> Result<CURSORINFO, String> {
-    prepare_input_thread();
-    let mut info = CURSORINFO {
-        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `info` is a writable `CURSORINFO` whose declared size matches its allocation.
-    unsafe { GetCursorInfo(&mut info) }.map_err(|e| format!("GetCursorInfo failed: {e}"))?;
-    Ok(info)
-}
-
-/// Rasterize the borrowed handle in one visible `CURSORINFO` and give it its native identity.
-fn visible_cursor_image(info: &CURSORINFO) -> Result<XCursorImage, String> {
-    if info.flags.0 & CURSOR_SHOWING.0 == 0 {
-        return Err("Windows has no visible cursor".into());
-    }
-    // SAFETY: the cursor handle is borrowed from `CURSORINFO` only for this synchronous draw;
-    // it is not deleted or retained, so no cursor lifetime is transferred to this call.
-    let mut image = unsafe { render_cursor(info.hCursor) }?;
-    image.serial = (info.hCursor.0 as usize as u32).max(1);
-    Ok(image)
-}
-
-/// Return a changed Windows cursor for the live update channel, or `None` while its handle and
-/// visibility are unchanged. A hidden cursor becomes an empty image, which the shared encoder
-/// turns into the browser's hide message. Failures leave no latched identity, so the next poll
-/// retries without adding a cursor-specific error task or worker.
-pub fn poll_windows_cursor(last: &mut Option<(usize, bool)>) -> Option<XCursorImage> {
-    let info = cursor_information().ok()?;
-    let visible = info.flags.0 & CURSOR_SHOWING.0 != 0;
-    let identity = (info.hCursor.0 as usize, visible);
-    if *last == Some(identity) {
-        return None;
-    }
-    let image = if visible {
-        let Ok(image) = visible_cursor_image(&info) else {
-            *last = None;
-            return None;
-        };
-        image
-    } else {
-        XCursorImage {
-            width: 0,
-            height: 0,
-            xhot: 0,
-            yhot: 0,
-            serial: 0,
-            pixels: Vec::new(),
-        }
-    };
-    *last = Some(identity);
-    Some(image)
-}
-
 /// Map a native pixel to the center of its `MOUSEEVENTF_ABSOLUTE` interval. Windows converts
 /// back with a floor of `normalized * extent / 65536`; rounding the left boundary instead can
 /// land one pixel low when the truncation crosses that boundary.
@@ -1209,8 +815,9 @@ impl XLink for X11Link {
         Ok((x, y, mask))
     }
 
+    /// The pointer's image comes with the capture, and from nowhere else.
     fn cursor_image(&self) -> Result<XCursorImage, String> {
-        visible_cursor_image(&cursor_information()?)
+        Err("a capture hands out the pointer's image on Windows".into())
     }
 
     fn screen_dpi(&self) -> Option<f64> {
@@ -1278,77 +885,6 @@ impl XPointerReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_IBEAM, LoadCursorW};
-
-    #[test]
-    fn the_builtin_arrow_rasterizes_with_its_hotspot_and_visible_alpha() {
-        // SAFETY: a predefined cursor is shared and remains valid for this test; it is never
-        // deleted, while the renderer owns every temporary bitmap and DC it creates.
-        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("built-in arrow cursor");
-        let image = unsafe { render_cursor(arrow) }.expect("rasterized arrow cursor");
-        assert!(image.width > 0 && image.height > 0);
-        assert_eq!(image.pixels.len(), (image.width * image.height) as usize);
-        assert!(image.xhot >= 0 && (image.xhot as u32) < image.width);
-        assert!(image.yhot >= 0 && (image.yhot as u32) < image.height);
-        assert!(image.pixels.iter().any(|pixel| pixel >> 24 == 255));
-        assert_ne!(image.serial, 0, "zero tells the browser to hide the cursor");
-    }
-
-    #[test]
-    fn the_builtin_text_cursor_rasterizes_without_losing_its_outline() {
-        // SAFETY: predefined cursor resources are borrowed and never destroyed by this test.
-        let ibeam = unsafe { LoadCursorW(None, IDC_IBEAM) }.expect("built-in text cursor");
-        let image = unsafe { render_cursor(ibeam) }.expect("rasterized text cursor");
-        assert!(image.width > 0 && image.height > 0);
-        assert_eq!(image.pixels.len(), (image.width * image.height) as usize);
-        assert!(image.pixels.iter().any(|pixel| pixel >> 24 == 255));
-        assert!(image.pixels.iter().any(|pixel| pixel >> 24 < 255));
-    }
-
-    #[test]
-    fn a_soft_edge_is_multiplied_by_its_alpha_once() {
-        use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon};
-        assert_eq!(premultiplied(0x80ff_4000), 0x8080_2000);
-        const SIDE: i32 = 32;
-        // SAFETY: the bitmaps and the icon are made, used, and destroyed here; the section's
-        // pixels are SIDE by SIDE words.
-        let image = unsafe {
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: SIDE,
-                    biHeight: -SIDE,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                .expect("a color bitmap");
-            std::slice::from_raw_parts_mut(bits.cast::<u32>(), (SIDE * SIDE) as usize)
-                .fill(0x80ff_0000);
-            let mask = CreateBitmap(SIDE, SIDE, 1, 1, None);
-            let icon = CreateIconIndirect(&ICONINFO {
-                fIcon: false.into(),
-                hbmColor: color,
-                hbmMask: mask,
-                ..Default::default()
-            })
-            .expect("a cursor");
-            let image = render_cursor(HCURSOR(icon.0));
-            let _ = DestroyIcon(icon);
-            let _ = DeleteObject(color.into());
-            let _ = DeleteObject(mask.into());
-            image
-        }
-        .expect("a rasterized cursor");
-        let [alpha, red, green, blue] = image.pixels[0].to_be_bytes();
-        assert!((0x7e..=0x82).contains(&alpha), "alpha {alpha:#x}");
-        assert!((0x7e..=0x82).contains(&red), "red {red:#x}");
-        assert_eq!((green, blue), (0, 0));
-    }
 
     #[test]
     fn absolute_motion_targets_every_native_pixel_without_a_one_pixel_bias() {

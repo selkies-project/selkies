@@ -607,8 +607,9 @@ impl Dispatcher {
         self.state.lock().caret.clone()
     }
 
-    /// Start the background tasks: the Wayland keyboard worker, the Windows cursor monitor,
-    /// the stale-key sweep, and the repeat loop. Each holds the handler weakly and ends with it.
+    /// Start the background tasks: the Wayland keyboard worker, the watch of which desktop of
+    /// Windows has the input, the stale-key sweep, and the repeat loop. Each holds the handler
+    /// weakly and ends with it.
     pub(crate) fn start_tasks(self: &Arc<Self>) {
         let mut tasks = Vec::new();
         if self.cfg.is_wayland {
@@ -646,10 +647,9 @@ impl Dispatcher {
         if self.cfg.remote.is_none() {
             let me = Arc::downgrade(self);
             let monitor = std::thread::Builder::new()
-                .name("windows-cursor".into())
+                .name("windows-desktop".into())
                 .spawn(move || {
                     let mut desktop = super::windows_link::DesktopWatch::default();
-                    let mut identity = None;
                     loop {
                         let Some(h) = me.upgrade() else { break };
                         if desktop.moved()
@@ -657,24 +657,12 @@ impl Dispatcher {
                         {
                             x.send(|s| s.link().flush());
                         }
-                        if h.cfg.enable_cursors
-                            && let Some(image) =
-                                super::windows_link::poll_windows_cursor(&mut identity)
-                        {
-                            let cursor = {
-                                let mut st = h.state.lock();
-                                let cap = st.cursor_size_cap;
-                                let debug_log = h.cfg.cursor_debug;
-                                st.cursor_encoder.encode(&image, cap, debug_log)
-                            };
-                            h.host.send_cursor(&cursor);
-                        }
                         drop(h);
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 });
             if let Err(e) = monitor {
-                error!(target: "input", "Failed to start the Windows cursor monitor: {e}");
+                error!(target: "input", "The input is not followed between the desktops: {e}");
             }
         }
         self.state.lock().tasks.extend(tasks);
@@ -2468,10 +2456,11 @@ impl Dispatcher {
     }
 
     /// One-shot fetch of the current X cursor as a client message, for seeding a newly connected
-    /// client; None when unavailable, on Wayland, or for another machine's, which come with the
-    /// picture.
+    /// client; None when unavailable, on Wayland and Windows, or for another machine's, which come
+    /// with the picture.
     pub async fn current_cursor(self: &Arc<Self>) -> Option<CursorMessage> {
-        if self.cfg.is_wayland || self.cfg.remote.is_some() || !self.cfg.enable_cursors {
+        let with_picture = cfg!(windows) || self.cfg.is_wayland || self.cfg.remote.is_some();
+        if with_picture || !self.cfg.enable_cursors {
             return None;
         }
         let x = self.x()?;
