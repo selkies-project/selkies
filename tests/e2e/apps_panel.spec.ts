@@ -103,6 +103,25 @@ function localRepository(folder: string): string {
 const spinning = async (page: Page): Promise<boolean> => (await page.locator('[role="dialog"] button:has(svg.animate-spin)').count()) > 0;
 const has = async (page: Page, selector: string): Promise<boolean> => (await page.locator(selector).count()) > 0;
 
+/** The keyboard opens an app: Tab from the search box comes to its tile, named by the app, and Enter shows it. */
+async function keyboardOpensTile(page: Page, res: Checks): Promise<void> {
+    const dialog = page.locator('[role="dialog"]');
+    await dialog.locator('input[type="text"]').first().focus();
+    let at = '';
+    for (let i = 0; i < 12 && at !== 'E2E App'; i++) {
+        await page.keyboard.press('Tab');
+        at = await page.evaluate(() => (document.activeElement?.closest('[data-slot="card"]') ? document.activeElement.getAttribute('aria-label') ?? '' : ''));
+    }
+    res.check("Tab comes to an app's tile", at === 'E2E App', at);
+    await page.keyboard.press('Enter');
+    await sleep(500);
+    const back = dialog.locator('button:has-text("Back")').first();
+    const shown = (await back.count()) > 0;
+    res.check('and Enter opens it', shown);
+    if (shown) await back.click();
+    await sleep(500);
+}
+
 /** One install through the panel over `mode`, watching what it reports. */
 async function run(host: Host, mode: string, res: Checks): Promise<void> {
     const stub = runnerStub(join(WORKDIR, `apps-stub-bin-${mode}`));
@@ -235,6 +254,33 @@ async function runLocalRepository(host: Host, mode: string, res: Checks): Promis
         await host.stop();
     }
 }
+
+test('keyboard', async () => {
+    const res = new Checks('apps-keyboard');
+    const host = new Host(suiteOf(import.meta.filename));
+    const stub = runnerStub(join(WORKDIR, 'apps-stub-bin-keyboard'));
+    try {
+        const { url } = await host.start({ label: 'keyboard', mode: 'websockets',
+            env: { SELKIES_WEB_ROOT: DASHBOARD_DIST, PATH: `${stub}${delimiter}${process.env.PATH ?? ''}`, SELKIES_COMMAND_ENABLED: 'true' } });
+        const browser = await launchChromium();
+        try {
+            const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+            await page.route('**/proot-apps/**/metadata.yml', (route) => route.fulfill({ status: 200, contentType: 'text/yaml', body: CATALOG }));
+            await page.goto(url, { waitUntil: 'load' });
+            await page.locator('.toggle-handle').waitFor({ timeout: 20_000 });
+            await sleep(3000);
+            res.check('the panel opens', await openAppsModal(page));
+            await page.locator('[role="dialog"] [data-slot="card"]').first().waitFor({ timeout: 10_000 });
+            await keyboardOpensTile(page, res);
+        } finally {
+            await browser.close();
+            await host.stop();
+        }
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
 
 test('apps_panel', async () => {
     const res = new Checks('apps-panel');
