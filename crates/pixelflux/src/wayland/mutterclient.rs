@@ -322,6 +322,30 @@ mod tests {
         assert_eq!(video(1600, 822, 1.1), ((1600, 822), 1.0));
     }
 
+    /// A mode cut to a scale is kept whole when fitted again to the scale asked for, so the scale
+    /// of a mode kept after a refused resize is the one it was given.
+    #[test]
+    fn a_fitted_mode_fits_again_to_the_same_scale() {
+        for (w, h) in [
+            (1600, 822),
+            (2400, 1233),
+            (1281, 721),
+            (3840, 2160),
+            (1024, 768),
+        ] {
+            for want in [1.0, 1.1, 1.25, 1.3, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
+                for even in [false, true] {
+                    let first = fit_scale((w, h), want, even);
+                    assert_eq!(
+                        fit_scale(first.0, want, even),
+                        first,
+                        "{w}x{h} {want} {even}"
+                    );
+                }
+            }
+        }
+    }
+
     /// 2x would leave 640x360: the nearest scale with room for a desktop is taken.
     #[test]
     fn a_small_screen_keeps_room_for_a_desktop() {

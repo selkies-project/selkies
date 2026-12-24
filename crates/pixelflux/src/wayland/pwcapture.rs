@@ -1605,6 +1605,12 @@ mod tests {
             reported_scale(&mutter_tag(&[("org.gnome.scale", "0")])),
             None
         );
+        for out_of_range in ["inf", "NaN", "5"] {
+            assert_eq!(
+                reported_scale(&mutter_tag(&[("org.gnome.scale", out_of_range)])),
+                None
+            );
+        }
         assert_eq!(reported_scale(&enum_format_pods(&cfg(false))[0]), None);
     }
 
@@ -1693,6 +1699,23 @@ mod tests {
         let asked: Vec<u32> = scales.iter().map(|s| asked_milli(&at(Some(*s)))).collect();
         assert!(asked.windows(2).all(|w| w[0] >= w[1] + 2), "{asked:?}");
         assert!(asked[18] > one.fps_milli - 100);
+    }
+
+    /// At the slowest capture, 1 Hz, every scale still asks for a rate of its own, and none
+    /// below Mutter's 1 Hz.
+    #[test]
+    fn a_new_scale_is_a_new_mode_at_one_frame_a_second() {
+        let at = |scale| StreamConfig {
+            scale: Some(scale),
+            fps_milli: 1000,
+            ..cfg(false)
+        };
+        let asked: Vec<u32> = [1.0, 1.25, 1.5, 2.0, 3.0, 4.0f32]
+            .iter()
+            .map(|s| asked_milli(&at(*s)))
+            .collect();
+        assert!(asked.windows(2).all(|w| w[0] >= w[1] + 2), "{asked:?}");
+        assert!(asked.iter().all(|r| *r >= 1000), "{asked:?}");
     }
 
     #[test]
