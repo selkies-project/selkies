@@ -10,7 +10,8 @@
 //! over a channel and awaits a reply only where it needs one (a resolve that may fail, a pointer
 //! read, a cursor fetch), so the runtime never blocks on the display server. Jobs run in order,
 //! which is what keeps a group lock, the key it serves, and a bind's settle in sequence. Between
-//! jobs the thread restores a lingering group lock when its linger elapses. A second thread
+//! jobs the thread restores a lingering group lock when its linger elapses, and gives a pen's state
+//! again where the system would forget it. A second thread
 //! blocks on the connection's event stream and feeds every keymap change back as a job, so the
 //! overlay and the keymap cache stay coherent with zero wakeups while nothing happens.
 //!
@@ -202,9 +203,14 @@ impl XWorker {
                     pen: XPen::default(),
                 };
                 loop {
-                    let wait = state
-                        .keyboard
-                        .group_restore_due()
+                    let due = [
+                        state.keyboard.group_restore_due(),
+                        state.pen.keep_alive_due(),
+                    ];
+                    let wait = due
+                        .into_iter()
+                        .flatten()
+                        .min()
                         .map(|at| at.saturating_duration_since(Instant::now()))
                         .unwrap_or(Duration::from_secs(3600));
                     match rx.recv_timeout(wait) {
@@ -213,6 +219,7 @@ impl XWorker {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     state.keyboard.restore_group_if_due();
+                    state.pen.keep_alive_if_due();
                 }
                 state.keyboard.release_group_lock();
                 state.link().close();

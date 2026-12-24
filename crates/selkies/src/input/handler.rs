@@ -203,6 +203,15 @@ async fn offer_kernel_pen(x: &XWorker, sock_dir: Option<&std::path::Path>) -> bo
     }
 }
 
+/// Offer a pen the one Windows makes; true where it makes one.
+#[cfg(windows)]
+async fn offer_kernel_pen(x: &XWorker, _sock_dir: Option<&std::path::Path>) -> bool {
+    match super::windows_pointer::WindowsPen::open() {
+        Some(pen) => x.adopt_kernel_pen(pen).await,
+        None => false,
+    }
+}
+
 /// One entry of the Wayland keyboard worker's queue.
 pub(crate) enum KeyItem {
     Kd(u32),
@@ -490,7 +499,6 @@ impl Dispatcher {
         tokio::spawn(async move { me.apps.probe().await });
         if !self.cfg.is_wayland {
             self.open_x().await;
-            #[cfg(target_os = "linux")]
             self.find_kernel_pen();
         }
         if let Some(x) = self.x() {
@@ -688,7 +696,6 @@ impl Dispatcher {
     /// Give a pen a tablet the X server reads, beside whatever else input waits for:
     /// `pen_available` once it does. A server that takes none has its input devices switched off,
     /// or takes no new ones, so it is offered one again as it switches one on.
-    #[cfg(target_os = "linux")]
     fn find_kernel_pen(&self) {
         if let Some(x) = self.x() {
             let (host, sock_dir) = (self.host.clone(), self.cfg.interposer_dir.clone());
@@ -748,7 +755,6 @@ impl Dispatcher {
         let me = self.clone();
         tokio::spawn(async move {
             me.open_x().await;
-            #[cfg(target_os = "linux")]
             me.find_kernel_pen();
             let mut st = me.state.lock();
             st.x_reconnecting = false;

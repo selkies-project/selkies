@@ -701,6 +701,7 @@ impl Dispatcher {
             }
             return;
         }
+        let (x, y) = self.desktop_pixels(x, y, display_id);
         let Some((x, y)) =
             super::pointer::layout_point(x, y, display_id, &self.host.display_layouts())
         else {
@@ -708,6 +709,16 @@ impl Dispatcher {
         };
         (sample.x, sample.y) = (f64::from(x), f64::from(y));
         self.inject_pen(sample);
+    }
+
+    /// A point or a distance of a display's stream in the desktop's pixels, for a display whose
+    /// capture scales what it streams. The display's origin, which is the desktop's already, is
+    /// added after.
+    fn desktop_pixels(&self, x: i32, y: i32, display_id: &str) -> (i32, i32) {
+        match self.host.video_to_native_scale(display_id) {
+            Some((by_x, by_y)) => (scaled(x, by_x), scaled(y, by_y)),
+            None => (x, y),
+        }
     }
 
     /// Apply one client pointer message on whichever backend this session uses: move the pointer
@@ -735,11 +746,7 @@ impl Dispatcher {
             button_mask
         };
         let layouts = self.host.display_layouts();
-        // Before the display's origin is added, which is the desktop's already.
-        let (x, y) = match self.host.video_to_native_scale(display_id) {
-            Some((by_x, by_y)) => (scaled(x, by_x), scaled(y, by_y)),
-            None => (x, y),
-        };
+        let (x, y) = self.desktop_pixels(x, y, display_id);
         let (mv, previous_mask) = {
             let mut st = self.state.lock();
             let Some(mv) = st.pointer.resolve(x, y, relative, display_id, &layouts) else {

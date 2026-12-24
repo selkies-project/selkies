@@ -55,7 +55,8 @@
 //! On Windows there is neither display server: [`windows_link`] stands in for the X server's
 //! connection behind [`x11_link::XLink`], over `SendInput`, so the keyboard shim and the worker keep
 //! their ordering and their overlay behavior. `windows_queue` carries the events across the
-//! desktops of a session, and `windows_keys` names the keys.
+//! desktops of a session, and `windows_keys` names the keys. A pen is Windows' own synthetic one
+//! (`windows_pointer`), whose frames `windows_pen` makes of a browser's samples.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -78,6 +79,10 @@ pub mod wayland_keymap;
 pub mod windows_keys;
 #[cfg(windows)]
 pub mod windows_link;
+#[cfg(any(windows, test))]
+pub mod windows_pen;
+#[cfg(windows)]
+pub mod windows_pointer;
 #[cfg(any(windows, test))]
 pub mod windows_queue;
 pub mod x11_keyboard;

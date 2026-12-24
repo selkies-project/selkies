@@ -1217,6 +1217,25 @@ impl XLink for X11Link {
         }))
     }
 
+    /// Windows has no tablet of X's to stand in for one, and takes a pen it is offered at once.
+    fn is_xvfb(&self) -> bool {
+        false
+    }
+
+    fn kernel_pen(&self) -> KernelPenState {
+        KernelPenState::Ready
+    }
+
+    /// The virtual screen's size.
+    fn kernel_pen_screen(&self) -> Option<(u16, u16)> {
+        // SAFETY: the calls read two numbers of the system.
+        let size = unsafe {
+            [SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|metric| GetSystemMetrics(metric))
+        };
+        let [width, height] = size.map(|side| u16::try_from(side).unwrap_or(u16::MAX));
+        Some((width, height))
+    }
+
     fn autorepeat(&self) -> Option<(u16, u16)> {
         None
     }

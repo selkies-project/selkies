@@ -9,10 +9,12 @@
 //! The images' Xvfb has the two (`xvfb-tablet.patch`), named as `X11Link` looks them up, with the
 //! axes a Wacom tablet's driver and Xwayland give theirs, and XTEST drives them. A server that
 //! reads the kernel's input devices, as a desktop's Xorg does, takes a uinput tablet instead
-//! ([`KernelPen`]), where `/dev/uinput` serves one and the server is seen to have it. Any other
-//! server has no tablet to give a pen. X has one pointer, which every device moves, so there is one pen at a time: where
+//! ([`KernelPen`]), where `/dev/uinput` serves one and the server is seen to have it, and Windows
+//! one it makes itself. Any other server has no tablet to give a pen. X has one pointer, which every device moves, so there is one pen at a time: where
 //! several browsers bring one, the pen that touches keeps the tablet until it lifts, the others'
 //! samples dropped meanwhile.
+
+use std::time::Instant;
 
 use log::debug;
 use pixelflux::PenSample;
@@ -29,6 +31,15 @@ fn abs_position(v: f64, span: i32) -> i32 {
 /// A tablet the kernel serves, or the interposer in its place, its positions already on its axes.
 pub trait KernelPen: Send {
     fn sample(&mut self, sample: &PenSample, x: i32, y: i32) -> Result<(), String>;
+
+    /// When the pen's state has to be given again for the system to keep it; `None` where it keeps
+    /// it by itself, or has no pen in range.
+    fn keep_alive_due(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Give the pen's state again.
+    fn keep_alive(&mut self) {}
 }
 
 #[cfg(target_os = "linux")]
@@ -81,6 +92,22 @@ impl XPen {
     /// Report samples on `pen`, which the server reads, rather than over XTEST.
     pub fn use_kernel(&mut self, pen: Box<dyn KernelPen>) {
         self.kernel = Some(pen);
+    }
+
+    /// When the pen's state is due again ([`KernelPen::keep_alive_due`]).
+    pub fn keep_alive_due(&self) -> Option<Instant> {
+        self.kernel.as_ref()?.keep_alive_due()
+    }
+
+    /// Give the pen's state again once that is due.
+    pub fn keep_alive_if_due(&mut self) {
+        if let Some(kernel) = &mut self.kernel
+            && kernel
+                .keep_alive_due()
+                .is_some_and(|at| at <= Instant::now())
+        {
+            kernel.keep_alive();
+        }
     }
 
     /// Report one sample, its position in root coordinates, and flush it.
