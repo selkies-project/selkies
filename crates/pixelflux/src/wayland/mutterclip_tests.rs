@@ -41,6 +41,8 @@ struct DeskState {
     idle: bool,
     /// The worker has returned.
     gone: bool,
+    /// A program copies this as Mutter starts serving the next read, which then reads it.
+    copied_on_read: Option<Vec<Entry>>,
 }
 
 /// Mutter's selection, its clipboard manager, and one session on them.
@@ -63,6 +65,7 @@ impl Desk {
             held_open: Vec::new(),
             idle: false,
             gone: false,
+            copied_on_read: None,
         })))
     }
 
@@ -233,6 +236,10 @@ impl Bus for Desk {
     }
 
     fn read(&mut self, mime: &str) -> Result<OwnedFd, String> {
+        let copied = self.lock().copied_on_read.take();
+        if let Some(entries) = copied {
+            self.own(Owned::Program(entries));
+        }
         let mut d = self.lock();
         d.calls.push(format!("read {mime}"));
         let Owned::Program(entries) = &d.owned else {
@@ -494,6 +501,58 @@ fn a_secret_this_side_wrote_and_cleared_stays_gone() {
     assert_eq!(rig.hub.read(UTF8).unwrap(), None);
 }
 
+/// A read gives the bytes of the selection whose types its caller was told, or nothing: the caller
+/// decides from those types whether the bytes are a password, so another selection's bytes, read
+/// in their place, could be one it takes for plain text. Here a password is copied over plain text
+/// while the read is on its way: before the worker reported it, as Mutter serves the read, and
+/// after the worker reported it but before the caller asked for the types again.
+#[test]
+fn a_read_never_gives_a_selection_its_caller_was_not_told_of() {
+    let mut leaked = Vec::new();
+    for when in ["unreported", "while served", "reported"] {
+        let (rig, desk) = (Rig::new(), Desk::new());
+        let _session = rig.session(&desk);
+        desk.copy(&[(UTF8, b"plain")]);
+        rig.told();
+        let read = match when {
+            "unreported" => {
+                desk.lock().stalled = true;
+                desk.copy(SECRET);
+                let hub = rig.hub.clone();
+                let reader = std::thread::spawn(move || {
+                    assert_eq!(hub.types().unwrap(), [UTF8]);
+                    hub.read(UTF8)
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while rig.hub.lock().read.is_none() {
+                    assert!(Instant::now() < deadline, "the read never reached the hub");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                desk.lock().stalled = false;
+                reader.join().unwrap()
+            }
+            "while served" => {
+                assert_eq!(rig.hub.types().unwrap(), [UTF8]);
+                desk.lock().copied_on_read = Some(owned(SECRET));
+                rig.hub.read(UTF8)
+            }
+            _ => {
+                assert_eq!(rig.hub.types().unwrap(), [UTF8]);
+                desk.copy(SECRET);
+                assert_eq!(rig.told(), [[UTF8, HINT]]);
+                rig.hub.read(UTF8)
+            }
+        };
+        if read.unwrap().as_deref() == Some(&b"hunter2"[..]) {
+            leaked.push(when);
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "the password was read as plain text: {leaked:?}"
+    );
+}
+
 /// What the desktop held before the session opened is for the watch to compare, not a copy,
 /// whether this side held something in a session before or not.
 #[test]
@@ -565,6 +624,7 @@ fn a_write_that_timed_out_is_withdrawn() {
         rig.settle();
         let want: &[u8] = if meanwhile { b"newer" } else { b"theirs" };
         assert_eq!(desk.pasted(UTF8), want);
+        assert_eq!(rig.hub.types().unwrap(), [UTF8]);
         assert_eq!(rig.hub.read(UTF8).unwrap().unwrap(), want);
         rig.hub.write(owned(COPY)).unwrap();
         assert_eq!(desk.pasted(UTF8), b"ours", "the next write is made");
@@ -629,7 +689,10 @@ fn a_hung_owner_fails_its_reader_alone() {
     rig.settle();
     let hub = rig.hub.clone();
     let start = Instant::now();
-    let reader = std::thread::spawn(move || hub.read(UTF8));
+    let reader = std::thread::spawn(move || {
+        hub.types()?;
+        hub.read(UTF8)
+    });
     desk.wait_for_call(&format!("read {UTF8}"));
     rig.hub.write(owned(COPY)).unwrap();
     assert!(start.elapsed() < Duration::from_secs(1));
