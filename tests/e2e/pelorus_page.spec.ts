@@ -15,6 +15,7 @@
 // draft: a prompt typed and not sent is there again when its tab is.
 // composition: the Enter that commits an input method's text sends nothing, also
 // as Safari reports it: after the composition's end, by its key code alone.
+// close: a dialog's close button is named in the page's language.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
@@ -124,4 +125,11 @@ test('composition', () => pelorusPage('composition', {}, async (page, res, sent)
     await enter({ isComposing: false, keyCode: 13 });
     await sleep(500);
     res.check('the next one sends the prompt', sent.length === 1, sent.length);
+}));
+
+test('close', () => pelorusPage('close', { locale: 'de-DE' }, async (page, res) => {
+    await page.getByRole('button', { name: 'Einstellungen' }).click();
+    await page.getByRole('dialog').waitFor({ timeout: 5000 });
+    const names = await page.locator('[data-slot="dialog-close"]').allInnerTexts();
+    res.check("a dialog's close button is named in German", names.length === 1 && names[0].trim() === 'Schlie\u00dfen', names);
 }));
