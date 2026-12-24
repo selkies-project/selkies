@@ -163,8 +163,14 @@ pub struct MappedEvent {
 /// Map one client control change onto the pad; `None` for a control the pad lacks.
 ///
 /// `client_value` is the control's new value: 0 or 1 for a button, -1.0 to 1.0 for an axis,
-/// 0.0 to 1.0 for a trigger button.
+/// 0.0 to 1.0 for a trigger button. One past that range is held to it, as applications size
+/// what they do by the range the pad declares, and one that is no number is the control at rest.
 pub fn map_event(client_index: u32, client_value: f64, is_button: bool) -> Option<MappedEvent> {
+    let client_value = if client_value.is_nan() {
+        0.0
+    } else {
+        client_value.clamp(if is_button { 0.0 } else { -1.0 }, 1.0)
+    };
     let (internal, ev_type, value, is_trigger, is_hat) = if is_button {
         if let Some((axis, direction)) = hat_of(client_index) {
             (

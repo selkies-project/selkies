@@ -225,6 +225,24 @@ fn mapper_event_semantics() {
             "client {index} = {value}"
         );
     }
+    let script: [(ClientChange, i32); 9] = [
+        ((0, 1e9, false), ABS_MAX_VAL),
+        ((0, -1e9, false), ABS_MIN_VAL),
+        ((6, 1e9, true), ABS_MAX_VAL),
+        ((6, -5.0, true), ABS_MIN_VAL),
+        ((6, f64::NAN, true), ABS_MIN_VAL),
+        ((0, f64::NAN, false), 0),
+        ((0, 1e9, true), 1),
+        ((0, -3.0, true), 0),
+        ((12, -1e30, true), 0),
+    ];
+    for ((index, value, is_button), want) in script {
+        assert_eq!(
+            map_event(index, value, is_button).unwrap().ev_value,
+            want,
+            "client {index} = {value} is held to what the control can report"
+        );
+    }
     assert!(map_event(7, 1.0, false).is_none(), "an axis the pad lacks");
     assert!(map_event(17, 1.0, true).is_none(), "a button the pad lacks");
     let hat = map_event(14, 1.0, true).unwrap();
