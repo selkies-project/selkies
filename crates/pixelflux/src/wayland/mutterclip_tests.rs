@@ -592,6 +592,20 @@ fn a_secret_its_owner_took_back_stays_gone_in_the_next_session() {
     );
 }
 
+/// Clearing drops this side's selection alone: a program's selection, which Mutter keeps and
+/// announces no change of, still reads as it was.
+#[test]
+fn a_clear_leaves_a_programs_selection_alone() {
+    let (rig, desk) = (Rig::new(), Desk::new());
+    let _session = rig.session(&desk);
+    desk.copy(&[(UTF8, b"theirs")]);
+    rig.told();
+    rig.hub.clear().unwrap();
+    assert_eq!(desk.pasted(UTF8), b"theirs");
+    assert_eq!(rig.hub.types().unwrap(), [UTF8]);
+    assert_eq!(rig.hub.read(UTF8).unwrap().as_deref(), Some(&b"theirs"[..]));
+}
+
 /// What the desktop held before the session opened is for the watch to compare, not a copy,
 /// whether this side held something in a session before or not.
 #[test]
