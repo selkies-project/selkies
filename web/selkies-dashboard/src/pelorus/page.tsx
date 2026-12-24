@@ -298,7 +298,7 @@ function Pane({ base, id, list, config, model, effort, client, onOpen }: { base:
 
 /** Renders the page; reads and writes only the Pelorus API under `base`. */
 export function PelorusPage({ base }: { base: string }) {
-  const { theme, setTheme } = useTheme();
+  const { resolvedTheme, setTheme } = useTheme();
   const [list, setList] = React.useState<ModelList | null>(null);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [choices, setChoices] = React.useState<Choices>(() => loadStored(CHOICES_KEY, { config: "", effort: "", models: {} }));
@@ -347,7 +347,7 @@ export function PelorusPage({ base }: { base: string }) {
 
   const themeToggle = (
     <Button variant="ghost" size="icon-sm" className="relative" aria-label={t("toggleThemeTitle")} title={t("toggleThemeTitle")}
-      onClick={() => setTheme(theme === "light" ? "dark" : "light")}>
+      onClick={() => setTheme(resolvedTheme === "light" ? "dark" : "light")}>
       <Sun className="size-4 scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90" />
       <Moon className="absolute size-4 scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0" />
     </Button>

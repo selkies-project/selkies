@@ -922,6 +922,13 @@ pub static SUITES: &[Suite] = &[
     },
     suite("e2e/apps_panel.spec.ts", "e2e", 600),
     Suite {
+        path: "e2e/pelorus_page.spec.ts",
+        tier: "e2e",
+        timeout: 300,
+        selectors: &["theme"],
+        name: None,
+    },
+    Suite {
         path: "e2e/dashboard_look.spec.ts",
         tier: "e2e",
         timeout: 1800,
