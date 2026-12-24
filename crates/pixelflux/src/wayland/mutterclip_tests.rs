@@ -559,6 +559,39 @@ fn a_read_never_gives_a_selection_its_caller_was_not_told_of() {
     );
 }
 
+/// Mutter's copy of a password stays hidden from the next session too: a page that reloads or
+/// reconnects opens a new remote-desktop session, whose worker is told of Mutter's copy as the
+/// owner it found, whether the password's program quit before the session before ended or after.
+#[test]
+fn a_secret_its_owner_took_back_stays_gone_in_the_next_session() {
+    let mut shown = Vec::new();
+    for quit in ["in the session", "between sessions"] {
+        let (rig, desk) = (Rig::new(), Desk::new());
+        let first = rig.session(&desk);
+        desk.copy(SECRET);
+        rig.told();
+        if quit == "in the session" {
+            desk.own(Owned::Nobody);
+            rig.told();
+        }
+        desk.end();
+        rig.settle();
+        drop(first);
+        let next = Desk::new();
+        next.own(Owned::Program(owned(&[(UTF8, b"hunter2")])));
+        let _second = rig.session(&next);
+        rig.told();
+        let types = rig.hub.types().unwrap();
+        if !types.is_empty() || rig.hub.read(UTF8).unwrap().is_some() {
+            shown.push((quit, types));
+        }
+    }
+    assert!(
+        shown.is_empty(),
+        "Mutter's copy of the password is shown: {shown:?}"
+    );
+}
+
 /// What the desktop held before the session opened is for the watch to compare, not a copy,
 /// whether this side held something in a session before or not.
 #[test]
