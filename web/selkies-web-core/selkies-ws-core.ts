@@ -1344,16 +1344,21 @@ const decoderConfigFor = (config: VideoDecoderConfig): VideoDecoderConfig =>
  * engine with no software decoder for the codec (Chromium without FFmpeg's
  * video decoders, as on 32-bit ARM Android) refuses the preference, not the
  * stream, so the preference is dropped rather than the codec. Null where the
- * engine refuses the stream.
+ * engine refuses the stream; one that gives no answer within
+ * `DECODER_PROBE_TIMEOUT_MS` refuses nothing, and the decoder is tried.
  * @param config A config from `decoderConfigFor`.
  * @returns
  */
 async function supportedDecoderConfig(config: VideoDecoderConfig): Promise<VideoDecoderConfig | null> {
-  if ((await VideoDecoder.isConfigSupported(config)).supported) return config;
+  const refused = (asked: VideoDecoderConfig): Promise<boolean> => Promise.race([
+    VideoDecoder.isConfigSupported(asked).then((support: VideoDecoderSupport): boolean => !support.supported),
+    new Promise<boolean>((resolve) => setTimeout((): void => resolve(false), DECODER_PROBE_TIMEOUT_MS)),
+  ]);
+  if (!(await refused(config))) return config;
   if (config.hardwareAcceleration !== 'prefer-software') return null;
   const plain = { ...config };
   delete plain.hardwareAcceleration;
-  if (!(await VideoDecoder.isConfigSupported(plain)).supported) return null;
+  if (await refused(plain)) return null;
   if (preferSoftwareDecode) {
     console.warn(`[decode] This browser has no software decoder for ${config.codec}; leaving the choice of decoder to it.`);
     rememberSoftwareDecode(false);
