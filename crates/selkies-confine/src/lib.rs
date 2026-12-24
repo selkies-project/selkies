@@ -13,30 +13,32 @@
 //! makes, so a route acts on a path a request names through the check or not at all. The routes
 //! that create, list, and pack do not act on that path either: [`FileRoot::open_dir_fd`] walks the
 //! components through directory descriptors, opening each relative to the one before and verifying
-//! where it landed from the descriptor itself (`/proc/self/fd`, the kernel's own record of the
-//! object, which a name swapped after the open cannot change), and the act is named through the
-//! held descriptor, so a symlink planted between the check and the act cannot steer it outside the
-//! root, the one case the string check cannot see. An in-tree symlink stays what it always was, a
-//! link the manager follows the way the resolved path did.
+//! where it landed from the descriptor itself (the system's own record of the object, which a name
+//! swapped after the open cannot change), and the act is named through the held descriptor, so a
+//! symlink planted between the check and the act cannot steer it outside the root, the one case the
+//! string check cannot see. An in-tree symlink stays what it always was, a link the manager follows
+//! the way the resolved path did.
 //!
-//! The routes that hand a file out (the index's download and listing, a printed document, a
-//! catalog icon) and the recording act on the canonical path the check resolved, by descriptor:
+//! The routes that hand a file out (the index's download and listing, a printed document, a catalog
+//! icon) and the recording act on the canonical path the check resolved, by descriptor:
 //! [`FileRoot::pin`] walks it from the root without following a link, since it holds none, and
-//! opens its entry `O_NOFOLLOW`, so what the check answered for is what they serve, list, take,
-//! or record into ([`Pinned`], [`FileRoot::pin_parent`]). An in-tree link a request names was
+//! opens its entry without following one, so what the check answered for is what they serve, list,
+//! take, or record into ([`Pinned`], [`FileRoot::pin_parent`]). An in-tree link a request names was
 //! followed by the check, so they act on its target.
+//!
+//! The rules are written once, here; how a name is opened relative to a directory and how a
+//! descriptor tells where it is are each system's (`linux.rs`, `windows.rs`).
+
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+mod os;
 
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use nix::errno::Errno;
-use nix::fcntl::{OFlag, open, openat};
-use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+pub use os::Handle;
 
 /// A component of a file-manager path resolved outside the root while the descriptor walk was
 /// following it: the refusal the resolved string path gives statically, raised for the one case
@@ -65,6 +67,7 @@ impl From<io::Error> for WalkError {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<nix::Error> for WalkError {
     fn from(e: nix::Error) -> Self {
         WalkError::Io(io::Error::from(e))
@@ -83,7 +86,7 @@ pub fn file_parts(rel: &str) -> Option<Vec<String>> {
     }
     let rel = rel.trim_matches(|c| c == '/' || c == '\\');
     let mut parts: Vec<&str> = Vec::new();
-    for component in rel.split('/') {
+    for component in rel.split(os::SEPARATORS) {
         match component {
             "" | "." => {}
             ".." => match parts.last() {
@@ -128,11 +131,6 @@ pub fn realpath(path: &Path) -> PathBuf {
     }
 }
 
-/// Where a descriptor's open really landed, from the kernel's record of it.
-fn fd_path(fd: &OwnedFd) -> io::Result<PathBuf> {
-    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-}
-
 /// A canonical path at or under a [`FileRoot`], as its confinement resolved a request's path.
 /// The confinement alone makes one, so what takes it cannot be handed a path no root checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,16 +146,16 @@ impl Confined {
 /// The entry a [`Confined`] path named when [`FileRoot::pin`] opened it, held by descriptor, so
 /// a name swapped since cannot change what the route acts on.
 ///
-/// The descriptor is `O_PATH`: pinning reads nothing, so it needs no permission the path's
-/// lookup did not, and every act goes through [`Pinned::proc_path`], which the kernel resolves
-/// to this object while checking the permissions an open of the path would.
+/// Pinning reads nothing, so it needs no permission the path's lookup did not. An act opens the
+/// held object ([`Pinned::open`], on Linux also [`Pinned::proc_path`]), and the system checks the
+/// permissions an open of the path would need.
 #[derive(Debug)]
 pub struct Pinned {
     path: Confined,
-    fd: OwnedFd,
+    fd: Handle,
     /// The directory the entry was opened in; `None` for the root itself.
-    dir: Option<OwnedFd>,
-    kind: SFlag,
+    dir: Option<Handle>,
+    file: bool,
     size: u64,
 }
 
@@ -169,7 +167,7 @@ impl Pinned {
 
     /// Whether the entry is a regular file.
     pub fn is_file(&self) -> bool {
-        self.kind == SFlag::S_IFREG
+        self.file
     }
 
     /// The entry's size when it was pinned.
@@ -177,18 +175,25 @@ impl Pinned {
         self.size
     }
 
-    /// `/proc/self/fd/N` for the held descriptor: a path to this object, whatever its name
-    /// leads to now, for the calls that take a path (`File::open`, `read_dir`, `ServeFile`).
-    pub fn proc_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+    /// Open the entry for reading, whatever its name leads to now.
+    pub fn open(&self) -> io::Result<std::fs::File> {
+        os::reopen(&self.fd)
     }
 
-    /// Remove the entry's name from the directory it was opened in.
+    /// `/proc/self/fd/N` for the held descriptor: a path to this object, whatever its name
+    /// leads to now, for the calls that take a path (`File::open`, `read_dir`, `ServeFile`).
+    #[cfg(target_os = "linux")]
+    pub fn proc_path(&self) -> PathBuf {
+        os::proc_path(&self.fd)
+    }
+
+    /// Remove the entry, a file: on Linux its name in the directory it was opened in, on Windows the
+    /// file itself, whatever its name is now.
     pub fn remove_file(&self) -> io::Result<()> {
         let (Some(dir), Some(leaf)) = (&self.dir, self.path.as_path().file_name()) else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        Ok(unlinkat(dir.as_fd(), leaf, UnlinkatFlags::NoRemoveDir)?)
+        os::remove(dir, leaf, &self.fd)
     }
 }
 
@@ -214,21 +219,12 @@ impl FileRoot {
     /// starts with the root's followed by the separator, so a sibling whose name extends the
     /// root's is not read as inside it. A root of `/` is a prefix that already ends in one.
     pub fn within(&self, resolved: &Path) -> bool {
-        let base = self.base.as_os_str().as_bytes();
-        let candidate = resolved.as_os_str().as_bytes();
-        if candidate == base {
-            return true;
-        }
-        let mut prefix = base.to_vec();
-        if prefix.last() != Some(&b'/') {
-            prefix.push(b'/');
-        }
-        candidate.starts_with(&prefix)
+        os::within(&self.base, resolved)
     }
 
-    /// Resolve a root-relative path to its canonical path at or under the root, or `None` when
-    /// it escapes. An empty path resolves to the root itself, which browse may name and the
-    /// routes that act refuse.
+    /// Resolve a root-relative path to its canonical path at or under the root, or `None` when it
+    /// escapes or a component is no name the system takes. An empty path resolves to the root
+    /// itself, which browse may name and the routes that act refuse.
     ///
     /// The confinement is the canonicalize-then-prefix comparison the static path checker
     /// recognizes: the parent of the leaf is canonicalized, and both it and the canonical leaf
@@ -238,6 +234,9 @@ impl FileRoot {
     /// validated.
     pub fn resolve_file_path(&self, rel: &str) -> Option<Confined> {
         let parts = file_parts(rel)?;
+        if !parts.iter().all(|part| os::is_name(part)) {
+            return None;
+        }
         let Some((leaf, dirs)) = parts.split_last() else {
             return Some(Confined(self.base.clone()));
         };
@@ -264,40 +263,29 @@ impl FileRoot {
         self.resolve_file_path(name)
     }
 
-    /// Open the directory `parts` names under the root as a descriptor, descending one
-    /// component per `openat`, each named relative to the descriptor before it and verified
-    /// from the descriptor it opened to rather than by the name it went in under.
+    /// Open the directory `parts` names under the root as a descriptor, descending one component at
+    /// a time, each named relative to the descriptor before it and verified from the descriptor it
+    /// opened to rather than by the name it went in under.
     ///
-    /// A symlinked component is followed the way the resolved string path followed it, and
-    /// what makes that safe where the string was not is the verification: `/proc/self/fd`
-    /// names where each open really landed. A component that resolves outside the root,
-    /// planted before the walk or in the instant of it, ends the walk with
-    /// [`WalkError::Escape`] instead of handing the caller an object to act outside with.
-    /// With `create`, a missing component is made in place first; what the walk itself
-    /// created is inside the descriptor it came from, so it needs no verification.
-    pub fn open_dir_fd(&self, parts: &[String], create: bool) -> Result<OwnedFd, WalkError> {
-        let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-        let mut fd = open(&self.base, dir_flags, Mode::empty())?;
+    /// A symlinked component is followed the way the resolved string path followed it, and what
+    /// makes that safe where the string was not is the verification: the descriptor says where each
+    /// open really landed. A component that resolves outside the root, planted before the walk or
+    /// in the instant of it, ends the walk with [`WalkError::Escape`] instead of handing the caller
+    /// an object to act outside with. With `create`, a missing component is made in place first;
+    /// what the walk itself created is inside the descriptor it came from, so it needs no
+    /// verification.
+    pub fn open_dir_fd(&self, parts: &[String], create: bool) -> Result<Handle, WalkError> {
+        let mut fd = os::open_root(&self.base)?;
         for part in parts {
-            if matches!(part.as_str(), "" | "." | "..") || part.contains('/') {
+            if !os::is_name(part) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("not a name component: {part:?}"),
                 )
                 .into());
             }
-            let opened = match openat(fd.as_fd(), part.as_str(), dir_flags, Mode::empty()) {
-                Ok(opened) => opened,
-                Err(nix::errno::Errno::ENOENT) if create => {
-                    match mkdirat(fd.as_fd(), part.as_str(), Mode::from_bits_truncate(0o777)) {
-                        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                    openat(fd.as_fd(), part.as_str(), dir_flags, Mode::empty())?
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let resolved = fd_path(&opened).unwrap_or_default();
+            let opened = os::open_dir(&fd, part, create)?;
+            let resolved = os::landed(&opened).unwrap_or_default();
             if !self.within(&resolved) {
                 return Err(WalkError::Escape(part.clone()));
             }
@@ -309,13 +297,13 @@ impl FileRoot {
     /// Open the directory `parts` names under the root as a descriptor, with the canonical
     /// path it opened to, or `None` when that sits outside the root.
     ///
-    /// The walk to the leaf verifies every intermediate component from the descriptor it
-    /// opened ([`FileRoot::open_dir_fd`]); the leaf itself is opened following symlinks and
-    /// verified the same way, so an in-tree link to another directory in the tree stays
-    /// listable the way the resolved string path allowed it while one resolving outside is
-    /// refused. `O_DIRECTORY` refuses a file or a FIFO before anything is read, so a FIFO
-    /// cannot hold the open waiting for a writer; the error is `NotADirectory`.
-    pub fn open_resolved_fd(&self, parts: &[String]) -> io::Result<Option<(OwnedFd, PathBuf)>> {
+    /// The walk to the leaf verifies every intermediate component from the descriptor it opened
+    /// ([`FileRoot::open_dir_fd`]); the leaf itself is opened following symlinks and verified the
+    /// same way, so an in-tree link to another directory in the tree stays listable the way the
+    /// resolved string path allowed it while one resolving outside is refused. The open refuses a
+    /// file or a FIFO before anything is read, so a FIFO cannot hold the open waiting for a writer;
+    /// the error is `NotADirectory`.
+    pub fn open_resolved_fd(&self, parts: &[String]) -> io::Result<Option<(Handle, PathBuf)>> {
         let (leaf, dirs) = match parts.split_last() {
             Some(split) => split,
             None => (&String::new(), parts),
@@ -328,10 +316,9 @@ impl FileRoot {
         let fd = if leaf.is_empty() {
             fd
         } else {
-            let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-            openat(fd.as_fd(), leaf.as_str(), flags, Mode::empty())?
+            os::open_dir(&fd, leaf, false)?
         };
-        let Ok(resolved) = fd_path(&fd) else {
+        let Ok(resolved) = os::landed(&fd) else {
             return Ok(None);
         };
         if !self.within(&resolved) {
@@ -340,17 +327,16 @@ impl FileRoot {
         Ok(Some((fd, resolved)))
     }
 
-    /// The directory `target` sits in, held by an `O_PATH` descriptor walked down from the
-    /// root one component at a time, no component followed through a link.
+    /// The directory `target` sits in, held by a descriptor walked down from the root one component
+    /// at a time, no component followed through a link.
     ///
-    /// `target` is canonical, so no directory on it was a link when the check resolved it: a
-    /// link met on the walk was swapped in since and ends it (`ENOTDIR`), as a component that
-    /// is missing or not a directory ends it the way the path's lookup would have failed.
-    /// `O_PATH` takes no more than the search permission that lookup takes, so a directory
-    /// that can be searched but not read is walked as the path was. Where the walk landed is
-    /// verified from the descriptor ([`fd_path`]), so a directory moved out of the root while
-    /// it ran is [`WalkError::Escape`].
-    pub fn pin_parent(&self, target: &Confined) -> Result<OwnedFd, WalkError> {
+    /// `target` is canonical, so no directory on it was a link when the check resolved it: a link
+    /// met on the walk was swapped in since and ends it, as a component that is missing or not a
+    /// directory ends it the way the path's lookup would have failed. The walk takes no more than
+    /// the search permission that lookup takes, so a directory that can be searched but not read is
+    /// walked as the path was. Where the walk landed is verified from the descriptor, so a
+    /// directory moved out of the root while it ran is [`WalkError::Escape`].
+    pub fn pin_parent(&self, target: &Confined) -> Result<Handle, WalkError> {
         match target.as_path().parent() {
             Some(dir) if self.within(dir) => self.pin_dir(dir),
             _ => Err(WalkError::Escape(target.as_path().display().to_string())),
@@ -358,59 +344,47 @@ impl FileRoot {
     }
 
     /// The directory `dir`, at or under the root, by the walk [`FileRoot::pin_parent`] takes.
-    fn pin_dir(&self, dir: &Path) -> Result<OwnedFd, WalkError> {
+    fn pin_dir(&self, dir: &Path) -> Result<Handle, WalkError> {
         let escape = || WalkError::Escape(dir.display().to_string());
         let rel = dir.strip_prefix(&self.base).map_err(|_| escape())?;
-        let mut fd = open(
-            &self.base,
-            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?;
-        let step = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let mut fd = os::pin_root(&self.base)?;
         for component in rel.components() {
             let Component::Normal(name) = component else {
                 return Err(escape());
             };
-            fd = openat(fd.as_fd(), name, step, Mode::empty())?;
+            fd = os::pin_dir(&fd, name)?;
         }
-        if !self.within(&fd_path(&fd).unwrap_or_default()) {
+        if !self.within(&os::landed(&fd).unwrap_or_default()) {
             return Err(escape());
         }
         Ok(fd)
     }
 
     /// The entry `target` names, held as a [`Pinned`]: its directory by
-    /// [`FileRoot::pin_parent`], then the entry relative to that descriptor, `O_PATH` and
-    /// `O_NOFOLLOW`, verified from its own descriptor like the walk.
+    /// [`FileRoot::pin_parent`], then the entry relative to that descriptor, no link followed,
+    /// verified from its own descriptor like the walk.
     ///
     /// `target` is canonical, so its own name was no link either, unless one left dangling,
-    /// which the path's open fails on too: a link there is refused (`ELOOP`), never followed.
-    /// `O_PATH` reads nothing, so a FIFO is held without waiting for a writer and a file that
-    /// cannot be read is held without reading it, and each is answered as its path was.
+    /// which the path's open fails on too: a link there is refused, never followed.
     pub fn pin(&self, target: &Confined) -> Result<Pinned, WalkError> {
         let (fd, dir) = match target.as_path().file_name() {
             Some(leaf) if target.as_path() != self.base => {
                 let dir = self.pin_parent(target)?;
-                let flags = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-                let fd = openat(dir.as_fd(), leaf, flags, Mode::empty())?;
-                if !self.within(&fd_path(&fd).unwrap_or_default()) {
+                let fd = os::pin_entry(&dir, leaf)?;
+                if !self.within(&os::landed(&fd).unwrap_or_default()) {
                     return Err(WalkError::Escape(target.as_path().display().to_string()));
                 }
                 (fd, Some(dir))
             }
             _ => (self.pin_dir(&self.base)?, None),
         };
-        let stat = fstat(&fd)?;
-        let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
-        if kind == SFlag::S_IFLNK {
-            return Err(WalkError::Io(Errno::ELOOP.into()));
-        }
+        let (file, size) = os::status(&fd)?;
         Ok(Pinned {
             path: target.clone(),
             fd,
             dir,
-            kind,
-            size: u64::try_from(stat.st_size).unwrap_or(0),
+            file,
+            size,
         })
     }
 
@@ -475,11 +449,15 @@ pub mod seam {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     //! The confinement primitives and the descriptor walk.
 
+    use super::os::landed;
     use super::*;
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use std::os::fd::AsFd;
     use std::os::unix::fs::symlink;
     use std::time::Duration;
 
@@ -603,7 +581,7 @@ mod tests {
             "a root of /"
         );
         let fd = slash.open_dir_fd(&parts(&["tmp"]), false).unwrap();
-        assert_eq!(fd_path(&fd).unwrap(), PathBuf::from("/tmp"));
+        assert_eq!(landed(&fd).unwrap(), PathBuf::from("/tmp"));
     }
 
     #[test]
@@ -616,7 +594,7 @@ mod tests {
         symlink(base.parent().unwrap(), base.join("away")).unwrap();
 
         let fd = root.open_dir_fd(&[], false).unwrap();
-        assert!(fd_path(&fd).unwrap().is_dir(), "an empty walk is the root");
+        assert!(landed(&fd).unwrap().is_dir(), "an empty walk is the root");
         assert!(matches!(
             root.open_dir_fd(&parts(&["missing"]), false),
             Err(WalkError::Io(_))
@@ -631,7 +609,7 @@ mod tests {
         );
         let fd = root.open_dir_fd(&parts(&["docs"]), false).unwrap();
         assert_eq!(
-            fd_path(&fd).unwrap().file_name().unwrap(),
+            landed(&fd).unwrap().file_name().unwrap(),
             "real",
             "an in-tree link is followed"
         );
@@ -769,5 +747,69 @@ mod tests {
         );
         std::fs::remove_dir_all(&base).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod everywhere {
+    //! What holds on every system, with no link in it.
+
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn a_pinned_file_is_read_whole_each_time_and_removed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let root = FileRoot::new(base.clone());
+        let made = root.open_dir_fd(&["docs".into(), "deep".into()], true);
+        assert_eq!(os::landed(&made.unwrap()).unwrap(), base.join("docs/deep"));
+        std::fs::write(base.join("docs/deep/a"), b"payload").unwrap();
+
+        let target = root.resolve_file_path("docs/deep/a").unwrap();
+        let pinned = root.pin(&target).unwrap();
+        assert!(pinned.is_file() && pinned.size() == 7);
+        let (mut first, mut second) = (pinned.open().unwrap(), pinned.open().unwrap());
+        let (mut start, mut whole) = ([0; 3], String::new());
+        first.read_exact(&mut start).unwrap();
+        second.read_to_string(&mut whole).unwrap();
+        assert_eq!((&start, whole.as_str()), (b"pay", "payload"));
+        drop((first, second));
+
+        pinned.remove_file().unwrap();
+        drop(pinned);
+        assert!(!base.join("docs/deep/a").exists());
+    }
+
+    #[test]
+    fn a_pinned_file_is_the_one_checked_after_another_takes_its_name() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let root = FileRoot::new(base.clone());
+        std::fs::write(base.join("report.txt"), b"payload").unwrap();
+        let target = root.resolve_file_path("report.txt").unwrap();
+        let pinned = root.pin(&target).unwrap();
+        std::fs::rename(base.join("report.txt"), base.join("kept.txt")).unwrap();
+        std::fs::write(base.join("report.txt"), b"another").unwrap();
+        let read = io::read_to_string(pinned.open().unwrap()).unwrap();
+        assert_eq!(read, "payload");
+    }
+
+    #[test]
+    fn a_directory_is_opened_as_one_and_a_missing_name_is_missing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let root = FileRoot::new(base.clone());
+        std::fs::write(base.join("plain.txt"), b"payload").unwrap();
+        let kind = |name: &str| root.open_resolved_fd(&[name.into()]).unwrap_err().kind();
+        assert_eq!(kind("plain.txt"), io::ErrorKind::NotADirectory);
+        assert_eq!(kind("absent"), io::ErrorKind::NotFound);
+        for name in ["", ".", "..", "a/b"] {
+            assert!(root.open_dir_fd(&[name.into()], true).is_err(), "{name:?}");
+        }
+        let top = root.pin(&root.resolve_file_path("").unwrap()).unwrap();
+        assert!(!top.is_file() && top.as_path() == base);
+        assert!(top.remove_file().is_err());
+        assert!(root.resolve_file_path("docs/../../x").is_none());
     }
 }

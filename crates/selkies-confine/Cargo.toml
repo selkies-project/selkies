@@ -18,8 +18,18 @@ workspace = true
 # The instant between the check and the act, where a dependent's test swaps a name (src/lib.rs, `seam`).
 seam = []
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
 
 [dev-dependencies]
 libc = "0.2"
