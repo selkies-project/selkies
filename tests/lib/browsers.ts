@@ -31,16 +31,16 @@ export const BROWSER_ARGS: readonly string[] = [
 ];
 
 /**
- * GStreamer's hardware VP8 and H.264 decoders, ranked out of the suites'
- * WebKit so it decodes both as CI's GPU-less runners do. Ranked above vp8dec,
- * the VP8 ones would paint WebRTC VP8 with GStreamer's default matrix for its
- * size whatever its RTP color space declares, a WebKit fault that fails the
- * color checks on a host with NVDEC or VA-API. The H.264 ones stand in a
+ * GStreamer's hardware VP8, VP9 and H.264 decoders, ranked out of the suites'
+ * WebKit so it decodes all three as CI's GPU-less runners do. Ranked above
+ * vp8dec, the VP8 ones would paint WebRTC VP8 with GStreamer's default matrix
+ * for its size whatever its RTP color space declares, a WebKit fault that
+ * fails the color checks on a host with NVDEC or VA-API. The others stand in a
  * plugin registry cached while the GPU could be seen: hidden since
  * (`CUDA_VISIBLE_DEVICES=`), they cannot open, and WebKit tells the page it
- * decodes no H.264 at all.
+ * decodes neither codec.
  */
-const WEBKIT_SOFTWARE_DECODERS = ['vp8', 'h264'].flatMap((c) => [`nv${c}dec:0`, `va${c}dec:0`, `v4l2sl${c}dec:0`]).join(',');
+const WEBKIT_SOFTWARE_DECODERS = ['vp8', 'vp9', 'h264'].flatMap((c) => [`nv${c}dec:0`, `va${c}dec:0`, `v4l2sl${c}dec:0`]).join(',');
 
 /**
  * A headless Chromium: Playwright's own, or the system Chrome `E2E_CHROME`
@@ -211,7 +211,7 @@ export const DECODER_ERROR_PATTERNS: readonly string[] = [
  * persistent profile that carries the OpenH264 plugin (the bundled one ships
  * without it, so the WebRTC answer rejects the video m-line) and the autoplay
  * and clipboard prefs, `prefs` on top; there is no browser apart from its
- * context then. WebKit is launched as Playwright ships it.
+ * context then. WebKit is `launchBrowser`'s.
  * @param engine The engine.
  * @param prefs Further Firefox prefs.
  * @returns The browser, null for Firefox, and the context.
@@ -223,6 +223,6 @@ export async function engineLaunch(engine: Engine, prefs?: Record<string, string
         return [b, await b.newContext({ viewport })];
     }
     if (engine === 'firefox') return [null, await firefoxPersistentContext({ viewport, ...(prefs ? { prefs } : {}) })];
-    const b = await webkit.launch({ headless: true });
+    const b = await launchBrowser('webkit');
     return [b, await b.newContext({ viewport })];
 }
