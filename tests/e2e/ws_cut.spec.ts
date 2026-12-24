@@ -28,7 +28,8 @@
 // while no socket is open gets its picture on the next one, a viewer's as a
 // session owner's. A reconnect that takes long gives the screen's wake lock back
 // and takes it again, and sound an embedder muted stays muted through it. The AudioContexts of the
-// sessions and the microphone captures before are let go of.
+// sessions and the microphone captures before are let go of. A microphone the
+// user chose in the browser's own prompt is the one the reconnect opens.
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
@@ -515,6 +516,51 @@ test('contexts let go', () => relayed('contexts', '', CONTEXTS_JS, async (res, p
     const after = await contexts();
     res.check('the microphone made contexts of its own', after.made >= 5, after);
     res.check("playback's context alone is left", await until(async () => (await contexts()).alive === 1, 5), await contexts());
+}));
+
+/**
+ * Answers a request that names no microphone with one that is not the default,
+ * as a user choosing it in the browser's prompt does, until that one is gone,
+ * and notes what each asked for and got.
+ */
+const PROMPT_JS = `(() => {
+  const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  window.__mics = [];
+  window.__micGone = false;
+  navigator.mediaDevices.getUserMedia = async (want) => {
+    const seen = { asked: want.audio.deviceId?.exact ?? null, got: null };
+    window.__mics.push(seen);
+    let deviceId = want.audio.deviceId;
+    if (window.__micGone) deviceId = deviceId && { exact: 'gone' };
+    else if (!deviceId) deviceId = { exact: (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput').at(-1).deviceId };
+    const stream = await ask({ ...want, audio: { ...want.audio, deviceId } });
+    seen.got = stream.getAudioTracks()[0].getSettings().deviceId;
+    return stream;
+  };
+})();`;
+
+test('microphone kept', () => relayed('microphone-kept', '', PROMPT_JS, async (res, page, relay) => {
+    interface Mic { asked: string | null; got: string | null }
+    const mics = (): Promise<Mic[]> => within(page.evaluate<Mic[]>('window.__mics'));
+    const opened = async (count: number): Promise<Mic[]> => {
+        await until(async () => { const all = await mics(); return all.length === count && all.at(-1)?.got !== null; }, 15);
+        await sleep(1000);
+        return mics();
+    };
+    const turn = (on: boolean): Promise<unknown> => post(page, `{type: 'pipelineControl', pipeline: 'microphone', enabled: ${on}}`);
+    await turn(true);
+    const [chosen] = await opened(1);
+    res.check('the prompt gives another microphone than the default', chosen?.asked === null && chosen.got !== null && chosen.got !== 'default', chosen);
+    relay.cut({ refuseS: 1 });
+    const again = (await opened(2)).at(1);
+    res.check('the reconnect opens that one', again?.asked === chosen?.got && again?.got === chosen?.got, again);
+    await within(page.evaluate('window.__micGone = true'));
+    relay.cut({ refuseS: 1 });
+    const gone = (await opened(4)).slice(2);
+    res.check('and the default one where it is gone', gone.length === 2 && gone[0].got === null && gone[1].asked === null && gone[1].got === 'default', gone);
+    await turn(false);
+    await turn(true);
+    res.check('the control asks for none', (await opened(5)).at(4)?.asked === null, (await mics()).at(4));
 }));
 
 for (const engine of ['chromium', 'firefox'] as const) {

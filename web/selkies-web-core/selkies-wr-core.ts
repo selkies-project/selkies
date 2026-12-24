@@ -3860,6 +3860,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * stops re-requesting a size the server cannot produce.
 			 */
 			webrtc.onccrate = (kbps: number): void => rememberCcStart(storageDisplayId, kbps);
+			webrtc.onmicrophoneended = (): void => setMicrophone(false);
 			webrtc.onprintdocument = (doc: PrintDocument): void => {
 				// A second display page is the same browser as the primary one.
 				if (printJobs && storageDisplayId === 'primary') void printJobs.announce(doc.name, doc.size_bytes);

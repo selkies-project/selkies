@@ -246,7 +246,58 @@ async function outputDeviceBlock(host: Host, res: Checks): Promise<void> {
     }
 }
 
+/**
+ * A microphone that goes away reports the control off, and turning it on again
+ * asks for the default device: no device was picked, so none is named.
+ */
+async function unpluggedBlock(host: Host, res: Checks, mode: string): Promise<void> {
+    const { url } = await host.start({ label: `${mode}-unplugged`, mode });
+    const [browser, page, errors] = await launch(url, mode);
+    try {
+        res.check('stream up', Boolean(await (mode === 'websockets' ? waitWsVideo(page) : waitWrVideo(page))));
+        await within(page.evaluate(() => {
+            const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+            navigator.mediaDevices.getUserMedia = async (want) => {
+                const html = document.documentElement;
+                const audio = want?.audio;
+                html.dataset.named = `${html.dataset.named ?? ''}${typeof audio === 'object' && audio.deviceId ? 'device ' : 'default '}`;
+                const stream = await ask(want);
+                const [track] = stream.getAudioTracks();
+                html.addEventListener('unplug', () => {
+                    track.stop();
+                    track.dispatchEvent(new Event('ended'));
+                }, { once: true });
+                return stream;
+            };
+        }));
+        await toggle(page, true);
+        res.check('the microphone reports active', await waitStatus(page, true), JSON.stringify(await statuses(page)));
+        await within(page.evaluate(() => document.documentElement.dispatchEvent(new Event('unplug'))));
+        res.check('an ended microphone reports inactive', await waitStatus(page, false, 5), JSON.stringify(await statuses(page)));
+        await toggle(page, false);
+        await waitStatus(page, false);
+        await toggle(page, true);
+        res.check('the control turns it on again', await waitStatus(page, true, 5), JSON.stringify(await statuses(page)));
+        const named = await page.locator('html').getAttribute('data-named');
+        res.check('neither request names a device', named === 'default default ', named);
+        res.check('no page errors', errors.length === 0, errors.join('; ').slice(0, 200));
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+}
+
 for (const mode of ['websockets', 'webrtc']) {
+    test(`unplugged-${mode}`, async () => {
+        const res = new Checks(`microphone-unplugged-${mode}`);
+        const host = new Host(suiteOf(import.meta.filename));
+        try {
+            await unpluggedBlock(host, res, mode);
+        } finally {
+            await host.close();
+        }
+        res.finish();
+    });
     test(mode, async () => {
         const res = new Checks(`microphone-${mode}`);
         const host = new Host(suiteOf(import.meta.filename));

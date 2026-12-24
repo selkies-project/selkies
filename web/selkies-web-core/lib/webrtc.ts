@@ -411,7 +411,9 @@ function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: st
  * `ondisplaysettings`, `ondisplayconfig`, and `onccrate` receive the payload of the data channel
  * message of the same kind, `onconnection` the server's verdict on this
  * page's connection, true while it is poor, `onpagevisibility` the
- * server's ask for this page's visibility (`page_visibility`), and `onstill`
+ * server's ask for this page's visibility (`page_visibility`),
+ * `onmicrophoneended` nothing, when the microphone's track ends by itself
+ * (the device unplugged, its permission taken back), and `onstill`
  * each of the still screen's updates (lib/still-overlay.ts), which the page
  * asks for with `_still,1` as the channel opens where it is set, and
  * `onsentecho` the number of each `_sent,<n>` the server echoed
@@ -471,6 +473,7 @@ export class WebRTCClient {
     onclipboardfiles!: ((message: Record<string, unknown>) => void) | null;
     onmediaplayer!: ((message: Record<string, unknown>) => void) | null;
     onccrate!: ((...args: [number]) => void) | null;
+    onmicrophoneended!: (() => void) | null;
     streams!: [kind: string, streams: readonly MediaStream[]][];
 	/**
 	 * @param signaling Signaling connection; its `onsdp` and `onice` are taken over.
@@ -612,6 +615,7 @@ export class WebRTCClient {
 
 		
 		this.onccrate = null;
+		this.onmicrophoneended = null;
 	}
 
 	/** Forwards a status message to `onstatus`. */
@@ -848,6 +852,11 @@ export class WebRTCClient {
 			}
 			this._micStream = stream;
 			const track = this._micStream!.getAudioTracks()[0];
+			if (track) {
+				track.addEventListener('ended', (): void => {
+					if (this._micStream === stream && this.onmicrophoneended !== null) this.onmicrophoneended();
+				});
+			}
 			if (this._uplinksReserved && this._micTransceiver && this._micTransceiver.sender && track) {
 				try {
 					await this._micTransceiver.sender.replaceTrack(track);

@@ -731,6 +731,13 @@ const MIC_BITRATE = 32000;
  */
 let currentSink = '';
 let preferredInputDeviceId: string | null = null;
+/**
+ * The microphone last captured, which the browser may have let the user choose
+ * in its own prompt. A start the page makes by itself (a reconnect, the
+ * session's demand) opens it again, or the default one where it is gone; a press
+ * of the control forgets it.
+ */
+let lastInputDeviceId: string | undefined;
 let preferredOutputDeviceId: string | null = null;
 let metricsIntervalId: number | null = null;
 let backpressureIntervalId: number | null = null;
@@ -6602,6 +6609,7 @@ function receiveMessage(event: Pick<MessageEvent<DashboardMessage>, 'origin' | '
         }
         pipelinesToggledByUser.add('microphone');
         micDemandRefused = false;
+        lastInputDeviceId = undefined;
         if (desiredState) {
           void startMicrophoneCapture();
         } else {
@@ -11616,7 +11624,10 @@ function setAudioSessionType(type: string): void {
  * Starts the microphone uplink: getUserMedia at 24 kHz mono with processing
  * on, the capture worklet, and the encode worker whose Opus frames go
  * straight onto the socket, so only encoded bytes cross the wire and the
- * server decodes in pcmflux. Blocked for shared viewers.
+ * server decodes in pcmflux. A track that ends (the device unplugged, its
+ * permission taken back) stops the uplink. Only a device the user picked in the
+ * dashboard is insisted on: the one used last gives way to the default one
+ * (`lastInputDeviceId`). Blocked for shared viewers.
  *
  * @param [askedByServer] The session asked rather than the user, so a refusal
  *   latches instead of raising a dialog.
@@ -11634,26 +11645,27 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
     return;
   }
   const pending = { withdrawn: false };
-  let constraints;
+  const ask = (deviceId: string | null | undefined): Promise<MediaStream> => navigator.mediaDevices.getUserMedia({
+    audio: {
+      deviceId: deviceId ? { exact: deviceId } : undefined,
+      sampleRate: 24000,
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    },
+    video: false
+  });
   try {
-    constraints = {
-      audio: {
-        deviceId: preferredInputDeviceId ? {
-          exact: preferredInputDeviceId
-        } : undefined,
-        sampleRate: 24000,
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true
-      },
-      video: false
-    };
     setAudioSessionType('play-and-record');
     micPending = pending;
     let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia(constraints);
+      stream = await ask(preferredInputDeviceId ?? lastInputDeviceId).catch((e: unknown): Promise<MediaStream> => {
+        // Not asked for as `ideal`: Chromium opens its default device over that.
+        if (pending.withdrawn || preferredInputDeviceId || !lastInputDeviceId || errorName(e) !== 'OverconstrainedError') throw e;
+        return ask(null);
+      });
     } finally {
       micPending = null;
     }
@@ -11663,11 +11675,8 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
       return;
     }
     micStream = stream;
-    const audioTracks = micStream.getAudioTracks();
-    if (audioTracks.length > 0) {
-      const settings = audioTracks[0].getSettings();
-      if (!preferredInputDeviceId && settings.deviceId) preferredInputDeviceId = settings.deviceId;
-    }
+    const [track] = stream.getAudioTracks();
+    if (track) lastInputDeviceId = track.getSettings().deviceId;
     if (micAudioContext && micAudioContext.state !== 'closed') await micAudioContext.close();
     micAudioContext = new AudioContext({
       sampleRate: 24000
@@ -11724,7 +11733,12 @@ async function startMicrophoneCapture(askedByServer: boolean = false): Promise<v
     micWorkletNode.port.onmessageerror = (event: MessageEvent): void => console.error("Error from mic worklet:", event);
     micSourceNode.connect(micWorkletNode);
     isMicrophoneActive = true;
-    postSidebarButtonUpdate();
+    const ended = (): void => {
+      if (micStream === stream) stopMicrophoneCapture();
+    };
+    if (track) track.addEventListener('ended', ended);
+    if (track && track.readyState === 'ended') ended();
+    else postSidebarButtonUpdate();
   } catch (error) {
     console.error('Failed to start microphone capture:', error);
     if (!askedByServer && !pending.withdrawn) alert(`Microphone error: ${String(errorName(error))} - ${String(messageOf(error))}`);
@@ -11928,6 +11942,7 @@ function cleanup(): void {
   cleanupJpegStripeQueue();
   clearAllVncStripeDecoders();
   preferredInputDeviceId = null;
+  lastInputDeviceId = undefined;
   preferredOutputDeviceId = null;
   status = 'connecting';
   loadingText = '';

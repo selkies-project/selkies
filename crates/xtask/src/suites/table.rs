@@ -432,6 +432,7 @@ pub static SUITES: &[Suite] = &[
             "wake lock",
             "muted",
             "contexts let go",
+            "microphone kept",
         ],
         name: None,
     },
@@ -743,7 +744,14 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/microphone.spec.ts",
         tier: "e2e",
         timeout: 600,
-        selectors: &["websockets", "webrtc", "output device", "taken over"],
+        selectors: &[
+            "websockets",
+            "webrtc",
+            "output device",
+            "taken over",
+            "unplugged-websockets",
+            "unplugged-webrtc",
+        ],
         name: None,
     },
     Suite {
