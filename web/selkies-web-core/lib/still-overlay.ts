@@ -50,8 +50,9 @@
  * its stream: in WebKit's Linux ports on a software GL, a canvas surface
  * allocated or drawn while the video's player waits for its first frame can
  * leave the player presenting nothing more while the stream keeps decoding.
- * Tiles that come before that frame are drawn once it is presented; a sink
- * that is not a `<video>` is presenting already.
+ * Tile draws and explicit refresh ends wait for that first frame and run
+ * in arrival order so an end cannot overtake its tiles. A reset discards
+ * both. Other sinks accept draws and refresh ends immediately.
  *
  * A tile is decoded off the page's thread before it is drawn, so a refresh's
  * tiles never hold back the clear of a change behind them. Chromium decodes
@@ -123,7 +124,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
   let container: HTMLElement | null = null;
   /** Whether the shown sink presents: it is not a `<video>`, or one that presented a frame of its stream. */
   let presented = false;
-  /** The draws of the tiles that came before that frame. */
+  /** The draws and refresh ends that came before that frame, in arrival order. */
   let waiting: (() => void)[] = [];
   /** The refresh whose tiles are decoding, and their draws, which its last tile runs together. */
   let refresh = -1;
@@ -188,7 +189,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     awaitFrame();
   };
 
-  /** Holds the canvas's draws, where the shown sink is a `<video>` that presented no frame yet, until it does. */
+  /** Discards pending draws and refresh ends and waits for the video sink's first frame if needed. */
   const awaitFrame = (): void => {
     waiting = [];
     const sink = shownSink();
@@ -277,6 +278,12 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
     if (!more) flush();
   };
 
+  /** An explicit refresh end waits behind its tiles until the video presents its first frame. */
+  const finish = (stamp: number): void => {
+    if (!presented) waiting.push((): void => finish(stamp));
+    else if (stamp === refresh) flush();
+  };
+
   /** Adds a part to the message being joined, and receives it once whole. */
   const join = (flags: number, part: Uint8Array<ArrayBuffer>): void => {
     if (flags & 1) parts = [];
@@ -301,7 +308,7 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
         return;
       }
       if (kind === 5 && data.byteLength >= 6) {
-        if (v.getUint32(2) === refresh) flush();
+        finish(v.getUint32(2));
         return;
       }
       if (data.byteLength < HEADER) return;
