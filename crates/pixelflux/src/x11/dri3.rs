@@ -1413,7 +1413,7 @@ where
             // The frame is the screen as the CopyArea finds it, so it is stamped as that is sent:
             // a later reading would leave out the wait for the blit, which is most of a frame's
             // latency under a GPU-bound client.
-            let grabbed_ns = crate::wayland::host::now_ns();
+            let grabbed_ns = crate::clock::now_ns();
             let (idx, after_blit) = match gpu.grab(want_cursor) {
                 Ok(i) => {
                     x_failures = 0;
@@ -1453,7 +1453,7 @@ where
                 );
             }
             decision.prepare(gpu.enc());
-            let encode_start_ns = crate::wayland::host::now_ns();
+            let encode_start_ns = crate::clock::now_ns();
             let result = if after_blit {
                 gpu.enc().encode_dmabuf_after_blit(
                     &dmabuf,
@@ -1493,7 +1493,7 @@ where
                         timing: FrameTiming {
                             capture_ns: grabbed_ns,
                             encode_start_ns,
-                            encode_end_ns: crate::wayland::host::now_ns(),
+                            encode_end_ns: crate::clock::now_ns(),
                         },
                         reference: gpu.enc().last_reference(),
                     }];

@@ -43,11 +43,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::geometry::{Physical, Rectangle};
 use image::ImageEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use rayon::prelude::*;
-use smithay::utils::{Physical, Rectangle};
 
+#[cfg(target_os = "linux")]
 use crate::computer_use::GpuReadback;
 
 /// Side of the square blocks damage, clears, and tiles are counted in, in pixels.
@@ -145,6 +146,10 @@ struct Job {
     rgba: bool,
     cancel: Arc<AtomicBool>,
 }
+
+/// No capture but the Wayland one hands its pixels over in bands the GPU reads back.
+#[cfg(not(target_os = "linux"))]
+pub enum GpuReadback {}
 
 /// A refresh for the encode thread, with the bands its pixels are still to be read from, in order,
 /// where the GPU held the frame.
@@ -656,6 +661,7 @@ fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>)
 
 /// Copy a job's pixels out of the GPU's buffers, as each of the `bands` they come in lands.
 /// False where the rest never comes, the refresh canceled if one failed.
+#[cfg(target_os = "linux")]
 fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
     let whole = job.stride * job.rect.size.h as usize;
     job.pixels.reserve_exact(whole);
@@ -671,6 +677,11 @@ fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
         }
     }
     true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gather(_: &mut Job, _: &mpsc::Receiver<GpuReadback>) -> bool {
+    false
 }
 
 /// A job's RGB tiles as PNGs, or none if canceled or the combined payload exceeds `max_bytes`.
@@ -1068,6 +1079,7 @@ mod tests {
     }
 
     /// `rect` of an RGBA `frame` as wide as `w`, as the GPU hands a band over once it crossed.
+    #[cfg(target_os = "linux")]
     fn band_of(frame: &[u8], w: i32, rect: Rectangle<i32, Physical>) -> GpuReadback {
         let rows: Vec<u8> = (rect.loc.y..rect.loc.y + rect.size.h)
             .flat_map(|y| {
@@ -1087,6 +1099,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_frame_the_gpu_holds_is_read_in_bands_and_sent_whole() {
         let (w, h) = (1920, 1080);
@@ -1136,6 +1149,7 @@ mod tests {
         assert_eq!(read.next_band(tick), Some(rect(48, 64, 16, 16)));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_read_a_change_gives_up_is_due_again_and_one_left_is_not() {
         let (w, h) = (1920, 1080);

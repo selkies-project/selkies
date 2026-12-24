@@ -524,7 +524,7 @@ impl AppPipeline {
         target_height: u32,
         damage: Damage,
     ) -> Result<Vec<EncodedStripe>, String> {
-        let capture_ns = crate::wayland::host::now_ns();
+        let capture_ns = crate::clock::now_ns();
         let (tw, th) = (
             align_even(target_width) as u32,
             align_even(target_height) as u32,
@@ -680,7 +680,7 @@ impl AppPipeline {
             return out;
         }
         self.record_path("host");
-        let capture_ns = crate::wayland::host::now_ns();
+        let capture_ns = crate::clock::now_ns();
         if self.mode != (InputMode::Host { rgba }) {
             self.settings.width = target_w;
             self.settings.height = target_h;
@@ -753,7 +753,7 @@ impl AppPipeline {
         } else {
             &[]
         };
-        let encode_start_ns = crate::wayland::host::now_ns();
+        let encode_start_ns = crate::clock::now_ns();
         let mut out = encode_cpu_from(
             &mut self.stripes,
             bgra,
@@ -825,7 +825,7 @@ impl AppPipeline {
             return Ok(Vec::new());
         }
         d.prepare(enc);
-        let encode_start_ns = crate::wayland::host::now_ns();
+        let encode_start_ns = crate::clock::now_ns();
         let res = match (d.send, frame) {
             (false, _) => enc.push_held(fc),
             (true, HwFrame::Dmabuf(dmabuf)) => {

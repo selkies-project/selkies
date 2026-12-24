@@ -37,6 +37,7 @@ impl DmaBufIdentity {
     /// Read the identity of the buffer behind `fd`: `fstat` supplies the inode and allocation
     /// size, and `desc` the modifier, geometry and layout. A failed `fstat` leaves the inode/size
     /// zero, which still combines with those.
+    #[cfg(target_os = "linux")]
     pub(crate) fn probe(fd: i32, desc: &DmabufDesc) -> Self {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let (dev, ino, size) = if unsafe { libc::fstat(fd, &mut st) } == 0 {
@@ -98,6 +99,7 @@ mod tests {
     /// `probe` reads a real fd deterministically and folds the description into the identity: the
     /// same fd and description yield equal identities, and changing the modifier, the geometry or
     /// a plane's place changes the identity even on the same fd.
+    #[cfg(target_os = "linux")]
     #[test]
     fn dmabuf_identity_probe_is_stable_and_parameterized() {
         use std::os::fd::AsRawFd;

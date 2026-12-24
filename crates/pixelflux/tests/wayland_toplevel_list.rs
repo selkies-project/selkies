@@ -11,6 +11,8 @@
 //! A binary of its own, the compositor being one per process, and ignored where cargo runs every
 //! test at once: `cargo test -p pixelflux --test wayland_toplevel_list -- --include-ignored`.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::os::unix::net::UnixStream;

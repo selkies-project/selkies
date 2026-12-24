@@ -1250,7 +1250,7 @@ fn encode_loop<F>(
         // SAFETY: the frame's surface maps `len` bytes at `ptr`, held for this frame as its
         // planes are below.
         let buf = unsafe { std::slice::from_raw_parts(frame.ptr, frame.len) };
-        let encode_start_ns = crate::wayland::host::now_ns();
+        let encode_start_ns = crate::clock::now_ns();
         pl.set_link_rate(controls.link_kbps.load(Ordering::Relaxed));
         // SAFETY: the planes belong to the surface this frame holds, which the capture does not
         // touch again until `settle` below returns it, or a later one once the session stops
@@ -2056,7 +2056,7 @@ where
                     height: cap_h,
                     stride,
                     generation: pool.generation(),
-                    captured_ns: crate::wayland::host::now_ns(),
+                    captured_ns: crate::clock::now_ns(),
                     changed,
                     complete: shared.is_some(),
                     planes: use_planes.then(|| &planes_pool[idx] as *const HostPlanes),

@@ -974,7 +974,7 @@ fn wayland_encode_loop<B: WlPayload>(
             if decision.send || encoder.holds_frame() {
                 let force_idr = decision.force_idr;
                 decision.prepare(encoder);
-                let encode_start_ns = wayland::host::now_ns();
+                let encode_start_ns = crate::clock::now_ns();
                 let outcome = if decision.send {
                     // A client's buffer may still be drawn into on the GPU when its commit
                     // arrives, and neither encoder waits on its fences itself.
@@ -1022,7 +1022,7 @@ fn wayland_encode_loop<B: WlPayload>(
                         hw_error_streak = 0;
                         hw_rebuilt = false;
                         if !data.is_empty() {
-                            let encode_end_ns = wayland::host::now_ns();
+                            let encode_end_ns = crate::clock::now_ns();
                             if cfg.host && wayland::host::trace() {
                                 eprintln!(
                                     "[HostTrace] output {} frame {} encoded +{:.2}ms {}B",
@@ -1165,7 +1165,7 @@ fn wayland_encode_loop<B: WlPayload>(
             if f.is_animated {
                 damage.push(Rectangle::new((0, 0).into(), (width, height).into()));
             }
-            let encode_start_ns = wayland::host::now_ns();
+            let encode_start_ns = crate::clock::now_ns();
             let frame_id = f.frame_id;
             let mut run = |rows: &[u8]| {
                 encoders::software::encode_cpu(
@@ -4217,7 +4217,7 @@ fn render_node_tick(
         });
 
     // The picture's capture time for the stats: compositing is this path's capture.
-    let composite_ns = wayland::host::now_ns();
+    let composite_ns = crate::clock::now_ns();
     let mut render_success = false;
     let mut screenshot_result = None;
     let mut render_sync = None;

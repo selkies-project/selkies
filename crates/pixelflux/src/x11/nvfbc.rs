@@ -1167,7 +1167,7 @@ where
                 continue;
             }
         };
-        let grabbed_ns = crate::wayland::host::now_ns();
+        let grabbed_ns = crate::clock::now_ns();
         if frame.device_ptr == 0 || frame.width == 0 || frame.height == 0 {
             continue;
         }
@@ -1293,7 +1293,7 @@ where
         }
         let mut delivered = false;
         if decision.send {
-            let encode_start_ns = crate::wayland::host::now_ns();
+            let encode_start_ns = crate::clock::now_ns();
             if let Some(q) = decision.hold_qp {
                 gpu.encoder.hold_quantizer(q, decision.hold_band);
             }
@@ -1350,7 +1350,7 @@ where
                         timing: FrameTiming {
                             capture_ns: grabbed_ns,
                             encode_start_ns,
-                            encode_end_ns: crate::wayland::host::now_ns(),
+                            encode_end_ns: crate::clock::now_ns(),
                         },
                         reference: gpu.encoder.last_reference(),
                     }];

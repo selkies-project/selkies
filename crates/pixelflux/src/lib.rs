@@ -61,12 +61,18 @@ use std::thread;
 use std::time::Duration;
 
 /// Capture-agnostic push-frame encoding pipeline for applications embedding `pixelflux`.
+#[cfg(target_os = "linux")]
 pub mod app_pipeline;
+#[cfg(target_os = "linux")]
 pub use app_pipeline::AppPipeline;
 /// The GPU surface an application's host frames are drawn into at the stream's size.
+#[cfg(target_os = "linux")]
 mod app_surface;
 /// The handle a consumer captures a screen with, on either backend.
+#[cfg(target_os = "linux")]
 mod capture;
+/// The clock frames are stamped with.
+mod clock;
 /// Encoder backends and the codec identities, wire framing, and rate-control policy they share.
 pub mod encoders;
 /// The one error type the public API returns.
@@ -81,14 +87,19 @@ pub mod log;
 mod python;
 
 /// The Anthropic Computer Use actions for AI agent desktop control.
+#[cfg(target_os = "linux")]
 pub mod computer_use;
+/// The rectangles damage is measured in.
+pub mod geometry;
 /// Per-block stillness and cleanliness of a region, for refining blocks while others move.
 pub mod ledger;
 /// When a capture is due a frame, shared by the X11 and Wayland backends.
 pub mod pace;
 /// Built-in MP4 recorder: independent capture-to-file with API/env/REST control.
+#[cfg(target_os = "linux")]
 pub mod recorder;
 /// Unix-socket H.264 recording fan-out for external capture tools.
+#[cfg(target_os = "linux")]
 pub mod recording_sink;
 /// Which GPU renders and encodes.
 mod render_node;
@@ -101,32 +112,39 @@ pub mod sink;
 /// The exact pixels of a still screen, laid over a 4:2:0 video stream.
 pub mod still;
 /// Kernel uinput devices, the first rung of host-capture input injection.
+#[cfg(target_os = "linux")]
 pub mod uinput;
 /// Headless Wayland compositor and cursor rendering.
+#[cfg(target_os = "linux")]
 pub mod wayland;
 /// The window policy interface a window manager implements for the compositor.
 pub mod wm;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod cleanup_bench;
 /// Screen content the benchmarks and the cleanup measurements draw.
 #[doc(hidden)]
 pub mod fixtures;
 /// Multi-GPU NVENC device filtering via kernel ioctl.
+#[cfg(target_os = "linux")]
 pub mod nvgpufilter;
 /// Frame-processing policy shared by the X11 and Wayland backends.
 pub mod pipeline;
 /// Run-time libpipewire binding and SPA pod encoding shared by the webcam sink and host capture.
+#[cfg(target_os = "linux")]
 pub mod pipewire;
 /// The session's runtime directory, or this user's own where none is set.
+#[cfg(target_os = "linux")]
 pub mod runtime_dir;
 /// X11/XShm capture loop, stripe dispatch, and per-stripe change detection.
+#[cfg(target_os = "linux")]
 pub mod x11;
 
 pub mod webcam;
 
-#[cfg(feature = "computer-use-server")]
+#[cfg(all(target_os = "linux", feature = "computer-use-server"))]
 pub use capture::start_computer_use;
+#[cfg(target_os = "linux")]
 pub use capture::{
     ScreenCapture, StreamInfo, StreamStats, recording_status, screenshot_png, shutdown,
     start_recording, start_recording_screens, stop_recording,
@@ -134,12 +152,14 @@ pub use capture::{
 pub use encoders::nvenc;
 pub use encoders::software::StripeState;
 pub use render_node::{hardware_encoders, render_node_name, render_node_path};
+#[cfg(target_os = "linux")]
 pub use wayland::compositor::{
     Compositor, OutputDesc, ThreadCommand, WaylandGpuProbe, WindowDesc, XWAYLAND_VAR, desktop_mode,
     desktop_view, ensure_compositor, ensure_wayland_display, install_window_policy,
     probe_wayland_gpu, running_compositor, start_xwayland, wayland_display_name, window_request,
 };
 
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
@@ -157,6 +177,7 @@ fn get_process_rss_bytes() -> usize {
 
 /// Blocks actually allocated, not apparent size, so a sparse file is not reported as
 /// memory the process took. Feeds the debug log line only.
+#[cfg(target_os = "linux")]
 fn shm_usage_in(dir: &str) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let mut total_size = 0;
@@ -170,6 +191,7 @@ fn shm_usage_in(dir: &str) -> u64 {
     total_size
 }
 
+#[cfg(target_os = "linux")]
 fn get_shm_usage_bytes() -> u64 {
     shm_usage_in("/dev/shm")
 }
@@ -516,6 +538,7 @@ pub struct PenSample {
 
 /// `memfd_create(2)` through the raw system call: glibc wraps it only from 2.27, and the wheels
 /// hold to the glibc 2.17 manylinux floor. The descriptor, or -1 with `errno` set.
+#[cfg(target_os = "linux")]
 pub(crate) fn memfd_create(name: &std::ffi::CStr, flags: libc::c_uint) -> libc::c_int {
     unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags) as libc::c_int }
 }
@@ -843,6 +866,7 @@ mod join_tests {
 /// level within the daemon's own bounds to any process of the seat. A host without rtkit,
 /// or without a system bus at all as a container is, leaves the thread at the default, said
 /// once in the log.
+#[cfg(target_os = "linux")]
 pub(crate) fn boost_thread_priority(nice: libc::c_int) {
     static RTKIT: OnceLock<zbus::Result<zbus::Connection>> = OnceLock::new();
     static REFUSED: std::sync::Once = std::sync::Once::new();
@@ -1002,7 +1026,7 @@ mod annexb_frame_type_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod shm_usage_tests {
     //! What the session reports as its /dev/shm usage: allocated blocks, so a sparse
     //! file is not counted as memory anyone holds.

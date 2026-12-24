@@ -162,16 +162,6 @@ impl HostFrame {
     }
 }
 
-/// CLOCK_MONOTONIC in nanoseconds, the clock PipeWire stamps frames with.
-pub(crate) fn now_ns() -> i64 {
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
-    t.tv_sec * 1_000_000_000 + t.tv_nsec
-}
-
 /// `PIXELFLUX_HOST_TRACE` set: log every host frame's age on arrival and once encoded.
 pub(crate) fn trace() -> bool {
     static ON: std::sync::LazyLock<bool> =
@@ -4432,7 +4422,7 @@ fn capture_loop(
                 width: fw,
                 height: fh,
                 damage,
-                stamp_ns: now_ns(),
+                stamp_ns: crate::clock::now_ns(),
             },
             SlotBuffer::Cpu {
                 map,
@@ -4452,7 +4442,7 @@ fn capture_loop(
                 width: fw,
                 height: fh,
                 damage,
-                stamp_ns: now_ns(),
+                stamp_ns: crate::clock::now_ns(),
             },
         };
         if !frames.send(out) {
@@ -4801,7 +4791,7 @@ fn capture_loop_ext(
                 width: cw,
                 height: ch,
                 damage,
-                stamp_ns: now_ns(),
+                stamp_ns: crate::clock::now_ns(),
             },
             SlotBuffer::Cpu {
                 map,
@@ -4821,7 +4811,7 @@ fn capture_loop_ext(
                 width: cw,
                 height: ch,
                 damage,
-                stamp_ns: now_ns(),
+                stamp_ns: crate::clock::now_ns(),
             },
         };
         if !frames.send(out) {

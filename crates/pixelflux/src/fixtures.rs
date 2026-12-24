@@ -10,7 +10,7 @@
 //! measurements (`cleanup_bench`) and the encode benchmarks (`benches/encode.rs`) drive the
 //! pipeline with them; nothing in a capture reads them.
 
-use smithay::utils::{Physical, Rectangle};
+use crate::geometry::{Physical, Rectangle};
 
 /// A document taller than the screen: dense text in a few colors on white, a title bar, and a
 /// gradient side panel, so a scroll moves detail an encoder has to spend on.

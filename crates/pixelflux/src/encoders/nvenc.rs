@@ -28,12 +28,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use libloading::{Library, Symbol};
+#[cfg(target_os = "linux")]
 use smithay::backend::allocator::dmabuf::Dmabuf;
 
 use super::client_pins::{ClientPins, HostRegister, RowsOwner};
@@ -42,6 +44,7 @@ use super::codec::{
     av1_level, h264_dpb_frames, h264_level, h265_dpb_frames, h265_level, h265_tier,
     push_video_header,
 };
+#[cfg(target_os = "linux")]
 use super::dmabuf::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DmabufDesc,
 };
@@ -596,6 +599,7 @@ enum DmaBufInput {
 /// The fourcc a dmabuf is described with for CUDA's EGL import: the alpha-carrying twin of an
 /// X-format, since the NVIDIA driver refuses XRGB/XBGR images there while the bytes lie identically
 /// and NVENC ignores the alpha channel of ARGB/ABGR input.
+#[cfg(target_os = "linux")]
 fn egl_import_fourcc(code: u32) -> u32 {
     match code {
         DRM_FORMAT_XRGB8888 => DRM_FORMAT_ARGB8888,
@@ -604,6 +608,7 @@ fn egl_import_fourcc(code: u32) -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fourcc_nvenc_format(code: u32) -> Option<NV_ENC_BUFFER_FORMAT> {
     match code {
         DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888 => {
@@ -1055,6 +1060,7 @@ pub(crate) fn probe_codecs(encode_node_index: i32) -> Result<Vec<(Codec, super::
     let cuda = std::mem::ManuallyDrop::new(NvencEncoder::load_cuda()?);
     let nvenc_lib = std::mem::ManuallyDrop::new(NvencEncoder::load_nvenc()?);
     nvenc_negotiate(&nvenc_lib);
+    #[cfg(target_os = "linux")]
     crate::nvgpufilter::install();
     unsafe {
         let res = (cuda.cuInit)(0);
@@ -2307,6 +2313,7 @@ impl NvencEncoder {
         let nvenc_lib = Arc::new(Self::load_nvenc()?);
         nvenc_negotiate(&nvenc_lib);
 
+        #[cfg(target_os = "linux")]
         crate::nvgpufilter::install();
 
         type Libraries = (
@@ -2930,7 +2937,7 @@ impl NvencEncoder {
                 dmabuf_cache: HashMap::new(),
                 external_inputs: Vec::new(),
                 pinned_hosts: HashMap::new(),
-                client_pins: ClientPins::default(),
+                client_pins: ClientPins::new(),
                 cuda,
                 egl,
                 _nvenc_lib: nvenc_lib,
@@ -4584,6 +4591,7 @@ impl NvencEncoder {
     ///
     /// The dmabuf fd is read out before the context is pushed so an early `?` return cannot leave the
     /// CUDA context stack imbalanced.
+    #[cfg(target_os = "linux")]
     pub fn encode(
         &mut self,
         dmabuf: &Dmabuf,
@@ -4596,6 +4604,7 @@ impl NvencEncoder {
     }
 
     /// Encode one Linux DRM-PRIME DMA-BUF described by [`DmabufDesc`] in place.
+    #[cfg(target_os = "linux")]
     pub fn encode_desc(
         &mut self,
         dmabuf: &DmabufDesc,
@@ -4611,6 +4620,7 @@ impl NvencEncoder {
     /// (`blit_semaphore_fd`), so it runs on the GPU right behind the blit instead of after the
     /// CPU has learnt of it. NVENC reads its input on the default stream, as the copy and the
     /// convert do, so one wait there orders all of it.
+    #[cfg(target_os = "linux")]
     pub fn encode_after_blit(
         &mut self,
         dmabuf: &Dmabuf,
@@ -4623,6 +4633,7 @@ impl NvencEncoder {
     }
 
     /// [`Self::encode_desc`], waiting on the GPU blit semaphore from [`Self::blit_semaphore_fd`].
+    #[cfg(target_os = "linux")]
     pub fn encode_desc_after_blit(
         &mut self,
         dmabuf: &DmabufDesc,
@@ -4636,6 +4647,7 @@ impl NvencEncoder {
     /// A new semaphore for the X server to signal after a blit and `encode_after_blit` to wait
     /// on: made on this session's GPU, imported into its context in place of any earlier one,
     /// and returned as the fd the server imports.
+    #[cfg(target_os = "linux")]
     pub fn blit_semaphore_fd(&mut self) -> Result<std::os::fd::OwnedFd, String> {
         use std::os::fd::IntoRawFd;
         unsafe {
@@ -4678,6 +4690,7 @@ impl NvencEncoder {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn encode_frame(
         &mut self,
         dmabuf: &DmabufDesc,
@@ -5698,7 +5711,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod gpu_tests {
     use super::*;
     use crate::encoders::reference::REFERENCE_FRAMES;
@@ -11221,6 +11234,7 @@ mod decision_tests {
     /// The dmabuf fourcc picks the NVENC packed format with the same byte order: XR24 / AR24 are
     /// B,G,R,A in memory and so NVENC `ARGB`; XB24 / AB24 are R,G,B,A and so `ABGR`; anything else
     /// has no packed 8-bit NVENC equivalent.
+    #[cfg(target_os = "linux")]
     #[test]
     fn fourcc_selects_nvenc_byte_order() {
         use smithay::backend::allocator::Fourcc;
@@ -11248,6 +11262,7 @@ mod decision_tests {
     }
 
     /// The EGL import names X-formats by their alpha twin and leaves everything else alone.
+    #[cfg(target_os = "linux")]
     #[test]
     fn egl_import_names_alpha_twins() {
         use smithay::backend::allocator::Fourcc;
