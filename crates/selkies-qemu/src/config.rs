@@ -44,6 +44,8 @@ Bridge options:
   --pulse-server SERVER     PulseAudio server [PULSE_SERVER]
   --microphone              Enable QEMU AudioInListener in PulseAudio mode
   --no-clipboard            Disable QEMU D-Bus clipboard bridging
+  --no-usbredir             Disable native QEMU D-Bus usbredir chardev attachment
+  --webcam-socket PATH      Selkies webcam socket or MJPEG source [XDG_RUNTIME_DIR/selkies_webcam0.sock]
   --no-dmabuf               Disable zero-copy DMA-BUF scanouts
   --no-shm                  Disable zero-copy shared-memory scanouts
   --fixed-resolution WxH    Lock Selkies manual resolution in integrated mode or --print-selkies-env
@@ -127,6 +129,8 @@ pub struct Config {
     pub pulse_server: Option<String>,
     pub microphone: bool,
     pub clipboard: bool,
+    pub usbredir: bool,
+    pub webcam_socket: Option<PathBuf>,
     pub dmabuf: bool,
     pub shared_map: bool,
     pub fixed_resolution: Option<(u32, u32)>,
@@ -169,6 +173,8 @@ impl Config {
         let mut pulse_server = nonempty(env("PULSE_SERVER"));
         let mut microphone = parse_bool(env("QEMU_MICROPHONE").as_deref().unwrap_or("false"))?;
         let mut clipboard = !parse_bool(env("QEMU_NO_CLIPBOARD").as_deref().unwrap_or("false"))?;
+        let mut usbredir = !parse_bool(env("QEMU_NO_USBREDIR").as_deref().unwrap_or("false"))?;
+        let mut webcam_socket = nonempty(env("QEMU_WEBCAM_SOCKET")).map(PathBuf::from);
         let mut dmabuf = !parse_bool(env("QEMU_DBUS_NO_DMABUF").as_deref().unwrap_or("false"))?;
         let mut shared_map =
             !parse_bool(env("QEMU_DBUS_NO_SHARED_MAP").as_deref().unwrap_or("false"))?;
@@ -230,6 +236,8 @@ impl Config {
                 "pulse-server" => pulse_server = nonempty(Some(value(name)?)),
                 "microphone" => microphone = parse_optional_bool(inline.as_deref())?,
                 "no-clipboard" => clipboard = !parse_optional_bool(inline.as_deref())?,
+                "no-usbredir" => usbredir = !parse_optional_bool(inline.as_deref())?,
+                "webcam-socket" => webcam_socket = nonempty(Some(value(name)?)).map(PathBuf::from),
                 "no-dmabuf" => dmabuf = !parse_optional_bool(inline.as_deref())?,
                 "no-shm" => shared_map = !parse_optional_bool(inline.as_deref())?,
                 "print-selkies-env" => print_selkies_env = parse_optional_bool(inline.as_deref())?,
@@ -281,6 +289,7 @@ impl Config {
                 microphone,
                 pulse_server,
                 clipboard,
+                usbredir,
                 fixed_resolution,
                 format: env_format,
             })));
@@ -305,6 +314,8 @@ impl Config {
             pulse_server,
             microphone,
             clipboard,
+            usbredir,
+            webcam_socket,
             dmabuf,
             shared_map,
             fixed_resolution,
@@ -347,6 +358,7 @@ impl Config {
             microphone: self.microphone,
             pulse_server: self.pulse_server.clone(),
             clipboard: self.clipboard,
+            usbredir: self.usbredir,
             fixed_resolution: self.fixed_resolution,
             format: EnvFormat::Dotenv,
         }
@@ -366,6 +378,16 @@ impl Config {
             .as_ref()
             .map(|dir| dir.join(display))
             .ok_or_else(|| "XDG_RUNTIME_DIR is required for a named Wayland display".to_owned())
+    }
+
+    /// Resolves the webcam MJPEG/`SKWC` source path, preferring `--webcam-socket` /
+    /// `QEMU_WEBCAM_SOCKET` and falling back to `<runtime-dir>/selkies_webcam0.sock`.
+    pub fn resolved_webcam_socket_path(&self) -> Option<PathBuf> {
+        self.webcam_socket.clone().or_else(|| {
+            self.runtime_dir
+                .as_ref()
+                .map(|dir| dir.join("selkies_webcam0.sock"))
+        })
     }
 }
 
@@ -478,6 +500,11 @@ mod tests {
         assert!(!config.dmabuf);
         assert!(config.shared_map);
         assert!(!config.clipboard);
+        assert!(config.usbredir);
+        assert_eq!(
+            config.resolved_webcam_socket_path(),
+            Some(PathBuf::from("/runtime/selkies_webcam0.sock"))
+        );
         assert!(config.microphone);
         assert_eq!(config.audio_mode, AudioMode::Null);
         assert_eq!(

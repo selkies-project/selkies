@@ -64,6 +64,7 @@ pub struct ProfileRequest {
     pub microphone: bool,
     pub pulse_server: Option<String>,
     pub clipboard: bool,
+    pub usbredir: bool,
     pub fixed_resolution: Option<(u32, u32)>,
     pub format: EnvFormat,
 }
@@ -75,6 +76,7 @@ pub struct DetectedCapabilities {
     pub audio_out: bool,
     pub audio_in: bool,
     pub clipboard: bool,
+    pub webcam: bool,
     pub fixed_resolution: Option<(u32, u32)>,
 }
 
@@ -95,6 +97,7 @@ pub async fn resolve_capabilities(
             audio_out,
             audio_in: audio_out && request.microphone,
             clipboard: request.clipboard,
+            webcam: false,
             fixed_resolution: request.fixed_resolution,
         });
     };
@@ -144,14 +147,18 @@ pub async fn resolve_capabilities(
         }
     };
 
+    let webcam = request.usbredir && probe.has_usbredir_webcam;
+
     info!(
         target: "qemu",
-        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}",
+        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}, usbredir_hid={}, usbredir_webcam={}",
         probe.vm.name,
         probe.graphic_consoles,
         audio_out,
         audio_in,
-        clipboard
+        clipboard,
+        request.usbredir && probe.has_usbredir_hid,
+        webcam
     );
 
     Ok(DetectedCapabilities {
@@ -159,6 +166,7 @@ pub async fn resolve_capabilities(
         audio_out,
         audio_in,
         clipboard,
+        webcam,
         fixed_resolution: request.fixed_resolution,
     })
 }
@@ -191,8 +199,6 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_ENABLE_PLAYER2", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER3", "false".to_owned()),
         ("SELKIES_ENABLE_PLAYER4", "false".to_owned()),
-        ("SELKIES_WEBCAM_ENABLED", "false|locked".to_owned()),
-        ("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false".to_owned()),
         ("SELKIES_FILE_TRANSFERS", "none".to_owned()),
         ("SELKIES_FILE_DIALOGS", "false".to_owned()),
         ("SELKIES_UI_SIDEBAR_SHOW_FILES", "false".to_owned()),
@@ -239,6 +245,15 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
     // `selkies-qemu` currently bridges UTF-8 text selections only.
     pairs.push(("SELKIES_ENABLE_BINARY_CLIPBOARD", "false|locked".to_owned()));
 
+    if caps.webcam {
+        pairs.push(("SELKIES_WEBCAM_ENABLED", "true".to_owned()));
+        pairs.push(("SELKIES_WEBCAM_PIXEL_FORMAT", "MJPEG".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "true".to_owned()));
+    } else {
+        pairs.push(("SELKIES_WEBCAM_ENABLED", "false|locked".to_owned()));
+        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false".to_owned()));
+    }
+
     if let Some((width, height)) = caps.fixed_resolution {
         pairs.push(("SELKIES_MANUAL_RESOLUTION", "true|locked".to_owned()));
         pairs.push(("SELKIES_MANUAL_WIDTH", width.to_string()));
@@ -275,6 +290,7 @@ mod tests {
             audio_out: false,
             audio_in: false,
             clipboard: false,
+            webcam: false,
             fixed_resolution: None,
         };
         let rendered = render_selkies_env(&caps, EnvFormat::Dotenv);
@@ -313,6 +329,7 @@ mod tests {
             audio_out: true,
             audio_in: true,
             clipboard: true,
+            webcam: true,
             fixed_resolution: Some((1920, 1080)),
         };
         let rendered = render_selkies_env(&caps, EnvFormat::Shell);
@@ -324,6 +341,9 @@ mod tests {
             "export SELKIES_ENABLE_CLIPBOARD='true'",
             "export SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD='true'",
             "export SELKIES_ENABLE_BINARY_CLIPBOARD='false|locked'",
+            "export SELKIES_WEBCAM_ENABLED='true'",
+            "export SELKIES_WEBCAM_PIXEL_FORMAT='MJPEG'",
+            "export SELKIES_UI_SIDEBAR_SHOW_WEBCAM='true'",
             "export SELKIES_MANUAL_RESOLUTION='true|locked'",
             "export SELKIES_MANUAL_WIDTH='1920'",
             "export SELKIES_MANUAL_HEIGHT='1080'",

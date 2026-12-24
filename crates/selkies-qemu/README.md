@@ -68,6 +68,38 @@ header.
   report a copy without text, an image, though it counts it: after several in
   a row, the next few host copies do not reach the guest.
 
+## Zero-driver USB redirection (`usbredir` over D-Bus chardevs)
+
+When QEMU exports `org.qemu.usbredir*` D-Bus chardevs (`-chardev dbus,id=...,name=org.qemu.usbredir.<kind>`),
+`selkies-qemu` automatically discovers them via `org.freedesktop.DBus.ObjectManager` on
+`/org/qemu/Display1`, hands over a Unix socket pair via `org.qemu.Display1.Chardev.Register(fd)`,
+and speaks the SPICE `usbredir` v0.7+ protocol directly without any guest drivers or extra Unix
+sockets on disk:
+
+- **1000 Hz Composite HID (`org.qemu.usbredir.hid` / `org.qemu.usbredir.input` / `org.qemu.usbredir`):**
+  exposes a USB 2.0 high-speed boot keyboard (`EP 0x81`), 5-button absolute tablet with vertical
+  wheel + horizontal AC Pan (`EP 0x82`), and 5-button 16-bit relative mouse (`EP 0x83`), all polled
+  at 1000 Hz (`bInterval = 4`). Pre-boot (BIOS/UEFI/GRUB) and disconnect paths fall back
+  transparently to QEMU's D-Bus `Keyboard`/`Mouse` interfaces.
+- **UVC 1.10 MJPEG Webcam (`org.qemu.usbredir.webcam`):** exposes a USB 2.0 high-speed UVC 1.10
+  MJPEG camera (`640x480` and `1280x720` @ 30 fps over bulk IN `EP 0x81`), automatically unlocking
+  `SELKIES_WEBCAM_ENABLED=true` and `SELKIES_WEBCAM_PIXEL_FORMAT=MJPEG` in the generated Selkies
+  profile and streaming frames from Selkies' `selkies_webcam0.sock` (`--webcam-socket PATH` /
+  `QEMU_WEBCAM_SOCKET`).
+
+Example QEMU flags:
+
+```sh
+-device qemu-xhci,id=xhci \
+-chardev dbus,id=usbr_hid,name=org.qemu.usbredir.hid \
+-device usb-redir,bus=xhci.0,chardev=usbr_hid \
+-chardev dbus,id=usbr_cam,name=org.qemu.usbredir.webcam \
+-device usb-redir,bus=xhci.0,chardev=usbr_cam
+```
+
+Pass `--no-usbredir` (or `QEMU_NO_USBREDIR=true`) to disable automatic attachment. VMs without
+`org.qemu.usbredir*` chardevs are unaffected.
+
 ## Audio and microphone
 
 QEMU's standard D-Bus audio interface (`-audiodev dbus`) streams PCM directly

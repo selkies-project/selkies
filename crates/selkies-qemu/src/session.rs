@@ -20,6 +20,7 @@ use crate::dbus::audio::{
     AudioOut, AudioOutputThread, MICROPHONE_CAPACITY, Microphone, run_microphone,
 };
 use crate::event::{ClipboardEvent, InputEvent, display_channel};
+use crate::usbredir;
 use crate::wayland;
 
 /// Runs a QEMU D-Bus ↔ Wayland bridge session until `shutdown` becomes `true`, QEMU closes its
@@ -81,11 +82,28 @@ pub async fn run(config: &Config, mut shutdown: watch::Receiver<bool>) -> Result
         .flatten();
     info!(
         target: "qemu",
-        "QEMU session bridge active: consoles={:?}, callbacks={}, clipboard={}",
+        "QEMU session bridge active: consoles={:?}, callbacks={}, clipboard={}, usbredir_hid={}, usbredir_webcam={}",
         client.consoles(),
         client.callback_count(),
-        client.has_clipboard()
+        client.has_clipboard(),
+        client.has_usbredir_hid(),
+        client.has_usbredir_webcam()
     );
+
+    let mut auxiliary_tasks = client.spawn_usbredir(task_shutdown_receiver.clone());
+    if let Some(webcam) = client.usbredir_webcam() {
+        if let Some(source) = config.resolved_webcam_socket_path() {
+            let task_shutdown = task_shutdown_receiver.clone();
+            auxiliary_tasks.push(tokio::spawn(async move {
+                usbredir::run_webcam_mjpeg_feeder(source, webcam, task_shutdown).await;
+            }));
+        } else {
+            warn!(
+                target: "usbredir",
+                "QEMU exported a usbredir webcam chardev, but no webcam socket path is configured (set XDG_RUNTIME_DIR or --webcam-socket)"
+            );
+        }
+    }
 
     let microphone_task = if config.microphone && config.audio_mode.captures_input() {
         let config = config.clone();
@@ -129,6 +147,7 @@ pub async fn run(config: &Config, mut shutdown: watch::Receiver<bool>) -> Result
         wayland: Some(wayland_task),
         input: Some(input_task),
         microphone: microphone_task,
+        auxiliary: auxiliary_tasks,
     };
     let outcome = tokio::select! {
         result = tasks.wayland.as_mut().expect("wayland task active") => {
@@ -163,6 +182,7 @@ struct Tasks {
     wayland: Option<JoinHandle<Result<(), String>>>,
     input: Option<JoinHandle<Result<(), String>>>,
     microphone: Option<JoinHandle<()>>,
+    auxiliary: Vec<JoinHandle<()>>,
 }
 
 impl Tasks {
@@ -180,6 +200,15 @@ impl Tasks {
         {
             microphone.abort();
             let _ = microphone.await;
+        }
+        for mut task in self.auxiliary.drain(..) {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
