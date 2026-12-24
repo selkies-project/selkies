@@ -853,8 +853,9 @@ impl De265Backend {
     }
 }
 
-/// TurboJPEG decoder: 4:2:0 JPEGs decode straight into I420 planes; other subsamplings take the
-/// RGB route and are converted.
+/// TurboJPEG decoder: 4:2:0 JPEGs with even sides decode straight into I420 planes; other
+/// subsamplings, and an odd side, for which TurboJPEG pads the luma plane, take the RGB route and
+/// are converted.
 pub struct JpegDecoder {
     dec: Decompressor,
     out: I420Buffer,
@@ -903,7 +904,8 @@ impl Decoder for JpegDecoder {
             return Err(DecodeError::Corrupt("progressive jpeg".into()));
         }
         self.out.resize(hdr.width, hdr.height);
-        if hdr.subsamp == Subsamp::Sub2x2 {
+        let even = hdr.width % 2 == 0 && hdr.height % 2 == 0;
+        if hdr.subsamp == Subsamp::Sub2x2 && even {
             let img = YuvImage {
                 pixels: &mut self.out.data[..],
                 width: hdr.width,
@@ -1091,6 +1093,38 @@ mod tests {
         assert!((i32::from(mid) - 200).abs() <= 3, "luma {}", mid);
         let cu = v.u[(h / 4) * v.uv_stride + w / 4];
         assert!((i32::from(cu) - 100).abs() <= 3, "cb {}", cu);
+    }
+
+    /// A 4:2:0 picture with an odd side decodes too: TurboJPEG pads its planes to an even one,
+    /// which the I420 buffer here does not.
+    #[test]
+    fn a_jpeg_with_an_odd_side_decodes() {
+        for (w, h) in [(64usize, 49usize), (65, 48), (65, 49), (1, 1)] {
+            let (pw, ph) = (w.next_multiple_of(2), h.next_multiple_of(2));
+            let mut data = vec![200u8; pw * ph];
+            data.resize(pw * ph + pw * ph / 4, 100);
+            data.resize(pw * ph * 3 / 2, 150);
+            let src = YuvImage {
+                pixels: &data[..],
+                width: w,
+                align: 1,
+                height: h,
+                subsamp: Subsamp::Sub2x2,
+            };
+            let jpeg = turbojpeg::compress_yuv(src, 90).unwrap();
+            let mut dec = JpegDecoder::new().unwrap();
+            assert!(dec.decode(&jpeg).unwrap());
+            let v = dec.frame().unwrap();
+            assert_eq!((v.width, v.height), (w, h));
+            let last = (h - 1) * v.y_stride + w - 1;
+            let chroma = (h.div_ceil(2) - 1) * v.uv_stride + w.div_ceil(2) - 1;
+            for (got, want) in [(v.y[last], 200), (v.u[chroma], 100), (v.v[chroma], 150)] {
+                assert!(
+                    (i32::from(got) - want).abs() <= 3,
+                    "{w}x{h}: {got}, not {want}"
+                );
+            }
+        }
     }
 
     /// A JPEG whose header claims a picture past `MAX_SIDE` is refused before its
