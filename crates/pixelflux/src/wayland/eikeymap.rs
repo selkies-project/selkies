@@ -34,6 +34,11 @@ use crate::wayland::keymap::compile_keymap;
 /// What the symbols section of a keymap carrying binds of ours is named with.
 pub(crate) const MARKER: &str = "_selkies_text";
 
+/// The key type of a spare key: one level that consumes Caps Lock, so a locked Caps Lock
+/// leaves the character as bound where `ONE_LEVEL`, which consumes nothing, lets xkb's
+/// capitalization turn é into É.
+const SPARE_TYPE: &str = "SELKIES_TEXT";
+
 const SHIFT_L: u32 = 0xffe1;
 const ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 
@@ -79,12 +84,15 @@ impl TextKeymap {
             for level in 0..4 {
                 for kc in lo..=hi {
                     let code = xkb::Keycode::new(kc);
-                    if keymap.num_layouts_for_key(code) <= layout
-                        || keymap.num_levels_for_key(code, layout) <= level
-                    {
+                    let own = keymap.num_layouts_for_key(code);
+                    if own == 0 {
                         continue;
                     }
-                    for sym in keymap.key_get_syms_by_level(code, layout, level) {
+                    let group = layout % own;
+                    if keymap.num_levels_for_key(code, group) <= level {
+                        continue;
+                    }
+                    for sym in keymap.key_get_syms_by_level(code, group, level) {
                         if sym.raw() != 0 {
                             map.entry(sym.raw()).or_insert((kc, level));
                         }
@@ -137,6 +145,11 @@ impl TextKeymap {
             }
         }
         self.by_sym.get(&sym).map(|&kc| (kc, Vec::new()))
+    }
+
+    /// The spare key `sym` is bound to, if any.
+    pub(crate) fn spare(&self, sym: u32) -> Option<u32> {
+        self.by_sym.get(&sym).copied()
     }
 
     /// Bind each of `syms` not bound yet to a spare key, a free one first, else the one whose
@@ -204,15 +217,26 @@ impl TextKeymap {
             },
             None => text.push_str(head),
         }
+        let typed = text.find("xkb_types").and_then(|at| {
+            let open = at + text[at..].find('{')?;
+            Some(open + text[open..].find('\n')? + 1)
+        });
+        let kind = if typed.is_some() { SPARE_TYPE } else { "ONE_LEVEL" };
         for (name, kc) in &self.spares {
             if let Some(sym) = self.bound.get(kc) {
                 let _ = writeln!(
                     text,
-                    "\tkey <{name}> {{ type= \"ONE_LEVEL\", symbols[Group1]= [ {sym:#x} ] }};"
+                    "\tkey <{name}> {{ type= \"{kind}\", symbols[Group1]= [ {sym:#x} ] }};"
                 );
             }
         }
         text.push_str(&self.base[close..]);
+        if let Some(at) = typed {
+            text.insert_str(
+                at,
+                &format!("\ttype \"{SPARE_TYPE}\" {{\n\t\tmodifiers= Lock;\n\t\tlevel_name[1]= \"Any\";\n\t}};\n"),
+            );
+        }
         text
     }
 }

@@ -48,6 +48,7 @@ use reis::PendingRequestResult;
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use reis::handshake::ei_handshake_blocking;
+use smithay::input::keyboard::xkb;
 
 use crate::wayland::eikeymap::TextKeymap;
 use crate::wayland::keymap::{KeymapPolicy, compile_keymap, keysym_for_char};
@@ -260,13 +261,14 @@ impl EiInjector {
         self.push(Cmd::Text(text.to_string()));
     }
 
-    /// Say that `count` characters go to another way of typing text, this Mutter having no
-    /// `SetKeymap`: a warning the first time in the session, debug lines after.
+    /// Say that `count` characters go to another way of typing text, this Mutter session having
+    /// no `SetKeymap` (Mutter 46 to 49, or one reached through the portal): a warning the first
+    /// time in the session, debug lines after.
     pub(crate) fn note_unbindable(&self, count: usize) {
         warn_once(
             &self.warned,
             &format!(
-                "{count} characters of text go around the EIS keyboard: this Mutter cannot have its keymap set"
+                "{count} characters of text go around the EIS keyboard: this Mutter session cannot set the desktop's keymap"
             ),
         );
     }
@@ -382,8 +384,6 @@ struct Cycle {
     stale: bool,
     /// When the change counts as failed, once asked.
     deadline: Option<Instant>,
-    /// The generation of the keyboards added since it was asked for.
-    generation: u64,
 }
 
 /// A wake byte on the pipe; a full pipe already carries the pending signal.
@@ -411,8 +411,8 @@ struct Device {
     scroll: Option<ei::Scroll>,
     keyboard: Option<ei::Keyboard>,
     keymap: Option<KeymapPolicy>,
-    /// The generation of keymap changes of ours current when the device was added.
-    generation: u64,
+    /// Whether it is the keyboard the keymap change waited for asked for.
+    ours: bool,
     /// The logical rectangles this device's absolute motion may land in; none means anywhere.
     regions: Vec<Rect>,
 }
@@ -485,8 +485,11 @@ struct Worker {
     layout: u32,
     /// The keymap change waited for.
     cycle: Option<Cycle>,
-    /// Counts the keymap changes asked for.
-    generation: u64,
+    /// The modifiers the host's keyboard holds, as it last reported them and as the keys sent
+    /// since then move them, over the keymap of the keyboard last added.
+    mirror: Option<xkb::State>,
+    /// The depressed, latched, and locked modifiers and the layout the keyboard last reported.
+    reported: (u32, u32, u32, u32),
     /// When each spare key was last pressed.
     sent: HashMap<u32, Instant>,
     warned: Arc<AtomicBool>,
@@ -539,7 +542,8 @@ impl Worker {
             text: None,
             layout: 0,
             cycle: None,
-            generation: 0,
+            mirror: None,
+            reported: (0, 0, 0, 0),
             sent: HashMap::new(),
             warned,
             standing: false,
@@ -618,8 +622,9 @@ impl Worker {
     }
 
     /// Block until the socket or the wake pipe is readable (or `timeout` ms elapses, `-1` for no
-    /// limit); `false` on a poll error that should end the session.
-    fn poll(&self, wake_fd: i32, timeout: i32) -> bool {
+    /// limit); `false` on a poll error that should end the session. A keymap thread that ended
+    /// takes its link with it: its pipe would read as hung up on every poll after.
+    fn poll(&mut self, wake_fd: i32, timeout: i32) -> bool {
         let answers = self.link.as_ref().map_or(-1, |l| l.wake.as_raw_fd());
         let mut fds = [
             libc::pollfd {
@@ -647,6 +652,10 @@ impl Worker {
         // being torn down, and a broken socket ends the session too.
         if (fds[0].revents | fds[1].revents) & broken != 0 {
             return false;
+        }
+        if fds[2].revents & broken != 0 {
+            self.link = None;
+            self.give_up("the keymap thread has ended");
         }
         if fds[1].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 64];
@@ -698,9 +707,11 @@ impl Worker {
                 let device = evt.device;
                 let keyboard = device.interface::<ei::Keyboard>().is_some();
                 let keymap = device.keymap().and_then(keymap_policy).filter(|_| keyboard);
-                if keyboard && let Some(text) = device.keymap().and_then(keymap_text) {
-                    self.keyboard_added(text);
-                }
+                let ours = keyboard
+                    && device
+                        .keymap()
+                        .and_then(keymap_text)
+                        .is_some_and(|text| self.keyboard_added(text));
                 self.devices.push(Device {
                     pointer: device.interface(),
                     pointer_abs: device.interface(),
@@ -717,7 +728,7 @@ impl Worker {
                     resumed: false,
                     emulating: false,
                     sequence: 0,
-                    generation: self.generation,
+                    ours,
                 });
             }
             EiEvent::DeviceRemoved(evt) => {
@@ -734,15 +745,19 @@ impl Worker {
                 if let Some(d) = self.find_mut(&evt.device) {
                     d.resumed = true;
                     d.emulating = false;
-                    let replaced = d.keyboard.is_some().then_some(d.generation);
-                    if let Some(generation) = replaced {
-                        self.keyboard_resumed(generation);
+                    if d.ours {
+                        d.ours = false;
+                        self.keyboard_resumed();
                     }
                 }
             }
             EiEvent::KeyboardModifiers(evt) => {
                 self.last_serial = evt.serial;
                 self.layout = evt.group;
+                self.reported = (evt.depressed, evt.latched, evt.locked, evt.group);
+                if let Some(state) = self.mirror.as_mut() {
+                    state.update_mask(evt.depressed, evt.latched, evt.locked, 0, 0, evt.group);
+                }
             }
             EiEvent::Disconnected(_) => {
                 self.devices.clear();
@@ -775,29 +790,42 @@ impl Worker {
         let _ = self.context.flush();
     }
 
-    /// A keyboard with keymap `text` was added. The one a change of ours asked for is taken
-    /// as it comes; a keymap with binds of ours the worker did not ask for, left behind by an
-    /// injector that never ended, is given back; any other is the user's own, a layout switch
-    /// among them, and the binds are made again over it.
-    fn keyboard_added(&mut self, text: String) {
+    /// A keyboard with keymap `text` was added; whether it is the one the keymap change waited
+    /// for asked for, told by what it carries rather than by when it came: the user's own
+    /// keymap for a give-back, our binds for a bind. Any other keymap carrying our marker,
+    /// one a change given up on brought late, means binds of ours stand and are given back in
+    /// time; at start, before the user's own keymap is known, it is given back at once. Any
+    /// other is the user's own, a layout switch among them, and the binds are made again over
+    /// it.
+    fn keyboard_added(&mut self, text: String) -> bool {
         if self.link.is_none() {
-            return;
+            return false;
         }
+        self.mirror = compile_keymap(&text).map(|keymap| {
+            let mut state = xkb::State::new(&keymap);
+            let (dep, lat, lock, group) = self.reported;
+            state.update_mask(dep, lat, lock, 0, 0, group);
+            state
+        });
         let marked = crate::wayland::eikeymap::marked(&text);
         if let Some(cycle) = self.cycle.as_ref().filter(|c| c.deadline.is_some()) {
             if cycle.want.is_empty() && !marked {
                 self.text = TextKeymap::new(text);
-                return;
+                return true;
             }
             if !cycle.want.is_empty() && crate::wayland::eikeymap::carries(&text, &cycle.want) {
-                return;
+                return true;
             }
         }
         if marked {
-            if self.text.is_none() && self.cycle.is_none() {
-                self.give_back_later();
+            if self.text.is_none() {
+                if self.cycle.is_none() {
+                    self.give_back_later();
+                }
+            } else {
+                self.standing = true;
             }
-            return;
+            return false;
         }
         self.text = TextKeymap::new(text);
         self.standing = false;
@@ -806,21 +834,41 @@ impl Worker {
             Some(_) => self.cycle = None,
             None => {}
         }
+        false
     }
 
-    /// A keyboard added at `generation` was resumed: the keymap change waited for is done
-    /// where it is the one that change asked for. One the user's layout switch overtook is
-    /// followed by the user's own keymap, and the text waiting binds again over it.
-    fn keyboard_resumed(&mut self, generation: u64) {
-        let Some(cycle) = self
-            .cycle
-            .take_if(|c| c.ask.is_none() && c.generation == generation)
-        else {
+    /// The keyboard the keymap change waited for asked for was resumed: the change is done.
+    /// One the user's layout switch overtook is followed by the user's own keymap, and the
+    /// text waiting binds again over it.
+    fn keyboard_resumed(&mut self) {
+        let Some(cycle) = self.cycle.take_if(|c| c.deadline.is_some()) else {
             return;
         };
         self.standing = !cycle.want.is_empty();
         if cycle.stale {
             self.give_back_later();
+        }
+    }
+
+    /// Whether the host's keyboard has no modifier but Num Lock in effect, so a character
+    /// typed on its layout's own key comes out as that key's level says.
+    fn neutral(&self) -> bool {
+        self.mirror.as_ref().is_none_or(|state| {
+            let num = state.get_keymap().mod_get_index(xkb::MOD_NAME_NUM);
+            let num = if num < 32 { 1u32 << num } else { 0 };
+            state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) & !num == 0
+        })
+    }
+
+    /// Move the mirror of the host's modifiers by an evdev key sent to it.
+    fn mirror_key(&mut self, evdev: u32, pressed: bool) {
+        if let Some(state) = self.mirror.as_mut() {
+            let direction = if pressed {
+                xkb::KeyDirection::Down
+            } else {
+                xkb::KeyDirection::Up
+            };
+            state.update_key(xkb::Keycode::new(evdev + EVDEV_OFFSET), direction);
         }
     }
 
@@ -830,7 +878,6 @@ impl Worker {
             want: Vec::new(),
             ask: Some((None, Instant::now())),
             deadline: None,
-            generation: 0,
             stale: false,
         });
     }
@@ -865,8 +912,6 @@ impl Worker {
         if cycle.ask.as_ref().is_some_and(|(_, at)| now >= *at)
             && let (Some((keymap, _)), Some(link)) = (cycle.ask.take(), self.link.as_ref())
         {
-            self.generation += 1;
-            cycle.generation = self.generation;
             cycle.deadline = Some(now + KEYMAP_CYCLE_LIMIT);
             if !link.ask(keymap, self.layout) {
                 self.give_up("the keymap thread has ended");
@@ -897,7 +942,7 @@ impl Worker {
         crate::log::debug!("[HostCapture] keymap change given up: {why}");
         self.retry_at = Some(Instant::now() + KEYMAP_RETRY);
         if cycle.want.is_empty() {
-            self.standing = false;
+            self.last_key = Instant::now();
             return;
         }
         let base = self.text.as_ref().map(TextKeymap::base).map(str::to_string);
@@ -920,11 +965,12 @@ impl Worker {
         let mut untyped = 0;
         for (at, ch) in text.char_indices() {
             let sym = keysym_for_char(ch);
+            let neutral = self.neutral();
             let key = self
                 .text
                 .as_ref()
                 .filter(|_| sym != 0)
-                .and_then(|t| t.key(sym, self.layout));
+                .and_then(|t| Self::key_for(t, sym, self.layout, neutral));
             if let Some((code, mods)) = key {
                 self.tap(code, &mods);
                 continue;
@@ -942,7 +988,10 @@ impl Worker {
             };
             let mut want = Vec::new();
             for sym in text[at..].chars().map(keysym_for_char) {
-                if sym != 0 && keymap.key(sym, layout).is_none() && !want.contains(&sym) {
+                if sym != 0
+                    && Self::key_for(keymap, sym, layout, neutral).is_none()
+                    && !want.contains(&sym)
+                {
                     want.push(sym);
                     if want.len() == keymap.capacity() {
                         break;
@@ -959,7 +1008,6 @@ impl Worker {
                 want,
                 ask: Some((Some(keymap.text()), due)),
                 deadline: None,
-                generation: 0,
                 stale: false,
             });
             note_untyped(
@@ -976,6 +1024,16 @@ impl Worker {
         };
         note_untyped(&self.warned, untyped, why);
         None
+    }
+
+    /// The key that types `sym` on `layout`: its own key while the keyboard is `neutral`, else
+    /// only a spare key bound to it, which no modifier changes.
+    fn key_for(keymap: &TextKeymap, sym: u32, layout: u32, neutral: bool) -> Option<(u32, Vec<u32>)> {
+        if neutral {
+            keymap.key(sym, layout)
+        } else {
+            keymap.spare(sym).map(|code| (code, Vec::new()))
+        }
     }
 
     /// Press and release xkb keycode `code` with the modifier keys `mods` held around it, each
@@ -1001,6 +1059,7 @@ impl Worker {
             .chain(added.iter().rev().map(|&m| (m, false)));
         for (key, pressed) in steps {
             kbd.key(key, key_state(pressed));
+            self.mirror_key(key, pressed);
             self.frame(i);
         }
         self.sent.insert(code, Instant::now());
@@ -1097,20 +1156,19 @@ impl Worker {
             return;
         };
         self.start(i);
+        let mut sent = Vec::new();
         if pressed {
             let (evdev, mods) = self.resolve_key(i, xkb_keycode, keysym);
-            let kbd = self.devices[i].keyboard.as_ref().unwrap();
             for &m in &mods {
                 if *self.mod_refs.entry(m).or_insert(0) == 0 {
-                    kbd.key(m, key_state(true));
+                    sent.push((m, true));
                 }
                 *self.mod_refs.get_mut(&m).unwrap() += 1;
             }
-            kbd.key(evdev, key_state(true));
+            sent.push((evdev, true));
             self.pressed.insert(xkb_keycode, (evdev, mods));
         } else if let Some((evdev, mods)) = self.pressed.remove(&xkb_keycode) {
-            let kbd = self.devices[i].keyboard.as_ref().unwrap();
-            kbd.key(evdev, key_state(false));
+            sent.push((evdev, false));
             for m in mods.into_iter().rev() {
                 let count = self
                     .mod_refs
@@ -1120,11 +1178,16 @@ impl Worker {
                     .saturating_sub(1);
                 if count == 0 {
                     self.mod_refs.remove(&m);
-                    kbd.key(m, key_state(false));
+                    sent.push((m, false));
                 } else {
                     self.mod_refs.insert(m, count);
                 }
             }
+        }
+        let kbd = self.devices[i].keyboard.clone().unwrap();
+        for (key, down) in sent {
+            kbd.key(key, key_state(down));
+            self.mirror_key(key, down);
         }
         self.frame(i);
     }
