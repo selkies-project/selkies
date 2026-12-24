@@ -606,6 +606,32 @@ fn a_clear_leaves_a_programs_selection_alone() {
     assert_eq!(rig.hub.read(UTF8).unwrap().as_deref(), Some(&b"theirs"[..]));
 }
 
+/// A password whose program copied and quit while the session closed: the signals came before
+/// the close and were taken in after it, so the next session still knows the copy for what it may
+/// be.
+#[test]
+fn a_secret_that_went_as_the_session_closed_stays_gone_in_the_next() {
+    let (rig, desk) = (Rig::new(), Desk::new());
+    let first = rig.session(&desk);
+    rig.told();
+    desk.lock().stalled = true;
+    desk.copy(SECRET);
+    desk.own(Owned::Nobody);
+    drop(first);
+    desk.lock().stalled = false;
+    rig.settle();
+    let next = Desk::new();
+    next.own(Owned::Program(owned(&[(UTF8, b"hunter2")])));
+    let _second = rig.session(&next);
+    rig.told();
+    let types = rig.hub.types().unwrap();
+    let read = rig.hub.read(UTF8).unwrap();
+    assert!(
+        types.is_empty() && read.is_none(),
+        "Mutter's copy of the password is shown: {types:?}, {read:?}"
+    );
+}
+
 /// What the desktop held before the session opened is for the watch to compare, not a copy,
 /// whether this side held something in a session before or not.
 #[test]
