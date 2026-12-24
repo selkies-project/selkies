@@ -815,8 +815,8 @@ impl<B: Bus> Worker<'_, B> {
         Ok(())
     }
 
-    /// One event, or, once no more are there, the report of those before. False once the session
-    /// has ended.
+    /// One event, or, once no more are there, the report of those before, which waits for a
+    /// change of this side's still under way. False once the session has ended.
     fn step(&mut self) -> bool {
         match self
             .bus
@@ -825,12 +825,15 @@ impl<B: Bus> Worker<'_, B> {
             Some(Event::Work) => self.work(),
             Some(event) => self.event(event),
             None => {
-                if let Some(report) = self.owner.report.take()
-                    && self
+                if let Some(report) = self.owner.report.take() {
+                    if self
                         .hub
                         .desktop_holds(self.link, self.owner.mimes.clone(), report)
-                {
-                    self.offered = None;
+                    {
+                        self.offered = None;
+                    } else if self.hub.has_work(self.link) {
+                        self.owner.report = Some(report);
+                    }
                 }
             }
         }
