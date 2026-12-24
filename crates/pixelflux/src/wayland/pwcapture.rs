@@ -689,7 +689,10 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
 /// no fd) and log `invalid memory type`; every frame in them is unreadable, and no
 /// renegotiation follows. Seen after a PipeWire restart on Ubuntu 24.04 (PipeWire 1.0.5,
 /// Mutter 46).
-fn unusable_memory(buf: &SpaBuffer) -> Option<u32> {
+///
+/// # Safety
+/// `buf.datas` must point at `buf.n_datas` readable blocks.
+unsafe fn unusable_memory(buf: &SpaBuffer) -> Option<u32> {
     (0..buf.n_datas as usize)
         .map(|i| unsafe { (*buf.datas.add(i)).type_ })
         .find(|&t| t != SPA_DATA_MEMFD && t != SPA_DATA_DMABUF)
@@ -700,7 +703,8 @@ fn unusable_memory(buf: &SpaBuffer) -> Option<u32> {
 /// frames.
 unsafe extern "C" fn on_add_buffer(data: *mut c_void, b: *mut PwBuffer) {
     let shared = unsafe { &*(data as *const Shared) };
-    if let Some(ty) = unusable_memory(unsafe { &*(*b).buffer })
+    // SAFETY: PipeWire calls add_buffer with a buffer it has set up, its blocks included.
+    if let Some(ty) = unsafe { unusable_memory(&*(*b).buffer) }
         && !shared.errored.swap(true, Ordering::AcqRel)
     {
         eprintln!(
@@ -1459,13 +1463,16 @@ mod tests {
             datas: datas.as_mut_ptr(),
         };
         let mut memfd = [block(SPA_DATA_MEMFD)];
-        assert_eq!(unusable_memory(&buffer(&mut memfd)), None);
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut memfd)) }, None);
         let mut planes = [block(SPA_DATA_DMABUF), block(SPA_DATA_DMABUF)];
-        assert_eq!(unusable_memory(&buffer(&mut planes)), None);
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut planes)) }, None);
         let mut none = [block(u32::MAX)];
-        assert_eq!(unusable_memory(&buffer(&mut none)), Some(u32::MAX));
+        assert_eq!(
+            unsafe { unusable_memory(&buffer(&mut none)) },
+            Some(u32::MAX)
+        );
         let mut second = [block(SPA_DATA_DMABUF), block(1)];
-        assert_eq!(unusable_memory(&buffer(&mut second)), Some(1));
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut second)) }, Some(1));
     }
 
     /// A cursor meta lands at the display's union-layout origin plus its stream position
