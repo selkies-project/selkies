@@ -90,7 +90,7 @@ import { WebRTCClient } from "./lib/webrtc.ts";
 import { WebRTCSignaling } from "./lib/signaling.ts";
 import { Input, slotList, slotPlayerIndex } from "./lib/input.ts";
 import { publishViewerGrants } from "./lib/viewer-grants.ts";
-import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, floorStreamSize, streamFillsBox, autoStreamBox, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
+import { streamDensity as streamDensityOf, autoScalingDpi, resolutionScalingDpi, publishedScale, capStreamSize, capCssForStream, floorStreamSize, streamFillsBox, autoStreamBox, pinnedStreamBox, clearPinnedStreamFit, STREAM_FILL_TOLERANCE, STREAM_SIDE_CAP } from "./lib/stream-density.ts";
 import { createClipboardSync, createClipboardGestures, createDeferredClipboardWriter, createIncomingClipboard, createLocalClipboardSender, createTaggedClipboardFetch, clipboardPreviewMessage, reencodeBlobAsPng, localClipboardBlocker, digestedPayload } from "./lib/clipboard-sync.ts";
 import { createFileUploader } from "./lib/file-upload.ts";
 import { ClipboardWorkerBridge, sendClipboardChunked } from './lib/clipboard-worker-bridge.ts';
@@ -109,6 +109,7 @@ import { getRoutePrefix, getStorageAppName, canDecodeFullColor, canDecodeTenBit,
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import { codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit } from './lib/wire-codecs.ts';
 import { WEBCAM_ENCODER_PREFERENCES } from './lib/webcam-capture.ts';
+import { onPageLeave } from './lib/page-leave.ts';
 import { createPagePings } from './lib/page-ping.ts';
 import { createPrintJobs, printDocument } from './lib/print-jobs.ts';
 import { createFileDialogs } from './lib/file-dialogs.ts';
@@ -1593,17 +1594,21 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const dpr = window.manualResolution ? 1 : streamDensity();
 		const logicalWidth = alignResolution(targetWidth * dpr);
 		const logicalHeight = alignResolution(targetHeight * dpr);
+		if (logicalWidth <= 0 || logicalHeight <= 0) {
+			console.log(`Aligned target dimensions ${logicalWidth}x${logicalHeight} are invalid for ${targetWidth}x${targetHeight}`);
+			return;
+		}
 		console.log(`applyManualStyle logicalWidth: ${logicalWidth} logicalHeight: ${logicalHeight}`)
 		if (videoElement!.width !== logicalWidth || videoElement!.height !== logicalHeight) {
 			videoElement!.width = logicalWidth;
 			videoElement!.height = logicalHeight;
-			console.log(`Video Element set to: ${targetWidth}x${targetHeight}`);
+			console.log(`Video Element set to: ${logicalWidth}x${logicalHeight}`);
 		}
 		const container = videoElement!.parentElement;
 		const containerWidth = container!.clientWidth;
 		const containerHeight = container!.clientHeight;
 		if (scaleToFit) {
-			const targetAspectRatio = targetWidth / targetHeight;
+			const targetAspectRatio = logicalWidth / logicalHeight;
 			const containerAspectRatio = containerWidth / containerHeight;
 			let cssWidth, cssHeight;
 			if (targetAspectRatio > containerAspectRatio) {
@@ -1624,8 +1629,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			console.log(`Applied manual style (Scaled): CSS ${cssWidth}x${cssHeight}, Pos ${leftOffset},${topOffset}`);
 		} else {
 			const pixelsPerCss = window.devicePixelRatio || 1;
-			const cssWidth = targetWidth / pixelsPerCss;
-			const cssHeight = targetHeight / pixelsPerCss;
+			const cssWidth = logicalWidth / pixelsPerCss;
+			const cssHeight = logicalHeight / pixelsPerCss;
 			const topOffset = (containerHeight - cssHeight) / 2;
 			const leftOffset = (containerWidth - cssWidth) / 2;
 			videoElement!.style.position = 'absolute';
@@ -1644,8 +1649,8 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * Publishes `streamResolutionDiverged`: whether the decoded track, whose
 	 * intrinsic size is the resolution the server realized, is off the element's
 	 * CSS box times the density, be it by the request's own alignment or by a
-	 * mode the server chose instead. Input then maps through the video's fitted
-	 * box rather than window math. Nothing changes until a frame is decoded.
+	 * mode the server chose instead. A pinned desktop always maps input through
+	 * the video box so scrolling the page also moves the input origin.
 	 */
 	function updateStreamDivergence(): void {
 		if (!videoElement) return;
@@ -1656,6 +1661,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const container = videoElement.parentElement?.getBoundingClientRect() ?? box;
 		const margin = Math.max(container.width - box.width, container.height - box.height) * dpr;
 		window.streamResolutionDiverged =
+			(window.enable_resize === false && storageDisplayId !== 'display2' && !isSharedMode && !window.manualResolution) ||
 			margin > STREAM_FILL_TOLERANCE || !streamFillsBox(videoWidth, videoHeight, box.width, box.height, streamDensity());
 	}
 
@@ -1678,16 +1684,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		const containerW = containerRect && containerRect.width > 0 ? containerRect.width : targetWidth;
 		const containerH = containerRect && containerRect.height > 0 ? containerRect.height : targetHeight;
 		const { videoWidth, videoHeight } = videoElement;
-		const box = autoStreamBox({
-			streamWidth: videoWidth,
-			streamHeight: videoHeight,
-			containerWidth: containerW,
-			containerHeight: containerH,
-			targetWidth,
-			targetHeight,
-			dpr,
-			allowExact: !isSharedMode && !window.manualResolution && Math.abs(streamDensity() - dpr) <= 1e-6,
-		});
+		const auto = !isSharedMode && !window.manualResolution;
+		const allowExact = auto && Math.abs(streamDensity() - dpr) <= 1e-6;
+		const box = auto && window.enable_resize === false && storageDisplayId !== 'display2'
+			&& container?.parentElement && videoWidth > 0 && videoHeight > 0
+			? pinnedStreamBox(container, videoWidth, videoHeight, allowExact)
+			: autoStreamBox({
+				streamWidth: videoWidth, streamHeight: videoHeight,
+				containerWidth: containerW, containerHeight: containerH,
+				targetWidth, targetHeight, dpr, allowExact,
+			});
 		videoElement.style.position = 'absolute';
 		videoElement.style.width = `${box.width}px`;
 		videoElement.style.height = `${box.height}px`;
@@ -1810,10 +1816,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function followScreenScaling(screenId: string, previous: string): void {
 		if (isSharedMode || clientRole === CLIENT_VIEWER) return;
+		const dpr = window.devicePixelRatio || 1;
+		if (dpr !== lastFollowedDpr) clearPinnedStreamFit(videoElement?.parentElement);
 		const dpi = operatorScalingDpi(lastServerSettings)
 			?? (getStringParam('scaling_dpi', null) !== null ? getIntParam('scaling_dpi', 96) : autoDeriveDpi());
 		const css = lastServerSettings ? resolvedCssScaling(lastServerSettings) : getBoolParam('useCssScaling', false);
-		lastFollowedDpr = window.devicePixelRatio || 1;
+		lastFollowedDpr = dpr;
 		console.log(`Screen changed from ${previous} to ${screenId}: scaling_dpi ${dpi}, HiDPI ${css ? 'off' : 'on'}.`);
 		const dpiChanged = dpi !== scalingDPI;
 		scalingDPI = dpi;
@@ -1841,7 +1849,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 */
 	function streamResolution(width: number, height: number): number[] {
 		const dpr = window.manualResolution ? 1 : streamDensity();
-		let [w, h] = capStreamSize(alignResolution(width * dpr), alignResolution(height * dpr)).map(alignResolution);
+		let [w, h] = capStreamSize(Math.floor(width * dpr + 1e-9), Math.floor(height * dpr + 1e-9)).map(alignResolution);
 		if (!window.manualResolution) [w, h] = floorStreamSize(w, h, resizeMinShortSide, force_aligned_resolution ? 16 : 2);
 		return [w, h, dpr];
 	}
@@ -1929,24 +1937,29 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	 * reset-to-window path.
 	 *
 	 * A manual preset applied while a debounce is pending is not overwritten
-	 * when it fires. `enable_resize` false pins the primary's resolution
-	 * server-side, so the resize the server ignores is neither requested nor
-	 * restyled onto; a secondary's stays allowed. The CSS size is scaled down,
-	 * both sides together, so the physical request stays within the 4080 cap
-	 * and the element box matches what the server realizes.
+	 * when it fires. With `enable_resize=false`, the primary fits the decoded
+	 * video locally and keeps its server resolution. Secondary displays still
+	 * request their size. Requests scale both sides together to stay within
+	 * the 4080 cap.
 	 */
 	function handleResizeUI(): void {
 		if (window.manualResolution) {
 			return;
 		}
 		if (window.enable_resize === false && storageDisplayId !== 'display2') {
+			if (input && !isSharedMode) {
+				const [width, height] = input.getWindowResolution();
+				applyAutoVideoStyle(width, height);
+				updateStreamDivergence();
+				updateVideoImageRendering();
+			}
 			return;
 		}
 		windowResolution = input!.getWindowResolution();
 		const dpr = streamDensity();
 		appliedStreamDensity = dpr;
 		if (input && input.setStreamDensity) input.setStreamDensity(dpr);
-		windowResolution = capStreamSize(windowResolution[0], windowResolution[1], STREAM_SIDE_CAP / dpr);
+		windowResolution = capCssForStream(windowResolution[0], windowResolution[1], dpr);
 		sendResolutionToServer(windowResolution[0], windowResolution[1]);
 		resetToWindowResolution(windowResolution[0], windowResolution[1]);
 	}
@@ -2014,9 +2027,12 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		} else {
 			console.log("Applying window resolution");
 			const currentWindowRes = input!.getWindowResolution();
-			resetToWindowResolution(currentWindowRes[0], currentWindowRes[1]);
 			if (window.enable_resize !== false || storageDisplayId === 'display2') {
-				sendResolutionToServer(currentWindowRes[0], currentWindowRes[1]);
+				const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
+				resetToWindowResolution(autoWidth, autoHeight);
+				sendResolutionToServer(autoWidth, autoHeight);
+			} else {
+				resetToWindowResolution(currentWindowRes[0], currentWindowRes[1]);
 			}
 			enableAutoResize();
 		}
@@ -2246,8 +2262,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 							(window.enable_resize !== false || storageDisplayId === 'display2')) {
 							// A pinned primary keeps its resolution; secondaries stay allowed.
 							const currentWindowRes = input.getWindowResolution();
-							const autoWidth = alignResolution(currentWindowRes[0]);
-							const autoHeight = alignResolution(currentWindowRes[1]);
+							const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
 							sendResolutionToServer(autoWidth, autoHeight);
 							resetToWindowResolution(autoWidth, autoHeight);
 						}
@@ -2417,7 +2432,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				} else if (document.fullscreenElement === null) {
 					// Gaming mode before the input handler exists: the browser's
 					// own keyboard lock, where it has one, is all that can be asked for.
-					document.documentElement.requestFullscreen((gaming ? { keyboardLock: 'browser' } : undefined) as FullscreenOptions | undefined)
+					document.documentElement.requestFullscreen(gaming ? { keyboardLock: 'browser' } : undefined)
 						.catch((): void => {});
 				}
 				break;
@@ -2639,14 +2654,6 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		if (settings.force_aligned_resolution !== undefined) {
 			force_aligned_resolution = !!settings.force_aligned_resolution;
 			storeBool('force_aligned_resolution', force_aligned_resolution);
-			// Re-sent so the stream snaps to the new alignment; a pinned primary is left alone.
-			if (window.manualResolution && manualWidth != null && manualHeight != null) {
-				sendResolutionToServer(manualWidth, manualHeight);
-			} else if (!isSharedMode && input &&
-				(window.enable_resize !== false || storageDisplayId === 'display2')) {
-				const currentWindowRes = input.getWindowResolution();
-				sendResolutionToServer(currentWindowRes[0], currentWindowRes[1]);
-			}
 		}
 		// A pick also rides the SETTINGS, the live verbs' values with it, marked
 		// as the user's: a page beside the display's owner changes it by that.
@@ -2661,6 +2668,19 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		}
 		if (Object.keys(passthrough).length > 0) {
 			webrtc!.sendDataChannelMessage(`SETTINGS,${JSON.stringify(passthrough)}`);
+		}
+		if (settings.force_aligned_resolution !== undefined && !isSharedMode) {
+			// Sent after SETTINGS updates the server's alignment flag, so turning
+			// 16-pixel alignment off does not get snapped back to 16 by the old flag.
+			if (window.manualResolution && manualWidth != null && manualHeight != null) {
+				sendResolutionToServer(manualWidth, manualHeight);
+				applyManualStyle(manualWidth, manualHeight, scaleLocal);
+			} else if (input && (window.enable_resize !== false || storageDisplayId === 'display2')) {
+				const currentWindowRes = input.getWindowResolution();
+				const [autoWidth, autoHeight] = capCssForStream(currentWindowRes[0], currentWindowRes[1], streamDensity());
+				sendResolutionToServer(autoWidth, autoHeight);
+				resetToWindowResolution(autoWidth, autoHeight);
+			}
 		}
 	}
 
@@ -3033,6 +3053,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 		getSendInFlight: (): Promise<void> | null => localClipboardSender.getSendInFlight(),
 		getDeferredWriteLanding: (): Promise<boolean> | null => deferredClipboardWriter.getLanding(),
 		hasPendingServerWrite: (): boolean => deferredClipboardWriter.hasPending(),
+		writer: deferredClipboardWriter,
 		readLocalClipboard: readLocalClipboardAndSend,
 	});
 
@@ -3392,6 +3413,16 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 				location.reload();
 			};
 			webrtc = new WebRTCClient(signaling, videoElement, 1);
+			onPageLeave((): void => {
+				// The recovery timers stand down on it.
+				fatalConnectionHalt = true;
+				clearResumeWatchdog();
+				if (pcRecoveryTimer !== null) clearTimeout(pcRecoveryTimer);
+				stopWebcamCapture();
+				fileUploader.leave();
+				void releaseWakeLock();
+				webrtc?.close();
+			});
 			// WebKit's Linux ports ask for no still tiles over WebRTC: a refresh's draws there hold a change's clear back.
 			if (!isSkiaWebKit(navigator.userAgent, navigator.platform)) webrtc.onstill = (data: ArrayBuffer): void => stillOverlay.receive(data);
 			webrtc.ondatachannelclose = (): void => {
@@ -4007,6 +4038,9 @@ perms = parsed;
 				}
 				const er = obj.settings && obj.settings.enable_resize;
 				if (er && typeof er.value === 'boolean') window.enable_resize = er.value;
+				if (window.enable_resize !== false || obj.settings.manual_resolution?.value === true) {
+					clearPinnedStreamFit(videoElement?.parentElement);
+				}
 				const floor = numberOr(obj.settings.resize_min_short_side?.value) ?? 0;
 				const floorMoved = floor !== resizeMinShortSide;
 				resizeMinShortSide = floor;
@@ -4055,6 +4089,10 @@ perms = parsed;
 					}
 					console.log("Server settings payload confirms auto mode. Switching to auto resize handlers.");
 					enableAutoResize();
+					if (window.enable_resize === false && storageDisplayId !== 'display2' && input) {
+						const currentWindowRes = input.getWindowResolution();
+						resetToWindowResolution(currentWindowRes[0], currentWindowRes[1]);
+					}
 					// The connect's request went out before the floor was known.
 					if (floorMoved && input) handleResizeUI();
 				}

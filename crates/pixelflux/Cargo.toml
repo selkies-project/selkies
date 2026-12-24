@@ -146,6 +146,11 @@ features = [
     "xwayland",
 ]
 
+# OpenH264 with the decoder's fix, for a build of this crate alone; the workspace's manifest names
+# it for every other.
+[patch.crates-io]
+openh264-sys2 = { path = "vendor/openh264-sys2" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

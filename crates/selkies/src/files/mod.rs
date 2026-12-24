@@ -32,6 +32,7 @@ pub mod allowance;
 pub mod apps;
 pub mod archive;
 pub mod confine;
+pub mod credit;
 pub mod dialogs;
 pub mod gauge;
 pub mod index;
@@ -42,6 +43,7 @@ pub mod printing;
 pub mod recording;
 pub mod transfer;
 pub mod upload;
+pub mod upload_socket;
 
 #[cfg(test)]
 mod route_tests;
@@ -142,6 +144,9 @@ pub trait CaptureSinkProvisioner: Send + Sync {
 /// ([`crate::display::wayland::wayland_output_id`]).
 pub type OutputIdFn = fn(&str) -> u32;
 
+/// Whether a session token makes its bearer a controller.
+pub type ControlsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// What the routes reach outside this module; the integrator fills it in.
 #[derive(Clone, Default)]
 pub struct Hooks {
@@ -155,6 +160,9 @@ pub struct Hooks {
     /// The Wayland output id of a display name; required on Wayland for a screenshot of a
     /// display other than the primary.
     pub wayland_output_id: Option<OutputIdFn>,
+    /// Whether a session token makes its bearer a controller now, for a route that outlives
+    /// the gate's answer; `None` knows no token.
+    pub controls: Option<ControlsFn>,
 }
 
 /// What the auth middleware read of a request beside its principal, left in its extensions for
@@ -223,6 +231,9 @@ pub struct FilesState {
     pub(crate) chunked: Mutex<HashMap<PathBuf, ChunkState>>,
     /// Folder packs run at most two at a time: each stages a full copy of the folder on disk.
     pub(crate) archive_pool: Arc<tokio::sync::Semaphore>,
+    /// The audio capture of the recording in progress. A start and a stop each hold the lock
+    /// from the recorder's state they read to the end of their work, so a stop never ends the
+    /// audio of a recording that is starting.
     pub(crate) recording_audio: tokio::sync::Mutex<Option<pcmflux::AudioCapture>>,
     pub(crate) hooks: Mutex<Hooks>,
     pub(crate) print_watching: AtomicBool,
@@ -369,11 +380,12 @@ impl FilesState {
     }
 }
 
-/// The routes under `/api`: `POST /upload`, `GET /file-manager/browse`,
-/// `POST /file-manager/mkdir`, `GET /file-manager/zip`, `GET /files/` and `GET /files/{path}`,
-/// `GET /print/{name}`, `GET /apps/metadata.yml`, `GET /apps/img/{name}`,
-/// `GET|POST|DELETE /recording`, and `GET /screenshot`. A viewer reads the catalog, the
-/// recorder's state, and a screenshot, what the stream shows anyway, and nothing else.
+/// The routes under `/api`: `POST /upload`, `GET /upload` (its WebSocket),
+/// `GET /file-manager/browse`, `POST /file-manager/mkdir`, `GET /file-manager/zip`,
+/// `GET /files/` and `GET /files/{path}`, `GET /print/{name}`, `GET /apps/metadata.yml`,
+/// `GET /apps/img/{name}`, `GET|POST|DELETE /recording`, and `GET /screenshot`. A viewer reads
+/// the catalog, the recorder's state, and a screenshot, what the stream shows anyway, and
+/// nothing else.
 pub fn routes() -> Routes<Arc<FilesState>> {
     let controller = |refusal: &'static str| Access::Controller(Refusal::Text(refusal));
     let controller_json = |refusal: &'static str| Access::Controller(Refusal::Json(refusal));
@@ -386,6 +398,11 @@ pub fn routes() -> Routes<Arc<FilesState>> {
             upload::handle_upload,
         )
         .refusing(upload::refuse_viewer)
+        .get(
+            "/upload",
+            controller_json("View-only credentials cannot upload files"),
+            upload_socket::handle_upload_socket,
+        )
         .get(
             "/file-manager/browse",
             controller_json("View-only credentials cannot list files"),

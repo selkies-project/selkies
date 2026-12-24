@@ -467,9 +467,10 @@ static void initialize_virtual_gamepads_data_if_needed(void) {
 /* The interposer serves an application-created uinput device as a socket and a
  * descriptor in the socket directory (selkies_event<N>.sock/.desc, with N at or
  * above UDYN_EVENT_BASE). Those are enumerated beside the fixed pads so a udev
- * consumer -- SDL2 by default -- discovers them. Slots are append-only for the
- * process lifetime so a definition pointer handed to a caller stays valid; a
- * withdrawn device is simply not listed (its socket is gone). The descriptor
+ * consumer -- SDL2 by default -- discovers them. Definitions are kept for the
+ * process lifetime so a pointer handed to a caller stays valid; a withdrawn
+ * device is simply not listed (its socket is gone), and one that takes its
+ * number over with another descriptor gets a definition of its own. The descriptor
  * layout MUST match the interposer's udyn_desc_t. */
 #define UDYN_EVENT_BASE 3000
 #define UDYN_MAX 16
@@ -495,24 +496,29 @@ typedef struct {
     char uniq[32];
 } udyn_desc_t;
 
-static virtual_gamepad_definition_t virtual_dyn[UDYN_MAX];
-static int n_virtual_dyn;
-static char dyn_name_buf[UDYN_MAX][UINPUT_MAX_NAME_SIZE];
-static char dyn_vid_buf[UDYN_MAX][16], dyn_pid_buf[UDYN_MAX][16], dyn_ver_buf[UDYN_MAX][16];
-static char dyn_phys_buf[UDYN_MAX][64], dyn_uniq_buf[UDYN_MAX][32];
+typedef struct dyn_device {
+    virtual_gamepad_definition_t def;
+    udyn_desc_t desc;
+    char name[UINPUT_MAX_NAME_SIZE];
+    char vid[16], pid[16], ver[16], phys[64], uniq[32];
+    struct dyn_device *older; // the number's earlier devices
+} dyn_device_t;
+
+/* The device last seen at each number, NULL before the first. */
+static dyn_device_t *virtual_dyn[UDYN_MAX];
 static pthread_mutex_t dyn_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static int udyn_bit(const uint8_t *a, int b, int max) {
     return (b >= 0 && b <= max) ? (a[b / 8] >> (b % 8)) & 1 : 0;
 }
 
-/* Fills definition slot `idx` for dynamic device /dev/input/event<num> from its
+/* Fills the definition of dynamic device /dev/input/event<num> from its
  * descriptor: an event node and its input/usb parents, no joydev node, with the
  * ID_INPUT_* class derived from the capability bits (an accelerometer by its
  * input property) and the uniq its descriptor names. */
-static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
-    virtual_gamepad_definition_t *def = &virtual_dyn[idx];
-    memset(def, 0, sizeof(*def));
+static void build_dyn_definition(dyn_device_t *dev, int num) {
+    virtual_gamepad_definition_t *def = &dev->def;
+    const udyn_desc_t *d = &dev->desc;
     /* Event minor mirrors the fixed pads' formula: EVDEV_MINOR_BASE +
      * VIRTUAL_EVENT_ID_BASE + id, so id carries num - VIRTUAL_EVENT_ID_BASE. */
     def->id = num - VIRTUAL_EVENT_ID_BASE;
@@ -523,24 +529,24 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
     int is_key = udyn_bit(d->evbits, EV_KEY, EV_MAX) && udyn_bit(d->keybits, KEY_A, KEY_MAX);
     int is_accel = udyn_bit(d->propbits, INPUT_PROP_ACCELEROMETER, INPUT_PROP_MAX);
 
-    snprintf(dyn_name_buf[idx], sizeof(dyn_name_buf[idx]), "%.*s",
-             (int)sizeof(dyn_name_buf[idx]) - 1, d->name[0] ? d->name : "Selkies Virtual Input");
-    snprintf(dyn_vid_buf[idx], sizeof(dyn_vid_buf[idx]), "0x%04x", d->vendor);
-    snprintf(dyn_pid_buf[idx], sizeof(dyn_pid_buf[idx]), "0x%04x", d->product);
-    snprintf(dyn_ver_buf[idx], sizeof(dyn_ver_buf[idx]), "0x%04x", d->version_id);
-    snprintf(dyn_phys_buf[idx], sizeof(dyn_phys_buf[idx]), "selkies/virtinput/event%d/input0", num);
-    if (d->uniq[0]) snprintf(dyn_uniq_buf[idx], sizeof(dyn_uniq_buf[idx]), "%s", d->uniq);
-    else snprintf(dyn_uniq_buf[idx], sizeof(dyn_uniq_buf[idx]), "SUIN%04d", num);
+    snprintf(dev->name, sizeof(dev->name), "%.*s",
+             (int)sizeof(dev->name) - 1, d->name[0] ? d->name : "Selkies Virtual Input");
+    snprintf(dev->vid, sizeof(dev->vid), "0x%04x", d->vendor);
+    snprintf(dev->pid, sizeof(dev->pid), "0x%04x", d->product);
+    snprintf(dev->ver, sizeof(dev->ver), "0x%04x", d->version_id);
+    snprintf(dev->phys, sizeof(dev->phys), "selkies/virtinput/event%d/input0", num);
+    if (d->uniq[0]) snprintf(dev->uniq, sizeof(dev->uniq), "%s", d->uniq);
+    else snprintf(dev->uniq, sizeof(dev->uniq), "SUIN%04d", num);
 
     snprintf(def->input_parent_sysname, sizeof(def->input_parent_sysname), "input%d", num);
     snprintf(def->input_parent_syspath, sizeof(def->input_parent_syspath),
              "/sys/devices/virtual/selkies_uinput%d/input/input%d", num, num);
-    def->input_parent_sysattrs[0] = (key_value_pair_t){"id/vendor", dyn_vid_buf[idx]};
-    def->input_parent_sysattrs[1] = (key_value_pair_t){"id/product", dyn_pid_buf[idx]};
-    def->input_parent_sysattrs[2] = (key_value_pair_t){"id/version", dyn_ver_buf[idx]};
-    def->input_parent_sysattrs[3] = (key_value_pair_t){"name", dyn_name_buf[idx]};
-    def->input_parent_sysattrs[4] = (key_value_pair_t){"phys", dyn_phys_buf[idx]};
-    def->input_parent_sysattrs[5] = (key_value_pair_t){"uniq", dyn_uniq_buf[idx]};
+    def->input_parent_sysattrs[0] = (key_value_pair_t){"id/vendor", dev->vid};
+    def->input_parent_sysattrs[1] = (key_value_pair_t){"id/product", dev->pid};
+    def->input_parent_sysattrs[2] = (key_value_pair_t){"id/version", dev->ver};
+    def->input_parent_sysattrs[3] = (key_value_pair_t){"name", dev->name};
+    def->input_parent_sysattrs[4] = (key_value_pair_t){"phys", dev->phys};
+    def->input_parent_sysattrs[5] = (key_value_pair_t){"uniq", dev->uniq};
     def->input_parent_sysattrs[6] = (key_value_pair_t){"id/bustype", "0006"};
     def->input_parent_sysattrs[7] = (key_value_pair_t){NULL, NULL};
     def->input_parent_properties[0] = (key_value_pair_t){"ID_INPUT", "1"};
@@ -581,9 +587,9 @@ static void build_dyn_definition(int idx, int num, const udyn_desc_t *d) {
 
     snprintf(def->usb_parent_sysname, sizeof(def->usb_parent_sysname), "selkies_uinput_usb%d", num);
     snprintf(def->usb_parent_syspath, sizeof(def->usb_parent_syspath), "/sys/devices/virtual/usb/selkies_uinput_usb%d", num);
-    def->usb_parent_sysattrs[0] = (key_value_pair_t){"idVendor", dyn_vid_buf[idx]};
-    def->usb_parent_sysattrs[1] = (key_value_pair_t){"idProduct", dyn_pid_buf[idx]};
-    def->usb_parent_sysattrs[2] = (key_value_pair_t){"product", dyn_name_buf[idx]};
+    def->usb_parent_sysattrs[0] = (key_value_pair_t){"idVendor", dev->vid};
+    def->usb_parent_sysattrs[1] = (key_value_pair_t){"idProduct", dev->pid};
+    def->usb_parent_sysattrs[2] = (key_value_pair_t){"product", dev->name};
     def->usb_parent_sysattrs[3] = (key_value_pair_t){NULL, NULL};
 }
 
@@ -612,27 +618,30 @@ static bool udyn_read_desc(int num, udyn_desc_t *out) {
     return true;
 }
 
-/* The dynamic slot already holding event<num>, or -1. Holds dyn_mutex. */
-static int dyn_slot_for_num_locked(int num) {
-    for (int i = 0; i < n_virtual_dyn; i++)
-        if (virtual_dyn[i].id == num - VIRTUAL_EVENT_ID_BASE) return i;
-    return -1;
-}
-
-/* (Re)builds the dynamic definitions from the descriptors currently in the
- * socket directory; append-only so live pointers stay valid. */
+/* Brings the dynamic definitions up to the descriptors now in the socket
+ * directory; none is freed, so live pointers stay valid. */
 static void refresh_virtual_dyn(void) {
     pthread_mutex_lock(&dyn_mutex);
-    for (int num = UDYN_EVENT_BASE; num < UDYN_EVENT_BASE + UDYN_MAX; num++) {
+    for (int i = 0; i < UDYN_MAX; i++) {
+        int num = UDYN_EVENT_BASE + i;
         char sn[32];
         snprintf(sn, sizeof(sn), "event%d", num);
         if (!sysname_socket_live(sn)) continue;
         udyn_desc_t desc;
         if (!udyn_read_desc(num, &desc)) continue;
-        if (dyn_slot_for_num_locked(num) >= 0) continue;
-        if (n_virtual_dyn >= UDYN_MAX) continue;
-        build_dyn_definition(n_virtual_dyn, num, &desc);
-        n_virtual_dyn++;
+        dyn_device_t **at = &virtual_dyn[i];
+        while (*at && memcmp(&(*at)->desc, &desc, sizeof(desc)) != 0) at = &(*at)->older;
+        dyn_device_t *dev = *at;
+        if (dev) {
+            *at = dev->older;
+        } else {
+            dev = calloc(1, sizeof(*dev));
+            if (!dev) continue;
+            dev->desc = desc;
+            build_dyn_definition(dev, num);
+        }
+        dev->older = virtual_dyn[i];
+        virtual_dyn[i] = dev;
     }
     pthread_mutex_unlock(&dyn_mutex);
 }
@@ -652,8 +661,9 @@ static const virtual_gamepad_definition_t *find_virtual_def_by_syspath(const cha
     }
     refresh_virtual_dyn();
     pthread_mutex_lock(&dyn_mutex);
-    for (int i = 0; i < n_virtual_dyn; ++i) {
-        const virtual_gamepad_definition_t *def = &virtual_dyn[i];
+    for (int i = 0; i < UDYN_MAX; ++i) {
+        if (!virtual_dyn[i]) continue;
+        const virtual_gamepad_definition_t *def = &virtual_dyn[i]->def;
         virtual_device_node_type_t t = VIRTUAL_TYPE_NONE;
         if (strcmp(syspath, def->event_syspath) == 0) t = VIRTUAL_TYPE_EVENT;
         else if (strcmp(syspath, def->input_parent_syspath) == 0) t = VIRTUAL_TYPE_INPUT_PARENT;
@@ -678,8 +688,9 @@ static const virtual_gamepad_definition_t *find_virtual_node_by_sysname(const ch
     }
     refresh_virtual_dyn();
     pthread_mutex_lock(&dyn_mutex);
-    for (int i = 0; i < n_virtual_dyn; ++i) {
-        const virtual_gamepad_definition_t *def = &virtual_dyn[i];
+    for (int i = 0; i < UDYN_MAX; ++i) {
+        if (!virtual_dyn[i]) continue;
+        const virtual_gamepad_definition_t *def = &virtual_dyn[i]->def;
         if (def->event_sysname[0] && strcmp(sysname, def->event_sysname) == 0) {
             *node_type_out = VIRTUAL_TYPE_EVENT; pthread_mutex_unlock(&dyn_mutex); return def;
         }
@@ -1853,8 +1864,9 @@ static void enumerate_add_virtual(struct udev_enumerate *e, struct udev_list_ent
     }
     refresh_virtual_dyn();
     pthread_mutex_lock(&dyn_mutex);
-    for (int i = 0; i < n_virtual_dyn; ++i) {
-        const virtual_gamepad_definition_t *def = &virtual_dyn[i];
+    for (int i = 0; i < UDYN_MAX; ++i) {
+        if (!virtual_dyn[i]) continue;
+        const virtual_gamepad_definition_t *def = &virtual_dyn[i]->def;
         if (!sysname_socket_live(def->event_sysname)) continue;
         if (virtual_matches(e, def, VIRTUAL_TYPE_EVENT)) {
             list_append(head, tail, def->event_syspath, NULL);

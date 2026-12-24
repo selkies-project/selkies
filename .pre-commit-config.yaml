@@ -14,7 +14,7 @@
 # workflow files, which is left to CI because it needs its own download.
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
+    rev: v0.17.8
     hooks:
       # Rule selection lives in ruff.toml
       - id: ruff-check
@@ -36,7 +36,7 @@ repos:
         language: system
         types: [rust]
         # Vendored crates and generated bindings keep upstream's formatting
-        exclude: ^crates/(selkies-rtc/vendor|pixelflux/(nvcodec-sys|va-sys)/src/bindgen)/
+        exclude: ^crates/(selkies-rtc/vendor|pixelflux/(vendor|(nvcodec-sys|va-sys)/src/bindgen))/
       - id: clippy
         name: clippy
         entry: cargo clippy --workspace --all-targets -- -D warnings

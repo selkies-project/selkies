@@ -53,7 +53,7 @@ const KEY_STILL_TRIGGERS: u32 = 4;
 /// on an average over as many frames (`StripeState::motion`), so the motion that went before
 /// (a scroll) ages out of it while a caret blinks.
 const LOW_MOTION_TRIGGERS: u32 = 4;
-const LOW_MOTION_SHARE: f32 = 0.25;
+pub(crate) const LOW_MOTION_SHARE: f32 = 0.25;
 
 /// A constant-rate cleanup that runs through the rate control keeps the frames flowing until the
 /// rate control codes the region at the paint-over quantizer or finer in a frame under this share
@@ -222,8 +222,8 @@ pub fn cleanup_due(
         st.dirty_run = st.dirty_run.saturating_add(1);
         st.no_motion_frame_count = 0;
         st.paint_over_sent = false;
-        st.rate_rerun = false;
         if damage.is_motion() {
+            st.rate_rerun = false;
             st.cleanup_kbps = 0;
         }
         st.moved |= damage.is_motion();
@@ -262,7 +262,6 @@ pub fn cleanup_due(
     st.paint_over_sent = true;
     st.moved = false;
     st.unclean_frames = 0;
-    st.cleanup_kbps = 0;
     st.cleanup_keyed = due == Cleanup::Key;
     if due == Cleanup::Key {
         st.change_mass = 0.0;
@@ -296,7 +295,9 @@ impl StripeState {
     /// rate control as before and without a key frame: it ended on what the lower rate had made
     /// of the picture, and a region that holds still arms no other. x264's cleanup of dense text
     /// at 1080p under a target of 1 Mbit/s ended at 25 dB, and the page held that once the target
-    /// came back to 8.
+    /// came back to 8. The key frame a cleanup ends on where the rate control cannot refine
+    /// (`EncoderQuality::ends_on_key`) is no better: radeonsi's left a page of text at 720p at 25
+    /// to 34 dB under 1 Mbit/s.
     pub fn rate_rose(&mut self, kbps: i32) {
         if self.cleanup_kbps <= 0 {
             return;
@@ -306,6 +307,21 @@ impl StripeState {
         } else if f64::from(kbps) >= CLEANUP_RATE_RISE * f64::from(self.cleanup_kbps) {
             self.rate_rerun = true;
             self.cleanup_kbps = 0;
+        }
+    }
+
+    /// The region's frames come at `fps`. A cleanup through the rate control runs for seconds and
+    /// counts them in frames, so what it has left grows with a capture rate over the one it was
+    /// counted at. Congestion control sheds the capture rate on a short link and climbs back by a
+    /// quarter a second: a cleanup begun at 6 frames a second was over in 6 s of that climb, before
+    /// the target had come back. A capture rate that falls leaves the count, and the cleanup its
+    /// longer time at a rate that is short.
+    pub fn capture_rate_rose(&mut self, fps: f64) {
+        if self.h264_burst_frames_remaining > 0 && self.cleanup_fps > 0.0 && fps > self.cleanup_fps
+        {
+            let left = f64::from(self.h264_burst_frames_remaining) * fps / self.cleanup_fps;
+            self.h264_burst_frames_remaining = left.round() as i32;
+            self.cleanup_fps = fps;
         }
     }
 
@@ -433,6 +449,9 @@ pub struct EncoderQuality {
     pub reopens: bool,
     pub keys: bool,
     pub band: Option<usize>,
+    /// The quality steps coarser than the refresh a sweep's first pass is held at, or 0 for one
+    /// pass alone (`FrameEncoder::coarse_pass`).
+    pub coarse_pass: u32,
     pub measures: bool,
     pub psnr: Option<f32>,
     pub refit: Option<f64>,
@@ -457,6 +476,7 @@ impl EncoderQuality {
             reopens: encoder.reopens_on_quality(),
             keys: encoder.cleans_up_with_key(),
             band: encoder.band_size(),
+            coarse_pass: encoder.coarse_pass(),
             measures: encoder.measures(),
             psnr: encoder.last_psnr(),
             refit: encoder.refit(),
@@ -524,6 +544,20 @@ pub(crate) const CLEANUP_FRAME_S: f64 = 0.2;
 /// 8 fps and 500 kbps over a fast path codes bands of two to six budgets.
 const CLEANUP_RATE_MAX: i32 = 4;
 
+/// The most a sweep's first pass runs at where another follows it (`coarse_rate`), in multiples of
+/// the session's rate: on one thread its 1080p frames still take under 23 ms to code.
+const COARSE_RATE_MAX: i32 = 16;
+
+/// The time a first pass that has more than the session's rate takes to cover the picture
+/// (`coarse_steps`), no coarser than that asks. 720p text at 2 Mbit/s over a path of 43 is at 47 dB
+/// 0.75 s after it stops, 31 where the pass keeps to `CLEANUP_RATE_MAX` and its coarsest; half the
+/// time leaves it at 34 there, and twice it at 21 at 0.6 s against 24.
+const COARSE_S: f64 = 0.25;
+
+/// The most quality steps coarser than the paint-over a change beside a band is held at
+/// (`change_steps`), which reaches the coarsest quantizers.
+const CHANGE_COARSEST: f64 = 40.0;
+
 /// Bytes a frame of the constant-rate target, at `kbps` and `fps`.
 pub fn frame_budget(kbps: i32, fps: f64) -> f64 {
     f64::from(kbps.max(1)) * 125.0 / fps.max(1.0)
@@ -555,6 +589,36 @@ pub fn cleanup_rate(settings: &CaptureSettings) -> i32 {
     settings
         .video_link_kbps
         .clamp(rate, rate.saturating_mul(CLEANUP_RATE_MAX))
+}
+
+/// The rate (kbps) the first pass of a sweep of two is paced to: what the path carries, as
+/// `cleanup_rate` but up to `COARSE_RATE_MAX` times the session's.
+fn coarse_rate(settings: &CaptureSettings) -> i32 {
+    let rate = settings.video_bitrate_kbps.max(1);
+    settings
+        .video_link_kbps
+        .clamp(rate, rate.saturating_mul(COARSE_RATE_MAX))
+}
+
+/// The quality steps coarser than the refresh, six a halving, a first pass codes the picture left
+/// to it at to stay within `room` bytes, where it comes to `bytes` at the refresh's: one at least,
+/// `most` at most.
+fn coarse_steps(bytes: f64, room: f64, most: u32) -> u32 {
+    ((6.0 * (bytes / room).log2()).ceil().max(1.0) as u32).min(most)
+}
+
+/// The quality steps coarser than the paint-over a change of `area` of the picture is held at beside
+/// a sweep's band, for half the `pace` bytes a frame has: the rate control has no say in such a
+/// frame, and a small video beside a page is one every frame.
+fn change_steps(st: &StripeState, area: f64, pace: f64) -> u32 {
+    let steps = 6.0 * (st.change_cost * area / (pace / 2.0)).log2();
+    steps.ceil().clamp(0.0, CHANGE_COARSEST) as u32
+}
+
+/// What a frame's band and the change beside it are to come to (`StripeState::change_held`), where
+/// the bands so far say what one does.
+fn held_beside(band: f64, change: f64) -> Option<(f64, f64)> {
+    (band > 0.0).then_some((band, change))
 }
 
 /// The share of the picture the next band of a sweep covers, after one of `size` whose held frame
@@ -644,6 +708,9 @@ pub struct HwFrameDecision {
     /// The share of the picture, from and to in raster order, `hold_qp` covers, the rest of the
     /// frame held at the coarsest quantizer; `None` for the whole picture.
     pub hold_band: Option<(f64, f64)>,
+    /// The blocks that changed in a frame that holds a band, in raster order, and the quality index
+    /// they are held at beside it, which `plan_refinement` names; `None` where nothing did.
+    pub hold_change: Option<(u32, Vec<bool>)>,
     /// Whether the encoder is asked to measure this frame's reconstruction
     /// (`FrameEncoder::measure`).
     pub measure: bool,
@@ -675,6 +742,9 @@ impl HwFrameDecision {
     pub fn prepare(&self, encoder: &mut FrameEncoder) {
         if let Some(q) = self.hold_qp {
             encoder.hold_quantizer(q, self.hold_band);
+        }
+        if let Some((q, changed)) = &self.hold_change {
+            encoder.hold_change(*q, changed);
         }
         if let Some(bytes) = self.cap {
             encoder.cap(bytes);
@@ -724,6 +794,44 @@ pub fn plan_refinement(
             .frame_reported(rects, damage.is_dirty(), st.hash_changed),
         None if damage.is_dirty() => st.ledger.frame_all(),
         None => st.ledger.frame([]),
+    }
+    // A Turbo frame can be decided on the hash of the one before: a change its rectangles name is
+    // then held beside its band though it was decided for none, and the next, decided for that
+    // change with none to name, holds its band alone.
+    let named = changed.is_some_and(|rects| !rects.is_empty());
+    let late = std::mem::replace(&mut st.change_named, named)
+        && settings.video_streaming_mode
+        && changed.is_some_and(<[_]>::is_empty);
+    if d.hold_change.is_some() && late {
+        d.hold_change = None;
+    } else if d.hold_change.is_some() || (named && d.hold_band.is_some() && st.sweep_beside) {
+        let blocks: Vec<bool> = st.ledger.unchanged().map(|still| !still).collect();
+        let area = blocks.iter().filter(|&&changed| changed).count() as f64 / blocks.len() as f64;
+        // A small change the ledger puts everywhere is one nothing located: the frame goes at the
+        // rate control's quality, and the next takes its band.
+        if area <= f64::from(4.0 * SMALL_AREA) {
+            let q = d.hold_change.take().map_or_else(
+                || {
+                    let pace = frame_budget(cleanup_rate(settings), settings.target_fps);
+                    settings.video_paintover_crf as u32 + change_steps(st, area, pace)
+                },
+                |(q, _)| q,
+            );
+            d.hold_change = Some((q, blocks));
+            st.sweep_blocked = 0;
+        } else {
+            let (from, to) = d.hold_band.take().unwrap_or((0.0, 0.0));
+            (d.hold_qp, d.hold_change, d.cap) = (None, None, None);
+            (st.sweep_held, st.cleanup_paced, st.change_held) = (false, false, None);
+            st.sweep_blocked += 1;
+            match st.sweep {
+                Some((next, _)) if next == to => {
+                    st.sweep = Some((from, (to - from).max(LEAST_BAND)));
+                }
+                Some(_) => st.sweep_again = true,
+                None => st.sweep = Some((0.0, FIRST_BAND)),
+            }
+        }
     }
     let normal = settings.video_crf as u32;
     // A cleanup that falls due on a capped constant quality while its peak binds, or once it let
@@ -1009,7 +1117,8 @@ fn refresh_quality(settings: &CaptureSettings, encoder: EncoderQuality, spent: f
 ///    `STALL_TRIGGERS` periods, as where the rate is low for the resolution, or a frame of it
 ///    comes out past its cap (`cleanup_cap`), is the picture refreshed, which ends the cleanup: a
 ///    band a frame at the paint-over quantizer where the encoder holds one (`FIRST_BAND`,
-///    `BAND_BUDGETS`) until the sweep has covered it or motion ends it, else one held frame at
+///    `BAND_BUDGETS`) until the sweep has covered it, twice where a coarse pass goes first
+///    (`EncoderQuality::coarse_pass`), or motion ends it, else one held frame at
 ///    `held_refresh_quality`. The bands are sized to the rate the path carries (`cleanup_rate`) and kept to
 ///    it, as the rate control's frames are outside Turbo, one past its budget waited out before the
 ///    next, and each cleanup frame, the rate
@@ -1140,6 +1249,9 @@ fn decide_constant_rate(
     // A session that holds its refresh and a band of a frame (libvpx's VP8) sweeps the refresh
     // a band a frame, as a converging one's fallback does, rather than holding it whole.
     let sweeps = holds && encoder.band.is_some();
+    if converges {
+        st.capture_rate_rose(settings.target_fps);
+    }
     let cleanup = cleanup_due(
         st,
         settings.paint_over_trigger(),
@@ -1151,7 +1263,7 @@ fn decide_constant_rate(
     );
     let refresh_qp = held_refresh_quality(settings, encoder);
     // A cleanup through the rate control that ended at a lower rate runs again (`rate_rose`).
-    let rerun = std::mem::take(&mut st.rate_rerun) && converges && !damage.is_dirty();
+    let rerun = converges && !damage.is_dirty() && std::mem::take(&mut st.rate_rerun);
     // The bands of a sweep, each sized to a frame's budget, are coded at the paint-over quantizer:
     // the fallback of a cleanup through the rate control, and a held refresh swept outside Turbo
     // (libvpx's VP8 at 8 fps 0.5 Mbit/s 37.6 -> 42.8 dB). Under Turbo, whose frames between the
@@ -1173,6 +1285,7 @@ fn decide_constant_rate(
         target_qp: normal_qp,
         hold_qp: None,
         hold_band: None,
+        hold_change: None,
         measure: false,
         cap: None,
         refine: None,
@@ -1180,6 +1293,26 @@ fn decide_constant_rate(
         refresh: None,
         defer: None,
     };
+    // What the last band came to, of a frame that held a change beside it by what each was to.
+    if encoder.coarse_pass > 0 {
+        let held = encoder.band.unwrap_or(0) as f64;
+        let of = match st.change_held.take() {
+            Some((band, change)) if band + change > 0.0 => {
+                let off = held / (band + change);
+                st.change_cost *= off.clamp(0.25, 4.0);
+                band * off
+            }
+            _ => held,
+        };
+        // Read once, in the frame after it: an empty band's follow while it is waited out.
+        if st.sweep_held && st.sweep_bytes.is_none() {
+            st.sweep_bytes = Some(of as usize);
+        }
+    } else {
+        st.sweep_bytes = encoder.band;
+    }
+    // What the change beside a sweep's band is to come to in this frame.
+    let mut change = 0.0;
     if damage.is_dirty() {
         if !converges || damage.is_motion() {
             st.h264_burst_frames_remaining = 0;
@@ -1194,11 +1327,47 @@ fn decide_constant_rate(
         d.force_idr = recovery_idr || cleanup == Cleanup::Key;
         d.hold_qp = cleanup_qp;
         if sweeps && cleanup == Cleanup::Refresh && !d.force_idr {
-            sweep_refresh(st, &mut d, band_qp);
+            sweep_refresh(st, &mut d, band_qp, encoder.coarse_pass);
         }
-        return d;
-    }
-    if cleanup != Cleanup::None || recovery_idr || rerun {
+        // A small change goes beside the sweep's next band where the session holds both, or a page
+        // with a spinner would never be swept.
+        if encoder.coarse_pass == 0 || st.sweep.is_none() {
+            return d;
+        }
+        if d.force_idr {
+            // A key frame codes what the sweep had passed at the rate control's quality again.
+            start_sweep(st, &mut d, band_qp, encoder.coarse_pass);
+            (d.hold_qp, d.hold_band) = (None, None);
+            st.sweep = Some((0.0, FIRST_BAND));
+            (st.sweep_held, st.cleanup_paced) = (false, false);
+            return d;
+        }
+        if st.sweep_blocked > settings.paint_over_trigger() {
+            // Changes nothing locates leave the sweep no frame: one held frame takes its place.
+            st.sweep = None;
+            st.sweep_blocked = 0;
+            (d.hold_qp, d.hold_band) = (Some(refresh_qp), None);
+            return d;
+        }
+        let area = match damage {
+            Damage::Area(area) => f64::from(area),
+            _ => f64::from(SMALL_AREA),
+        };
+        if st.change_cost == 0.0 {
+            st.change_cost = st.sweep_cost;
+        }
+        let steps = change_steps(
+            st,
+            area,
+            frame_budget(cleanup_rate(settings), settings.target_fps),
+        );
+        d.hold_change = Some((paint_qp + steps, Vec::new()));
+        change = st.change_cost * area * 0.5f64.powf(f64::from(steps) / 6.0);
+        if let Some((from, to)) = d.hold_band {
+            st.change_held = held_beside((to - from) * st.sweep_cost, change);
+            return d;
+        }
+    } else if cleanup != Cleanup::None || recovery_idr || rerun {
         // A key frame asked for codes a clean region again at the stream's own quality: it is due
         // its cleanup again, as after a loss, a trigger period on. A periodic one is not: a cleanup
         // each interval would cost a held key frame each interval where the cleanup keys.
@@ -1208,16 +1377,24 @@ fn decide_constant_rate(
         d.send = true;
         d.force_idr = recovery_idr || cleanup == Cleanup::Key;
         d.hold_qp = cleanup_qp;
-        // A key frame ends a cleanup through the rate control: it restores the picture whole.
+        // A key frame ends a cleanup through the rate control: it restores the picture whole, though
+        // no further than its rate lets it.
         if converges && cleanup == Cleanup::Key && !recovery_idr {
             st.h264_burst_frames_remaining = 0;
             st.settled = true;
+            st.cleanup_kbps = settings.video_bitrate_kbps;
             return d;
         }
         if recovery_idr {
             st.sweep = None;
         } else if sweeps && cleanup == Cleanup::Refresh && !d.force_idr {
-            sweep_refresh(st, &mut d, band_qp);
+            if st.sweep.is_some() {
+                d.hold_qp = None;
+                st.sweep_again = encoder.coarse_pass > 0;
+                hold_empty_band(st, &mut d, band_qp, encoder.coarse_pass);
+            } else {
+                start_sweep(st, &mut d, band_qp, encoder.coarse_pass);
+            }
         }
         if converges && (cleanup != Cleanup::None || rerun) && !d.force_idr {
             d.cap = Some(cleanup_cap(settings));
@@ -1226,6 +1403,7 @@ fn decide_constant_rate(
         if converges && (cleanup != Cleanup::None || rerun || (burst > 0 && recovery_idr)) {
             if (st.h264_burst_frames_remaining <= 0 && !st.settled) || recovery_idr || rerun {
                 st.h264_burst_frames_remaining = cleanup_frames(settings, encoder);
+                st.cleanup_fps = settings.target_fps.max(1.0);
                 st.cleanup_kbps = settings.video_bitrate_kbps;
                 st.idle_frames = 0;
                 st.over_frames = 0;
@@ -1268,7 +1446,16 @@ fn decide_constant_rate(
     // toward the sweep's and the burst's time. At 0.1 Mbit/s NVENC's rate control codes a still
     // 720p texture in 5 kB frames, 14 budgets, and a band sent right behind one ran past what
     // WebRTC's sender lets through, which dropped it.
-    let pace = frame_budget(cleanup_rate(settings), settings.target_fps);
+    // A first pass runs at what the path carries, its last band waited out at that.
+    let opening = st
+        .sweep
+        .is_some_and(|(from, _)| st.sweep_opening || from == 0.0);
+    let rate = if opening {
+        coarse_rate(settings)
+    } else {
+        cleanup_rate(settings)
+    };
+    let pace = frame_budget(rate, settings.target_fps);
     let last = if st.sweep.is_some() {
         encoder.band
     } else {
@@ -1289,15 +1476,32 @@ fn decide_constant_rate(
             // The burst's last frame is left to end it.
             st.h264_burst_frames_remaining = (st.h264_burst_frames_remaining - 1).max(1);
         }
-        d.send = settings.video_streaming_mode || is_animated;
+        d.send |= settings.video_streaming_mode || is_animated;
+        if d.send {
+            hold_empty_band(st, &mut d, band_qp, encoder.coarse_pass);
+        }
+        if d.hold_change.is_some() {
+            st.change_held = Some((0.0, change));
+            st.cleanup_paced = true;
+        }
         return d;
     }
-    if let Some((from, size)) = st.sweep {
-        let held = std::mem::take(&mut st.sweep_held).then(|| encoder.band.unwrap_or(0));
+    if let Some((mut from, size)) = st.sweep {
+        let held = std::mem::take(&mut st.sweep_held).then(|| st.sweep_bytes.unwrap_or(0));
+        // The finer pass (`coarse_pass`) opens at the top, the figures of the one before it
+        // saying nothing of its own.
+        let held = held.filter(|_| from > 0.0);
+        if from == 0.0 {
+            st.sweep_frames = 0;
+            st.sweep_coarser = 0;
+            st.sweep_cost = 0.0;
+            st.sweep_first = 0.0;
+        }
         // What the whole picture comes to at the refresh's quantizer by the bands so far, each at
         // what it came out, six steps coarser a halving.
+        let finer = |steps: u32| 0.5f64.powf(f64::from(steps) / 6.0);
         if let Some(bytes) = held.filter(|&b| b > 0 && size > 0.0) {
-            let cost = bytes as f64 / size * 2f64.powf(f64::from(st.sweep_coarser) / 6.0);
+            let cost = bytes as f64 / size / finer(st.sweep_pass + st.sweep_coarser);
             if st.sweep_cost == 0.0 {
                 st.sweep_first = cost;
             }
@@ -1313,7 +1517,7 @@ fn decide_constant_rate(
         // Mbit/s, and its sweep crawled on without end; at 720p and 0.5 Mbit/s it stepped coarser
         // to the rate control's quantizer and ended at 8.9 levels. The rest of the picture is
         // refreshed in one held frame instead, as a pinned rate control's is.
-        let band = st.sweep_first * size * 0.5f64.powf(f64::from(st.sweep_coarser) / 6.0);
+        let band = st.sweep_first * size * finer(st.sweep_pass + st.sweep_coarser);
         if let Some(bytes) = held.filter(|&b| {
             size <= LEAST_BAND && b as f64 > BAND_BUDGETS * pace && b as f64 > 2.0 * band
         }) {
@@ -1326,12 +1530,37 @@ fn decide_constant_rate(
             }
             return d;
         }
-        let size = band_share(size, encoder.band, pace);
+        let mut size = band_share(size, st.sweep_bytes, pace);
+        if from == 0.0 {
+            size = size.min(FIRST_BAND);
+        }
+        // Where the path has shown it carries more than the session's rate, the first pass is only
+        // as coarse as covers the picture in `COARSE_S`: at the refresh's quantizer, and alone,
+        // where that does.
+        if st.sweep_opening
+            && st.sweep_cost > 0.0
+            && coarse_rate(settings) > settings.video_bitrate_kbps
+        {
+            let frames = COARSE_S * settings.target_fps - f64::from(st.sweep_frames);
+            let room = frames.max(1.0) * pace;
+            let steps = if st.sweep_cost <= room {
+                if st.sweep_twice {
+                    from = 0.0;
+                    st.sweep_twice = false;
+                }
+                0
+            } else {
+                st.sweep_twice = true;
+                coarse_steps((1.0 - from) * st.sweep_cost, room, encoder.coarse_pass)
+            };
+            size = (size * finer(st.sweep_pass) / finer(steps)).clamp(LEAST_BAND, 1.0);
+            st.sweep_pass = steps;
+        }
         let to = (from + size).min(1.0);
         st.sweep_frames = st.sweep_frames.saturating_add(1);
         let left = (REFINE_S * settings.target_fps.max(1.0)).round() - f64::from(st.sweep_frames);
-        let paced = encoder
-            .band
+        let paced = st
+            .sweep_bytes
             .is_some_and(|b| b as f64 <= 2.0 * BAND_BUDGETS * pace);
         // The rest of the picture at that cost against the frames left: a step coarser where it
         // would run past them, a step finer where a step finer still ends well within them. At
@@ -1339,9 +1568,8 @@ fn decide_constant_rate(
         // a halving a frame, read as more than the window holds frame after frame, which stepped
         // them to quantizer 43 and ended the sweep at 32.5 dB in 9 s of a 30 s window.
         if paced && st.sweep_cost > 0.0 {
-            let frames = |coarser: u32| {
-                (1.0 - to) * st.sweep_cost * 0.5f64.powf(f64::from(coarser) / 6.0) / pace
-            };
+            let frames =
+                |coarser: u32| (1.0 - to) * st.sweep_cost * finer(st.sweep_pass + coarser) / pace;
             if frames(st.sweep_coarser) > left.max(1.0) {
                 st.sweep_coarser += 1;
             } else if st.sweep_coarser > 0
@@ -1350,14 +1578,34 @@ fn decide_constant_rate(
                 st.sweep_coarser -= 1;
             }
         }
-        let q = band_qp + st.sweep_coarser;
+        let q = band_qp + st.sweep_pass + st.sweep_coarser;
         if encoder.last.is_some_and(|last| q >= last) {
             st.sweep = None;
             return d;
         }
-        st.sweep = (to < 1.0).then_some((to, size));
+        st.sweep = if to < 1.0 {
+            Some((to, size))
+        } else if std::mem::take(&mut st.sweep_opening) && st.sweep_twice {
+            // The finer pass opens on what the last band of this one comes to at its quantizer.
+            let size = size * finer(st.sweep_pass);
+            st.sweep_pass = 0;
+            Some((0.0, size))
+        } else if std::mem::take(&mut st.sweep_again) {
+            // What changed behind the sweep is refreshed by one more pass, the rest as it stands.
+            st.sweep_pass = 0;
+            Some((0.0, FIRST_BAND))
+        } else {
+            None
+        };
         st.sweep_held = true;
+        st.sweep_bytes = None;
         st.cleanup_paced = true;
+        if d.hold_change.is_some() {
+            let band = (to - from) * st.sweep_cost * finer(st.sweep_pass + st.sweep_coarser);
+            st.change_held = held_beside(band, change);
+        } else {
+            st.sweep_blocked = 0;
+        }
         d.send = true;
         d.hold_qp = Some(q);
         d.hold_band = Some((from, to));
@@ -1484,7 +1732,7 @@ fn decide_constant_rate(
             });
             st.h264_burst_frames_remaining = 0;
             if encoder.band.is_some() && !pinned {
-                start_sweep(st, &mut d, band_qp);
+                start_sweep(st, &mut d, band_qp, encoder.coarse_pass);
             }
         }
         if converges {
@@ -1497,30 +1745,52 @@ fn decide_constant_rate(
     d
 }
 
-/// Start a refresh sweep at the top of the picture: its first band in this frame at `qp`, the rest
+/// Start a refresh sweep at the top of the picture, `coarse_pass` steps coarser where another pass
+/// at `qp` follows it: its first band in this frame at that quantizer, the rest
 /// a band a frame after it (`FIRST_BAND`, `band_share`).
-fn start_sweep(st: &mut StripeState, d: &mut HwFrameDecision, qp: u32) {
-    d.hold_qp = Some(qp);
+fn start_sweep(st: &mut StripeState, d: &mut HwFrameDecision, qp: u32, coarse_pass: u32) {
+    d.hold_qp = Some(qp + coarse_pass);
     d.hold_band = Some((0.0, FIRST_BAND));
     st.sweep = Some((FIRST_BAND, FIRST_BAND));
     st.sweep_frames = 0;
     st.sweep_coarser = 0;
+    st.sweep_pass = coarse_pass;
+    st.sweep_opening = coarse_pass > 0;
+    st.sweep_twice = true;
+    st.sweep_again = false;
+    st.sweep_beside = coarse_pass > 0;
     st.cleanup_debt = 0.0;
     st.sweep_cost = 0.0;
     st.sweep_first = 0.0;
     st.sweep_held = true;
+    st.sweep_bytes = None;
     st.cleanup_paced = true;
+}
+
+/// Hold an empty band at the sweep's place in a frame that changes nothing and codes none of its
+/// bands, where the session's rate control runs its quantizer fine on still frames (SVT-AV1's,
+/// `coarse_pass`) and would code the picture still ahead of the sweep at it: 720p text at 4 Mbit/s
+/// in a Turbo frame of 166 kB, and 1080p text at 1 Mbit/s in one of 88 kB where a caret's cleanup
+/// fell due.
+fn hold_empty_band(st: &StripeState, d: &mut HwFrameDecision, qp: u32, coarse_pass: u32) {
+    if let Some((from, _)) = st.sweep.filter(|_| coarse_pass > 0) {
+        d.hold_qp = Some(qp);
+        d.hold_band = Some((from, from));
+    }
 }
 
 /// A refresh due on a session that sweeps it (`decide_hw_fullframe`'s `sweeps`): a sweep from the
 /// top, or, with one under way, which is already refreshing the picture, nothing held, the frame
 /// going at the rate control's quality: a sweep started over at every change of a blinking caret
-/// would never cover the picture, and a whole held frame is what the sweep spreads.
-fn sweep_refresh(st: &mut StripeState, d: &mut HwFrameDecision, qp: u32) {
+/// would never cover the picture, and a whole held frame is what the sweep spreads. A session that
+/// sweeps twice (`coarse_pass`) holds the change beside the sweep's next band instead, and covers
+/// the picture once more after, since the sweep may have passed the change.
+fn sweep_refresh(st: &mut StripeState, d: &mut HwFrameDecision, qp: u32, coarse_pass: u32) {
     if st.sweep.is_some() {
         d.hold_qp = None;
+        st.sweep_again = coarse_pass > 0;
     } else {
-        start_sweep(st, d, qp);
+        start_sweep(st, d, qp, coarse_pass);
     }
 }
 
@@ -1586,6 +1856,7 @@ fn decide_constant_quality(
         target_qp: quality,
         hold_qp: None,
         hold_band: None,
+        hold_change: None,
         measure: false,
         cap: None,
         refine: None,
@@ -1623,15 +1894,16 @@ fn decide_constant_quality(
     d
 }
 
-/// Rows per band of the content hash a full-frame X11 session reads its damage from: one band is
-/// under `SMALL_AREA` of a screen from 720 rows up, so a caret or a clock reads as the small
-/// change it is.
-pub(crate) const DAMAGE_BAND_ROWS: usize = 32;
+/// Rows per band of the content hash a full-frame X11 session reads its damage from. A change
+/// counts as every band it reaches into, so the bands are thinner than a caret is tall: one of 18
+/// rows counts as four bands at most, within `SMALL_AREA` of a screen from 512 rows up, so a caret
+/// or a clock reads as the small change it is wherever it stands.
+pub(crate) const DAMAGE_BAND_ROWS: usize = 8;
 
 /// Which bands of `DAMAGE_BAND_ROWS` rows of a host frame (`stride` bytes per row, `height` rows)
 /// changed against the frame before, read from a content hash per band
 /// (`StripeState::content_dirty`, one state per band in `bands`, with its damage blocks). The
-/// bands hash in turn on the calling thread: a band takes tens of microseconds, less than waking
+/// bands hash in turn on the calling thread: a band takes microseconds, less than waking
 /// the rayon pool for it costs, which on a many-core host spent several times the hash in CPU
 /// and added milliseconds waiting on the slowest worker.
 fn hash_bands(
@@ -2258,6 +2530,12 @@ impl X11Pipeline {
         release_input(&mut self.stripes);
     }
 
+    /// Whether the session's device reads the packed frames it is handed by DMA
+    /// (`FrameEncoder::reads_by_dma`), no CPU reading them.
+    pub fn reads_by_dma(&self) -> bool {
+        self.hw.as_ref().is_some_and(FrameEncoder::reads_by_dma)
+    }
+
     /// The 8-bit 4:2:0 picture a capture may convert for this pipeline itself, in the layout its
     /// session encodes: NV12 laid out for x264 (`Nv12Planes`) for the x264 session of the CPU
     /// path, the planes libvpx, the software HEVC session, and SVT-AV1 copy in for theirs
@@ -2628,6 +2906,7 @@ mod tests {
         reopens: false,
         keys: true,
         band: None,
+        coarse_pass: 0,
         measures: false,
         psnr: None,
         refit: None,
@@ -2783,6 +3062,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -2860,7 +3140,7 @@ mod tests {
 
     /// An encoder whose held refresh restores the picture whole (libvpx's VP8) is never keyed:
     /// after a large change and a long stillness its refresh and burst are the whole cleanup,
-    /// where one that holds only key frames (SVT-AV1) ends on a key frame.
+    /// where one that holds only key frames (an SVT-AV1 without its bands) ends on a key frame.
     #[test]
     fn a_refresh_that_restores_the_picture_is_not_followed_by_a_key_frame() {
         let s = CaptureSettings {
@@ -3018,6 +3298,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3032,6 +3313,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3081,6 +3363,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3141,6 +3424,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3194,6 +3478,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3311,6 +3596,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3359,6 +3645,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3402,6 +3689,165 @@ mod tests {
         );
     }
 
+    /// So is one that ended on a key frame (`EncoderQuality::ends_on_key`): at the rate it was
+    /// coded at that frame left the picture short of the paint-over quality, and the rate that
+    /// came back refines it.
+    #[test]
+    fn a_cleanup_ended_on_a_key_frame_runs_again_once_the_rate_comes_back() {
+        let mut s = CaptureSettings {
+            video_bitrate_kbps: 1000,
+            ..hw_settings()
+        };
+        let mut st = StripeState::default();
+        let mut frame = 0u16;
+        let mut run = |st: &mut StripeState, s: &CaptureSettings, damage: Damage, frames: u16| {
+            let budget = frame_budget(s.video_bitrate_kbps, s.target_fps) as usize;
+            let encoder = EncoderQuality {
+                last: None,
+                bytes: Some(budget / 2),
+                holds: false,
+                reopens: false,
+                keys: true,
+                band: None,
+                coarse_pass: 0,
+                measures: false,
+                psnr: None,
+                refit: None,
+                follows_cap: true,
+                finer: 0,
+                ends_on_key: s.video_bitrate_kbps < 4000,
+            };
+            (0..frames)
+                .map(|_| {
+                    frame += 1;
+                    decide_hw_fullframe(st, s, frame, damage, false, false, encoder)
+                })
+                .filter(|d| d.send)
+                .collect::<Vec<_>>()
+        };
+        run(&mut st, &s, Damage::Area(1.0), 1);
+        let ended = run(&mut st, &s, Damage::None, 400);
+        assert!(ended.last().is_some_and(|d| d.force_idr), "on a key frame");
+        s.video_bitrate_kbps = 1500;
+        st.rate_rose(s.video_bitrate_kbps);
+        assert!(
+            run(&mut st, &s, Damage::None, 200).is_empty(),
+            "a small rise arms nothing"
+        );
+        s.video_bitrate_kbps = 8000;
+        st.rate_rose(s.video_bitrate_kbps);
+        let again = run(&mut st, &s, Damage::None, 200);
+        assert!(!again.is_empty(), "the rate back arms the cleanup again");
+        assert!(again.iter().all(|d| !d.force_idr), "no other key frame");
+    }
+
+    /// What a session says of frames its rate control still refines a still screen with, none of
+    /// the size of the one before: `n` counts them.
+    fn refining(s: &CaptureSettings, n: u32) -> EncoderQuality {
+        let budget = frame_budget(s.video_bitrate_kbps, s.target_fps) as usize;
+        EncoderQuality {
+            last: None,
+            bytes: Some(if n.is_multiple_of(2) {
+                budget
+            } else {
+                budget / 2
+            }),
+            holds: false,
+            reopens: false,
+            keys: true,
+            band: None,
+            coarse_pass: 0,
+            measures: false,
+            psnr: None,
+            refit: None,
+            follows_cap: true,
+            finer: 0,
+            ends_on_key: false,
+        }
+    }
+
+    /// A refresh falls due without the region having moved once a key frame was asked for or a
+    /// small change came, and finds the cleanup running or over. Either way the picture is the
+    /// one that cleanup's rate refined, so the rate that comes back past it still arms another.
+    #[test]
+    fn a_refresh_due_on_a_still_region_keeps_the_rate_its_cleanup_ran_at() {
+        let (still, caret) = (Damage::None, Damage::Area(0.001));
+        for (what, cleaned, between, asked, returning) in [
+            ("a key frame asked for as it runs", 30, still, true, still),
+            ("a small change as it runs", 30, caret, false, still),
+            ("a small change after it", 700, caret, false, still),
+            ("a change as the rate returns", 700, still, false, caret),
+        ] {
+            let mut st = StripeState::default();
+            let mut frame = 0u16;
+            let mut run = |kbps, damage, asked, frames: u32| {
+                let s = CaptureSettings {
+                    video_bitrate_kbps: kbps,
+                    ..hw_settings()
+                };
+                st.rate_rose(kbps);
+                (0..frames)
+                    .filter(|&n| {
+                        frame += 1;
+                        let encoder = refining(&s, n);
+                        decide_hw_fullframe(&mut st, &s, frame, damage, false, asked, encoder).send
+                    })
+                    .count()
+            };
+            run(1000, Damage::Area(1.0), false, 1);
+            assert!(run(1000, still, false, cleaned) >= 30, "{what}");
+            run(1000, between, asked, 1);
+            run(1000, still, false, 700);
+            assert_eq!(run(1000, still, false, 100), 0, "{what}: it ended");
+            run(8000, returning, false, 1);
+            let again = run(8000, still, false, 100);
+            assert!(again > 30, "{what}: {again} frames at the rate back");
+        }
+    }
+
+    /// A cleanup runs for its seconds (`CONVERGE_S`) while the capture rate, which congestion
+    /// control sheds on a short link, climbs back; and one whose capture rate is shed and climbs
+    /// back has the frames it began with.
+    #[test]
+    fn a_cleanup_keeps_its_seconds_as_the_capture_rate_climbs_back() {
+        let run = |rate: &dyn Fn(f64) -> f64| {
+            let mut s = CaptureSettings {
+                video_bitrate_kbps: 1000,
+                target_fps: rate(0.0),
+                ..hw_settings()
+            };
+            let mut st = StripeState::default();
+            let first = refining(&s, 0);
+            decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, first);
+            let (mut t, mut last, mut sent) = (0.0, 0.0, 0);
+            for n in 1..3000u16 {
+                s.target_fps = rate(t);
+                let encoder = refining(&s, n.into());
+                let d = decide_hw_fullframe(&mut st, &s, n, Damage::None, false, false, encoder);
+                t += 1.0 / s.target_fps;
+                if d.send {
+                    (last, sent) = (t, sent + 1);
+                }
+            }
+            (last, sent)
+        };
+        for from in [6.0, 15.0, 60.0] {
+            let (seconds, _) = run(&|t| (from * 1.25f64.powf(t.floor())).min(60.0));
+            assert!(
+                (seconds - CONVERGE_S).abs() < 0.5,
+                "{seconds:.1} s of a cleanup begun at {from} frames a second"
+            );
+        }
+        let (_, sent) = run(&|t| if (1.0..3.0).contains(&t) { 6.0 } else { 60.0 });
+        assert!((sent - 600i32).abs() < 3, "{sent} frames of one shed to 6");
+        // Its frames are counted at 1 a second at least, the two seconds of the first with them.
+        let (seconds, _) = run(&|t| if t < 2.0 { 0.5 } else { 60.0 });
+        assert!(
+            (11.0..12.5).contains(&seconds),
+            "{seconds:.1} s of a cleanup begun at half a frame a second"
+        );
+    }
+
     #[test]
     fn a_rate_control_that_does_not_converge_gets_one_held_refresh() {
         let s = hw_settings();
@@ -3413,6 +3859,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3464,6 +3911,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(0),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3515,6 +3963,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(0),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3558,6 +4007,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(0),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3620,6 +4070,7 @@ mod tests {
                 reopens: false,
                 keys: true,
                 band: None,
+                coarse_pass: 0,
                 measures: false,
                 psnr: None,
                 refit: None,
@@ -3665,6 +4116,7 @@ mod tests {
                 reopens: false,
                 keys: true,
                 band: None,
+                coarse_pass: 0,
                 measures: false,
                 psnr: None,
                 refit: None,
@@ -3710,6 +4162,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(700),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit,
@@ -3787,6 +4240,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3840,6 +4294,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3881,6 +4336,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3924,6 +4380,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(held),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -3994,6 +4451,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(held),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4050,6 +4508,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(held),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit,
@@ -4105,6 +4564,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(held),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit,
@@ -4215,6 +4675,7 @@ mod tests {
             reopens: false,
             keys: false,
             band: Some(0),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4242,6 +4703,7 @@ mod tests {
             reopens: false,
             keys: false,
             band: Some(held),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4285,6 +4747,237 @@ mod tests {
         assert_eq!(bands.last().unwrap().1, 1.0, "that cover the picture");
     }
 
+    /// A session that sweeps twice covers the picture at its coarse pass's quantizer, then again
+    /// from the top at the refresh's, each band about a budget, the finer pass's first included,
+    /// and goes quiet; a Turbo frame sent between two bands holds an empty one. A small change on the
+    /// way goes beside a band, and one more pass takes what the sweep had passed of it.
+    #[test]
+    fn a_sweep_of_two_passes_covers_the_picture_coarse_then_fine() {
+        const COARSE: u32 = 12;
+        for turbo in [false, true] {
+            let s = CaptureSettings {
+                video_streaming_mode: turbo,
+                ..hw_settings()
+            };
+            let budget = frame_budget(s.video_bitrate_kbps, s.target_fps);
+            let paint = s.video_paintover_crf as u32;
+            // 32 budgets the picture at the coarse quantizer, eight times that at the refresh's: twice
+            // what the finer pass opens on, so a band is waited out
+            let cost = |q: u32, (from, to): (f64, f64)| {
+                let budgets = if q == paint { 256.0 } else { 32.0 };
+                ((to - from) * budgets * budget) as usize
+            };
+            let session = |held: usize| EncoderQuality {
+                last: None,
+                keys: false,
+                band: Some(held),
+                coarse_pass: COARSE,
+                ..HOLDS
+            };
+            let mut st = StripeState::default();
+            decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, session(0));
+            let (mut bands, mut held, mut waited) = (Vec::new(), 0, 0);
+            let mut blinked = 0;
+            for i in 1..=1000u16 {
+                let sweeping = st.sweep.is_some();
+                // A caret's frame holds the sweep's next band, or an empty one, and the caret
+                // beside it; the cleanup that falls due on it has one more pass follow
+                let caret = sweeping && blinked == 0 && bands.len() == 4;
+                let damage = if caret {
+                    blinked = i;
+                    Damage::Area(0.001)
+                } else {
+                    Damage::None
+                };
+                let d = decide_hw_fullframe(&mut st, &s, i, damage, false, false, session(held));
+                assert!(!d.force_idr, "no key frame");
+                assert_eq!(d.hold_change.is_some(), caret, "frame {i}");
+                match d.hold_band {
+                    Some((from, to)) if from == to => {
+                        let due = i == blinked + s.paint_over_trigger() as u16;
+                        assert!(
+                            (turbo || due || caret) && sweeping && d.send,
+                            "an empty band, frame {i}"
+                        );
+                        waited += 1;
+                    }
+                    Some(band) => {
+                        let q = d.hold_qp.expect("a quantizer");
+                        held = cost(q, band);
+                        assert!(held as f64 <= 4.0 * budget, "{band:?} at {q}: {held} bytes");
+                        bands.push((q, band));
+                    }
+                    None => assert!(
+                        d.hold_qp.is_none() && !(caret || turbo && sweeping),
+                        "frame {i}"
+                    ),
+                }
+            }
+            assert!(
+                blinked > 0 && waited > 0 && (turbo || waited <= 2),
+                "{waited}"
+            );
+            let starts: Vec<usize> = (0..bands.len()).filter(|&n| bands[n].1.0 == 0.0).collect();
+            assert_eq!(starts.len(), 3, "{bands:?}");
+            let (coarse, rest) = bands.split_at(starts[1]);
+            let (fine, again) = rest.split_at(starts[2] - starts[1]);
+            for (pass, q) in [(coarse, paint + COARSE), (fine, paint), (again, paint)] {
+                assert!(pass.iter().all(|(at, _)| *at == q), "{pass:?}");
+                assert_eq!((pass[0].1.0, pass.last().unwrap().1.1), (0.0, 1.0));
+                assert!(pass.windows(2).all(|w| w[0].1.1 == w[1].1.0), "{pass:?}");
+            }
+            assert!(st.sweep.is_none(), "the sweep ends");
+        }
+    }
+
+    /// A small change is held beside a sweep's band where the source names it, by its blocks and
+    /// coarser the more of the picture it takes; one it cannot name goes at the rate control's
+    /// quality with the band left to the next frame, and in every frame ends the sweep in one held
+    /// frame. A Turbo frame decided late on a change takes it by the rectangles it came with.
+    #[test]
+    fn a_change_beside_a_sweep_is_held_where_it_is_named() {
+        let session = EncoderQuality {
+            last: None,
+            keys: false,
+            band: Some(1000),
+            coarse_pass: 12,
+            ..HOLDS
+        };
+        let sweeping = |s: &CaptureSettings| {
+            let mut st = StripeState::default();
+            decide_hw_fullframe(&mut st, s, 0, Damage::Area(1.0), false, false, session);
+            let start = (1..200u16).find(|&i| {
+                let mut d = decide_hw_fullframe(&mut st, s, i, Damage::None, false, false, session);
+                plan_refinement(
+                    &mut st,
+                    s,
+                    &mut d,
+                    Damage::None,
+                    Some(&[]),
+                    None,
+                    None,
+                    true,
+                );
+                st.sweep.is_some_and(|(from, _)| from > 0.1)
+            });
+            (st, start.expect("a sweep"))
+        };
+        let frame = |st: &mut StripeState, s: &CaptureSettings, i, damage, side: Option<i32>| {
+            let rects: Vec<Rectangle<i32, Physical>> = side
+                .map(|side| Rectangle::new((0, 0).into(), (side, side).into()))
+                .into_iter()
+                .collect();
+            let mut d = decide_hw_fullframe(st, s, i, damage, false, false, session);
+            st.hash_changed = damage.is_dirty();
+            plan_refinement(st, s, &mut d, damage, Some(&rects), None, None, true);
+            d
+        };
+        let s = hw_settings();
+        let paint = s.video_paintover_crf as u32;
+        let small = Damage::Area(0.001);
+
+        let (mut st, i) = sweeping(&s);
+        st.change_cost = 100.0 * frame_budget(s.video_bitrate_kbps, s.target_fps);
+        let d = frame(&mut st, &s, i + 1, small, Some(32));
+        let (q, blocks) = d.hold_change.expect("the change beside a band");
+        assert!(d.hold_band.is_some());
+        assert_eq!(blocks.iter().filter(|&&changed| changed).count(), 4);
+        let video = frame(&mut st, &s, i + 2, Damage::Area(0.06), Some(256));
+        assert!(video.hold_change.expect("a change").0 > q && q >= paint);
+
+        let (mut st, i) = sweeping(&s);
+        let from = st.sweep.unwrap().0;
+        let frames = s.paint_over_trigger() as u16 + 1;
+        for n in 1..=frames {
+            let d = frame(&mut st, &s, i + n, small, None);
+            assert!(
+                d.send && d.hold_qp.is_none() && d.hold_band.is_none(),
+                "{n}"
+            );
+            assert_eq!(st.sweep.map(|(next, _)| next), Some(from), "the band waits");
+        }
+        let d = frame(&mut st, &s, i + frames + 1, small, None);
+        assert!(d.hold_qp.is_some() && d.hold_band.is_none() && st.sweep.is_none());
+
+        let turbo = CaptureSettings {
+            video_streaming_mode: true,
+            ..s
+        };
+        let (mut st, i) = sweeping(&turbo);
+        let d = frame(&mut st, &turbo, i + 1, Damage::None, Some(32));
+        assert!(d.hold_band.is_some() && d.hold_change.is_some());
+        let d = frame(&mut st, &turbo, i + 2, small, None);
+        assert!(d.hold_band.is_some() && d.hold_change.is_none());
+    }
+
+    /// Where the path carries more than the session's rate, the first of two passes runs at that,
+    /// in few frames, and no coarser than they ask: a picture whose refresh they hold is covered
+    /// once, one they do not is covered finer than on a path at the session's rate.
+    #[test]
+    fn a_first_pass_uses_the_room_the_path_has() {
+        const COARSE: u32 = 12;
+        // What the picture comes to at the refresh's quantizer, in budgets of the session's rate
+        let sweep = |link: i32, budgets: f64| {
+            let s = CaptureSettings {
+                video_link_kbps: link * hw_settings().video_bitrate_kbps,
+                ..hw_settings()
+            };
+            let budget = frame_budget(s.video_bitrate_kbps, s.target_fps);
+            let paint = s.video_paintover_crf as u32;
+            let session = |held: usize| EncoderQuality {
+                last: None,
+                keys: false,
+                band: Some(held),
+                coarse_pass: COARSE,
+                ..HOLDS
+            };
+            let mut st = StripeState::default();
+            decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, session(0));
+            let (mut bands, mut held) = (Vec::new(), 0);
+            for i in 1..=1200u16 {
+                let d =
+                    decide_hw_fullframe(&mut st, &s, i, Damage::None, false, false, session(held));
+                if let (Some(q), Some((from, to))) = (d.hold_qp, d.hold_band) {
+                    let steps = q - paint;
+                    let cost = budgets * budget * 0.5f64.powf(f64::from(steps) / 6.0);
+                    held = ((to - from) * cost) as usize;
+                    assert!(
+                        held as f64 <= 2.5 * f64::from(link.max(1)) * budget,
+                        "{held}"
+                    );
+                    bands.push((i, steps, from, to));
+                }
+            }
+            assert!(st.sweep.is_none(), "the sweep ends");
+            assert_eq!(bands.last().unwrap().3, 1.0);
+            bands
+        };
+        // The frames a sweep takes to cover the picture first, and the steps of its bands
+        let first = |bands: &[(u16, u32, f64, f64)]| {
+            let end = bands.iter().position(|b| b.3 == 1.0).unwrap();
+            let steps = bands[..=end].iter().map(|b| b.1);
+            (
+                bands[end].0 - bands[0].0,
+                steps.clone().min().unwrap(),
+                steps.max().unwrap(),
+                end + 1 == bands.len(),
+            )
+        };
+        let (slow, finest, coarsest, _) = first(&sweep(1, 200.0));
+        assert_eq!((finest, coarsest), (COARSE, COARSE));
+        assert!(slow > 40, "{slow} frames");
+        let bands = sweep(10, 200.0);
+        let (fast, finest, _, once) = first(&bands);
+        assert!((1..COARSE).contains(&finest) && !once, "{bands:?}");
+        assert!(
+            fast < slow / 2,
+            "{fast} frames, {slow} at the session's rate"
+        );
+        let bands = sweep(10, 60.0);
+        let (fast, finest, _, once) = first(&bands[1..]);
+        assert!(finest == 0 && once && fast < 20, "{bands:?}");
+    }
+
     /// A sweep whose bands, each a budget, would take longer than `REFINE_S` to cover the picture
     /// is coded a step coarser a band until its pace fits, and holds that pace: here a picture of
     /// four times as many budgets at the refresh's quantizer, half that six steps coarser.
@@ -4299,6 +4992,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(held),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4355,6 +5049,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(held),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4412,6 +5107,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4445,6 +5141,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: Some(budget),
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4495,6 +5192,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4509,6 +5207,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4558,6 +5257,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4572,6 +5272,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4770,6 +5471,7 @@ mod tests {
             reopens: false,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -4858,6 +5560,7 @@ mod tests {
                         reopens: false,
                         keys: true,
                         band: None,
+                        coarse_pass: 0,
                         measures: false,
                         psnr: None,
                         refit: None,
@@ -4960,6 +5663,7 @@ mod tests {
             reopens: true,
             keys: true,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -5361,44 +6065,50 @@ mod tests {
     }
 
     /// A Turbo frame is decided on the hash of the frame before it, so a change can land on a
-    /// frame decided to be held whole at the cleanup's quantizer (SVT-AV1's held frames, from the
-    /// release that takes a new target with a picture). That frame is hashed before it is
+    /// frame decided to be held whole at the cleanup's quantizer (VP8's refresh at a rate that
+    /// leaves a band no room; the refresh and the key frame of an SVT-AV1 that holds no band, from
+    /// the release that takes a new target with a picture). That frame is hashed before it is
     /// encoded and goes to the rate control, a refresh or a key frame alike.
     #[test]
     fn a_turbo_frame_decided_held_that_moved_goes_to_the_rate_control() {
-        let s = CaptureSettings {
-            width: 640,
-            height: 384,
-            codec: Codec::Av1,
-            use_cpu: true,
-            video_cbr_mode: true,
-            video_bitrate_kbps: 100,
-            video_crf: 25,
-            video_paintover_crf: 18,
-            paint_over_trigger_frames: 15,
-            use_paint_over_quality: true,
-            video_streaming_mode: true,
-            target_fps: 60.0,
-            ..Default::default()
-        };
-        let p = X11Pipeline::new(s.clone());
-        assert!(p.hw.is_some(), "AV1 runs as a full-frame session");
-        if !codec_sys::svtav1::HAS_EVENTS {
-            assert!(!EncoderQuality::of(p.hw.as_ref().unwrap()).holds);
-            return;
-        }
-        for key in [false, true] {
-            let [still, moved] = cleanup_frame_that_moved(&s, key);
-            assert_eq!(
-                still[1], still[0],
-                "a frame that stood still keeps its hold"
-            );
-            assert!(moved[0].0.is_some() && moved[0].1 == key, "{moved:?}");
-            assert_eq!(
-                moved[1],
-                (None, false),
-                "a held frame that moved is coded under the rate control"
-            );
+        for (codec, kbps, keys) in [
+            (Codec::Vp8, 50, &[false][..]),
+            (Codec::Av1, 100, &[false, true]),
+        ] {
+            let s = CaptureSettings {
+                width: 640,
+                height: 384,
+                codec,
+                use_cpu: true,
+                video_cbr_mode: true,
+                video_bitrate_kbps: kbps,
+                video_crf: 25,
+                video_paintover_crf: 18,
+                paint_over_trigger_frames: 15,
+                use_paint_over_quality: true,
+                video_streaming_mode: true,
+                target_fps: 60.0,
+                ..Default::default()
+            };
+            let p = X11Pipeline::new(s.clone());
+            let quality = EncoderQuality::of(p.hw.as_ref().expect("a full-frame session"));
+            if codec == Codec::Av1 && (!quality.holds || quality.band.is_some()) {
+                continue;
+            }
+            assert!(quality.holds && quality.band.is_none(), "{codec:?}");
+            for &key in keys {
+                let [still, moved] = cleanup_frame_that_moved(&s, key);
+                assert_eq!(
+                    still[1], still[0],
+                    "a frame that stood still keeps its hold"
+                );
+                assert!(moved[0].0.is_some() && moved[0].1 == key, "{moved:?}");
+                assert_eq!(
+                    moved[1],
+                    (None, false),
+                    "a held frame that moved is coded under the rate control"
+                );
+            }
         }
     }
 
@@ -5970,6 +6680,7 @@ mod tests {
                     reopens: false,
                     keys: true,
                     band: None,
+                    coarse_pass: 0,
                     measures: false,
                     psnr: None,
                     refit: None,
@@ -6041,24 +6752,50 @@ mod tests {
         );
     }
 
+    /// A caret reads as the small change it is at every height of a 720-row screen, whichever
+    /// bands it stands across.
+    #[test]
+    fn a_caret_is_a_small_change_wherever_it_stands() {
+        let (w, h, caret) = (4usize, 720usize, 18usize);
+        let frame = vec![7u8; w * 4 * h];
+        for top in 0..=h - caret {
+            let mut bands = Vec::new();
+            hash_damage(&mut bands, &frame, w * 4, h, 10, 20);
+            let mut blinked = frame.clone();
+            for row in top..top + caret {
+                blinked[row * w * 4] = 0;
+            }
+            let damage = hash_damage(&mut bands, &blinked, w * 4, h, 10, 20);
+            assert!(
+                damage.is_dirty() && !damage.is_motion(),
+                "{damage:?} with the caret from row {top}"
+            );
+        }
+    }
+
     /// The rows a band hash found changed map onto full-width rectangles, one per run of bands,
     /// the last clipped to the frame; before any hash the whole frame is dirty.
     #[test]
     fn band_rects_cover_the_runs_of_changed_bands() {
         let r = |y: i32, h: i32| Rectangle::new((0, y).into(), (64, h).into());
-        assert_eq!(band_rects(&[], 64, 100), vec![r(0, 100)]);
-        assert_eq!(band_rects(&[false, false, false, false], 64, 100), vec![]);
+        let band = DAMAGE_BAND_ROWS as i32;
+        let height = 3 * band + 4;
+        assert_eq!(band_rects(&[], 64, height), vec![r(0, height)]);
         assert_eq!(
-            band_rects(&[true, true, false, true], 64, 100),
-            vec![r(0, 64), r(96, 4)]
+            band_rects(&[false, false, false, false], 64, height),
+            vec![]
+        );
+        assert_eq!(
+            band_rects(&[true, true, false, true], 64, height),
+            vec![r(0, 2 * band), r(3 * band, 4)]
         );
         assert_eq!(band_damage(&[true, true, false, true]), Damage::Area(0.75));
         assert_eq!(band_damage(&[]), Damage::Area(1.0));
     }
 
     /// Band hashes taken elsewhere read as the share of the bands that changed: a caret's band of
-    /// a 1080p screen is a small change and three are motion; a first frame, or one of another
-    /// height, is all new.
+    /// a 1080p screen is a small change and a window's 96 rows are motion; a first frame, or one
+    /// of another height, is all new.
     #[test]
     fn hashed_damage_reports_the_bands_that_changed() {
         let n = 1080usize.div_ceil(DAMAGE_BAND_ROWS);
@@ -6072,7 +6809,7 @@ mod tests {
         assert_eq!(d, Damage::Area(1.0 / n as f32));
         assert!(!d.is_motion());
         let mut window = caret.clone();
-        for band in &mut window[10..13] {
+        for band in &mut window[320 / DAMAGE_BAND_ROWS..416 / DAMAGE_BAND_ROWS] {
             *band ^= 1;
         }
         assert!(hashed_damage(&mut last, window).is_motion());
@@ -6204,6 +6941,7 @@ mod refresh_tests {
             reopens: false,
             keys: false,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,
@@ -6231,6 +6969,7 @@ mod refresh_tests {
                 target_qp: 25,
                 hold_qp: None,
                 hold_band: None,
+                hold_change: None,
                 measure: false,
                 cap: None,
                 refine: Some(crate::ledger::Refinement {
@@ -6284,6 +7023,7 @@ mod refresh_tests {
             target_qp: 25,
             hold_qp: None,
             hold_band: None,
+            hold_change: None,
             measure: false,
             cap: None,
             refine: None,
@@ -6298,6 +7038,7 @@ mod refresh_tests {
             reopens: false,
             keys: false,
             band: None,
+            coarse_pass: 0,
             measures: false,
             psnr: None,
             refit: None,

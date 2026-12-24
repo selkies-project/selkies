@@ -62,6 +62,7 @@ use crate::ws::state::{DisplayState, Seeds, display_settings, with_live_stream_s
 use crate::ws::steer::{
     CongestionSteer, LinkAllowance, PathProbe, RateHold, remembered_kbps, start_kbps,
 };
+use crate::ws::trains::PathTrains;
 
 /// Seconds a first capture of the primary waits for its page's size (module docblock).
 pub const PRIMARY_SIZE_WAIT_S: f64 = 2.0;
@@ -160,6 +161,8 @@ pub(crate) struct State {
     pub link_allowances: HashMap<String, LinkAllowance>,
     /// Each display's `PathProbe`, and the peers its padding goes to, by peer id.
     pub path_probes: HashMap<String, PathProbe>,
+    /// The trains that ask each display's cut path whether it widened.
+    pub path_trains: HashMap<String, PathTrains>,
     /// The capped CRF displays whose peak a cut has shown its path since content last filled
     /// it: not padded again until content does (`DisplayLink::probe_path` over WebSockets).
     pub peak_settled: HashSet<String>,
@@ -323,6 +326,7 @@ impl WebRtcService {
                 rate_holds: HashMap::new(),
                 link_allowances: HashMap::new(),
                 path_probes: HashMap::new(),
+                path_trains: HashMap::new(),
                 peak_settled: HashSet::new(),
                 shed_fps: HashMap::new(),
                 budget_counts: HashMap::new(),
@@ -1434,12 +1438,12 @@ impl WebRtcService {
             return;
         }
         if !wayland {
-            if self.deps.display.set_dpi(dpi).await {
-                self.st.lock().last_applied_dpi = Some(dpi);
-                info!(target: "webrtc", "Successfully set DPI to {dpi}");
-            } else {
+            if !self.deps.display.set_dpi(dpi).await {
                 error!(target: "webrtc", "Failed to set DPI to {dpi}");
+                return;
             }
+            self.st.lock().last_applied_dpi = Some(dpi);
+            info!(target: "webrtc", "Successfully set DPI to {dpi}");
         }
         self.update_cursor_cap(f64::from(dpi));
         let configured = settings().cursor_size();

@@ -7,16 +7,20 @@
 /**
  * File uploads, shared by both transports.
  *
- * Every upload is HTTP POSTs to `/api/upload` rather than a stream of chunks
- * over the WebSocket or a data channel: the browser's native HTTP path
- * saturates the link, where chunks over the session pay framing and dispatch
- * for each message, and an upload cannot stall or kill the realtime session
- * socket. The destination path rides URL-encoded in the `X-Upload-Path`
+ * No upload rides the session's own WebSocket or data channel, which it could
+ * stall or kill. A file is HTTP POSTs to `/api/upload`, which the server holds
+ * to the uplink's pace, so that input and acknowledgments do not wait behind
+ * it. Where the server could not, its answer offers credit, and from then on a
+ * file of `UPLOAD_CREDIT_BYTES` or more goes over a WebSocket of its own to the
+ * same route, sent on that (`lib/upload-credit.ts`). A smaller one is over before a
+ * queue matters, and a page whose socket does not open goes on posting.
+ *
+ * The POST's destination path rides URL-encoded in the `X-Upload-Path`
  * header, the secure-mode session token as a Bearer header, and progress is
  * reported to the dashboards as `{type: 'fileUpload'}` window messages with
  * the statuses `start`, `progress`, `end`, `error`, and `warning`.
  *
- * Files at or under `UPLOAD_CHUNK_BYTES` go up as one plain POST (the whole
+ * Posted files at or under `UPLOAD_CHUNK_BYTES` go up as one plain POST (the whole
  * Blob, no extra headers, the shape every server accepts). Larger files are
  * sliced with `Blob.slice`, never read into memory, into sequential POSTs of
  * at most `UPLOAD_CHUNK_BYTES` so no single request body exceeds a fronting
@@ -29,15 +33,23 @@
  * across slices, so the dashboards render one smooth bar per file.
  *
  * One upload operation (a file-picker set or a dropped tree) runs at a time:
- * sequential POSTs keep server-side writes ordered and the progress UI
+ * sequential uploads keep server-side writes ordered and the progress UI
  * coherent.
  * @module
  */
-import { sessionAuthHeaders } from './session-token.ts';
+import UploadWorker from '../upload-worker.ts?worker&inline';
+import { sessionAuthHeaders, withSessionToken } from './session-token.ts';
+import type { CreditReport, CreditUpload } from './upload-credit.ts';
 import { randomId } from './util.ts';
 import { elementByTag, isTag, messageOf } from './narrow.ts';
 
 const UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024;
+/** The upload route, the only one that takes an upload on credit. */
+const UPLOAD_ENDPOINT = 'api/upload';
+/** The smallest file sent on credit: the server's `TRANSFER_MIN_GAUGED_BYTES`. */
+const UPLOAD_CREDIT_BYTES = 4 * 1024 * 1024;
+/** How long an upload's worker and socket wait for a next file. */
+const WORKER_IDLE_MS = 5000;
 
 /** The upload handlers a core wires to its page. */
 export interface FileUploader {
@@ -51,6 +63,8 @@ export interface FileUploader {
   handleDragOver: (ev: DragEvent) => void;
   /** Uploads dropped files and directory trees sequentially. */
   handleDrop: (ev: DragEvent) => Promise<void>;
+  /** Ends an upload on credit with the page, whose worker a browser that holds the page would let run on. */
+  leave: () => void;
 }
 
 /** Options for a file uploader. */
@@ -72,6 +86,11 @@ const isDirectoryEntry = (entry: FileSystemEntry): entry is FileSystemDirectoryE
  */
 export function createFileUploader({ canUpload = () => true }: FileUploaderOptions = {}): FileUploader {
     let operationInFlight = false;
+    /** Whether a file goes on credit: once the server offers it, until a socket or its worker is refused. */
+    let creditOffered = false;
+    /** The worker the last upload on credit ran in, kept a moment for the next. */
+    let worker: Worker | null = null;
+    let idle = 0;
     // Where the picker's files go, relative to the file-manager root: set by
     // the request that opened the picker, so a dashboard browsing a folder can
     // upload into it, and taken by the one change it opened the picker for, so
@@ -90,6 +109,13 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         }
         operationInFlight = true;
         return true;
+    }
+
+    /** Ends the worker and the socket it holds, and with them the file they were at. */
+    function leave(): void {
+        clearTimeout(idle);
+        worker?.terminate();
+        worker = null;
     }
 
     /**
@@ -116,6 +142,7 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             xhr.upload.onprogress = onProgress;
             xhr.onload = (): void => {
                 if (xhr.status >= 200 && xhr.status < 300) {
+                    if (xhr.getResponseHeader('X-Upload-Credit')) creditOffered = true;
                     resolve();
                 } else {
                     reject(new Error(`upload failed (${xhr.status}): ${String(xhr.responseText || '').slice(0, 160)}`));
@@ -129,14 +156,54 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
     }
 
     /**
-     * Uploads one file, as a single POST or as slices by size, reporting
+     * Sends one file on the server's credit.
+     * @param pathToSend Destination path.
+     * @param file The file.
+     * @param onProgress Receives the bytes the server has.
+     * @returns Whether it was sent; `false` where no socket opened, with nothing sent.
+     * @throws The upload failure.
+     */
+    function uploadOnCredit(pathToSend: string, file: File, onProgress: (arrived: number) => void): Promise<boolean> {
+        clearTimeout(idle);
+        const running = worker ??= new UploadWorker();
+        /** Lets go of the worker, and with it the socket: now, or once no upload follows. */
+        const release = (after = 0): void => {
+            idle = window.setTimeout((): void => {
+                running.terminate();
+                if (worker === running) worker = null;
+            }, after);
+        };
+        return new Promise<boolean>((resolve, reject) => {
+            running.onmessage = ({ data }: MessageEvent<CreditReport>): void => {
+                if (data.type === 'progress') {
+                    onProgress(data.arrived);
+                    return;
+                }
+                release(WORKER_IDLE_MS);
+                if (data.type === 'error') reject(new Error(data.message));
+                else resolve(data.type === 'done');
+            };
+            // Only a worker that never ran: what fails in the upload is reported.
+            running.onerror = (): void => {
+                release();
+                resolve(false);
+            };
+            const url = new URL(withSessionToken(UPLOAD_ENDPOINT), window.location.href);
+            url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+            const upload: CreditUpload = { url: url.href, path: pathToSend, file };
+            running.postMessage(upload);
+        });
+    }
+
+    /**
+     * Uploads one file, on credit or as one POST or slices by size, reporting
      * `start`, cumulative `progress`, and `end` or `error`.
      * @param file The file.
      * @param pathToSend Destination path.
      * @param endpoint The route taking the upload.
      * @throws The upload failure, after reporting it.
      */
-    async function uploadFileObject(file: File, pathToSend: string, endpoint = 'api/upload'): Promise<void> {
+    async function uploadFileObject(file: File, pathToSend: string, endpoint = UPLOAD_ENDPOINT): Promise<void> {
         post({ status: 'start', fileName: pathToSend, fileSize: file.size });
         const report = (status: string, extra?: Record<string, unknown>): void =>
             post({ status, fileName: pathToSend, fileSize: file.size, ...extra });
@@ -144,6 +211,16 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
             ? Math.min(100, Math.round((sentBytes / file.size) * 100)) : 0;
         try {
             const url = new URL(endpoint, window.location.href).href;
+            if (creditOffered && endpoint === UPLOAD_ENDPOINT && file.size >= UPLOAD_CREDIT_BYTES) {
+                creditOffered = await uploadOnCredit(pathToSend, file, (arrived) => {
+                    report('progress', { progress: percentOf(arrived) });
+                });
+                if (creditOffered) {
+                    report('progress', { progress: 100 });
+                    report('end');
+                    return;
+                }
+            }
             if (file.size <= UPLOAD_CHUNK_BYTES) {
                 await postUploadBody(url, pathToSend, file, null, (e) => {
                     const progress = (e.lengthComputable && file.size > 0)
@@ -315,5 +392,6 @@ export function createFileUploader({ canUpload = () => true }: FileUploaderOptio
         handleFileInputChange,
         handleDragOver,
         handleDrop,
+        leave,
     };
 }

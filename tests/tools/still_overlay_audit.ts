@@ -17,24 +17,19 @@
  * starts the canvas over. The canvas is sized, put in the page and given a
  * context only by the first tile; it sits at the shown sink's box above it,
  * takes no pointer, and shows only while it holds a tile and a sink is shown. Over a `<video>` sink
- * that has presented no frame of its stream, tiles are drawn only once it presents one, and a
- * reset before that frame drops them. A tile decodes as an `ImageBitmap`, or as an `<img>` whose URL
+ * that has presented no frame of its stream, tiles and their refresh ends wait until it presents
+ * one, and a reset before that frame drops both. A tile decodes as an `ImageBitmap`, or as an `<img>` whose URL
  * is let go once decoded, or as a bitmap where the page refuses `blob:` images.
- * With worker decoding enabled, adjacent identical tiles share one bitmap
- * until their last draw. Each position honors its own clears, a reset drops
- * pending work, and a worker failure retries the shared decode on the page.
- * The script URL stays live until a reply or shutdown. An individual decode
- * failure and a full worker queue use the page for only the affected tile.
- * A virtual clock advances the timeout of a worker that never replies.
- * The canvas, its context, the decoder, the worker, and the observers are
- * stand-ins. The context keeps which tile covers each pixel.
+ * With reuse enabled, adjacent identical tiles share one bitmap until
+ * their last draw. Each position honors its own clears. The canvas, its
+ * context, the decoder, and the observers are stand-ins. The context keeps
+ * which tile covers each pixel.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
  */
-import { mock } from 'node:test';
 import { createStillOverlay } from '../../web/selkies-web-core/lib/still-overlay.ts';
-import { standIn, type StandIn } from './stand_in.ts';
+import { standIn } from './stand_in.ts';
 
 let failed = 0;
 
@@ -71,6 +66,7 @@ Object.assign(canvas, { getContext: () => { contexts++; return context; } });
 /** The decodes asked for, settled by hand. */
 const decodes: { tag: string; settle: () => void }[] = [];
 let decoded = 0;
+let closed = 0;
 const container = {
     clientLeft: 0, clientTop: 0,
     appendChild: (): void => { canvas.parentElement = container; },
@@ -93,7 +89,11 @@ Object.assign(globalThis, {
         void blob.arrayBuffer().then((bytes) => {
             const [w, h, tag] = new TextDecoder().decode(bytes).split(',');
             decoded++;
-            decodes.push({ tag, settle: () => { resolve({ tag, width: Number(w), height: Number(h), close: () => {} }); } });
+            const bitmap = { tag, width: Number(w), height: Number(h), close: (): void => {
+                bitmap.width = bitmap.height = 0;
+                closed++;
+            } };
+            decodes.push({ tag, settle: () => resolve(bitmap) });
         });
     }),
 });
@@ -192,9 +192,12 @@ overlay.receive(parts(tile(13, 0, 0, 16, 16, 'cut'), 9)[0]);
 for (const p of parts(tile(13, 16, 0, 16, 16, 'p1', true), 9)) overlay.receive(p);
 await land();
 check('a tile in parts waits for the rest of its refresh, and a first part drops an unfinished message', decoded === asked0 + 1 && at(16, 0) === 'old', [decoded - asked0, at(16, 0)]);
-const end = new DataView(new ArrayBuffer(6));
-end.setUint8(0, 8); end.setUint8(1, 5); end.setUint32(2, 13);
-overlay.receive(end.buffer);
+const end = (stamp: number): ArrayBuffer => {
+    const out = new DataView(new ArrayBuffer(6));
+    out.setUint8(0, 8); out.setUint8(1, 5); out.setUint32(2, stamp);
+    return out.buffer;
+};
+overlay.receive(end(13));
 await land();
 check('and is drawn once the server ends the refresh without its last tile', at(16, 0) === 'p1', at(16, 0));
 
@@ -251,10 +254,39 @@ for (const presented of frames.splice(0)) presented();
 await land();
 check('a reset before that first frame drops the tiles waiting for it', at(32, 0) === null, at(32, 0));
 
+presentedFrames = 0;
+overVideo.receive(message(2, 8, FRAME, []));
+const beforeFrame = decoded;
+overVideo.receive(tile(9, 0, 0, 32, 16, 'pending', true));
+overVideo.receive(clear(10, [16, 0, 16, 16]));
+overVideo.receive(end(9));
+await land();
+check('a server end before the first frame keeps the refresh waiting', decoded === beforeFrame && at(0, 0) === null, decoded - beforeFrame);
+presentedFrames++;
+for (const presented of frames.splice(0)) presented();
+await land();
+check('the first frame releases the ended refresh with the cleared blocks still clear',
+    at(0, 0) === 'pending' && at(16, 0) === null, [at(0, 0), at(16, 0)]);
+
+presentedFrames = 0;
+overVideo.receive(message(2, 11, FRAME, []));
+overVideo.receive(tile(12, 0, 0, 16, 16, 'discard', true));
+overVideo.receive(end(12));
+overVideo.receive(message(2, 13, FRAME, []));
+overVideo.receive(tile(14, 16, 0, 16, 16, 'next', true));
+overVideo.receive(end(12));
+presentedFrames++;
+for (const presented of frames.splice(0)) presented();
+await land();
+check('a reset drops a waiting refresh and a late end cannot flush another one',
+    at(0, 0) === null && at(16, 0) === null, [at(0, 0), at(16, 0)]);
+overVideo.receive(end(14));
+await land();
+check('only the matching end releases the new refresh', at(16, 0) === 'next', at(16, 0));
+
 /** The blobs behind the object URLs given out, until revoked. */
 const urls = new Map<string, Blob>();
 let urlSerial = 0;
-const revoked: string[] = [];
 /** Whether the page's policy refuses `blob:` images, failing every `<img>` decode. */
 let refuseBlobImages = false;
 /** The stand-in `<img>`: its decode reads the tile's stand-in PNG, settled by hand. */
@@ -277,7 +309,7 @@ class ImageStandIn {
 Object.assign(globalThis, { Image: ImageStandIn });
 Object.assign(URL, {
     createObjectURL: (blob: Blob): string => { const url = `blob:${++urlSerial}`; urls.set(url, blob); return url; },
-    revokeObjectURL: (url: string): void => { revoked.push(url); urls.delete(url); },
+    revokeObjectURL: (url: string): void => { urls.delete(url); },
 });
 const overImages = createStillOverlay(() => [standIn<HTMLElement>(sink)], false);
 overImages.receive(message(2, 1, FRAME, []));
@@ -294,159 +326,63 @@ await land();
 check('where the page refuses blob: images, the tile is drawn as a bitmap instead', at(16, 16) === 'j' && decoded === bitmapsBefore + 1 && urls.size === 0,
     [at(16, 16), decoded - bitmapsBefore, urls.size]);
 
-/** The workers the overlay started, newest last. */
-const workers: TileWorker[] = [];
-/** A successful reply hands the page one bitmap whose dimensions go to zero on close. */
-class TileWorker implements StandIn<Worker> {
-    onmessage: ((event: StandIn<MessageEvent<{ id: number; bitmap?: ImageBitmap }>>) => void) | null = null;
-    onerror: ((event: StandIn<ErrorEvent>) => void) | null = null;
-    replies: ((failedDecode?: boolean) => void)[] = [];
-    closed = 0;
-    stopped = false;
-    readonly url: string;
-    constructor(url: string) { this.url = url; workers.push(this); }
-    /** Holds each reply until the check releases it, even across a reset. */
-    postMessage({ id, png }: { id: number; png: Uint8Array }): void {
-        const [w, h, tag] = new TextDecoder().decode(png).split(',');
-        const bitmap = { tag, width: Number(w), height: Number(h), close: (): void => {
-            bitmap.width = bitmap.height = 0;
-            this.closed++;
-        } };
-        this.replies.push((failedDecode) => this.onmessage?.({ data: failedDecode ? { id } : { id, bitmap } }));
-    }
-    terminate(): void { this.stopped = true; }
-}
-Object.assign(globalThis, { Worker: TileWorker });
 const byDefault = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
-byDefault.receive(tile(1, 0, 0, 16, 16, 'local'));
+const beforeDefault = decoded;
+byDefault.receive(tile(1, 0, 0, 16, 16, 'local', true));
+byDefault.receive(tile(1, 16, 0, 16, 16, 'local'));
 await land();
-check('bitmap decoding stays on the page by default', workers.length === 0 && at(0, 0) === 'local');
+check('by default even identical tiles decode separately on the page',
+    decoded === beforeDefault + 2 && at(0, 0) === 'local' && at(16, 0) === 'local');
 byDefault.reset();
 
-Object.assign(globalThis, { location: { search: '?still_worker=true' } });
-const inWorker = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
-inWorker.receive(message(2, 1, FRAME, []));
-inWorker.receive(tile(2, 0, 0, 32, 16, 'pair', true));
-inWorker.receive(tile(2, 32, 0, 32, 16, 'pair'));
-const first = workers[0];
-check('the worker script URL stays live until the first reply', urls.has(first.url));
-inWorker.receive(clear(3, [48, 0, 16, 16]));
-first.replies[0]();
-check('the first reply releases the worker script URL', !urls.has(first.url));
+Object.assign(globalThis, { location: { search: '?still_reuse=true' } });
+const inPage = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
+const pageStart = { decoded, closed, draws, urlSerial };
+inPage.receive(tile(1, 0, 0, 32, 16, 'same', true));
+inPage.receive(tile(1, 32, 0, 32, 16, 'same', true));
+inPage.receive(clear(2, [0, 0, 32, 16], [48, 0, 16, 16]));
 await land();
-check('one bitmap serves both positions, honors a partial clear, and closes once after both draws',
-    first.replies.length === 1 && first.closed === 1 && at(0, 0) === 'pair' && at(47, 0) === 'pair' && at(48, 0) === null);
+check('page reuse waits for the end with one decode and creates no object URL',
+    decoded === pageStart.decoded + 1 && closed === pageStart.closed && draws === pageStart.draws
+    && urlSerial === pageStart.urlSerial);
+inPage.receive(end(1));
+await land();
+check('the remaining position draws before the shared page bitmap closes once',
+    at(0, 0) === null && at(32, 0) === 'same' && at(48, 0) === null && draws === pageStart.draws + 1
+    && closed === pageStart.closed + 1);
+inPage.receive(tile(3, 0, 0, 32, 16, 'same', true));
+inPage.receive(tile(3, 32, 0, 32, 16, 'same'));
+inPage.reset();
+await land();
+check('a new refresh decodes again and reset closes its shared page bitmap without a draw',
+    decoded === pageStart.decoded + 2 && closed === pageStart.closed + 2 && draws === pageStart.draws + 1 && at(32, 0) === null);
 
-const drawnBefore = draws;
-inWorker.receive(tile(4, 0, 0, 32, 16, 'pair'));
-inWorker.receive(clear(5, [0, 0, 32, 16]));
-check('a clear takes effect while the next decode is pending', at(0, 0) === null && at(32, 0) === 'pair');
-first.replies[1]();
+const pageBound = decoded;
+const limit = 'p'.repeat(2042);
+const samples = [limit, limit, limit.slice(1) + 'q', limit + 'r', limit + 'r'];
+for (const [i, tag] of samples.entries()) inPage.receive(tile(1, 0, 0, 16, 16, tag, i < samples.length - 1));
 await land();
-check('a fully cleared tile closes without drawing', draws === drawnBefore && first.closed === 2 && at(0, 0) === null);
+check('page reuse compares all 2,048 bytes and never shares an oversized PNG',
+    decoded === pageBound + 4 && at(0, 0) === samples.at(-1));
+const afterLimit = decoded;
+inPage.receive(tile(2, 0, 0, 16, 16, 'x', true));
+inPage.receive(tile(2, 16, 0, 16, 16, 'y', true));
+inPage.receive(tile(2, 32, 0, 16, 16, 'x', true));
+inPage.receive(tile(3, 48, 0, 16, 16, 'x'));
+await land();
+check('page reuse ends on a different PNG or a new stamp even without an explicit end',
+    decoded === afterLimit + 4 && at(0, 0) === 'x' && at(16, 0) === 'y' && at(32, 0) === 'x' && at(48, 0) === 'x');
+inPage.reset();
 
-inWorker.receive(tile(6, 0, 0, 16, 16, 'late'));
-inWorker.reset();
-inWorker.receive(tile(1, 0, 16, 16, 16, 'fresh'));
-workers[1].replies[0]();
+Object.assign(globalThis, { location: { search: '?still_reuse=true' } });
+refuseBlobImages = false;
+const imagesOnly = createStillOverlay(() => [standIn<HTMLElement>(sink)], false);
+const imageStart = urlSerial;
+imagesOnly.receive(tile(1, 0, 0, 16, 16, 'image', true));
+imagesOnly.receive(tile(1, 16, 0, 16, 16, 'image'));
 await land();
-check('a reset stops the old worker and releases the next refresh without its pending reply',
-    first.stopped && at(0, 16) === 'fresh');
-first.replies[2]();
-await land();
-check('a late reply closes without painting over the new generation', first.closed === 3 && at(0, 0) === null);
-
-const localBefore = decoded;
-inWorker.receive(tile(2, 0, 0, 32, 16, 'retry', true));
-inWorker.receive(tile(2, 32, 0, 32, 16, 'retry'));
-workers[1].onerror?.({});
-await land();
-check('worker failure retries a shared decode once on the page', workers[1].stopped && decoded === localBefore + 1
-    && at(0, 0) === 'retry' && at(63, 0) === 'retry' && urls.size === 0);
-inWorker.reset();
-
-/** Include a repeated 4K RGB strip, the size limit, a last-byte change, and two over the limit. */
-const bounded = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
-const tags = ['a'.repeat(1043), 'a'.repeat(1043), 'b'.repeat(2042), 'b'.repeat(2042),
-    'b'.repeat(2041) + 'c', 'd'.repeat(2043), 'd'.repeat(2043)];
-for (const [i, tag] of tags.entries()) bounded.receive(tile(1, 0, 0, 16, 16, tag, i < tags.length - 1));
-const batch = workers[2];
-for (const reply of batch.replies.reverse()) reply();
-await land();
-check('reuse includes 1,049 and 2,048 bytes, compares the last byte, and excludes 2,049 bytes',
-    batch.replies.length === 5 && batch.closed === 5 && at(0, 0) === tags.at(-1), batch.replies.length);
-bounded.reset();
-
-const recovery = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
-recovery.receive(tile(1, 0, 0, 16, 16, 'canceled'));
-const canceled = workers[3];
-recovery.reset();
-check('reset releases the script URL even before the first reply', canceled.stopped && !urls.has(canceled.url));
-const beforeMiss = decoded;
-recovery.receive(tile(1, 0, 0, 16, 16, 'miss', true));
-recovery.receive(tile(1, 16, 0, 16, 16, 'hit'));
-const next = workers[4];
-canceled.replies[0]();
-canceled.onerror?.({});
-check('a late reply and error cannot release the new script or stop its worker',
-    canceled.closed === 1 && urls.has(next.url) && !next.stopped);
-next.replies[0](true);
-await land();
-check('a reply without a bitmap releases the URL and retries only that tile while the refresh waits',
-    !urls.has(next.url) && decoded === beforeMiss + 1 && at(0, 0) === null);
-next.replies[1]();
-await land();
-check('both positions land together after the other worker reply',
-    at(0, 0) === 'miss' && at(16, 0) === 'hit' && next.closed === 1 && !next.stopped);
-
-const beforeOverflow = decoded;
-for (let i = 0; i < 160; i++) recovery.receive(tile(2, 0, 0, 16, 16, String(i), true));
-recovery.receive(tile(2, 16, 0, 16, 16, 'overflow'));
-await land();
-check('the 161st pending decode alone uses the page and waits for its refresh',
-    next.replies.length === 2 + 160 && decoded === beforeOverflow + 1 && at(16, 0) === 'hit');
-for (const reply of next.replies.slice(2).reverse()) reply();
-await land();
-check('overflow preserves draw order and the worker results close once',
-    at(0, 0) === '159' && at(16, 0) === 'overflow' && next.closed === 161);
-recovery.reset();
-recovery.receive(tile(1, 0, 0, 16, 16, 'error'));
-const broken = workers[5];
-broken.onerror?.({});
-await land();
-check('an error before the first reply releases the script and falls back', broken.stopped && !urls.has(broken.url) && at(0, 0) === 'error');
-recovery.reset();
-
-const stalled = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
-const beforeTimeout = decoded;
-mock.timers.enable({ apis: ['setTimeout'] });
-stalled.receive(tile(1, 0, 0, 16, 16, 'left', true));
-stalled.receive(tile(1, 16, 0, 16, 16, 'right'));
-const silent = workers[6];
-mock.timers.tick(1999);
-check('a worker that has yet to reply keeps its script until the deadline', !silent.stopped && urls.has(silent.url));
-mock.timers.tick(1);
-mock.timers.reset();
-await land();
-check('at two seconds the page retries both pending requests once and the worker stops',
-    silent.stopped && !urls.has(silent.url) && decoded === beforeTimeout + 2 && at(0, 0) === 'left' && at(16, 0) === 'right');
-stalled.receive(tile(2, 0, 0, 16, 16, 'page'));
-await land();
-check('after a timeout the page handles later refreshes without restarting the worker',
-    workers.at(-1) === silent && decoded === beforeTimeout + 3 && at(0, 0) === 'page');
-stalled.reset();
-check('each worker script URL was released exactly once', workers.every(({ url }) => revoked.filter((u) => u === url).length === 1)
-    && urls.size === 0);
-
-const beforeThrow = revoked.length;
-Object.assign(globalThis, { Worker: class {
-    constructor() { throw new DOMException('Worker creation refused', 'SecurityError'); }
-} });
-const refused = createStillOverlay(() => [standIn<HTMLElement>(sink)], true);
-refused.receive(tile(1, 0, 0, 16, 16, 'refused'));
-await land();
-check('a worker constructor that throws releases its script once and uses the page decoder',
-    urls.size === 0 && revoked.length === beforeThrow + 1 && at(0, 0) === 'refused');
-refused.reset();
+check('the image path ignores bitmap reuse',
+    urlSerial === imageStart + 2 && urls.size === 0 && at(0, 0) === 'image' && at(16, 0) === 'image');
+imagesOnly.reset();
 
 process.exit(failed ? 1 : 0);

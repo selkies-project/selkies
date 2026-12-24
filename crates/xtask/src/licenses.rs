@@ -185,6 +185,12 @@ const ROLES: &[Role] = &[
         notes: "",
     },
     Role {
+        crates: &["selkies-qemu"],
+        how: "the QEMU display client `selkies qemu` runs, in this repository under \
+              `crates/selkies-qemu`",
+        notes: "",
+    },
+    Role {
         crates: &["pelorus"],
         how: "the desktop described as text for `--pelorus`, over the accessibility bus, in this \
               repository under `crates/pelorus`",
@@ -334,6 +340,12 @@ const ROLES: &[Role] = &[
 ];
 
 const VENDORED: &[(&str, &str)] = &[
+    (
+        "openh264-sys2",
+        "the workspace patches the published crate with it, its own tests left out; \
+         `openh264-sys2-selkies.patch` beside it is the diff, whose changes are BSD-2-Clause as \
+         OpenH264 is",
+    ),
     (
         "rtc-dtls",
         "the workspace patches the published crate with it; `rtc-dtls-selkies.patch` beside it is \

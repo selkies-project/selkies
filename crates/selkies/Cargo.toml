@@ -29,6 +29,7 @@ selkies-rtc = { path = "../selkies-rtc" }
 selkies-wm = { path = "../selkies-wm" }
 pelorus = { path = "../pelorus" }
 selkies-draw = { path = "../selkies-draw" }
+selkies-qemu = { path = "../selkies-qemu" }
 log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -88,6 +89,8 @@ mime_guess = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+# A paused clock for what waits minutes on a page that is gone
+tokio = { version = "1", features = ["test-util"] }
 # The tests compile build/web_bundle.rs, which tags files by their xxh3 hash
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The window manager's appearance test writes the desktop's configuration as the shell does and

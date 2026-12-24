@@ -88,8 +88,15 @@ async function newPage(browser: Browser, url: string, mode: string, hash = ''): 
     return page;
 }
 
-function waitVideo(page: Page, mode: string): ReturnType<typeof waitWsVideo> {
-    return mode === 'webrtc' ? waitWrVideo(page, 45) : waitWsVideo(page, 30);
+/**
+ * Wait for the page's video, and out the first block of the sound capture it
+ * opened: on an idle sink that takes up to two seconds, and a recording begun
+ * within it lacks as much of its track.
+ */
+async function waitVideo(page: Page, mode: string): ReturnType<typeof waitWsVideo> {
+    const video = await (mode === 'webrtc' ? waitWrVideo(page, 45) : waitWsVideo(page, 30));
+    await sleep(2000);
+    return video;
 }
 
 async function sessions(): Promise<Fields[]> {

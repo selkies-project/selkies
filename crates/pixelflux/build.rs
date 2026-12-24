@@ -18,6 +18,7 @@ const PATCHED: &[&str] = &[
     "svtav1_constant_blocks",
     "svtav1_constant_blocks_skip",
     "svtav1_sequence_qp",
+    "svtav1_roi_refines",
 ];
 
 fn main() {

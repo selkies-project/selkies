@@ -51,9 +51,61 @@ export interface VideoSize {
 }
 
 /**
- * Wait for WebSocket video: a stream-sized canvas and a received chunk. The
- * client sizes its canvas from layout messages before any frame arrives, so
- * a received chunk is required as well.
+ * The notice a page shows for a stream its browser cannot decode, or '' where
+ * it shows none.
+ */
+const undecodable = (page: Page): Promise<string> => within(page.evaluate((): string => {
+    const bar = document.getElementById('status-display');
+    const text = bar && !bar.classList.contains('hidden') ? bar.textContent : '';
+    return text.includes('cannot decode') ? text : '';
+}));
+
+/** What the WebSocket client's page holds of its stream. */
+interface WsShown {
+    chunks: number;
+    /** The first canvas as wide as asked. */
+    size: VideoSize | null;
+    /** The sink that shows a decoded frame, or '' where every one is blank. */
+    sink: string;
+}
+
+/**
+ * Reads what the WebSocket client shows. Its layers lie over each other: a
+ * `<video>`, the video worker's canvas, and the page's own, which it hides
+ * once either of the others has a frame. Its own is drawn by the page and
+ * transparent until then, while a black desktop is opaque.
+ */
+const wsShown = (page: Page, minWidth: number): Promise<WsShown> => within(page.evaluate((least: number): WsShown => {
+    const wide = [...document.querySelectorAll('canvas')].find((c) => c.width >= least);
+    const seen = <T extends HTMLElement>(id: string, kind: new () => T): T | null => {
+        const el = document.getElementById(id);
+        return el instanceof kind && getComputedStyle(el).display !== 'none' ? el : null;
+    };
+    const video = seen('videoStream', HTMLVideoElement);
+    const own = seen('videoCanvas', HTMLCanvasElement);
+    let sink = '';
+    if (video && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) sink = 'video';
+    else if (!own && seen('videoWorkerCanvas', HTMLCanvasElement)) sink = 'worker canvas';
+    else if (own && own.width > 0 && own.height > 0) {
+        const probe = document.createElement('canvas');
+        probe.width = probe.height = 16;
+        const ctx = probe.getContext('2d', { willReadFrequently: true });
+        ctx?.drawImage(own, 0, 0, 16, 16);
+        if (ctx?.getImageData(0, 0, 16, 16).data.some((v, k) => k % 4 === 3 && v > 0)) sink = 'canvas';
+    }
+    return {
+        chunks: Number(Reflect.get(window, 'videoChunksReceived')) || 0,
+        size: wide ? { w: wide.width, h: wide.height } : null,
+        sink,
+    };
+}, minWidth));
+
+/**
+ * Wait for WebSocket video: a stream-sized canvas, a received chunk, and a
+ * decoded frame on the sink that shows it. The client sizes its canvas from
+ * layout messages before any frame arrives, and receives a stream its browser
+ * cannot decode as it does any other. On a timeout what the page holds is
+ * printed, with the notice it shows for such a stream.
  * @param page The client.
  * @param timeoutS How long to wait.
  * @param minWidth The narrowest canvas that counts as the stream's, under a phone's page width for one.
@@ -61,16 +113,11 @@ export interface VideoSize {
  */
 export async function waitWsVideo(page: Page, timeoutS = 15, minWidth = 640): Promise<VideoSize | null> {
     const deadline = Date.now() + timeoutS * 1000;
+    let last: (WsShown & { notice: string }) | null = null;
     while (Date.now() < deadline) {
         try {
-            const info = await within(page.evaluate((least: number): VideoSize | null => {
-                if (!(Number(Reflect.get(window, 'videoChunksReceived')) > 0)) return null;
-                for (const c of document.querySelectorAll('canvas')) {
-                    if (c.width >= least) return { w: c.width, h: c.height };
-                }
-                return null;
-            }, minWidth));
-            if (info) return info;
+            last = { ...await wsShown(page, minWidth), notice: await undecodable(page) };
+            if (last.chunks > 0 && last.size && last.sink && !last.notice) return last.size;
         } catch (e) {
             if (!(e instanceof PageStalled)) throw e;
             process.stdout.write(`[ws-video] ${e.message}\n`);
@@ -78,6 +125,7 @@ export async function waitWsVideo(page: Page, timeoutS = 15, minWidth = 640): Pr
         }
         await sleep(500);
     }
+    process.stdout.write(`[ws-video] no frame shown in ${timeoutS.toFixed(0)}s: ${JSON.stringify(last)}\n`);
     return null;
 }
 
@@ -130,15 +178,17 @@ export async function wrVideoState(page: Page): Promise<unknown> {
 }
 
 /**
- * Wait for a decoding WebRTC `<video>`; on a timeout, what the page received
- * and decoded is printed, so a stream that never showed can be read from the
- * run's output.
+ * Wait for a decoding WebRTC `<video>` on a page that shows no notice of a
+ * stream it cannot decode; on a timeout, that notice and what the page
+ * received and decoded are printed, so a stream that never showed can be read
+ * from the run's output.
  * @param page The client.
  * @param timeoutS How long to wait.
  * @returns The video's size and audio tracks, or null.
  */
 export async function waitWrVideo(page: Page, timeoutS = 45): Promise<VideoSize | null> {
     const deadline = Date.now() + timeoutS * 1000;
+    let notice = '';
     while (Date.now() < deadline) {
         try {
             const info = await within(page.evaluate((): VideoSize | null => {
@@ -149,7 +199,8 @@ export async function waitWrVideo(page: Page, timeoutS = 45): Promise<VideoSize 
                 }
                 return null;
             }));
-            if (info) return info;
+            notice = await undecodable(page);
+            if (info && !notice) return info;
         } catch (e) {
             if (!(e instanceof PageStalled)) throw e;
             process.stdout.write(`[wr-video] ${e.message}\n`);
@@ -157,7 +208,7 @@ export async function waitWrVideo(page: Page, timeoutS = 45): Promise<VideoSize 
         }
         await sleep(500);
     }
-    process.stdout.write(`[wr-video] no frame shown in ${timeoutS.toFixed(0)}s: ${JSON.stringify(await wrVideoState(page))}\n`);
+    process.stdout.write(`[wr-video] no frame shown in ${timeoutS.toFixed(0)}s: ${notice} ${JSON.stringify(await wrVideoState(page))}\n`);
     return null;
 }
 

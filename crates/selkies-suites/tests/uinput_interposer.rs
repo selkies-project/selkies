@@ -15,13 +15,16 @@
 //! - udev: a gamepad-capable device is discovered through fake-udev with its ID_INPUT_JOYSTICK
 //!   class, and vanishes once its creator exits.
 //! - tablet: a device with a pen is a tablet there, not a joystick, and is found by its number.
+//! - reused: a program that scanned a number's first device sees the one that has the number now.
 //! - claim: a node's descriptor is in place before its socket appears, which is what fake-udev
 //!   announces a device by, and creators that start together each get a node of their own.
+//! - plug: a device is opened by a watcher of /dev/input the moment its node appears.
+//! - churn: a device withdrawn while readers connect to it goes, its creator not held up.
 //!
 //! These need only a C compiler, make and libudev's headers, so they run with `cargo test
 //! --workspace`.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -237,6 +240,47 @@ fn a_node_is_claimed_whole_and_once() {
     checks.finish("");
 }
 
+/// What the tool's `mode` prints under the interposer, its errors after it.
+fn run_mode(name: &str, mode: &str) -> String {
+    let work = scratch(name);
+    let (lib, tool) = build(&work);
+    let sockets = work.join("sockets");
+    std::fs::create_dir_all(&sockets).expect("the socket directory");
+    let ran = run_within(
+        Command::new(&tool)
+            .arg(mode)
+            .env_remove("SDL_JOYSTICK_DEVICE")
+            .env("LD_PRELOAD", &lib)
+            .env("SELKIES_JS_SOCKET_PATH", &sockets),
+        Duration::from_secs(60),
+    );
+    let _ = std::fs::remove_dir_all(&work);
+    match ran {
+        Ok(ran) => format!("{} | {}", ran.stdout.trim(), ran.stderr.trim()),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_device_withdrawn_as_readers_connect_goes() {
+    let mut checks = Checks::new("uinput-interposer");
+    let said = run_mode("churn", "churn");
+    checks.check("every teardown ends", said.starts_with("PASS"), said);
+    checks.finish("");
+}
+
+#[test]
+fn a_device_is_opened_as_its_node_appears() {
+    let mut checks = Checks::new("uinput-interposer");
+    let said = run_mode("plug", "plug");
+    checks.check(
+        "no plugged device is missed",
+        said.starts_with("PASS"),
+        said,
+    );
+    checks.finish("");
+}
+
 #[test]
 fn a_stopped_creators_lock_holds_nobody_up() {
     let mut checks = Checks::new("uinput-interposer");
@@ -329,6 +373,80 @@ fn a_created_tablet_is_enumerated_as_one_and_found_by_its_number() {
         "and finds it by its device number",
         listed.contains(&node) && !says("lost"),
         &listed,
+    );
+    let _ = std::fs::remove_dir_all(&work);
+    checks.finish("");
+}
+
+/// A device's creator holding it, and the node it was given.
+fn hold(tool: &Path, lib: &Path, sockets: &Path, args: &[&str]) -> (Child, String) {
+    let mut creator = Command::new(tool)
+        .arg("hold")
+        .args(args)
+        .env_remove("SDL_JOYSTICK_DEVICE")
+        .env("LD_PRELOAD", lib)
+        .env("SELKIES_JS_SOCKET_PATH", sockets)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("a device's creator");
+    let mut node = String::new();
+    let _ = BufReader::new(creator.stdout.as_mut().expect("its stdout")).read_line(&mut node);
+    (creator, format!("/dev/input/{}", node.trim()))
+}
+
+#[test]
+fn a_reused_number_is_the_device_that_holds_it_now() {
+    let mut checks = Checks::new("uinput-interposer");
+    let work = scratch("reused");
+    let (lib, tool) = build(&work);
+    let (fake, scanner) = build_udev(&work);
+    let sockets = work.join("reused");
+    std::fs::create_dir_all(&sockets).expect("the socket directory");
+    let (mut pad, first) = hold(&tool, &lib, &sockets, &[]);
+    let mut scanning = Command::new(&scanner)
+        .args(["input", "again"])
+        .env_remove("SDL_JOYSTICK_DEVICE")
+        .env("LD_PRELOAD", &fake)
+        .env("SELKIES_JS_SOCKET_PATH", &sockets)
+        .env("SELKIES_REAL_LIBUDEV", "none")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the scanner");
+    let mut lines = BufReader::new(scanning.stdout.take().expect("its stdout")).lines();
+    let mut listing = || -> String {
+        let mut text = String::new();
+        for line in lines.by_ref().map_while(Result::ok) {
+            let last = line.starts_with("RESULT");
+            text.push_str(&line);
+            text.push('\n');
+            if last {
+                break;
+            }
+        }
+        text
+    };
+    let before = listing();
+    let _ = pad.kill();
+    let _ = pad.wait();
+    let (mut tablet, second) = hold(&tool, &lib, &sockets, &["tablet"]);
+    let mut stdin = scanning.stdin.take().expect("its stdin");
+    let _ = stdin.write_all(b"\n");
+    let after = listing();
+    drop(stdin);
+    let _ = tablet.kill();
+    let _ = tablet.wait();
+    let _ = scanning.wait();
+    checks.check(
+        "the number is a gamepad's, then a tablet's",
+        first == second && before.contains(&format!("joystick: {first}")),
+        format!("{first} {second} {before}"),
+    );
+    checks.check(
+        "a program that saw the gamepad sees the tablet",
+        after.contains(&format!("tablet: {second}")) && !after.contains("joystick: "),
+        &after,
     );
     let _ = std::fs::remove_dir_all(&work);
     checks.finish("");

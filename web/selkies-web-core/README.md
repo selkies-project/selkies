@@ -20,17 +20,13 @@ Before interacting with the client via `postMessage`, it must first connect to t
 
 *   **`token`** — Access token for Token Authentication Mode (see above); a `token=` item in the fragment takes precedence.
 *   **`offscreen_worker`** — `false` disables the worker video sink (see *Video Rendering* below), forcing main-thread rendering. Defaults to `true`, and only takes effect on browsers without a main-thread track generator (i.e. non-Chromium).
-*   **`still_worker`** — `true` enables an experimental way to display lossless PNG tiles in Chromium. It defaults to `false` and is independent of the video sink.
+*   **`still_reuse`** — `true` lets Chromium share a decoded bitmap between consecutive identical small PNG tiles. Defaults to `false`.
 
-### Trying the still-screen experiment
+### Trying bitmap reuse
 
-Use a session that already sends lossless stills (`--video-lossless-still` with subsampled video and a supported capture source). Add `?still_worker=true` to the client URL, or `&still_worker=true` after existing query parameters, before any fragment. Remove it and reload for the control. This switch leaves the video encoder, refresh budget and wire format unchanged.
+Use a session that already sends lossless stills (`--video-lossless-still` with subsampled video and a supported capture source). Add `?still_reuse=true` before the URL fragment, or `&still_reuse=true` after existing query parameters, and reload. The video encoder, refresh budget, and wire format stay unchanged.
 
-1. A dedicated worker creates the PNG blobs and requests bitmaps. The page draws the returned bitmaps. Up to 160 worker requests may be pending. Additional requests use the page decoder. If the worker fails or a request times out after two seconds, the page retries pending requests locally and stops using that worker.
-2. Consecutive PNGs of at most 2 KiB with identical dimensions and bytes share a bitmap within one refresh. Each position still has its own visibility and the last use closes the bitmap.
-3. Before drawing, the page skips tiles that a newer clear has invalidated completely. Partial clears still take effect immediately. The remaining tiles appear together in refresh order.
-
-To compare the two paths, let the same scene settle, change a small region while tiles arrive, then replace the entire scene. Check that the changed region shows the video immediately and that old tiles never reappear. Compare time to the next visible video response as well as time spent receiving tiles. Less page work alone does not establish lower interaction latency.
+Consecutive PNGs of at most 2 KiB with identical dimensions and bytes share one bitmap within a refresh. Each position honors its own clears. The page skips draws for tiles a newer clear has invalidated completely and closes the bitmap after its last use. The remaining tiles appear together in refresh order.
 
 ---
 

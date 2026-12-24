@@ -82,6 +82,7 @@ updates:
       # Fumadocs packages move together by hand or the site stops resolving
       - dependency-name: fumadocs-core
       - dependency-name: fumadocs-mdx
+      - dependency-name: fumadocs-python
       - dependency-name: fumadocs-ui
       # The aliased package takes one Next major, and typedoc, which writes the
       # Web Reference, takes no TypeScript past 6
@@ -125,6 +126,8 @@ updates:
       # implement
       - dependency-name: "rtc-*"
       - dependency-name: sansio
+      # The OpenH264 crates move with the copy crates/pixelflux/vendor patches
+      - dependency-name: "openh264*"
 
   # The devcontainers updater discovers `.devcontainer/**/devcontainer.json`
   # itself; naming the per-image directories makes it report them as not found

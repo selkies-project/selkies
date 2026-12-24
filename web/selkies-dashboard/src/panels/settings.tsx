@@ -179,10 +179,12 @@ export function AudioDeviceSettings() {
   return (
     <>
       {s.audioDeviceError && <p className="text-xs text-destructive">{s.audioDeviceError}</p>}
-      <Field htmlFor="audioInputSelect" label={tl('sections.audio.inputLabel')}>
-        <NativeSelect id="audioInputSelect" value={s.selectedInputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
-          onValueChange={(id) => s.selectAudioDevice("input", id)} options={deviceOptions(s.audioInputDevices, s.selectedInputDeviceId)} />
-      </Field>
+      {s.show.audioInputDevice && (
+        <Field htmlFor="audioInputSelect" label={tl('sections.audio.inputLabel')}>
+          <NativeSelect id="audioInputSelect" value={s.selectedInputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}
+            onValueChange={(id) => s.selectAudioDevice("input", id)} options={deviceOptions(s.audioInputDevices, s.selectedInputDeviceId)} />
+        </Field>
+      )}
       {s.isOutputSelectionSupported ? (
         <Field htmlFor="audioOutputSelect" label={tl('sections.audio.outputLabel')}>
           <NativeSelect id="audioOutputSelect" value={s.selectedOutputDeviceId} disabled={s.isLoadingAudioDevices || !!s.audioDeviceError}

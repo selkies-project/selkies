@@ -640,6 +640,59 @@ async fn capture_region_grow_moves_after_the_root() {
     assert!(region_past_root(&steps, (1920, 1000), &[("primary", (0, 0, 1918, 1000))]).is_empty());
 }
 
+#[tokio::test]
+async fn retiring_secondary_crops_non_8_aligned_primary_to_requested_size() {
+    let rig = Rig::new((3792, 1406), quick());
+    rig.set_primary(
+        FakePipeline::new(&rig.log, "primary", 2506, 1406, Some((1280, 0))).capturing(),
+    );
+    {
+        let mut st = rig.service.st.lock();
+        let seeds = st.seeds.clone();
+        let mut primary_entry = crate::ws::state::DisplayState::new(&seeds, None, true, None);
+        primary_entry.width = 2506;
+        primary_entry.height = 1406;
+        st.displays.insert("primary".into(), primary_entry);
+        let mut secondary_entry = crate::ws::state::DisplayState::new(&seeds, None, false, None);
+        secondary_entry.width = 1280;
+        secondary_entry.height = 1024;
+        st.displays.insert("display2".into(), secondary_entry);
+        st.pipelines.insert(
+            "display2".into(),
+            FakePipeline::new(&rig.log, "display2", 1280, 1024, Some((0, 0))).capturing(),
+        );
+        st.primary_dims = Some((2506, 1406));
+        st.layouts
+            .insert("primary".into(), Layout::new(1280, 0, 2506, 1406));
+        st.layouts
+            .insert("display2".into(), Layout::new(0, 0, 1280, 1024));
+    }
+
+    rig.service.stop_display_media("display2").await;
+
+    let steps = rig.steps();
+    assert!(
+        region_past_root(&steps, (3792, 1406), &[("primary", (1280, 0, 2506, 1406))]).is_empty(),
+        "primary capture never lies past the shrinking root: {steps:?}"
+    );
+    assert_eq!(
+        *rig.plane.root.lock(),
+        (2512, 1406),
+        "X11 mode-set rounds 2506 up to 2512 (8-pixel cell)"
+    );
+    assert_eq!(
+        rig.primary().geometry(),
+        (2506, 1406, Some((0, 0))),
+        "primary stream stays cropped 1:1 to 2506x1406 instead of streaming 2512x1406"
+    );
+    let st = rig.service.st.lock();
+    assert_eq!(st.last_resize_request, Some((2506, 1406)));
+    assert_eq!(
+        st.displays.get("primary").map(|d| (d.width, d.height)),
+        Some((2506, 1406))
+    );
+}
+
 // A change beside a layout pass.
 
 /// A lone primary whose secondary just left, its layout still standing: the pass that retires
@@ -1939,6 +1992,28 @@ async fn media_pipeline_starts_only_what_was_asked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_box_whose_origin_is_no_number_is_ignored() {
+    let rig = Rig::new((1920, 1080), quick());
+    rig.service.begin().await.unwrap();
+    rig.service
+        .st
+        .lock()
+        .layouts
+        .insert("primary".into(), Default::default());
+    let kept = || {
+        let st = rig.service.st.lock();
+        st.displays["primary"].client_stream_box
+    };
+    for (x, y) in [(f64::NAN, 0.0), (0.0, f64::NAN), (f64::INFINITY, 0.0)] {
+        rig.service.set_client_stream_box("primary", x, y, 1.0, 1.0);
+        assert!(kept().is_none(), "{x} {y}");
+    }
+    rig.service
+        .set_client_stream_box("primary", 10.0, 20.0, 1.0, 1.0);
+    assert_eq!(kept(), Some((10.0, 20.0, 1.0, 1.0)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_service_settles_captures_on_consumers() {
     let rig = Rig::new((1920, 1080), quick());
     rig.service.begin().await.unwrap();
@@ -2444,6 +2519,30 @@ fn typed(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ChannelOut>) -> Vec<Json>
     out
 }
 
+/// A chunk its channel did not take ends that payload for the client, not the ones after it.
+#[tokio::test]
+async fn clip_a_payload_after_a_stalled_one_is_sent() {
+    let rig = clip_rig();
+    let host = RtcClipboardHost::new(rig.engine.clone());
+    let (conn, _stalled) = clip_peer(&rig, "p", ClientType::Controller).await;
+    let channel = |open: bool| {
+        let (channel, rx) = ChannelTx::recording();
+        if !open {
+            channel.mark_closed();
+        }
+        rig.engine.peers.lock().get_mut("p").unwrap().channel = Some(channel);
+        rx
+    };
+    let _closed = channel(false);
+    host.bulk_window(conn, 1).await;
+    let mut rx = channel(true);
+    for rest in ["clipboard_data,AAAA", "clipboard_finish"] {
+        assert!(!host.send_text(conn, rest.into()).await, "{rest}");
+    }
+    assert!(host.send_text(conn, "clipboard,aGk=".into()).await);
+    assert_eq!(typed(&mut rx).len(), 1);
+}
+
 fn types(messages: &[Json]) -> Vec<String> {
     messages
         .iter()
@@ -2783,6 +2882,41 @@ async fn owner_only_a_page_streaming_beside_the_owner_is_beside_it() {
         !beside("b"),
         "a page left alone, the owner's tab still known, is the one its stream is for"
     );
+    rig.service.shutdown().await;
+}
+
+/// A page names its tab as it likes: a name that is not ASCII takes and gives a display too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_tabs_of_any_name_take_the_display() {
+    // The names are logged, so the log has to take them; lowered, it would drop what the tests
+    // beside this one read from it.
+    log::set_max_level(log::max_level().max(log::LevelFilter::Info));
+    let (first, second) = ("\u{30bf}\u{30d6}\u{4e00}", "\u{30bf}\u{30d6}\u{4e8c}");
+    let rig = Rig::new(
+        (1920, 1080),
+        Timings {
+            hidden_owner_handoff_s: 0.0,
+            ..quick()
+        },
+    );
+    rig.service.begin().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.peer("a", ClientType::Controller, "primary").await;
+    rig.peer("b", ClientType::Controller, "primary").await;
+    {
+        let mut st = rig.service.st.lock();
+        st.peer_tabs.insert("a".into(), Some(first.into()));
+        st.peer_tabs.insert("b".into(), Some(second.into()));
+        st.owner_tabs.insert("primary".into(), first.into());
+    }
+    rig.service
+        .on_peer_data_message("PAGE_SHOWN".into(), "primary", "b")
+        .await;
+    rig.service
+        .on_peer_data_message("PAGE_HIDDEN".into(), "primary", "a")
+        .await;
+    let owner = rig.service.st.lock().owner_tabs.get("primary").cloned();
+    assert_eq!(owner.as_deref(), Some(second));
     rig.service.shutdown().await;
 }
 

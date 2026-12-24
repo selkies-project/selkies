@@ -50,8 +50,12 @@
  * its stream: in WebKit's Linux ports on a software GL, a canvas surface
  * allocated or drawn while the video's player waits for its first frame can
  * leave the player presenting nothing more while the stream keeps decoding.
- * Tiles that come before that frame are drawn once it is presented; a sink
- * that is not a `<video>` is presenting already.
+ * Tile draws and explicit refresh ends wait for that first frame and run
+ * in arrival order so an end cannot overtake its tiles. A reset discards
+ * both. Other sinks accept draws and refresh ends immediately. Firefox counts
+ * none of a WebRTC stream's frames, so its element says by its `readyState`
+ * that it has one: a page that joins a still screen is sent no other to wait
+ * for.
  *
  * A tile is decoded off the page's thread before it is drawn, so a refresh's
  * tiles never hold back the clear of a change behind them. Chromium decodes
@@ -62,13 +66,10 @@
  * only about a frame later. A page whose policy refuses `blob:` images still
  * draws the bitmap.
  *
- * With `?still_worker=true`, Chromium also moves Blob creation and bitmap
- * requests to a worker. Consecutive small identical tiles can share the
- * result within one refresh. Each position still observes its own clears
- * before drawing, even when it shares a bitmap with a visible position.
+ * Chromium can share the bitmap of consecutive small identical tiles within
+ * one refresh with `?still_reuse=true`. Each position observes its own clears.
  * @module
  */
-import { workersBlocked } from './worker-block.ts';
 
 /** Side of the square blocks the server counts tiles and clears in, in frame pixels. */
 const BLOCK = 16;
@@ -103,92 +104,6 @@ function decodeTile(png: Uint8Array<ArrayBuffer>, bitmap: boolean): Promise<Imag
     .finally((): void => URL.revokeObjectURL(url));
 }
 
-/** Experimental Chromium path. Only the bitmap crosses back, with ownership. */
-const PNG_WORKER_SRC = `
-self.onmessage = async ({ data: { id, png } }) => {
-  let bitmap;
-  try {
-    bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
-    self.postMessage({ id, bitmap }, [bitmap]);
-  } catch {
-    bitmap?.close();
-    self.postMessage({ id });
-  }
-};
-`;
-
-/** A decoder lives as long as its overlay. A reset cancels outstanding worker requests. */
-interface TileDecoder {
-  decode(png: Uint8Array<ArrayBuffer>): Promise<ImageBitmap | HTMLImageElement>;
-  reset(): void;
-}
-
-/** Leave room for a 4K refresh of 135 strips. Overflow takes the page path without queuing. */
-function createTileDecoder(): TileDecoder {
-  const maxPending = 160;
-  const deadlineMs = 2000;
-  let worker: Worker | null = null;
-  let scriptURL: string | null = null;
-  let disabled = false;
-  let nextId = 0;
-  const pending = new Map<number, (bitmap?: ImageBitmap, cancel?: boolean) => void>();
-
-  /** The worker fetches its script asynchronously. Keep the URL until its first reply or shutdown. */
-  const releaseScript = (): void => {
-    if (scriptURL === null) return;
-    URL.revokeObjectURL(scriptURL);
-    scriptURL = null;
-  };
-  /** Cancel on reset or retry locally on failure. Ignore late events from a replaced worker. */
-  const stop = (current: Worker, cancel: boolean): void => {
-    if (worker !== current) return;
-    worker = null;
-    if (!cancel) disabled = true;
-    current.terminate();
-    releaseScript();
-    for (const finish of pending.values()) finish(undefined, cancel);
-    pending.clear();
-  };
-  /** Start only on the first tile. Ownership of a late bitmap still passes to the page. */
-  const start = (): Worker => {
-    scriptURL = URL.createObjectURL(new Blob([PNG_WORKER_SRC], { type: 'text/javascript' }));
-    const current = new Worker(scriptURL);
-    current.onmessage = ({ data }: MessageEvent<{ id: number; bitmap?: ImageBitmap }>): void => {
-      if (worker !== current) { data.bitmap?.close(); return; }
-      releaseScript();
-      const finish = pending.get(data.id);
-      if (!finish) { data.bitmap?.close(); return; }
-      pending.delete(data.id);
-      finish(data.bitmap);
-    };
-    current.onerror = current.onmessageerror = (): void => stop(current, false);
-    return current;
-  };
-  /** Keep the bytes available for a single page retry if a worker fails or stops responding. */
-  const decode = (png: Uint8Array<ArrayBuffer>): Promise<ImageBitmap | HTMLImageElement> => {
-    if (disabled || pending.size >= maxPending || (!worker && (workersBlocked() || typeof Worker === 'undefined'))) {
-      return decodeTile(png, true);
-    }
-    let current: Worker;
-    try { current = worker ??= start(); }
-    catch { releaseScript(); disabled = true; return decodeTile(png, true); }
-    return new Promise((resolve, reject) => {
-      const id = nextId++;
-      const timer = setTimeout((): void => stop(current, false), deadlineMs);
-      pending.set(id, (bitmap, cancel): void => {
-        clearTimeout(timer);
-        if (cancel) reject(new DOMException('Overlay reset', 'AbortError'));
-        else if (bitmap) resolve(bitmap);
-        else resolve(decodeTile(png, true));
-      });
-      // Clone the view instead of detaching the caller's buffer: fallback needs its bytes.
-      try { current.postMessage({ id, png }); }
-      catch { stop(current, false); }
-    });
-  };
-  return { decode, reset(): void { if (worker) stop(worker, true); } };
-}
-
 /** Only consecutive small PNGs within the same refresh may share a decode. */
 interface TileRun {
   decoded: Promise<ImageBitmap | HTMLImageElement>;
@@ -207,27 +122,22 @@ function samePNG(a: Uint8Array, b: Uint8Array): boolean {
  * core may present the stream on, topmost first.
  * @param sinks The sinks, read again at every placement.
  * @param bitmaps Whether tiles decode as `ImageBitmap`s, which Chromium decodes at once; elsewhere as `<img>`s.
- * @param experimental Enable the bitmap experiment. Only an explicit URL opt-in enables it by default.
  * @returns The overlay.
  */
-export function createStillOverlay(
-  sinks: () => readonly (HTMLElement | null)[],
-  bitmaps: boolean,
-  experimental = typeof location !== 'undefined' && new URLSearchParams(location.search).get('still_worker') === 'true',
-): StillOverlay {
-  const decoder = bitmaps && experimental ? createTileDecoder() : null;
+export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean): StillOverlay {
+  const isFirefox = navigator.userAgent.includes('Firefox/');
+  const reuse = bitmaps && typeof location !== 'undefined' && new URLSearchParams(location.search).get('still_reuse') === 'true';
   // Draws retain just the shared result and its count, never the comparison key.
   let last: { png: Uint8Array<ArrayBuffer>; width: number; height: number; run: TileRun } | null = null;
   /** Remember at most one small tile and forget it when the run or refresh ends. */
   const share = (png: Uint8Array<ArrayBuffer>, width: number, height: number): TileRun | null => {
-    if (!decoder || png.length > MAX_SHARED_PNG) {
+    if (png.length > MAX_SHARED_PNG) {
       last = null;
       return null;
     }
     if (!last || last.width !== width || last.height !== height || !samePNG(last.png, png)) {
-      // One private, immutable copy for comparison and for retry on worker failure.
       const bytes = png.slice();
-      last = { png: bytes, width, height, run: { decoded: decoder.decode(bytes), users: 0 } };
+      last = { png: bytes, width, height, run: { decoded: decodeTile(bytes, true), users: 0 } };
     }
     last.run.users++;
     return last.run;
@@ -253,7 +163,7 @@ export function createStillOverlay(
   let container: HTMLElement | null = null;
   /** Whether the shown sink presents: it is not a `<video>`, or one that presented a frame of its stream. */
   let presented = false;
-  /** The draws of the tiles that came before that frame. */
+  /** The draws and refresh ends that came before that frame, in arrival order. */
   let waiting: (() => void)[] = [];
   /** The refresh whose tiles are decoding, and their draws, which its last tile runs together. */
   let refresh = -1;
@@ -303,7 +213,6 @@ export function createStillOverlay(
   /** Starts over for a `width` x `height` frame, the canvas empty, every block cleared at `stamp`. */
   const resize = (width: number, height: number, stamp: number): void => {
     generation++;
-    decoder?.reset();
     frameWidth = width;
     frameHeight = height;
     if (canvas.width !== 0) {
@@ -319,11 +228,12 @@ export function createStillOverlay(
     awaitFrame();
   };
 
-  /** Holds the canvas's draws, where the shown sink is a `<video>` that presented no frame yet, until it does. */
+  /** Discards pending draws and refresh ends and waits for the video sink's first frame if needed. */
   const awaitFrame = (): void => {
     waiting = [];
     const sink = shownSink();
-    presented = !(sink instanceof HTMLVideoElement) || sink.getVideoPlaybackQuality().totalVideoFrames > 0;
+    presented = !(sink instanceof HTMLVideoElement) || sink.getVideoPlaybackQuality().totalVideoFrames > 0
+      || (isFirefox && sink.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
     if (presented || !(sink instanceof HTMLVideoElement)) return;
     const gen = generation;
     sink.requestVideoFrameCallback((): void => {
@@ -410,10 +320,10 @@ export function createStillOverlay(
     refresh = stamp;
     if (!blocks(x, y, w, h).every((i: number): boolean => clearedAt[i] > stamp)) {
       const gen = generation;
-      const run = decoder ? share(png, w, h) : null;
-      const decoded = run?.decoded ?? decoder?.decode(png) ?? decodeTile(png, bitmaps);
+      const run = reuse ? share(png, w, h) : null;
+      const decoded = run?.decoded ?? decodeTile(png, bitmaps);
       decoding.push(decoded.then((image: ImageBitmap | HTMLImageElement): () => void => (): void => {
-        if (gen === generation && (!decoder || needed(x, y, w, h, stamp))) {
+        if (gen === generation && (!reuse || needed(x, y, w, h, stamp))) {
           surface()?.drawImage(image, x, y);
           settle(x, y, w, h, stamp);
         }
@@ -421,6 +331,12 @@ export function createStillOverlay(
       }, (): null => null));
     } else last = null;
     if (!more) flush();
+  };
+
+  /** An explicit refresh end waits behind its tiles until the video presents its first frame. */
+  const finish = (stamp: number): void => {
+    if (!presented) waiting.push((): void => finish(stamp));
+    else if (stamp === refresh) flush();
   };
 
   /** Adds a part to the message being joined, and receives it once whole. */
@@ -447,7 +363,7 @@ export function createStillOverlay(
         return;
       }
       if (kind === 5 && data.byteLength >= 6) {
-        if (v.getUint32(2) === refresh) flush();
+        finish(v.getUint32(2));
         return;
       }
       if (data.byteLength < HEADER) return;

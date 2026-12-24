@@ -151,6 +151,10 @@ impl RelayHost for Host {
     ) -> Option<(Arc<Mutex<DisplayLink>>, u64)> {
         None
     }
+
+    fn train_link(&self, _: ClientId, _: &str, _: usize) -> Option<Arc<Mutex<DisplayLink>>> {
+        None
+    }
 }
 
 /// One page's socket and the display owner's relay to it, on a runtime of their own.

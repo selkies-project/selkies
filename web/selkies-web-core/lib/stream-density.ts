@@ -110,7 +110,38 @@ export const STREAM_SIDE_CAP = 4080;
 export function capStreamSize(width: number, height: number, cap: number = STREAM_SIDE_CAP): [number, number] {
   const scale = Math.min(1, cap / width, cap / height);
   if (!(scale < 1)) return [width, height];
-  return [Math.floor(width * scale), Math.floor(height * scale)];
+  // The 1e-9 epsilon keeps `width * (cap / width)` from landing 1 ULP below
+  // `cap` (e.g. 4079.9999999999995 -> 4079) and dropping an alignment step.
+  return [
+    Math.min(cap, Math.floor(width * scale + 1e-9)),
+    Math.min(cap, Math.floor(height * scale + 1e-9)),
+  ];
+}
+
+/**
+ * Scales CSS dimensions down together when `density` times either side exceeds
+ * `cap`, capping in stream pixels first so fractional densities do not lose
+ * stream pixels to an early CSS floor, then dividing back to CSS pixels.
+ * @param width Uncapped CSS width.
+ * @param height Uncapped CSS height.
+ * @param density Stream pixels per CSS pixel (`streamDensity()`).
+ * @param cap Maximum stream side in pixels.
+ * @returns The CSS width and height whose scaled size fits within `cap`.
+ */
+export function capCssForStream(
+  width: number,
+  height: number,
+  density: number,
+  cap: number = STREAM_SIDE_CAP,
+): [number, number] {
+  if (!(density > 0) || !(width > 0 && height > 0)) return [width, height];
+  const rawW = width * density;
+  const rawH = height * density;
+  if (rawW <= cap && rawH <= cap) return [width, height];
+  const [cappedW, cappedH] = capStreamSize(rawW, rawH, cap);
+  // The epsilon keeps a `(px / density) * density` round-trip from landing
+  // 1 ULP below `cappedW` / `cappedH` and dropping an alignment step.
+  return [(cappedW + 1e-9) / density, (cappedH + 1e-9) / density];
 }
 
 /**
@@ -229,6 +260,63 @@ export function autoStreamBox(input: AutoStreamBoxInput): AutoStreamBox {
   const left = Math.max(0, Math.floor(((containerWidth - width) / 2) * dpr + 1e-6) / dpr) || 0;
   const top = Math.max(0, Math.floor(((containerHeight - height) / 2) * dpr + 1e-6) / dpr) || 0;
   return { width, height, left, top, exact };
+}
+
+/** The viewport the primary last fit, before any page zoom. */
+interface FittedViewport {
+  width: number;
+  height: number;
+  dpr: number;
+}
+
+const fittedViewports = new WeakMap<HTMLElement, FittedViewport>();
+
+/** Releases the fitted viewport when the screen or the server's resize policy changes. */
+export function clearPinnedStreamFit(container: HTMLElement | null | undefined): void {
+  if (!container || !fittedViewports.delete(container)) return;
+  container.style.minWidth = '';
+  container.style.minHeight = '';
+  if (container.parentElement) container.parentElement.style.overflow = '';
+}
+
+/**
+ * Fits a fixed desktop to its page without changing the remote resolution.
+ *
+ * A page zoom changes the CSS viewport and the pixel ratio inversely. Keep
+ * the previous fit in CSS pixels while the device size holds, allowing for
+ * the browser rounding the viewport to whole CSS pixels. A window resize
+ * or a change of display density that changes the device size fits anew.
+ * The parent viewport scrolls the entire video container so the picture,
+ * input overlay, and still tiles move together. The container keeps its
+ * own overflow clipped to prevent caret focus from scrolling it.
+ * @param container The stream's positioned parent inside the page viewport.
+ * @param streamWidth Realized stream width in pixels.
+ * @param streamHeight Realized stream height in pixels.
+ * @param allowExact Whether the page renders at the device pixel ratio.
+ */
+export function pinnedStreamBox(container: HTMLElement, streamWidth: number, streamHeight: number, allowExact: boolean): AutoStreamBox {
+  const viewport = container.parentElement!;
+  const { width, height } = viewport.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  let fit = fittedViewports.get(container);
+  if (!fit || Math.abs(width * dpr - fit.width * fit.dpr) > Math.max(dpr, fit.dpr)
+      || Math.abs(height * dpr - fit.height * fit.dpr) > Math.max(dpr, fit.dpr)) {
+    fit = { width, height, dpr };
+    fittedViewports.set(container, fit);
+  }
+  const zoomed = dpr !== fit.dpr;
+  const enlarged = dpr > fit.dpr;
+  const scale = Math.min((zoomed ? fit.width : width) / streamWidth, (zoomed ? fit.height : height) / streamHeight);
+  const targetWidth = streamWidth * scale;
+  const targetHeight = streamHeight * scale;
+  viewport.style.overflow = enlarged ? 'auto' : '';
+  container.style.minWidth = enlarged ? `${targetWidth}px` : '';
+  container.style.minHeight = enlarged ? `${targetHeight}px` : '';
+  const rect = container.getBoundingClientRect();
+  return autoStreamBox({
+    streamWidth, streamHeight, containerWidth: rect.width, containerHeight: rect.height,
+    targetWidth, targetHeight, dpr, allowExact: allowExact && !zoomed,
+  });
 }
 
 /** The stream box `publishedScale` measures. */

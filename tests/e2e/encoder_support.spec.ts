@@ -13,11 +13,13 @@
 // play at all, from an encoder the server holds, is said on the page for the
 // owner and a viewer alike: the WebSocket core learns it from the stream, the
 // WebRTC core is told by the server once the browser's answer left the codec
-// out. Chromium on Linux plays no H.265, which is the case driven here.
+// out. Chromium on Linux plays no H.265, which is the case driven here, and
+// WebKit with its H.264 taken away, over WebSockets: its video worker goes on
+// receiving that stream, whose frames start the page's.
 import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
-import { launchChromium } from '../lib/browsers.ts';
+import { launchBrowser, launchChromium } from '../lib/browsers.ts';
 import { Checks } from '../lib/checks.ts';
 import { openVideoSettings } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
@@ -27,7 +29,29 @@ import { waitWrVideo, waitWsVideo, within, type VideoSize } from '../lib/stream.
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const MODES = ['websockets', 'webrtc'] as const;
 const UNSUPPORTED = 'Unsupported Browser';
-const NOTICE = 'H.265 video, which this browser cannot decode';
+/** The page's and its blob workers' VideoDecoder refusing H.264, as WebKit's does where GStreamer has no decoder for it. */
+const NO_H264_JS = `
+  (() => {
+    const refuse = () => {
+      const D = self.VideoDecoder;
+      if (!D) return;
+      const none = (cfg) => /^avc1/.test((cfg && cfg.codec) || '');
+      const supported = D.isConfigSupported.bind(D), configure = D.prototype.configure;
+      D.isConfigSupported = (cfg) => none(cfg) ? Promise.resolve({ supported: false, config: cfg }) : supported(cfg);
+      D.prototype.configure = function (cfg) {
+        if (none(cfg)) throw new DOMException('no H.264 decoder', 'NotSupportedError');
+        return configure.call(this, cfg);
+      };
+    };
+    refuse();
+    const Real = window.Blob;
+    window.Blob = class extends Real {
+      constructor(parts = [], opts = {}) {
+        super(/javascript/.test(opts.type || '') ? ['(' + refuse + ')();', ...parts] : parts, opts);
+      }
+    };
+  })();
+`;
 // The key-frame requests the page sends through its transport (window.selkiesTransport).
 const KEYFRAME_TAP_JS = `
   window.__keyframeAsks = 0;
@@ -107,46 +131,50 @@ async function menuBlock(host: Host, dashboard: string, mode: string): Promise<C
 }
 
 /** The status bar's text once it shows the undecodable-stream notice, else whatever it last showed. */
-async function waitNotice(page: Page, timeoutS = 40): Promise<string | null> {
+async function waitNotice(page: Page, notice: string, timeoutS = 40): Promise<string | null> {
     let shown: string | null = null;
     for (const until = Date.now() + timeoutS * 1000; Date.now() < until;) {
         shown = await within(page.evaluate(() => {
             const e = document.getElementById('status-display');
             return e && !e.classList.contains('hidden') ? e.textContent : null;
         }));
-        if (shown?.includes(NOTICE)) return shown;
+        if (shown?.includes(notice)) return shown;
         await sleep(500);
     }
     return shown;
 }
 
 /**
- * The server holding H.265 for browsers that play none: the owner's page and a
- * viewer's both say so instead of staying black and quiet, and then ask for no
- * key frame, which nothing they could play would answer.
+ * The server holding `codec` for browsers that play none: the owner's page and a
+ * viewer's both say so for as long as it lasts instead of staying black and
+ * quiet, and then ask for no key frame, which nothing they could play would
+ * answer.
  */
-async function pinnedBlock(host: Host, mode: string): Promise<Checks> {
-    const res = new Checks(`encoder-pinned-${mode}`);
-    const { url } = await host.start({ label: `pinned-${mode}`, mode, env: { SELKIES_ENCODER: 'h265enc' } });
-    const browser = await launchChromium();
+async function pinnedBlock(host: Host, mode: string, codec: typeof H265 | typeof H264): Promise<Checks> {
+    const name = `pinned-${codec === H265 ? 'h265' : 'h264'}-${mode}`;
+    const notice = `${codec} video, which this browser cannot decode`;
+    const res = new Checks(`encoder-${name}`);
+    const { url } = await host.start({ label: name, mode, env: { SELKIES_ENCODER: codec === H265 ? 'h265enc' : 'h264enc' } });
+    const browser = codec === H265 ? await launchChromium() : await launchBrowser('webkit');
     try {
         for (const [role, hash] of [['owner', ''], ['viewer', '#shared']] as const) {
             const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
             try {
                 await ctx.addInitScript({ content: `window.__SELKIES_STREAMING_MODE__ = '${mode}';` });
                 await ctx.addInitScript({ content: KEYFRAME_TAP_JS });
+                if (codec === H264) await ctx.addInitScript({ content: NO_H264_JS });
                 const page = await ctx.newPage();
                 const said: string[] = [];
                 page.on('console', (m) => said.push(m.text()));
                 await page.goto(`${url}/${hash}`, { waitUntil: 'load' });
-                const shown = await waitNotice(page);
-                res.check(`${role}: the page says the session streams H.265 video it cannot decode`, shown?.includes(NOTICE), shown ?? said.slice(-3));
-                if (mode === 'websockets') {
-                    const before = await within(page.evaluate(() => window.__keyframeAsks ?? 0));
-                    await sleep(5000);
-                    const asks = (await within(page.evaluate(() => window.__keyframeAsks ?? 0))) - before;
-                    res.check(`${role}: then it asks for no key frame`, asks === 0, `${asks} in 5 s`);
-                }
+                const shown = await waitNotice(page, notice);
+                res.check(`${role}: the page says the session streams ${codec} video it cannot decode`, shown?.includes(notice), shown ?? said.slice(-3));
+                const before = await within(page.evaluate(() => window.__keyframeAsks ?? 0));
+                await sleep(5000);
+                const asks = (await within(page.evaluate(() => window.__keyframeAsks ?? 0))) - before;
+                if (mode === 'websockets') res.check(`${role}: then it asks for no key frame`, asks === 0, `${asks} in 5 s`);
+                const still = await waitNotice(page, notice, 1);
+                res.check(`${role}: the notice stands as the stream's frames keep coming`, still?.includes(notice), still);
             } finally {
                 await ctx.close();
             }
@@ -176,7 +204,8 @@ for (const which of ['menu', 'pinned']) {
                     for (const mode of MODES) ran(await menuBlock(host, dashboard, mode));
                 }
             } else {
-                for (const mode of MODES) ran(await pinnedBlock(host, mode));
+                for (const mode of MODES) ran(await pinnedBlock(host, mode, H265));
+                ran(await pinnedBlock(host, 'websockets', H264));
             }
         } finally {
             await host.close();

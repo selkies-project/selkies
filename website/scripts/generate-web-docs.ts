@@ -64,7 +64,7 @@ const PACKAGES = [
     dir: 'web-core',
     title: 'Web client core',
     source: 'selkies-web-core',
-    entryPoints: ['selkies-core.ts', 'selkies-ws-core.ts', 'selkies-wr-core.ts', 'clipboard-worker.ts', 'lib'],
+    entryPoints: ['selkies-core.ts', 'selkies-ws-core.ts', 'selkies-wr-core.ts', 'clipboard-worker.ts', 'upload-worker.ts', 'lib'],
   },
   { dir: 'dashboard', title: 'Dashboard', source: 'selkies-dashboard/src', entryPoints: ['.'] },
 ];

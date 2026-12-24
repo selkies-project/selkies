@@ -1528,11 +1528,11 @@ impl WsService {
                 info!(target: "ws", "Ignoring DPI {dpi} from '{display_id}': the desktop DPI follows the primary display.");
                 return;
             }
-            if self.deps.display.set_dpi(dpi).await {
-                info!(target: "ws", "Successfully set DPI to {dpi}");
-            } else {
+            if !self.deps.display.set_dpi(dpi).await {
                 error!(target: "ws", "Failed to set DPI to {dpi}");
+                return;
             }
+            info!(target: "ws", "Successfully set DPI to {dpi}");
             self.update_cursor_cap(f64::from(dpi));
         } else {
             if display_id == PRIMARY_DISPLAY {
@@ -1693,10 +1693,11 @@ impl WsService {
             warn!(target: "display", "Client attempted to resize to {resolution} but server is in manual resolution mode. Request ignored.");
             return;
         }
-        let Some((mut w, mut h)) = parse_resize_dims(resolution) else {
+        let Some(asked) = parse_resize_dims(resolution) else {
             error!(target: "display", "Invalid resize request: {resolution}. Ignoring.");
             return;
         };
+        let (mut w, mut h) = asked;
         let lone_wayland = {
             let mut st = self.st.lock();
             let lone = st.displays.len() <= 1;
@@ -1707,13 +1708,13 @@ impl WsService {
             if d.force_aligned_resolution {
                 (w, h) = align_dims_16(w, h);
             }
-            if d.width == w && d.height == h {
+            if d.requested_size() == (w, h) {
+                d.reask(asked, (w, h));
                 debug!(target: "display", "Redundant resize request for {display_id} to {w}x{h}. No action.");
                 return;
             }
             info!(target: "display", "Resize requested for display '{display_id}' with resolution: {w}x{h}");
-            d.width = w;
-            d.height = h;
+            d.ask(asked, (w, h));
             if display_id == PRIMARY_DISPLAY {
                 st.seeds.display_width = w;
                 st.seeds.display_height = h;
@@ -1833,6 +1834,10 @@ impl WsService {
             let mut st = self.st.lock();
             if let Some(d) = st.displays.get_mut(display_id) {
                 if d.laid_out.is_none_or(|laid| laid == (d.width, d.height)) {
+                    let held = (d.width, d.height);
+                    if let Some(r) = d.request.as_mut().filter(|r| r.holds == held) {
+                        r.holds = (w, h);
+                    }
                     d.width = w;
                     d.height = h;
                     d.laid_out = Some((w, h));
@@ -1924,7 +1929,7 @@ impl WsService {
 
     /// Update the realized stream resolution of `display_id` from an application-driven resize
     /// (for example a renderer changing internal scale) and broadcast `stream_resolution` to
-    /// connected clients.
+    /// connected clients. The page's request ends there: the size is the application's now.
     pub async fn set_stream_resolution(&self, display_id: &str, width: i32, height: i32) {
         if width <= 0 || height <= 0 {
             return;
@@ -1935,6 +1940,7 @@ impl WsService {
             if let Some(d) = st.displays.get_mut(display_id) {
                 d.width = width;
                 d.height = height;
+                d.request = None;
                 known = true;
             }
             if let Some(layout) = st.layouts.get_mut(display_id) {
@@ -2570,14 +2576,19 @@ impl WsService {
             };
             let old_params = d.video_params();
             let old_dpi = d.scaling_dpi.clone();
+            // A size the payload does not carry is the page's last request, never what was
+            // realized of it, except where the desktop keeps its own geometry.
+            let standing = d.standing().filter(|_| !keeps_geometry);
+            let (from_w, from_h) = standing.map_or((d.width, d.height), |r| r.asked);
             let mut w = target_w
                 .map(|v| v as i32)
                 .filter(|v| *v > 0)
-                .unwrap_or(if d.width > 0 { d.width } else { 1024 });
+                .unwrap_or(if from_w > 0 { from_w } else { 1024 });
             let mut h = target_h
                 .map(|v| v as i32)
                 .filter(|v| *v > 0)
-                .unwrap_or(if d.height > 0 { d.height } else { 768 });
+                .unwrap_or(if from_h > 0 { from_h } else { 768 });
+            let asked = (w, h);
             w -= w % 2;
             h -= h % 2;
             if let Some(v) = s.force_aligned_resolution {
@@ -2595,17 +2606,21 @@ impl WsService {
             if align {
                 (w, h) = align_dims_16(w, h);
             }
-            let resolution_changed = w != d.width || h != d.height;
+            let resolution_changed = (w, h) != standing.map_or((d.width, d.height), |r| r.size);
             let position_changed = s
                 .display_position
                 .as_ref()
                 .is_some_and(|p| *p != d.position);
             if resolution_changed || position_changed {
-                d.width = w;
-                d.height = h;
+                d.ask(asked, (w, h));
                 if let Some(p) = &s.display_position {
                     d.position.clone_from(p);
                 }
+            } else {
+                d.reask(asked, (w, h));
+            }
+            if keeps_geometry {
+                d.request = None;
             }
             let mut scale_changed = false;
             if let Some(scale) = s.display_scale
@@ -2679,12 +2694,13 @@ impl WsService {
         {
             input.apply_client_color_scheme(&scheme);
         }
-        if new_dpi.is_some() && new_dpi != old_dpi {
-            self.apply_dpi_change(did, new_dpi.as_deref().unwrap_or(""), old_dpi.as_deref())
-                .await;
-        }
-        if let Some(d) = self.st.lock().displays.get_mut(did) {
-            d.scaling_dpi = new_dpi;
+        // A density the desktop did not take is not held, so the next settings that ask for it
+        // are a change again.
+        if let Some(dpi) = new_dpi.filter(|dpi| old_dpi.as_ref() != Some(dpi))
+            && self.apply_dpi_change(did, &dpi, old_dpi.as_deref()).await
+            && let Some(d) = self.st.lock().displays.get_mut(did)
+        {
+            d.scaling_dpi = Some(dpi);
         }
         let mut needs_fallback_reconfigure = false;
         let new_params = self.st.lock().displays.get(did).map(|d| d.video_params());
@@ -2714,21 +2730,24 @@ impl WsService {
     }
 
     /// Apply a page's new density to the desktop: `set_dpi` on X11, the compositor's output
-    /// scale on Wayland, each display its own screen, with the cursor following.
-    async fn apply_dpi_change(&self, did: &str, new_dpi: &str, old_dpi: Option<&str>) {
+    /// scale on Wayland, each display its own screen, with the cursor following. Whether the
+    /// desktop took it.
+    async fn apply_dpi_change(&self, did: &str, new_dpi: &str, old_dpi: Option<&str>) -> bool {
         info!(target: "ws", "DPI changed from {} to {new_dpi}. Applying system-level change.", old_dpi.unwrap_or("none"));
         let dpi = new_dpi.parse::<f64>().unwrap_or(96.0);
         if !Self::is_wayland() {
-            self.deps.display.set_dpi(dpi as i32).await;
+            if !self.deps.display.set_dpi(dpi as i32).await {
+                return false;
+            }
             self.apply_cursor_size_for_dpi(dpi, did, false).await;
             self.update_cursor_cap(dpi);
-            return;
+            return true;
         }
         let (in_layout, size) = {
             let st = self.st.lock();
             (
                 st.layouts.contains_key(did),
-                st.displays.get(did).map(|d| (d.width, d.height)),
+                st.displays.get(did).map(DisplayState::requested_size),
             )
         };
         if did == PRIMARY_DISPLAY || in_layout {
@@ -2747,6 +2766,7 @@ impl WsService {
             self.update_cursor_cap(dpi);
             self.apply_cursor_size_for_dpi(dpi, did, true).await;
         }
+        true
     }
 
     /// Apply changed video parameters: live where the capture can take them, a restart for a
@@ -3881,6 +3901,7 @@ impl WsService {
         let pad = PadPermit {
             announced: client.as_ref().is_some_and(|c| c.pad()),
             streaming: video_active && !paused,
+            back_s: client.as_ref().map_or(0.0, |c| c.held_back()),
         };
         let padded = relay.clone();
         let input = TickInput {
@@ -3964,6 +3985,9 @@ impl WsService {
         };
         if let (Some(bps), Some(relay)) = (outcome.pad_bps, padded) {
             relay.set_padding(bps, at + 2.0 * self.timings.backpressure_check_s);
+            if let Some(bytes) = outcome.train {
+                relay.send_train(bytes);
+            }
         }
         if let Some(kbps) = outcome.applied_kbps {
             let kbps = kbps as i32;
@@ -4727,7 +4751,9 @@ impl WsService {
 
     /// The union layout from all display clients, and the fastest stream: a real display's
     /// refresh caps what a vsynced application shows, so its modes never run slower than that.
-    /// Each display's size is marked laid out (`DisplayState::laid_out`).
+    /// Each display's size is marked laid out (`DisplayState::laid_out`), and a primary the
+    /// feedback guard clamps no longer stands on its page's request, which asked for the size
+    /// refused.
     fn compute_layouts(&self) -> Option<(Layouts, i32, i32, f64)> {
         let mut st = self.st.lock();
         let primary = st.displays.get(PRIMARY_DISPLAY);
@@ -4737,6 +4763,7 @@ impl WsService {
             .find(|(d, _)| d.as_str() != PRIMARY_DISPLAY);
         let mut layouts = Layouts::new();
         let (mut total_w, mut total_h) = (0, 0);
+        let mut clamped = false;
         match (primary, secondary) {
             (Some(p), None) if p.width > 0 && p.height > 0 => {
                 layouts.insert(
@@ -4754,6 +4781,7 @@ impl WsService {
                 // Auto-resize feedback guard, shared with the WebRTC layout engine.
                 let previous = (!st.layouts.is_empty()).then_some(&st.layouts);
                 let (pw, ph) = clamp_primary_feedback((p.width, p.height), previous, position);
+                clamped = (pw, ph) != (p.width, p.height);
                 if pw > 0 && ph > 0 && s.width > 0 && s.height > 0 {
                     let (computed, w, h) =
                         compute_dual_layout((pw, ph), (s.width, s.height), position);
@@ -4780,6 +4808,9 @@ impl WsService {
                     .unwrap_or(st.seeds.framerate)
             })
             .fold(0.0, f64::max);
+        if clamped && let Some(p) = st.displays.get_mut(PRIMARY_DISPLAY) {
+            p.request = None;
+        }
         for d in st.displays.values_mut() {
             d.laid_out = Some((d.width, d.height));
         }
@@ -5666,6 +5697,22 @@ impl RelayHost for WsService {
         display_id: &str,
         size: usize,
     ) -> Option<(Arc<Mutex<DisplayLink>>, u64)> {
+        let link = self.train_link(client, display_id, size)?;
+        let sent_bytes = {
+            let mut state = link.lock();
+            state.sent_bytes += size as u64;
+            state.pad_bytes += size as u64;
+            state.sent_bytes
+        };
+        Some((link, sent_bytes))
+    }
+
+    fn train_link(
+        &self,
+        client: ClientId,
+        display_id: &str,
+        size: usize,
+    ) -> Option<Arc<Mutex<DisplayLink>>> {
         let link = {
             let reg = self.reg.lock();
             if !reg.owns(client, display_id) {
@@ -5673,16 +5720,11 @@ impl RelayHost for WsService {
             }
             reg.links.get(display_id).cloned()?
         };
-        let sent_bytes = {
+        let open = {
             let mut state = link.lock();
-            if !state.backpressure_enabled || !state.sound_gate(size, now()) {
-                return None;
-            }
-            state.sent_bytes += size as u64;
-            state.pad_bytes += size as u64;
-            state.sent_bytes
+            state.backpressure_enabled && state.sound_gate(size, now())
         };
-        Some((link, sent_bytes))
+        open.then_some(link)
     }
 }
 

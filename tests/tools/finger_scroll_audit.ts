@@ -62,7 +62,7 @@ function advance(ms: number): void {
 
 // --- a page whose stream fills a 1280x720 element, one stream pixel per CSS pixel
 const element: StandIn<HTMLElement> = {
-    style: { setProperty() {} },
+    style: { setProperty() {}, removeProperty: () => '' },
     classList: { contains: () => false },
     contains: (node) => node === element,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
