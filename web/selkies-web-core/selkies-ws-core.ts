@@ -9877,6 +9877,7 @@ class WorkerWebSocket {
         }
       }
       if (event.data === 'MODE websockets') {
+        const inputKept = inputInitialized;
         modeSinceOpen = true;
         clientMode = 'websockets';
         console.log('[websockets] Switched to websockets mode.');
@@ -9930,6 +9931,8 @@ class WorkerWebSocket {
           window.webrtcInput.resumePointerEcho();
           // So does the cursor a held pointer lock had composited.
           window.webrtcInput.resumePointerLock();
+          // And the pads its server had associated, let go of with what they held.
+          if (inputKept) window.webrtcInput.resyncGamepads();
         }
 
         if (playButtonElement) playButtonElement.classList.add('hidden');

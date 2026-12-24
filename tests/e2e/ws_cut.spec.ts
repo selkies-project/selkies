@@ -29,7 +29,8 @@
 // session owner's. A reconnect that takes long gives the screen's wake lock back
 // and takes it again, and sound an embedder muted stays muted through it. The AudioContexts of the
 // sessions and the microphone captures before are let go of. A microphone the
-// user chose in the browser's own prompt is the one the reconnect opens.
+// user chose in the browser's own prompt is the one the reconnect opens, and a
+// gamepad's button held through a cut stays down.
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
@@ -45,6 +46,7 @@ import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin, type InputWatch } from '../lib/host.ts';
 import { closeBrowser, waitWsVideo, within } from '../lib/stream.ts';
+import { BTN_A, decode, EV_KEY, padInitScript, shimEnv } from '../lib/uinput.ts';
 
 const RELAY_PORT = Number(process.env.E2E_CUT_PORT ?? '18214');
 // A drop counts as a reconnect in place only for a socket that held this long
@@ -371,13 +373,13 @@ async function until(done: () => Promise<boolean>, seconds: number): Promise<boo
     return done();
 }
 
-/** One Chromium page through the relay, on a screen that keeps moving; `hash` makes it a viewer beside an owner, and `script` runs in it first. */
-async function relayed(label: string, hash: string, script: string, run: (res: Checks, page: Page, relay: CutRelay) => Promise<void>): Promise<void> {
+/** One Chromium page through the relay, on a screen that keeps moving; `hash` makes it a viewer beside an owner, `script` runs in it first, and `env` is the server's. */
+async function relayed(label: string, hash: string, script: string, run: (res: Checks, page: Page, relay: CutRelay, host: Host) => Promise<void>, env: Record<string, string> = {}): Promise<void> {
     const res = new Checks(`ws-cut-${label}`);
     const host = new Host(suiteOf(import.meta.filename));
     let relay: CutRelay | null = null;
     try {
-        const { port, url } = await host.start({ label, mode: 'websockets' });
+        const { port, url } = await host.start({ label, mode: 'websockets', env });
         const through = relay = await CutRelay.start(RELAY_PORT, port);
         const churn = await host.churn(600, 400, process.env.E2E_DISPLAY ?? '');
         const [browser, ctx] = await launch('chromium');
@@ -392,7 +394,7 @@ async function relayed(label: string, hash: string, script: string, run: (res: C
             await page.goto(`http://127.0.0.1:${RELAY_PORT}/${hash}`, { waitUntil: 'load' });
             res.check('the page streams through the relay', (await waitWsVideo(page, 30)) !== null);
             await sleep(1000);
-            await run(res, page, through);
+            await run(res, page, through, host);
         } finally {
             await browser.close();
             await churn.release();
@@ -562,6 +564,22 @@ test('microphone kept', () => relayed('microphone-kept', '', PROMPT_JS, async (r
     await turn(true);
     res.check('the control asks for none', (await opened(5)).at(4)?.asked === null, (await mics()).at(4));
 }));
+
+test('pad held', () => {
+    const shim = shimEnv('ws-cut-pad');
+    const button = (): number[] => decode(shim.stream).filter((e) => e[0] === EV_KEY && e[1] === BTN_A).map((e) => e[2]);
+    return relayed('pad-held', '', padInitScript(), async (res, page, relay, host) => {
+        await within(page.evaluate(() => { window.__padPress(0, 1); }));
+        res.check("the pad's button is down", await until(() => Promise.resolve(button().at(-1) === 1), 5), button());
+        const from = await host.mark();
+        relay.cut();
+        res.check('the cut lets the pad go', await host.saw('disassociated from persistent virtual gamepad slot 0', 10, from));
+        res.check('the new socket has the pad again', await host.saw('is now associated with persistent virtual gamepad slot 0', 10, from));
+        res.check('and its button, held throughout, is down again', await until(() => Promise.resolve(button().at(-1) === 1), 5), button());
+        await within(page.evaluate(() => { window.__padPress(0, 0); }));
+        res.check('until it is let go', await until(() => Promise.resolve(button().at(-1) === 0), 5), button());
+    }, shim.env);
+});
 
 for (const engine of ['chromium', 'firefox'] as const) {
     test(engine, async () => { await session(engine); });

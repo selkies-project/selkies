@@ -447,6 +447,7 @@ pub static SUITES: &[Suite] = &[
             "muted",
             "contexts let go",
             "microphone kept",
+            "pad held",
         ],
         name: None,
     },
