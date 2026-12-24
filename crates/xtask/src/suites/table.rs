@@ -409,6 +409,7 @@ pub static SUITES: &[Suite] = &[
             "full-storage",
             "refused-storage",
             "copy-plain-http",
+            "typed-clipboard",
             "handle-keys",
             "second-screen-keys",
             "drag-canceled",

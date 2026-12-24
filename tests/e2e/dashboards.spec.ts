@@ -2846,6 +2846,45 @@ async function plainHttpCopyBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/**
+ * Text typed in the clipboard box of a bar layout's menu goes to the session
+ * as the menu shuts, whatever shuts it.
+ */
+async function typedClipboardBlock(host: Host, layout: string): Promise<Checks> {
+    const res = new Checks(`typed-clipboard-${layout}`);
+    const url = await dashboardServer(host, `typed-clipboard-${layout}`, layout);
+    try {
+        const browser = await launchChromium();
+        try {
+            const page = await (await modeContext(browser, 'websockets')).newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            await ev(page, "window.__uiTexts = []; window.addEventListener('message', (e) => { if (e.data?.type === 'clipboardUpdateFromUI') window.__uiTexts.push(e.data.text); })");
+            const area = page.locator('#dashboardClipboardTextarea');
+            for (const [by, shut] of [
+                ['Escape', () => page.keyboard.press('Escape')],
+                ['a click outside', () => page.mouse.click(720, 700)],
+                ['the hotkey', () => page.keyboard.press('Control+Shift+M')],
+            ] as const) {
+                const text = `typed before ${by}`;
+                const open = await barOpenMenuItem(page, 'Clipboard');
+                await area.click();
+                await area.fill(text);
+                await shut();
+                await sleep(1000);
+                const [sent, left] = [await ev<string[]>(page, 'window.__uiTexts'), await area.count()];
+                res.check(`${by} sends the text typed in the box`, open && sent.at(-1) === text, [open, left, sent]);
+                await barCloseMenus(page);
+            }
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+    return res;
+}
+
 /** The sidebar's handle by keyboard: focusable, it opens and folds the drawer; pressed by the mouse, it leaves the stream its focus. */
 async function handleKeysBlock(host: Host): Promise<Checks> {
     const res = new Checks('handle-keys');
@@ -3032,6 +3071,7 @@ const RUNS: Record<string, Run> = {
     'full-storage': perLayout((h, l) => noStorageBlock(h, l)),
     'refused-storage': async (h) => [await noStorageBlock(h, 'default', true)],
     'copy-plain-http': async (h) => [await plainHttpCopyBlock(h)],
+    'typed-clipboard': async (h) => [await typedClipboardBlock(h, 'wish'), await typedClipboardBlock(h, 'edge')],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
