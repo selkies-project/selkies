@@ -12,7 +12,8 @@
 // no `pactl` process is forked on either transport. Chromium's fake audio
 // device stands in for a microphone. The dashboard's audio settings ask the
 // browser for a microphone to name the devices, and for none where the session
-// can never hear it.
+// can never hear it. Playback follows the output device picked there and goes
+// back to the default one.
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
@@ -141,6 +142,38 @@ async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promis
     }
 }
 
+/**
+ * Playback over WebSockets plays on the device the dashboard picks, and on the
+ * default one again when that is picked: read off the context the core routes.
+ */
+async function outputDeviceBlock(host: Host, res: Checks): Promise<void> {
+    const { url } = await host.start({ label: 'output-device', mode: 'websockets' });
+    const [browser, page] = await launch(url, 'websockets');
+    try {
+        res.check('stream up', Boolean(await waitWsVideo(page)));
+        const device = await within(page.evaluate<string>(`(async () => {
+          const route = AudioContext.prototype.setSinkId;
+          AudioContext.prototype.setSinkId = function (id) { window.__playback = this; return route.call(this, id); };
+          const outputs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput');
+          const other = outputs.find((d) => d.deviceId !== 'default' && d.deviceId !== 'communications');
+          return other ? other.deviceId : '';
+        })()`));
+        res.check('the browser names an output beside the default', device !== '', device);
+        const pick = (id: string): Promise<unknown> => within(page.evaluate((deviceId) => {
+            window.postMessage({ type: 'audioDeviceSelected', context: 'output', deviceId }, window.location.origin);
+        }, id));
+        const sink = (): Promise<unknown> => within(page.evaluate('window.__playback ? window.__playback.sinkId : null'));
+        // A pick made before the context runs is taken as it starts.
+        await pick(device);
+        res.check('playback moves to the picked output', await waitFor(async () => (await sink()) === device, 10), await sink());
+        await pick('default');
+        res.check('playback is back on the default output', await waitFor(async () => (await sink()) === '', 5), await sink());
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+}
+
 for (const mode of ['websockets', 'webrtc']) {
     test(mode, async () => {
         const res = new Checks(`microphone-${mode}`);
@@ -154,3 +187,14 @@ for (const mode of ['websockets', 'webrtc']) {
         res.finish();
     });
 }
+
+test('output device', async () => {
+    const res = new Checks('microphone-output-device');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await outputDeviceBlock(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});

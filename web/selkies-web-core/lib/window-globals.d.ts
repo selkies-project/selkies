@@ -51,6 +51,8 @@ declare global {
   }
 
   interface AudioContext {
+    /** The output device in use, empty for the default one, where the engine has it. */
+    readonly sinkId?: string;
     /** Routes the context's output to a device, where the engine has it. */
     setSinkId(sinkId: string): Promise<void>;
   }

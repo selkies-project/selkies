@@ -5957,7 +5957,16 @@ async function applyOutputDevice(): Promise<void> {
     return;
   }
   if (!chosen) {
-    console.log("No preferred output device set, using default.");
+    if (!audioContext?.sinkId) {
+      console.log("No preferred output device set, using default.");
+      return;
+    }
+    try {
+      await audioContext.setSinkId('');
+      console.log('Playback AudioContext output set back to the default device.');
+    } catch (err) {
+      console.error(`Error setting the default sink on Playback AudioContext: ${String(errorName(err))}`, err);
+    }
     return;
   }
   if (audioContext) {
