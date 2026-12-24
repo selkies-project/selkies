@@ -26,7 +26,7 @@
 //! (mutter), the host's Xwayland selection bridge is watched instead, so the X11 monitor stays
 //! active and the nested watch is left unarmed. A selection that goes empty, or unreadable,
 //! after a secret was broadcast is broadcast as an empty secret, so the clients take the secret
-//! back as the session's clipboard lets it go.
+//! back as the session's clipboard lets it go; that retraction is the only empty payload broadcast.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -42,7 +42,9 @@ const TICK: Duration = Duration::from_secs(2);
 /// data-control watch has armed; doubles on each pass up to [`TICK`].
 const APP_WATCH_RETRY_INITIAL: Duration = Duration::from_millis(100);
 /// Re-reads the monitor gives one selection-change edge whose read came back empty, before
-/// treating the selection as genuinely empty.
+/// treating the selection as genuinely empty. A read with nothing in it, text or any other type,
+/// counts as empty: it is no copy to paste, an owner that has not settled reads like that, and a
+/// client told of it would empty its own clipboard. A read that finds the copy ends the re-reads.
 const REREAD_ATTEMPTS: u32 = 2;
 const REREAD_DELAY: Duration = Duration::from_millis(250);
 
@@ -520,8 +522,10 @@ impl Clipboard {
             } else {
                 self.read(use_binary).await
             };
-            let mut current = current;
-            if current.is_none() && pass.from_edge {
+            let mut current = current.filter(|p| p.secret || !p.is_empty());
+            if current.is_some() {
+                reread_pending = 0;
+            } else if pass.from_edge {
                 reread_pending = REREAD_ATTEMPTS;
             }
             if current.is_none() && secret_out && reread_pending == 0 {
