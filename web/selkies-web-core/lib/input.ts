@@ -3109,10 +3109,10 @@ export class Input {
      * released before it goes down again.
      *
      * Hotkeys come before the native-input class, which exempts plain typing,
-     * not the chords. CapsLock is swallowed: case is already resolved into
-     * `event.key`, and forwarding it would toggle the server's Lock modifier
-     * and invert every letter (an OS-level remap reports a different key and
-     * passes through).
+     * not the chords, and run once however long the chord is held. CapsLock is
+     * swallowed: case is already resolved into `event.key`, and forwarding it
+     * would toggle the server's Lock modifier and invert every letter (an
+     * OS-level remap reports a different key and passes through).
      *
      * With an IME active (composing, or keyCode 229) a modifier chord is a
      * shortcut the IME will not compose, resolved from the physical code.
@@ -3153,7 +3153,7 @@ export class Input {
             else if (event.code === 'KeyG') hotkey = this.ongamepadhotkey;
             if (hotkey !== null && this._guac_markEvent(event)) {
                 // call() keeps `this` for the method-style default (enterFullscreen).
-                hotkey.call(this);
+                if (!event.repeat) hotkey.call(this);
                 _stopEvent(event);
                 return;
             }

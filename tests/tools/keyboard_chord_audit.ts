@@ -629,6 +629,31 @@ async function timedWire(steps: Timed[], opts: { gaming?: boolean; constructed?:
     return sent;
 }
 
+{
+    // A dashboard hotkey held down is one press of it, and none of its autorepeats reaches the session.
+    setPlatform(ENGINES['blink-pc']);
+    const input = makeInput();
+    const calls: Record<string, number> = {};
+    const hotkey = (name: string) => () => { calls[name] = (calls[name] ?? 0) + 1; };
+    Object.assign(input, { shortcutsEnabled: true, onmenuhotkey: hotkey('KeyM'), onfullscreenhotkey: hotkey('KeyF'),
+                           ongaminghotkey: hotkey('KeyX'), ongamepadhotkey: hotkey('KeyG') });
+    let stopped = 0;
+    for (const code of ['KeyM', 'KeyF', 'KeyX', 'KeyG']) {
+        for (let i = 0; i < 5; i++) {
+            input._handleKeyDown(standIn<KeyboardEvent>({
+                code, key: code.slice(3), location: 0, keyCode: 0, isComposing: false, timeStamp: 0, repeat: i > 0, isTrusted: true,
+                altKey: false, ctrlKey: true, metaKey: false, shiftKey: true,
+                target: standIn<Element>({ classList: { contains: () => false }, parentElement: null }),
+                getModifierState: (name: string) => name === 'Control' || name === 'Shift',
+                preventDefault() { stopped++; }, stopPropagation() {},
+            }));
+        }
+    }
+    check('a dashboard hotkey held through four autorepeats runs once, and none goes to the session',
+          ['KeyM', 'KeyF', 'KeyX', 'KeyG'].every((code) => calls[code] === 1) && stopped === 20 && input.sent.length === 0,
+          `${JSON.stringify(calls)} stopped=${stopped} sent=${input.sent.join(' ')}`);
+}
+
 const KS = { a: 0x61, s: 0x73, w: 0x77 };
 const count = (sent: string[], msg: string): number => sent.filter((m) => m === msg).length;
 
