@@ -68,6 +68,9 @@ struct Stand {
     selection: Option<source::ExtDataControlSourceV1>,
     /// The text the host's selection holds.
     host_text: &'static str,
+    /// The next reader of it gets no answer yet: its pipe waits in `slow_reader`.
+    slow: bool,
+    slow_reader: Option<OwnedFd>,
 }
 
 impl Stand {
@@ -354,6 +357,28 @@ async fn the_host_can_copy_again_what_the_guest_copied_before() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_answer_does_not_replace_what_was_copied_after_it() {
+    let mut rig = Rig::start(1);
+    rig.until("a data control device", |s| s.device.is_some())
+        .await;
+    rig.on_host(|stand, dh| {
+        stand.slow = true;
+        stand.copy_on_host(dh, "old");
+    })
+    .await;
+    rig.until("the reader", |s| s.slow_reader.is_some()).await;
+    rig.on_host(|stand, dh| stand.copy_on_host(dh, "new")).await;
+    assert_eq!(rig.next_from_host().await, Some(copied("new")));
+    rig.on_host(|stand, _| {
+        use std::io::Write;
+        let _ = std::fs::File::from(stand.slow_reader.take().unwrap()).write_all(b"old");
+    })
+    .await;
+    let late = tokio::time::timeout(Duration::from_millis(200), rig.from_host.recv()).await;
+    assert!(late.is_err(), "{late:?} came after it");
+}
+
 #[test]
 fn a_client_that_never_reads_the_clipboard_does_not_hold_up_the_exit() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -611,6 +636,10 @@ requests!(
     |state, _it, request, _init| {
         if let offer::Request::Receive { fd, .. } = request {
             use std::io::Write;
+            if std::mem::take(&mut state.slow) {
+                state.slow_reader = Some(fd);
+                return;
+            }
             let _ = std::fs::File::from(fd).write_all(state.host_text.as_bytes());
         }
     }

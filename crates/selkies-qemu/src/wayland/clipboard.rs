@@ -19,6 +19,7 @@ use log::debug;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
     self, ExtDataControlDeviceV1,
@@ -66,6 +67,8 @@ pub(crate) struct WaylandClipboard {
     pub(crate) manager: Option<ExtDataControlManagerV1>,
     pub(crate) device: Option<ExtDataControlDeviceV1>,
     active_offer: Option<ExtDataControlOfferV1>,
+    /// Reads the text of `active_offer`.
+    reading: Option<AbortHandle>,
     own_source: Option<(ExtDataControlSourceV1, Arc<str>)>,
     to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
 }
@@ -76,6 +79,7 @@ impl WaylandClipboard {
             manager: None,
             device: None,
             active_offer: None,
+            reading: None,
             own_source: None,
             to_qemu,
         }
@@ -227,6 +231,10 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 if let Some(old) = state.clipboard.active_offer.take() {
                     old.destroy();
                 }
+                // A program may answer late, after something else was copied.
+                if let Some(reading) = state.clipboard.reading.take() {
+                    reading.abort();
+                }
                 let Some(offer) = id else {
                     if state.clipboard.own_source.is_none()
                         && let Some(tx) = state.clipboard.to_qemu.as_ref()
@@ -268,7 +276,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 let Ok(receiver) = pipe::Receiver::from_owned_fd(read_end) else {
                     return;
                 };
-                tokio::spawn(async move {
+                let reading = tokio::spawn(async move {
                     let mut bytes = Vec::new();
                     let limit = u64::try_from(MAX_CLIPBOARD_BYTES + 1).unwrap_or(u64::MAX);
                     if let Err(error) = receiver.take(limit).read_to_end(&mut bytes).await {
@@ -291,6 +299,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                         text,
                     });
                 });
+                state.clipboard.reading = Some(reading.abort_handle());
             }
             ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
                 offer.destroy();
