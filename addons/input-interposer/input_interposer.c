@@ -2258,7 +2258,13 @@ static int udyn_open_consumer(const char *path, int flags) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, sock, sizeof(addr.sun_path) - 1);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { real_close(fd); return -2; }
+    /* A node appears as its socket is bound, a moment before its creator listens on it, so
+     * a refusal is a dead creator's only once it lasts. */
+    int rc;
+    for (int i = 0; (rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr))) < 0 &&
+                    errno == ECONNREFUSED && i < 10; i++)
+        usleep(2 * 1000);
+    if (rc < 0) { real_close(fd); return -2; }
     if (!peer_is_session_user(fd)) {
         sji_log_error("Refusing virtual uinput device %d: another user serves it.", num);
         real_close(fd);
@@ -2770,8 +2776,8 @@ static atomic_int inotify_watches_used = 0;
 /* The evdev node basename whose socket basename is `name` (a fixed slot's, or
  * selkies_event<N>.sock or .desc of an app-created node), NULL for any other
  * name (a js socket included). An app-created node's descriptor is renamed into
- * place after its socket is bound, so that rename is what tells a watcher the
- * node can be opened. A dynamic name is returned in per-thread storage valid
+ * place before its socket is bound, so its watcher is told of it twice and the
+ * second, the socket's, is when the node can be opened. A dynamic name is returned in per-thread storage valid
  * until the next call. */
 static const char *ev_node_for_socket_name(const char *name) {
     for (int i = 0; i < NUM_EV_INTERPOSERS; i++) {

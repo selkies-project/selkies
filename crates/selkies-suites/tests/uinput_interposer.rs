@@ -17,6 +17,7 @@
 //! - tablet: a device with a pen is a tablet there, not a joystick, and is found by its number.
 //! - claim: a node's descriptor is in place before its socket appears, which is what fake-udev
 //!   announces a device by, and creators that start together each get a node of their own.
+//! - plug: a device is opened by a watcher of /dev/input the moment its node appears.
 //! - churn: a device withdrawn while readers connect to it goes, its creator not held up.
 //!
 //! These need only a C compiler, make and libudev's headers, so they run with `cargo test
@@ -264,6 +265,18 @@ fn a_device_withdrawn_as_readers_connect_goes() {
     let mut checks = Checks::new("uinput-interposer");
     let said = run_mode("churn", "churn");
     checks.check("every teardown ends", said.starts_with("PASS"), said);
+    checks.finish("");
+}
+
+#[test]
+fn a_device_is_opened_as_its_node_appears() {
+    let mut checks = Checks::new("uinput-interposer");
+    let said = run_mode("plug", "plug");
+    checks.check(
+        "no plugged device is missed",
+        said.starts_with("PASS"),
+        said,
+    );
     checks.finish("");
 }
 
