@@ -121,6 +121,73 @@ pub fn compute_dual_layout(
     (layouts, (total_w + 7) & !7, total_h)
 }
 
+/// Lay a second display over the primary, which it mirrors: the desktop does not grow. The
+/// secondary's real id is the caller's to fill in.
+pub fn duplicate_layout(primary_wh: (i32, i32)) -> (Layouts, i32, i32) {
+    let (w, h) = primary_wh;
+    let mut layouts = Layouts::new();
+    layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, 0, w, h));
+    layouts.insert("secondary".into(), Layout::new(0, 0, w, h));
+    (layouts, w, h)
+}
+
+/// Whether a display of a layout mirrors the primary.
+pub fn is_duplicate_layout(layouts: &Layouts) -> bool {
+    layouts.get(PRIMARY_DISPLAY).is_some_and(|primary| {
+        layouts
+            .iter()
+            .any(|(id, layout)| id != PRIMARY_DISPLAY && layout == primary)
+    })
+}
+
+/// Lay several displays out around the primary, each after those already on its side, with the
+/// layout's corner at the origin.
+///
+/// # Arguments
+/// * `primary_wh` - The primary's size.
+/// * `others` - Each other display's id, size, and side (`left`, `up`, `down`, else the right),
+///   in the order they are placed.
+///
+/// # Returns
+/// The layout and its extent.
+pub fn surrounding_layout(
+    primary_wh: (i32, i32),
+    others: &[(String, (i32, i32), String)],
+) -> (Layouts, i32, i32) {
+    let (w, h) = primary_wh;
+    let (mut left, mut right, mut top, mut bottom) = (0, w, 0, h);
+    let mut layouts = Layouts::new();
+    layouts.insert(PRIMARY_DISPLAY.into(), Layout::new(0, 0, w, h));
+    for (id, (w, h), side) in others {
+        let (w, h) = (*w, *h);
+        let (x, y) = match side.as_str() {
+            "left" => {
+                left -= w;
+                (left, 0)
+            }
+            "up" => {
+                top -= h;
+                (0, top)
+            }
+            "down" => {
+                bottom += h;
+                (0, bottom - h)
+            }
+            _ => {
+                right += w;
+                (right - w, 0)
+            }
+        };
+        layouts.insert(id.clone(), Layout::new(x, y, w, h));
+    }
+    for layout in layouts.values_mut() {
+        layout.x -= left;
+        layout.y -= top;
+    }
+    let (total_w, total_h) = layout_extent(&layouts);
+    (layouts, total_w, total_h)
+}
+
 /// Layouts as the log states them, a literal the suites read back: `{'primary': {'x': 0, 'y': 0,
 /// 'w': 1280, 'h': 720}}`.
 pub fn layouts_literal(layouts: &Layouts) -> String {
@@ -410,6 +477,43 @@ mod tests {
         assert_eq!((total_w, total_h), (1904, 700));
         let (_, stacked_w, stacked_h) = compute_dual_layout(primary, secondary, "down");
         assert_eq!((stacked_w, stacked_h), (1000, 1300));
+    }
+
+    #[test]
+    fn a_duplicate_mirrors_the_primary() {
+        let (l, w, h) = duplicate_layout((1280, 720));
+        assert_eq!((w, h), (1280, 720));
+        assert_eq!(l["primary"], rect(0, 0, 1280, 720));
+        assert_eq!(l["secondary"], l["primary"]);
+        assert!(is_duplicate_layout(&l));
+        let extended = layouts(&[
+            ("primary", rect(0, 0, 1280, 720)),
+            ("display2", rect(1280, 0, 800, 600)),
+        ]);
+        assert!(!is_duplicate_layout(&extended));
+        assert!(!is_duplicate_layout(&Layouts::new()));
+    }
+
+    #[test]
+    fn several_displays_surround_the_primary() {
+        let at = |id: &str, w: i32, h: i32, side: &str| (id.to_string(), (w, h), side.to_string());
+        let (l, w, h) = surrounding_layout(
+            (1280, 720),
+            &[
+                at("display2", 800, 600, "right"),
+                at("display3", 640, 480, "right"),
+                at("display4", 1024, 768, "left"),
+                at("display5", 300, 200, "up"),
+                at("display6", 400, 100, "down"),
+            ],
+        );
+        assert_eq!(l["primary"], rect(1024, 200, 1280, 720));
+        assert_eq!(l["display2"], rect(2304, 200, 800, 600));
+        assert_eq!(l["display3"], rect(3104, 200, 640, 480));
+        assert_eq!(l["display4"], rect(0, 200, 1024, 768));
+        assert_eq!(l["display5"], rect(1024, 0, 300, 200));
+        assert_eq!(l["display6"], rect(1024, 920, 400, 100));
+        assert_eq!((w, h), (3744, 1020));
     }
 
     #[test]

@@ -151,6 +151,9 @@ pub(crate) struct State {
     pub last_resize_success: bool,
     pub last_applied_dpi: Option<i32>,
     pub host_output_capacity: Option<i64>,
+    /// Whether the displays are the host's monitors, and how many it has.
+    pub host_monitors: bool,
+    pub host_monitor_count: Option<usize>,
     pub enable_binary_clipboard: bool,
     pub peer_tabs: HashMap<String, Option<String>>,
     pub owner_tabs: HashMap<String, String>,
@@ -295,6 +298,7 @@ impl WebRtcService {
             })
         };
         let enable_binary_clipboard = settings().enable_binary_clipboard().on;
+        let host_monitors = deps.display.host_monitors();
         let service = Arc::new_cyclic(|me: &Weak<WebRtcService>| WebRtcService {
             me: me.clone(),
             deps,
@@ -317,6 +321,8 @@ impl WebRtcService {
                 last_resize_success: true,
                 last_applied_dpi: None,
                 host_output_capacity: None,
+                host_monitors,
+                host_monitor_count: None,
                 enable_binary_clipboard,
                 peer_tabs: HashMap::new(),
                 owner_tabs: HashMap::new(),
@@ -411,6 +417,14 @@ impl WebRtcService {
         };
         PipelineConfig {
             display_id: display.to_string(),
+            monitor: st.host_monitors.then(|| {
+                // A duplicate has no picture of its own: the host shows one desktop on both.
+                if d.is_some_and(|d| d.position == "duplicate") {
+                    0
+                } else {
+                    crate::display::monitor_index(display)
+                }
+            }),
             encoder: d.map_or_else(|| seeds.encoder.clone(), |d| d.encoder.clone()),
             framerate: d.map_or(seeds.framerate, |d| d.framerate),
             video_bitrate,
@@ -699,6 +713,9 @@ impl WebRtcService {
         } = start;
         let client_type = ClientType::parse(&client_type).unwrap_or(ClientType::Viewer);
         let (peer_id, display_id) = (peer_id.as_str(), display_id.as_str());
+        if self.deps.display.host_monitors() && self.refresh_second_screen_capacity().await {
+            self.broadcast_server_settings();
+        }
         let info = self.registry.read().as_ref().and_then(|r| r.peer(peer_id));
         let client_token = info.as_ref().map_or(token, |i| i.client_token.clone());
         let client_slot = info.as_ref().and_then(|i| i.client_slot);
@@ -867,7 +884,11 @@ impl WebRtcService {
     /// Re-read what bounds a second display on this backend; true when the answer changed.
     pub(crate) async fn refresh_second_screen_capacity(&self) -> bool {
         if !self.wayland() {
-            return false;
+            let Some(count) = self.deps.display.host_monitor_count().await else {
+                return false;
+            };
+            let known = self.st.lock().host_monitor_count.replace(count);
+            return known != Some(count);
         }
         if settings().wayland_host_display().trim().is_empty() {
             if self.input().is_none() {
@@ -913,6 +934,12 @@ impl WebRtcService {
             && entry.get("value") == Some(&Json::Bool(true))
         {
             entry.insert("value".into(), json!(false));
+        }
+        // What a page offers for the host's monitors: only where the displays are those.
+        if self.deps.display.host_monitors() {
+            payload.insert("server_os".into(), json!({"value": "windows"}));
+            let count = self.st.lock().host_monitor_count.unwrap_or(1);
+            payload.insert("display_count".into(), json!({"value": count}));
         }
         json!({"settings": payload})
     }
@@ -967,6 +994,32 @@ impl WebRtcService {
     pub(crate) fn broadcast_server_settings(&self) {
         self.engine
             .broadcast("server_settings", &self.server_settings_payload("primary"));
+    }
+
+    /// The host gained or lost monitors: the displays past its last go, the rest are laid out
+    /// anew, and every page is told how many there are.
+    pub async fn refresh_after_display_change(&self) {
+        self.refresh_second_screen_capacity().await;
+        let gone: Vec<String> = {
+            let st = self.st.lock();
+            let count = st.host_monitor_count.unwrap_or(0);
+            let past = |id: &str| {
+                usize::try_from(crate::display::monitor_index(id)).is_ok_and(|at| at >= count)
+            };
+            let ids = st.displays.keys();
+            ids.filter(|id| *id != "primary" && past(id))
+                .cloned()
+                .collect()
+        };
+        if !gone.is_empty() {
+            let _guard = self.display_lock.lock().await;
+            for display_id in gone {
+                self.drop_secondary(&display_id, "The host no longer has this display.")
+                    .await;
+            }
+        }
+        self.reconfigure_displays().await;
+        self.broadcast_server_settings();
     }
 
     /// Resend the current cursor, to one channel or to every peer.
@@ -1144,6 +1197,14 @@ impl WebRtcService {
         }
     }
 
+    /// Leave the host's monitors as they were before the first client.
+    async fn release_monitors(&self) {
+        if self.deps.display.host_monitors() {
+            self.deps.display.retire_displays().await;
+            self.deps.display.restore_virtual_primary().await;
+        }
+    }
+
     /// Stop the primary after the reconnect grace unless a consumer reclaims it first: a page reload
     /// drops and re-adds its peer within the window, so tearing the capture down immediately would
     /// black out a reconnecting controller for no reason.
@@ -1168,6 +1229,7 @@ impl WebRtcService {
                 info!(target: "webrtc", "Primary unclaimed after the grace; stopping its capture.");
                 pipeline.stop().await;
             }
+            service.release_monitors().await;
         }));
     }
 
@@ -1666,6 +1728,7 @@ impl WebRtcService {
         for pipeline in pipelines {
             pipeline.stop().await;
         }
+        self.release_monitors().await;
         if let Some(registry) = self.registry.read().clone() {
             registry.close_clients();
         }

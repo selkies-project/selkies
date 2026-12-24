@@ -295,6 +295,12 @@ pub struct FakeDisplay {
     pub hold_layout: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Whether the desktop refuses a density.
     pub refuses_dpi: Mutex<bool>,
+    /// The host's monitors, how many, where the displays are those; the first keeps the size
+    /// `root` names.
+    pub monitors: Mutex<Option<usize>>,
+    /// Whether the root takes the size of each layout, as an X server's does, rather than keeping
+    /// `root`.
+    pub root_follows: Mutex<bool>,
 }
 
 #[async_trait]
@@ -303,6 +309,14 @@ impl Display for FakeDisplay {
 
     async fn retire_displays(&self) {
         self.calls.lock().push("retire".into());
+    }
+
+    fn host_monitors(&self) -> bool {
+        self.monitors.lock().is_some()
+    }
+
+    async fn host_monitor_count(&self) -> Option<usize> {
+        *self.monitors.lock()
     }
 
     async fn current_root_size(&self) -> Option<(i32, i32)> {
@@ -322,7 +336,16 @@ impl Display for FakeDisplay {
         if self.shown.lock().replace((w, h)) != Some((w, h)) {
             *self.refresh.lock() = Some(fps);
         }
+        if *self.root_follows.lock() {
+            *self.root.lock() = Some((w, h));
+        }
         let root = *self.root.lock();
+        if self.host_monitors()
+            && let Some((w, h)) = root
+            && let Some(primary) = layouts.get_mut(crate::core::PRIMARY_DISPLAY)
+        {
+            (primary.w, primary.h) = (w, h);
+        }
         if *self.fits.lock()
             && let Some((rw, rh)) = root
         {
@@ -332,6 +355,9 @@ impl Display for FakeDisplay {
     }
 
     async fn read_realized_root(&self, fallback: (i32, i32)) -> (i32, i32) {
+        if self.host_monitors() {
+            return fallback;
+        }
         self.root.lock().unwrap_or(fallback)
     }
 

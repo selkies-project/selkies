@@ -800,7 +800,9 @@ impl WebRtcService {
             && let Some(position) = map.get("displayPosition").filter(|p| !p.is_null())
         {
             let position = position.as_str().unwrap_or("");
-            if !["right", "left", "up", "down"].contains(&position) {
+            let known = ["right", "left", "up", "down"].contains(&position)
+                || (position == "duplicate" && self.deps.display.host_monitors());
+            if !known {
                 warn!(target: "webrtc", "Ignoring invalid displayPosition from '{display}': {position:?}");
             } else {
                 let moved = {

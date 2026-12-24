@@ -52,6 +52,8 @@ const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipelineConfig {
     pub display_id: String,
+    /// The host's monitor to capture, where the displays are those.
+    pub monitor: Option<u32>,
     pub encoder: String,
     pub framerate: f64,
     pub video_bitrate: f64,
@@ -308,6 +310,7 @@ impl PixelPipeline {
         let params = CaptureParams {
             display_id: c.display_id.clone(),
             is_wayland: s.wayland().on,
+            monitor: c.monitor,
             scale: c.scale,
             framerate: c.framerate,
             display_fps: c.framerate,

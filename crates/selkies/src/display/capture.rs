@@ -143,6 +143,8 @@ impl<P: Hash + Eq> CommonFrames<P> {
 pub struct DisplayCapture {
     pub display_id: String,
     pub is_wayland: bool,
+    /// The host's monitor to capture, where the displays are those ([`super::monitor_index`]).
+    pub monitor: Option<u32>,
     pub scale: f64,
     /// The rate frames are captured and encoded at.
     pub framerate: f64,
@@ -271,6 +273,8 @@ pub fn populate_capture_settings(cs: &mut CaptureSettings, server: &Settings, p:
     if p.is_wayland {
         cs.scale = p.scale;
         cs.display_id = wayland_output_id(Some(&p.display_id));
+    } else if let Some(monitor) = p.monitor {
+        cs.display_id = monitor;
     }
 
     let watermark = server.watermark_path();
@@ -416,6 +420,7 @@ mod tests {
         let display = DisplayCapture {
             display_id: "display3".into(),
             is_wayland: true,
+            monitor: None,
             scale: 1.5,
             framerate: 72.0,
             display_fps: 0.0,
@@ -471,6 +476,7 @@ mod tests {
         let x11 = DisplayCapture {
             encoder: "h264enc".into(),
             is_wayland: false,
+            monitor: None,
             cursor_size_cap_hint: 96,
             ..display
         };
@@ -481,6 +487,15 @@ mod tests {
         assert_eq!(cs.use_wayland, Some(false));
         assert_eq!(cs.cursor_size_cap, 96);
         assert_eq!(cs.display_id, 0, "X11 keeps the default output");
+        let third = DisplayCapture {
+            monitor: Some(crate::display::monitor_index("display3")),
+            ..x11
+        };
+        populate_capture_settings(&mut cs, &server, &third);
+        assert_eq!(
+            cs.display_id, 2,
+            "a host's monitor is captured by its number"
+        );
     }
 
     /// A CRF display under congestion control opens capped, its bitrate the peak; CBR, and a CRF
@@ -490,6 +505,7 @@ mod tests {
         let display = DisplayCapture {
             display_id: "primary".into(),
             is_wayland: false,
+            monitor: None,
             scale: 1.0,
             framerate: 60.0,
             display_fps: 0.0,

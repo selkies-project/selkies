@@ -893,6 +893,7 @@ impl PipelineHost for FakePipelineHost {
 fn config(display: &str) -> PipelineConfig {
     PipelineConfig {
         display_id: display.to_string(),
+        monitor: None,
         encoder: "h264enc".into(),
         framerate: 30.0,
         video_bitrate: 8000.0,

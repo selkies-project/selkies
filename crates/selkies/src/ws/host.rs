@@ -150,6 +150,10 @@ pub trait CaptureHandle: StreamSource + Send + Sync {
     fn update_display_rate(&self, fps: f64) -> Result<(), String>;
     fn update_tunables(&self, settings: &CaptureSettings) -> Result<(), String>;
     fn update_capture_region(&self, x: i32, y: i32, w: i32, h: i32) -> Result<(), String>;
+    /// Desktop pixels per stream pixel on each axis, where the capture scales what it streams.
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        None
+    }
     /// The codec the capture streams once frames flow, `None` before it decided.
     fn active_codec(&self) -> Option<String>;
     /// Where the pointer's image goes; `None` withdraws this capture's sink.
@@ -197,6 +201,25 @@ pub trait Display: Send + Sync {
 
     /// X11: retire every display when no client is left (`retire_displays`).
     async fn retire_displays(&self);
+
+    /// Whether the displays are the host's monitors, as on Windows, each with modes of its own,
+    /// rather than regions of one root the session sizes: a layout pass then takes the sizes the
+    /// monitors have, several secondaries stream at once, and one a page left keeps its place.
+    fn host_monitors(&self) -> bool {
+        false
+    }
+
+    /// The host's monitors, how many there are, where the displays are those.
+    async fn host_monitor_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Make a virtual monitor the host's primary for as long as clients stream it, where the
+    /// host has one.
+    async fn ensure_virtual_primary(&self) {}
+
+    /// Undo [`Self::ensure_virtual_primary`] once no client is left.
+    async fn restore_virtual_primary(&self) {}
 
     /// X11: the root window's size as the server realizes it now, `None` where unread.
     async fn current_root_size(&self) -> Option<(i32, i32)>;
@@ -270,7 +293,9 @@ pub trait Display: Send + Sync {
 
     /// Wayland, host capture: how many outputs the host compositor exposes, `None` where
     /// the query failed.
-    async fn host_output_capacity(&self) -> Option<i64>;
+    async fn host_output_capacity(&self) -> Option<i64> {
+        None
+    }
 
     /// Nested Wayland: whether the session can attach a second display, with the reason where
     /// it cannot; the answer the session-screen ladder last read.

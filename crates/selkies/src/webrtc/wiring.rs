@@ -630,6 +630,10 @@ impl crate::http::supervisor::StreamingService for RtcStreaming {
     async fn diagnostics(&self) -> Json {
         self.service.diagnostics().await
     }
+
+    async fn refresh_displays(&self) {
+        self.service.refresh_after_display_change().await;
+    }
 }
 
 /// Resolve the RTC configuration from its prioritized sources, hand it to the service, and start
