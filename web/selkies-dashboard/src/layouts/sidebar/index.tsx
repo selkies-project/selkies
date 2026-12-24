@@ -43,7 +43,7 @@ import { CiteLink, PoweredBy } from "@/panels/shortcuts";
 import { StatsSection } from "@/panels/stats";
 import { PROJECT_URL, useDashboard } from "@/state/dashboard";
 import { t } from "@/i18n";
-import { useActions, useChromeEvents, type Action } from "../actions";
+import { useActions, useChromeEvents, useKeyboardHandover, type Action } from "../actions";
 import "./sidebar.css";
 
 /** Height of the handle in pixels, which its drag keeps inside the window. */
@@ -129,27 +129,6 @@ function DialogRow({ title, hint, onOpen }: { title: string; hint: string; onOpe
   );
 }
 
-/**
- * Keeps the keyboard out of the drawer while it is folded. It stays mounted, to
- * slide out, so it is made inert; the focus is handed to the stream first where
- * the drawer held it, since a key pressed in a dashboard control is not the
- * session's.
- * @param shown Whether the drawer is out.
- * @returns The ref for the drawer's element.
- */
-function useKeyboardHandover(shown: boolean): React.RefObject<HTMLElement | null> {
-  const drawer = React.useRef<HTMLElement>(null);
-  React.useLayoutEffect(() => {
-    const element = drawer.current;
-    if (!element) return;
-    if (!shown && element.contains(document.activeElement)) {
-      document.getElementById("overlayInput")?.focus({ preventScroll: true });
-    }
-    element.inert = !shown;
-  }, [shown]);
-  return drawer;
-}
-
 /** The drawer, its handle, and the sections. */
 export default function SidebarLayout() {
   const d = useDashboard();
@@ -166,7 +145,7 @@ export default function SidebarLayout() {
   // Hidden for a plain viewer and in gaming mode; a view-only share keeps the display switcher.
   const viewerShare = d.isViewer && d.isViewShare;
   const shown = open && (!d.isViewer || viewerShare) && !d.isGamingMode;
-  const drawer = useKeyboardHandover(shown);
+  const drawer = useKeyboardHandover<HTMLElement>(shown);
   useChromeEvents({ open: shown, onToggle: () => setOpen((value) => !value), onFullscreen: () => setOpen(false) });
 
   const onHandleDown = (event: React.PointerEvent<HTMLDivElement>) => {

@@ -146,6 +146,28 @@ export function useChromeEvents(events: ChromeEvents): void {
   React.useEffect(() => { reportChromeOpen(events.open); }, [events.open, reportChromeOpen]);
 }
 
+/**
+ * Keeps the keyboard out of a part of the chrome while it is folded away. It
+ * stays mounted, to slide, so it is made inert; the focus is handed to the
+ * stream first where the part held it, since a key pressed in a dashboard
+ * control is not the session's. Where Ctrl+Shift+M folds it, the input core
+ * does that with the chord itself, by the `folds-on-hotkey` class.
+ * @param shown Whether the part is out.
+ * @returns The ref for its element.
+ */
+export function useKeyboardHandover<T extends HTMLElement>(shown: boolean): React.RefObject<T | null> {
+  const part = React.useRef<T>(null);
+  React.useLayoutEffect(() => {
+    const element = part.current;
+    if (!element) return;
+    if (!shown && element.contains(document.activeElement)) {
+      document.getElementById("overlayInput")?.focus({ preventScroll: true });
+    }
+    element.inert = !shown;
+  }, [shown]);
+  return part;
+}
+
 /** How see-through the layout's panels are: solid, light, medium, or strong. */
 export type Translucency = 0 | 1 | 2 | 3;
 

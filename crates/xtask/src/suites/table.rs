@@ -415,6 +415,7 @@ pub static SUITES: &[Suite] = &[
             "stats-match-display",
             "dialog-keys",
             "hidden-sidebar-keys",
+            "hidden-toolbar-keys",
             "long-stats",
             "failed-folder",
             "folder-loading",

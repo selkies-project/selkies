@@ -2583,6 +2583,31 @@ async function hiddenSidebarKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The toolbar folded away, by its button or by the chord, leaves the keyboard to the session: it stays mounted behind its edge. */
+async function hiddenToolbarKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('hidden-toolbar-keys');
+    await tapped(host, 'hidden-toolbar-keys', 'wish', async (page) => {
+        const hide = page.locator('.toolbar button[aria-label="Hide toolbar"]');
+        /** What the letter typed right after `fold` puts on the wire. */
+        const typedAfter = async (fold: () => Promise<void>): Promise<string[]> => {
+            await fold();
+            const mark = (await sentKeys(page)).length;
+            await page.keyboard.press('a');
+            await sleep(800);
+            return (await sentKeys(page)).slice(mark);
+        };
+        const byButton = await typedAfter(async () => { await hide.click(); await sleep(500); });
+        res.check('hidden by its button, it leaves the next key to the session', byButton.includes('kd,97'), byButton);
+        await page.locator('.toolbar button[aria-label="Show toolbar"]').click();
+        await sleep(500);
+        await hide.focus();
+        res.check('shown again, its buttons take the focus', await ev<boolean>(page, "document.activeElement?.closest('.toolbar') !== null"));
+        const byChord = await typedAfter(() => page.keyboard.press('Control+Shift+M'));
+        res.check('and so by the chord, the key typed right after it', byChord.includes('kd,97'), byChord);
+    });
+    return res;
+}
+
 /** The stats' graphs go on past the history's cap, where a new sample pushes the oldest out and the length stays. */
 async function longStatsBlock(host: Host): Promise<Checks> {
     const res = new Checks('long-stats');
@@ -3001,6 +3026,7 @@ const RUNS: Record<string, Run> = {
     layout: async (h) => [await layoutBlock(h)],
     'dialog-keys': async (h) => [await dialogKeysBlock(h)],
     'hidden-sidebar-keys': async (h) => [await hiddenSidebarKeysBlock(h)],
+    'hidden-toolbar-keys': async (h) => [await hiddenToolbarKeysBlock(h)],
     'long-stats': async (h) => [await longStatsBlock(h)],
     'audio-devices': async (h) => [await audioDevicesBlock(h)],
     'full-storage': perLayout((h, l) => noStorageBlock(h, l)),
