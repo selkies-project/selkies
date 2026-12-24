@@ -27,11 +27,11 @@ mod platform;
 mod session_end;
 pub mod stack;
 
-#[cfg(windows)]
-pub use platform::SUPERVISED;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub use platform::configure_video_allocations;
 pub use platform::shutdown_signal;
+#[cfg(windows)]
+pub use platform::{SUPERVISED, keep_log};
 
 use log::{info, warn};
 

@@ -57,6 +57,31 @@ pub fn hook_command(command: &str) -> tokio::process::Command {
     shell
 }
 
+/// Send what a supervised server writes to standard output and error into `server.log` in the state
+/// directory, the log of the run before kept as `server.old.log`: nobody reads those of a server a
+/// service started.
+pub fn keep_log() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    if std::env::var_os(SUPERVISED).is_none() {
+        return;
+    }
+    let Some(state) = crate::core::state_dir() else {
+        return;
+    };
+    let log = state.join("server.log");
+    let _ = std::fs::rename(&log, state.join("server.old.log"));
+    if let Ok(file) = selkies_winsec::files::create_private(&log) {
+        // Open for as long as the process writes.
+        let file = HANDLE(file.into_raw_handle());
+        for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: the handle stays open.
+            let _ = unsafe { SetStdHandle(stream, file) };
+        }
+    }
+}
+
 /// Before the server serves: have what it starts end with it, however it ends, and put back the
 /// display layout a server before it left behind.
 pub fn prepare() {

@@ -13,7 +13,7 @@ On Windows the server streams the desktop of the signed-in user through Win32. A
 - A sound output for the desktop's audio. A machine without sound hardware needs a virtual one; see [Windows drivers](windows-drivers.md).
 - Nothing else for the screen, the keyboard, the pointer, the clipboard, or file transfer. Gamepads, virtual monitors, and printing each need a driver of their own, listed under [Windows drivers](windows-drivers.md).
 
-Run the server in the session whose desktop it streams. A service of session 0 has no desktop to capture, and a window of a program running as administrator takes input only from a server that runs as administrator too.
+Run the server in the session whose desktop it streams, by hand or through [the service](#as-a-service). A window of a program running as administrator takes input only from a server that runs as administrator too.
 
 ## Run
 
@@ -22,6 +22,33 @@ selkies.exe --port 8080 --basic-auth-password-file C:\path\to\password.txt
 ```
 
 Every setting and its environment variable are in [Settings](settings.md). As on Linux, the server refuses to start without a password unless authentication is turned off on purpose. The settings of the X11, Wayland, and desktop shell backends, `--unix-socket`, and `--publish-input-devices` have no effect on Windows.
+
+The server ends in order on Ctrl-C, when its console closes, and when Windows signs the user out, restarts, or shuts down: held keys are released and the display layout is put back. What the server started, such as a hook, ends with it.
+
+### Files
+
+What the server keeps is in `%LOCALAPPDATA%\Selkies`, which no account but yours, SYSTEM, and the Administrators may open: the self-signed certificate and its key, the print spool, and the saved display layout. `rtc.json`, the file of `--rtc-config-json`, is looked for there too.
+
+A TLS key that another account may read is refused, and so is a certificate, a `--tokens-file`, or an RTC configuration file that another account may change or owns. Files made at the root of a drive let every signed-in account change them. Take the inherited rights away and grant your own:
+
+```
+icacls C:\selkies\tokens.json /inheritance:r /grant:r "%USERNAME%:F" "*S-1-5-18:F" "*S-1-5-32-544:F"
+```
+
+### As a service
+
+The service starts the server when somebody signs in, and again when it fails. In a prompt started as administrator, with Selkies in a folder only administrators may change, such as `C:\Program Files\Selkies`:
+
+```
+selkies.exe service install --port 8080 --basic-auth-password-file "C:\Program Files\Selkies\password.txt"
+selkies.exe service uninstall
+```
+
+The arguments after `install` are the server's. Every account may read them, so a password or a token among them is refused: name a file, which the users who stream must be able to read, or set the variable (`SELKIES_BASIC_AUTH_PASSWORD`) for the user in the environment settings of Windows.
+
+The service itself opens no port and does nothing but this: it finds the session a user is in, the one on the console before one of Remote Desktop, starts the server there with that user's rights, and moves it when another session becomes the active one. The server writes its log to `%LOCALAPPDATA%\Selkies\server.log`, and the service to the Application log of the Event Viewer.
+
+Before anyone has signed in there is no server to connect to, and the lock screen and the prompt for administrator rights are not shown: the picture goes on when they are gone.
 
 ## What works
 

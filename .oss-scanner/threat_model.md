@@ -210,6 +210,12 @@
   is its own and lets in the user, SYSTEM, and the Administrators alone; a folder of that name another account made is
   refused. A TLS key any other account may read, and a certificate, tokens file, or RTC configuration file one may
   change or owns, is refused as the owner and mode check refuses it on Linux, through the handle it is then read from.
+- `selkies service` (`crates/selkies/src/commands/service.rs`) is the one part of Selkies that runs as LocalSystem, on
+  Windows. It opens no socket or pipe and reads nothing a client or a user writes: it takes the token of the user in
+  the active session, starts the server with it, and ends the server through a job object. Of LocalSystem's
+  privileges it keeps the three that takes. `service install` refuses a program an account without administrator
+  rights could exchange, and a secret among the arguments, which every account may read. The server's reach is its
+  user's, as without the service; code that gives a client's bytes to the service is a defect.
 
 ## Components that matter most / least
 - Most: authentication and role checks (a viewer or slot token must never reach input, files, the clipboard or

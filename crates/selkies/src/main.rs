@@ -122,6 +122,8 @@ fn main() -> ExitCode {
     if let Some(status) = selkies::commands::run(&std::env::args().collect::<Vec<_>>()) {
         return ExitCode::from(status.clamp(0, 255) as u8);
     }
+    #[cfg(windows)]
+    selkies::server::keep_log();
     selkies::log::configure(false);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     selkies::server::configure_video_allocations();

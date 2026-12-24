@@ -30,8 +30,11 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::HSTRING;
 
-use crate::acl::{self, ANY, Descriptor, READ, WRITE};
+use crate::acl::{self, ANY, Descriptor, READ, SYSTEM, WRITE};
 use crate::os_error;
+
+/// The right to remove what is in a folder (`FILE_DELETE_CHILD`).
+const REMOVE_WITHIN: u32 = 0x40;
 
 /// What nobody but the trusted may do to a file that is handed to Selkies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +185,39 @@ pub fn create_private(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Refuse a program that an account without administrator rights could exchange, or lay a library
+/// beside: this user is one here, since the programs that run without those rights run as this user
+/// too. Asked of the program, everything in its folder, the folder, and those above it.
+///
+/// # Errors
+/// `PermissionDenied` naming the account, or what reading a list failed with.
+pub fn check_program(path: &Path) -> io::Result<()> {
+    let refuse = |path: &Path, rights: u32| {
+        let open = OpenOptions::new()
+            .access_mode((FILE_READ_ATTRIBUTES | READ_CONTROL).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)?;
+        match Descriptor::of_file(raw(&open))?.intruder(SYSTEM, rights) {
+            Some(intruder) => Err(refused(path, intruder)),
+            None => Ok(()),
+        }
+    };
+    refuse(path, WRITE)?;
+    let Some(folder) = path.parent() else {
+        return Ok(());
+    };
+    refuse(folder, WRITE | REMOVE_WITHIN)?;
+    for entry in std::fs::read_dir(folder)? {
+        refuse(&entry?.path(), WRITE)?;
+    }
+    // Every account may make folders at the root of a drive, which exchanges none that is there.
+    let exchange = (WRITE & !0x6) | REMOVE_WITHIN;
+    folder
+        .ancestors()
+        .skip(1)
+        .try_for_each(|above| refuse(above, exchange))
+}
+
 /// What tells one state of a file from the next: which file it is, when it was written, when
 /// anything of it changed (the list that guards it too), and its size. The time of its making says
 /// nothing: a file renamed over another within seconds is given the old one's.
@@ -311,6 +347,15 @@ mod tests {
         let error = open_checked(&path, Others::MayRead).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_program_the_user_may_exchange_is_refused() {
+        let top = tempfile::tempdir().unwrap();
+        let path = top.path().join("p.exe");
+        std::fs::write(&path, b"x").unwrap();
+        let error = check_program(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
     }
 
     #[test]
