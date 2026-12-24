@@ -20,8 +20,8 @@
 // the connection is back, whether it healed in place or was replaced. The
 // microphone and the webcam that were on go out over a session started in place,
 // and the video and sound the user switched off stay off over it. A cut told
-// with a TCP reset, which reaches the page as an error and a close, is answered
-// with one new signaling socket. A session that starts in a hidden tab sends it
+// with a TCP reset, which reaches WebKit's page as an error and a close, is
+// answered with one new signaling socket. A session that starts in a hidden tab sends it
 // no video until it is shown.
 import { spawn } from 'node:child_process';
 
@@ -420,19 +420,40 @@ const SOCKETS_JS = `(() => {
   } });
 })();`;
 
-test('reset', () => devices('reset', async (res, page, relay) => {
-    await page.addInitScript({ content: SOCKETS_JS });
-    await page.reload({ waitUntil: 'load' });
-    res.check('stream up again', Boolean(await waitWrVideo(page)));
-    await sleep(2000);
-    const sockets = (): Promise<{ opened: number; errors: number }> => within(page.evaluate<{ opened: number; errors: number }>('({...window.__sockets})'));
-    const before = await sockets();
-    relay.cut({ reset: true });
-    await sleep(5000);
-    const after = await sockets();
-    res.check('the reset reaches the page as an error', after.errors > before.errors, [before, after]);
-    res.check('one new socket resumes the session', after.opened === before.opened + 1, [before, after]);
-}));
+// Chromium tells such a reset with the close alone; Firefox and WebKit report the error too.
+test('reset', async () => {
+    const res = new Checks('webrtc-cut-reset');
+    const host = new Host(suiteOf(import.meta.filename));
+    let relay: CutRelay | null = null;
+    try {
+        const { port } = await host.start({ label: 'reset', mode: 'webrtc', env: { SELKIES_STUN_HOST: '', SELKIES_TURN_REST_URI: '' } });
+        relay = await CutRelay.start(RELAY_PORT, port);
+        const browser = await launchBrowser('webkit');
+        try {
+            const ctx = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT } });
+            await ctx.addInitScript({ content: "window.__SELKIES_STREAMING_MODE__ = 'webrtc';" });
+            await ctx.addInitScript({ content: SOCKETS_JS });
+            const page = await ctx.newPage();
+            await page.goto(`http://127.0.0.1:${RELAY_PORT}`, { waitUntil: 'load' });
+            res.check('stream up', Boolean(await waitWrVideo(page)));
+            await sleep(2000);
+            const sockets = (): Promise<{ opened: number; errors: number }> => within(page.evaluate<{ opened: number; errors: number }>('({...window.__sockets})'));
+            const before = await sockets();
+            relay.cut({ reset: true });
+            await sleep(5000);
+            const after = await sockets();
+            res.check('the reset reaches the page as an error', after.errors === before.errors + 1, [before, after]);
+            res.check('one new socket resumes the session', after.opened === before.opened + 1, [before, after]);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+        await relay?.stop();
+        await host.close();
+    }
+    res.finish();
+});
 
 for (const engine of ['chromium', 'firefox'] as const) {
     test(engine, async () => { await session(engine); });
