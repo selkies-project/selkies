@@ -13,6 +13,11 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+# What the VNC client's modules use, as the crate does.
+base64 = "0.23"
+des = "0.9"
+flate2 = "1"
+sha1 = "0.11"
 
 [[bin]]
 name = "sps"
@@ -24,6 +29,13 @@ bench = false
 [[bin]]
 name = "keyframe"
 path = "fuzz_targets/keyframe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vnc"
+path = "fuzz_targets/vnc.rs"
 test = false
 doc = false
 bench = false
