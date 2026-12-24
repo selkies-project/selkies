@@ -51,6 +51,12 @@ pub const ADVERTISED_RWND: u32 = 4 * 1024 * 1024;
 /// (the fourth of the six fixes, `vendor/rtc-sctp`).
 pub const MAX_REASSEMBLY_BYTES: u32 = 16 * 1024 * 1024;
 
+/// The channels a peer may hold open, as many as a browser opens.
+pub const MAX_CHANNELS: usize = 1024;
+
+/// The bytes the labels and protocols of a peer's channels may take together.
+pub const MAX_CHANNEL_NAMES: usize = 1024 * 1024;
+
 /// The SCTP port both sides of a WebRTC association use.
 pub const SCTP_PORT: u16 = 5000;
 
@@ -691,6 +697,19 @@ impl Sctp {
                     if self.channels.contains_key(&id) {
                         // An OPEN reusing a live stream is a protocol violation, ignored.
                         debug!(target: "webrtc", "SCTP: ignoring DATA_CHANNEL_OPEN for existing stream {id}");
+                        return;
+                    }
+                    let names = |p: &DataChannelParameters| p.label.len() + p.protocol.len();
+                    let held: usize = self.channels.values().map(|c| names(&c.params)).sum();
+                    if self.channels.len() >= MAX_CHANNELS
+                        || held + names(&params) > MAX_CHANNEL_NAMES
+                    {
+                        debug!(target: "webrtc", "SCTP: refusing DATA_CHANNEL_OPEN on stream {id}: {} channels held", self.channels.len());
+                        if let Some(assoc) = self.assoc.as_mut()
+                            && let Ok(mut stream) = assoc.stream(id)
+                        {
+                            let _ = stream.close(now);
+                        }
                         return;
                     }
                     self.channels.insert(

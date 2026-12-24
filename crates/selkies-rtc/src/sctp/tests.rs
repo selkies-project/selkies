@@ -246,7 +246,11 @@ impl Rig {
 
     /// Establish the association: the peer's INIT, then its COOKIE ECHO of the INIT ACK.
     fn establish(&mut self) {
-        let reply = self.deliver(packet(0, &init()));
+        self.establish_with(&init());
+    }
+
+    fn establish_with(&mut self, init: &[u8]) {
+        let reply = self.deliver(packet(0, init));
         let init_ack = reply
             .iter()
             .find(|c| c.kind == 2)
@@ -575,6 +579,44 @@ fn and_below_the_bound_they_are_kept() {
     fragments(&mut rig, 0..10, 1000);
     assert_eq!(rig.sctp.state(), TransportState::Connected);
     assert_eq!(rig.sctp.stream_ids(), (0..10).collect::<Vec<u16>>());
+}
+
+/// A `DATA_CHANNEL_OPEN` for an ordered, reliable channel.
+fn open(label: &str) -> Vec<u8> {
+    let mut out = vec![3, 0, 0, 0, 0, 0, 0, 0];
+    out.extend_from_slice(&u16::try_from(label.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(label.as_bytes());
+    out
+}
+
+/// The channels a peer opens are held up to a number and a length of their names together;
+/// a stream past either is reset, and the association goes on.
+#[test]
+fn the_channels_a_peer_opens_are_bounded() {
+    for (label, most) in [
+        ("x".repeat(60_000), super::MAX_CHANNEL_NAMES / 60_000),
+        (String::new(), super::MAX_CHANNELS),
+    ] {
+        let mut rig = Rig::new();
+        let mut init = init();
+        init[4 + 8..4 + 12].copy_from_slice(&[0xFF; 4]);
+        rig.establish_with(&init);
+        let count = u32::try_from(most).unwrap() + 20;
+        for i in 0..count {
+            let stream = u16::try_from(i).unwrap();
+            let raw = whole(1000 + i, stream, 0, 50, open(&label).as_slice(), 0x03);
+            rig.deliver(packet(rig.tag, &raw));
+        }
+        let opened = rig
+            .events()
+            .iter()
+            .filter(|e| matches!(e, SctpEvent::ChannelOpened(..)))
+            .count();
+        assert_eq!(opened, most, "names of {} bytes", label.len());
+        assert_eq!(rig.sctp.state(), TransportState::Connected);
+        assert!(rig.answers_heartbeat());
+    }
 }
 
 #[test]
