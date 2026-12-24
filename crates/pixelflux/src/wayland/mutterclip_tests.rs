@@ -894,7 +894,7 @@ const SESSION_IFACE: &str = "org.gnome.Mutter.RemoteDesktop.Session";
 /// More changes of owner ahead of one reply than a zbus connection queues for a stream (64).
 const BURST: usize = 100;
 
-/// A remote-desktop session that announces `BURST` changes of owner before it answers
+/// A remote-desktop session that announces `burst` changes of owner before it answers
 /// `SetSelection`, as a program copying in a loop has Mutter do, and answers every other call.
 /// `calls` is made before anything calls the session: a connection hands a message only to the
 /// streams that exist as it arrives.
@@ -902,6 +902,7 @@ fn burst_before_replies(
     server: &zbus::Connection,
     mut calls: zbus::MessageStream,
     asked: mpsc::Sender<()>,
+    burst: usize,
 ) {
     let options = HashMap::from([("mime-types", Variant::from(vec![UTF8]))]);
     while let Some(Ok(call)) = zbus::block_on(std::future::poll_fn(|cx| {
@@ -913,7 +914,7 @@ fn burst_before_replies(
         }
         if header.member().is_some_and(|m| m == "SetSelection") {
             let _ = asked.send(());
-            for _ in 0..BURST {
+            for _ in 0..burst {
                 let _ = zbus::block_on(server.emit_signal(
                     None::<&str>,
                     SESSION_PATH,
@@ -937,7 +938,7 @@ fn a_burst_of_signals_stalls_no_call_on_the_session() {
     let name = server.unique_name().unwrap().to_string();
     let calls = zbus::MessageStream::from(&server);
     let (asked, selecting) = mpsc::channel();
-    std::thread::spawn(move || burst_before_replies(&server, calls, asked));
+    std::thread::spawn(move || burst_before_replies(&server, calls, asked, BURST));
     let remote = zbus::block_on(Proxy::new(&client, name, SESSION_PATH, SESSION_IFACE)).unwrap();
     let input = remote.clone();
     let mut mutter = MutterBus::new(remote).unwrap();
@@ -967,6 +968,26 @@ fn a_burst_of_signals_stalls_no_call_on_the_session() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the input call beside it returns")
         .unwrap();
+}
+
+/// Changes of owner past what the worker holds while it waits for one reply take no more room:
+/// a program copying in a loop has Mutter announce them as fast as it can.
+#[test]
+fn a_flood_of_owner_changes_takes_bounded_room() {
+    let bus = PrivateBus::start();
+    let (server, client) = (bus.connect(), bus.connect());
+    let name = server.unique_name().unwrap().to_string();
+    let calls = zbus::MessageStream::from(&server);
+    let (asked, _selecting) = mpsc::channel();
+    std::thread::spawn(move || burst_before_replies(&server, calls, asked, 2 * SIGNALS_MAX));
+    let remote = zbus::block_on(Proxy::new(&client, name, SESSION_PATH, SESSION_IFACE)).unwrap();
+    let mut mutter = MutterBus::new(remote).unwrap();
+    mutter.select(&[UTF8.to_string()]).unwrap();
+    assert!(
+        mutter.signals.queue.len() <= SIGNALS_MAX + 1,
+        "{} held",
+        mutter.signals.queue.len()
+    );
 }
 
 /// A remote-desktop session that answers every call but `SetSelection`, which it never answers.
