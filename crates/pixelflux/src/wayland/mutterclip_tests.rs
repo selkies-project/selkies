@@ -853,6 +853,39 @@ fn a_host_that_comes_back_keeps_the_watch() {
     assert_eq!(after.told(), [[UTF8]]);
 }
 
+/// A host that comes back once without the clipboard methods, or once on another socket, leaves
+/// the watch for the one after it on the socket that does carry the clipboard.
+#[test]
+fn a_host_that_comes_back_without_a_clipboard_keeps_the_watch_for_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("wayland-host");
+    let other = dir.path().join("wayland-other");
+    let _host = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let _other = std::os::unix::net::UnixListener::bind(&other).unwrap();
+    let path = socket.to_str().unwrap();
+    for between in [
+        HostClipboard::new(path, None),
+        HostClipboard::new(other.to_str().unwrap(), Some(Arc::default())),
+    ] {
+        let slot = HostSlot::default();
+        let before = Rig::new();
+        slot.set(Some(HostClipboard::new(path, Some(before.hub.clone()))));
+        slot.set(None);
+        slot.set(Some(between));
+        slot.set(None);
+        let after = Rig {
+            told: before.told,
+            ..Rig::with_hub(Arc::default())
+        };
+        slot.set(Some(HostClipboard::new(path, Some(after.hub.clone()))));
+        let desk = Desk::new();
+        let _session = after.session(&desk);
+        after.told();
+        desk.copy(&[(UTF8, b"after the restart")]);
+        assert_eq!(after.told(), [[UTF8]]);
+    }
+}
+
 /// A session bus of the test's own, ended with it.
 struct PrivateBus {
     daemon: std::process::Child,
