@@ -428,6 +428,7 @@ pub static SUITES: &[Suite] = &[
             "firefox",
             "viewer shown in the gap",
             "owner shown in the gap",
+            "wake lock",
         ],
         name: None,
     },

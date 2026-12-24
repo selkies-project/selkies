@@ -26,7 +26,8 @@
 // So it does where the first new socket's worker never says a word, as one that
 // did not start: that attempt ends in time and the next one lands. A tab shown
 // while no socket is open gets its picture on the next one, a viewer's as a
-// session owner's.
+// session owner's. A reconnect that takes long gives the screen's wake lock back
+// and takes it again.
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
@@ -368,17 +369,14 @@ async function until(done: () => Promise<boolean>, seconds: number): Promise<boo
     return done();
 }
 
-/**
- * Hide the tab, cut its socket and show it while the relay refuses the next
- * one, on a screen that keeps moving, and see it stream again.
- */
-async function shownInGap(label: string, hash: string, run: (res: Checks, page: Page, back: () => Promise<boolean>) => Promise<void>): Promise<void> {
+/** One Chromium page through the relay, on a screen that keeps moving; `hash` makes it a viewer beside an owner, and `script` runs in it first. */
+async function relayed(label: string, hash: string, script: string, run: (res: Checks, page: Page, relay: CutRelay) => Promise<void>): Promise<void> {
     const res = new Checks(`ws-cut-${label}`);
     const host = new Host(suiteOf(import.meta.filename));
     let relay: CutRelay | null = null;
     try {
         const { port, url } = await host.start({ label, mode: 'websockets' });
-        const taps = relay = await CutRelay.start(RELAY_PORT, port);
+        const through = relay = await CutRelay.start(RELAY_PORT, port);
         const churn = await host.churn(600, 400, process.env.E2E_DISPLAY ?? '');
         const [browser, ctx] = await launch('chromium');
         try {
@@ -388,18 +386,11 @@ async function shownInGap(label: string, hash: string, run: (res: Checks, page: 
                 res.check('the owner streams', (await waitWsVideo(owner, 30)) !== null);
             }
             const page = await ctx.newPage();
+            if (script) await page.addInitScript({ content: script });
             await page.goto(`http://127.0.0.1:${RELAY_PORT}/${hash}`, { waitUntil: 'load' });
             res.check('the page streams through the relay', (await waitWsVideo(page, 30)) !== null);
             await sleep(1000);
-            await run(res, page, async () => {
-                await hide(page, true);
-                await sleep(1000);
-                taps.cut({ refuseS: 4 });
-                await sleep(1500);
-                const from = await chunks(page);
-                await hide(page, false);
-                return until(async () => (await chunks(page)) > from + 20, 20);
-            });
+            await run(res, page, through);
         } finally {
             await browser.close();
             await churn.release();
@@ -410,6 +401,19 @@ async function shownInGap(label: string, hash: string, run: (res: Checks, page: 
         await host.close();
     }
     res.finish();
+}
+
+/** Hide the tab, cut its socket and show it while the relay refuses the next one, and see it stream again. */
+function shownInGap(label: string, hash: string, run: (res: Checks, page: Page, back: () => Promise<boolean>) => Promise<void>): Promise<void> {
+    return relayed(label, hash, '', (res, page, relay) => run(res, page, async () => {
+        await hide(page, true);
+        await sleep(1000);
+        relay.cut({ refuseS: 4 });
+        await sleep(1500);
+        const from = await chunks(page);
+        await hide(page, false);
+        return until(async () => (await chunks(page)) > from + 20, 20);
+    }));
 }
 
 test('viewer shown in the gap', () => shownInGap('viewer-gap', '#shared', async (res, page, back) => {
@@ -431,6 +435,29 @@ test('owner shown in the gap', () => shownInGap('owner-gap', '', async (res, pag
         await sleep(1500);
     }
     res.check('the picture comes back', await back(), await chunks(page));
+}));
+
+/** Counts the screen wake locks the page holds. */
+const AWAKE_JS = `(() => {
+  window.__awake = 0;
+  Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request: async () => {
+    window.__awake++;
+    const lock = new EventTarget();
+    lock.release = async () => { window.__awake--; lock.dispatchEvent(new Event('release')); };
+    return lock;
+  } } });
+})();`;
+
+test('wake lock', () => relayed('wake-lock', '', AWAKE_JS, async (res, page, relay) => {
+    const awake = (): Promise<number> => within(page.evaluate<number>('window.__awake'));
+    await page.mouse.click(WIDTH / 2, HEIGHT / 2);
+    res.check('a press keeps the screen awake', await until(async () => (await awake()) === 1, 5), await awake());
+    relay.cut({ refuseS: 4 });
+    await sleep(3000);
+    res.check('a long cut gives the wake lock back', await awake() === 0, await awake());
+    const from = await chunks(page);
+    res.check('the picture comes back', await until(async () => (await chunks(page)) > from + 20, 20), await chunks(page));
+    res.check('and the screen is kept awake again', await until(async () => (await awake()) === 1, 3), await awake());
 }));
 
 for (const engine of ['chromium', 'firefox'] as const) {

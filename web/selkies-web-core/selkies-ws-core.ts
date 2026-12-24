@@ -5548,6 +5548,15 @@ const releaseWakeLock = async (): Promise<void> => {
   }
 };
 
+/** Whether a drop took the screen wake lock from a page that held it, which the next socket's MODE takes again. */
+let wakeLockDropped = false;
+
+/** Releases the screen wake lock for a socket that dropped. */
+function dropWakeLock(): void {
+  if (wakeLockSentinel !== null) wakeLockDropped = true;
+  void releaseWakeLock();
+}
+
 /**
  * Ends what a page whose session is over for good would leave on until it is
  * closed: the reconnects, the microphone, the webcam, and the screen's wake
@@ -9851,6 +9860,9 @@ class WorkerWebSocket {
 
         if (playButtonElement) playButtonElement.classList.add('hidden');
         if (statusDisplayElement && !reconnectingInPlace) statusDisplayElement.classList.remove('hidden');
+        // A hidden tab may hold none, and takes it as it shows.
+        if (wakeLockDropped && !document.hidden) void requestWakeLock();
+        wakeLockDropped = false;
 
         schedulePaintVideoFrame();
 
@@ -10513,7 +10525,7 @@ class WorkerWebSocket {
       clearInterval(backpressureIntervalId);
       backpressureIntervalId = null;
     }
-    void releaseWakeLock();
+    dropWakeLock();
     if (isSharedMode) {
         console.error("Shared mode: WebSocket error. Resetting shared state to 'error'.");
         sharedClientState = 'error';
@@ -10599,7 +10611,7 @@ class WorkerWebSocket {
     isMicrophoneActive = false;
     // What a drop that does not come back soon gives up.
     const teardown = (): void => {
-      void releaseWakeLock();
+      dropWakeLock();
       if (audioDecoderWorker) {
         audioDecoderWorker.postMessage({
           type: 'close'
