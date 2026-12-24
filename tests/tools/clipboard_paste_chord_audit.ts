@@ -82,9 +82,11 @@ let readPermission: PermissionState | null = null;
 const COPIED = 'a large copy';
 /** Reads the local clipboard. */
 let readText = (): Promise<string> => Promise.resolve(COPIED);
+let platform = 'Linux x86_64';
 Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    get: () => (readPermission === null ? { clipboard: { readText: (): Promise<string> => readText() } } : {
+    get: () => (readPermission === null ? { platform, clipboard: { readText: (): Promise<string> => readText() } } : {
+        platform,
         permissions: {
             query: () => Promise.resolve({ state: readPermission, addEventListener: () => {} }),
         },
@@ -92,7 +94,7 @@ Object.defineProperty(globalThis, 'navigator', {
 });
 
 const {
-    createClipboardGestures, createClipboardSync, createDeferredClipboardWriter, createLocalClipboardSender,
+    createClipboardGestures, createClipboardSync, createDeferredClipboardWriter, createLocalClipboardSender, keepClipboardCrlf,
 } = await import(
     '../../web/selkies-web-core/lib/clipboard-sync.ts');
 const { WebRTCClient } = await import('../../web/selkies-web-core/lib/webrtc.ts');
@@ -353,6 +355,23 @@ for (const [label, html, text, want] of [
     check(`by the paste event, ${label}`, got.length === 1 && got[0] === want, JSON.stringify(got));
     unwire();
 }
+
+for (const [on, keeps, want] of [['Win32', false, 'ls\npwd'], ['Win32', true, 'ls\r\npwd'], ['Linux x86_64', false, 'ls\r\npwd']] as const) {
+    platform = on;
+    keepClipboardCrlf({ clipboard_crlf: { value: keeps } });
+    const { sent, unwire } = wire({ permission: 'denied' });
+    await settle();
+    const paste = {
+        type: 'paste', clipboardData: { items: [], getData: (type: string) => (type === 'text/plain' ? 'ls\r\npwd' : '') }, preventDefault() {},
+    };
+    for (const l of listeners.filter((x) => x.type === 'paste')) l.fn(standIn<KeyboardEvent>(paste));
+    await settle();
+    check(`by a Chromium paste event on ${on}${keeps ? ', for a session that keeps them' : ''}, text with CRLF line ends goes ${want === 'ls\npwd' ? 'with LF' : 'as it is'}`,
+          sent.length === 1 && sent[0] === want, JSON.stringify(sent));
+    unwire();
+}
+platform = 'Linux x86_64';
+keepClipboardCrlf({});
 
 /** Gestures on the real sender and clipboard state, over a line on which each send takes until its gate is released. */
 function session(isChromium: boolean, pasteHoldMaxMs?: number): { line: ReturnType<typeof gate>[]; clipboardSync: ClipboardSync; focus: () => void; unwire: () => void } {

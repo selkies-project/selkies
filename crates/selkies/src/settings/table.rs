@@ -734,6 +734,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
         client_excluded: false,
     },
     SettingDef {
+        name: "clipboard_crlf",
+        kind: Kind::Bool,
+        default: "False",
+        help: "Send text copied on Windows to the session with the CRLF line ends Windows keeps it with. By default it arrives with LF, as programs on a Linux desktop write it: a terminal runs an empty line after each CRLF, and an editor shows the carriage return. A Windows guest's programs need the CRLF, so selkies qemu turns this on; turn it off there for a Linux guest. Text copied on any other system is sent as it is either way.",
+        env_vars: &[],
+        allowed: &[],
+        value_range: None,
+        min: None,
+        max: None,
+        default_value: None,
+        sensitive: false,
+        client_excluded: false,
+    },
+    SettingDef {
         name: "keyboard_shortcuts",
         kind: Kind::Bool,
         default: "True",
@@ -3340,6 +3354,10 @@ impl Settings {
 
     pub fn clipboard_seamless(&self) -> BoolSetting {
         self.bool_setting("clipboard_seamless")
+    }
+
+    pub fn clipboard_crlf(&self) -> BoolSetting {
+        self.bool_setting("clipboard_crlf")
     }
 
     pub fn keyboard_shortcuts(&self) -> BoolSetting {

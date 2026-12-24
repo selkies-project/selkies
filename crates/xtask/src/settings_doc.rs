@@ -220,6 +220,7 @@ const SECTIONS: &[Section] = &[
             "clipboard_seamless",
             "clipboard_send",
             "clipboard_receive",
+            "clipboard_crlf",
             "file_transfers",
             "file_dialogs",
             "file_manager_path",

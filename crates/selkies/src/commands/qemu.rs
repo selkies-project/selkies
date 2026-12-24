@@ -836,6 +836,7 @@ mod tests {
         assert!(settings.microphone_enabled().locked);
         assert!(settings.webcam_enabled().locked && !settings.webcam_enabled().on);
         assert_eq!(settings.enable_clipboard(), "true");
+        assert_eq!(settings.client_payload()["clipboard_crlf"]["value"], true);
         assert!(!settings.enable_binary_clipboard().on);
         assert!(settings.enable_binary_clipboard().locked);
         assert!(settings.manual_resolution().on);
@@ -843,9 +844,13 @@ mod tests {
         assert_eq!(settings.manual_height(), 1080);
 
         // User explicitly overriding a profile default wins.
-        let user_env = env_map(&[("SELKIES_ENABLE_CLIPBOARD", "false")]);
+        let user_env = env_map(&[
+            ("SELKIES_ENABLE_CLIPBOARD", "false"),
+            ("SELKIES_CLIPBOARD_CRLF", "false"),
+        ]);
         let overridden = resolve_integrated_settings(&[], &caps, &user_env);
         assert_eq!(overridden.enable_clipboard(), "false");
+        assert!(!overridden.clipboard_crlf().on);
 
         let caps = DetectedCapabilities {
             webcam: true,

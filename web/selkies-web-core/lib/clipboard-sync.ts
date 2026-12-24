@@ -26,6 +26,7 @@
  */
 
 import type { ClipboardDecodeStream, ClipboardWorkerBridge, DecodedClipboard } from './clipboard-worker-bridge.ts';
+import type { ServerSettingEntry } from './conditional-settings.ts';
 import { hashBytes } from './clipboard-codec.ts';
 import { errorName, fields, messageOf, stringOr } from './narrow.ts';
 
@@ -256,6 +257,33 @@ function textOfMarkup(html: string): string {
     }
 }
 
+/** Whether the session takes CRLF line ends (`keepClipboardCrlf`). */
+let keepsCrlf = false;
+
+/**
+ * Follows the server's `clipboard_crlf`: whether text copied on Windows goes to
+ * the session with its CRLF line ends, as a Windows guest's programs need them.
+ * @param serverSettings The `server_settings` payload.
+ */
+export function keepClipboardCrlf(serverSettings: Record<string, ServerSettingEntry>): void {
+    keepsCrlf = serverSettings.clipboard_crlf?.value === true;
+}
+
+/**
+ * Plain text read from the local clipboard, with the line ends the session's
+ * programs write: Windows keeps text with CRLF line ends whatever was copied,
+ * and Blink hands them to the page as they are, where Gecko already gives LF.
+ * A terminal in the session would run an empty line after each, and an
+ * editor show the carriage returns. On any other platform a CRLF is part of
+ * the text and stays, as a carriage return alone does everywhere, and so does
+ * Windows' own for a session that asks for it (`keepClipboardCrlf`).
+ * @param text
+ * @returns
+ */
+function localLines(text: string): string {
+    return !keepsCrlf && /Win/.test(navigator.platform) ? text.replaceAll('\r\n', '\n') : text;
+}
+
 /**
  * Reads the local clipboard for the focus and gesture send path.
  *
@@ -268,11 +296,11 @@ function textOfMarkup(html: string): string {
  */
 export async function readLocalClipboard(binaryEnabled: boolean): Promise<LocalClipboardContent | null> {
     const textFallback = async (): Promise<LocalClipboardContent | null> => {
-        const t = await navigator.clipboard.readText().catch((): string => '');
+        const t = localLines(await navigator.clipboard.readText().catch((): string => ''));
         return t ? { kind: 'text', text: t } : null;
     };
     if (!binaryEnabled) {
-        const text = await navigator.clipboard.readText();
+        const text = localLines(await navigator.clipboard.readText());
         return text ? { kind: 'text', text } : null;
     }
     let items: ClipboardItems;
@@ -297,12 +325,12 @@ export async function readLocalClipboard(binaryEnabled: boolean): Promise<LocalC
         }
         if (html) {
             const text = item.types.includes('text/plain')
-                ? await (await item.getType('text/plain')).text() : '';
+                ? localLines(await (await item.getType('text/plain')).text()) : '';
             return { kind: 'flavours', html, text };
         }
         if (item.types.includes('text/plain')) {
             const blob = await item.getType('text/plain');
-            const text = await blob.text();
+            const text = localLines(await blob.text());
             return text ? { kind: 'text', text } : null;
         }
     } catch (err) {
@@ -2039,7 +2067,7 @@ export function createClipboardGestures({
         if (hasPendingServerWrite && hasPendingServerWrite()) return;
         const cd = event.clipboardData;
         if (!cd) return;
-        const text = cd.getData('text/plain');
+        const text = localLines(cd.getData('text/plain'));
         let content: Promise<[string | ArrayBuffer, string]> | null = null;
         if (binaryEnabled() && cd.items && !(text && textOfMarkup(cd.getData('text/html')).trim())) {
             for (let i = 0; i < cd.items.length && !content; i++) {
