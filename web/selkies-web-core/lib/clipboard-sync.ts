@@ -908,7 +908,7 @@ export function createSecretClipboardGuard({ isChromium, writer, onCleared }: { 
             const issued = writer.issued();
             const held = await navigator.clipboard.readText();
             if (secret !== s) return;
-            if (held !== s.text) {
+            if (sameLines(held) !== sameLines(s.text)) {
                 secret = null;
                 return;
             }
