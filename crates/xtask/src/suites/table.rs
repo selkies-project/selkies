@@ -83,6 +83,7 @@ pub static SUITES: &[Suite] = &[
     suite("tools/input_hold_audit.ts", "unit", 120),
     suite("tools/signaling_reconnect_audit.ts", "unit", 120),
     suite("tools/worker_stripes_audit.ts", "unit", 120),
+    suite("tools/page_stripes_audit.ts", "unit", 120),
     suite("tools/page_title_audit.ts", "unit", 120),
     suite("tools/held_settings_audit.ts", "unit", 120),
     suite("tools/socket_worker_ack_stamp_audit.ts", "unit", 120),

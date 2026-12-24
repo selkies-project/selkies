@@ -614,7 +614,9 @@ let sinkPlayRefused = false;
  * cssText every frame.
  */
 let canvasGeomDirty = true;
-let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number; at: number }[] = [];
+let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number; order: number; at: number }[] = [];
+/** Numbers the JPEG stripes this page decodes as they arrive, which is the order a row's are drawn in: frame ids start over with every stream. */
+let jpegStripesArrived = 0;
 /**
  * The newest JPEG stripe of each row the page took itself, as it came, oldest
  * first. A still screen sends a row once, so what came before the video worker
@@ -932,13 +934,6 @@ interface StripeDecoder {
  * carry, which for a full frame is always 0.
  */
 let vncStripeDecoders: Record<string, StripeDecoder> = {};
-/**
- * A stripe is stale only when it trails the last drawn id by at most this
- * many frames. The id is a uint16, so a larger modular gap means the row sat
- * static for a long time or the id wrapped; drawing such a stripe avoids
- * wedging the row for up to half the id space.
- */
-const JPEG_STRIPE_REORDER_WINDOW = 256;
 let stripeDecodeSoftErrors: Record<string, { count: number; last: number }> = {};
 let wakeLockSentinel: WakeLockSentinel | null = null;
 let currentEncoderMode = 'h264enc';
@@ -4689,7 +4684,7 @@ function applyManualCanvasStyle(targetWidth: number, targetHeight: number, scale
     return;
   }
   canvasGeomDirty = true;
-  lastDrawnJpegStripeFrameId = {};
+  lastDrawnJpegStripe = {};
 
   if (canvas.width !== internalBufferWidth || canvas.height !== internalBufferHeight) {
     canvas.width = internalBufferWidth;
@@ -4816,7 +4811,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
     console.warn(`Cannot reset canvas style: Invalid stream dimensions ${streamWidth}x${streamHeight}`);
     return;
   }
-  lastDrawnJpegStripeFrameId = {};
+  lastDrawnJpegStripe = {};
   canvasGeomDirty = true;
 
   const dpr = streamDensity();
@@ -4858,7 +4853,7 @@ function resetCanvasStyle(streamWidth: number, streamHeight: number): void {
 /** Resets the backing store and stripe tracking when the server changes the stream size. */
 function setRealizedBuffer(width: number, height: number): void {
   if (!canvas) return;
-  lastDrawnJpegStripeFrameId = {};
+  lastDrawnJpegStripe = {};
   canvasGeomDirty = true;
   canvas.width = width;
   canvas.height = height;
@@ -5358,8 +5353,8 @@ function stripeCompositePresent(): void {
 }
 /** The arrival of the newest stripe in the composite being built, in epoch ms. */
 let compositeArrival = -Infinity;
-/** Newest JPEG-stripe frame id drawn per row offset, so older out-of-order stripes are skipped. */
-let lastDrawnJpegStripeFrameId: Record<string, number> = {};
+/** The newest JPEG stripe drawn per row offset, by `jpegStripesArrived`, so one that decoded after a later one is skipped. */
+let lastDrawnJpegStripe: Record<string, number> = {};
 
 /** Disarms the START_VIDEO watchdog. */
 function clearStartVideoWatchdog(): void {
@@ -7482,6 +7477,7 @@ function initWebsockets(): void {
    */
   async function decodeAndQueueJpegStripe(startY: number, jpegData: ArrayBuffer, frameId: number, arrival: number): Promise<void> {
     jpegStripeDecodesPending++;
+    const order = ++jpegStripesArrived;
     try {
       let route = jpegRoute;
       if (!route) {
@@ -7500,7 +7496,7 @@ function initWebsockets(): void {
           return;
         }
       }
-      jpegStripeRenderQueue.push({ image: await JPEG_ROUTES[route](jpegData), startY, frameId, at: arrival });
+      jpegStripeRenderQueue.push({ image: await JPEG_ROUTES[route](jpegData), startY, frameId, order, at: arrival });
       schedulePaintVideoFrame();
     } catch (error) {
       console.error('Error decoding JPEG stripe:', error, 'startY:', startY, 'dataLength:', jpegData.byteLength);
@@ -7589,14 +7585,9 @@ function initWebsockets(): void {
           const segment = jpegStripeRenderQueue.shift();
           if (segment && segment.image) {
             const segFrameId = segment.frameId;
-            const lastDrawn = lastDrawnJpegStripeFrameId[segment.startY];
-            if (segFrameId !== undefined && lastDrawn !== undefined) {
-              const behindBy = (lastDrawn - segFrameId) & 0xFFFF;
-              const isOlder = behindBy > 0 && behindBy <= JPEG_STRIPE_REORDER_WINDOW;
-              if (isOlder) {
-                try { segment.image.close!(); } catch (closeError) { /* ignore */ }
-                continue;
-              }
+            if (lastDrawnJpegStripe[segment.startY] > segment.order) {
+              try { segment.image.close!(); } catch (closeError) { /* ignore */ }
+              continue;
             }
             try {
               if (ready) {
@@ -7614,9 +7605,7 @@ function initWebsockets(): void {
               } else {
                 try { segment.image.close!(); } catch (closeError) { /* ignore */ }
               }
-              if (segFrameId !== undefined) {
-                lastDrawnJpegStripeFrameId[segment.startY] = segFrameId;
-              }
+              lastDrawnJpegStripe[segment.startY] = segment.order;
               jpegPaintedThisFrame = true;
             } catch (e) {
               console.error("[paintVideoFrame] Error drawing JPEG segment:", e, segment);
@@ -10910,7 +10899,7 @@ function cleanupJpegStripeQueue(): void {
   }
   if (closedCount > 0) console.log(`Cleanup: Closed ${closedCount} JPEG stripe images.`);
   jpegStripesTaken.clear();
-  lastDrawnJpegStripeFrameId = {};
+  lastDrawnJpegStripe = {};
   stripePendingFrameId = null;
   stripePendingDirty = false;
 }
