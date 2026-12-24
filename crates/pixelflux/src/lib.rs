@@ -565,7 +565,9 @@ pub struct CaptureSettings {
     pub video_bitrate_kbps: i32,
     /// VBV size as a multiple of one frame's bit budget (bitrate/framerate), so it rescales with
     /// live bitrate/fps changes. Under CBR, `<= 0` selects the policy default: 1.5 on an
-    /// infinite GOP, 3 when scheduled keyframes are enabled. Under CRF, a positive value caps
+    /// infinite GOP, 3 when scheduled keyframes are enabled; software x264 takes 8
+    /// (`encoders::software::CBR_VBV_FRAMES`), and software x265 a thirtieth of a second where
+    /// the rate leaves a frame room. Under CRF, a positive value caps
     /// the session at a peak of `video_bitrate_kbps` with this buffer, which a live bitrate
     /// change moves without a key frame (`encoders::CAPPED_VBV_FRAMES`), and `<= 0` leaves it
     /// uncapped. Whether a session is capped is fixed when it opens.
