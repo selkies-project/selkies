@@ -185,6 +185,12 @@ const ROLES: &[Role] = &[
         notes: "",
     },
     Role {
+        crates: &["selkies-qemu"],
+        how: "the QEMU display client `selkies qemu` runs, in this repository under \
+              `crates/selkies-qemu`",
+        notes: "",
+    },
+    Role {
         crates: &["pelorus"],
         how: "the desktop described as text for `--pelorus`, over the accessibility bus, in this \
               repository under `crates/pelorus`",
