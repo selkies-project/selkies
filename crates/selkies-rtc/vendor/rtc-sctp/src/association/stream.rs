@@ -511,21 +511,17 @@ impl StreamState {
         self.reassembly_queue.push(pd.clone())
     }
 
-    pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
-        if self.unordered {
-            return; // unordered chunks are handled by handleForwardUnordered method
-        }
+    // The peer chooses ordered or unordered delivery per message (RFC 9260
+    // section 6.6), so `self.unordered`, which only sets how this side sends,
+    // must not select what FORWARD TSN skips (RFC 3758 section 3.6).
 
+    pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
         // Remove all chunks older than or equal to the new TSN from
         // the reassembly_queue.
         self.reassembly_queue.forward_tsn_for_ordered(ssn);
     }
 
     pub(crate) fn handle_forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
-        if !self.unordered {
-            return; // ordered chunks are handled by handleForwardTSNOrdered method
-        }
-
         // Remove all chunks older than or equal to the new TSN from
         // the reassembly_queue.
         self.reassembly_queue
