@@ -357,7 +357,9 @@ impl Hub {
         self.settle(s, Todo::Offer, before)
     }
 
-    /// Drop this side's selection. A clipboard nothing has used yet is left alone.
+    /// Drop this side's selection. A clipboard nothing has used yet is left alone, and so is a
+    /// program's selection: Mutter keeps it and announces no change, so what the desktop holds
+    /// stays as the watch was told.
     pub(crate) fn clear(&self) -> Result<(), String> {
         let mut s = self.lock();
         if !s.wanted {
@@ -384,7 +386,9 @@ impl Hub {
             return Err(e);
         }
         let no = s.no;
-        s.hold(Vec::new());
+        if matches!(todo, Todo::Offer) || before.is_some() {
+            s.hold(Vec::new());
+        }
         s.todo = Some((no, todo));
         if let Some(link) = &s.link {
             link.wake();
