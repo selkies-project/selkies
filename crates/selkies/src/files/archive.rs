@@ -11,12 +11,12 @@
 //! archive exists; the wait before the first byte is that packing, and the temporary is
 //! unlinked as it is created, so it outlives nothing. Symlinks are not
 //! followed, FIFOs and devices are left out, and every file is read through a descriptor opened
-//! `O_NOFOLLOW` relative to its own directory's descriptor, so no link planted before the walk
-//! or swapped in during it puts content from outside the root into an archive the user asked
-//! for the tree's contents of. The root is refused like every route that acts rather than lists,
-//! view-only credentials are refused the archive like the listing and the bytes, and another
-//! site's page is refused too: an image or a link there would spend the pack on the session's
-//! cached login.
+//! without following a link, relative to its own directory's descriptor, so no link planted
+//! before the walk or swapped in during it puts content from outside the root into an archive
+//! the user asked for the tree's contents of. The root is refused like every route that acts
+//! rather than lists, view-only credentials are refused the archive like the listing and the
+//! bytes, and another site's page is refused too: an image or a link there would spend the pack
+//! on the session's cached login.
 //!
 //! The folder is bounded before anything is staged ([`ARCHIVE_MAX_SOURCE_BYTES`],
 //! [`ARCHIVE_MAX_ENTRIES`]), because the pack runs to completion ahead of the first byte and
@@ -29,7 +29,6 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -37,9 +36,8 @@ use std::sync::atomic::Ordering;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use nix::fcntl::AtFlags;
-use nix::fcntl::{OFlag, openat};
-use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
+use selkies_confine::Handle;
+use selkies_confine::dir::{self, Kind, Status};
 use zip::write::SimpleFileOptions;
 
 use super::confine::{FileRoot, local_time};
@@ -71,24 +69,13 @@ impl From<io::Error> for ArchiveError {
     }
 }
 
-impl From<nix::Error> for ArchiveError {
-    fn from(e: nix::Error) -> Self {
-        ArchiveError::Io(e.into())
-    }
-}
-
 impl From<zip::result::ZipError> for ArchiveError {
     fn from(e: zip::result::ZipError) -> Self {
         ArchiveError::Zip(e)
     }
 }
 
-/// The kind of a status.
-fn kind(st: &FileStat) -> SFlag {
-    SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT
-}
-
-/// Walk the tree under `dir_fd` top-down, never descending a symlinked directory, calling
+/// Walk the tree under `held` top-down, never descending a symlinked directory, calling
 /// `visit` for every entry that is not a directory with its own directory's descriptor, its
 /// name, its path relative to the top, and its `lstat`; `visit` returns `false` to stop.
 /// Every entry that is not a regular file, directories included, is counted in `others`, and
@@ -96,42 +83,33 @@ fn kind(st: &FileStat) -> SFlag {
 /// bounds `visit` keeps on the files would otherwise let a tree of nothing but directories be
 /// walked without end.
 fn walk(
-    dir_fd: &OwnedFd,
+    held: &Handle,
     prefix: &Path,
     others: &mut usize,
     max_others: usize,
-    visit: &mut dyn FnMut(&OwnedFd, &OsStr, &Path, &FileStat) -> bool,
+    visit: &mut dyn FnMut(&Handle, &OsStr, &Path, &Status) -> bool,
 ) -> bool {
-    let Ok(listing) = std::fs::read_dir(format!("/proc/self/fd/{}", dir_fd.as_raw_fd())) else {
+    let Ok(listing) = dir::entries(held) else {
         return true;
     };
     let mut subdirs = Vec::new();
-    for entry in listing.flatten() {
-        let name = entry.file_name();
-        let Ok(st) = fstatat(
-            dir_fd.as_fd(),
-            name.as_os_str(),
-            AtFlags::AT_SYMLINK_NOFOLLOW,
-        ) else {
-            continue;
-        };
-        if kind(&st) != SFlag::S_IFREG {
+    for (name, st) in listing {
+        if st.kind != Kind::File {
             *others += 1;
             if *others > max_others {
                 return false;
             }
         }
-        if kind(&st) == SFlag::S_IFDIR {
+        if st.kind == Kind::Directory {
             subdirs.push(name);
             continue;
         }
-        if !visit(dir_fd, &name, &prefix.join(&name), &st) {
+        if !visit(held, &name, &prefix.join(&name), &st) {
             return false;
         }
     }
     for name in subdirs {
-        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let Ok(sub) = openat(dir_fd.as_fd(), name.as_os_str(), flags, Mode::empty()) else {
+        let Ok(sub) = dir::open_directory(held, &name) else {
             continue;
         };
         if !walk(&sub, &prefix.join(&name), others, max_others, visit) {
@@ -141,22 +119,22 @@ fn walk(
     true
 }
 
-/// The total size and count of the regular files an archive of `dir_fd` would carry, by
+/// The total size and count of the regular files an archive of `held` would carry, by
 /// `lstat` without reading contents, stopping as soon as either is past its bound; an entry
 /// that vanishes mid-walk is skipped rather than failing the request. A tree with more than
 /// `max_entries` entries that are not regular files counts as past the bound too.
-pub fn archive_source_bounds(dir_fd: &OwnedFd, max_entries: usize) -> (u64, usize) {
+pub fn archive_source_bounds(held: &Handle, max_entries: usize) -> (u64, usize) {
     let (mut total, mut count, mut others) = (0u64, 0usize, 0usize);
     walk(
-        dir_fd,
+        held,
         Path::new(""),
         &mut others,
         max_entries,
         &mut |_, _, _, st| {
-            if kind(st) != SFlag::S_IFREG {
+            if st.kind != Kind::File {
                 return true;
             }
-            total += st.st_size as u64;
+            total += st.size;
             count += 1;
             total <= ARCHIVE_MAX_SOURCE_BYTES && count <= max_entries
         },
@@ -191,14 +169,14 @@ fn zip_date_time(mtime: i64) -> zip::DateTime {
     .unwrap_or_default()
 }
 
-/// Write the regular files under `dir_fd` to a zip archive in the temporary directory and
+/// Write the regular files under `held` to a zip archive in the temporary directory and
 /// return it open and already unlinked, so it lives exactly as long as the stream reading it.
 ///
 /// A name that is not UTF-8 is carried with its stray bytes replaced; only the permission
 /// bits ride along, no set-ID or sticky bit, into an archive another machine may extract; a
 /// modification time an entry cannot hold is clamped rather than failing the pack.
 pub fn build_directory_archive(
-    dir_fd: &OwnedFd,
+    held: &Handle,
     max_entries: usize,
 ) -> Result<std::fs::File, ArchiveError> {
     let mut archive = zip::ZipWriter::new(tempfile::tempfile()?);
@@ -207,22 +185,18 @@ pub fn build_directory_archive(
     let mut others = 0usize;
     let mut failure: Option<ArchiveError> = None;
     walk(
-        dir_fd,
+        held,
         Path::new(""),
         &mut others,
         max_entries,
-        &mut |dir, name, rel, _| {
-            let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-            let Ok(fd) = openat(dir.as_fd(), name, flags, Mode::empty()) else {
+        &mut |parent, name, rel, _| {
+            let Ok((mut source, st)) = dir::open_file(parent, name) else {
                 return true;
             };
-            let Ok(st) = fstat(&fd) else {
-                return true;
-            };
-            if kind(&st) != SFlag::S_IFREG {
-                return true;
-            }
-            let entry_name = rel.to_string_lossy().into_owned();
+            // An entry of a zip archive is named with slashes on every system.
+            let entry_name = rel
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
             entries += 1;
             if entries > max_entries {
                 failure = Some(ArchiveError::TooLarge(entry_name));
@@ -230,14 +204,13 @@ pub fn build_directory_archive(
             }
             let options = SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
-                .last_modified_time(zip_date_time(st.st_mtime))
-                .unix_permissions(st.st_mode & 0o777)
-                .large_file(st.st_size as u64 >= ARCHIVE_ZIP64_FROM);
+                .last_modified_time(zip_date_time(st.mtime.0))
+                .unix_permissions(st.mode)
+                .large_file(st.size >= ARCHIVE_ZIP64_FROM);
             if let Err(e) = archive.start_file(&entry_name, options) {
                 failure = Some(e.into());
                 return false;
             }
-            let mut source = std::fs::File::from(fd);
             let mut buf = vec![0u8; 1 << 20];
             loop {
                 let n = match source.read(&mut buf) {
@@ -359,8 +332,9 @@ mod tests {
     use super::*;
     use crate::http::testing::tempfile_dir;
 
-    fn open_dir(path: &Path) -> OwnedFd {
-        std::fs::File::open(path).unwrap().into()
+    fn open_dir(path: &Path) -> Handle {
+        let base = std::fs::canonicalize(path).unwrap();
+        FileRoot::new(base).open_dir_fd(&[], false).unwrap()
     }
 
     /// A tree's directories and other entries are bounded like its files, so a tree of nothing

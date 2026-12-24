@@ -7,14 +7,10 @@
 //! What the file routes list of a directory the confinement opened, and the confinement itself:
 //! `selkies-confine`, whose types a path a request names becomes before anything acts on it.
 
-use std::fs::Metadata;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
-#[cfg(test)]
+use selkies_confine::dir::Kind;
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use selkies_confine::seam;
 pub use selkies_confine::{Confined, FileRoot, Pinned, WalkError, file_parts, realpath};
 
@@ -22,21 +18,6 @@ pub use selkies_confine::{Confined, FileRoot, Pinned, WalkError, file_parts, rea
 /// is refused rather than listed in part, and no request can make the server stat and
 /// serialize an unbounded directory.
 pub const FILE_LISTING_MAX_ENTRIES: usize = 50_000;
-
-/// The status a file listing shows for the entry at `path`, and whether it is a directory.
-///
-/// A symbolic link is followed where it resolves at or under the root; one that leads out of
-/// it is shown as the link itself, so no listing reports the kind, size, or date of a file
-/// outside the root, which no route would serve either.
-pub fn listing_status(path: &Path, root: &FileRoot) -> io::Result<(Metadata, bool)> {
-    let lstat = std::fs::symlink_metadata(path)?;
-    if lstat.file_type().is_symlink() && !root.within(&realpath(path)) {
-        return Ok((lstat, false));
-    }
-    let stat = std::fs::metadata(path)?;
-    let is_dir = stat.is_dir();
-    Ok((stat, is_dir))
-}
 
 /// One row of the HTML file index.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,7 +33,7 @@ pub struct IndexItem {
 
 /// One directory's entries as the file index renders them, directories first then by
 /// lowercase name, with the parent row first where `include_parent`. The directory is read
-/// through the descriptor that pinned it ([`Pinned::proc_path`]), never by its name.
+/// through the descriptor that pinned it ([`FileRoot::pinned_listing`]), never by its name.
 pub fn scan_directory(
     dir: &Pinned,
     include_parent: bool,
@@ -68,22 +49,16 @@ pub fn scan_directory(
         });
     }
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir.proc_path())? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                log::warn!(target: "server", "Skipping unreadable directory entry: {e}");
-                continue;
-            }
-        };
-        let (stat, is_dir) = match listing_status(&entry.path(), root) {
+    for (name, status) in root.pinned_listing(dir)? {
+        let status = match status {
             Ok(status) => status,
             Err(e) => {
-                log::warn!(target: "server", "Skipping unreadable directory entry {:?}: {e}", entry.file_name());
+                log::warn!(target: "server", "Skipping unreadable directory entry {name:?}: {e}");
                 continue;
             }
         };
-        let mut name = entry.file_name().as_bytes().to_vec();
+        let is_dir = status.kind == Kind::Directory;
+        let mut name = name.into_encoded_bytes();
         if is_dir {
             name.push(b'/');
         }
@@ -92,9 +67,9 @@ pub fn scan_directory(
             size: if is_dir {
                 "-".into()
             } else {
-                format!("{:.1} KB", stat.len() as f64 / 1024.0)
+                format!("{:.1} KB", status.size as f64 / 1024.0)
             },
-            mtime: local_time(stat.mtime(), stat.mtime_nsec())
+            mtime: local_time(status.mtime.0, i64::from(status.mtime.1))
                 .strftime("%Y-%m-%d %H:%M:%S")
                 .to_string(),
             is_dir,
@@ -153,8 +128,8 @@ impl From<io::Error> for BrowseError {
 /// then by lowercase name; `rel` is the normalized root-relative spelling for the `path`
 /// fields. `None` when the entry resolved outside the root at open time, the race-only
 /// spelling of the refusal [`FileRoot::resolve_file_path`] gives statically. The listing reads
-/// the pinned directory through its `/proc/self/fd` path, the descriptor the confinement
-/// opened, never a name that could have been swapped since the path was validated.
+/// the directory through the descriptor the confinement opened ([`FileRoot::listing`]), never a
+/// name that could have been swapped since the path was validated.
 pub fn browse_dir(
     root: &FileRoot,
     parts: &[String],
@@ -165,23 +140,21 @@ pub fn browse_dir(
         return Ok(None);
     };
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()))? {
-        let Ok(entry) = entry else { continue };
+    for (name, status) in root.listing(&dir_fd)? {
         if entries.len() >= max_entries {
             return Err(BrowseError::TooLarge);
         }
-        let Ok((stat, is_dir)) = listing_status(&entry.path(), root) else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(status) = status else { continue };
+        let is_dir = status.kind == Kind::Directory;
+        let name = name.to_string_lossy().into_owned();
         let path = if rel.is_empty() {
             name.clone()
         } else {
             format!("{rel}/{name}")
         };
         entries.push(BrowseEntry {
-            size: if is_dir { None } else { Some(stat.len()) },
-            mtime: isoformat(stat.mtime(), stat.mtime_nsec()),
+            size: if is_dir { None } else { Some(status.size) },
+            mtime: isoformat(status.mtime.0, i64::from(status.mtime.1)),
             name,
             path,
             is_dir,
