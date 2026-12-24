@@ -1900,25 +1900,37 @@ static void udyn_drop_client_locked(udyn_creator_t *c, int idx) {
     c->nclients--;
 }
 
+/* What the accept thread of one created device works on: the descriptors are its own copy,
+ * since a teardown clears the creator's before it joins the thread. */
+typedef struct {
+    udyn_creator_t *creator;
+    int listen_fd;
+    int stop_fd;
+} udyn_server_t;
+
 /* Accept loop for one created device; exits when the stop pipe is written on
  * UI_DEV_DESTROY or close(). */
 static void *udyn_server_thread(void *arg) {
-    udyn_creator_t *c = arg;
+    udyn_server_t server = *(udyn_server_t *)arg;
+    udyn_creator_t *c = server.creator;
+    free(arg);
     for (;;) {
         struct pollfd pfds[2];
-        pfds[0].fd = c->listen_fd; pfds[0].events = POLLIN; pfds[0].revents = 0;
-        pfds[1].fd = c->stop_pipe[0]; pfds[1].events = POLLIN; pfds[1].revents = 0;
+        pfds[0].fd = server.listen_fd; pfds[0].events = POLLIN; pfds[0].revents = 0;
+        pfds[1].fd = server.stop_fd; pfds[1].events = POLLIN; pfds[1].revents = 0;
         int r = poll(pfds, 2, -1);
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (pfds[1].revents & POLLIN) break;
         if (pfds[0].revents & POLLIN) {
-            int cfd = accept4(c->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+            int cfd = accept4(server.listen_fd, NULL, NULL, SOCK_CLOEXEC);
             if (cfd < 0) continue;
             /* The socket directory can be shared with other accounts: only the
              * session's own user, or root, reads the events this device makes. */
             if (!peer_is_session_user(cfd)) { real_close(cfd); continue; }
             pthread_mutex_lock(&udyn_mutex);
-            if (c->nclients < UDYN_MAX_CLIENTS) c->clients[c->nclients++] = cfd;
+            /* A device torn down meanwhile has handed its readers over to be closed. */
+            if (c->listen_fd == server.listen_fd && c->nclients < UDYN_MAX_CLIENTS)
+                c->clients[c->nclients++] = cfd;
             else real_close(cfd);
             pthread_mutex_unlock(&udyn_mutex);
         }
@@ -2041,7 +2053,10 @@ static int udyn_create_device_locked(udyn_creator_t *c) {
         unlink(desc); unlink(sock); real_close(listen_fd); errno = EIO; return -1;
     }
     c->listen_fd = listen_fd; c->event_num = chosen; c->created = 1;
-    if (pthread_create(&c->thread, NULL, udyn_server_thread, c) != 0) {
+    udyn_server_t *server = malloc(sizeof(*server));
+    if (server) *server = (udyn_server_t){ c, listen_fd, c->stop_pipe[0] };
+    if (!server || pthread_create(&c->thread, NULL, udyn_server_thread, server) != 0) {
+        free(server);
         real_close(c->stop_pipe[0]); real_close(c->stop_pipe[1]);
         c->stop_pipe[0] = c->stop_pipe[1] = -1;
         unlink(desc); unlink(sock);

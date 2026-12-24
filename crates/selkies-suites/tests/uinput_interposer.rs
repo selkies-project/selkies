@@ -17,6 +17,7 @@
 //! - tablet: a device with a pen is a tablet there, not a joystick, and is found by its number.
 //! - claim: a node's descriptor is in place before its socket appears, which is what fake-udev
 //!   announces a device by, and creators that start together each get a node of their own.
+//! - churn: a device withdrawn while readers connect to it goes, its creator not held up.
 //!
 //! These need only a C compiler, make and libudev's headers, so they run with `cargo test
 //! --workspace`.
@@ -234,6 +235,35 @@ fn a_node_is_claimed_whole_and_once() {
         format!("late: {late:?} of {names:?}"),
     );
     let _ = std::fs::remove_dir_all(&work);
+    checks.finish("");
+}
+
+/// What the tool's `mode` prints under the interposer, its errors after it.
+fn run_mode(name: &str, mode: &str) -> String {
+    let work = scratch(name);
+    let (lib, tool) = build(&work);
+    let sockets = work.join("sockets");
+    std::fs::create_dir_all(&sockets).expect("the socket directory");
+    let ran = run_within(
+        Command::new(&tool)
+            .arg(mode)
+            .env_remove("SDL_JOYSTICK_DEVICE")
+            .env("LD_PRELOAD", &lib)
+            .env("SELKIES_JS_SOCKET_PATH", &sockets),
+        Duration::from_secs(60),
+    );
+    let _ = std::fs::remove_dir_all(&work);
+    match ran {
+        Ok(ran) => format!("{} | {}", ran.stdout.trim(), ran.stderr.trim()),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_device_withdrawn_as_readers_connect_goes() {
+    let mut checks = Checks::new("uinput-interposer");
+    let said = run_mode("churn", "churn");
+    checks.check("every teardown ends", said.starts_with("PASS"), said);
     checks.finish("");
 }
 

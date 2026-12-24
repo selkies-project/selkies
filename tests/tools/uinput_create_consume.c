@@ -288,12 +288,39 @@ static int run_watch(const char *self) {
     return opened ? 0 : 1;
 }
 
+/* `churn`: a device withdrawn as readers connect to it. Every teardown has to end, whatever the
+   accept thread was in the middle of. */
+static int run_churn(void) {
+    pid_t readers[4];
+    for (int i = 0; i < 4; i++) {
+        readers[i] = fork();
+        if (readers[i] != 0) continue;
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        for (;;) {
+            int fd = open("/dev/input/event3000", O_RDONLY | O_NONBLOCK);
+            if (fd >= 0) close(fd);
+        }
+    }
+    alarm(20);
+    for (int i = 0; i < 1000; i++) {
+        int fd = open("/dev/uinput", O_RDWR);
+        ioctl(fd, UI_SET_EVBIT, EV_KEY);
+        if (ioctl(fd, UI_DEV_CREATE, 0) != 0) dprintf(2, "UI_DEV_CREATE: %s\n", strerror(errno));
+        usleep((useconds_t)(i % 7) * 20);
+        close(fd);
+    }
+    for (int i = 0; i < 4; i++) kill(readers[i], SIGKILL);
+    printf("PASS (churn)\n");
+    return 0;
+}
+
 /* `peer <binary>` runs the consumer as that binary (`consume <rd> <wr>`), so a
    creator of one word size can be read by a consumer of the other, as the
    32-bit Steam client's virtual gamepads are read by 64-bit games. */
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "hold") == 0) return run_hold(argc > 2 && strcmp(argv[2], "tablet") == 0);
     if (argc > 1 && strcmp(argv[1], "watch") == 0) return run_watch(argv[0]);
+    if (argc > 1 && strcmp(argv[1], "churn") == 0) return run_churn();
     if (argc > 3 && strcmp(argv[1], "consume") == 0) return run_consumer(atoi(argv[2]), atoi(argv[3]));
     const char *peer = (argc > 2 && strcmp(argv[1], "peer") == 0) ? argv[2] : NULL;
     const char *dir = getenv("SELKIES_JS_SOCKET_PATH");
