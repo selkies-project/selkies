@@ -1287,7 +1287,7 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
             peer.next_input().await,
             Observed::ClipboardGrab {
                 selection: CLIPBOARD_SELECTION_CLIPBOARD,
-                serial: 1,
+                serial: 0,
                 mimes: vec![CLIPBOARD_MIME_UTF8.to_owned()],
             }
         );
@@ -1316,7 +1316,7 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
                 "Grab",
                 &(
                     CLIPBOARD_SELECTION_CLIPBOARD,
-                    2_u32,
+                    1_u32,
                     vec![CLIPBOARD_MIME_UTF8],
                 ),
             )

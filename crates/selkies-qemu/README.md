@@ -64,7 +64,9 @@ header.
 - **Clipboard:** `org.qemu.Display1.Clipboard` bridges UTF-8 plain text
   bidirectionally with Wayland's `ext_data_control_v1`. Guest clipboard sync
   requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`
-  device and `spice-vdagent` running inside the guest OS.
+  device and `spice-vdagent` running inside the guest OS. QEMU does not
+  report a copy without text, an image, though it counts it: after several in
+  a row, the next few host copies do not reach the guest.
 
 ## Audio and microphone
 

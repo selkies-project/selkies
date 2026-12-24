@@ -37,42 +37,48 @@ enum Owner {
 
 #[derive(Debug, Default)]
 struct ClipboardState {
-    serial: u32,
+    /// The serial the next grab of either side carries: 0 after a `Register`. A guest grab
+    /// without text raises QEMU's and is not reported, which leaves this one behind.
+    next_serial: u32,
     owners: HashMap<u32, Owner>,
     local_text: HashMap<u32, String>,
 }
 
 impl ClipboardState {
+    /// The serial for a grab of the client's. The guest's agent counts along and discards a
+    /// client grab with any other serial than the one it expects next, or the one just used,
+    /// where both sides grabbed at once and the client's wins (vd_agent's
+    /// `do_client_clipboard`).
+    fn grab(&mut self, selection: u32) -> u32 {
+        let serial = self.next_serial;
+        self.next_serial = serial.wrapping_add(1);
+        self.owners.insert(selection, Owner::Client);
+        serial
+    }
+
     /// Applies an incoming guest `Grab`, returning `true` when ownership transfers to the guest.
-    /// Per the QEMU D-Bus clipboard spec, same-serial ties belong to the client, and older
-    /// out-of-order serials are rejected regardless of the current owner.
+    /// A serial already used is a grab the client's own overtook, or one out of order.
     fn accept_guest_grab(&mut self, selection: u32, serial: u32) -> bool {
-        let stale = if self.owners.get(&selection) == Some(&Owner::Client) {
-            serial <= self.serial
-        } else {
-            serial < self.serial
-        };
-        if stale {
+        if serial < self.next_serial {
             return false;
         }
-        self.serial = serial;
+        self.next_serial = serial.wrapping_add(1);
         self.owners.insert(selection, Owner::Guest);
         true
     }
 
-    /// Handles a guest `Register` (agent reconnect): QEMU resets its clipboard serial counter on
-    /// `Register`, so reset the client serial and re-announce at serial `1` when the client still
-    /// owns the clipboard (or `0` otherwise) so subsequent guest grabs are accepted.
+    /// Handles QEMU's `Register`, which says the serials start over (the guest's agent came or
+    /// came back): what the client still owns is grabbed again under the first serial.
     fn handle_guest_register(&mut self) -> Option<(u32, u32)> {
-        if self.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
-            && self.local_text.contains_key(&CLIPBOARD_SELECTION_CLIPBOARD)
-        {
-            self.serial = 1;
-            Some((CLIPBOARD_SELECTION_CLIPBOARD, self.serial))
-        } else {
-            self.serial = 0;
-            None
-        }
+        self.next_serial = 0;
+        (self.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD) == Some(&Owner::Client)
+            && self.local_text.contains_key(&CLIPBOARD_SELECTION_CLIPBOARD))
+        .then(|| {
+            (
+                CLIPBOARD_SELECTION_CLIPBOARD,
+                self.grab(CLIPBOARD_SELECTION_CLIPBOARD),
+            )
+        })
     }
 }
 
@@ -176,10 +182,8 @@ impl ClipboardBridge {
                     {
                         return Ok(());
                     }
-                    state.serial = state.serial.wrapping_add(1);
-                    state.owners.insert(selection, Owner::Client);
                     state.local_text.insert(selection, text);
-                    state.serial
+                    state.grab(selection)
                 };
                 let mimes = [CLIPBOARD_MIME_UTF8];
                 self.control
@@ -233,8 +237,8 @@ impl ClipboardBridge {
             if !state.accept_guest_grab(selection, serial) {
                 debug!(
                     target: "clipboard",
-                    "discarding stale or tied guest clipboard grab serial {serial} <= {}",
-                    state.serial
+                    "discarding stale or tied guest clipboard grab serial {serial}, expected {}",
+                    state.next_serial
                 );
                 return;
             }
@@ -279,7 +283,9 @@ impl ClipboardBridge {
         };
         {
             let mut state = self.lock();
-            if state.owners.get(&selection) != Some(&Owner::Guest) || state.serial != serial {
+            if state.owners.get(&selection) != Some(&Owner::Guest)
+                || state.next_serial != serial.wrapping_add(1)
+            {
                 return;
             }
             state.local_text.insert(selection, text.clone());
@@ -408,52 +414,61 @@ mod tests {
         assert!(!is_utf8_text_mime("image/png"));
     }
 
+    /// The guest agent's side of the serials, as vd_agent's vdagentd.c keeps them.
+    #[derive(Default)]
+    struct Agent {
+        session: u32,
+    }
+
+    impl Agent {
+        fn accepts(&mut self, serial: u32) -> bool {
+            if serial == self.session {
+                self.session += 1;
+                return true;
+            }
+            serial.wrapping_add(1) == self.session
+        }
+
+        fn grab(&mut self) -> u32 {
+            self.session += 1;
+            self.session - 1
+        }
+    }
+
+    const CLIP: u32 = CLIPBOARD_SELECTION_CLIPBOARD;
+
     #[test]
-    fn same_serial_tie_belongs_to_client_while_newer_serial_transfers_to_guest() {
-        let mut state = ClipboardState {
-            serial: 5,
-            ..ClipboardState::default()
-        };
-        state
-            .owners
-            .insert(CLIPBOARD_SELECTION_CLIPBOARD, Owner::Client);
-        state
-            .local_text
-            .insert(CLIPBOARD_SELECTION_CLIPBOARD, "hello".to_owned());
+    fn grabs_of_both_sides_stay_in_step_with_the_guest_agent() {
+        let (mut agent, mut state) = (Agent::default(), ClipboardState::default());
+        assert!(agent.accepts(state.grab(CLIP)));
+        assert!(agent.accepts(state.grab(CLIP)));
+        assert!(state.accept_guest_grab(CLIP, agent.grab()));
+        assert!(state.accept_guest_grab(CLIP, agent.grab()));
+        assert!(agent.accepts(state.grab(CLIP)));
 
-        // Older and same-serial ties stay with the client.
-        assert!(!state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 4));
-        assert!(!state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 5));
-        assert_eq!(
-            state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD),
-            Some(&Owner::Client)
-        );
-        assert_eq!(state.serial, 5);
+        // Both at once: the client's grab wins on either side, and the count goes on.
+        let (ours, theirs) = (state.grab(CLIP), agent.grab());
+        assert_eq!(ours, theirs);
+        assert!(!state.accept_guest_grab(CLIP, theirs));
+        assert!(agent.accepts(ours));
+        assert_eq!(state.owners.get(&CLIP), Some(&Owner::Client));
+        assert!(state.accept_guest_grab(CLIP, agent.grab()));
+    }
 
-        // Guest Register resets QEMU's clipboard serial counter; client resets and re-announces at 1.
-        assert_eq!(
-            state.handle_guest_register(),
-            Some((CLIPBOARD_SELECTION_CLIPBOARD, 1))
-        );
-        assert_eq!(state.serial, 1);
+    #[test]
+    fn an_agent_that_comes_back_is_offered_what_the_host_copied() {
+        let mut state = ClipboardState::default();
+        for _ in 0..5 {
+            state.grab(CLIP);
+        }
+        state.local_text.insert(CLIP, "hello".to_owned());
+        let mut agent = Agent::default();
+        let (selection, serial) = state.handle_guest_register().unwrap();
+        assert_eq!(selection, CLIP);
+        assert!(agent.accepts(serial));
+        assert!(state.accept_guest_grab(CLIP, agent.grab()));
 
-        // Same-serial tie after reconnect still belongs to the client.
-        assert!(!state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 1));
-        assert_eq!(
-            state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD),
-            Some(&Owner::Client)
-        );
-
-        // Guest grab at serial 2 (lower than pre-reconnect serial 5) is now accepted.
-        assert!(state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 2));
-        assert_eq!(
-            state.owners.get(&CLIPBOARD_SELECTION_CLIPBOARD),
-            Some(&Owner::Guest)
-        );
-        assert_eq!(state.serial, 2);
-
-        // Strictly older guest grabs are rejected even when the guest already owns the clipboard.
-        assert!(!state.accept_guest_grab(CLIPBOARD_SELECTION_CLIPBOARD, 1));
-        assert_eq!(state.serial, 2);
+        assert_eq!(state.handle_guest_register(), None);
+        assert!(state.accept_guest_grab(CLIP, Agent::default().grab()));
     }
 }
