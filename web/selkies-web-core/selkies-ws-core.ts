@@ -3453,6 +3453,7 @@ function ensureVideoWorker(): boolean {
         // last socket's would end a reconnect's wait for its first frame early,
         // and the key frame requests that wait makes.
         if (!streamStarted && m.gen === videoWireGen && m.frames > 0) startStream();
+        if (m.chunks > 0 && m.gen === videoWireGen && startVideoWatchdogTimer !== null) clearStartVideoWatchdog();
         if (videoDivertOn) {
           activateWorkerSinkDisplay();
           checkWorkerSinkAlive();
