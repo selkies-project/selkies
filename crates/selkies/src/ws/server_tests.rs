@@ -1529,6 +1529,30 @@ async fn a_revoked_page_is_heard_no_more_though_its_socket_stays_open() {
     assert!(rig.input.messages.lock().is_empty());
 }
 
+/// The table changes while the handshake waits on its first text, when no reconciliation can
+/// find the socket yet.
+#[tokio::test]
+async fn a_token_revoked_during_its_handshake_opens_no_session() {
+    let entry = |role: &str| TokenEntry {
+        role: role.into(),
+        slot: Json::Null,
+    };
+    for left in [vec![], vec![("t".to_string(), entry("viewer"))]] {
+        let rig = Rig::new();
+        *rig.tokens.table.lock() = Some(vec![("t".into(), entry("controller"))]);
+        rig.service.st.lock().last_connections.clear();
+        let mut connecting = Box::pin(rig.connect("t", "", None));
+        assert!(futures::poll!(&mut connecting).is_pending());
+        *rig.tokens.table.lock() = Some(left);
+        rig.service.reconcile_clients().await;
+        if let Some(mut page) = connecting.await {
+            page.say("kd,97").await;
+        }
+        assert!(rig.input.messages.lock().is_empty(), "its input is taken");
+        assert!(rig.service.clients().is_empty(), "its socket is served");
+    }
+}
+
 #[tokio::test]
 async fn a_token_table_change_reaches_live_sockets() {
     let rig = Rig::new();

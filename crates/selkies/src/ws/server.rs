@@ -2202,6 +2202,14 @@ impl WsService {
 
     // ---- token reconciliation ---------------------------------------------------------------
 
+    /// Whether the table still gives `token` the `role` its socket connected with.
+    pub(crate) fn holds_role(&self, token: &str, role: &str) -> bool {
+        self.deps
+            .tokens
+            .lookup(token)
+            .is_some_and(|entry| (entry.role == "controller") == (role == "controller"))
+    }
+
     /// Reconcile live connections against the current token table: a socket whose token
     /// vanished or whose role changed is closed 4002, a slot-only change is pushed as
     /// `ROLE_UPDATE` with the lost slots released, and every surviving tokened socket is
@@ -2216,11 +2224,7 @@ impl WsService {
             let Some(token) = perms.token.as_deref() else {
                 continue;
             };
-            let holds_role =
-                self.deps.tokens.lookup(token).is_some_and(|entry| {
-                    (entry.role == "controller") == (perms.role == "controller")
-                });
-            if !holds_role {
+            if !self.holds_role(token, &perms.role) {
                 client.revoke();
             }
         }

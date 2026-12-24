@@ -468,6 +468,16 @@ impl Connection {
             .lock()
             .clients
             .insert(self.client.id, self.client.clone());
+        // A change of the table since the lookup above reconciled the sockets listed by then,
+        // which this one was not.
+        if secure && !service.holds_role(token, &perms.role) {
+            service.reg.lock().clients.remove(&self.client.id);
+            warn!(target: "ws", "Rejecting connection from {}: its token was revoked as it connected.", self.client.remote);
+            self.client
+                .close(4001, "Invalid authentication token")
+                .await;
+            return false;
+        }
         self.registered = true;
         info!(target: "ws", "Client {} connected ({}, role {}, slot {}).", self.client.remote,
             if secure { "token" } else { "legacy" }, perms.role, perms.slot);
