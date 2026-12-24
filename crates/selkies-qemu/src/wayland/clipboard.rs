@@ -66,7 +66,6 @@ pub(crate) struct WaylandClipboard {
     pub(crate) device: Option<ExtDataControlDeviceV1>,
     active_offer: Option<ExtDataControlOfferV1>,
     own_source: Option<(ExtDataControlSourceV1, Arc<str>)>,
-    last_from_qemu: Option<String>,
     to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
 }
 
@@ -77,7 +76,6 @@ impl WaylandClipboard {
             device: None,
             active_offer: None,
             own_source: None,
-            last_from_qemu: None,
             to_qemu,
         }
     }
@@ -102,13 +100,12 @@ impl WaylandClipboard {
                 if let Some((old, _)) = self.own_source.take() {
                     old.destroy();
                 }
-                let payload: Arc<str> = Arc::from(text.as_str());
+                let payload: Arc<str> = Arc::from(text);
                 let source = manager.create_data_source(queue, Arc::clone(&payload));
                 source.offer(CLIPBOARD_MIME_UTF8.to_owned());
                 source.offer("text/plain".to_owned());
                 source.offer("UTF8_STRING".to_owned());
                 device.set_selection(Some(&source));
-                self.last_from_qemu = Some(text);
                 self.own_source = Some((source, payload));
             }
             ClipboardEvent::Clear { selection } => {
@@ -119,7 +116,6 @@ impl WaylandClipboard {
                     device.set_selection(None);
                     old.destroy();
                 }
-                self.last_from_qemu = None;
             }
         }
     }
@@ -260,7 +256,6 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 let Some(tx) = state.clipboard.to_qemu.clone() else {
                     return;
                 };
-                let last_from_qemu = state.clipboard.last_from_qemu.clone();
                 tokio::task::spawn_blocking(move || {
                     let file = std::fs::File::from(read_end);
                     let mut bytes = Vec::new();
@@ -275,9 +270,6 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     let Ok(text) = String::from_utf8(bytes) else {
                         return;
                     };
-                    if last_from_qemu.as_deref() == Some(text.as_str()) {
-                        return;
-                    }
                     debug!(
                         target: "clipboard",
                         "forwarding {} bytes from Wayland clipboard to QEMU",

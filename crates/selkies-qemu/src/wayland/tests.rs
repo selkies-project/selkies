@@ -270,6 +270,21 @@ async fn a_second_display_that_left_comes_back() {
     rig.until("its picture again", |s| s.frames == 2).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_can_copy_again_what_the_guest_copied_before() {
+    let mut rig = Rig::start(1);
+    rig.until("a data control device", |s| s.device.is_some())
+        .await;
+    rig.from_guest.send(copied("A")).await.unwrap();
+    rig.until("the guest's selection", |s| s.selection.is_some())
+        .await;
+    for text in ["B", "A"] {
+        rig.on_host(move |stand, dh| stand.copy_on_host(dh, text))
+            .await;
+        assert_eq!(rig.next_from_host().await, Some(copied(text)));
+    }
+}
+
 macro_rules! ignore_requests {
     ($($interface:ty),* $(,)?) => {$(
         impl Dispatch<$interface, ()> for Stand {
