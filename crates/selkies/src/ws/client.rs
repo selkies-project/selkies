@@ -1067,7 +1067,9 @@ impl Client {
     /// crossing, the gate's held path), and a frame held has not. Its round trip then holds
     /// the hold, which says what it should: what was sent before it is not there yet.
     pub fn ping_behind(&self) -> u64 {
-        self.ping_behind_with(None)
+        let sent = now();
+        let payload = self.uplink.lock().ping_behind(sent);
+        self.write_ping(payload, sent, None)
     }
 
     /// `ping_behind`, with `answer` called with the round trip of its pong or of the first one
@@ -1075,13 +1077,21 @@ impl Client {
     /// the oldest of many (`uplink::PENDING_MAX`), while the socket's order says the later pong
     /// all the same.
     pub fn ping_behind_answered(&self, answer: PongAnswer) -> u64 {
-        self.ping_behind_with(Some(answer))
+        let sent = now();
+        let payload = self.uplink.lock().ping_behind(sent);
+        self.write_ping(payload, sent, Some(answer))
+    }
+
+    /// `ping_behind_answered` with a ping the uplink's clock does not count (`ping_apart`): one
+    /// that stands in a queue on the way back tells the relay nothing of the path its frames
+    /// take, and must not have it leave them out (`VideoRelay::lag`).
+    pub fn ping_apart_answered(&self, answer: PongAnswer) {
+        let payload = self.uplink.lock().ping_apart();
+        self.write_ping(payload, now(), Some(answer));
     }
 
     /// The answer stands before the ping goes, which a near page answers at once.
-    fn ping_behind_with(&self, answer: Option<PongAnswer>) -> u64 {
-        let sent = now();
-        let payload = self.uplink.lock().ping_behind(sent);
+    fn write_ping(&self, payload: Vec<u8>, sent: f64, answer: Option<PongAnswer>) -> u64 {
         let counter = u64::from_be_bytes(payload[..8].try_into().unwrap_or([0; 8]));
         if let Some(answer) = answer {
             self.pong_answers.lock().push((counter, sent, answer));

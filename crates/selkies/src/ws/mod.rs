@@ -43,6 +43,7 @@ pub mod server;
 pub mod sounding;
 pub mod state;
 pub mod steer;
+pub mod trains;
 pub mod upgrade;
 pub mod uplink;
 pub mod wiring;
