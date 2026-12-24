@@ -2830,6 +2830,7 @@ dependencies = [
  "opusic-sys",
  "pyo3",
  "tempfile",
+ "windows",
 ]
 
 [[package]]

@@ -6,7 +6,8 @@
 
 //! pcmflux: PulseAudio/PipeWire audio capture with Opus encoding, plus mic-uplink
 //! playback, as a Rust library with an optional Python bridge (the audio sibling of
-//! pixelflux).
+//! pixelflux). On Windows both ends are WASAPI streams (`wasapi.rs`), and all between them is
+//! the same.
 //!
 //! The capture thread pulls F32LE PCM fragments from a PulseAudio record stream,
 //! reassembles them into fixed-size Opus frames, encodes them through libopus's float
@@ -59,7 +60,7 @@ use std::sync::{Condvar, OnceLock, Weak};
 #[cfg(feature = "pulse")]
 use std::thread::{JoinHandle, ThreadId};
 #[cfg(feature = "pulse")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Non-panicking `eprintln!` replacement that swallows write errors (e.g. EPIPE) instead
 /// of panicking, so a broken output pipe can't unwind the capture or playback thread or a
@@ -72,9 +73,12 @@ macro_rules! elog {
     }};
 }
 
-mod coder;
-mod ogg_sink;
 #[cfg(feature = "pulse")]
+mod capture;
+mod coder;
+#[cfg_attr(not(unix), path = "ogg_sink_stub.rs")]
+mod ogg_sink;
+#[cfg(all(feature = "pulse", unix))]
 mod pulse;
 mod push;
 #[cfg(feature = "python")]
@@ -87,8 +91,14 @@ mod python;
     )
 )]
 mod red;
+#[cfg(all(feature = "pulse", windows))]
+mod wasapi;
 
+#[cfg(all(feature = "pulse", unix))]
+use pulse as sessions;
 pub use push::PushAudioEncoder;
+#[cfg(all(feature = "pulse", windows))]
+use wasapi as sessions;
 
 use red::RED_MAX_DISTANCE;
 
@@ -100,7 +110,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "pulse")]
 #[inline]
 fn gettid() -> i64 {
-    unsafe { libc::syscall(libc::SYS_gettid) as i64 }
+    #[cfg(unix)]
+    unsafe {
+        libc::syscall(libc::SYS_gettid) as i64
+    }
+    #[cfg(windows)]
+    unsafe {
+        i64::from(windows::Win32::System::Threading::GetCurrentThreadId())
+    }
 }
 
 /// `start_state`: no worker has run yet, or the last run stopped cleanly.
@@ -403,7 +420,8 @@ where
 /// emitted, no RED, no output socket.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioCaptureSettings {
-    /// The PulseAudio source to record; `None` or empty for the system default.
+    /// The PulseAudio source to record, or on Windows the ID of the endpoint whose playing is
+    /// recorded; `None` or empty for the system default.
     pub device_name: Option<String>,
     /// 8000, 12000, 16000, 24000, or 48000.
     pub sample_rate: u32,
@@ -546,7 +564,8 @@ fn check_opus_sample_rate(rate: u32) -> Result<(), Error> {
 /// bytes (about 2 s).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioPlaybackSettings {
-    /// The PulseAudio sink to play into; `None` or empty for the system default.
+    /// The PulseAudio sink, or on Windows the ID of the endpoint, to play into; `None` or empty
+    /// for the system default.
     pub device_name: Option<String>,
     /// 8000, 12000, 16000, 24000, or 48000.
     pub sample_rate: u32,
@@ -911,6 +930,7 @@ fn spawn_worker(
     match std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::setpriority(libc::PRIO_PROCESS, gettid() as libc::id_t, -15);
             }
@@ -1894,9 +1914,41 @@ impl<'a> RunState<'a> {
         let mut sink = |data: Vec<u8>, pts: u64, channels: u8| ring.push(data, pts, channels);
         self.coder.quiet(pts, header, &mut sink);
     }
+
+    /// Under `debug_logging`, print what was read, gated, and encoded since `since` and count
+    /// anew, every two seconds.
+    fn log_status(&mut self, since: &mut Instant) {
+        if !self.inner.debug_logging.load(Ordering::Relaxed) {
+            return;
+        }
+        let elapsed = since.elapsed();
+        if elapsed < Duration::from_secs(2) {
+            return;
+        }
+        let secs = elapsed.as_secs_f64();
+        let kbps = (self.bytes_encoded * 8) as f64 / (secs * 1000.0);
+        let silent_pct = if self.chunks_read > 0 {
+            100.0 * self.chunks_silent as f64 / self.chunks_read as f64
+        } else {
+            0.0
+        };
+        elog!(
+            "[pcmflux] Status | Read: {}, Silent: {} ({:.1}%), Encoded: {}, Rate: {:.2} kbps",
+            self.chunks_read,
+            self.chunks_silent,
+            silent_pct,
+            self.chunks_encoded,
+            kbps
+        );
+        *since = Instant::now();
+        self.chunks_read = 0;
+        self.chunks_silent = 0;
+        self.chunks_encoded = 0;
+        self.bytes_encoded = 0;
+    }
 }
 
-/// A capture: one PulseAudio record stream encoded to Opus and delivered to an
+/// A capture: one record stream encoded to Opus and delivered to an
 /// `AudioSink`. Owns the `Shared` lifecycle state; `start` / `stop` /
 /// `update_audio_bitrate` / `set_stereo_companion` drive it, and `is_capturing` / `state` /
 /// `last_error` report it. Dropping the handle stops the capture.
@@ -1968,7 +2020,11 @@ impl AudioCapture {
         let parsed = settings.validate()?;
 
         let t_inner = inner.clone();
-        let body = move || pulse::capture_run(&t_inner, &parsed, sink);
+        let body = move || {
+            capture::capture_run(&t_inner, &parsed, sink, |run| {
+                sessions::capture_sessions(run, &parsed)
+            })
+        };
         let my_thread = spawn_worker(&self.shared.thread, &inner, "pcmflux-capture", body)
             .ok_or_else(|| Error::Start("capture thread spawn failed".to_string()))?;
 
@@ -2154,7 +2210,7 @@ impl AudioPlayback {
 
         let queue = self.shared.queue.clone();
         let t_inner = inner.clone();
-        let body = move || pulse::playback_run(&t_inner, &parsed, &queue);
+        let body = move || sessions::playback_run(&t_inner, &parsed, &queue);
         let my_thread = spawn_worker(&self.shared.thread, &inner, "pcmflux-playback", body)
             .ok_or_else(|| Error::Start("playback thread spawn failed".to_string()))?;
 

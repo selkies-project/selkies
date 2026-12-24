@@ -8,7 +8,6 @@
 //! and [`AudioPlayback`](crate::AudioPlayback) against the sound server, each on the thread its
 //! handle started. Everything the crate says to libpulse is said here.
 
-use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,10 +22,10 @@ use pulse::sample::{Format, Spec};
 use pulse::stream::{FlagSet as StreamFlags, PeekResult, Stream};
 use pulse::time::MicroSeconds;
 
+use crate::capture::{DEVICE_WAIT_TRIES, RECONNECT_TRIES, START_TRIES};
 use crate::{
-    AudioCaptureSettings, AudioFrame, AudioPlaybackSettings, AudioSink, BufferPool, DeliveryRing,
-    DeliveryThread, Inner, MAX_OPUS_PACKET, PcmEncoder, PlayQueue, PoolTaker, RED_PREFIX_MAX,
-    RunState, ST_IDLE, ST_RUNNING, StandingDepth, coder, gettid, multiopus_layout, ogg_sink,
+    AudioCaptureSettings, AudioPlaybackSettings, Inner, PlayQueue, RunState, ST_IDLE, ST_RUNNING,
+    StandingDepth,
 };
 
 /// PulseAudio mainloop pump timeout (~20 ms) — upper bound on how long a pending
@@ -70,40 +69,6 @@ fn surround_channel_map(channels: i32) -> Option<&'static str> {
     }
 }
 
-/// Own one whole capture run end to end on a dedicated thread — connect PulseAudio,
-/// encode, and deliver — until stopped. It runs on its own thread because the PulseAudio
-/// mainloop must be pumped continuously and independently of the caller: sharing the
-/// caller's thread would tie capture cadence to it and let any stall starve the audio.
-/// The body handed to `spawn_worker`.
-///
-/// Publishes `start_state` for the handshake (`RUNNING` on entering the hot loop, `FAILED`
-/// with a `last_error` on any terminal error, `IDLE` on a clean stop) and returns when
-/// `stop_state` leaves `STOP_NONE` or on a fatal error. The startup sequence, in order:
-///
-/// 1. **Seed the mirrors**: copies the settings snapshot (already validated by
-///    `AudioCaptureSettings::validate`) into the `Inner` per-frame atomics.
-/// 2. **Buffer attr / latency**: a configured `latency_ms` uses `ADJUST_LATENCY` with
-///    `fragsize` set to that latency; otherwise `fragsize` is floored at ~20 ms, which yields
-///    a prompt first frame and avoids PipeWire's ~2 s default fragment.
-/// 3. **Connect + probe**: drives the context to `Ready` on the bounded pump (re-checking
-///    `stop_pending` each turn), and up-front validates a NAMED device via an introspect
-///    probe — an async `connect_record` would not fail synchronously on a bad name. The probe
-///    closure is called from C inside mainloop dispatch, so its body is `catch_unwind`-guarded
-///    to keep a panic from unwinding across the FFI boundary.
-/// 4. **Encoder + record stream**: creates the `PcmEncoder` (mono/stereo or surround) and
-///    drives the record stream to `Ready`.
-/// 5. **Delivery thread**: spawns the delivery thread that pops from the `DeliveryRing` and
-///    calls the sink there, so a stalled sink cannot back up the PA pump. The buffer pool is
-///    sized to the worst-case body — RED prefix plus a max Opus packet, scaled by stream
-///    count for surround (one self-delimited packet per stream). A run without a sink spawns
-///    no delivery thread: its ring starts closed, so every encoded frame goes back to the
-///    pool and only the output socket is served.
-/// 6. **Hot loop**: `pump`s on the ~20 ms bound, then drains every buffered fragment via
-///    peek/discard (a `Hole` is an xrun — the read index is just advanced), feeding each into
-///    `RunState`. A stop is observed within the pump bound even when the source is wedged. On
-///    exit it disconnects the stream, drops the encoder, closes and joins the delivery ring,
-///    and reports any dropped stale frames.
-///
 /// One PulseAudio session for capture: mainloop, context, and the record stream,
 /// all recreated together on reconnect.
 /// Drop order matters (declaration order): the stream must die first, then its
@@ -256,24 +221,27 @@ fn pa_capture_session_open(
     })
 }
 
-pub(crate) fn capture_run(
-    inner: &Arc<Inner>,
+/// Record from the sound server into `run` until a stop is pending, or say why it cannot go on.
+///
+/// The PulseAudio mainloop must be pumped continuously, so this holds the capture thread:
+///
+/// 1. **Buffer attr / latency**: a configured `latency_ms` uses `ADJUST_LATENCY` with
+///    `fragsize` set to that latency; otherwise `fragsize` is floored at ~20 ms, which yields
+///    a prompt first frame and avoids PipeWire's ~2 s default fragment.
+/// 2. **Connect + probe**: drives the context to `Ready` on the bounded pump (re-checking
+///    `stop_pending` each turn), and up-front validates a NAMED device via an introspect
+///    probe — an async `connect_record` would not fail synchronously on a bad name. The probe
+///    closure is called from C inside mainloop dispatch, so its body is `catch_unwind`-guarded
+///    to keep a panic from unwinding across the FFI boundary. The record stream is then driven
+///    to `Ready` the same way.
+/// 3. **Hot loop**: `pump`s on the ~20 ms bound, then drains every buffered fragment via
+///    peek/discard (a `Hole` is an xrun — the read index is just advanced), feeding each into
+///    `run`. A stop is observed within the pump bound even when the source is wedged.
+pub(crate) fn capture_sessions(
+    run: &mut RunState<'_>,
     settings: &AudioCaptureSettings,
-    sink: Option<Arc<dyn AudioSink>>,
-) {
-    inner
-        .opus_bitrate
-        .store(settings.opus_bitrate, Ordering::Relaxed);
-    inner
-        .use_silence_gate
-        .store(settings.use_silence_gate, Ordering::Relaxed);
-    inner
-        .debug_logging
-        .store(settings.debug_logging, Ordering::Relaxed);
-    inner
-        .emit_audio_header
-        .store(!settings.omit_audio_header, Ordering::Relaxed);
-
+) -> Result<impl FnOnce() + use<>, String> {
+    let inner = run.inner;
     // Sample rate, channel count, and frame duration were validated by `validate`.
     let spec = Spec {
         format: Format::F32le,
@@ -297,161 +265,11 @@ pub(crate) fn capture_run(
 
     let device = settings.device_name.as_deref();
 
-    let encoder = match PcmEncoder::new(
-        settings.sample_rate,
-        settings.channels,
-        settings.use_vbr,
-        settings.opus_bitrate,
-        settings.opus_complexity,
-    ) {
-        Ok(e) => e,
-        Err(e) => {
-            inner.fail(e);
-            return;
-        }
-    };
-    elog!(
-        "[pcmflux] SUCCESS: Opus encoder created ({} ch).",
-        settings.channels
-    );
-
-    let frame_size_per_channel =
-        (f64::from(settings.sample_rate) * settings.frame_duration_ms / 1000.0) as usize;
-    let channels = settings.channels as usize;
-
-    let ring = Arc::new(DeliveryRing::new(8));
-    // Surround encodes one self-delimited packet per multistream stream (4 for 5.1, 5 for
-    // 7.1), so the worst-case body scales with the stream count of the actual layout.
-    let max_pkt = multiopus_layout(settings.channels).map_or(1, |(streams, _, _)| streams as usize)
-        * MAX_OPUS_PACKET;
-    let pool = Arc::new(BufferPool::new(RED_PREFIX_MAX + max_pkt));
-    let delivery = match sink {
-        None => {
-            ring.close();
-            None
-        }
-        Some(sink) => {
-            let deliver_ring = Arc::clone(&ring);
-            let deliver_pool = Arc::clone(&pool);
-            let deliver_inner = Arc::clone(inner);
-            let spawned = std::thread::Builder::new()
-                .name("pcmflux-deliver".into())
-                .spawn(move || {
-                    unsafe {
-                        let _ = libc::setpriority(libc::PRIO_PROCESS, gettid() as libc::id_t, -10);
-                    }
-                    deliver_inner.deliver_tid.store(gettid(), Ordering::Release);
-                    while let Some((data, pts, channels)) = deliver_ring.pop() {
-                        sink.frame(AudioFrame {
-                            data,
-                            pts,
-                            channels,
-                            pool: Some(Arc::clone(&deliver_pool)),
-                        });
-                    }
-                    deliver_inner.deliver_tid.store(0, Ordering::Release);
-                });
-            match spawned {
-                Ok(join) => Some(DeliveryThread {
-                    ring: Arc::clone(&ring),
-                    inner,
-                    join: Some(join),
-                }),
-                Err(e) => {
-                    inner.fail(format!("delivery thread spawn failed: {e}"));
-                    return;
-                }
-            }
-        }
-    };
-
-    let ogg_scale = 48_000 / u64::from(settings.sample_rate.max(1));
-    let mut encoder = encoder;
-    let ogg = if settings.output_socket.is_empty() {
-        None
-    } else {
-        match ogg_sink::OggSink::bind(
-            &settings.output_socket,
-            &ogg_sink::OpusHead {
-                channels: channels as u8,
-                pre_skip: (encoder.lookahead().max(0) as u64 * ogg_scale).min(u64::from(u16::MAX))
-                    as u16,
-                input_sample_rate: settings.sample_rate,
-                mapping: multiopus_layout(channels as i32).map(|(streams, coupled, table)| {
-                    (streams as u8, coupled as u8, table.to_vec())
-                }),
-            },
-        ) {
-            Ok(sink) => Some(sink),
-            Err(e) => {
-                inner.fail(e);
-                return;
-            }
-        }
-    };
-    let lookahead = encoder.lookahead().max(0) as usize;
-    let mut run = RunState {
-        inner,
-        ring: &ring,
-        coder: coder::FrameCoder {
-            encoder,
-            frame_size_per_channel,
-            channels,
-            accum: vec![0.0; frame_size_per_channel * channels],
-            pool: PoolTaker::new(Arc::clone(&pool)),
-            red_history: VecDeque::new(),
-            red_spare: Vec::new(),
-            red_distance: settings.red_distance.max(0) as usize,
-            sounding: false,
-            tail_sounding: false,
-            lookahead,
-            companion: if channels > 2 {
-                match PcmEncoder::new(
-                    settings.sample_rate,
-                    2,
-                    settings.use_vbr,
-                    settings.opus_bitrate,
-                    settings.opus_complexity,
-                ) {
-                    Ok(e) => Some((e, vec![0.0; frame_size_per_channel * 2])),
-                    Err(e) => {
-                        elog!("[pcmflux] stereo companion unavailable: {e}");
-                        None
-                    }
-                }
-            } else {
-                None
-            },
-            companion_bitrate: settings.opus_bitrate,
-            total_samples_processed: 0,
-            ogg,
-            ogg_scale,
-        },
-        pcm_fill_bytes: 0,
-        first_sound_detected: false,
-        current_applied_bitrate: settings.opus_bitrate,
-        chunks_read: 0,
-        chunks_silent: 0,
-        chunks_encoded: 0,
-        bytes_encoded: 0,
-    };
-
     let mut last_log = Instant::now();
 
     // Session loop: the record stream CAN die mid-run (PulseAudio/PipeWire restart,
     // source unplugged) and a plain `break` there leaves audio dead until some
     // unrelated settings change restarts the capture. Reopen with backoff instead.
-    // Three retry budgets, shortest first:
-    //   - DEVICE_WAIT_TRIES: a start that finds the NAMED source missing. The sink whose
-    //     monitor is being recorded may still be materializing (container bring-up, or a
-    //     capture start that raced a server restart), but a misconfigured name must still
-    //     surface quickly, so this window is only a few seconds.
-    //   - START_TRIES: any other failure to bring the first session up.
-    //   - RECONNECT_TRIES: a mid-run reconnect, which has to outlast a whole
-    //     PulseAudio/PipeWire restart or audio never comes back.
-    const DEVICE_WAIT_TRIES: u32 = 6;
-    const START_TRIES: u32 = 12;
-    const RECONNECT_TRIES: u32 = 40;
     let mut session: Option<PaCaptureSession> = None;
     let mut ever_connected = false;
     let mut tries: u32 = 0;
@@ -568,35 +386,11 @@ pub(crate) fn capture_run(
             }
         }
 
-        if run.inner.debug_logging.load(Ordering::Relaxed) {
-            let elapsed = last_log.elapsed();
-            if elapsed >= Duration::from_secs(2) {
-                let secs = elapsed.as_secs_f64();
-                let kbps = (run.bytes_encoded * 8) as f64 / (secs * 1000.0);
-                let silent_pct = if run.chunks_read > 0 {
-                    100.0 * run.chunks_silent as f64 / run.chunks_read as f64
-                } else {
-                    0.0
-                };
-                elog!(
-                    "[pcmflux] Status | Read: {}, Silent: {} ({:.1}%), Encoded: {}, Rate: {:.2} kbps",
-                    run.chunks_read,
-                    run.chunks_silent,
-                    silent_pct,
-                    run.chunks_encoded,
-                    kbps
-                );
-                last_log = Instant::now();
-                run.chunks_read = 0;
-                run.chunks_silent = 0;
-                run.chunks_encoded = 0;
-                run.bytes_encoded = 0;
-            }
-        }
+        run.log_status(&mut last_log);
     }
 
     if let Some(e) = terminal_error {
-        inner.fail(format!(
+        return Err(format!(
             "audio capture could not {} (last error: {e}); stopping.",
             if ever_connected {
                 "stay connected"
@@ -604,24 +398,12 @@ pub(crate) fn capture_run(
                 "connect"
             }
         ));
-    } else {
-        elog!("[pcmflux] Stop requested. Cleaning up capture loop...");
-        inner.started_ok.store(false, Ordering::Release);
-        // A stop before the first session came up must also resolve the startup
-        // handshake, or the waiting `start_capture` polls out with the run still STARTING.
-        inner.start_state.store(ST_IDLE, Ordering::Release);
     }
-    if let Some(s) = session.as_mut() {
-        let _ = s.stream.disconnect();
-    }
-    drop(session);
-    drop(run);
-    drop(delivery);
-    let dropped = ring.dropped.load(Ordering::Relaxed);
-    if dropped > 0 {
-        elog!("[pcmflux] Delivery ring dropped {dropped} stale frame(s) to a slow consumer.");
-    }
-    elog!("[pcmflux] Audio capture loop finished. Resources released.");
+    Ok(move || {
+        if let Some(mut s) = session {
+            let _ = s.stream.disconnect();
+        }
+    })
 }
 
 /// One PulseAudio session for playback: mainloop, context, and the playback stream, all
@@ -775,10 +557,6 @@ pub(crate) fn playback_run(inner: &Inner, settings: &AudioPlaybackSettings, queu
         fragsize: u32::MAX,
     };
 
-    // Retry budgets, matching capture: a start gets a short window, a mid-run reconnect
-    // one long enough to outlast a whole PulseAudio/PipeWire restart.
-    const START_TRIES: u32 = 12;
-    const RECONNECT_TRIES: u32 = 40;
     let mut session: Option<PaPlaybackSession> = None;
     let mut ever_connected = false;
     let mut tries: u32 = 0;
