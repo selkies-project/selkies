@@ -1403,7 +1403,7 @@ fn decide_constant_rate(
         if converges && (cleanup != Cleanup::None || rerun || (burst > 0 && recovery_idr)) {
             if (st.h264_burst_frames_remaining <= 0 && !st.settled) || recovery_idr || rerun {
                 st.h264_burst_frames_remaining = cleanup_frames(settings, encoder);
-                st.cleanup_fps = settings.target_fps;
+                st.cleanup_fps = settings.target_fps.max(1.0);
                 st.cleanup_kbps = settings.video_bitrate_kbps;
                 st.idle_frames = 0;
                 st.over_frames = 0;
@@ -3839,6 +3839,12 @@ mod tests {
         }
         let (_, sent) = run(&|t| if (1.0..3.0).contains(&t) { 6.0 } else { 60.0 });
         assert!((sent - 600i32).abs() < 3, "{sent} frames of one shed to 6");
+        // Its frames are counted at 1 a second at least, the two seconds of the first with them.
+        let (seconds, _) = run(&|t| if t < 2.0 { 0.5 } else { 60.0 });
+        assert!(
+            (11.0..12.5).contains(&seconds),
+            "{seconds:.1} s of a cleanup begun at half a frame a second"
+        );
     }
 
     #[test]
