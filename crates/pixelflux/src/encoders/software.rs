@@ -72,27 +72,30 @@ thread_local! {
 #[cfg(feature = "gpl")]
 static X264_OPEN_CLOSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The default UMH motion search range of an x264 session, in pixels: 32 at 60 fps and below
-/// (cutting encode time 13–23% vs 64 across scrolling and video while keeping a 96-row/frame
-/// scroll within 0.3% bitrate and 0.08 dB Y-PSNR), and 24 at >=90 fps (where halving the frame
-/// period halves per-frame scroll displacement, cutting 120 fps encode time 15–29% with <=0.1%
-/// bitrate delta up to 48 rows/frame = 5,760 px/s).
+/// The default UMH motion search range of an x264 session below [`X264_HIGH_FPS_THRESHOLD`]
+/// (in pixels).
 ///
-/// Kept on `X264_ME_UMH` rather than `X264_ME_HEX`: with 4 sliced threads, `HEX/16` cannot chain
-/// motion predictors across >=32-row vertical scrolls, causing 8–23x CRF bitrate spikes and up to
-/// -9.8 dB CBR PSNR collapse.
+/// Motion search uses `X264_ME_UMH` rather than `X264_ME_HEX` because `HEX` with sliced threads
+/// cannot chain predictors reliably across fast vertical scrolls (`>= 32` rows/frame), falling
+/// back to intra blocks and spiking bitrate. At 32 pixels, `UMH` tracks up to 96-row/frame
+/// scrolls within 0.3% bitrate while keeping per-frame search cost bounded.
 #[cfg(feature = "gpl")]
 const X264_ME_RANGE: i32 = 32;
 
-/// The UMH motion search range at high frame rates (`>= X264_HIGH_FPS_THRESHOLD`).
+/// The default UMH motion search range of an x264 session at or above
+/// [`X264_HIGH_FPS_THRESHOLD`] (in pixels), where shorter frame intervals reduce per-frame
+/// scroll displacement.
 #[cfg(feature = "gpl")]
 const X264_ME_RANGE_HIGH_FPS: i32 = 24;
 
-/// Frame rate (fps) at or above which `default_x264_me_range` tightens from `X264_ME_RANGE` to
-/// `X264_ME_RANGE_HIGH_FPS`.
+/// Frame rate (fps) at or above which [`default_x264_me_range`] selects
+/// [`X264_ME_RANGE_HIGH_FPS`] instead of [`X264_ME_RANGE`].
 #[cfg(feature = "gpl")]
 const X264_HIGH_FPS_THRESHOLD: f64 = 90.0;
 
+/// Returns the default x264 UMH motion search range for `fps`: [`X264_ME_RANGE`] (32 pixels)
+/// below [`X264_HIGH_FPS_THRESHOLD`] (90 fps) and [`X264_ME_RANGE_HIGH_FPS`] (24 pixels) at
+/// 90 fps and above.
 #[cfg(feature = "gpl")]
 fn default_x264_me_range(fps: f64) -> i32 {
     if fps >= X264_HIGH_FPS_THRESHOLD {
@@ -372,12 +375,12 @@ impl H264EncoderWrapper {
     ///    carry, and the matching `high444` / `baseline` profile.
     /// 5. **Coding tools**: CABAC and the 8x8 transform are disabled, matching the low-latency
     ///    baseline profile — CAVLC entropy coding with no 8x8 DCT — for minimal encode cost.
-    ///    Motion search is the uneven multi-hexagon one over 64 pixels in place of `ultrafast`'s
-    ///    diamond over 16, which misses a scroll or a moved window wherever its starting
-    ///    prediction is poor (a slice's first row, the edge of a still region) and codes the
-    ///    shifted pixels as new: at 2560x1600 it took a scrolling full-screen change from 5.0 to
-    ///    3.5 Mbit/s at the same PSNR for 0.14 ms more of encode, and a quarter of the screen from
-    ///    5.0 to 4.4 for 0.09 ms, the search running only on the macroblocks `mb_info` leaves.
+    ///    Motion search uses uneven multi-hexagon (`X264_ME_UMH`) over a frame-rate-scaled range
+    ///    (`default_x264_me_range`: 32 pixels below 90 fps and 24 pixels at 90 fps and above)
+    ///    in place of `ultrafast`'s diamond over 16, which misses a scroll or a moved window
+    ///    wherever its starting prediction is poor (a slice's first row, the edge of a still
+    ///    region) and codes the shifted pixels as new; the search runs only on the macroblocks
+    ///    `mb_info` leaves active.
     /// 6. **Output**: repeated headers (SPS/PPS before each keyframe) and Annex-B framing, with
     ///    x264's own logging silenced.
     /// 7. **References**: a decoded picture buffer of `REFERENCE_FRAMES` (`i_dpb_size`), or of
@@ -4198,8 +4201,8 @@ mod qp_bound_sweep {
         }
     }
 
-    /// A session opens with `X264_ME_RANGE` unless its thread set another, which the sessions
-    /// it opens afterwards take and those of other threads do not.
+    /// A session opens with [`default_x264_me_range`] unless its thread set another, which the
+    /// sessions it opens afterwards take and those of other threads do not.
     #[cfg(feature = "gpl")]
     #[test]
     fn x264_opens_with_the_motion_range_its_thread_set() {

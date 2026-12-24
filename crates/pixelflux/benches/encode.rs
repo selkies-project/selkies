@@ -7,7 +7,7 @@
 //! What a software encode costs a frame, timed for CodSpeed: one frame through the X11
 //! host-frame pipeline a capture runs (`X11Pipeline::process_reported`, the path of a shared
 //! framebuffer, handed the blocks the frame changed), for JPEG stripes, x264 at a UMH motion
-//! search range of 16 and of 64 pixels, and libvpx's VP9.
+//! search range of 16, 24, 32, and 64 pixels, and libvpx's VP9.
 //!
 //! The screens are the cleanup measurements' (`pixelflux::fixtures`): a document scrolling 4,
 //! 40, and 96 rows a frame under a still title bar, coded at a constant quality (CRF 25, JPEG
@@ -182,7 +182,7 @@ fn jpeg(c: &mut Criterion) {
 }
 
 fn x264(c: &mut Criterion) {
-    for range in [16, 64] {
+    for range in [16, 24, 32, 64] {
         for content in [
             Content::Scroll(4),
             Content::Scroll(40),
