@@ -26,6 +26,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __GLIBC__
+extern ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen);
+#endif
+
 static const struct { unsigned short type, code; int value; } CYCLE[] = {
     { EV_KEY, BTN_A, 1 }, { EV_SYN, SYN_REPORT, 0 },
     { EV_KEY, BTN_A, 0 }, { EV_SYN, SYN_REPORT, 0 },
@@ -193,6 +197,15 @@ static int run_consumer(int rd, int wr) {
     long age = now.tv_sec - (long)win[NCYC - 1].input_event_sec;
     clock_ok = clock_ok && age >= 0 && age <= 10;
     dprintf(2, "stream match=%d age=%lds(%d)\n", matched, age, clock_ok);
+#ifdef __GLIBC__
+    /* The read() of a program built with _FORTIFY_SOURCE is served as the plain one is. */
+    struct input_event fortified;
+    memset(&fortified, 0, sizeof fortified);
+    ssize_t fn = __read_chk(fd, &fortified, sizeof fortified, sizeof fortified);
+    age = now.tv_sec - (long)fortified.input_event_sec;
+    dprintf(2, "fortified read=%zd age=%lds\n", fn, age);
+    clock_ok = clock_ok && fn == (ssize_t)sizeof fortified && age >= -10 && age <= 10;
+#endif
     close(fd);
     return (matched && clock_ok && name_ok && id_ok && key_ok && abs_ok && list_ok && node_ok) ? 0 : 1;
 }

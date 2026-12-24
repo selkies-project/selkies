@@ -3361,8 +3361,8 @@ ssize_t read(int fd, void *buf, size_t count) {
 #ifdef __GLIBC__
 /* The fortified read() (a destination whose size the compiler knows but a
  * count it cannot prove fits): the real entry point keeps its overflow abort
- * for every fd, then an interposed handle or shadowed inotify fd is served by
- * read() above. */
+ * for every fd, then an interposed handle, a created device's reader, or a
+ * shadowed inotify fd is served by read() above. */
 ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
     if (load_real_func(&real___read_chk, "__read_chk") < 0) {
         errno = EFAULT;
@@ -3372,6 +3372,11 @@ ssize_t __read_chk(int fd, void *buf, size_t nbytes, size_t buflen) {
         return real___read_chk(fd, buf, nbytes, buflen);
     }
     int interposed = inotify_fd_tracked(fd);
+    if (!interposed && udyn_active) {
+        pthread_mutex_lock(&udyn_mutex);
+        interposed = udyn_consumer_for_fd_locked(fd) != NULL;
+        pthread_mutex_unlock(&udyn_mutex);
+    }
     if (!interposed && !no_interposed_handles()) {
         pthread_mutex_lock(&interposers_mutex);
         interposed = find_interposer_for_fd_locked(fd, NULL, NULL) != NULL;
