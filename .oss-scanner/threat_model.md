@@ -44,13 +44,18 @@
   the gate reads a path's credentials from and every route checks the principal against again behind it; the token
   endpoint and table in `tokens.rs`, the operator routes in `routes.rs` — including `GET /api/diagnostics`, which is
   controller-only (`Access::Controller`), redacts all tokens, passwords, TURN credentials, and TURN/STUN addresses,
-  and gates the bounded server-log tail to the operator/master token when secure mode is active — the web client in `static_files.rs`: a
+  and gates the bounded server-log tail to the operator/master token when secure mode is active — on Windows the
+  display manager's routes in `displays.rs`, controller-only as well: `GET /api/displays` lists the host's monitors,
+  and `POST /api/displays/vdd` takes a bounded number of virtual monitors and a checked list of modes, writes them to
+  the Virtual Display Driver's fixed settings file, and restarts that driver, with no path or command taken from the
+  request — the web client in `static_files.rs`: a
   `web_root` directory no path or link leaves, or the table `embedded.rs` serves, which a request names by key,
   with the manifest built from the settings and the entry page's `<title>` set, escaped, to the name they give, the
   one file `ui_icon` names served under the client's three fixed icon names alone, and the one file
   `ui_unfocused_image` names under `unfocused.svg` alone),
   `files` (upload, download, recording, screenshot, print, apps routes), `ws` (data plane, binary opcodes in
-  `protocol.rs`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
+  `protocol.rs`; a viewer may ask for a display other than the primary and is shown it only while a controller
+  streams it, `Registry::settle_viewers`), WebRTC signaling (`crates/selkies-rtc/src/signaling`, mounted by `webrtc/routes.rs`), the WebRTC
   stack (`crates/selkies-rtc`: `ice`, `dtls`, `srtp`, `rtp`, `sctp`, `sdp`, `crypto` (the AWS-LC provider they run on, with its `aws-lc-sys` calls), and the vendored `rtc-dtls`, `rtc-ice`, `rtc-sctp`, `rtc-srtp`, and `rtc-turn` under `vendor/`, edited in tree and in scope),
   `input` (`Dispatcher::on_message`, the input authority in `authority.rs`: one table of every verb and the least
   role that may send it, applied by both transports and again by the dispatcher, a verb it does not name refused;
@@ -61,7 +66,9 @@
   `$XDG_RUNTIME_DIR/selkies-display-<the compositor's socket name>`, mode 0600, a peer of another uid closed
   unanswered), which takes one `resize WxH` line from `selkies resize` and sizes the primary's screen, fitted
   under the RandR ceiling and never over another display's output: it is the session user's alone, as the X
-  server `selkies resize` reaches on X11 is. Native media entry
+  server `selkies resize` reaches on X11 is. On Windows `selkies-display-agent serve`
+  (`crates/selkies-display-agent`) takes one-line commands on the named pipe `\\.\pipe\selkies-display-agent`, which
+  make a virtual monitor the primary display or restore the saved layout, from whoever the pipe's default rights admit. Native media entry
   points include browser webcam bitstreams and H.264 SPS input in `crates/pixelflux/src/{webcam,encoders/sps.rs}`,
   microphone Opus and RED in `crates/pcmflux/src/red.rs`, the Computer Use action and recorder requests in
   `crates/pixelflux/src/computer_use.rs` (JSON a token holder sends), and untrusted Wayland buffers and local

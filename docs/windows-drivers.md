@@ -1,0 +1,37 @@
+---
+title: Windows drivers
+description: The drivers that virtual monitors, sound, gamepads, and printing need on a Windows host.
+---
+
+# Windows drivers
+
+The server installs no driver. Each driver below goes on the machine that hosts the session, and only for the feature it serves. Download it from its own project, and check that it is signed: none of them needs test signing or Secure Boot turned off.
+
+| Feature | Driver |
+| --- | --- |
+| Gamepads | [ViGEmBus](https://github.com/ViGEm/ViGEmBus/releases) |
+| Sound on a host without sound hardware | A virtual sound device, such as [VB-CABLE](https://vb-audio.com/Cable/) |
+| Virtual monitors, and pages that size their display | [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) |
+| Printing | A printer that writes PDF files into a directory |
+
+## Gamepads
+
+Install the standard ViGEmBus driver and restart the server. Variants that computer makers ship with their own tools use another interface and do not work. Each client gamepad is an Xbox 360 controller to Windows. Without the driver the server says so in its log and streams without gamepads.
+
+## Sound
+
+The server records what a playback device plays. A machine without sound hardware has no playback device, and the log says `no default WASAPI endpoint`. Install a virtual sound device, make it the default playback device, and restart the server.
+
+The microphone of a client is played into the same kind of device. With VB-CABLE, applications record it from **CABLE Output** while the server plays into **CABLE Input**. `--microphone-enabled` turns it on.
+
+## Virtual monitors
+
+A host without a monitor needs one to capture, and a virtual one can take the size of the browser window. The server drives the monitors of the Virtual Display Driver, which it knows by the hardware ID `Root\MttVDD`, and only captures those of other drivers.
+
+The driver reads its settings from `C:\VirtualDisplayDriver\vdd_settings.xml`. **Manage displays** in the dashboard changes the number of monitors and the list of modes there. A version whose settings have an `<edid_integration>` section can take its modes from the EDID profile in `EDID\monitor_profile.xml` instead. Rewriting the settings and restarting the driver need a server that runs as administrator.
+
+`selkies-display-agent` makes a virtual monitor the primary display and puts the layout back afterwards. The server does this itself where it may. Where it may not, run `selkies-display-agent serve` as administrator in the same session, and the server asks it over a named pipe. `status`, `use-virtual`, and `restore` do each step by hand. The saved layout is in `%ProgramData%\Selkies`.
+
+## Printing
+
+The server announces each PDF document that appears in the spool directory (`--print-spool-path`). Set up a printer that writes its documents there. No printer is created on Windows.

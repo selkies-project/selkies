@@ -5,7 +5,9 @@ stack, `crates/pixelflux` its screen-capture and video-encode library, `crates/p
 library, `crates/selkies-wm` the window manager the server runs under `--wm` (the window policy of pixelflux's
 compositor on Wayland, an x11rb manager on X11), `crates/selkies-draw` the one rasterizer the window manager's frames
 and menus and the desktop shell draw with, and `crates/selkies-desktop` that shell, its own binary the server starts
-under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-qemu` is
+under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-display-agent`
+is the Windows tool that makes a virtual monitor the primary display and puts the layout back, and its library, which
+the server calls; `crates/selkies-qemu` is
 the QEMU D-Bus display, input, clipboard, and audio client library
 integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-rest` is the TURN REST credential service the `turn-rest` image runs, a binary
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
