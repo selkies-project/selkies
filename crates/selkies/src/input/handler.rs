@@ -1936,8 +1936,12 @@ impl Dispatcher {
     /// gives that lower case its capital alone. `Error::Unavailable` when nothing was typed
     /// and the next rung should run.
     /// Type `text` on the host of a host capture through its keymap, in order with the keys
-    /// sent before it; `Error::Unavailable` where the host takes no text that way.
+    /// sent before it; `Error::Unavailable` where the host takes no text that way, and with
+    /// [`InputConfig::physical_keys`], which leaves every keymap as the user set it.
     async fn host_type_text(&self, text: &str) -> Result<(), pixelflux::Error> {
+        if self.cfg.physical_keys {
+            return Err(pixelflux::Error::Unavailable("physical keys".into()));
+        }
         let Some(seat) = self.seat.clone() else {
             return Err(pixelflux::Error::Unavailable("no compositor seat".into()));
         };
