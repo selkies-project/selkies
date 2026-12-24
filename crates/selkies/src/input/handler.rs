@@ -951,7 +951,14 @@ impl Dispatcher {
         }
         match self.host_type_text(&text).await {
             Ok(()) => return,
-            Err(e) => debug!(target: "input", "host keymap batch not taken ({e})"),
+            Err(pixelflux::Error::Unavailable(e)) => {
+                debug!(target: "input", "host keymap batch not taken ({e})");
+            }
+            Err(e) => {
+                // The host may still type it: another way would type it twice.
+                warn!(target: "input", "Host keymap batch not confirmed ({e}); {} chars may be lost.", text.chars().count());
+                return;
+            }
         }
         let stretches = self.fake_input_stretches(&text).await;
         // A paste ahead of the first typed stretch would split a batch a missing fake input pastes whole.
