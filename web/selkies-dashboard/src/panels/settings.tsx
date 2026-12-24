@@ -174,8 +174,15 @@ export function AudioQualitySettings() {
 /** The audio device pickers; mounting asks for the devices. */
 export function AudioDeviceSettings() {
   const s = useSettings();
-  const { ensureAudioDevices } = s;
+  const { ensureAudioDevices, relistAudioDevices } = s;
   React.useEffect(() => { ensureAudioDevices(); }, [ensureAudioDevices]);
+  // A panel opened again, and a device that comes or goes while it is, list again.
+  React.useEffect(() => {
+    relistAudioDevices();
+    if (!("mediaDevices" in navigator)) return undefined;
+    navigator.mediaDevices.addEventListener("devicechange", relistAudioDevices);
+    return () => navigator.mediaDevices.removeEventListener("devicechange", relistAudioDevices);
+  }, [relistAudioDevices]);
   const deviceOptions = (devices: typeof s.audioInputDevices, selected: string) => {
     const options = devices.map((device) => ({ value: device.deviceId, label: device.label }));
     // The pick the core holds, listed even before the devices are enumerated.

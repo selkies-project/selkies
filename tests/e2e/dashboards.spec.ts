@@ -2672,6 +2672,47 @@ async function folderLoadingBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The browser's audio devices as the page finds them: `__plug` connects one, `__unplug` takes one away, `__allow` grants what the prompt was dismissed for. */
+const AUDIO_DEVICES_JS = `(() => {
+    const listed = ['Desk']; let allowed = false; let asked = 0;
+    const devices = navigator.mediaDevices;
+    const named = () => listed.flatMap((name) => ['audioinput', 'audiooutput'].map((kind) =>
+        ({ kind, groupId: '', deviceId: allowed ? name + kind : '', label: allowed ? name + ' ' + kind : '' })));
+    devices.getUserMedia = () => { asked++; return allowed ? Promise.resolve(new MediaStream()) : Promise.reject(new DOMException('dismissed', 'NotAllowedError')); };
+    devices.enumerateDevices = () => Promise.resolve(named());
+    window.__allow = () => { allowed = true; };
+    window.__plug = (name) => { listed.push(name); devices.dispatchEvent(new Event('devicechange')); };
+    window.__unplug = (name) => { listed.splice(listed.indexOf(name), 1); devices.dispatchEvent(new Event('devicechange')); };
+    window.__asked = () => asked;
+})();`;
+
+/** The audio pickers follow the devices: a permission given after a dismissed prompt, and a headset connected later, with no further prompt. */
+async function audioDevicesBlock(host: Host): Promise<Checks> {
+    const res = new Checks('audio-devices');
+    await tappedSidebar(host, 'audio-devices', async (page) => {
+        await ev(page, AUDIO_DEVICES_JS);
+        await sidebarSection(page, 'Audio');
+        const input = page.locator('#audioInputSelect');
+        await sleep(500);
+        res.check('a dismissed prompt leaves the pickers disabled', await input.isDisabled());
+        await ev(page, 'window.__allow()');
+        await sidebarSection(page, 'Audio', false);
+        await sidebarSection(page, 'Audio');
+        await sleep(500);
+        const options = (): Promise<string[]> => input.locator('option').allTextContents();
+        res.check('the panel opened again after the permission lists the devices', !(await input.isDisabled()) && (await options()).some((o) => o.startsWith('Desk')), await options());
+        await ev(page, "window.__plug('Headset')");
+        await sleep(500);
+        res.check('a headset connected while it is open is listed', (await options()).some((o) => o.startsWith('Headset')), await options());
+        await ev(page, "window.__unplug('Headset')");
+        await sleep(500);
+        res.check('and one taken away is not', !(await options()).some((o) => o.startsWith('Headset')), await options());
+        const asked = await ev<number>(page, 'window.__asked()');
+        res.check('and the microphone was asked for once', asked === 1, asked);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2711,6 +2752,7 @@ const RUNS: Record<string, Run> = {
     'dialog-keys': async (h) => [await dialogKeysBlock(h)],
     'hidden-sidebar-keys': async (h) => [await hiddenSidebarKeysBlock(h)],
     'long-stats': async (h) => [await longStatsBlock(h)],
+    'audio-devices': async (h) => [await audioDevicesBlock(h)],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'app-name': async (h) => {

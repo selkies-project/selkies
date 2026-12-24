@@ -404,6 +404,7 @@ pub static SUITES: &[Suite] = &[
             "layout",
             "cpu-threading",
             "app-name",
+            "audio-devices",
         ],
         name: None,
     },

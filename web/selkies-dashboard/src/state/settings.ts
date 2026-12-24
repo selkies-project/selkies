@@ -238,6 +238,10 @@ function settingsPoster(delay: number) {
     };
 }
 
+/** Whether the browser lets the page choose the speaker the transport's audio plays through. */
+const sinkSelectable = (isWebrtc: boolean): boolean => 'setSinkId' in HTMLMediaElement.prototype
+    || (!isWebrtc && typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype);
+
 /** An audio device as the picker lists it. */
 export interface AudioDevice { deviceId: string; label: string }
 
@@ -600,6 +604,38 @@ export function useStreamSettings() {
     const microphoneUnheard = serverSettings ? audioOff || (microphone?.value === false && !!microphone.locked) : null;
     const audioDevicesRequested = useRef(false);
     const [audioOutputsUnnamed, setAudioOutputsUnnamed] = useState(false);
+    /** Fills the pickers' lists with the devices the browser named; the speakers among them. */
+    const showAudioDevices = useCallback((devices: MediaDeviceInfo[], supportsSinkId: boolean): AudioDevice[] => {
+        const inputs: AudioDevice[] = [];
+        const outputs: AudioDevice[] = [];
+        devices.forEach((device, index) => {
+            if (!device.deviceId) return;
+            const label = device.label || t(device.kind === 'audiooutput'
+                ? 'sections.audio.defaultOutputLabelFallback' : 'sections.audio.defaultInputLabelFallback', { index: index + 1 });
+            if (device.kind === 'audioinput') inputs.push({ deviceId: device.deviceId, label });
+            else if (device.kind === 'audiooutput' && supportsSinkId) outputs.push({ deviceId: device.deviceId, label });
+        });
+        setAudioInputDevices(inputs);
+        setAudioOutputDevices(outputs);
+        return outputs;
+    }, []);
+    /**
+     * Lists the devices again without a prompt: one came or went, or the user
+     * allowed the microphone since a request was refused. Where the browser
+     * has devices and names none, the page has no grant, and the lists, or the
+     * error in their place, stay as they are.
+     */
+    const relistAudioDevices = useCallback(() => {
+        if (!('mediaDevices' in navigator)) return;
+        void navigator.mediaDevices.enumerateDevices().then((devices) => {
+            const audio = devices.filter((device) => device.kind.startsWith('audio'));
+            const named = audio.some((device) => device.label);
+            if (audio.length > 0 && !named) return;
+            const outputs = showAudioDevices(devices, sinkSelectable(isWebrtc));
+            if (named) setAudioDeviceError(null);
+            if (outputs.length > 0) setAudioOutputsUnnamed(false);
+        }).catch((e: unknown) => { console.warn('Listing the audio devices again failed:', e); });
+    }, [showAudioDevices, isWebrtc]);
     /**
      * Populates the audio device lists once. Enumerating labeled devices
      * needs a getUserMedia grant, so this runs only when the audio panel is
@@ -627,26 +663,14 @@ export function useStreamSettings() {
             setAudioInputDevices([]);
             setAudioOutputDevices([]);
             setAudioOutputsUnnamed(false);
-            const supportsSinkId = 'setSinkId' in HTMLMediaElement.prototype
-                || (!isWebrtc && typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype);
+            const supportsSinkId = sinkSelectable(isWebrtc);
             setIsOutputSelectionSupported(supportsSinkId);
             try {
                 if (ask || !microphoneUnheard) {
                     const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
                     tempStream.getTracks().forEach(track => track.stop());
                 }
-                const devices = await navigator.mediaDevices.enumerateDevices();
-                const inputs: AudioDevice[] = [];
-                const outputs: AudioDevice[] = [];
-                devices.forEach((device, index) => {
-                    if (!device.deviceId) return;
-                    const label = device.label || t(device.kind === 'audiooutput'
-                        ? 'sections.audio.defaultOutputLabelFallback' : 'sections.audio.defaultInputLabelFallback', { index: index + 1 });
-                    if (device.kind === 'audioinput') inputs.push({ deviceId: device.deviceId, label });
-                    else if (device.kind === 'audiooutput' && supportsSinkId) outputs.push({ deviceId: device.deviceId, label });
-                });
-                setAudioInputDevices(inputs);
-                setAudioOutputDevices(outputs);
+                const outputs = showAudioDevices(await navigator.mediaDevices.enumerateDevices(), supportsSinkId);
                 setAudioOutputsUnnamed(!ask && microphoneUnheard && !audioOff && supportsSinkId && outputs.length === 0);
             } catch (err) {
                 const error = err instanceof Error ? err : new Error(String(err));
@@ -660,7 +684,7 @@ export function useStreamSettings() {
                 setIsLoadingAudioDevices(false);
             }
         })();
-    }, [isWebrtc, microphoneUnheard, audioOff]);
+    }, [isWebrtc, microphoneUnheard, audioOff, showAudioDevices]);
     const askForAudioOutputs = useCallback(() => ensureAudioDevices(true), [ensureAudioDevices]);
 
     const selectAudioDevice = (context: "input" | "output", deviceId: string) => {
@@ -936,7 +960,7 @@ export function useStreamSettings() {
         audioBitRate, audioBitrateChoices,
         setAudioBitRate: (value: number) => storeAndPost('audio_bitrate', value, setAudioBitRate),
         audioInputDevices, audioOutputDevices, selectedInputDeviceId, selectedOutputDeviceId, isOutputSelectionSupported,
-        audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, audioOutputsUnnamed, askForAudioOutputs, selectAudioDevice,
+        audioDeviceError, isLoadingAudioDevices, ensureAudioDevices, relistAudioDevices, audioOutputsUnnamed, askForAudioOutputs, selectAudioDevice,
         antiAliasing, toggleAntiAliasing,
         useBrowserCursors: effectiveCursor !== null ? effectiveCursor : useBrowserCursors,
         /**
