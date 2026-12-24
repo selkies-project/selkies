@@ -221,6 +221,19 @@ fn copied(text: &str) -> ClipboardEvent {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_flipping_faster_than_imports_finish_is_still_shown() {
+    let rig = Rig::start(1);
+    rig.on_host(|stand, _| stand.import_time = Duration::from_millis(40))
+        .await;
+    for _ in 0..50 {
+        rig.display.push(page(0));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let shown = rig.on_host(|stand, _| stand.frames).await;
+    assert!(shown >= 10, "{shown} of 50 flips were shown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_display_that_left_comes_back() {
     let rig = Rig::start(2);
     let plug = |_: &mut Stand, dh: &DisplayHandle| -> GlobalId {

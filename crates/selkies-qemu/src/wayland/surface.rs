@@ -13,7 +13,7 @@
 //! without compositing. Damage updates are batched into one commit per console; a new scanout
 //! always damages the full buffer when earlier damage was superseded.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -66,14 +66,37 @@ pub(crate) struct OutputInfo {
     pub(crate) scale: i32,
 }
 
-struct PendingDmabuf {
-    console: u32,
-    generation: u64,
+/// A DMA-BUF scanout as QEMU described it.
+struct DmabufScanout {
     fds: Vec<OwnedFd>,
-    width: u32,
-    height: u32,
-    crop: Option<(u32, u32, u32, u32)>,
+    offsets: Vec<u32>,
+    strides: Vec<u32>,
+    /// The part of the buffer the console shows: `(x, y, width, height)`.
+    shown: (u32, u32, u32, u32),
+    backing: (i32, i32),
+    fourcc: u32,
+    modifier: u64,
     y0_top: bool,
+}
+
+impl DmabufScanout {
+    fn cropped(&self) -> bool {
+        let (x, y, width, height) = self.shown;
+        (x, y) != (0, 0)
+            || (i32::try_from(width), i32::try_from(height))
+                != (Ok(self.backing.0), Ok(self.backing.1))
+    }
+}
+
+/// One console's DMA-BUFs on their way to a `wl_buffer`: one import at a time, and the newest
+/// scanout behind it, so a guest that flips faster than the compositor imports is shown at the
+/// compositor's pace and leaves no backlog.
+#[derive(Default)]
+struct DmabufImports {
+    importing: Option<(u64, DmabufScanout)>,
+    waiting: Option<DmabufScanout>,
+    /// The newest scanout was refused, so damage to it belongs to no buffer on the surface.
+    refused: bool,
 }
 
 /// Complete state dispatched on one Wayland connection.
@@ -87,9 +110,7 @@ pub(crate) struct WaylandState {
     dmabuf_formats: HashSet<u32>,
     dmabuf_modifiers: HashSet<(u32, u64)>,
     next_dmabuf_id: u64,
-    pending_dmabufs: HashMap<u64, PendingDmabuf>,
-    dmabuf_generation: [u64; 2],
-    dmabuf_scanout_failed: [bool; 2],
+    dmabuf_imports: [DmabufImports; 2],
     pub(crate) viewporter: Option<WpViewporter>,
     pub(crate) subcompositor: Option<WlSubcompositor>,
     pub(crate) single_pixel: Option<WpSinglePixelBufferManagerV1>,
@@ -140,9 +161,7 @@ impl WaylandState {
             dmabuf_formats: HashSet::new(),
             dmabuf_modifiers: HashSet::new(),
             next_dmabuf_id: 0,
-            pending_dmabufs: HashMap::new(),
-            dmabuf_generation: [0; 2],
-            dmabuf_scanout_failed: [false; 2],
+            dmabuf_imports: Default::default(),
             viewporter: None,
             subcompositor: None,
             single_pixel: None,
@@ -376,33 +395,20 @@ impl WaylandState {
         (width, height)
     }
 
-    fn bump_dmabuf_generation(&mut self, console: u32) -> u64 {
+    /// Forgets the console's imports: what they would show has been replaced.
+    fn drop_dmabuf_imports(&mut self, console: u32) {
         if let Some(slot) = console_slot(console) {
-            self.dmabuf_scanout_failed[slot] = false;
-            self.dmabuf_generation[slot] = self.dmabuf_generation[slot].wrapping_add(1);
-            self.dmabuf_generation[slot]
-        } else {
-            0
+            self.dmabuf_imports[slot] = DmabufImports::default();
         }
     }
 
-    fn mark_dmabuf_failed(&mut self, console: u32) {
-        if let Some(slot) = console_slot(console) {
-            self.dmabuf_scanout_failed[slot] = true;
-        }
-    }
-
+    /// Whether damage to the console's DMA-BUF is for a buffer the surface does not hold: one
+    /// still being imported, which is then shown whole, or one that was refused.
     fn dmabuf_update_blocked(&self, console: u32) -> bool {
-        let Some(slot) = console_slot(console) else {
-            return false;
-        };
-        if self.dmabuf_scanout_failed[slot] {
-            return true;
-        }
-        let generation = self.dmabuf_generation[slot];
-        self.pending_dmabufs
-            .values()
-            .any(|pending| pending.console == console && pending.generation == generation)
+        console_slot(console).is_some_and(|slot| {
+            let imports = &self.dmabuf_imports[slot];
+            imports.refused || imports.importing.is_some()
+        })
     }
 
     fn dmabuf_format_supported(&self, fourcc: u32, modifier: u64) -> bool {
@@ -447,7 +453,7 @@ impl WaylandState {
                 format,
                 damage,
             } => {
-                self.bump_dmabuf_generation(console);
+                self.drop_dmabuf_imports(console);
                 let damage = self.take_scanout_damage(console, damage);
                 self.handle_scanout_map(
                     console, fd, backing_id, offset, width, height, stride, format, damage, queue,
@@ -464,7 +470,7 @@ impl WaylandState {
                 format,
                 data,
             } => {
-                self.bump_dmabuf_generation(console);
+                self.drop_dmabuf_imports(console);
                 self.clear_damage(console);
                 self.handle_scanout_inline(console, width, height, stride, format, &data, queue);
             }
@@ -491,24 +497,27 @@ impl WaylandState {
                 y0_top,
             } => {
                 self.clear_damage(console);
+                let (Ok(backing_width), Ok(backing_height)) =
+                    (i32::try_from(backing_width), i32::try_from(backing_height))
+                else {
+                    return;
+                };
                 self.handle_dmabuf(
                     console,
-                    fds,
-                    offsets,
-                    strides,
-                    (x, y, width, height),
-                    (backing_width, backing_height),
-                    fourcc,
-                    modifier,
-                    y0_top,
+                    DmabufScanout {
+                        fds,
+                        offsets,
+                        strides,
+                        shown: (x, y, width, height),
+                        backing: (backing_width, backing_height),
+                        fourcc,
+                        modifier,
+                        y0_top,
+                    },
                     queue,
                 );
             }
             DisplayEvent::UpdateDmabuf { console, damage } => {
-                // While an async `params.create()` is in flight or after the latest DMA-BUF
-                // scanout on this console was rejected, do not commit damage against a stale
-                // previous buffer; a successful `Created` attaches the new buffer with full-frame
-                // damage.
                 if !self.dmabuf_update_blocked(console) {
                     self.damage_active(console, damage, true, queue);
                 }
@@ -838,31 +847,12 @@ impl WaylandState {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "QEMU scanout geometry is passed directly without a per-frame wrapper allocation"
-    )]
-    fn handle_dmabuf(
-        &mut self,
-        console: u32,
-        fds: Vec<OwnedFd>,
-        offsets: Vec<u32>,
-        strides: Vec<u32>,
-        crop: (u32, u32, u32, u32),
-        backing: (u32, u32),
-        fourcc: u32,
-        modifier: u64,
-        y0_top: bool,
-        queue: &QueueHandle<Self>,
-    ) {
-        let generation = self.bump_dmabuf_generation(console);
-        let Some(dmabuf) = self
-            .dmabuf
-            .as_ref()
-            .filter(|proxy| proxy.version() >= 2)
-            .cloned()
-        else {
-            self.mark_dmabuf_failed(console);
+    fn handle_dmabuf(&mut self, console: u32, scanout: DmabufScanout, queue: &QueueHandle<Self>) {
+        let Some(slot) = console_slot(console) else {
+            return;
+        };
+        self.dmabuf_imports[slot].refused = true;
+        if !self.has_dmabuf() {
             if !self.dmabuf_warned {
                 self.dmabuf_warned = true;
                 warn!(
@@ -871,72 +861,81 @@ impl WaylandState {
                 );
             }
             return;
-        };
-        if !self.dmabuf_format_supported(fourcc, modifier) {
-            self.mark_dmabuf_failed(console);
+        }
+        if !self.dmabuf_format_supported(scanout.fourcc, scanout.modifier) {
             warn!(
                 target: "wayland",
-                "console {console} DMA-BUF fourcc=0x{fourcc:08x} modifier=0x{modifier:016x} not advertised by compositor; ignoring"
+                "console {console} DMA-BUF fourcc=0x{:08x} modifier=0x{:016x} not advertised by compositor; ignoring",
+                scanout.fourcc,
+                scanout.modifier
             );
             return;
         }
-        let cropped = crop.0 != 0 || crop.1 != 0 || crop.2 != backing.0 || crop.3 != backing.1;
-        if cropped && self.viewporter.is_none() {
-            self.mark_dmabuf_failed(console);
+        if scanout.cropped() && self.viewporter.is_none() {
             warn!(
                 target: "wayland",
                 "console {console} cropped DMA-BUF requires wp_viewporter"
             );
             return;
         }
-        let (Ok(backing_width), Ok(backing_height)) =
-            (i32::try_from(backing.0), i32::try_from(backing.1))
-        else {
-            self.mark_dmabuf_failed(console);
+        self.dmabuf_imports[slot].refused = false;
+        if self.dmabuf_imports[slot].importing.is_some() {
+            self.dmabuf_imports[slot].waiting = Some(scanout);
+        } else {
+            self.import_dmabuf(slot, scanout, queue);
+        }
+    }
+
+    /// Asks the compositor for a `wl_buffer` of the scanout. `create` rather than
+    /// `create_immed`, so a refused DMA-BUF is answered `failed` and never attached.
+    fn import_dmabuf(&mut self, slot: usize, scanout: DmabufScanout, queue: &QueueHandle<Self>) {
+        let Some(dmabuf) = self.dmabuf.as_ref() else {
             return;
         };
         self.next_dmabuf_id = self.next_dmabuf_id.wrapping_add(1);
-        let request_id = self.next_dmabuf_id;
-        let params = dmabuf.create_params(queue, request_id);
-        let modifier_high = (modifier >> 32) as u32;
-        let modifier_low = modifier as u32;
-        for (plane, fd) in fds.iter().enumerate() {
-            let Ok(plane_index) = u32::try_from(plane) else {
-                params.destroy();
-                self.mark_dmabuf_failed(console);
-                return;
-            };
+        let params = dmabuf.create_params(queue, self.next_dmabuf_id);
+        let planes = scanout
+            .fds
+            .iter()
+            .zip(&scanout.offsets)
+            .zip(&scanout.strides);
+        for (index, ((fd, &offset), &stride)) in (0..).zip(planes) {
             params.add(
                 fd.as_fd(),
-                plane_index,
-                offsets[plane],
-                strides[plane],
-                modifier_high,
-                modifier_low,
+                index,
+                offset,
+                stride,
+                (scanout.modifier >> 32) as u32,
+                scanout.modifier as u32,
             );
         }
-        self.pending_dmabufs.insert(
-            request_id,
-            PendingDmabuf {
-                console,
-                generation,
-                fds,
-                width: crop.2,
-                height: crop.3,
-                crop: cropped.then_some(crop),
-                y0_top,
-            },
-        );
-        // Use asynchronous `create` instead of `create_immed` so a rejected DMA-BUF emits
-        // `Failed` without attaching or committing a destroyed `wl_buffer`. Use
-        // `wl_surface.set_buffer_transform(Flipped180)` for `y0_top == true` instead of the
-        // deprecated `YInvert` flag so GLES compositors and direct-scanout checks see it explicitly.
+        // `y0_top` becomes a buffer transform on the surface, which direct scanout checks see;
+        // the `y_invert` flag is one few compositors take.
         params.create(
-            backing_width,
-            backing_height,
-            fourcc,
+            scanout.backing.0,
+            scanout.backing.1,
+            scanout.fourcc,
             zwp_linux_buffer_params_v1::Flags::empty(),
         );
+        self.dmabuf_imports[slot].importing = Some((self.next_dmabuf_id, scanout));
+    }
+
+    /// The console and scanout of a finished import, unless something replaced it meanwhile.
+    /// The scanout waiting behind it is sent on its way.
+    fn finish_dmabuf_import(
+        &mut self,
+        id: u64,
+        queue: &QueueHandle<Self>,
+    ) -> Option<(usize, DmabufScanout)> {
+        let slot = self
+            .dmabuf_imports
+            .iter()
+            .position(|imports| imports.importing.as_ref().is_some_and(|(i, _)| *i == id))?;
+        let (_, scanout) = self.dmabuf_imports[slot].importing.take()?;
+        if let Some(next) = self.dmabuf_imports[slot].waiting.take() {
+            self.import_dmabuf(slot, next, queue);
+        }
+        Some((slot, scanout))
     }
 
     fn install_buffer(
@@ -977,7 +976,7 @@ impl WaylandState {
     }
 
     fn disable(&mut self, console: u32) {
-        self.bump_dmabuf_generation(console);
+        self.drop_dmabuf_imports(console);
         self.clear_damage(console);
         if let Some(slot) = console_slot(console) {
             if let Some(buffer) = self.pending_buffers[slot].take() {
@@ -1148,7 +1147,6 @@ impl WaylandState {
 
 impl Drop for WaylandState {
     fn drop(&mut self) {
-        self.pending_dmabufs.clear();
         self.clipboard.destroy();
         if let Some(pointer) = self.relative_pointer.take() {
             pointer.destroy();
@@ -1994,52 +1992,45 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u64> for WaylandState {
         _connection: &Connection,
         queue: &QueueHandle<Self>,
     ) {
-        let pending = state.pending_dmabufs.remove(request_id);
         params.destroy();
+        let finished = state.finish_dmabuf_import(*request_id, queue);
         match event {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
-                let Some(pending) = pending else {
+                let Some((slot, scanout)) = finished else {
                     buffer.destroy();
                     return;
                 };
-                if console_slot(pending.console)
-                    .is_some_and(|slot| state.dmabuf_generation[slot] != pending.generation)
-                {
-                    buffer.destroy();
-                    return;
-                }
                 let busy = buffer
                     .data::<BufferBusy>()
                     .cloned()
                     .unwrap_or_else(new_buffer_busy);
-                let (width, height) = (pending.width, pending.height);
-                let cropped = pending.crop.is_some();
+                let (_, _, width, height) = scanout.shown;
+                let crop = scanout.cropped().then_some(scanout.shown);
+                debug!(
+                    target: "wayland",
+                    "console {slot} DMA-BUF scanout imported ({width}x{height}, cropped={})",
+                    crop.is_some()
+                );
                 state.install_buffer(
-                    pending.console,
+                    slot as u32,
                     ActiveBuffer::Dmabuf {
-                        _fds: pending.fds,
+                        _fds: scanout.fds,
                         buffer,
                         busy,
                         width,
                         height,
-                        crop: pending.crop,
-                        y0_top: pending.y0_top,
+                        crop,
+                        y0_top: scanout.y0_top,
                     },
                     None,
                     queue,
                 );
-                debug!(
-                    target: "wayland",
-                    "console {} DMA-BUF scanout attached ({width}x{height}, cropped={cropped})",
-                    pending.console
-                );
             }
             zwp_linux_buffer_params_v1::Event::Failed => {
-                if let Some(pending) = pending
-                    && console_slot(pending.console)
-                        .is_some_and(|slot| state.dmabuf_generation[slot] == pending.generation)
+                if let Some((slot, _)) = finished
+                    && state.dmabuf_imports[slot].importing.is_none()
                 {
-                    state.mark_dmabuf_failed(pending.console);
+                    state.dmabuf_imports[slot].refused = true;
                 }
                 warn!(target: "wayland", "compositor rejected a DMA-BUF scanout");
             }
@@ -2139,31 +2130,28 @@ mod tests {
     fn update_dmabuf_is_suppressed_while_pending_or_after_rejection() {
         let (sender, _receiver) = mpsc::channel(4);
         let mut state = WaylandState::new(2, sender, None);
-        let generation = state.bump_dmabuf_generation(0);
         assert!(!state.dmabuf_update_blocked(0));
-        state.pending_dmabufs.insert(
-            1,
-            PendingDmabuf {
-                console: 0,
-                generation,
-                fds: Vec::new(),
-                width: 1920,
-                height: 1080,
-                crop: None,
-                y0_top: false,
-            },
-        );
+        let scanout = DmabufScanout {
+            fds: Vec::new(),
+            offsets: Vec::new(),
+            strides: Vec::new(),
+            shown: (0, 0, 1920, 1080),
+            backing: (1920, 1080),
+            fourcc: 0x3432_5258,
+            modifier: 0,
+            y0_top: false,
+        };
+        state.dmabuf_imports[0].importing = Some((1, scanout));
         assert!(state.dmabuf_update_blocked(0));
         assert!(!state.dmabuf_update_blocked(1));
-        // A newer scanout generation invalidates stale in-flight entries for pending checks.
-        state.bump_dmabuf_generation(0);
+        // Another kind of scanout replaces what was on its way.
+        state.drop_dmabuf_imports(0);
         assert!(!state.dmabuf_update_blocked(0));
-        // A rejected scanout (unsupported format pre-filter or compositor Failed event) keeps
-        // UpdateDmabuf blocked until the next scanout generation arrives.
-        state.mark_dmabuf_failed(0);
+        // A refused scanout keeps its damage off the surface until the next one.
+        state.dmabuf_imports[0].refused = true;
         assert!(state.dmabuf_update_blocked(0));
         assert!(!state.dmabuf_update_blocked(1));
-        state.bump_dmabuf_generation(0);
+        state.drop_dmabuf_imports(0);
         assert!(!state.dmabuf_update_blocked(0));
     }
 }
