@@ -50,7 +50,7 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
-use crate::event::{ClipboardEvent, Damage, DisplayEvent, InputEvent};
+use crate::event::{Damage, DisplayEvent, InputEvent};
 use crate::wayland::buffer::{
     BufferBusy, InlineShmBuffer, InlineShmPair, ScanoutBufferKey, ScanoutMapPool, blit_rows,
     clamp_damage, inline_wl_format, native_wl_format, new_buffer_busy, pool_size,
@@ -154,7 +154,7 @@ impl WaylandState {
     pub(crate) fn new(
         console_count: u32,
         input_tx: mpsc::Sender<InputEvent>,
-        clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+        clipboard: bool,
     ) -> Self {
         Self {
             compositor: None,
@@ -172,7 +172,7 @@ impl WaylandState {
             single_pixel: None,
             black_buffer: None,
             relative_pointer_manager: None,
-            clipboard: WaylandClipboard::new(clipboard_to_qemu),
+            clipboard: WaylandClipboard::new(clipboard),
             surfaces: std::array::from_fn(|_| None),
             pending_buffers: std::array::from_fn(|_| None),
             scanout_pools: std::array::from_fn(|_| None),
@@ -2128,7 +2128,7 @@ mod tests {
     #[test]
     fn dmabuf_format_filter_respects_advertised_modifiers_and_allows_v4_feedback_only() {
         let (sender, _receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(1, sender, None);
+        let mut state = WaylandState::new(1, sender, false);
         const XRGB8888: u32 = 0x3432_5258;
         const ARGB8888: u32 = 0x3432_5241;
         const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
@@ -2153,7 +2153,7 @@ mod tests {
     #[test]
     fn update_dmabuf_is_suppressed_while_pending_or_after_rejection() {
         let (sender, _receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, None);
+        let mut state = WaylandState::new(2, sender, false);
         assert!(!state.dmabuf_update_blocked(0));
         let scanout = DmabufScanout {
             fds: Vec::new(),

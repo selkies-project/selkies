@@ -100,12 +100,6 @@ async fn run_once(
     } else {
         (None, None)
     };
-    let (clip_to_qemu_tx, clip_to_qemu_rx) = if config.clipboard {
-        let (tx, rx) = mpsc::channel::<ClipboardEvent>(16);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
 
     let audio_output = AudioOut::new();
     let microphone = Microphone::new(MICROPHONE_CAPACITY);
@@ -137,8 +131,6 @@ async fn run_once(
         }
     };
     config.consoles = u32::try_from(client.consoles().len()).unwrap_or(1).max(1);
-    let active_clip_to_qemu_tx = client.has_clipboard().then_some(clip_to_qemu_tx).flatten();
-    let active_clip_to_qemu_rx = client.has_clipboard().then_some(clip_to_qemu_rx).flatten();
     let active_clip_from_qemu_rx = client
         .has_clipboard()
         .then_some(clip_to_wayland_rx)
@@ -169,7 +161,6 @@ async fn run_once(
                 &config,
                 &mut display_receiver,
                 input,
-                active_clip_to_qemu_tx,
                 active_clip_from_qemu_rx,
                 task_shutdown,
             )
@@ -180,11 +171,7 @@ async fn run_once(
         let client = Arc::clone(&client);
         async move {
             client
-                .run_input(
-                    input_receiver,
-                    active_clip_to_qemu_rx,
-                    task_shutdown_receiver,
-                )
+                .run_input(input_receiver, task_shutdown_receiver)
                 .await
         }
     });

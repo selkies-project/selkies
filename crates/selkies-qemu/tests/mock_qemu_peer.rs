@@ -13,7 +13,7 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use selkies_qemu::config::{Action, AudioMode, Config};
 use selkies_qemu::dbus::audio::{AudioOut, MICROPHONE_CAPACITY, Microphone};
@@ -821,11 +821,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
         let (shutdown_sender, shutdown_receiver) = watch::channel(false);
         let input_task = tokio::spawn({
             let client = Arc::clone(&client);
-            async move {
-                client
-                    .run_input(input_receiver, None, shutdown_receiver)
-                    .await
-            }
+            async move { client.run_input(input_receiver, shutdown_receiver).await }
         });
         input_sender
             .send(InputEvent::Key {
@@ -1162,11 +1158,7 @@ async fn keyboard_focus_routes_to_secondary_and_shutdown_releases_owner() {
         let (shutdown_sender, shutdown_receiver) = watch::channel(false);
         let input_task = tokio::spawn({
             let client = Arc::clone(&client);
-            async move {
-                client
-                    .run_input(input_receiver, None, shutdown_receiver)
-                    .await
-            }
+            async move { client.run_input(input_receiver, shutdown_receiver).await }
         });
 
         input_sender
@@ -1256,7 +1248,7 @@ async fn a_caps_lock_left_on_in_the_guest_is_taken_back() {
         .unwrap();
         let state = client.console_state();
         let (input, receiver) = mpsc::channel(32);
-        tokio::spawn(async move { client.run_input(receiver, None, stopped).await });
+        tokio::spawn(async move { client.run_input(receiver, stopped).await });
         let tap = async |code| {
             for pressed in [true, false] {
                 let key = InputEvent::Key {
@@ -1383,7 +1375,6 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
         let peer = MockPeer::start(&[0]);
         let (display_sender, _display_receiver) = display_channel();
         let (clip_to_wayland_tx, mut clip_to_wayland_rx) = mpsc::channel(8);
-        let (clip_to_qemu_tx, clip_to_qemu_rx) = mpsc::channel(8);
         let (_stop_tx, stop_rx) = watch::channel(false);
         let client = Arc::new(
             QemuClient::connect(
@@ -1399,25 +1390,28 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
         );
         assert!(client.has_clipboard());
 
-        let (_input_tx, input_rx) = mpsc::channel(8);
+        let (input_tx, input_rx) = mpsc::channel(8);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let input_task = tokio::spawn({
             let client = Arc::clone(&client);
-            async move {
-                client
-                    .run_input(input_rx, Some(clip_to_qemu_rx), shutdown_rx)
-                    .await
-            }
+            async move { client.run_input(input_rx, shutdown_rx).await }
         });
 
-        // Wayland -> QEMU grab + guest Request callback
-        clip_to_qemu_tx
-            .send(ClipboardEvent::SetText {
+        // Wayland -> QEMU grab, ahead of the key pressed after it, + guest Request callback
+        let copied = Instant::now();
+        for event in [
+            InputEvent::Clipboard(ClipboardEvent::SetText {
                 selection: CLIPBOARD_SELECTION_CLIPBOARD,
                 text: "from-browser".to_owned(),
-            })
-            .await
-            .unwrap();
+            }),
+            InputEvent::Key {
+                console: 0,
+                evdev_code: 47,
+                pressed: true,
+            },
+        ] {
+            input_tx.send(event).await.unwrap();
+        }
         assert_eq!(
             peer.next_input().await,
             Observed::ClipboardGrab {
@@ -1425,6 +1419,14 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
                 serial: 0,
                 mimes: vec![CLIPBOARD_MIME_UTF8.to_owned()],
             }
+        );
+        assert!(matches!(
+            peer.next_input().await,
+            Observed::Key { pressed: true, .. }
+        ));
+        assert!(
+            copied.elapsed() >= Duration::from_millis(20),
+            "the guest's agent had no time to take the copy"
         );
         let control = peer.state.control.get().unwrap();
         let reply = control
@@ -1442,7 +1444,7 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
         assert_eq!(data, b"from-browser");
 
         // QEMU -> Wayland grab triggers client Request and delivers SetText
-        *peer.state.guest_clipboard.lock().await = "from-guest".to_owned();
+        *peer.state.guest_clipboard.lock().await = "from-guest\0".to_owned();
         control
             .call_method(
                 None::<()>,
@@ -1653,11 +1655,10 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
         let (input_sender, input_receiver) = mpsc::channel(32);
         let input_client = Arc::clone(&client);
         let input_shutdown = stop_rx.clone();
-        let input_task = tokio::spawn(async move {
-            input_client
-                .run_input(input_receiver, None, input_shutdown)
-                .await
-        });
+        let input_task =
+            tokio::spawn(
+                async move { input_client.run_input(input_receiver, input_shutdown).await },
+            );
 
         // Hold both a key and a mouse button, then drop pointer capability: only the button
         // is released; the held key remains pressed until shutdown.
