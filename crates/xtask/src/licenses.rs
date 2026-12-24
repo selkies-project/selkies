@@ -173,6 +173,12 @@ const ROLES: &[Role] = &[
         notes: "",
     },
     Role {
+        crates: &["selkies-confine"],
+        how: "the confinement of the paths requests name, in this repository under \
+              `crates/selkies-confine`",
+        notes: "",
+    },
+    Role {
         crates: &["selkies-wm"],
         how: "the window manager and desktop session `--wm` and `--desktop` run, in this \
               repository under `crates/selkies-wm`",

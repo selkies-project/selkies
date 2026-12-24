@@ -4112,6 +4112,7 @@ dependencies = [
  "regex",
  "rmp-serde",
  "rustls",
+ "selkies-confine",
  "selkies-draw",
  "selkies-qemu",
  "selkies-rtc",
@@ -4135,6 +4136,15 @@ dependencies = [
  "xxhash-rust",
  "zbus",
  "zip",
+]
+
+[[package]]
+name = "selkies-confine"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "nix 0.32.0",
+ "tempfile",
 ]
 
 [[package]]

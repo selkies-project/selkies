@@ -25,6 +25,7 @@ path = "src/main.rs"
 [dependencies]
 pixelflux.workspace = true
 pcmflux.workspace = true
+selkies-confine = { path = "../selkies-confine" }
 selkies-rtc = { path = "../selkies-rtc" }
 log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -94,6 +95,8 @@ mime_guess = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+# The instant between the confinement's check and the act, where the route tests swap a name
+selkies-confine = { path = "../selkies-confine", features = ["seam"] }
 # A paused clock for what waits minutes on a page that is gone
 tokio = { version = "1", features = ["test-util"] }
 # The tests compile build/web_bundle.rs, which tags files by their xxh3 hash

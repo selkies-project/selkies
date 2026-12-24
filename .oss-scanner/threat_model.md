@@ -197,7 +197,7 @@
   task every client depends on); native decoder and FFI memory safety, RED bounds, Computer-Use token checks, and
   peer-controlled sizes in pixelflux and pcmflux; the interposers' C code; file upload and download confinement:
   the paths the file routes take (the file manager's, a recording's, a printed document's, a catalog icon's) resolve
-  through `FileRoot` (`files/confine.rs`) to a `Confined` path under their root, what a route serves, lists, takes,
+  through `FileRoot` (`crates/selkies-confine`) to a `Confined` path under their root, what a route serves, lists, takes,
   or records into is opened from it by descriptor (`FileRoot::pin`, `pin_parent`, `open_dir_fd`) and never looked
   up by name again, so a link swapped in after the check cannot lead it out; a recording creates each of its files
   new (`O_EXCL`) there, at the first free name where the one asked for is taken, so it writes over no file, a start

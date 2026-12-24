@@ -5,7 +5,8 @@ stack, `crates/pixelflux` its screen-capture and video-encode library, `crates/p
 library, `crates/selkies-wm` the window manager the server runs under `--wm` (the window policy of pixelflux's
 compositor on Wayland, an x11rb manager on X11), `crates/selkies-draw` the one rasterizer the window manager's frames
 and menus and the desktop shell draw with, and `crates/selkies-desktop` that shell, its own binary the server starts
-under `--desktop`; `crates/selkies-qemu` is the QEMU D-Bus display, input, clipboard, and audio client library
+under `--desktop`; `crates/selkies-confine` holds the paths requests name to their roots; `crates/selkies-qemu` is
+the QEMU D-Bus display, input, clipboard, and audio client library
 integrated into the `selkies` binary as `selkies qemu`; `crates/selkies-turn-rest` is the TURN REST credential service the `turn-rest` image runs, a binary
 of its own that shares none of the server's code, `crates/selkies-suites` the integration suites that drive a built
 server as a black box and the harness they share, and `crates/xtask` the repository's own tooling (`cargo xtask`: the
@@ -240,8 +241,8 @@ a change that adds a route, a message verb, or a filesystem sink takes the step 
   rule both call, as a display id is to `selkies_rtc::signaling::valid_display_id`. The viewer's and the
   collaborator's sets are pinned by `the_viewer_and_collaborator_sets_are_pinned`; widening them is a maintainer's
   call. Adding a verb: give it an entry, which `every_dispatched_verb_has_an_entry` asks for.
-- Paths. A path a request or message names reaches the filesystem only as a `files::confine::Confined` that a
-  `FileRoot` made, and what a route serves, lists, removes, or records into is opened from it by descriptor
+- Paths. A path a request or message names reaches the filesystem only as a `Confined` that a `FileRoot` made
+  (`crates/selkies-confine`), and what a route serves, lists, removes, or records into is opened from it by descriptor
   (`FileRoot::pin`, `pin_parent`, `open_dir_fd`), never looked up by name again; a file response takes a `Pinned`,
   never a path. A recording writes over no file: pixelflux creates each of its files new (`O_EXCL`) in the pinned
   directory, at the first free name where the one asked for is taken (`Existing::Keep`), and reports the name it
@@ -346,7 +347,8 @@ boundary. Everywhere else, they hold.
   compositor, input injection, screenshots, recording). `pcmflux`: audio capture, encode, and decode.
   `selkies-rtc`: the WebRTC transport. `selkies`: serving and access (HTTP, TLS, tokens, roles), settings,
   sessions, and the orchestration of the others. `selkies-wm`: window policy. `selkies-draw`: rasterization.
-  `selkies-desktop`: the shell. `selkies-qemu`: QEMU D-Bus scanouts, input, clipboard, and audio, presented through
+  `selkies-desktop`: the shell. `selkies-confine`: paths under a root. `selkies-qemu`: QEMU D-Bus scanouts, input,
+  clipboard, and audio, presented through
   the session compositor and integrated into the `selkies` executable under `selkies qemu`. A library crate knows no
   HTTP, authentication, or setting names: the server reads its settings and passes values in.
 - Dependencies point one way: the server depends on the libraries, never the reverse, and no crate reaches into

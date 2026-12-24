@@ -54,6 +54,7 @@ dependency of the workspace's crates, by what it does:
 | `pixelflux` | MPL-2.0 | weak copyleft | screen capture and video encoding, over the native libraries below | see [pixelflux's LICENSES.md](https://github.com/selkies-project/selkies/blob/main/crates/pixelflux/LICENSES.md) |
 | `pcmflux` | MPL-2.0 | weak copyleft | audio capture and Opus encoding, over libpulse and libopus | see [pcmflux's LICENSES.md](https://github.com/selkies-project/selkies/blob/main/crates/pcmflux/LICENSES.md) |
 | `selkies-rtc` | MPL-2.0 | weak copyleft | the WebRTC stack, in this repository under `crates/selkies-rtc` |  |
+| `selkies-confine` | MPL-2.0 | weak copyleft | the confinement of the paths requests name, in this repository under `crates/selkies-confine` |  |
 | `selkies-wm` | MPL-2.0 | weak copyleft | the window manager and desktop session `--wm` and `--desktop` run, in this repository under `crates/selkies-wm` |  |
 | `selkies-draw` | MPL-2.0 | weak copyleft | the desktop entries the window manager's menus launch, in this repository under `crates/selkies-draw` |  |
 | `selkies-qemu` | MPL-2.0 | weak copyleft | the QEMU display client `selkies qemu` runs, in this repository under `crates/selkies-qemu` |  |
@@ -133,7 +134,7 @@ Most crates in either graph, the dependencies of pixelflux and pcmflux included,
 | ISC | permissive | `libloading`, `rustls-webpki`, `untrusted` |
 | Unicode-3.0 | permissive | `icu_collections`, `icu_locale_core`, `icu_normalizer`, `icu_normalizer_data`, `icu_properties`, `icu_properties_data`, `icu_provider`, `litemap`, `potential_utf`, `tinystr`, `writeable`, `yoke`, `yoke-derive`, `zerofrom`, `zerofrom-derive`, `zerotrie`, `zerovec`, `zerovec-derive` |
 | Zlib | permissive | `foldhash`, `slotmap`, `zlib-rs` |
-| MPL-2.0 | weak copyleft | `pcmflux`, `pelorus`, `pixelflux`, `selkies`, `selkies-draw`, `selkies-qemu`, `selkies-rtc`, `selkies-turn-rest`, `selkies-wm` |
+| MPL-2.0 | weak copyleft | `pcmflux`, `pelorus`, `pixelflux`, `selkies`, `selkies-confine`, `selkies-draw`, `selkies-qemu`, `selkies-rtc`, `selkies-turn-rest`, `selkies-wm` |
 
 <!-- check-licenses:end rust-licenses -->
 

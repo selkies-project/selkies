@@ -11,6 +11,7 @@ members = [
     "crates/selkies-rtc",
     "crates/pixelflux",
     "crates/pcmflux",
+    "crates/selkies-confine",
     "crates/selkies-wm",
     "crates/selkies-draw",
     "crates/selkies-desktop",
