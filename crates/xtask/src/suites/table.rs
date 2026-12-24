@@ -996,7 +996,14 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/encoders.spec.ts",
         tier: "e2e",
         timeout: 900,
-        selectors: &["ws-x11", "wr-x11", "ws-wl", "wr-wl", "jpeg return"],
+        selectors: &[
+            "ws-x11",
+            "wr-x11",
+            "ws-wl",
+            "wr-wl",
+            "jpeg return",
+            "jpeg restart",
+        ],
         name: None,
     },
     Suite {

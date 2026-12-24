@@ -11,7 +11,10 @@
  * image decoder whose decodes land when the audit says, so it is pinned that a
  * decode still in flight as the stream leaves JPEG is let go without a trace:
  * nothing of it is drawn, no timer waits on it, and back on JPEG a lone stripe
- * is presented with no later frame to push it out.
+ * is presented with no later frame to push it out. Frame ids start over with a
+ * stream, so a row's order is its arrival's: a restarted stream's low ids are
+ * drawn, whatever of the old one came before them, and a decode that lands
+ * after a newer one of its row is not.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -112,6 +115,27 @@ presented.length = 0;
 stripe(port, 200, 0);
 await wait(300);
 check('back on JPEG, one stripe and then a still screen is presented', JSON.stringify(presented) === '[200]', presented);
+
+await frame(port, 220);
+presented.length = 0;
+for (let id = 0; id < 3; id++) await frame(port, id);
+check('a restarted stream is shown from its first frame', JSON.stringify(presented) === '[0,1,2]', presented);
+
+hold = true;
+stripe(port, 3, 0);
+hold = false;
+stripe(port, 0, 0);
+await wait(20);
+presented.length = 0;
+const before = screen.draws;
+for (const land of held.splice(0)) land();
+await wait(20);
+check('a row that lands after a newer one of its place is dropped', open === 0 && !presented.includes(3), { presented, drawn: screen.draws - before, open });
+
+await frame(port, 230);
+presented.length = 0;
+await frame(wire(2), 5);
+check('a new socket is shown from its first frame', JSON.stringify(presented) === '[5]', presented);
 
 console.log(`[worker-stripes] ${failed ? 'FAILED' : 'OK'}`);
 process.exit(failed ? 1 : 0);

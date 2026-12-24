@@ -21,6 +21,9 @@
 // return: over WebSockets a session leaves jpeg while the screen moves, with
 //         stripes still in the worker's decoder, and comes back to it: what
 //         is painted last, with nothing after it, is on the screen.
+// restart: over WebSockets the tab of a jpeg session is hidden, which ends the
+//         stream, the screen changes and holds still, and the tab shows again:
+//         the new stream's one frame, its ids over again, is on the screen.
 //
 // The picture is two known colors painted on the server: X11 windows on the
 // test display, or the Wayland observer's surface filled with one and
@@ -41,7 +44,7 @@ import { Checks } from '../lib/checks.ts';
 import { openVideoSettings } from '../lib/dashboard.ts';
 import { encoderField, ENGINES, lastStreamLine, openPage, TURBO } from '../lib/encode.ts';
 import { Host } from '../lib/host.ts';
-import { Picture } from '../lib/picture.ts';
+import { near, Picture, sampleAt } from '../lib/picture.ts';
 import { waitWrVideo, waitWsVideo, within, type VideoSize } from '../lib/stream.ts';
 
 function waitVideo(page: Page, mode: string): Promise<VideoSize | null> {
@@ -293,6 +296,57 @@ async function blockReturn(host: Host, res: Checks): Promise<void> {
         await host.stop();
     }
 }
+
+/** Lets the suite hide the tab and show it, as a switch to another tab does. */
+const TAB_JS = `(() => {
+  let hidden = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+  window.addEventListener('test-tab', (e) => { hidden = e.detail; document.dispatchEvent(new Event('visibilitychange')); });
+})();`;
+
+async function blockRestart(host: Host, res: Checks): Promise<void> {
+    const { url } = await host.start({ label: 'restart', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg' } });
+    const picture = new Picture(host, false, true);
+    await picture.paint();
+    const [owner, page] = await openPage(url, 'websockets', 'chromium', TAB_JS);
+    const hide = (hidden: boolean): Promise<void> => within(page.evaluate((detail) => { window.dispatchEvent(new CustomEvent('test-tab', { detail })); }, hidden));
+    try {
+        res.check('restart: stream up', Boolean(await waitVideo(page, 'websockets')), '');
+        const divert = await waitDivert(page, true, 15, true);
+        res.check('restart: jpeg decodes in the video worker', divert.on && divert.rows > 1, divert);
+        const sample = await picture.wait(page, 10);
+        res.check('restart: the picture is on the screen', picture.matches(sample), sample);
+        await hide(true);
+        await sleep(1000);
+        await picture.clear();
+        await sleep(500);
+        await hide(false);
+        // Black where the first block was: the root is all there is.
+        let left: number[] | null = null;
+        for (const until = Date.now() + 5000; Date.now() < until;) {
+            left = (await sampleAt(page, [250, 200, 900, 600, 650, 200]))?.inside ?? null;
+            if (near(left, [0, 0, 0])) break;
+            await sleep(250);
+        }
+        res.check('restart: the returning tab shows the screen as it is', near(left, [0, 0, 0]), left);
+    } finally {
+        await owner.close();
+        await picture.clear();
+        await host.stop();
+    }
+}
+
+test('jpeg restart', async () => {
+    const res = new Checks('encoders-jpeg-restart');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await blockRestart(host, res);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
 
 test('jpeg return', async () => {
     const res = new Checks('encoders-jpeg-return');

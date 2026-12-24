@@ -2776,12 +2776,12 @@ const createChunkStamp = ${createChunkStamp.toString()};
 const createFrameFit = ${createFrameFit.toString()};
 const fitFrameToStream = createFrameFit();
 const chunkStamp = createChunkStamp();
-const JPEG_STRIPE_REORDER_WINDOW = ${JPEG_STRIPE_REORDER_WINDOW};
 let stripedOn = false, wirePort = null;
-let jpegLastRowId = {}, jpegRowHeights = {}, jpegPending = 0;
-// Stripes are numbered as they arrive. Those up to jpegEndedAt came before
-// striped mode last ended: their decodes still count out of jpegPending as
-// they land, and are never drawn.
+let jpegLastRow = {}, jpegRowHeights = {}, jpegPending = 0;
+// Stripes are numbered as they arrive, which is the order a row's are drawn
+// in: frame ids start over with every stream. Those up to jpegEndedAt came
+// before striped mode last ended: their decodes still count out of jpegPending
+// as they land, and are never drawn.
 let jpegArrivals = 0, jpegEndedAt = 0;
 let stripeBack = null, stripeBackCtx = null;
 let stripeGeomW = 0, stripeGeomH = 0, stripeGeomKnown = false;
@@ -2791,7 +2791,7 @@ let presentedFrames = 0, wireDimsW = 0, wireDimsH = 0;
 const stripeClock = createStripeClock();
 
 function closeStripeState() {
-  jpegLastRowId = {}; jpegRowHeights = {}; jpegEndedAt = jpegArrivals;
+  jpegLastRow = {}; jpegRowHeights = {}; jpegEndedAt = jpegArrivals;
   stripePendingId = null; stripeDirty = false; stripeBottom = false;
   if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
 }
@@ -2903,16 +2903,12 @@ function onJpegStripe(buffer, at) {
     jpegPending--;
     if (image && arrival <= jpegEndedAt) { try { image.close(); } catch (err) {} image = null; }
     if (!image) { stripeMaybePresent(); return; }
-    const last = jpegLastRowId[y];
-    if (last !== undefined) {
-      const behindBy = (last - frameId) & 0xFFFF;
-      if (behindBy > 0 && behindBy <= JPEG_STRIPE_REORDER_WINDOW) {
-        try { image.close(); } catch (err) {}
-        stripeMaybePresent();
-        return;
-      }
+    if (jpegLastRow[y] > arrival) {
+      try { image.close(); } catch (err) {}
+      stripeMaybePresent();
+      return;
     }
-    jpegLastRowId[y] = frameId;
+    jpegLastRow[y] = arrival;
     const h = image.displayHeight !== undefined ? image.displayHeight : image.height;
     jpegRowHeights[y] = h;
     stripeCompose(image, y, h, frameId, at);
@@ -3043,7 +3039,7 @@ self.onmessage = (e) => {
         // A real geometry change; the server keyframes it, so stale rows go.
         stripeBack = null; stripeBackCtx = null;
         stripeDirty = false; stripePendingId = null;
-        jpegLastRowId = {}; jpegRowHeights = {};
+        jpegLastRow = {}; jpegRowHeights = {};
       }
     }
     stripeGeomKnown = stripeGeomKnown || know;
