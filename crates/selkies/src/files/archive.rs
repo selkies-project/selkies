@@ -51,6 +51,9 @@ use crate::http::auth::Grant;
 pub const ARCHIVE_MAX_SOURCE_BYTES: u64 = 8 << 30;
 /// The most a folder archive's source can hold, in entries.
 pub const ARCHIVE_MAX_ENTRIES: usize = 100_000;
+/// The most directories deep a folder archive's source can go: the walk holds a descriptor and a
+/// stack frame for each.
+const ARCHIVE_MAX_DEPTH: usize = 256;
 /// A file at least this large is packed as a zip64 entry, so one that grows past the 4 GiB a
 /// plain entry can hold while it is read still packs; smaller ones stay plain entries, which
 /// every unzipper reads.
@@ -94,7 +97,7 @@ fn kind(st: &FileStat) -> SFlag {
 /// Every entry that is not a regular file, directories included, is counted in `others`, and
 /// the walk stops once it is past `max_others`: those carry no bytes and no zip entry, so the
 /// bounds `visit` keeps on the files would otherwise let a tree of nothing but directories be
-/// walked without end.
+/// walked without end. A tree deeper than [`ARCHIVE_MAX_DEPTH`] stops it the same way.
 fn walk(
     dir_fd: &OwnedFd,
     prefix: &Path,
@@ -128,6 +131,10 @@ fn walk(
         if !visit(dir_fd, &name, &prefix.join(&name), &st) {
             return false;
         }
+    }
+    if !subdirs.is_empty() && prefix.components().count() >= ARCHIVE_MAX_DEPTH {
+        *others = max_others + 1;
+        return false;
     }
     for name in subdirs {
         let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
@@ -403,6 +410,26 @@ mod tests {
             zip::ZipArchive::new(build_directory_archive(&open_dir(&mixed), 3).unwrap()).unwrap();
         assert_eq!(zip.len(), 3);
         assert_eq!(zip.by_name("a/f0").unwrap().size(), 1);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// Each directory down holds a descriptor and a stack frame of the walk.
+    #[test]
+    fn a_tree_too_deep_to_walk_is_refused() {
+        let work = tempfile_dir("archive-deep");
+        let mut dir = open_dir(&work);
+        for _ in 0..300 {
+            nix::sys::stat::mkdirat(dir.as_fd(), "d", Mode::S_IRWXU).unwrap();
+            let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+            dir = openat(dir.as_fd(), "d", flags, Mode::empty()).unwrap();
+        }
+        let top = open_dir(&work);
+        let (_, count) = archive_source_bounds(&top, ARCHIVE_MAX_ENTRIES);
+        assert!(count > ARCHIVE_MAX_ENTRIES, "{count}");
+        assert!(matches!(
+            build_directory_archive(&top, ARCHIVE_MAX_ENTRIES),
+            Err(ArchiveError::TooLarge(_))
+        ));
         let _ = std::fs::remove_dir_all(&work);
     }
 }
