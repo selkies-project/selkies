@@ -105,7 +105,8 @@ pub const CONTENT_SHARE: f64 = 0.9;
 /// capped CRF display's peak, and with it each change and its cleanup, under the picture its
 /// rate factor asks for. A path that queues ends the climb at its detector as at
 /// `PROBE_STEP` (the hold keeps the queue at `HOLD_QUEUE_MS` whatever the rate that crossed
-/// it), and every probe after its first queue climbs at `PROBE_STEP`.
+/// it), and every probe after its first queue climbs at `PROBE_STEP`, but for one the path
+/// showed itself widened for (`ws::trains`).
 pub const START_STEP: f64 = 4.0;
 
 /// How long the detector stays armed after the last padded tick, and after a tick on which
@@ -240,7 +241,11 @@ impl DisplayLink {
         span: f64,
         now: f64,
     ) -> f64 {
-        let step = if self.link_steer.as_ref().is_some_and(|s| s.met_queue) {
+        let step = if self
+            .link_steer
+            .as_ref()
+            .is_some_and(|s| s.met_queue && !s.widened())
+        {
             CongestionSteer::PROBE_STEP
         } else {
             START_STEP
@@ -693,6 +698,7 @@ impl DisplayLink {
             cc_rate: self.keep_rate(rate, now),
             applied_kbps: None,
             pad_bps: Some(pad_bps),
+            train: None,
         };
         // Compared in whole kbps: a capped CRF display's ceiling carries a fraction, and a
         // landing on it is no change. A cut is news, a rise the steer's routine, as its own ticks

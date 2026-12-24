@@ -3896,6 +3896,7 @@ impl WsService {
         let pad = PadPermit {
             announced: client.as_ref().is_some_and(|c| c.pad()),
             streaming: video_active && !paused,
+            back_s: client.as_ref().map_or(0.0, |c| c.held_back()),
         };
         let padded = relay.clone();
         let input = TickInput {
@@ -3979,6 +3980,9 @@ impl WsService {
         };
         if let (Some(bps), Some(relay)) = (outcome.pad_bps, padded) {
             relay.set_padding(bps, at + 2.0 * self.timings.backpressure_check_s);
+            if let Some(bytes) = outcome.train {
+                relay.send_train(bytes);
+            }
         }
         if let Some(kbps) = outcome.applied_kbps {
             let kbps = kbps as i32;
@@ -5688,6 +5692,22 @@ impl RelayHost for WsService {
         display_id: &str,
         size: usize,
     ) -> Option<(Arc<Mutex<DisplayLink>>, u64)> {
+        let link = self.train_link(client, display_id, size)?;
+        let sent_bytes = {
+            let mut state = link.lock();
+            state.sent_bytes += size as u64;
+            state.pad_bytes += size as u64;
+            state.sent_bytes
+        };
+        Some((link, sent_bytes))
+    }
+
+    fn train_link(
+        &self,
+        client: ClientId,
+        display_id: &str,
+        size: usize,
+    ) -> Option<Arc<Mutex<DisplayLink>>> {
         let link = {
             let reg = self.reg.lock();
             if !reg.owns(client, display_id) {
@@ -5695,16 +5715,11 @@ impl RelayHost for WsService {
             }
             reg.links.get(display_id).cloned()?
         };
-        let sent_bytes = {
+        let open = {
             let mut state = link.lock();
-            if !state.backpressure_enabled || !state.sound_gate(size, now()) {
-                return None;
-            }
-            state.sent_bytes += size as u64;
-            state.pad_bytes += size as u64;
-            state.sent_bytes
+            state.backpressure_enabled && state.sound_gate(size, now())
         };
-        Some((link, sent_bytes))
+        open.then_some(link)
     }
 }
 

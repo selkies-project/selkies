@@ -58,6 +58,31 @@ type LogicalConfig<'a> = (
     Vec<(String, String, HashMap<String, Variant<'a>>)>,
 );
 
+/// The scale nearest to `want` that Mutter offers for a mode, and the largest mode within `size`
+/// it offers it for (even where `even`, as video needs). Mutter's rule: a fraction with a
+/// denominator up to 4, between 1 and 4, that divides both edges into whole logical pixels and
+/// leaves at least 800x480 of them in area. Scale 1 fits every size.
+pub fn fit_scale(size: (i32, i32), want: f64, even: bool) -> ((i32, i32), f32) {
+    let mut best = (size, 1.0);
+    for d in 1..=4i32 {
+        for n in d + 1..=4 * d {
+            if (2..=d).any(|f| n % f == 0 && d % f == 0) {
+                continue;
+            }
+            let step = if even && n % 2 != 0 { 2 * n } else { n };
+            let cut = (size.0 - size.0 % step, size.1 - size.1 % step);
+            let area = i64::from(cut.0 / n * d) * i64::from(cut.1 / n * d);
+            let scale = n as f32 / d as f32;
+            if area >= 800 * 480
+                && (f64::from(scale) - want).abs() < (f64::from(best.1) - want).abs()
+            {
+                best = (cut, scale);
+            }
+        }
+    }
+    best
+}
+
 /// One logical monitor of a configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonitorState {
@@ -282,6 +307,52 @@ mod tests {
         cfg.iter()
             .map(|m| (m.connector.clone(), m.x, m.y))
             .collect()
+    }
+
+    /// Nothing is cut off at scale 1, whatever the size, nor for a scale nearest to it.
+    #[test]
+    fn a_scale_is_one_mutter_offers_for_the_size_it_comes_with() {
+        let video = |w, h, want| fit_scale((w, h), want, true);
+        assert_eq!(video(2560, 1312, 2.0), ((2560, 1312), 2.0));
+        assert_eq!(video(1600, 822, 1.25), ((1600, 820), 1.25));
+        assert_eq!(video(2400, 1233, 1.5), ((2400, 1230), 1.5));
+        assert_eq!(video(2560, 1312, 1.3), ((2560, 1312), 4.0 / 3.0));
+        assert_eq!(fit_scale((1605, 825), 1.25, false), ((1605, 825), 1.25));
+        assert_eq!(fit_scale((1601, 823), 1.0, false), ((1601, 823), 1.0));
+        assert_eq!(video(1600, 822, 1.1), ((1600, 822), 1.0));
+    }
+
+    /// A mode cut to a scale is kept whole when fitted again to the scale asked for, so the scale
+    /// of a mode kept after a refused resize is the one it was given.
+    #[test]
+    fn a_fitted_mode_fits_again_to_the_same_scale() {
+        for (w, h) in [
+            (1600, 822),
+            (2400, 1233),
+            (1281, 721),
+            (3840, 2160),
+            (1024, 768),
+        ] {
+            for want in [1.0, 1.1, 1.25, 1.3, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
+                for even in [false, true] {
+                    let first = fit_scale((w, h), want, even);
+                    assert_eq!(
+                        fit_scale(first.0, want, even),
+                        first,
+                        "{w}x{h} {want} {even}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 2x would leave 640x360: the nearest scale with room for a desktop is taken.
+    #[test]
+    fn a_small_screen_keeps_room_for_a_desktop() {
+        let ((w, h), scale) = fit_scale((1280, 720), 2.0, true);
+        assert_eq!(((w, h), scale), ((1278, 720), 1.5));
+        assert_eq!(fit_scale((640, 480), 3.0, true), ((640, 480), 1.0));
+        assert_eq!(fit_scale((0, 0), 2.0, true), ((0, 0), 1.0));
     }
 
     #[test]

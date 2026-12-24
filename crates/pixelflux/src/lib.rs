@@ -3715,6 +3715,24 @@ fn start_capture_on_display(
     // A failed connect leaves this display compositing locally, so its frames follow the
     // local renderer again.
     let host_capture = host_capture && state.host.is_some();
+    let mut monitor_scale = (host_capture
+        && state.host.as_ref().is_some_and(|h| h.scales_monitor()))
+    .then(|| {
+        let (size, scale) = crate::wayland::mutterclient::fit_scale(
+            (settings.width, settings.height),
+            settings.scale,
+            settings.codec.is_video(),
+        );
+        if size != (settings.width, settings.height) || f64::from(scale) != settings.scale {
+            println!(
+                "[HostCapture] display {display_id}: {}x{} at scale {:.3} asked for; Mutter gets {}x{} at {scale:.3}.",
+                settings.width, settings.height, settings.scale, size.0, size.1
+            );
+        }
+        (settings.width, settings.height) = size;
+        report::size(settings.width, settings.height);
+        scale
+    });
     if host_capture && let Some(host) = &state.host {
         // The node's layout offset rides along so the host's heads mirror
         // selkies' union layout (input coordinates already assume it).
@@ -3784,6 +3802,14 @@ fn start_capture_on_display(
                 settings.width = current_w;
                 settings.height = current_h;
                 settings.scale = current_scale;
+                if let Some(scale) = monitor_scale.as_mut() {
+                    *scale = crate::wayland::mutterclient::fit_scale(
+                        (current_w, current_h),
+                        current_scale,
+                        settings.codec.is_video(),
+                    )
+                    .1;
+                }
                 settings.display_fps = f64::from(current_refresh) / 1000.0;
                 settings.target_fps = settings.target_fps.min(settings.display_fps);
             } else {
@@ -3992,11 +4018,11 @@ fn start_capture_on_display(
     if host_capture && let Some(host) = &state.host {
         let epoch = host.start_capture(
             display_id,
-            settings.width,
-            settings.height,
+            (settings.width, settings.height),
             video_encoder.as_ref().map(FrameEncoder::dmabuf_reader),
             settings.capture_cursor,
             settings.target_fps,
+            monitor_scale,
         );
         state.host_layout_pending.insert(
             display_id,
@@ -6031,11 +6057,10 @@ fn render_node_tick(
                             .map(|(_, dmabuf)| dmabuf),
                     };
                     if let Some(dmabuf) = target {
-                        let render_age = if node.overlay_state.is_animated() || needs_full {
-                            0
-                        } else {
-                            slot_age.unwrap_or(1)
-                        };
+                        let whole = node.overlay_state.is_animated() || needs_full;
+                        let render_age = if whole { 0 } else { slot_age.unwrap_or(1) };
+                        // Drawn whole for the slot's sake, no render having taken it yet.
+                        let fresh = !whole && slot_age == Some(0);
                         match renderer.bind(dmabuf) {
                             Ok(mut frame) => {
                                 if let Some(c) = cap.as_deref_mut() {
@@ -6069,8 +6094,9 @@ fn render_node_tick(
                                             }
                                         }
                                         if render_success
-                                            && let Some(changed) = changed
-                                                .filter(|_| render_age > 1 || still_read.is_some())
+                                            && let Some(changed) = changed.filter(|_| {
+                                                render_age > 1 || fresh || still_read.is_some()
+                                            })
                                         {
                                             damage_rects = changed;
                                         }
@@ -6247,11 +6273,10 @@ fn render_node_tick(
             scale: output_scale_val,
         };
         let elements = composition_elements(renderer, &scene);
-        let render_age = if node.overlay_state.is_animated() || needs_full {
-            0
-        } else {
-            buf_age
-        };
+        let whole = node.overlay_state.is_animated() || needs_full;
+        let render_age = if whole { 0 } else { buf_age };
+        // Drawn whole for the slot's sake, no render having taken it yet.
+        let fresh = !whole && buf_age == 0 && pool_slot.is_some();
         let changed = node
             .content_tracker
             .get_or_insert_with(|| {
@@ -6328,7 +6353,7 @@ fn render_node_tick(
                                 if let Some(damage) = result.damage {
                                     damage_rects = damage.clone();
                                 }
-                                if let Some(changed) = changed.filter(|_| render_age > 1) {
+                                if let Some(changed) = changed.filter(|_| render_age > 1 || fresh) {
                                     damage_rects = changed;
                                 }
                             }

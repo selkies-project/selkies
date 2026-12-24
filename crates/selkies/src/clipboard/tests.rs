@@ -2434,6 +2434,40 @@ async fn a_refused_transfers_chunks_are_said_once_at_most() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn text_with_nothing_in_it_is_no_copy() {
+    let _serial = SERIAL.lock().await;
+    record_logs();
+    let host = controller();
+    let comp = FakeCompositor::new();
+    let h = nested_handler(host.clone(), comp.clone(), true);
+    let task = tokio::spawn(h.clone().run_monitor());
+    let watch = watch_armed(&comp, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    comp.with_app(&[("text/plain", b"")]);
+    watch.mimes(vec!["text/plain".into()]);
+    eventually("the empty text is read", || {
+        !comp.app_reads.lock().is_empty()
+    })
+    .await;
+    let svg: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+    comp.with_app(&[("image/svg+xml", svg)]);
+    eventually("the copy is sent", || !host.payloads(1).is_empty()).await;
+    assert_eq!(
+        host.payloads(1),
+        vec![Payload::binary("image/svg+xml", svg)],
+        "an owner not settled yet is read again, and empties no client's clipboard"
+    );
+    let reads = comp.app_reads.lock().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        comp.app_reads.lock().len(),
+        reads,
+        "a read that found the copy is the last"
+    );
+    stop_monitor(&h, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn typing_with_nothing_to_restore_leaves_no_cached_text() {
     let (h, comp) = typing_handler(None, false);
     let keys = FakeKeys::new(&[], None);
