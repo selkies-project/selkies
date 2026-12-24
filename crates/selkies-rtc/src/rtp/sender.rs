@@ -184,6 +184,10 @@ pub const FEC_RESERVE: f64 = 0.5;
 pub const KEY_ASK_S: f64 = 0.3;
 pub const KEY_FLOOR_BPS: f64 = 100_000.0;
 pub const KEY_MARGIN_S: f64 = 0.1;
+/// The share of the least round trip a receiver report has timed within which nothing a peer says
+/// of a frame just handed over can arrive (`still_request`). A report times the round trip late,
+/// never early.
+pub const CROSSING_SHARE: f64 = 0.9;
 /// A request within `KEY_WIPED_S` of the one a key frame on its way answers, on a path that
 /// delivers `KEY_WIPED_BPS`, says that key frame was lost in the peer (`key_wiped`). libwebrtc
 /// holds 2048 packets it cannot decode and empties that buffer whole once it is full, the key
@@ -714,6 +718,12 @@ pub struct RtpSender {
     frame_numbers: Ordered<u16, u16>,
     frame_handed: Option<u16>,
     frame_left: Option<(u16, f64)>,
+    /// The frame the screen last stood still behind for `STILL_REQUEST_S`, when it left, and
+    /// when the frame after it was handed over.
+    still_ended: Option<(u16, f64, f64)>,
+    /// Whether this peer asked for a key frame twice with no frame between, as libwebrtc's
+    /// receiver does on a still screen (`still_request`).
+    asks_while_still: bool,
     key_asked_at: f64,
     lost_at: Option<f64>,
     /// When a NACK last found a frame lost to the peer past repair, until a frame predicting
@@ -755,6 +765,7 @@ pub struct RtpSender {
     octet_count: u64,
     packet_count: u64,
     rtt: Option<f64>,
+    rtt_least: Option<f64>,
     rrtrs: Ordered<u32, (u32, i64)>,
     header_buf: Vec<u8>,
     /// The packets padding resends (`send_padding`), and which goes next.
@@ -809,6 +820,8 @@ impl RtpSender {
             frame_numbers: Ordered::new(),
             frame_handed: None,
             frame_left: None,
+            still_ended: None,
+            asks_while_still: false,
             key_asked_at: 0.0,
             lost_at: None,
             wire_lost_at: None,
@@ -838,6 +851,7 @@ impl RtpSender {
             octet_count: 0,
             packet_count: 0,
             rtt: None,
+            rtt_least: None,
             rrtrs: Ordered::new(),
             header_buf: Vec::with_capacity(96),
             padding_sources: VecDeque::with_capacity(PADDING_SOURCES),
@@ -1544,18 +1558,50 @@ impl RtpSender {
     /// (`STILL_REQUEST_S`), which a key frame would only restart: the newest frame is on the
     /// wire and acknowledged, it left `STILL_REQUEST_S` and the round trip ago, no frame lost
     /// past repair awaits one predicting past it, and the request before came
-    /// `STILL_REQUEST_S` or more earlier.
+    /// `STILL_REQUEST_S` or more earlier. The frame that ends the wait crosses its last request
+    /// on the wire, so a request sent before the peer had that frame is read against the one the
+    /// screen stood still behind: from a peer that asks with no new frame to decode
+    /// (`asks_while_still`), one within the round trip and `KEY_MARGIN_S` of the hand-over. Any
+    /// other peer, the native client for one, asks as a frame arrives that it cannot decode, a
+    /// round trip after the hand-over, and would go without a picture for as long as the screen
+    /// changes only now and then: of its requests only one that came too soon to be about the
+    /// frame is a wait (`CROSSING_SHARE`).
     fn still_request(&mut self, transport: &mut dyn SenderTransport, now: f64) -> bool {
         let before = self.key_asked_at;
         self.key_asked_at = now;
-        let Some((seq, left_at)) = self.frame_left else {
+        let rtt = self.rtt.unwrap_or(0.0);
+        let crossing_s = if self.asks_while_still {
+            rtt + KEY_MARGIN_S
+        } else {
+            CROSSING_SHARE * self.rtt_least.unwrap_or(0.0)
+        };
+        let crossed = self
+            .still_ended
+            .filter(|(_, _, next)| now - next < crossing_s)
+            .map(|(seq, left_at, _)| (seq, left_at));
+        let Some((seq, left_at)) = crossed.or(self.frame_on_wire()) else {
             return false;
         };
-        Some(seq) == self.frame_handed
-            && self.lost_at.is_none()
-            && now - left_at >= STILL_REQUEST_S + self.rtt.unwrap_or(0.0)
+        let waited_at = left_at + STILL_REQUEST_S + rtt;
+        let still = self.lost_at.is_none()
+            && now >= waited_at
             && now - before >= STILL_REQUEST_S
-            && transport.twcc().acked(seq)
+            && transport.twcc().acked(seq);
+        self.asks_while_still |= still && before >= waited_at;
+        still
+    }
+
+    /// The newest frame handed over and when it left, `None` while it waits in the pacer.
+    fn frame_on_wire(&self) -> Option<(u16, f64)> {
+        self.frame_left
+            .filter(|(seq, _)| Some(*seq) == self.frame_handed)
+    }
+
+    /// A frame this peer is not sent leaves its picture behind the screen, so it clears the
+    /// frame a key-frame request would read as on the wire (`still_request`).
+    fn left_behind(&mut self) {
+        self.frame_left = None;
+        self.still_ended = None;
     }
 
     /// Whether a key-frame request from a peer beside its display's owner whose pacer follows its
@@ -1878,9 +1924,8 @@ impl RtpSender {
         Some(h264::packetize(&nals))
     }
 
-    /// Pack one frame into RTP and send it through the transport, or leave it out. A frame
-    /// this peer is not sent leaves its picture behind the screen, so it clears the frame a
-    /// key-frame request would read as on the wire (`still_request`).
+    /// Pack one frame into RTP and send it through the transport, or leave it out
+    /// (`left_behind`).
     pub fn push_frame(
         &mut self,
         frame: EncodedFrame,
@@ -1891,7 +1936,7 @@ impl RtpSender {
             return;
         }
         if !self.send_frame(frame, transport, now) {
-            self.frame_left = None;
+            self.left_behind();
         }
     }
 
@@ -1990,7 +2035,7 @@ impl RtpSender {
                     return false;
                 };
                 // The frame that is not sent leaves the screen behind whatever stands in.
-                self.frame_left = None;
+                self.left_behind();
                 payloads = stand_in;
                 standing_in = true;
             }
@@ -2112,6 +2157,11 @@ impl RtpSender {
         // A stand-in is no frame of the stream's: the pacer counts no frame for it, and the
         // peer's frame was told left out already.
         if let (Some(last), Kind::Video, false) = (last_media, self.kind, standing_in) {
+            if let Some((seq, left_at)) = self.frame_on_wire()
+                && now - left_at >= STILL_REQUEST_S
+            {
+                self.still_ended = Some((seq, left_at, now));
+            }
             self.frame_handed = Some(last);
             let size: usize = outgoing.iter().map(|b| b.size).sum();
             let frame_id = described.and(frame.dependency.map(|(fid, _)| fid));
@@ -2266,7 +2316,7 @@ impl RtpSender {
     /// Note that a frame this peer is not sent leaves no frame on the wire to wait on
     /// (`still_request`): the engine calls it for a frame it withholds before `push_frame`.
     pub fn frame_withheld(&mut self) {
-        self.frame_left = None;
+        self.left_behind();
     }
 
     /// Answer one RTCP packet routed to this sender.
@@ -2288,6 +2338,7 @@ impl RtpSender {
                         && report.dlsr != 0
                     {
                         let rtt = now - sent_at - f64::from(report.dlsr) / 65536.0;
+                        self.rtt_least = Some(self.rtt_least.map_or(rtt, |least| least.min(rtt)));
                         self.rtt = Some(match self.rtt {
                             None => rtt,
                             Some(old) => RTT_ALPHA * old + (1.0 - RTT_ALPHA) * rtt,

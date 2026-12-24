@@ -2275,6 +2275,99 @@ fn a_receivers_wait_on_a_still_screen_costs_no_key_frame() {
     );
 }
 
+/// A screen that stood still behind frame 40 for `left_s`, on a round trip of 100 ms, to a peer that
+/// asked behind a still screen before or did not.
+fn stood_still(left_s: f64, asks_while_still: bool) -> Still {
+    let mut s = Still::new();
+    s.0.s.rtt = Some(0.1);
+    s.0.s.rtt_least = Some(0.1);
+    s.0.s.frame_handed = Some(40);
+    s.0.s.frame_left = Some((40, s.0.clock - left_s));
+    s.0.s.asks_while_still = asks_while_still;
+    s
+}
+
+/// The frame that ends it is handed over now.
+fn next_frame(s: &mut Still) {
+    let t = s.0.clock;
+    let before = s.0.s.frame_handed;
+    let frame = EncodedFrame {
+        data: h264_frame(),
+        ..Default::default()
+    };
+    s.0.s.push_frame(frame, &mut s.0.tr, t);
+    assert_ne!(s.0.s.frame_handed, before, "the frame went out");
+}
+
+#[test]
+fn a_request_that_crossed_the_frame_ending_a_still_screen_costs_no_key_frame() {
+    let mut s = stood_still(0.5, true);
+    next_frame(&mut s);
+    s.0.clock += 0.05;
+    assert!(!s.pli(), "sent before the peer had the frame");
+    next_frame(&mut s);
+    s.0.clock += 0.04;
+    assert!(!s.pli(), "nor for the frames behind it");
+    s.0.clock += 0.02 + KEY_MARGIN_S;
+    assert!(s.pli(), "the round trip on, it can be about that frame");
+
+    let mut s = stood_still(0.5, true);
+    next_frame(&mut s);
+    s.0.clock += 0.05;
+    assert!(
+        s.ask(RTCP_PSFB_PLI, STILL_REQUEST_S - 0.13),
+        "sooner after the last than a wait repeats"
+    );
+    let mut s = stood_still(0.5, true);
+    s.0.s.lost_at = Some(s.0.clock - 0.2);
+    next_frame(&mut s);
+    s.0.clock += 0.05;
+    assert!(s.pli(), "after the peer lost a frame past repair");
+    let mut s = stood_still(0.5, true);
+    s.0.s.frame_handed = Some(41);
+    s.0.s.frame_left = Some((41, s.0.clock - 0.5));
+    next_frame(&mut s);
+    s.0.clock += 0.05;
+    assert!(s.pli(), "behind a frame the peer never acknowledged");
+    let mut s = stood_still(0.1, true);
+    next_frame(&mut s);
+    s.0.clock += 0.05;
+    assert!(s.pli(), "no still screen before it");
+    let mut s = stood_still(0.5, true);
+    next_frame(&mut s);
+    s.0.s.frame_withheld();
+    s.0.clock += 0.05;
+    assert!(s.pli(), "a frame this peer was not sent since");
+}
+
+/// The native client asks as a frame arrives that it cannot decode, and never behind a still
+/// screen. Read as a wait, its request would go unanswered at every change.
+#[test]
+fn a_peer_that_asks_only_about_a_frame_gets_its_key_frame() {
+    let mut s = stood_still(0.6, false);
+    next_frame(&mut s);
+    s.0.clock += 0.102;
+    assert!(s.ask(RTCP_PSFB_PLI, 1.2), "a round trip after the frame");
+    let mut s = stood_still(0.6, false);
+    s.0.s.rtt = Some(0.2);
+    next_frame(&mut s);
+    s.0.clock += 0.102;
+    assert!(s.pli(), "nor does a queue on the path make it a wait");
+    let mut s = stood_still(0.6, false);
+    next_frame(&mut s);
+    s.0.clock += 0.085;
+    assert!(!s.pli(), "too soon to be about the frame");
+
+    let mut s = stood_still(1.0, false);
+    assert!(!s.ask(RTCP_PSFB_PLI, 0.7), "the wait's first request");
+    assert!(!s.0.s.asks_while_still);
+    assert!(!s.ask(RTCP_PSFB_PLI, 0.375), "and its second");
+    assert!(s.0.s.asks_while_still, "with no frame between them");
+    next_frame(&mut s);
+    s.0.clock += 0.102;
+    assert!(!s.pli(), "so this one is the wait's too");
+}
+
 /// A path cut under a fast stream stops the sender well inside the silence, before the numbers
 /// run half their range ahead of what the peer holds; one still heard is never held up.
 #[test]
@@ -3763,24 +3856,30 @@ fn a_report_on_an_older_sender_report_measures_the_round_trip() {
     };
     h.s.rtp_instant_ns = 1;
     let first = lsr_of(&h.s.rtcp_report(h.clock));
-    let _newer = h.s.rtcp_report(h.clock + 0.7);
-    let rr = RtcpPacket::Rr {
+    let newer = lsr_of(&h.s.rtcp_report(h.clock + 0.7));
+    let ssrc = h.s.ssrc;
+    let rr = |lsr: u32| RtcpPacket::Rr {
         ssrc: 99,
         reports: vec![ReceiverInfo {
-            ssrc: h.s.ssrc,
+            ssrc,
             fraction_lost: 0,
             packets_lost: 0,
             highest_sequence: 0,
             jitter: 0,
-            lsr: first,
+            lsr,
             dlsr: 6554, // 0.1 s
         }],
     };
-    h.s.handle_rtcp(&rr, &mut h.tr, h.clock + 1.5);
+    h.s.handle_rtcp(&rr(first), &mut h.tr, h.clock + 1.5);
     let rtt =
         h.s.rtt()
             .expect("the report on the older sender report measured nothing");
     assert!((rtt - 1.4).abs() < 0.01, "round trip {rtt}");
+
+    h.s.handle_rtcp(&rr(newer), &mut h.tr, h.clock + 1.6);
+    let least = h.s.rtt_least.unwrap();
+    assert!((least - 0.8).abs() < 0.01, "the least round trip {least}");
+    assert!(h.s.rtt() > Some(1.3), "which the smoothed one stands over");
 }
 
 /// A sender's reports before its first frame map no clock, so a page echoes the same zeros for any
