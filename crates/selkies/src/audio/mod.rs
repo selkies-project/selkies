@@ -37,26 +37,33 @@
 //! opens a surround capture with (`SURROUND_SINK_MAPS`), so the sound server has nothing to remix
 //! between them: applications see a 5.1 or 7.1 device rather than a stereo one whose two channels
 //! the capture would only spread over six or eight.
+//!
+//! On Windows the engine and the microphone run on pcmflux's WASAPI backend, which opens the
+//! endpoints itself: `control_win.rs` answers for the sound server's control plane that does not
+//! exist there, and `microphone_win.rs` plays into the endpoint the settings name.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+#[cfg_attr(windows, path = "control_win.rs")]
 mod control;
 mod engine;
+#[cfg_attr(windows, path = "microphone_win.rs")]
 mod microphone;
+#[cfg(target_os = "linux")]
 mod pulse;
 
 use pcmflux::AudioCaptureSettings;
 
-pub use control::{
-    AudioControl, AudioControlError, BackendKind, Connector, ControlBackend, PactlRunner,
-    PulseNode, ensure_capture_sink, parse_pactl_list,
-};
+pub use control::{AudioControl, BackendKind, PulseNode, ensure_capture_sink};
+#[cfg(target_os = "linux")]
+pub use control::{AudioControlError, Connector, ControlBackend, PactlRunner, parse_pactl_list};
 pub use engine::{
     AUDIO_RED_DISTANCE, AUDIO_SHARE, AudioEngine, AudioGuard, AudioPacket, ClientId, Framing,
     HEALTH_INTERVAL, HealthCheck, HealthMonitor, PtsClock, RED_SETTLE, RESTART_FLOOR,
     RedCapability, red_step,
 };
 pub use microphone::{MicWrite, MicrophoneUplink, microphone_playback_settings};
+#[cfg(target_os = "linux")]
 pub use pulse::PulseBackend;
 
 /// The sink whose monitor the server captures when `audio_device_name` names none.
