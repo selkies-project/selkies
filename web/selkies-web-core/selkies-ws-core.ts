@@ -11821,6 +11821,8 @@ function startWebcamCapture(askedByServer: boolean = false): void {
         webcamCapture!.bitrate / 8 * WEBCAM_QUEUE_MS / 1000, webcamLastFrameBytes),
     onStateChange: (active: boolean): void => {
       isWebcamActive = active;
+      // The capture also ends by itself, with its track: kept, it would refuse the next start.
+      if (!active) webcamCapture = null;
       postSidebarButtonUpdate();
     },
     onError: (error: Error): void => {
