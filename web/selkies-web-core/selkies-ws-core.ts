@@ -9246,6 +9246,13 @@ class WorkerWebSocket {
         // now. A page that owned the display before sends no first SETTINGS
         // again, which alone carries the window size, so the size goes too.
         console.log('[websockets] This page owns the display now.');
+        // A codec refused beside the owner was the owner's pick, and a refusal
+        // here said nothing of what the server holds: this page may ask now.
+        if (codecRefusalUnanswerable) {
+          encoderLocked = false;
+          endCodecRefusal();
+          answerRefusedCodec(currentEncoderMode, codecOfEncoder(currentEncoderMode));
+        }
         sendFullSettingsUpdateToServer('display owner');
         if (typeof handleResizeUI_globalRef === 'function') handleResizeUI_globalRef();
         return;
