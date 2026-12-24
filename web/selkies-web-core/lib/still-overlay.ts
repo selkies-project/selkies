@@ -52,7 +52,10 @@
  * leave the player presenting nothing more while the stream keeps decoding.
  * Tile draws and explicit refresh ends wait for that first frame and run
  * in arrival order so an end cannot overtake its tiles. A reset discards
- * both. Other sinks accept draws and refresh ends immediately.
+ * both. Other sinks accept draws and refresh ends immediately. Firefox counts
+ * none of a WebRTC stream's frames, so its element says by its `readyState`
+ * that it has one: a page that joins a still screen is sent no other to wait
+ * for.
  *
  * A tile is decoded off the page's thread before it is drawn, so a refresh's
  * tiles never hold back the clear of a change behind them. Chromium decodes
@@ -103,6 +106,7 @@ function decodeTile(png: Uint8Array<ArrayBuffer>, bitmap: boolean): Promise<Imag
  * @returns The overlay.
  */
 export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[], bitmaps: boolean): StillOverlay {
+  const isFirefox = navigator.userAgent.includes('Firefox/');
   const canvas = document.createElement('canvas');
   canvas.id = 'stillOverlay';
   canvas.width = 0;
@@ -193,7 +197,8 @@ export function createStillOverlay(sinks: () => readonly (HTMLElement | null)[],
   const awaitFrame = (): void => {
     waiting = [];
     const sink = shownSink();
-    presented = !(sink instanceof HTMLVideoElement) || sink.getVideoPlaybackQuality().totalVideoFrames > 0;
+    presented = !(sink instanceof HTMLVideoElement) || sink.getVideoPlaybackQuality().totalVideoFrames > 0
+      || (isFirefox && sink.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
     if (presented || !(sink instanceof HTMLVideoElement)) return;
     const gen = generation;
     sink.requestVideoFrameCallback((): void => {
