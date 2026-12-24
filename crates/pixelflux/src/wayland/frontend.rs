@@ -4941,8 +4941,8 @@ impl Dispatch<ZwpVirtualKeyboardV1, PfVirtualKeyboard> for AppState {
                 if format != 1 {
                     return;
                 }
-                // The size is the client's word: mapping past the file's end faults the
-                // compositor thread. A keymap is tens of kilobytes.
+                // The size is the client's word, and so is the file, which it can cut at any
+                // time: a mapping of it would fault this thread. A keymap is tens of kilobytes.
                 const MAX_KEYMAP_BYTES: u64 = 4 << 20;
                 let file = std::fs::File::from(fd);
                 let length = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -4952,18 +4952,20 @@ impl Dispatch<ZwpVirtualKeyboardV1, PfVirtualKeyboard> for AppState {
                     );
                     return;
                 }
-                let fd = std::os::fd::OwnedFd::from(file);
+                let mut text = vec![0u8; size as usize];
                 let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-                let keymap = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        &ctx,
-                        fd,
-                        size as usize,
-                        xkb::KEYMAP_FORMAT_TEXT_V1,
-                        xkb::KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                };
-                let Ok(Some(keymap)) = keymap else {
+                let keymap = std::os::unix::fs::FileExt::read_exact_at(&file, &mut text, 0)
+                    .ok()
+                    .and_then(|()| String::from_utf8(text).ok())
+                    .and_then(|text| {
+                        xkb::Keymap::new_from_string(
+                            &ctx,
+                            text,
+                            xkb::KEYMAP_FORMAT_TEXT_V1,
+                            xkb::KEYMAP_COMPILE_NO_FLAGS,
+                        )
+                    });
+                let Some(keymap) = keymap else {
                     eprintln!("[Wayland] virtual-keyboard keymap failed to compile; ignoring.");
                     return;
                 };
