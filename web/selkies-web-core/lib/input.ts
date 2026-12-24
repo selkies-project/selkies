@@ -1497,6 +1497,8 @@ const DOMKeyTable: Record<string, number[]> = {};
     addStandard("MediaFastForward", KeyTable.XF86XK_AudioForward);
     addStandard("MediaPause", KeyTable.XF86XK_AudioPause);
     addStandard("MediaPlay", KeyTable.XF86XK_AudioPlay);
+    // The toggle keyboards have; X names no keysym for it and sends XF86AudioPlay.
+    addStandard("MediaPlayPause", KeyTable.XF86XK_AudioPlay);
     addStandard("MediaRecord", KeyTable.XF86XK_AudioRecord);
     addStandard("MediaRewind", KeyTable.XF86XK_AudioRewind);
     addStandard("MediaStop", KeyTable.XF86XK_AudioStop);
