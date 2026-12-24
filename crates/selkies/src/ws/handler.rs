@@ -827,12 +827,23 @@ impl Connection {
             .audio
             .client_settings(id, parsed.audio_redundancy.unwrap_or(false));
         if self.client.is_viewer() {
-            info!(target: "ws", "Viewer {} joins the 'primary' stream.", self.client.remote);
-            self.initial_settings_processed = true;
+            let joins = !std::mem::replace(&mut self.initial_settings_processed, true);
+            if joins {
+                info!(target: "ws", "Viewer {} joins the 'primary' stream.", self.client.remote);
+            }
             if !service.reg.lock().running.contains(PRIMARY_DISPLAY) {
                 service.ensure_viewer_capture().await;
             }
-            service.broadcast_stream_resolution().await;
+            if joins {
+                service.broadcast_stream_resolution().await;
+            } else {
+                // Said again, they concern this page alone, and its key frame is everyone's.
+                let page = vec![self.client.clone()];
+                service.tell_stream_resolution(page).await;
+                if !service.repair_taken(id, PRIMARY_DISPLAY, "settings") {
+                    return Flow::Continue(());
+                }
+            }
             // Only the joining viewer is reset; the IDR opens its key frame gate now, since an
             // infinite GOP schedules none.
             self.client.reply(Frame::text("PIPELINE_RESETTING primary"));
@@ -1421,6 +1432,7 @@ impl Connection {
             reg.clients.remove(&id);
             reg.repair_times.remove(&(id, "keyframe"));
             reg.repair_times.remove(&(id, "lost"));
+            reg.repair_times.remove(&(id, "settings"));
             reg.video_paused.remove(&id);
             reg.stats_subscribers.remove(&id);
             reg.bulk.remove(&id);

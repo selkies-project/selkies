@@ -617,6 +617,33 @@ async fn a_viewers_start_video_is_throttled_and_a_resume_deferred() {
     assert!(!viewer.has("PIPELINE_RESETTING primary").await);
 }
 
+/// The settings a viewer sends start its own view and nothing else, however often it does.
+#[tokio::test]
+async fn a_viewers_settings_said_again_reach_nobody_else() {
+    let rig = Rig::new();
+    let owner = rig.owner("a").await;
+    let mut viewer = rig.viewer().await;
+    viewer.say("SETTINGS,{}").await;
+    settle().await;
+    advance(5.0);
+    let capture = rig.primary_capture();
+    let idrs = capture.count("idr");
+    owner.clear().await;
+    viewer.clear().await;
+    for _ in 0..50 {
+        viewer.say("SETTINGS,{}").await;
+        advance(0.01);
+    }
+    settle().await;
+    let told = owner.texts().await;
+    let own = viewer.texts().await;
+    reset_clock();
+    assert!(told.is_empty(), "the owner is told {} times", told.len());
+    assert!(typed(&own, "stream_resolution").is_some(), "{own:?}");
+    let asked = capture.count("idr") - idrs;
+    assert!(asked <= 1, "{asked} key frames in half a second");
+}
+
 #[tokio::test]
 async fn lost_frames_and_key_frames_are_floored() {
     let rig = Rig::new();

@@ -1889,13 +1889,16 @@ impl WsService {
     /// primary's to every remaining socket. The payload names its display: applying the
     /// primary's resolution on a secondary page rescales that page's canvas and input mapping.
     pub(crate) async fn broadcast_stream_resolution(&self) {
+        let clients = self.clients();
+        self.tell_stream_resolution(clients).await;
+    }
+
+    /// `broadcast_stream_resolution`, to `clients` alone.
+    pub(crate) async fn tell_stream_resolution(&self, clients: Vec<Arc<Client>>) {
         let message_for = |did: &str, d: &DisplayState| {
             json!({"type": "stream_resolution", "width": d.width, "height": d.height, "displayId": did}).to_string()
         };
-        let (owners, clients) = {
-            let reg = self.reg.lock();
-            (reg.owners.clone(), reg.snapshot())
-        };
+        let owners = self.reg.lock().owners.clone();
         let (per_socket, primary) = {
             let st = self.st.lock();
             let mut per_socket = std::collections::HashMap::new();
