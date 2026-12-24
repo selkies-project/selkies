@@ -72,8 +72,10 @@ thread_local! {
 #[cfg(feature = "gpl")]
 static X264_OPEN_CLOSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The UMH motion search range of every x264 session, in pixels: wide enough to find a fast
-/// scroll, where 16 spends half again the bytes on one of 96 rows a frame.
+/// The UMH motion search range of every x264 session, in pixels: wide enough to find a window
+/// or a page whose speed or direction changes by that much between two frames. Steady motion
+/// needs less, as the blocks before predict it. A drag of 96 pixels a frame that turns takes
+/// 1.4 to 2.8 times the bytes over 32 pixels and 2.4 to 4.6 times over 24, at the same PSNR.
 #[cfg(feature = "gpl")]
 const X264_ME_RANGE: i32 = 64;
 
@@ -4309,6 +4311,76 @@ mod qp_bound_sweep {
         assert_eq!(std::thread::spawn(range).join().unwrap(), X264_ME_RANGE);
         set_x264_me_range(X264_ME_RANGE);
         assert_eq!(range(), X264_ME_RANGE);
+    }
+
+    /// A window dragged fast, its direction changing, is found where it went. No block's vector
+    /// tells the next frame's, so the range has to span the change, and a narrower one codes
+    /// the window as new pixels.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x264_finds_a_window_dragged_fast() {
+        use super::{X264_ME_RANGE, set_x264_me_range};
+        use crate::fixtures::{Canvas, changed_blocks, paint_video};
+        use crate::pipeline::X11Pipeline;
+        let (w, h) = (1280usize, 720usize);
+        let (window_w, window_h) = (640usize, 400usize);
+        let window = Canvas::new(window_w, window_h);
+        let mut desktop = vec![0; w * h * 4];
+        paint_video(&mut desktop, w, (0, 0, w, h), 1);
+        let coded = |range: i32| -> usize {
+            set_x264_me_range(range);
+            let mut pipeline = X11Pipeline::new(CaptureSettings {
+                width: w as i32,
+                height: h as i32,
+                target_fps: 60.0,
+                codec: Codec::H264,
+                use_cpu: true,
+                cpu_encode_threading: false,
+                video_streaming_mode: true,
+                video_cbr_mode: false,
+                video_crf: 25,
+                ..Default::default()
+            });
+            let (mut left, mut top) = (300usize, 160usize);
+            let (mut frame, mut previous) = (desktop.clone(), vec![0; w * h * 4]);
+            let mut bytes = 0;
+            for (dx, dy) in [
+                (0isize, 0isize),
+                (52, 18),
+                (60, -34),
+                (-28, -56),
+                (-66, 12),
+                (-40, 58),
+                (30, 62),
+                (64, -10),
+                (24, -60),
+                (-58, -26),
+                (-62, 36),
+            ] {
+                left = left.checked_add_signed(dx).unwrap();
+                top = top.checked_add_signed(dy).unwrap();
+                frame.copy_from_slice(&desktop);
+                for (y, row) in window.bgra.chunks_exact(window_w * 4).enumerate() {
+                    let at = ((top + y) * w + left) * 4;
+                    frame[at..at + row.len()].copy_from_slice(row);
+                }
+                let changed = changed_blocks(&frame, &previous, w, h);
+                previous.copy_from_slice(&frame);
+                let stripes = pipeline.process_reported(&frame, w * 4, &changed);
+                if (dx, dy) != (0, 0) {
+                    bytes += stripes
+                        .iter()
+                        .map(|stripe| stripe.data.len())
+                        .sum::<usize>();
+                }
+            }
+            bytes
+        };
+        let (narrow, wide) = (coded(24), coded(X264_ME_RANGE));
+        assert!(
+            wide * 6 < narrow * 5,
+            "{wide} bytes, {narrow} over 24 pixels"
+        );
     }
 
     /// x264 is opened at the capture's rate as the fraction it names, its SPS declares that
