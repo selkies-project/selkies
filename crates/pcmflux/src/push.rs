@@ -37,8 +37,6 @@ pub struct PushAudioEncoder {
     stereo_companion: bool,
     /// Samples of the coder's frame filled so far.
     accum_fill: usize,
-    /// Scratch buffer for converting `i16` PCM chunks to `f32` without heap allocation.
-    i16_scratch: Vec<f32>,
     pool: Arc<BufferPool>,
 }
 
@@ -132,7 +130,6 @@ impl PushAudioEncoder {
             bitrate: parsed.opus_bitrate,
             stereo_companion: false,
             accum_fill: 0,
-            i16_scratch: vec![0.0; frame_samples],
             pool,
         })
     }
@@ -211,25 +208,20 @@ impl PushAudioEncoder {
         }
     }
 
-    /// Feed interleaved signed 16-bit PCM samples, converted to `f32` through a reusable
-    /// scratch buffer, calling `on_frame` for each complete encoded frame produced.
+    /// Feed interleaved signed 16-bit PCM samples, converted to `f32`, calling `on_frame` for
+    /// each complete encoded frame produced.
     pub fn push_i16(&mut self, mut samples: &[i16], mut on_frame: impl FnMut(AudioFrame)) {
         const SCALE: f32 = 1.0 / 32768.0;
-        let mut scratch = std::mem::take(&mut self.i16_scratch);
         while !samples.is_empty() {
-            let take = samples.len().min(scratch.len());
-            for (dst, &src) in scratch[..take].iter_mut().zip(&samples[..take]) {
+            let room = &mut self.coder.accum[self.accum_fill..];
+            let take = room.len().min(samples.len());
+            for (dst, &src) in room.iter_mut().zip(samples) {
                 *dst = f32::from(src) * SCALE;
             }
+            self.accum_fill += take;
             samples = &samples[take..];
-            let mut converted = &scratch[..take];
-            while !converted.is_empty() {
-                let step = self.fill(converted);
-                converted = &converted[step..];
-                self.emit_if_full(&mut on_frame);
-            }
+            self.emit_if_full(&mut on_frame);
         }
-        self.i16_scratch = scratch;
     }
 
     /// Signal an intentional stream pause (for example, when the application pauses or stops
@@ -308,6 +300,29 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A consumer that panics on a frame, which an application may catch, leaves an encoder that
+    /// takes the next samples.
+    #[test]
+    fn a_consumer_that_panics_leaves_the_encoder_working() {
+        let mut enc = PushAudioEncoder::new(AudioCaptureSettings::default()).expect("encoder");
+        let pcm = sine_i16(440.0, 960, 2, 48000);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            enc.push_i16(&pcm, |_| panic!("the consumer"));
+        }));
+        assert!(caught.is_err());
+        let (done, pushed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut frames = 0;
+            enc.push_i16(&pcm, |_| frames += 1);
+            let _ = done.send(frames);
+        });
+        assert_eq!(
+            pushed.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(1),
+            "the next frame"
+        );
     }
 
     #[test]
