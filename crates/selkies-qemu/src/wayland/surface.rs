@@ -379,7 +379,8 @@ impl WaylandState {
         }
         let (width, height) = if let Some(active) = display.active.as_ref() {
             let (bw, bh) = active.dimensions();
-            let scale = u32::try_from(display.active_buffer_scale.max(1)).unwrap_or(1);
+            let scale = choose_buffer_scale(bw, bh, display.output_scale);
+            let scale = u32::try_from(scale).unwrap_or(1);
             (bw / scale, bh / scale)
         } else {
             (display.pending_width, display.pending_height)
@@ -1346,9 +1347,16 @@ impl DisplaySurface {
             });
             self.active_y_invert = y_invert;
         }
-        if target_scale != self.active_buffer_scale {
-            self.surface.set_buffer_scale(target_scale);
-            self.active_buffer_scale = target_scale;
+        // A buffer scale divides the whole buffer, which it need not fit, and the viewport's
+        // source with it; the viewport's destination scales a cropped one alone.
+        let buffer_scale = if active.crop().is_some() {
+            1
+        } else {
+            target_scale
+        };
+        if buffer_scale != self.active_buffer_scale {
+            self.surface.set_buffer_scale(buffer_scale);
+            self.active_buffer_scale = buffer_scale;
             self.opaque_size = None;
         }
         let logical_w_i32 = i32::try_from(logical_w).unwrap_or(0);

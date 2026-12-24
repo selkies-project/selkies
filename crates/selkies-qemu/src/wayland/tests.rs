@@ -55,8 +55,11 @@ struct Stand {
     /// Commits that attached a buffer.
     frames: usize,
     pool_size: i32,
-    /// The corner of the last viewport source.
-    source: Option<(f64, f64)>,
+    outputs: Vec<wl_output::WlOutput>,
+    /// The last viewport source: `(x, y, width, height)`.
+    source: Option<(f64, f64, f64, f64)>,
+    buffer_width: i32,
+    buffer_scale: i32,
     /// Buffers of `create` requests not answered yet, with the time each arrived.
     imports: Vec<(params::ZwpLinuxBufferParamsV1, Instant)>,
     /// How long an import takes.
@@ -258,9 +261,45 @@ async fn the_right_half_of_a_shared_framebuffer_is_shown_from_whole_rows() {
     );
     rig.display.push(right.unwrap());
     rig.until("the right half", |s| {
-        s.frames > 0 && s.source == Some((64.0, 0.0))
+        s.frames > 0 && s.source == Some((64.0, 0.0, 64.0, 64.0))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cropped_framebuffer_stays_inside_its_buffer_on_a_scaled_output() {
+    let rig = Rig::start(1);
+    rig.until("the primary is shown", |s| s.fullscreen.len() == 1)
+        .await;
+    rig.on_host(|stand, _| {
+        stand.outputs[0].scale(2);
+        stand.outputs[0].done();
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let framebuffer = tempfile::tempfile().unwrap();
+    framebuffer.set_len(256 * 4 * 128).unwrap();
+    let right = crate::dbus::display::shared_scanout(
+        0,
+        framebuffer.into(),
+        128 * 4,
+        128,
+        128,
+        256 * 4,
+        crate::event::PIXMAN_X8R8G8B8,
+    );
+    rig.display.push(right.unwrap());
+    rig.until("the right half", |s| s.frames > 0 && s.source.is_some())
+        .await;
+    let (right_edge, buffer) = rig
+        .on_host(|stand, _| {
+            let (x, _, width, _) = stand.source.unwrap();
+            let scale = f64::from(stand.buffer_scale.max(1));
+            (x + width, f64::from(stand.buffer_width) / scale)
+        })
+        .await;
+    // Past it, `wp_viewport.out_of_buffer` ends the client.
+    assert!(right_edge <= buffer, "{right_edge} of {buffer}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -395,11 +434,23 @@ plain_globals!(
     wl_shm::WlShm,
     xdg_wm_base::XdgWmBase,
     wl_seat::WlSeat,
-    wl_output::WlOutput,
     dmabuf::ZwpLinuxDmabufV1,
     manager::ExtDataControlManagerV1,
     viewporter::WpViewporter,
 );
+
+impl GlobalDispatch<wl_output::WlOutput, ()> for Stand {
+    fn bind(
+        state: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<wl_output::WlOutput>,
+        (): &(),
+        init: &mut DataInit<'_, Self>,
+    ) {
+        state.outputs.push(init.init(resource, ()));
+    }
+}
 
 /// A request handler naming only what it uses.
 macro_rules! requests {
@@ -448,6 +499,7 @@ impl Dispatch<wl_surface::WlSurface, std::sync::atomic::AtomicBool> for Stand {
             wl_surface::Request::Attach { buffer, .. } => {
                 attached.store(buffer.is_some(), Relaxed);
             }
+            wl_surface::Request::SetBufferScale { scale } => state.buffer_scale = scale,
             wl_surface::Request::Commit if attached.swap(false, Relaxed) => state.frames += 1,
             _ => {}
         }
@@ -464,11 +516,13 @@ requests!(wl_shm_pool::WlShmPool, |state, it, request, init| {
     if let wl_shm_pool::Request::CreateBuffer {
         id,
         offset,
+        width,
         height,
         stride,
         ..
     } = request
     {
+        state.buffer_width = width;
         // Smithay's own check, which ends the client.
         if offset > state.pool_size - stride * height {
             it.post_error(wl_shm::Error::InvalidStride, "offset is too large");
@@ -482,8 +536,14 @@ requests!(viewporter::WpViewporter, |_state, _it, request, init| {
     }
 });
 requests!(viewport::WpViewport, |state, _it, request, _init| {
-    if let viewport::Request::SetSource { x, y, .. } = request {
-        state.source = Some((x, y));
+    if let viewport::Request::SetSource {
+        x,
+        y,
+        width,
+        height,
+    } = request
+    {
+        state.source = Some((x, y, width, height));
     }
 });
 requests!(xdg_wm_base::XdgWmBase, |_state, _it, request, init| {
