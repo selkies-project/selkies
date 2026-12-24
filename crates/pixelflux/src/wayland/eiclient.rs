@@ -785,6 +785,27 @@ mod tests {
         );
     }
 
+    /// The keymap as EIS hands it over: a fd and a size. Mutter 50.1 sends exactly the keymap
+    /// text, with no terminating NUL in `size` bytes, and a server may also count one in. Both
+    /// must give a policy.
+    #[test]
+    fn keymap_policy_reads_the_eis_keymap_with_or_without_a_nul() {
+        let text = compile_rmlvo("", "", "us", "", "").expect("us keymap");
+        let mut terminated = text.clone().into_bytes();
+        terminated.push(0);
+        for bytes in [text.as_bytes(), &terminated[..]] {
+            let keymap = reis::event::Keymap {
+                fd: crate::wayland::wlclient::memfd_with(bytes).expect("memfd"),
+                size: bytes.len() as u32,
+                type_: ei::keyboard::KeymapType::Xkb,
+            };
+            let nul = bytes.last() == Some(&0);
+            let policy = keymap_policy(&keymap)
+                .unwrap_or_else(|| panic!("no policy from a keymap with NUL = {nul}"));
+            assert!(policy.resolve(0x61).is_some(), "'a' resolves (NUL = {nul})");
+        }
+    }
+
     /// A minimal in-process EIS server on `sock`: it completes the handshake, offers one seat,
     /// and on the client's bind adds one resumed device per entry of `regions`, with those
     /// regions, in one flush. Every request it then receives is recorded in `seen`, motion
