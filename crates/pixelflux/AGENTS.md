@@ -304,7 +304,8 @@ pool surface out of its pool until an encode no longer reads it (`x264_encoder_r
 a 2560x1600 scroll took 6.7 ms of a frame where it took 7.4.
 libvpx is built the same way, from the release the recipe pins with the patches under `patches/libvpx`
 (`scripts/build-libvpx.sh`; `infra/packaging/patched-codecs.sh` builds both for Selkies), never from a
-distribution. The blocks the ledger marks still and clean reach every libvpx session as its active map
+distribution. One of them bounds the picture the VP9 decoder sizes its buffers for, which a camera uplink's header
+claims (`webcam::decode::MAX_SIDE`). The blocks the ledger marks still and clean reach every libvpx session as its active map
 (`FrameEncoder::constant_blocks`, `VpxEncoder::constant_blocks`), on a frame of the rate control's that predicts
 from the frame before: libvpx itself codes an inactive macroblock as a zero-motion skip without a search (VP8) or a
 superblock of them as one skip (VP9), and the patches copy only the active blocks, and those changed since the

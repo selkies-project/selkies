@@ -54,6 +54,12 @@ pub enum DecodeError {
 /// a C int.
 pub const MAX_FRAME_LEN: usize = c_int::MAX as usize;
 
+/// The widest or tallest picture a camera's JPEG may claim, far past any webcam, and the side of
+/// the largest one the other codecs may, whose decoders size their buffers from the header too:
+/// libde265 holds to it itself, and so does the VP9 decoder of our libvpx (`patches/libvpx`) in
+/// every frame, of which only a key frame is asked here.
+const MAX_SIDE: usize = 8192;
+
 /// A frame's length in the integer type a decoder's C interface takes it in, or the frame
 /// refused where it does not fit: cut short, the decoder would read another frame than the one
 /// sent.
@@ -490,8 +496,29 @@ impl VpxBackend {
         })
     }
 
+    /// The width and height the header of a frame gives, 0 where it gives none.
+    fn claims(&self, data: &[u8]) -> Result<(usize, usize), DecodeError> {
+        use codec_sys::vpx::*;
+        let mut info = vpx_codec_stream_info_t {
+            sz: std::mem::size_of::<vpx_codec_stream_info_t>() as u32,
+            ..Default::default()
+        };
+        let len = ffi_len(data)?;
+        unsafe { vpx_codec_peek_stream_info(self.ctx.iface, data.as_ptr(), len, &mut info) };
+        Ok((info.w as usize, info.h as usize))
+    }
+
     fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>, DecodeError> {
         use codec_sys::vpx::*;
+        // Asked ahead of the decode, which sizes its buffers from it: a distribution's libvpx has
+        // no bound of its own.
+        let (width, height) = self.claims(data)?;
+        if width * height > MAX_SIDE * MAX_SIDE {
+            return Err(DecodeError::Corrupt(format!(
+                "a {} picture of {width}x{height}",
+                self.codec.name()
+            )));
+        }
         if self.codec == Codec::Vp8
             && let Some((reserved, clamping)) = vp8_color_bits(data)
         {
@@ -504,10 +531,15 @@ impl VpxBackend {
         let res =
             unsafe { vpx_codec_decode(&mut self.ctx, data.as_ptr(), len, ptr::null_mut(), 0) };
         if res != VPX_CODEC_OK {
-            let detail = unsafe { CStr::from_ptr(vpx_codec_err_to_string(res)) }
+            let mut text = unsafe { CStr::from_ptr(vpx_codec_err_to_string(res)) }
                 .to_string_lossy()
                 .into_owned();
-            return Err(DecodeError::Corrupt(detail));
+            let detail = unsafe { vpx_codec_error_detail(&self.ctx) };
+            if !detail.is_null() {
+                let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
+                text = format!("{text}: {detail}");
+            }
+            return Err(DecodeError::Corrupt(text));
         }
         let mut iter: vpx_codec_iter_t = ptr::null_mut();
         let mut image = None;
@@ -590,6 +622,7 @@ impl Dav1dBackend {
         unsafe { dav1d_default_settings(&mut settings) };
         settings.n_threads = 2;
         settings.max_frame_delay = 1;
+        settings.frame_size_limit = (MAX_SIDE * MAX_SIDE) as u32;
         settings.logger.callback = None;
         let mut ctx: *mut Dav1dContext = ptr::null_mut();
         if unsafe { dav1d_open(&mut ctx, &settings) } != 0 || ctx.is_null() {
@@ -840,9 +873,6 @@ impl JpegDecoder {
     }
 }
 
-/// The widest or tallest picture a camera's JPEG may claim, far past any webcam.
-const MAX_JPEG_SIDE: usize = 8192;
-
 impl Decoder for JpegDecoder {
     fn codec(&self) -> Codec {
         Codec::Jpeg
@@ -859,7 +889,7 @@ impl Decoder for JpegDecoder {
         }
         // The header is the peer's word, and the buffers are sized from it before any
         // pixel decodes.
-        if hdr.width > MAX_JPEG_SIDE || hdr.height > MAX_JPEG_SIDE {
+        if hdr.width > MAX_SIDE || hdr.height > MAX_SIDE {
             return Err(DecodeError::Corrupt(format!(
                 "jpeg of {}x{}",
                 hdr.width, hdr.height
@@ -1063,7 +1093,7 @@ mod tests {
         assert!((i32::from(cu) - 100).abs() <= 3, "cb {}", cu);
     }
 
-    /// A JPEG whose header claims a picture past `MAX_JPEG_SIDE` is refused before its
+    /// A JPEG whose header claims a picture past `MAX_SIDE` is refused before its
     /// buffers are sized from the claim (65535x65535 would ask 6 GiB of the session host).
     #[test]
     fn a_jpeg_claiming_a_huge_picture_is_refused_before_allocating() {
@@ -1085,6 +1115,61 @@ mod tests {
         assert!(matches!(err, DecodeError::Corrupt(_)), "{err:?}");
         assert!(dec.out.data.len() < 1 << 20, "{} bytes", dec.out.data.len());
         assert!(dec.rgb.len() < 1 << 20, "{} bytes", dec.rgb.len());
+    }
+
+    /// The bits of `fields`, each a value and its width, as bytes, zeros after the last.
+    fn packed(fields: &[(u32, usize)], len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        let mut at = 0;
+        for &(value, width) in fields {
+            for bit in (0..width).rev() {
+                bytes[at / 8] |= ((value >> bit & 1) as u8) << (7 - at % 8);
+                at += 1;
+            }
+        }
+        bytes
+    }
+
+    /// A key frame whose header claims a picture past `MAX_SIDE` squared is refused before
+    /// the decoder allocates it: 18 bytes of VP9 took 12 GiB, and kept them.
+    #[test]
+    fn a_key_frame_claiming_a_huge_picture_is_refused_before_allocating() {
+        // A temporal delimiter, a reduced still picture's sequence header, and its frame.
+        let mut av1 = vec![0x12, 0x00, 0x0a, 0x0c];
+        let sequence = [(0, 3), (0b11, 2), (31, 5), (15, 4), (15, 4)];
+        let size = [(0xffff, 16), (0xffff, 16)];
+        av1.extend(packed(
+            &[&sequence[..], &size, &[(0, 14), (1, 1)]].concat(),
+            12,
+        ));
+        av1.extend([0x32, 0x40]);
+        av1.extend(packed(&[(0, 3), (1, 1)], 64));
+        // Frame marker, profile 0, a shown key frame, the sync code, and an 8-bit 4:2:0 picture.
+        let vp9 = [
+            (0b10, 2),
+            (0, 4),
+            (1, 1),
+            (0, 1),
+            (0x49_8342, 24),
+            (2, 3),
+            (0, 1),
+        ];
+        let vp9 = packed(&[&vp9[..], &size].concat(), 64);
+        // A shown key frame with a first partition of 60 bytes, the start code, and the size.
+        let mut vp8 = vec![0x90, 0x07, 0x00, 0x9d, 0x01, 0x2a, 0xff, 0x3f, 0xff, 0x3f];
+        vp8.resize(200, 0);
+        for (codec, unit, refusal) in [
+            (Codec::Av1, av1, "(-34)"),
+            (Codec::Vp9, vp9, "65536x65536"),
+            (Codec::Vp8, vp8, "16383x16383"),
+        ] {
+            let err = VideoDecoder::new(codec).unwrap().decode(&unit).unwrap_err();
+            assert!(
+                matches!(&err, DecodeError::Corrupt(why) if why.contains(refusal)),
+                "{}: {err:?}",
+                codec.name()
+            );
+        }
     }
 
     /// A progressive JPEG is refused before its picture is sized or decoded, and the decoder

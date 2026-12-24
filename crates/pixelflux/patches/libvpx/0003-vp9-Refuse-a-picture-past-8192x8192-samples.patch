@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seungmin Kim <8457324+ehfd@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:00:00 +0900
+Subject: [PATCH 3/3] vp9: Refuse a picture past 8192x8192 samples in the
+ decoder
+
+A VP9 header claims up to 65536x65536, and the decoder allocates and clears the
+buffers for that before it reads a block: a frame of 18 bytes took 12 GB and
+kept it. libvpx's own bound (--size-limit) holds each side rather than the
+picture, and the encoder to it too.
+---
+ vp9/decoder/vp9_decodeframe.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/vp9/decoder/vp9_decodeframe.c b/vp9/decoder/vp9_decodeframe.c
+index 9008e54..10256be 100644
+--- a/vp9/decoder/vp9_decodeframe.c
++++ b/vp9/decoder/vp9_decodeframe.c
+@@ -1476,7 +1476,15 @@ static void resize_mv_buffer(VP9_COMMON *cm) {
+                                        sizeof(*cm->cur_frame->mvs)));
+ }
+ 
++// The largest picture decoded, in luma samples. A header of a few bytes claims up
++// to 65536x65536, whose buffers take 12 GB before a block of it is read.
++#define MAX_DECODE_SAMPLES (8192 * 8192)
++
+ static void resize_context_buffers(VP9_COMMON *cm, int width, int height) {
++  if ((int64_t)width * height > MAX_DECODE_SAMPLES)
++    vpx_internal_error(&cm->error, VPX_CODEC_CORRUPT_FRAME,
++                       "Dimensions of %dx%d beyond %d samples.", width, height,
++                       MAX_DECODE_SAMPLES);
+ #if CONFIG_SIZE_LIMIT
+   if (width > DECODE_WIDTH_LIMIT || height > DECODE_HEIGHT_LIMIT)
+     vpx_internal_error(&cm->error, VPX_CODEC_CORRUPT_FRAME,
+-- 
+2.43.0
+
