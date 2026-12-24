@@ -296,18 +296,21 @@ struct LayoutSlot {
     paint_cursor: bool,
     /// The capture's rate in millihertz, the most a portal stream is asked to deliver.
     fps_milli: u32,
+    /// The scale a directly driven Mutter gives the display's monitor; None on other hosts.
+    scale: Option<f32>,
 }
 
 /// What a capture thread is currently aiming at: the encoder's dimensions, the buffer
 /// type its consumer can take, and whether the host paints the cursor in. A size or
 /// buffer-type change forces a slot renegotiation; a cursor change reopens the ext
 /// session, whose option is fixed at creation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Want {
     size: (i32, i32),
     zero_copy: Option<DmabufReader>,
     paint_cursor: bool,
     fps_milli: u32,
+    scale: Option<f32>,
 }
 
 enum ToHost {
@@ -319,6 +322,7 @@ enum ToHost {
         zero_copy: Option<DmabufReader>,
         paint_cursor: bool,
         fps_milli: u32,
+        scale: Option<f32>,
     },
     /// Slot return; `generation` guards against slots recycled by a renegotiation
     /// while the consumer still held the frame.
@@ -347,6 +351,11 @@ pub(crate) struct FrameSink {
     /// the current output size so a capture fed by another rank's stream does not restart at
     /// the wrong mode.
     pub(crate) stream_size: Arc<Mutex<Option<(i32, i32)>>>,
+    /// The scale a directly driven Mutter reports its virtual monitor took, from the
+    /// `org.gnome.scale` tag on the stream (`pwcapture::reported_scale`); None until it reports
+    /// one, as a Mutter that reads no requested scale never does. Injection divides by this,
+    /// never by the scale asked for, which a stored configuration may override.
+    pub(crate) monitor_scale: Arc<Mutex<Option<f32>>>,
 }
 
 impl FrameSink {
@@ -364,6 +373,17 @@ impl FrameSink {
     /// the format or ended.
     pub(crate) fn set_stream_size(&self, size: Option<(i32, i32)>) {
         *self.stream_size.lock().unwrap() = size;
+    }
+
+    /// Record the scale Mutter reports this output's virtual monitor took, `None` once the
+    /// stream ended.
+    pub(crate) fn set_monitor_scale(&self, scale: Option<f32>) {
+        *self.monitor_scale.lock().unwrap() = scale;
+    }
+
+    /// The scale Mutter last reported for this output's virtual monitor.
+    pub(crate) fn monitor_scale(&self) -> Option<f32> {
+        *self.monitor_scale.lock().unwrap()
     }
 
     /// Apply `change` to the output's cursor, waking the consumer when what it draws changed:
@@ -1124,6 +1144,8 @@ struct OutputHandle {
     /// The output's stream-buffer pixel size, which its portal stream updates
     /// (`FrameSink::stream_size`).
     stream_size: Arc<Mutex<Option<(i32, i32)>>>,
+    /// The scale Mutter reports its virtual monitor took (`FrameSink::monitor_scale`).
+    monitor_scale: Arc<Mutex<Option<f32>>>,
     /// Whether this host monitor's frames come through the session's portal stream, whose
     /// negotiated size is the only current mode it can report. A grown display's monitor takes
     /// its size from the display instead.
@@ -1241,6 +1263,8 @@ pub struct HostSession {
     portal: Option<Arc<PortalCtl>>,
     /// The grown display's own portal session, on the virtual monitor it exists by.
     grown: Option<Arc<PortalCtl>>,
+    /// Whether that monitor takes its scale from its stream (`portal::mutter_session_offered`).
+    scales_monitor: bool,
     /// Output geometry by rank, pairing portal streams with outputs.
     geoms: Vec<OutputGeom>,
     ctrl_tx: Sender<CtrlMsg>,
@@ -1294,11 +1318,12 @@ impl HostSession {
         let native_capture =
             state.has_screencopy || (state.has_ext_capture && state.has_ext_source);
         let direct_only = state.outputs.is_empty();
+        let mut scales_monitor = false;
         if direct_only {
             if native_capture {
                 return Err("host compositor has no wl_output".into());
             }
-            crate::wayland::mutterclient::available()
+            scales_monitor = crate::wayland::mutterclient::available()
                 .then_some(())
                 .ok_or_else(|| "org.gnome.Mutter.DisplayConfig does not answer".to_string())
                 .and_then(|()| portal::mutter_session_offered())
@@ -1440,6 +1465,7 @@ impl HostSession {
             let queued = Arc::new(AtomicI64::new(0));
             let cursor = Arc::new(Mutex::new(HostCursor::default()));
             let stream_size = Arc::new(Mutex::new(None));
+            let monitor_scale = Arc::new(Mutex::new(None));
             let sink = FrameSink {
                 tx: frame_tx,
                 queued: queued.clone(),
@@ -1447,6 +1473,7 @@ impl HostSession {
                 index: i,
                 cursor: cursor.clone(),
                 stream_size: stream_size.clone(),
+                monitor_scale: monitor_scale.clone(),
             };
             let display = display.to_string();
             let expect = name.clone();
@@ -1508,6 +1535,7 @@ impl HostSession {
                 name,
                 cursor,
                 stream_size,
+                monitor_scale,
                 portal_capture,
             });
         }
@@ -1565,6 +1593,7 @@ impl HostSession {
             pen,
             portal,
             grown: grown_ctl,
+            scales_monitor,
             geoms,
             ctrl_tx,
             ctrl_wake,
@@ -1721,22 +1750,23 @@ impl HostSession {
         self.layouts.lock().unwrap().outcome(epoch)
     }
 
-    /// Aim `display_id` at `width`x`height`: assigns every active display its
+    /// Aim `display_id` at `size`: assigns every active display its
     /// host output (by rank), asks the host for all modes and positions in one
     /// atomic configuration, and points the capture threads at their sizes and
     /// buffer types; frames gate until the host applies them. `zero_copy` names the
     /// layouts this display's encoder reads where it imports dmabufs, and the host is
     /// offered only those; `None`, a CPU consumer, needs shm frames it can read, and gets
-    /// them even on a GPU-capable host. Returns the layout request's epoch for
-    /// [`layout_outcome`]; nothing here waits on the host.
+    /// them even on a GPU-capable host. `scale` is the monitor's on a directly driven Mutter,
+    /// one it offers for that size (`mutterclient::fit_scale`). Returns the layout request's
+    /// epoch for [`layout_outcome`]; nothing here waits on the host.
     pub fn start_capture(
         &self,
         display_id: u32,
-        width: i32,
-        height: i32,
+        size: (i32, i32),
         zero_copy: Option<DmabufReader>,
         paint_cursor: bool,
         fps: f64,
+        scale: Option<f32>,
     ) -> u64 {
         if let Some(ctl) = &self.portal {
             ctl.set_paint(paint_cursor);
@@ -1744,10 +1774,11 @@ impl HostSession {
         let assignments = {
             let mut layout = self.layout.lock().unwrap();
             let slot = layout.entry(display_id).or_default();
-            slot.want = (width, height);
+            slot.want = size;
             slot.zero_copy = zero_copy;
             slot.paint_cursor = paint_cursor;
             slot.fps_milli = fps_milli(fps);
+            slot.scale = scale;
             slot.active = true;
             let active: Vec<(u32, LayoutSlot)> = layout
                 .iter()
@@ -1907,15 +1938,22 @@ impl HostSession {
         self.drop_buffered_frames(idx);
     }
 
-    /// False once the host connection is gone (the primary connection or the first
-    /// output's capture ended): the owner drops the session and reports its captures as
-    /// stopped, so they are rebuilt against a new connection instead of feeding a dead one.
+    /// Whether the grown display is a virtual monitor of a Mutter that takes its scale from the
+    /// stream that consumes it (`pwcapture::scale_tag`). Known once the host is connected:
+    /// connecting is what finds the Mutter it drives.
+    pub fn scales_monitor(&self) -> bool {
+        self.scales_monitor
+    }
+
     /// Whether the frames come from a portal's stream, whose compositor drives it on buffers of
     /// its own.
     pub fn is_portal(&self) -> bool {
         self.portal.is_some()
     }
 
+    /// False once the host connection is gone (the primary connection or the first
+    /// output's capture ended): the owner drops the session and reports its captures as
+    /// stopped, so they are rebuilt against a new connection instead of feeding a dead one.
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed) && !self.portal.as_ref().is_some_and(|c| c.dead())
     }
@@ -2130,7 +2168,12 @@ impl HostSession {
         let owner_rank = assignment.owner_rank(stream_idx).unwrap_or(rank);
         Some(PortalPoint {
             node: stream.node_id,
-            logical: stream_point(slot, stream.size.unwrap_or(slot.want), x, y),
+            logical: stream_point(
+                slot,
+                portal_size(stream.size, slot.want, self.reported_scale(&slots, rank)),
+                x,
+                y,
+            ),
             position: region_origin(
                 &self.order,
                 &self.positions.lock().unwrap(),
@@ -2139,6 +2182,13 @@ impl HostSession {
             ),
             output_fraction: output_fraction(slot, self.geoms.len(), rank, x, y),
         })
+    }
+
+    /// The scale Mutter reports for the monitor of the display at `rank`, where that display asked
+    /// for one: None where it asked for none, or before Mutter reports any.
+    fn reported_scale(&self, slots: &[LayoutSlot], rank: usize) -> Option<f32> {
+        slots.get(rank)?.scale?;
+        *self.outputs.get(rank)?.monitor_scale.lock().unwrap()
     }
 
     /// The active, output-backed displays' slots, by rank.
@@ -2152,14 +2202,18 @@ impl HostSession {
             .collect()
     }
 
-    /// The scale of the host output under a union-layout point: its display's capture size
-    /// over the logical size the portal's stream announces for it, else the output's mode
-    /// over its integer scale.
+    /// The scale of the host output under a union-layout point: where its display asked a
+    /// directly driven Mutter for one, the scale Mutter reports the monitor took, 1 until it
+    /// reports any; else its display's capture size over the logical size
+    /// the portal's stream announces for it, else the output's mode over its integer scale.
     fn scale_at(&self, x: f64, y: f64) -> f64 {
         let slots = self.active_slots();
         let Some(rank) = nearest_slot(&slots, x, y) else {
             return 1.0;
         };
+        if slots[rank].scale.is_some() {
+            return self.reported_scale(&slots, rank).map_or(1.0, f64::from);
+        }
         let logical = self
             .portal
             .as_ref()
@@ -2290,6 +2344,11 @@ impl HostSession {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
+        let (px, py) = *self.pointer_at.lock().unwrap();
+        let slots = self.active_slots();
+        let reported =
+            nearest_slot(&slots, px, py).and_then(|rank| self.reported_scale(&slots, rank));
+        let (dx, dy) = host_delta((dx, dy), reported);
         if let Some(live) = self.portal_ei() {
             live.ei.as_ref().unwrap().pointer_motion(dx, dy);
             return;
@@ -2543,6 +2602,7 @@ impl LayoutSlot {
             zero_copy: self.zero_copy,
             paint_cursor: self.paint_cursor,
             fps_milli: self.fps_milli,
+            scale: self.scale,
         }
     }
 }
@@ -2612,6 +2672,22 @@ fn region_origin(
         .get(rank)
         .and_then(|&i| positions.get(i).copied())
         .or(announced)
+}
+
+/// A relative move of `d` stream pixels in the units the host moves its pointer by: a monitor
+/// Mutter reports at a scale moves one logical pixel per unit.
+fn host_delta(d: (f64, f64), reported: Option<f32>) -> (f64, f64) {
+    reported.map_or(d, |s| (d.0 / f64::from(s), d.1 / f64::from(s)))
+}
+
+/// The size the portal addresses the stream of a display captured at `want` in: the one it
+/// announced, else the logical size of a monitor Mutter reports at a scale, else `want`.
+fn portal_size(
+    announced: Option<(i32, i32)>,
+    want: (i32, i32),
+    reported: Option<f32>,
+) -> (i32, i32) {
+    announced.unwrap_or_else(|| crate::wayland::pwcapture::logical_size(want, reported))
 }
 
 /// A union-layout point in the logical space of the stream behind `slot`: the slot captures
@@ -3357,6 +3433,7 @@ fn portal_capture_loop(
                     zero_copy,
                     paint_cursor,
                     fps_milli,
+                    scale,
                 } => {
                     origin = at;
                     want = Some(Want {
@@ -3364,6 +3441,7 @@ fn portal_capture_loop(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale,
                     });
                     if grown {
                         ctl.set_paint(paint_cursor);
@@ -3450,6 +3528,7 @@ fn portal_capture_loop(
                 },
             },
             exact_size,
+            scale: w.scale,
             draw_cursor: consumer_paints_cursor(w.paint_cursor, live.session.cursor_mode),
         };
         match &stream {
@@ -4073,6 +4152,7 @@ fn capture_loop(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale: None,
                     };
                     if want != Some(next) {
                         warned_mismatch = false;
@@ -4426,6 +4506,7 @@ fn capture_loop_ext(
                         zero_copy,
                         paint_cursor,
                         fps_milli,
+                        scale: None,
                     };
                     if *want != Some(next) {
                         warned_mismatch = false;
@@ -4806,6 +4887,7 @@ fn drain_ctl(
                     zero_copy,
                     paint_cursor,
                     fps_milli,
+                    scale: None,
                 };
                 if *want != Some(next) {
                     *want = Some(next);
@@ -5096,6 +5178,7 @@ mod tests {
                 index: 3,
                 cursor: Default::default(),
                 stream_size: Default::default(),
+                monitor_scale: Default::default(),
             },
             woken,
         )
@@ -5464,6 +5547,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         assert_eq!(
             output_fraction(&slot, 1, 0, 100.0 + 960.0, 50.0 + 540.0),
@@ -5489,6 +5573,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         assert_eq!(
             stream_point(&slot, (2040, 1152), 1920.0 + 3000.0, 2000.0),
@@ -5497,6 +5582,45 @@ mod tests {
         assert_eq!(
             stream_point(&slot, (2040, 1152), 1920.0 + 9000.0, -5.0),
             (2039.0, 0.0)
+        );
+    }
+
+    /// A relative move travels as far on a monitor Mutter scaled as on one it did not: the host
+    /// moves a logical pixel per unit, so the stream pixels are divided by the scale it reports.
+    #[test]
+    fn a_relative_move_is_divided_by_the_reported_scale() {
+        assert_eq!(host_delta((5.0, -2.5), None), (5.0, -2.5));
+        assert_eq!(host_delta((5.0, -2.5), Some(1.25)), (4.0, -2.0));
+        assert_eq!(host_delta((6.0, 3.0), Some(2.0)), (3.0, 1.5));
+    }
+
+    /// An absolute point lands on a monitor Mutter scaled in its logical pixels when the stream
+    /// announces no size of its own, as Mutter's virtual streams do not.
+    #[test]
+    fn a_scaled_monitor_is_addressed_in_its_logical_pixels() {
+        assert_eq!(portal_size(None, (1310, 980), Some(1.25)), (1048, 784));
+        assert_eq!(portal_size(None, (1310, 980), None), (1310, 980));
+        assert_eq!(
+            portal_size(Some((2040, 1152)), (4080, 2304), Some(2.0)),
+            (2040, 1152)
+        );
+        let slot = LayoutSlot {
+            want: (1310, 980),
+            pos: (0, 0),
+            active: true,
+            zero_copy: None,
+            paint_cursor: false,
+            fps_milli: 60_000,
+            scale: Some(1.25),
+        };
+        assert_eq!(
+            stream_point(
+                &slot,
+                portal_size(None, slot.want, Some(1.25)),
+                655.0,
+                490.0
+            ),
+            (524.0, 392.0)
         );
     }
 
@@ -5512,6 +5636,7 @@ mod tests {
             zero_copy: None,
             paint_cursor: false,
             fps_milli: 60_000,
+            scale: None,
         };
         let logical = (2040, 1152);
         let (lx, ly) = stream_point(&slot, logical, 1920.0 + 3000.0, 2000.0);

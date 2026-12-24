@@ -203,6 +203,9 @@ pub struct StreamConfig {
     /// Ask for `expect` exactly, renegotiating when it changes: a virtual monitor takes its
     /// size from the format its stream is consumed at.
     pub exact_size: bool,
+    /// The scale a directly driven Mutter is to give the virtual monitor (`scale_tag`); None
+    /// where the monitor's owner sets it.
+    pub scale: Option<f32>,
     /// The consumer paints the cursor of the stream's metas into the frames itself
     /// (`host::HostCursor`), so the sprites go there instead of to the cursor callback, and
     /// the pointer is not reported (`HOST_POINTER`) any more than where the host paints it.
@@ -260,6 +263,30 @@ fn motion_at(sent: &std::collections::VecDeque<(u64, i64)>, stamp: i64) -> u64 {
 fn meta_stamp(pts: Option<i64>, arrival: i64, period_ns: i64) -> i64 {
     pts.filter(|&pts| pts <= arrival && arrival - pts <= STAMP_MAX_AGE_PERIODS * period_ns)
         .unwrap_or(arrival)
+}
+
+/// A monitor of `size` pixels in logical ones at `scale`, which divides it, if it has one.
+pub(crate) fn logical_size(size: (i32, i32), scale: Option<f32>) -> (i32, i32) {
+    let edge = |px: i32| scale.map_or(px, |s| (px as f32 / s).round() as i32);
+    (edge(size.0), edge(size.1))
+}
+
+/// The scale a tag param says the stream's monitor has: Mutter (50 and later) tags its virtual
+/// streams with `org.gnome.scale`, the scale it gave the monitor, whatever was asked for, and
+/// again after every change; one with no tag, or none of a scale, says nothing.
+pub(crate) fn reported_scale(pod: &[u8]) -> Option<f32> {
+    let (ty, id, props) = object_props(pod)?;
+    if (ty, id) != (SPA_TYPE_OBJECT_PARAM_TAG, SPA_PARAM_TAG) {
+        return None;
+    }
+    let info = find_prop(&props, SPA_PARAM_TAG_INFO)?;
+    let mut entries = struct_strings(info)?.into_iter();
+    while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
+        if key == "org.gnome.scale" {
+            return value.parse().ok().filter(|s: &f32| (1.0..=4.0).contains(s));
+        }
+    }
+    None
 }
 
 /// A cursor meta's position `(x, y)` in a stream negotiated at `stream` pixels as the pointer
@@ -392,11 +419,51 @@ fn enum_format_pod(spa_format: u32, modifiers: Option<&[u64]>, cfg: &StreamConfi
             }
         });
         prop(p, SPA_FORMAT_VIDEO_FRAMERATE, |v| pod_frac(v, 0, 1));
-        let fps = (cfg.fps_milli.max(1000), 1000);
+        let fps = (asked_milli(cfg), 1000);
         prop(p, SPA_FORMAT_VIDEO_MAX_FRAMERATE, |v| {
             pod_choice_frac(v, SPA_CHOICE_RANGE, &[fps, (1, 1), fps])
         });
     })
+}
+
+/// The rate asked for, in millihertz. Mutter holds on to a monitor's configuration, its scale
+/// with it, while the mode it names is there, and tells modes of one size apart by their rates,
+/// to 0.001 Hz. A rate a hair lower for each scale above 1 makes a mode of every scale, so one
+/// that changes alone takes hold too. A capture too slow to leave room for every hair above
+/// Mutter's 1 Hz asks for the slowest rate that does.
+fn asked_milli(cfg: &StreamConfig) -> u32 {
+    const MAX_HAIR: u32 = 72;
+    match cfg.scale {
+        None => cfg.fps_milli.max(1000),
+        Some(s) => {
+            let hair = (((s - 1.0) * 24.0).round().max(0.0) as u32).min(MAX_HAIR);
+            cfg.fps_milli.max(1000 + MAX_HAIR) - hair
+        }
+    }
+}
+
+/// The tag Mutter (50 and later) takes a virtual monitor's scale from when it next makes the
+/// monitor a mode. PipeWire passes a changed tag on ahead of the formats sent with it.
+fn scale_tag(scale: f32) -> Vec<u8> {
+    object(SPA_TYPE_OBJECT_PARAM_TAG, SPA_PARAM_TAG, |p| {
+        prop(p, SPA_PARAM_TAG_DIRECTION, |v| {
+            pod_id(v, PW_DIRECTION_INPUT as u32)
+        });
+        prop_flags(p, SPA_PARAM_TAG_INFO, SPA_POD_PROP_FLAG_HINT_DICT, |v| {
+            let mut items = Vec::new();
+            pod_int(&mut items, 1);
+            pod_string(&mut items, "org.gnome.preferred-scale");
+            pod_string(&mut items, &scale.to_string());
+            pod_prim(v, SPA_TYPE_STRUCT, &items);
+        });
+    })
+}
+
+/// What a stream offers for `cfg`: its formats, and the scale where it sets one.
+fn offer_pods(cfg: &StreamConfig) -> Vec<Vec<u8>> {
+    let mut pods = enum_format_pods(cfg);
+    pods.extend(cfg.scale.map(scale_tag));
+    pods
 }
 
 /// The `EnumFormat` list for `cfg`: modifier-bearing entries for every importable fourcc when
@@ -561,10 +628,22 @@ unsafe extern "C" fn on_state_changed(
 }
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const c_void) {
+    let shared = unsafe { &*(data as *const Shared) };
+    if id == SPA_PARAM_TAG && !param.is_null() {
+        if let Some(scale) = reported_scale(unsafe { pod_bytes(param) })
+            && shared.sink.monitor_scale() != Some(scale)
+        {
+            println!(
+                "[HostCapture] output {}: Mutter reports its monitor at scale {scale:.3}",
+                shared.sink.index
+            );
+            shared.sink.set_monitor_scale(Some(scale));
+        }
+        return;
+    }
     if id != SPA_PARAM_FORMAT {
         return;
     }
-    let shared = unsafe { &*(data as *const Shared) };
     shared.generation.fetch_add(1, Ordering::AcqRel);
     if param.is_null() {
         *shared.negotiated.lock().unwrap() = None;
@@ -1079,7 +1158,7 @@ impl PwStream {
         cfg: StreamConfig,
     ) -> Result<Self, String> {
         let api = core.api;
-        let pods = enum_format_pods(&cfg);
+        let pods = offer_pods(&cfg);
         // A new stream's metas describe the cursor afresh.
         sink.update_cursor(|c| {
             c.draw = cfg.draw_cursor;
@@ -1196,7 +1275,7 @@ impl PwStream {
             if !renegotiate {
                 return;
             }
-            enum_format_pods(&cur)
+            offer_pods(&cur)
         };
         self.core.locked(|| unsafe {
             let mut ptrs: Vec<*const c_void> =
@@ -1289,6 +1368,7 @@ impl Drop for PwStream {
         });
         // After the destroy, so no format callback can publish a size again.
         self.shared.sink.set_stream_size(None);
+        self.shared.sink.set_monitor_scale(None);
     }
 }
 
@@ -1487,6 +1567,147 @@ mod tests {
         assert!(seen.first(StampRefusal::Stale));
     }
 
+    /// A tag as Mutter sends one on its virtual stream, carrying `entries`.
+    fn mutter_tag(entries: &[(&str, &str)]) -> Vec<u8> {
+        object(SPA_TYPE_OBJECT_PARAM_TAG, SPA_PARAM_TAG, |p| {
+            prop(p, SPA_PARAM_TAG_DIRECTION, |v| {
+                pod_id(v, PW_DIRECTION_OUTPUT as u32)
+            });
+            prop_flags(p, SPA_PARAM_TAG_INFO, SPA_POD_PROP_FLAG_HINT_DICT, |v| {
+                let mut items = Vec::new();
+                pod_int(&mut items, entries.len() as i32);
+                for (key, value) in entries {
+                    pod_string(&mut items, key);
+                    pod_string(&mut items, value);
+                }
+                pod_prim(v, SPA_TYPE_STRUCT, &items);
+            });
+        })
+    }
+
+    /// Only the scale Mutter says the monitor took counts: one asked for is not one taken, and a
+    /// Mutter that reads no requested scale sends no tag at all.
+    #[test]
+    fn the_scale_mutter_reports_is_the_one_taken() {
+        let tag = mutter_tag(&[("org.gnome.mapping-id", "7"), ("org.gnome.scale", "1.5")]);
+        assert_eq!(reported_scale(&tag), Some(1.5));
+        assert_eq!(
+            reported_scale(&mutter_tag(&[("org.gnome.scale", "2")])),
+            Some(2.0)
+        );
+        assert_eq!(
+            reported_scale(&mutter_tag(&[("org.gnome.mapping-id", "7")])),
+            None
+        );
+        assert_eq!(reported_scale(&scale_tag(1.25)), None);
+        assert_eq!(
+            reported_scale(&mutter_tag(&[("org.gnome.scale", "0")])),
+            None
+        );
+        for out_of_range in ["inf", "NaN", "5"] {
+            assert_eq!(
+                reported_scale(&mutter_tag(&[("org.gnome.scale", out_of_range)])),
+                None
+            );
+        }
+        assert_eq!(reported_scale(&enum_format_pods(&cfg(false))[0]), None);
+    }
+
+    /// A monitor Mutter scaled is smaller in logical pixels by the scale it reports, and the
+    /// capture's own size where it reported none.
+    #[test]
+    fn a_scaled_monitor_is_smaller_in_logical_pixels() {
+        assert_eq!(logical_size((2560, 1312), None), (2560, 1312));
+        assert_eq!(logical_size((2560, 1312), Some(2.0)), (1280, 656));
+        assert_eq!(logical_size((2560, 1312), Some(4.0 / 3.0)), (1920, 984));
+    }
+
+    /// The tag as Mutter reads it: a dictionary of strings, the number as C writes it.
+    #[test]
+    fn a_scale_goes_out_as_a_tag_after_the_formats() {
+        assert_eq!(offer_pods(&cfg(false)).len(), SHM_FORMATS.len());
+        let pods = offer_pods(&StreamConfig {
+            scale: Some(1.25),
+            ..cfg(false)
+        });
+        assert_eq!(pods.len(), SHM_FORMATS.len() + 1);
+        let (ty, id, props) = object_props(pods.last().unwrap()).unwrap();
+        assert_eq!((ty, id), (SPA_TYPE_OBJECT_PARAM_TAG, SPA_PARAM_TAG));
+        let direction = find_prop(&props, SPA_PARAM_TAG_DIRECTION).unwrap();
+        assert_eq!(direction.as_u32(), Some(0));
+        let info = find_prop(&props, SPA_PARAM_TAG_INFO).unwrap();
+        assert_eq!(info.ty, SPA_TYPE_STRUCT);
+        let mut want = Vec::new();
+        for (ty, payload) in [
+            (SPA_TYPE_INT, &1i32.to_ne_bytes()[..]),
+            (SPA_TYPE_STRING, b"org.gnome.preferred-scale\0"),
+            (SPA_TYPE_STRING, b"1.25\0"),
+        ] {
+            want.extend((payload.len() as u32).to_ne_bytes());
+            want.extend(ty.to_ne_bytes());
+            want.extend(payload);
+            want.resize(want.len().next_multiple_of(8), 0);
+        }
+        assert_eq!(info.payload, want);
+    }
+
+    /// Mutter would keep the old scale for a mode it takes for the same one, so no two scales
+    /// may ask for rates within its 0.001 Hz, and none for more than a capture's that leaves room.
+    #[test]
+    fn a_new_scale_alone_is_a_new_mode() {
+        let at = |scale| StreamConfig {
+            scale,
+            exact_size: true,
+            ..cfg(false)
+        };
+        let (one, two) = (at(Some(1.0)), at(Some(2.0)));
+        assert!(renegotiates(&one, &two, true));
+        assert!(!renegotiates(&two, &two.clone(), true));
+        assert_eq!(asked_milli(&one), one.fps_milli);
+        assert_eq!(asked_milli(&at(None)), one.fps_milli);
+        let scales = [
+            1.0,
+            1.25,
+            4.0 / 3.0,
+            1.5,
+            5.0 / 3.0,
+            1.75,
+            2.0,
+            2.25,
+            7.0 / 3.0,
+            2.5,
+            8.0 / 3.0,
+            2.75,
+            3.0,
+            3.25,
+            10.0 / 3.0,
+            3.5,
+            11.0 / 3.0,
+            3.75,
+            4.0f32,
+        ];
+        let asked: Vec<u32> = scales.iter().map(|s| asked_milli(&at(Some(*s)))).collect();
+        assert!(asked.windows(2).all(|w| w[0] >= w[1] + 2), "{asked:?}");
+        assert!(asked[18] > one.fps_milli - 100);
+    }
+
+    /// At the slowest capture, 1 Hz, every scale still asks for a rate of its own, and none
+    /// below Mutter's 1 Hz.
+    #[test]
+    fn a_new_scale_is_a_new_mode_at_one_frame_a_second() {
+        let at = |scale| StreamConfig {
+            scale: Some(scale),
+            fps_milli: 1000,
+            ..cfg(false)
+        };
+        let asked: Vec<u32> = [1.0, 1.25, 1.5, 2.0, 3.0, 4.0f32]
+            .iter()
+            .map(|s| asked_milli(&at(*s)))
+            .collect();
+        assert!(asked.windows(2).all(|w| w[0] >= w[1] + 2), "{asked:?}");
+        assert!(asked.iter().all(|r| *r >= 1000), "{asked:?}");
+    }
+
     #[test]
     fn exact_size_renegotiates_on_a_size_change() {
         let cur = StreamConfig {
@@ -1523,6 +1744,7 @@ mod tests {
                 size: (1920, 1080),
                 logical: (1920, 1080),
             },
+            scale: None,
             exact_size: false,
             draw_cursor: false,
         }
