@@ -408,6 +408,7 @@ pub static SUITES: &[Suite] = &[
             "full-storage",
             "refused-storage",
             "handle-keys",
+            "second-screen-keys",
         ],
         name: None,
     },

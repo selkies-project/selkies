@@ -23,7 +23,7 @@ import { Checks } from '../lib/checks.ts';
 import {
     BAR_MENU_TRIGGERS, barCloseMenus, barClosePanel, barGamepadPanel, barMenuText, barOpenMenuItem, barShow, barTool, CHROME,
     closeDialogs, EDGE_BUTTON, EDGE_FAN, EDGE_MORE, edgeCloseFan, edgeFanOpen, edgeFanPage, edgeOpenFan, isEdge,
-    openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarMenuItem,
+    openBarSettingsTab, openClipboardPanel, openScreenSettings, openVideoSettings, pickClipboardImage, pickRateControl, sidebarClose, sidebarMenuItem,
     sidebarMenuClose, sidebarOpen, sidebarSection, switchOn, waitChunk,
 } from '../lib/dashboard.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
@@ -2505,8 +2505,11 @@ async function layoutToggleBlock(host: Host): Promise<Checks> {
 }
 
 /** A page of the sidebar layout whose messages to the server are kept (`sentKeys`), streaming. */
-async function tappedSidebar(host: Host, label: string, run: (page: Page) => Promise<void>): Promise<void> {
-    const url = await dashboardServer(host, label, 'default');
+const tappedSidebar = (host: Host, label: string, run: (page: Page) => Promise<void>): Promise<void> => tapped(host, label, 'default', run);
+
+/** The same in any layout. */
+async function tapped(host: Host, label: string, layout: string, run: (page: Page) => Promise<void>): Promise<void> {
+    const url = await dashboardServer(host, label, layout);
     try {
         const browser = await launchChromium();
         try {
@@ -2784,6 +2787,50 @@ async function handleKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The second screen's arrows by keyboard: each is named by its side, and Escape dismisses them without reaching the session. */
+async function secondScreenKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('second-screen-keys');
+    await tappedSidebar(host, 'second-screen-keys', async (page) => {
+        await ev(page, 'window.open = () => null');
+        await openScreenSettings(page, 'default');
+        await page.locator('.sidebar button:has-text("Add Screen")').click();
+        const arrows = page.locator('.screen-placement-overlay button');
+        await arrows.first().waitFor({ timeout: 5000 });
+        const names = await arrows.evaluateAll((all) => all.map((arrow) => arrow.getAttribute('aria-label')));
+        res.check('each arrow is named by its side', names.length > 0 && names.every((name) => ['Above', 'Below', 'Left', 'Right'].includes(name ?? '')), names);
+        const mark = (await sentKeys(page)).length;
+        res.check('the first has the focus', await arrows.first().evaluate((arrow) => arrow === document.activeElement));
+        await page.keyboard.press('Escape');
+        await sleep(500);
+        const sent = (await sentKeys(page)).slice(mark);
+        res.check('Escape dismisses them', await arrows.count() === 0);
+        res.check('and does not reach the session', sent.length === 0, sent);
+    });
+    // Asked from the edge button's fan, which stays open under them.
+    await tapped(host, 'second-screen-fan', 'edge', async (page) => {
+        await ev(page, 'window.open = () => null');
+        await barOpenMenuItem(page, 'Add a second screen');
+        const arrows = page.locator('.screen-placement-overlay button');
+        await arrows.first().waitFor({ timeout: 5000 });
+        await page.keyboard.press('Escape');
+        await sleep(500);
+        res.check('over the edge button\'s fan the first Escape dismisses them too', await arrows.count() === 0);
+    });
+    await tapped(host, 'second-screen-card', 'wish', async (page) => {
+        await ev(page, 'window.open = () => null');
+        const add = 'button:has-text("Add Screen")';
+        await openBarSettingsTab(page, 'Resolution', add);
+        await page.locator(add).first().click();
+        const arrows = page.locator('.screen-placement-overlay button');
+        await arrows.first().waitFor({ timeout: 5000 });
+        const open = await page.locator('[role="tab"]').count();
+        await page.keyboard.press('Escape');
+        await sleep(500);
+        res.check('and over the open settings card, which stays', open > 0 && await arrows.count() === 0 && await page.locator('[role="tab"]').count() === open, open);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2829,6 +2876,7 @@ const RUNS: Record<string, Run> = {
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
+    'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));
