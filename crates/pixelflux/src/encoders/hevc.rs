@@ -593,30 +593,34 @@ mod x265 {
             }
         }
 
+        /// The buffer of a constant-rate session: what `video_vbv_multiplier` names, else the
+        /// policy default of `encoders::vbv_bits`, raised to `BUFFER_S` of the rate where that
+        /// leaves a frame `ROOMY_BITS` a pixel. x265's row-level control prices each row against
+        /// the buffer, so in a frame and a half at a high frame rate it codes moving pictures
+        /// coarser than the rate asks for. A longer buffer is worth its delay only at such rates:
+        /// a page of text scrolling at 1080p and 60 fps in eight frames was as coarse at
+        /// 3 Mbit/s and 0.4 s behind instead of 0.2.
+        fn vbv_bits(rate: RateSettings, pixels: usize) -> u32 {
+            const BUFFER_S: f64 = 1.0 / 30.0;
+            const ROOMY_BITS: f64 = 0.1;
+            let policy = rate.vbv();
+            let bps = rate.bps() as f64;
+            let roomy = bps / rate.fps.fps().max(1.0) >= ROOMY_BITS * pixels as f64;
+            if rate.vbv_multiplier > 0.0 || !roomy {
+                return policy;
+            }
+            policy.max((bps * BUFFER_S) as u32)
+        }
+
         /// The rate-control options of `rate` at quantizer `q`: a constant rate held to its
         /// VBV with the quantizer capped at 51, since the library's default ceiling admits
         /// out-of-spec quantizers that only force skips on a VBV underflow; else a constant
         /// rate factor.
-        ///
-        /// Like x264 (`software::CBR_VBV_FRAMES`), x265's row-level CBR VBV starves under the
-        /// 1.5-frame hardware default at high frame rates, inflating QP and wasting budget on
-        /// stripped filler NALs. Default to `CBR_VBV_FRAMES` (8 frames) when the caller leaves
-        /// `video_vbv_multiplier` unset (`<= 0`).
-        fn rate_options(rate: RateSettings, q: u32) -> Vec<(&'static str, String)> {
+        fn rate_options(rate: RateSettings, q: u32, pixels: usize) -> Vec<(&'static str, String)> {
             let mut options = Vec::new();
             if rate.cbr {
                 let kbps = (rate.bps() / 1000).max(1);
-                let vbv_multiplier = if rate.vbv_multiplier <= 0.0 {
-                    super::super::software::CBR_VBV_FRAMES
-                } else {
-                    rate.vbv_multiplier
-                };
-                let vbv_bits = crate::encoders::vbv_bits(
-                    rate.bps().min(u64::from(u32::MAX)) as u32,
-                    rate.fps.fps(),
-                    rate.keyframe_interval_s,
-                    vbv_multiplier,
-                );
+                let vbv_bits = Self::vbv_bits(rate, pixels);
                 let vbv_kbit = (vbv_bits / 1000).max(1);
                 options.push(("bitrate", kbps.to_string()));
                 options.push(("vbv-maxrate", kbps.to_string()));
@@ -661,7 +665,7 @@ mod x265 {
                 pictures: Default::default(),
                 aligned: [[0; 3]; 2],
                 current: 0,
-                options: Self::rate_options(rate, q),
+                options: Self::rate_options(rate, q, width * height),
                 retuned_from: None,
             };
             let (preset, tune) = (c"ultrafast", c"zerolatency");
@@ -785,7 +789,9 @@ mod x265 {
         /// `false` where it refuses them. Where they would move the stream's level or tier it
         /// keeps the old ones and still reports success, which `settled` tells after that frame.
         pub fn retune(&mut self, rate: RateSettings, q: u32) -> bool {
-            let options = Self::rate_options(rate, q);
+            let (width, height) =
+                unsafe { ((*self.params).sourceWidth, (*self.params).sourceHeight) };
+            let options = Self::rate_options(rate, q, width as usize * height as usize);
             if options == self.options {
                 return true;
             }
@@ -1609,38 +1615,33 @@ mod tests {
         }
     }
 
-    /// A constant-rate x265 session defaults to software H.264's 8-frame VBV buffer when
-    /// `video_vbv_multiplier` is unset, and honors an explicit positive multiplier verbatim.
+    /// A constant-rate x265 session has a thirtieth of a second for its buffer where its rate
+    /// leaves a frame room, the default of every encoder where it does not, and what the caller
+    /// names in either case.
     #[cfg(feature = "gpl")]
     #[test]
-    fn x265_cbr_uses_eight_frame_vbv_default_and_honors_explicit_multiplier() {
-        let mut settings = CaptureSettings {
-            width: 1920,
-            height: 1080,
-            target_fps: 120.0,
-            codec: Codec::H265,
-            video_cbr_mode: true,
-            video_bitrate_kbps: 40_000,
-            video_vbv_multiplier: 0.0,
-            ..Default::default()
+    fn an_x265_buffer_grows_only_where_the_rate_leaves_room() {
+        let buffer = |fps: f64, kbps: i32, multiplier: f64| {
+            let settings = CaptureSettings {
+                width: 1920,
+                height: 1080,
+                target_fps: fps,
+                codec: Codec::H265,
+                video_cbr_mode: true,
+                video_bitrate_kbps: kbps,
+                video_vbv_multiplier: multiplier,
+                ..Default::default()
+            };
+            let mut enc = HevcEncoder::new(&settings, false).expect("session");
+            let opened = enc.backend.vbv_bufsize();
+            enc.reconfigure_rate(&settings).expect("the same rate");
+            assert_eq!(enc.backend.vbv_bufsize(), opened, "kept by a retune");
+            opened
         };
-        let default_enc = HevcEncoder::new(&settings, false).expect("default cbr session");
-        let expected_default = (crate::encoders::vbv_bits(
-            40_000_000,
-            120.0,
-            settings.keyframe_interval_s,
-            super::super::software::CBR_VBV_FRAMES,
-        ) / 1000) as i32;
-        assert_eq!(default_enc.backend.vbv_bufsize(), expected_default);
-
-        settings.video_vbv_multiplier = 2.0;
-        let explicit_enc = HevcEncoder::new(&settings, false).expect("explicit vbv session");
-        let expected_explicit = (crate::encoders::vbv_bits(
-            40_000_000,
-            120.0,
-            settings.keyframe_interval_s,
-            2.0,
-        ) / 1000) as i32;
-        assert_eq!(explicit_enc.backend.vbv_bufsize(), expected_explicit);
+        assert_eq!(buffer(120.0, 40_000, 0.0), 1333, "four frames");
+        assert_eq!(buffer(60.0, 20_000, 0.0), 666, "two frames");
+        assert_eq!(buffer(60.0, 3000, 0.0), 75, "a frame and a half");
+        assert_eq!(buffer(120.0, 8000, 0.0), 100, "a frame and a half");
+        assert_eq!(buffer(120.0, 40_000, 2.0), 666, "as named");
     }
 }
