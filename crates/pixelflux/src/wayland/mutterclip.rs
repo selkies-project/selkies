@@ -469,10 +469,11 @@ impl Hub {
     }
 
     /// The session's worker folded in a change of owner, after which `kept` may be Mutter's copy of
-    /// a password.
+    /// a password. A session that closed still takes in the signals queued before the close, and
+    /// what they leave counts until another session carries the clipboard.
     fn keep_secret(&self, link: &Arc<Link>, kept: Option<Kept>) {
         let mut s = self.lock();
-        if s.carried_by(link) {
+        if s.carried_by(link) || (s.link.is_none() && link.stopped()) {
             s.secret_kept = kept;
         }
     }
@@ -745,7 +746,8 @@ trait Bus {
     fn transfer(&mut self, serial: u32) -> Result<OwnedFd, String>;
     /// `SelectionWriteDone` for `serial`, to be called from any thread.
     fn finisher(&self, serial: u32) -> Box<dyn FnOnce(bool) + Send>;
-    /// The next event. Without `wait`, None where nothing is there yet.
+    /// The next event. Without `wait`, None where nothing is there yet. Once the session is
+    /// closed, the signals already there, then `Ended`.
     fn next(&mut self, hub: &Hub, link: &Arc<Link>, wait: bool) -> Option<Event>;
     /// The next signal already there.
     fn ready(&mut self) -> Option<Event>;
@@ -1188,7 +1190,8 @@ impl Bus for MutterBus {
         zbus::block_on(std::future::poll_fn(|cx| {
             *link.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
             if link.stopped() || signals.ended {
-                return Poll::Ready(Some(Event::Ended));
+                signals.gather(cx);
+                return Poll::Ready(Some(signals.queue.pop_front().unwrap_or(Event::Ended)));
             }
             if hub.has_work(link) {
                 return Poll::Ready(Some(Event::Work));
