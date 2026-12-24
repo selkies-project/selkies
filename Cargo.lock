@@ -4191,6 +4191,7 @@ dependencies = [
  "tokio",
  "wayland-client",
  "wayland-protocols",
+ "wayland-server",
  "zbus",
 ]
 

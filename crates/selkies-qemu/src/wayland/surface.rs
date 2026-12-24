@@ -796,10 +796,14 @@ impl WaylandState {
         queue: &QueueHandle<Self>,
     ) {
         let shm = self.shm.clone();
-        let Some(display) = self.surface_mut(console) else {
+        let Some(slot) = console_slot(console) else {
             return;
         };
-        let Some(ActiveBuffer::Inline(pair)) = display.active.as_mut() else {
+        let shown = match self.surfaces[slot].as_mut() {
+            Some(display) => display.active.as_mut(),
+            None => self.pending_buffers[slot].as_mut(),
+        };
+        let Some(ActiveBuffer::Inline(pair)) = shown else {
             return;
         };
         let (buf_w, buf_h) = pair.dimensions();
@@ -829,9 +833,7 @@ impl WaylandState {
             width as usize,
             height as usize,
         );
-        if let Some(slot) = console_slot(console)
-            && !self.deferred_damage[slot].contains(&(x, y, width, height))
-        {
+        if !self.deferred_damage[slot].contains(&(x, y, width, height)) {
             self.deferred_damage[slot].push((x, y, width, height));
         }
     }
@@ -1122,17 +1124,16 @@ impl WaylandState {
         }
     }
 
+    /// The console's picture stays for when a display is back: a guest that went on drawing
+    /// announces nothing new then.
     fn close_secondary(&mut self) {
-        self.secondary_closed = true;
-        self.bump_dmabuf_generation(1);
-        if let Some(display) = self.surfaces[1].take() {
+        if let Some(mut display) = self.surfaces[1].take() {
+            if let Some(buffer) = display.active.take()
+                && let Some(old) = self.pending_buffers[1].replace(buffer)
+            {
+                old.destroy();
+            }
             display.destroy();
-        }
-        if let Some(buffer) = self.pending_buffers[1].take() {
-            buffer.destroy();
-        }
-        if let Some(pool) = self.scanout_pools[1].take() {
-            pool.destroy();
         }
         self.secondary_output = None;
         if self.keyboard_console == 1 {
@@ -1921,7 +1922,10 @@ impl Dispatch<XdgToplevel, u32> for WaylandState {
                 }
             }
             xdg_toplevel::Event::Close if console == 0 => state.closed = true,
-            xdg_toplevel::Event::Close => state.close_secondary(),
+            xdg_toplevel::Event::Close => {
+                state.secondary_closed = true;
+                state.close_secondary();
+            }
             _ => {}
         }
     }

@@ -29,3 +29,5 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "tok
 
 [dev-dependencies]
 tempfile = "3"
+wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-server = "0.31"

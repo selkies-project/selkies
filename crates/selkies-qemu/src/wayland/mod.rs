@@ -16,6 +16,8 @@ mod buffer;
 mod clipboard;
 mod seat;
 mod surface;
+#[cfg(test)]
+mod tests;
 
 use std::io::ErrorKind;
 use std::os::fd::AsFd;
