@@ -181,14 +181,20 @@ pub fn timeout(expire_timeout: i32, urgency: Urgency) -> Option<Duration> {
 pub fn strip_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    // Whether a `>` may follow: once none does, none follows a later `<` either.
+    let mut closes = true;
     while let Some(c) = rest.chars().next() {
         if c == '<'
+            && closes
             && rest[1..]
                 .chars()
                 .next()
                 .is_some_and(|n| n.is_ascii_alphabetic() || n == '/' || n == '!')
-            && let Some(end) = rest.find('>')
         {
+            let Some(end) = rest.find('>') else {
+                closes = false;
+                continue;
+            };
             let tag = rest[1..end].trim_start_matches('/').to_ascii_lowercase();
             if tag == "br" || tag.starts_with("br ") || tag.starts_with("br/") {
                 out.push('\n');
@@ -746,6 +752,15 @@ mod tests {
     use crate::test_bus::Bus;
 
     use zbus::{Connection, Message};
+
+    /// A body as long as an application likes is read in one pass, though nothing closes its tags.
+    #[test]
+    fn a_long_body_of_open_tags_is_read_at_once() {
+        let started = std::time::Instant::now();
+        let text = "<a".repeat(1 << 20);
+        assert_eq!(strip_markup(&text), text);
+        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn markup_is_stripped_to_its_text_with_entities_decoded_and_newlines_kept() {
