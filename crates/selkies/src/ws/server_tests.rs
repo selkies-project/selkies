@@ -4150,6 +4150,41 @@ fn a_desktop_keeping_its_size_is_sized_as_read_back() {
     );
 }
 
+/// A density the X11 desktop did not take is not the display's, whichever message carried it: the
+/// page's next `SETTINGS` asks for it again, until it is taken.
+#[tokio::test]
+async fn a_density_the_desktop_refused_is_asked_for_again() {
+    const SETTINGS: &str = r#"SETTINGS,{"scaling_dpi":192}"#;
+    let rig = Rig::new();
+    let mut page = rig.controller().await;
+    page.say(r#"SETTINGS,{"initialClientWidth":1280,"initialClientHeight":720,"tabId":"a"}"#)
+        .await;
+    settle().await;
+    let asked = || -> Vec<String> {
+        std::mem::take(&mut *rig.display.calls.lock())
+            .into_iter()
+            .filter(|c| c.starts_with("dpi"))
+            .collect()
+    };
+    assert!(asked().is_empty());
+
+    *rig.display.refuses_dpi.lock() = true;
+    for time in ["first", "second"] {
+        page.say(SETTINGS).await;
+        settle().await;
+        assert_eq!(asked(), ["dpi 192"], "the {time} SETTINGS, refused");
+    }
+    rig.service.handle_scaling(192.0, PRIMARY_DISPLAY).await;
+    assert_eq!(asked(), ["dpi 192"], "a sync, refused");
+    *rig.display.refuses_dpi.lock() = false;
+    page.say(SETTINGS).await;
+    settle().await;
+    assert_eq!(asked(), ["dpi 192"], "the SETTINGS after it, taken");
+    page.say(SETTINGS).await;
+    settle().await;
+    assert!(asked().is_empty(), "the desktop has it");
+}
+
 /// A size an application sets ends the page's request, even one equal to what that request
 /// holds: turning alignment off then keeps the application's size.
 #[tokio::test]

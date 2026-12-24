@@ -12,14 +12,15 @@
 // the desktop before writing to it: a page at unity brings a desktop left at
 // 2x back down, a page at that density rewrites nothing, an operator-set
 // density is applied at startup even at unity, and a fresh home at unity
-// stays untouched. On Wayland a density is a compositor scale that nothing
+// stays untouched. A density the desktop did not take is applied when the page
+// loads again. On Wayland a density is a compositor scale that nothing
 // persists: a page streams at its own density after a restart, and resources
 // an X11 session left in the home are neither applied nor rewritten. Both
 // transports.
 //
 // The X11 half runs on a throwaway Xvfb of its own.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -67,6 +68,16 @@ function leaveDesktopAt(display: string, home: string, dpi: number | null): void
         const merged = spawnSync('xrdb', ['-merge', join(home, '.Xresources')], { env: xEnv(display) });
         if (merged.status !== 0) throw new Error('xrdb -merge failed');
     }
+}
+
+/** An `xrdb` for the server that merges nothing while the returned file exists, and the directory to put ahead of PATH for it. */
+function refusingXrdb(home: string): { path: string; refuse: string } {
+    const real = spawnSync('which', ['xrdb'], { encoding: 'utf8' }).stdout.trim();
+    const path = join(home, 'refusing');
+    const refuse = join(path, 'refuse');
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'xrdb'), `#!/bin/sh\n[ -e '${refuse}' ] && { echo 'refused by the suite' >&2; exit 1; }\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    return { path, refuse };
 }
 
 type Persisted = Record<string, [number | null, string]>;
@@ -164,6 +175,18 @@ async function runMode(host: Host, res: Checks, browser: Browser, mode: string, 
     ctx = await pageAt(browser, url, mode, 1, log);
     await sleep(3000);
     res.check(`${mode}: a fresh home at unity is left untouched`, xftDpi(display) === null && Object.keys(persisted(home)).length === 0, [xftDpi(display), persisted(home)]);
+    await ctx.close();
+
+    leaveDesktopAt(display, home, 96);
+    const { path, refuse } = refusingXrdb(home);
+    ({ url, log } = await start(`${mode}-refused`, { PATH: `${path}:${process.env.PATH ?? ''}` }));
+    writeFileSync(refuse, '');
+    ctx = await pageAt(browser, url, mode, 2, log);
+    const refused = await waitFor(async () => (await host.log()).includes('No DPI setting method succeeded for DPI 192'));
+    res.check(`${mode}: a desktop that refuses a 2x page's density keeps its own`, refused && xftDpi(display) === 96, [refused, xftDpi(display)]);
+    unlinkSync(refuse);
+    await ctx.pages()[0].reload({ waitUntil: 'load' });
+    res.check(`${mode}: and has it once the page loaded again`, await waitFor(() => xftDpi(display) === 192), xftDpi(display));
     await ctx.close();
 }
 

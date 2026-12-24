@@ -1511,7 +1511,8 @@ impl WsService {
     /// `s,`: a client DPI sync. The desktop property is integral and bounded by the declared
     /// span, and an operator-set DPI governs over any client's; X11 takes one DPI for the
     /// session, on Wayland the display's own screen takes it. A sync ahead of the initial
-    /// `SETTINGS`, which carries the DPI, is left to it.
+    /// `SETTINGS`, which carries the DPI, is left to it. One the desktop did not take is not
+    /// the display's, so the next `SETTINGS` that carries it applies it again.
     pub async fn handle_scaling(&self, dpi: f64, display_id: &str) {
         if !*self.settings_received.borrow() {
             debug!(target: "ws", "Ignoring DPI sync received before initial SETTINGS.");
@@ -1523,12 +1524,14 @@ impl WsService {
             return;
         }
         let wayland = Self::is_wayland();
+        let mut taken = true;
         if !wayland {
             if !crate::display::accepts_dpi_sync(false, display_id) {
                 info!(target: "ws", "Ignoring DPI {dpi} from '{display_id}': the desktop DPI follows the primary display.");
                 return;
             }
-            if self.deps.display.set_dpi(dpi).await {
+            taken = self.deps.display.set_dpi(dpi).await;
+            if taken {
                 info!(target: "ws", "Successfully set DPI to {dpi}");
             } else {
                 error!(target: "ws", "Failed to set DPI to {dpi}");
@@ -1540,7 +1543,7 @@ impl WsService {
             }
             self.realize_wayland_display_dpi(display_id, dpi).await;
         }
-        if let Some(d) = self.st.lock().displays.get_mut(display_id) {
+        if taken && let Some(d) = self.st.lock().displays.get_mut(display_id) {
             d.scaling_dpi = Some(dpi.to_string());
         }
         self.apply_cursor_size_for_dpi(f64::from(dpi), display_id, wayland)
@@ -2694,11 +2697,13 @@ impl WsService {
         {
             input.apply_client_color_scheme(&scheme);
         }
+        let mut taken = true;
         if new_dpi.is_some() && new_dpi != old_dpi {
-            self.apply_dpi_change(did, new_dpi.as_deref().unwrap_or(""), old_dpi.as_deref())
+            taken = self
+                .apply_dpi_change(did, new_dpi.as_deref().unwrap_or(""), old_dpi.as_deref())
                 .await;
         }
-        if let Some(d) = self.st.lock().displays.get_mut(did) {
+        if taken && let Some(d) = self.st.lock().displays.get_mut(did) {
             d.scaling_dpi = new_dpi;
         }
         let mut needs_fallback_reconfigure = false;
@@ -2729,15 +2734,17 @@ impl WsService {
     }
 
     /// Apply a page's new density to the desktop: `set_dpi` on X11, the compositor's output
-    /// scale on Wayland, each display its own screen, with the cursor following.
-    async fn apply_dpi_change(&self, did: &str, new_dpi: &str, old_dpi: Option<&str>) {
+    /// scale on Wayland, each display its own screen, with the cursor following. Whether it is
+    /// the display's now: false where the X11 desktop did not take it, which the page's next
+    /// `SETTINGS` then asks for again.
+    async fn apply_dpi_change(&self, did: &str, new_dpi: &str, old_dpi: Option<&str>) -> bool {
         info!(target: "ws", "DPI changed from {} to {new_dpi}. Applying system-level change.", old_dpi.unwrap_or("none"));
         let dpi = new_dpi.parse::<f64>().unwrap_or(96.0);
         if !Self::is_wayland() {
-            self.deps.display.set_dpi(dpi as i32).await;
+            let taken = self.deps.display.set_dpi(dpi as i32).await;
             self.apply_cursor_size_for_dpi(dpi, did, false).await;
             self.update_cursor_cap(dpi);
-            return;
+            return taken;
         }
         let (in_layout, size) = {
             let st = self.st.lock();
@@ -2762,6 +2769,7 @@ impl WsService {
             self.update_cursor_cap(dpi);
             self.apply_cursor_size_for_dpi(dpi, did, true).await;
         }
+        true
     }
 
     /// Apply changed video parameters: live where the capture can take them, a restart for a
