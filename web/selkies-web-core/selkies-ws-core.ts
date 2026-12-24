@@ -162,7 +162,7 @@ import { TOUCH_SCROLL_KEY } from './lib/touch-controls.ts';
 import { createMediaKeys } from './lib/media-keys.ts';
 import { createMediaPlayer } from './lib/media-player.ts';
 import { CRASH_SAFE_SETTINGS, holdKeys, holdDisplaySettings, releaseHeldSettings, restoreHeldPicks } from './lib/held-settings.ts';
-import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
+import { getRoutePrefix, getStorageAppName, canDecodeEncoder, canDecodeFullColor, fullColorDecoded, canDecodeTenBit, decoderSupportReady, tenBitDecoded, DECODER_PROBE_TIMEOUT_MS, h264Framing, h264FramingReady, isCaptureRefusal, isSkiaWebKit, displayLabel, entryPageTag, pageTabId, serverAnswers, rememberCcStart, recalledCcStart, forgetCcStart, decodePaceStreamKey, rememberDecodePace, recalledDecodePace, forgetDecodePace, updateDecodePacePath, type DecodePacePath, type DecodePaceStream } from './lib/util.ts';
 import { keyboardAssist, showVirtualKeyboard } from './lib/virtual-keyboard.ts';
 import {
   wireCodecName, wireFrameIsKey, codecOfEncoder, codecCarriesFullColor, codecCarriesTenBit, codecStringFor,
@@ -4156,6 +4156,10 @@ function settleServerEncoder(encoder: string, entry?: ServerSettingEntry | null)
         codecRefusalPending = null;
     }
     if (!canDecodeEncoder(encoder)) { answerRefusedCodec(encoder, codecOfEncoder(encoder)); return; }
+    // An announcement ahead of the probe's answer passed on none: asked again once it is in.
+    void decoderSupportReady.then((): void => {
+        if (encoder === currentEncoderMode && !canDecodeEncoder(encoder)) answerRefusedCodec(encoder, codecOfEncoder(encoder));
+    });
     if (codecRefusalUnanswerable
         && (encoder !== codecRefusalHeld!.encoder || video_fullcolor !== codecRefusalHeld!.fullcolor)) {
         endCodecRefusal();
@@ -5340,9 +5344,12 @@ function debounce<A extends unknown[]>(func: (...args: A) => void, delay: number
   };
 }
 
-/** Hides the status bar and start button: a frame arrived, or the page is up with no stream to wait for. */
-function hideStreamOverlay(): void {
-  if (statusDisplayElement) statusDisplayElement.classList.add('hidden');
+/**
+ * Hides the status bar and start button: a frame arrived, or the page is up with no stream to wait for.
+ * @param keepNotice Whether the bar stays, for the notice it shows.
+ */
+function hideStreamOverlay(keepNotice = false): void {
+  if (statusDisplayElement && !keepNotice) statusDisplayElement.classList.add('hidden');
   if (playButtonElement) playButtonElement.classList.add('hidden');
 }
 
@@ -5424,12 +5431,16 @@ function resumeCarriedPipelines(): void {
   if (carried.webcam) startWebcamCapture();
 }
 
-/** Marks the stream as started and hides the status bar and start button. */
+/**
+ * Marks the stream as started and hides the status bar and start button. A
+ * stream this browser cannot decode starts too, by the frames it receives: its
+ * notice stands until `endCodecRefusal`.
+ */
 const startStream = (): void => {
   if (streamStarted || (reconnectingInPlace && !modeSinceOpen)) return;
   streamStarted = true;
   endReconnectInPlace();
-  hideStreamOverlay();
+  hideStreamOverlay(codecRefusalUnanswerable);
   console.log("Stream started (UI elements hidden).");
 };
 
