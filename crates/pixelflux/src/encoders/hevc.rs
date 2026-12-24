@@ -72,6 +72,9 @@ pub struct HevcEncoder {
     /// quantizer offset of each 16x16 block of every frame, 0 where it refines nothing.
     refinement: Option<crate::ledger::Refinement>,
     offsets: Vec<f32>,
+    /// Whether `offsets` holds non-zero entries from a refined frame and must be cleared before
+    /// the next unrefined frame.
+    offsets_dirty: bool,
     /// The 16x16 blocks of the next frame that held still and are clean, one byte each in
     /// raster order, nonzero where constant (`constant_blocks`); empty where none is.
     constant: Vec<u8>,
@@ -149,7 +152,8 @@ impl HevcEncoder {
             pending: Pending::default(),
             held: None,
             refinement: None,
-            offsets: Vec::new(),
+            offsets: vec![0.0; width.div_ceil(16) * height.div_ceil(16)],
+            offsets_dirty: false,
             constant: Vec::new(),
             last_quality: None,
             last_bytes: None,
@@ -367,23 +371,27 @@ impl HevcEncoder {
         let full_range = self.is_full_range();
         let pts = self.next_pts;
         let refinement = self.refinement.take().filter(|_| held.is_none() && !key);
-        let offset = refinement.as_ref().map_or(0.0, |r| {
-            let q = |index: i32| Codec::H265.quantizer(index) as f32;
-            (q(r.target) - q(r.from)).min(0.0)
-        });
         let cols = self.planes.width.div_ceil(16);
         let rows = self.planes.height.div_ceil(16);
-        self.offsets.clear();
-        self.offsets.extend((0..rows).flat_map(|row| {
-            let refinement = refinement.as_ref();
-            (0..cols).map(move |col| {
-                if refinement.is_some_and(|r| r.plan.refines(col, row)) {
-                    offset
-                } else {
-                    0.0
+        if let Some(refinement) = refinement {
+            let q = |index: i32| Codec::H265.quantizer(index) as f32;
+            let offset = (q(refinement.target) - q(refinement.from)).min(0.0);
+            self.offsets.resize(rows * cols, 0.0);
+            for row in 0..rows {
+                let row_base = row * cols;
+                for col in 0..cols {
+                    self.offsets[row_base + col] = if refinement.plan.refines(col, row) {
+                        offset
+                    } else {
+                        0.0
+                    };
                 }
-            })
-        }));
+            }
+            self.offsets_dirty = true;
+        } else if self.offsets_dirty {
+            self.offsets.fill(0.0);
+            self.offsets_dirty = false;
+        }
         let constant = (!key && held.is_none() && !self.constant.is_empty())
             .then_some(self.constant.as_mut_slice());
         let coded = self.backend.encode(
@@ -569,6 +577,12 @@ mod x265 {
             unsafe { (*self.params).minCUSize }
         }
 
+        /// The VBV buffer size the library was configured with, in kbit.
+        #[cfg(test)]
+        pub fn vbv_bufsize(&self) -> i32 {
+            unsafe { (*self.params).rc.vbvBufferSize }
+        }
+
         fn set(&self, name: &str, value: &str) -> Result<(), String> {
             let (n, v) = (CString::new(name).unwrap(), CString::new(value).unwrap());
             match unsafe { ((*self.api).param_parse.unwrap())(self.params, n.as_ptr(), v.as_ptr()) }
@@ -583,15 +597,31 @@ mod x265 {
         /// VBV with the quantizer capped at 51, since the library's default ceiling admits
         /// out-of-spec quantizers that only force skips on a VBV underflow; else a constant
         /// rate factor.
+        ///
+        /// Like x264 (`software::CBR_VBV_FRAMES`), x265's row-level CBR VBV starves under the
+        /// 1.5-frame hardware default at high frame rates, inflating QP and wasting budget on
+        /// stripped filler NALs. Default to `CBR_VBV_FRAMES` (8 frames) when the caller leaves
+        /// `video_vbv_multiplier` unset (`<= 0`).
         fn rate_options(rate: RateSettings, q: u32) -> Vec<(&'static str, String)> {
             let mut options = Vec::new();
             if rate.cbr {
                 let kbps = (rate.bps() / 1000).max(1);
-                let vbv_kbit = (rate.vbv() / 1000).max(1);
+                let vbv_multiplier = if rate.vbv_multiplier <= 0.0 {
+                    super::super::software::CBR_VBV_FRAMES
+                } else {
+                    rate.vbv_multiplier
+                };
+                let vbv_bits = crate::encoders::vbv_bits(
+                    rate.bps().min(u64::from(u32::MAX)) as u32,
+                    rate.fps.fps(),
+                    rate.keyframe_interval_s,
+                    vbv_multiplier,
+                );
+                let vbv_kbit = (vbv_bits / 1000).max(1);
                 options.push(("bitrate", kbps.to_string()));
                 options.push(("vbv-maxrate", kbps.to_string()));
                 options.push(("vbv-bufsize", vbv_kbit.to_string()));
-                if rate.vbv() > 1000 {
+                if vbv_bits > 1000 {
                     options.push(("vbv-init", vbv_kbit.to_string()));
                 }
                 options.push(("strict-cbr", "1".into()));
@@ -1577,5 +1607,40 @@ mod tests {
             let enc = HevcEncoder::new(&settings, false).expect("session");
             assert_eq!(enc.backend.frame_rate(), (num, den), "{}", Backend::LIBRARY);
         }
+    }
+
+    /// A constant-rate x265 session defaults to software H.264's 8-frame VBV buffer when
+    /// `video_vbv_multiplier` is unset, and honors an explicit positive multiplier verbatim.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn x265_cbr_uses_eight_frame_vbv_default_and_honors_explicit_multiplier() {
+        let mut settings = CaptureSettings {
+            width: 1920,
+            height: 1080,
+            target_fps: 120.0,
+            codec: Codec::H265,
+            video_cbr_mode: true,
+            video_bitrate_kbps: 40_000,
+            video_vbv_multiplier: 0.0,
+            ..Default::default()
+        };
+        let default_enc = HevcEncoder::new(&settings, false).expect("default cbr session");
+        let expected_default = (crate::encoders::vbv_bits(
+            40_000_000,
+            120.0,
+            settings.keyframe_interval_s,
+            super::super::software::CBR_VBV_FRAMES,
+        ) / 1000) as i32;
+        assert_eq!(default_enc.backend.vbv_bufsize(), expected_default);
+
+        settings.video_vbv_multiplier = 2.0;
+        let explicit_enc = HevcEncoder::new(&settings, false).expect("explicit vbv session");
+        let expected_explicit = (crate::encoders::vbv_bits(
+            40_000_000,
+            120.0,
+            settings.keyframe_interval_s,
+            2.0,
+        ) / 1000) as i32;
+        assert_eq!(explicit_enc.backend.vbv_bufsize(), expected_explicit);
     }
 }
