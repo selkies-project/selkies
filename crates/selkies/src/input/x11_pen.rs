@@ -16,15 +16,22 @@
 
 use log::debug;
 use pixelflux::PenSample;
+#[cfg(target_os = "linux")]
 use pixelflux::uinput::abs_position;
 
 use super::x11_link::XLink;
+
+#[cfg(not(target_os = "linux"))]
+fn abs_position(v: f64, span: i32) -> i32 {
+    (v.clamp(0.0, f64::from(span - 1)) / f64::from(span - 1) * POSITION_MAX as f64).round() as i32
+}
 
 /// A tablet the kernel serves, or the interposer in its place, its positions already on its axes.
 pub trait KernelPen: Send {
     fn sample(&mut self, sample: &PenSample, x: i32, y: i32) -> Result<(), String>;
 }
 
+#[cfg(target_os = "linux")]
 impl KernelPen for pixelflux::uinput::Pen {
     fn sample(&mut self, sample: &PenSample, x: i32, y: i32) -> Result<(), String> {
         pixelflux::uinput::Pen::sample(self, sample, x, y)

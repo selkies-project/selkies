@@ -51,9 +51,14 @@
 //! is its own (`START_VIDEO`, `STOP_VIDEO`, a viewer's `SETTINGS`, and the other verbs of its
 //! data plane), and hands the rest to [`Dispatcher::on_message`], which holds it to the
 //! authority again before any handler runs.
+//!
+//! On Windows there is neither display server: [`windows_link`] stands in for the X server's
+//! connection behind [`x11_link::XLink`], over `SendInput`, so the keyboard shim and the worker keep
+//! their ordering and their overlay behavior.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+#[cfg(target_os = "linux")]
 pub mod atspi_caret;
 pub mod authority;
 pub mod command;
@@ -63,14 +68,22 @@ pub mod handler;
 pub mod keysym_names;
 pub mod keysyms;
 pub mod pointer;
+#[cfg_attr(windows, path = "process_win.rs")]
+mod process;
 pub mod seat;
+#[cfg_attr(windows, path = "wayland_keymap_win.rs")]
 pub mod wayland_keymap;
+#[cfg(windows)]
+pub mod windows_link;
 pub mod x11_keyboard;
+#[cfg(target_os = "linux")]
 pub mod x11_link;
+#[cfg(windows)]
+pub use windows_link as x11_link;
 pub mod x11_pen;
 pub mod x11_worker;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::sync::Arc;
@@ -101,6 +114,11 @@ pub trait InputHost: Send + Sync {
     fn send_cursor(&self, cursor: &CursorMessage);
     /// The displays' rectangles in the combined desktop layout.
     fn display_layouts(&self) -> Layouts;
+    /// Desktop pixels per stream pixel on each axis of a display, where its capture scales what it
+    /// streams.
+    fn video_to_native_scale(&self, _display_id: &str) -> Option<(f64, f64)> {
+        None
+    }
     /// `r,<w>x<h>`: a resize request for a display, passed through verbatim.
     async fn resize(&self, resolution: &str, display_id: &DisplayId);
     /// `s,<scale>`: a DPI scale for a display.

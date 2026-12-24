@@ -195,6 +195,8 @@ impl XWorker {
         thread::Builder::new()
             .name("x-input".into())
             .spawn(move || {
+                #[cfg(target_os = "windows")]
+                crate::input::windows_link::prepare_input_thread();
                 let mut state = XState {
                     keyboard: XTestKeyboard::new(link),
                     pen: XPen::default(),

@@ -981,7 +981,9 @@ pub(crate) mod testing {
     use std::time::Instant;
 
     use super::super::x11_link::{KernelPenState, LinkEvent, XCursorImage, XLink, XkbPlacement};
-    use super::super::x11_pen::{KernelPen, PenAxes, PenEvent};
+    #[cfg(target_os = "linux")]
+    use super::super::x11_pen::KernelPen;
+    use super::super::x11_pen::{PenAxes, PenEvent};
 
     /// What a fake link records.
     #[derive(Default)]
@@ -1008,8 +1010,10 @@ pub(crate) mod testing {
     }
 
     /// A tablet of the kernel's that records its samples beside a [`FakeLink`]'s.
+    #[cfg(target_os = "linux")]
     pub struct FakeKernelPen(pub Arc<Mutex<Recorded>>);
 
+    #[cfg(target_os = "linux")]
     impl KernelPen for FakeKernelPen {
         fn sample(&mut self, sample: &pixelflux::PenSample, x: i32, y: i32) -> Result<(), String> {
             let mut r = self.0.lock().unwrap();

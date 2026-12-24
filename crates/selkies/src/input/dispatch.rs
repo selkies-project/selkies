@@ -111,6 +111,11 @@ impl PointerReader for XPointerReader {
     }
 }
 
+/// A distance in stream pixels as desktop pixels, held to what the pointer logic computes in.
+fn scaled(pixels: i32, by: f64) -> i32 {
+    saturate_i32((f64::from(pixels) * by).round() as i64)
+}
+
 /// A coordinate a peer named, held to what the pointer logic computes in.
 fn saturate_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -730,6 +735,11 @@ impl Dispatcher {
             button_mask
         };
         let layouts = self.host.display_layouts();
+        // Before the display's origin is added, which is the desktop's already.
+        let (x, y) = match self.host.video_to_native_scale(display_id) {
+            Some((by_x, by_y)) => (scaled(x, by_x), scaled(y, by_y)),
+            None => (x, y),
+        };
         let (mv, previous_mask) = {
             let mut st = self.state.lock();
             let Some(mv) = st.pointer.resolve(x, y, relative, display_id, &layouts) else {
@@ -948,6 +958,7 @@ impl Dispatcher {
 
     /// Forward one pointer action to the uinput helper socket as the msgpack
     /// `{"args": [[type, code], value], "kwargs": {...}}` it reads.
+    #[cfg(target_os = "linux")]
     fn uinput_mouse_emit(&self, action: MouseAction) {
         #[derive(serde::Serialize)]
         struct Cmd {
@@ -984,6 +995,10 @@ impl Dispatcher {
             }
         }
     }
+
+    /// No helper socket on Windows.
+    #[cfg(windows)]
+    fn uinput_mouse_emit(&self, _action: MouseAction) {}
 
     /// Start or stop echoing the pointer to a trackpad page, which draws it from the echo:
     /// `pointer,<display>,<x>,<y>,<scale>,<seq>`, the position in that display's server pixels,

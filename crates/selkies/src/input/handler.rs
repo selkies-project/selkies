@@ -41,7 +41,9 @@ use super::keysyms::{
     keysym_to_character, layout_text_keysym, lower_case_keysym, printable_codepoint,
     text_to_wayland_keysyms, xkey_name,
 };
-use super::pointer::{PointerEcho, PointerTracker, caret_message};
+#[cfg(target_os = "linux")]
+use super::pointer::caret_message;
+use super::pointer::{PointerEcho, PointerTracker};
 use super::seat::{CAPS_LOCKED, WaylandSeat};
 use super::wayland_keymap::WaylandKeymapOwner;
 use super::x11_link::X11Link;
@@ -49,6 +51,7 @@ use super::x11_worker::XWorker;
 use super::{ClipboardSink, GamepadSink, InputHost, NullSink, PointerSink, VirtualDeviceSink};
 use crate::clipboard::{PasteKeys, Pasted, Session};
 use crate::gamepad::ConnId;
+#[cfg(target_os = "linux")]
 use crate::gamepad::virtual_device::InterposedPen;
 use crate::session_screens::app_jobs::{JobOp, Refused};
 use crate::session_screens::{AppCompositor, AppsRunner, JobHost};
@@ -156,8 +159,11 @@ impl InputConfig {
         Self {
             is_wayland: s.wayland().on,
             host_capture: !s.wayland_host_display().trim().is_empty(),
+            #[cfg(target_os = "linux")]
             pen_tablet: s.wayland_host_display().trim().is_empty()
                 || pixelflux::uinput::available(),
+            #[cfg(windows)]
+            pen_tablet: false,
             interposer_dir: crate::gamepad::uinput::interposer_configured()
                 .then(|| crate::settings::socket_dir(s.js_socket_path()).into()),
             x_display: None,
@@ -183,6 +189,7 @@ impl InputConfig {
 /// Offer the X server a tablet for a pen; true once it took one. A server that preloads the
 /// interposer has one of the session's own; a uinput tablet, which is the whole machine's, is made
 /// only where that was not taken.
+#[cfg(target_os = "linux")]
 async fn offer_kernel_pen(x: &XWorker, sock_dir: Option<&std::path::Path>) -> bool {
     if let Some(dir) = sock_dir
         && let Some(pen) = InterposedPen::open(dir).await
@@ -483,6 +490,7 @@ impl Dispatcher {
         tokio::spawn(async move { me.apps.probe().await });
         if !self.cfg.is_wayland {
             self.open_x().await;
+            #[cfg(target_os = "linux")]
             self.find_kernel_pen();
         }
         if let Some(x) = self.x() {
@@ -505,10 +513,12 @@ impl Dispatcher {
             self.reset_keyboard().await;
         }
         self.start_tasks();
+        #[cfg(target_os = "linux")]
         if !self.cfg.is_wayland && self.cfg.atspi_caret {
             self.follow_atspi_caret();
         }
         if self.cfg.is_wayland {
+            #[cfg(target_os = "linux")]
             self.report_text_caret();
             self.take_wayland_keymap().await;
             self.push_wayland_base_layout(false).await;
@@ -522,6 +532,7 @@ impl Dispatcher {
     /// (`caret_message`), so the page of its display composes its input method's text there.
     /// The compositor's caret thread hands each report to the transport itself, since neither
     /// waits to queue a system action.
+    #[cfg(target_os = "linux")]
     fn report_text_caret(self: &Arc<Self>) {
         let Some(seat) = &self.seat else { return };
         let me = Arc::downgrade(self);
@@ -536,6 +547,7 @@ impl Dispatcher {
 
     /// Tell every page where the focused text field's caret is on an X11 session, as the
     /// applications report it on the accessibility bus ([`super::atspi_caret`]).
+    #[cfg(target_os = "linux")]
     fn follow_atspi_caret(self: &Arc<Self>) {
         let me = Arc::downgrade(self);
         super::atspi_caret::watch(
@@ -553,6 +565,7 @@ impl Dispatcher {
     }
 
     /// Send one caret, or its absence, to every page, and keep it for a page that joins after.
+    #[cfg(target_os = "linux")]
     fn tell_caret(&self, caret: Option<pixelflux::sink::TextCaret>) {
         let message = caret_message(&self.host.display_layouts(), caret);
         self.state.lock().caret = Some(message.clone());
@@ -565,8 +578,8 @@ impl Dispatcher {
         self.state.lock().caret.clone()
     }
 
-    /// Start the background tasks: the Wayland keyboard worker, the stale-key sweep, and the
-    /// repeat loop. Each holds the handler weakly and ends with it.
+    /// Start the background tasks: the Wayland keyboard worker, the Windows cursor monitor,
+    /// the stale-key sweep, and the repeat loop. Each holds the handler weakly and ends with it.
     pub(crate) fn start_tasks(self: &Arc<Self>) {
         let mut tasks = Vec::new();
         if self.cfg.is_wayland {
@@ -600,11 +613,41 @@ impl Dispatcher {
                 h.key_repeat_tick().await;
             }
         }));
+        #[cfg(target_os = "windows")]
+        {
+            let me = Arc::downgrade(self);
+            let monitor = std::thread::Builder::new()
+                .name("windows-cursor".into())
+                .spawn(move || {
+                    super::windows_link::follow_input_desktop();
+                    let mut identity = None;
+                    loop {
+                        let Some(h) = me.upgrade() else { break };
+                        if h.cfg.enable_cursors
+                            && let Some(image) =
+                                super::windows_link::poll_windows_cursor(&mut identity)
+                        {
+                            let cursor = {
+                                let mut st = h.state.lock();
+                                let cap = st.cursor_size_cap;
+                                let debug_log = h.cfg.cursor_debug;
+                                st.cursor_encoder.encode(&image, cap, debug_log)
+                            };
+                            h.host.send_cursor(&cursor);
+                        }
+                        drop(h);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            if let Err(e) = monitor {
+                error!(target: "input", "Failed to start the Windows cursor monitor: {e}");
+            }
+        }
         self.state.lock().tasks.extend(tasks);
     }
 
     /// Install an X thread built elsewhere (a test's fake connection).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn install_x(&self, worker: XWorker) {
         self.state.lock().x = Some(worker);
     }
@@ -640,6 +683,7 @@ impl Dispatcher {
     /// Give a pen a tablet the X server reads, beside whatever else input waits for:
     /// `pen_available` once it does. A server that takes none has its input devices switched off,
     /// or takes no new ones, so it is offered one again as it switches one on.
+    #[cfg(target_os = "linux")]
     fn find_kernel_pen(&self) {
         if let Some(x) = self.x() {
             let (host, sock_dir) = (self.host.clone(), self.cfg.interposer_dir.clone());
@@ -699,6 +743,7 @@ impl Dispatcher {
         let me = self.clone();
         tokio::spawn(async move {
             me.open_x().await;
+            #[cfg(target_os = "linux")]
             me.find_kernel_pen();
             let mut st = me.state.lock();
             st.x_reconnecting = false;
@@ -1843,6 +1888,7 @@ impl Dispatcher {
     /// The compositor's real socket name: the running backend is authoritative, the process
     /// env is next, then the socket the compositor was asked for; empty where none says.
     fn wayland_display_name(&self) -> String {
+        #[cfg(target_os = "linux")]
         if let Some(name) = pixelflux::wayland_display_name()
             && !name.is_empty()
         {
@@ -2538,6 +2584,7 @@ impl Dispatcher {
 
     /// The session bus the session's applications are on, found as a command's is
     /// ([`Self::session_launch_env`]).
+    #[cfg(target_os = "linux")]
     pub(crate) async fn session_bus(&self) -> Option<String> {
         self.session_launch_env()
             .await?
@@ -2793,10 +2840,14 @@ pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<S
             if !name.starts_with("wayland-") || name.ends_with(".lock") || name == cap_base {
                 return None;
             }
+            #[cfg(target_os = "linux")]
             let meta = std::fs::metadata(e.path()).ok()?;
-            use std::os::unix::fs::FileTypeExt;
-            if !meta.file_type().is_socket() {
-                return None;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if !meta.file_type().is_socket() {
+                    return None;
+                }
             }
             // A stale wayland-* file left by a dead compositor must not be adopted; it would
             // silently break clipboard and input.
@@ -2829,8 +2880,15 @@ pub(crate) fn detect_app_compositor_in(runtime: &str, capture: &str) -> Option<S
 
 /// Whether a Wayland socket accepts a connection right now (rejecting a stale socket file with
 /// no listener).
+#[cfg(target_os = "linux")]
 fn wl_socket_live(path: &std::path::Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// No compositor's socket on Windows.
+#[cfg(windows)]
+fn wl_socket_live(_path: &std::path::Path) -> bool {
+    false
 }
 
 /// The `xdotool key` argument for a keysym the shim could not inject, and the character an

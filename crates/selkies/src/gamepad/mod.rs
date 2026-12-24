@@ -33,6 +33,9 @@
 //! connection held ([`GamepadSlots::release_for_conn`]). Rumble goes to the one client
 //! driving the slot as the system action `rumble,<slot>,<strong>,<weak>,<ms>`, through the
 //! [`GamepadHost`] the transport wires.
+//!
+//! On Windows a slot is an Xbox 360 controller of the ViGEmBus driver (`pad_win.rs`); there is no
+//! interposer and no kernel device beside it.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
@@ -40,10 +43,13 @@ pub mod abi;
 pub mod ff;
 pub mod mapper;
 pub mod motion;
+#[cfg_attr(windows, path = "pad_win.rs")]
 pub mod pad;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
+#[cfg_attr(windows, path = "uinput_win.rs")]
 pub mod uinput;
+#[cfg(target_os = "linux")]
 pub mod virtual_device;
 
 use std::collections::HashMap;
