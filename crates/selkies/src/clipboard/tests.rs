@@ -2409,10 +2409,13 @@ async fn text_with_nothing_in_it_is_no_copy() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     comp.with_app(&[("text/plain", b"")]);
     watch.mimes(vec!["text/plain".into()]);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    eventually("the empty text is read", || {
+        !comp.app_reads.lock().is_empty()
+    })
+    .await;
     let svg: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
     comp.with_app(&[("image/svg+xml", svg)]);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    eventually("the copy is sent", || !host.payloads(1).is_empty()).await;
     assert_eq!(
         host.payloads(1),
         vec![Payload::binary("image/svg+xml", svg)],
