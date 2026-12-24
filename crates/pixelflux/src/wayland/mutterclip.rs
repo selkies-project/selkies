@@ -348,16 +348,18 @@ impl Hub {
 
     /// Hand the worker the change numbered last and wait for Mutter to have it. With no session,
     /// or with one that ends meanwhile, the change stays for the next. One the worker did not get to
-    /// in time is withdrawn, which leaves the clipboard as it was, `before` included: its caller is
-    /// told it failed, so it must not happen later.
+    /// in time, or that Mutter's refusal of the clipboard leaves nobody to make, is withdrawn, which
+    /// leaves the clipboard as it was, `before` included: its caller is told it failed, so it must
+    /// not happen later.
     fn settle(
         &self,
         mut s: MutexGuard<'_, State>,
         todo: Todo,
         before: Option<Offer>,
     ) -> Result<(), String> {
-        if let Some(e) = &s.refused {
-            return Err(e.clone());
+        if let Some(e) = s.refused.clone() {
+            s.ours = before;
+            return Err(e);
         }
         let no = s.no;
         s.hold(Vec::new());
@@ -804,16 +806,21 @@ impl<B: Bus> Worker<'_, B> {
     }
 
     /// Take the selection with `offer`, as part of enabling the clipboard where `enable`: Mutter
-    /// announces that change of owner to every session but the one it enables.
+    /// announces that change of owner to every session but the one it enables. Pastes are served
+    /// from `offer` once Mutter took it, and from nothing where the call failed: Mutter may still
+    /// hold this side's selection before, whose bytes the hub dropped with the failed write, or
+    /// have taken this one after a deadline.
     fn offer(&mut self, offer: &Offer, enable: bool) -> Result<(), String> {
         let mimes = offer.mimes();
-        self.offered = Some(offer.clone());
+        self.offered = None;
         if enable {
             self.bus.enable(&mimes)?;
             self.owner.changed(mimes, true);
-            return Ok(());
+        } else {
+            self.bus.select(&mimes)?;
         }
-        self.bus.select(&mimes)
+        self.offered = Some(offer.clone());
+        Ok(())
     }
 
     /// Drop this session's selection.
