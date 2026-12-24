@@ -1,7 +1,7 @@
 # selkies-qemu
 
 `selkies-qemu` is the QEMU `org.qemu.Display1` D-Bus display, input, clipboard,
-and audio client library integrated directly into the `selkies` binary as
+audio, and webcam client library integrated directly into the `selkies` binary as
 `selkies qemu`.
 
 - **Integrated single-command mode (default):** `selkies qemu` probes the
@@ -61,44 +61,17 @@ header.
   - `xdg_toplevel` configure sizes (scaled by `wl_output` scale) become
     `Console.SetUIInfo`, with the second console placed immediately to the right
     of the primary console.
+  - The guest gets keys, not characters, so it needs the keyboard layout of the
+    browser's machine, as with a monitor and keyboard of its own. The profile
+    sets `SELKIES_PHYSICAL_KEYS`: a character without a key on that layout is
+    typed with a dead key (ê), and text an input method composed in the browser
+    is left out; the Hangul and Japanese keys switch the guest's own.
 - **Clipboard:** `org.qemu.Display1.Clipboard` bridges UTF-8 plain text
   bidirectionally with Wayland's `ext_data_control_v1`. Guest clipboard sync
   requires both QEMU's `-chardev qemu-vdagent,id=vdagent0,name=vdagent,clipboard=on`
   device and `spice-vdagent` running inside the guest OS. QEMU does not
   report a copy without text, an image, though it counts it: after several in
   a row, the next few host copies do not reach the guest.
-
-## Zero-driver USB redirection (`usbredir` over D-Bus chardevs)
-
-When QEMU exports `org.qemu.usbredir*` D-Bus chardevs (`-chardev dbus,id=...,name=org.qemu.usbredir.<kind>`),
-`selkies-qemu` automatically discovers them via `org.freedesktop.DBus.ObjectManager` on
-`/org/qemu/Display1`, hands over a Unix socket pair via `org.qemu.Display1.Chardev.Register(fd)`,
-and speaks the SPICE `usbredir` v0.7+ protocol directly without any guest drivers or extra Unix
-sockets on disk:
-
-- **1000 Hz Composite HID (`org.qemu.usbredir.hid` / `org.qemu.usbredir.input` / `org.qemu.usbredir`):**
-  exposes a USB 2.0 high-speed boot keyboard (`EP 0x81`), 5-button absolute tablet with vertical
-  wheel + horizontal AC Pan (`EP 0x82`), and 5-button 16-bit relative mouse (`EP 0x83`), all polled
-  at 1000 Hz (`bInterval = 4`). Pre-boot (BIOS/UEFI/GRUB) and disconnect paths fall back
-  transparently to QEMU's D-Bus `Keyboard`/`Mouse` interfaces.
-- **UVC 1.10 MJPEG Webcam (`org.qemu.usbredir.webcam`):** exposes a USB 2.0 high-speed UVC 1.10
-  MJPEG camera (`640x480` and `1280x720` @ 30 fps over bulk IN `EP 0x81`), automatically unlocking
-  `SELKIES_WEBCAM_ENABLED=true` and `SELKIES_WEBCAM_PIXEL_FORMAT=MJPEG` in the generated Selkies
-  profile and streaming frames from Selkies' `selkies_webcam0.sock` (`--webcam-socket PATH` /
-  `QEMU_WEBCAM_SOCKET`).
-
-Example QEMU flags:
-
-```sh
--device qemu-xhci,id=xhci \
--chardev dbus,id=usbr_hid,name=org.qemu.usbredir.hid \
--device usb-redir,bus=xhci.0,chardev=usbr_hid \
--chardev dbus,id=usbr_cam,name=org.qemu.usbredir.webcam \
--device usb-redir,bus=xhci.0,chardev=usbr_cam
-```
-
-Pass `--no-usbredir` (or `QEMU_NO_USBREDIR=true`) to disable automatic attachment. VMs without
-`org.qemu.usbredir*` chardevs are unaffected.
 
 ## Audio and microphone
 
@@ -144,11 +117,36 @@ Selkies captures audio from a PulseAudio or PipeWire-Pulse null sink named
    `--audio-sink output` (plus `--microphone --audio-source output.SelkiesVirtualMic`
    if microphone forwarding is enabled).
 
+## Webcam
+
+The browser's camera becomes a USB camera of the guest, which needs nothing but
+the USB Video Class driver of its operating system (checked with Linux). It
+takes a `usb-redir` device whose D-Bus character device has this name:
+
+```sh
+-device qemu-xhci \
+-chardev dbus,id=webcam,name=org.qemu.usbredir.webcam \
+-device usb-redir,chardev=webcam
+```
+
+QEMU needs its usbredir support, a package of its own on some distributions
+(`qemu-hw-usb-redirect`). Nothing else is attached to a character device of
+another name, so other USB redirection is left alone.
+
+The camera is plugged in once Selkies has its virtual webcam: when the camera is
+first turned on in the side menu, or from the start with
+`SELKIES_WEBCAM_ON_START=demand`, where the browser is asked for its camera only
+while an application in the guest reads it. It has one size and rate, those of
+`SELKIES_WEBCAM_WIDTH` and `SELKIES_WEBCAM_HEIGHT` (1280x720), and whatever the
+browser sends is fitted to them. With `--attach`, the server on the other end
+needs `SELKIES_WEBCAM_PIXEL_FORMAT=MJPEG`, and `--webcam-socket` where its
+socket is not in `XDG_RUNTIME_DIR`.
+
 ## Pruning container-only Selkies UI (automatic & `--print-selkies-env`)
 
 Selkies' dashboard is designed for container desktops and includes features
-that cannot reach inside a VM (host `/dev/uinput` gamepads, host V4L2 webcam,
-host filesystem transfer, `proot-apps`, container CUPS printing, host DPI/CSS
+that cannot reach inside a VM (host `/dev/uinput` gamepads, host filesystem
+transfer, `proot-apps`, container CUPS printing, host DPI/CSS
 scaling, and window-manager color schemes).
 
 In default integrated mode, `selkies qemu` automatically probes QEMU and applies
@@ -166,6 +164,8 @@ starting the server via `selkies qemu --print-selkies-env`:
     PulseAudio/PipeWire-Pulse server answers `pactl info`.
   - Enables `SELKIES_MICROPHONE_ENABLED` only when audio is active and
     `--microphone` is requested.
+  - Enables `SELKIES_WEBCAM_ENABLED`, as MJPEG, only when QEMU has the character
+    device of the guest's [camera](#webcam).
   - Hides clipboard automatically when `--no-clipboard` is passed, when QEMU
     lacks `/org/qemu/Display1/Clipboard`, or when QMP `query-chardev` shows no
     `qemu-vdagent` device. Always locks `SELKIES_ENABLE_BINARY_CLIPBOARD=false|locked`
@@ -272,7 +272,10 @@ Two containers that share a PID namespace (`docker run --pid=container:NAME`,
 
 A guest's reboot keeps the session. When QEMU itself ends, `selkies qemu` ends
 with exit status 1; whatever restarts both can use `--wait`, with which the
-bridge waits for QEMU's socket.
+bridge waits for QEMU's socket. With `--reconnect` the server and its browsers
+stay instead, and the picture returns when QEMU is started again. What the
+dashboard offers (sound, clipboard, second display) stays as the first QEMU had
+it.
 
 ## Tests
 

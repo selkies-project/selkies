@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use log::{debug, warn};
 use tokio::sync::mpsc;
@@ -25,6 +26,10 @@ use crate::event::{
 
 /// QEMU's clipboard object path on both peer sides.
 pub const CLIPBOARD_PATH: &str = "/org/qemu/Display1/Clipboard";
+/// How long the guest's agent has to take a copy before the input that follows it. QEMU passes
+/// the grab on and nothing answers it; until the agent owns the guest's clipboard, a paste there
+/// gets what an application copied before.
+const GUEST_SETTLE: Duration = Duration::from_millis(20);
 /// QEMU's clipboard D-Bus interface name.
 pub const CLIPBOARD_INTERFACE: &str = "org.qemu.Display1.Clipboard";
 
@@ -162,7 +167,7 @@ impl ClipboardBridge {
             .await;
     }
 
-    /// Forwards a Wayland clipboard update to QEMU.
+    /// Forwards a Wayland clipboard update to QEMU, and returns once a paste finds it there.
     pub async fn handle_wayland_event(&self, event: ClipboardEvent) -> Result<(), String> {
         match event {
             ClipboardEvent::SetText { selection, text } => {
@@ -196,6 +201,7 @@ impl ClipboardBridge {
                     )
                     .await
                     .map_err(|error| format!("QEMU clipboard Grab: {error}"))?;
+                tokio::time::sleep(GUEST_SETTLE).await;
             }
             ClipboardEvent::Clear { selection } => {
                 let was_client = {
@@ -278,9 +284,13 @@ impl ClipboardBridge {
         if !is_utf8_text_mime(&reply_mime) || data.len() > MAX_CLIPBOARD_BYTES {
             return;
         }
-        let Ok(text) = String::from_utf8(data) else {
+        let Ok(mut text) = String::from_utf8(data) else {
             return;
         };
+        // Some guest agents count the terminator in.
+        if text.ends_with('\0') {
+            text.pop();
+        }
         {
             let mut state = self.lock();
             if state.owners.get(&selection) != Some(&Owner::Guest)

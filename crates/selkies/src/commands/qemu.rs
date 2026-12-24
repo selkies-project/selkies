@@ -56,9 +56,9 @@ const QEMU_VALUE_FLAGS: &[&str] = &[
 const QEMU_BOOL_FLAGS: &[&str] = &[
     "p2p",
     "wait",
+    "reconnect",
     "microphone",
     "no-clipboard",
-    "no-usbredir",
     "no-dmabuf",
     "no-shm",
     "print-selkies-env",
@@ -479,13 +479,9 @@ fn run_integrated(
             );
         }
     }
-    if config.webcam_socket.is_none() && caps.webcam {
-        let dir = resolved.webcam_socket_path();
-        if !dir.is_empty() {
-            config.webcam_socket =
-                Some(std::path::Path::new(dir).join(crate::webcam::WEBCAM_SOCKET_NAME));
-        }
-    }
+    config
+        .webcam_socket
+        .get_or_insert_with(|| crate::webcam::webcam_socket_path_in(&resolved).into());
     let quarantine_mode = quarantine::Mode::parse(resolved.quarantine_xdg());
     settings::install(resolved);
     if let Some(root) = quarantine::apply_to_process(quarantine_mode) {
@@ -811,8 +807,7 @@ mod tests {
         assert!(settings.audio_enabled().on);
         assert!(!settings.microphone_enabled().on);
         assert!(settings.microphone_enabled().locked);
-        assert!(!settings.webcam_enabled().on);
-        assert!(settings.webcam_enabled().locked);
+        assert!(settings.webcam_enabled().locked && !settings.webcam_enabled().on);
         assert_eq!(settings.enable_clipboard(), "true");
         assert!(!settings.enable_binary_clipboard().on);
         assert!(settings.enable_binary_clipboard().locked);
@@ -825,48 +820,13 @@ mod tests {
         let overridden = resolve_integrated_settings(&[], &caps, &user_env);
         assert_eq!(overridden.enable_clipboard(), "false");
 
-        // Detected usbredir webcam unlocks MJPEG webcam streaming in integrated mode.
-        let webcam_caps = DetectedCapabilities {
+        let caps = DetectedCapabilities {
             webcam: true,
             ..caps
         };
-        let with_webcam = resolve_integrated_settings(&[], &webcam_caps, &env);
-        assert!(with_webcam.webcam_enabled().on);
-        assert!(!with_webcam.webcam_enabled().locked);
-        assert_eq!(with_webcam.webcam_pixel_format(), "MJPEG");
-    }
-
-    #[test]
-    fn usbredir_cli_flags_route_to_qemu_config() {
-        let Parsed::Run(args) = parse_args(&argv(&[
-            "--qmp",
-            "/run/qemu.qmp",
-            "--no-usbredir",
-            "--webcam-socket",
-            "/tmp/cam.sock",
-            "--port=8080",
-        ])) else {
-            panic!("expected Parsed::Run");
-        };
-        assert_eq!(
-            args.qemu_args,
-            argv(&[
-                "--qmp",
-                "/run/qemu.qmp",
-                "--no-usbredir",
-                "--webcam-socket",
-                "/tmp/cam.sock",
-            ])
-        );
-        assert_eq!(args.selkies_args, argv(&["--port=8080"]));
-        let Action::Run(cfg) = Config::parse(&args.qemu_args, |_| None).unwrap() else {
-            panic!("expected Action::Run");
-        };
-        assert!(!cfg.usbredir);
-        assert_eq!(
-            cfg.webcam_socket.as_deref(),
-            Some(std::path::Path::new("/tmp/cam.sock"))
-        );
+        let settings = resolve_integrated_settings(&[], &caps, &env);
+        assert!(settings.webcam_enabled().on);
+        assert_eq!(settings.webcam_pixel_format(), "MJPEG");
     }
 
     #[test]

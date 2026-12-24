@@ -27,6 +27,8 @@ use log::info;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep_until};
 use wayland_client::Connection;
 use wayland_client::backend::WaylandError;
 
@@ -44,7 +46,6 @@ pub async fn run(
     config: &Config,
     display: &mut DisplayReceiver,
     input: mpsc::Sender<InputEvent>,
-    clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
     clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -58,7 +59,6 @@ pub async fn run(
         config.consoles,
         display,
         &input,
-        clipboard_to_qemu,
         clipboard_from_qemu,
         shutdown,
     )
@@ -72,13 +72,12 @@ async fn run_session(
     consoles: u32,
     display: &mut DisplayReceiver,
     input: &mpsc::Sender<InputEvent>,
-    clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
     mut clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut event_queue = connection.new_event_queue::<WaylandState>();
     let queue = event_queue.handle();
-    let mut state = WaylandState::new(consoles, input.clone(), clipboard_to_qemu);
+    let mut state = WaylandState::new(consoles, input.clone(), clipboard_from_qemu.is_some());
     connection.display().get_registry(&queue, ());
     event_queue
         .roundtrip(&mut state)
@@ -120,6 +119,7 @@ async fn run_session(
             .flush()
             .map_err(|error| format!("flush Wayland requests: {error}"))?;
         state.flush_input();
+        let held_until = state.input_outbox.held_until().unwrap_or_else(Instant::now);
         let Some(read_guard) = connection.prepare_read() else {
             continue;
         };
@@ -156,6 +156,13 @@ async fn run_session(
                     }
                 }
             }
+            text = finished(&mut state.clipboard.reading), if state.clipboard.reading.is_some() => {
+                drop(read_guard);
+                state.copied_on_host(text);
+            }
+            () = sleep_until(held_until), if state.input_outbox.held_until().is_some() => {
+                drop(read_guard);
+            }
             permit = input.reserve(), if !state.input_outbox.is_empty() => {
                 drop(read_guard);
                 if let Ok(permit) = permit {
@@ -169,6 +176,14 @@ async fn run_session(
                 }
             }
         }
+    }
+}
+
+/// What a reader of the host's clipboard read, or nothing where it failed.
+async fn finished(reading: &mut Option<JoinHandle<Option<String>>>) -> Option<String> {
+    match reading {
+        Some(reading) => reading.await.ok().flatten(),
+        None => std::future::pending().await,
     }
 }
 

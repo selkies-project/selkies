@@ -38,7 +38,7 @@ use crate::capture::still::StillTiles;
 use crate::files::pacing::{SessionPing, UplinkClock};
 use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
 use crate::ws::audio::RedShed;
-use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame};
+use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame, opens_stream};
 use crate::ws::now;
 use crate::ws::protocol::{
     OPCODE_PIECE, OPCODE_VIDEO, PIECE_FIRST, PIECE_LAST, PIECE_NARROWED, PIECE_STARVES,
@@ -395,6 +395,8 @@ pub struct Client {
     perms: RwLock<Perms>,
     pub uplink: Mutex<Uplink>,
     gz: AtomicBool,
+    /// Whether the page answers `_ping,<n>` itself (`Client::ping_message`).
+    answers_pings: AtomicBool,
     pad: AtomicBool,
     /// The page lays the still screen's exact pixels over its video (`_still,1`).
     still: AtomicBool,
@@ -413,7 +415,7 @@ pub struct Client {
     pong_answers: Mutex<Vec<(u64, f64, PongAnswer)>>,
     /// The round trip of the ping the socket opened with, in milliseconds
     /// ([`Client::ping_opening`]).
-    opening_rtt_ms: OnceLock<f64>,
+    opening_rtt_ms: Mutex<Option<f64>>,
     /// Whether that ping went.
     opening_ping: watch::Sender<bool>,
     tx: mpsc::UnboundedSender<Outgoing>,
@@ -494,6 +496,7 @@ impl Client {
             perms: RwLock::new(perms),
             uplink: Mutex::new(Uplink::default()),
             gz: AtomicBool::new(false),
+            answers_pings: AtomicBool::new(false),
             pad: AtomicBool::new(false),
             still: AtomicBool::new(false),
             frag: AtomicBool::new(false),
@@ -501,7 +504,7 @@ impl Client {
             primary: AtomicBool::new(false),
             still_tiles: StillTiles::default(),
             pong_answers: Mutex::new(Vec::new()),
-            opening_rtt_ms: OnceLock::new(),
+            opening_rtt_ms: Mutex::new(None),
             opening_ping: watch::Sender::new(false),
             stale_audio: AtomicU64::new(0),
             audio_written: AtomicU64::new(0),
@@ -562,6 +565,29 @@ impl Client {
 
     pub fn set_gz(&self) {
         self.gz.store(true, Ordering::Relaxed);
+    }
+
+    /// Take the page's word that it answers pings itself, which leaves nothing of what another
+    /// answered in the ping clock; whether it is the first time it says so.
+    pub fn set_answers_pings(&self) -> bool {
+        let first = !self.answers_pings.swap(true, Ordering::Relaxed);
+        if first {
+            self.uplink.lock().answered_anew();
+        }
+        first
+    }
+
+    /// The message a frame leaves as: a clock's ping as the text `_ping,<n>` where the page
+    /// answers those. A proxy that ends the WebSocket answers a protocol ping itself, and
+    /// the clocks would read the way to that proxy as the page's.
+    fn ping_message(&self, frame: Frame) -> Message {
+        if let Frame::Ping(payload) = &frame
+            && self.answers_pings.load(Ordering::Relaxed)
+            && let Ok(counter) = <[u8; 8]>::try_from(payload.as_ref())
+        {
+            return Message::text(format!("_ping,{}", u64::from_be_bytes(counter)));
+        }
+        frame.into_message()
     }
 
     /// Whether the page sent `_pad,1` and drops `0x07` padding unread.
@@ -1108,9 +1134,14 @@ impl Client {
     /// whatever queue the stream opened with. `answered` is called as its pong is read.
     pub fn ping_opening(&self, answered: impl FnOnce(&Client) + Send + 'static) {
         let me = self.me.clone();
+        let by_page = self.answers_pings.load(Ordering::Relaxed);
+        *self.opening_rtt_ms.lock() = None;
         self.ping_behind_answered(Box::new(move |rtt_s| {
-            if let Some(client) = me.upgrade() {
-                let _ = client.opening_rtt_ms.set(rtt_s * 1_000.0);
+            // A socket's own answer is no page's, once the page said it answers itself.
+            if let Some(client) = me.upgrade()
+                && client.answers_pings.load(Ordering::Relaxed) == by_page
+            {
+                client.opening_rtt_ms.lock().get_or_insert(rtt_s * 1_000.0);
                 answered(&client);
             }
         }));
@@ -1125,7 +1156,7 @@ impl Client {
 
     /// The round trip of the socket's opening ping in milliseconds, `None` until its pong.
     pub fn opening_rtt_ms(&self) -> Option<f64> {
-        self.opening_rtt_ms.get().copied()
+        *self.opening_rtt_ms.lock()
     }
 
     /// The page's own clock, in milliseconds, as it sent the ack just read, and what the ack
@@ -1148,6 +1179,17 @@ impl Client {
             self.flight_wake.notify_one();
         }
         back
+    }
+
+    /// The ids of the display's frames start over (`Flight::renumbered`).
+    pub fn renumbered(&self) {
+        self.flight.lock().renumbered();
+    }
+
+    /// Whether an ack that counts `received` bytes names a frame of the numbering before the
+    /// last (`Flight::names_an_earlier_frame`).
+    pub fn names_an_earlier_frame(&self, received: u64) -> bool {
+        self.flight.lock().names_an_earlier_frame(received)
     }
 
     /// How long its way back holds what the page sends, by its stamps: the least of the last
@@ -1520,6 +1562,9 @@ pub async fn run_writer<S>(
         {
             {
                 let mut flight = client.flight.lock();
+                if opens_stream(&cut.data) {
+                    flight.opened(cut.counted());
+                }
                 flight.wrote(
                     cut.counted(),
                     now(),
@@ -1539,16 +1584,17 @@ pub async fn run_writer<S>(
         let bulk = out.bulk.is_some();
         // What the page counts of it: the bytes of a binary message, and the frame it will
         // name once it has it.
-        let (counted, frame, key) = match &out.frame {
+        let (counted, frame, key, opens) = match &out.frame {
             Frame::Binary(data) => (
                 data.len(),
                 frame_id(data).filter(|_| bulk),
                 bulk && key_frame(data),
+                bulk && opens_stream(data),
             ),
-            _ => (0, None, false),
+            _ => (0, None, false, false),
         };
         let began = now();
-        let message = out.frame.into_message();
+        let message = client.ping_message(out.frame);
         let result = write_message(&mut sink, &mut abort, &client, message).await;
         if result.is_ok() {
             if out.stale_at.is_some() {
@@ -1564,10 +1610,11 @@ pub async fn run_writer<S>(
                     .min(cut.deadline());
             }
             let waited = at - began > FLIGHT_WRITE_WAIT_S;
-            client
-                .flight
-                .lock()
-                .wrote(counted, at, bulk, frame, key, waited);
+            let mut flight = client.flight.lock();
+            if opens {
+                flight.opened(counted);
+            }
+            flight.wrote(counted, at, bulk, frame, key, waited);
         }
         let failed = result.is_err();
         if let Some(done) = out.done {

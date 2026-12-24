@@ -15,7 +15,6 @@
 
 use std::collections::HashSet;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use log::{debug, info, warn};
@@ -51,10 +50,10 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
-use crate::event::{ClipboardEvent, Damage, DisplayEvent, InputEvent};
+use crate::event::{Damage, DisplayEvent, InputEvent};
 use crate::wayland::buffer::{
-    BufferBusy, InlineShmBuffer, InlineShmPair, ScanoutBufferKey, ScanoutMapPool, ShmMapping,
-    blit_rows, clamp_damage, inline_wl_format, native_wl_format, new_buffer_busy, pool_size,
+    BufferBusy, InlineShmBuffer, InlineShmPair, ScanoutBufferKey, ScanoutMapPool, blit_rows,
+    clamp_damage, inline_wl_format, native_wl_format, new_buffer_busy, pool_size,
     premultiply_cursor,
 };
 use crate::wayland::clipboard::WaylandClipboard;
@@ -99,6 +98,16 @@ struct DmabufImports {
     refused: bool,
 }
 
+/// What a console shows for the pointer. A guest with two screens hides the cursor of the one the
+/// pointer left and shows it on the other, in either order, so neither says anything of the other.
+#[derive(Default)]
+struct GuestCursor {
+    surface: Option<WlSurface>,
+    buffer: Option<InlineShmBuffer>,
+    hotspot: (i32, i32),
+    visible: bool,
+}
+
 /// Complete state dispatched on one Wayland connection.
 pub(crate) struct WaylandState {
     pub(crate) compositor: Option<WlCompositor>,
@@ -126,11 +135,7 @@ pub(crate) struct WaylandState {
     secondary_closed: bool,
     pub(crate) closed: bool,
     dmabuf_warned: bool,
-    pub(crate) cursor_surface: Option<WlSurface>,
-    cursor_buffer: Option<InlineShmBuffer>,
-    cursor_hotspot: (i32, i32),
-    cursor_position: (i32, i32),
-    cursor_visible: bool,
+    cursors: [GuestCursor; 2],
     pub(crate) pointer: Option<WlPointer>,
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) keyboard: Option<WlKeyboard>,
@@ -149,7 +154,7 @@ impl WaylandState {
     pub(crate) fn new(
         console_count: u32,
         input_tx: mpsc::Sender<InputEvent>,
-        clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+        clipboard: bool,
     ) -> Self {
         Self {
             compositor: None,
@@ -167,7 +172,7 @@ impl WaylandState {
             single_pixel: None,
             black_buffer: None,
             relative_pointer_manager: None,
-            clipboard: WaylandClipboard::new(clipboard_to_qemu),
+            clipboard: WaylandClipboard::new(clipboard),
             surfaces: std::array::from_fn(|_| None),
             pending_buffers: std::array::from_fn(|_| None),
             scanout_pools: std::array::from_fn(|_| None),
@@ -177,11 +182,7 @@ impl WaylandState {
             secondary_closed: false,
             closed: false,
             dmabuf_warned: false,
-            cursor_surface: None,
-            cursor_buffer: None,
-            cursor_hotspot: (0, 0),
-            cursor_position: (0, 0),
-            cursor_visible: false,
+            cursors: Default::default(),
             pointer: None,
             relative_pointer: None,
             keyboard: None,
@@ -411,6 +412,24 @@ impl WaylandState {
         })
     }
 
+    /// The damage of an `UpdateDMABUF`. QEMU passes on the rectangle the guest flushed, for a
+    /// virgl resource in the whole buffer's coordinates, to every console that shows a part of
+    /// it, and for a blob in the console's own; a buffer stored bottom up counts its rows from
+    /// the other end. Only where the console shows all of a buffer stored top down do they
+    /// agree: any other is damaged whole.
+    fn dmabuf_damage(&self, console: u32, damage: Damage) -> Damage {
+        match self
+            .surface(console)
+            .and_then(|display| display.active.as_ref())
+        {
+            Some(active) if active.crop().is_some() || active.is_y_inverted() => {
+                let (width, height) = active.dimensions();
+                (0, 0, width as i32, height as i32)
+            }
+            _ => damage,
+        }
+    }
+
     fn dmabuf_format_supported(&self, fourcc: u32, modifier: u64) -> bool {
         if !self.dmabuf_modifiers.is_empty() {
             return self.dmabuf_modifiers.contains(&(fourcc, modifier));
@@ -519,20 +538,29 @@ impl WaylandState {
             }
             DisplayEvent::UpdateDmabuf { console, damage } => {
                 if !self.dmabuf_update_blocked(console) {
+                    let damage = self.dmabuf_damage(console, damage);
                     self.damage_active(console, damage, true, queue);
                 }
             }
             DisplayEvent::CursorDefine {
+                console,
                 width,
                 height,
                 hot_x,
                 hot_y,
                 data,
-            } => self.handle_cursor(width, height, hot_x, hot_y, &data, queue),
-            DisplayEvent::CursorPosition { x, y, visible } => {
-                self.cursor_position = (x, y);
-                self.cursor_visible = visible;
-                self.apply_cursor();
+            } => {
+                let Some(slot) = console_slot(console) else {
+                    return;
+                };
+                self.define_cursor(slot, (width, height), (hot_x, hot_y), &data, queue);
+                self.apply_cursor_of(console);
+            }
+            DisplayEvent::CursorVisible { console, visible } => {
+                if let Some(slot) = console_slot(console) {
+                    self.cursors[slot].visible = visible;
+                    self.apply_cursor_of(console);
+                }
             }
             DisplayEvent::Disable { console } => self.disable(console),
         }
@@ -1039,106 +1067,80 @@ impl WaylandState {
         }
     }
 
-    fn handle_cursor(
+    fn define_cursor(
         &mut self,
-        width: i32,
-        height: i32,
-        hot_x: i32,
-        hot_y: i32,
+        slot: usize,
+        (width, height): (i32, i32),
+        (hot_x, hot_y): (i32, i32),
         data: &[u8],
         queue: &QueueHandle<Self>,
     ) {
-        if width <= 0 || height <= 0 {
-            if let Some(old) = self.cursor_buffer.take() {
-                old.destroy();
-            }
-            self.cursor_visible = false;
-            self.apply_cursor();
-            return;
-        }
+        let cursor = &mut self.cursors[slot];
         let (Ok(width_u32), Ok(height_u32)) = (u32::try_from(width), u32::try_from(height)) else {
             return;
         };
-        let Some(length) = usize::try_from(width_u32)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(height_u32)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
-            .and_then(|pixels| pixels.checked_mul(4))
-        else {
+        if width_u32 == 0 || height_u32 == 0 {
+            if let Some(old) = cursor.buffer.take() {
+                old.destroy();
+            }
+            cursor.visible = false;
+            return;
+        }
+        let (Some(compositor), Some(shm)) = (self.compositor.as_ref(), self.shm.as_ref()) else {
             return;
         };
-        if let Some(buffer) = self.cursor_buffer.as_mut()
-            && buffer.matches(width_u32, height_u32, wl_shm::Format::Argb8888)
+        let format = wl_shm::Format::Argb8888;
+        if !cursor
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.matches(width_u32, height_u32, format))
         {
-            premultiply_cursor(data, buffer.mapping.as_mut_slice());
-            if let Some(surface) = self.cursor_surface.as_ref() {
-                surface.attach(Some(&buffer.buffer), 0, 0);
-                damage_surface(surface, 0, 0, width, height);
-                surface.commit();
-            }
-        } else {
-            let (Some(compositor), Some(shm)) = (self.compositor.as_ref(), self.shm.as_ref())
-            else {
-                return;
-            };
-            let mut mapping = match ShmMapping::new(length) {
-                Ok(mapping) => mapping,
+            match InlineShmBuffer::allocate(shm, width_u32, height_u32, format, queue) {
+                Ok(buffer) => {
+                    if let Some(old) = cursor.buffer.replace(buffer) {
+                        old.destroy();
+                    }
+                }
                 Err(error) => {
                     warn!(target: "wayland", "cursor allocation failed: {error}");
                     return;
                 }
-            };
-            premultiply_cursor(data, mapping.as_mut_slice());
-            let pool = shm.create_pool(mapping.as_fd(), length as i32, queue, ());
-            let busy = new_buffer_busy();
-            let buffer = pool.create_buffer(
-                0,
-                width,
-                height,
-                width * 4,
-                wl_shm::Format::Argb8888,
-                queue,
-                Arc::clone(&busy),
-            );
-            let surface = self
-                .cursor_surface
-                .get_or_insert_with(|| compositor.create_surface(queue, u32::MAX));
-            surface.attach(Some(&buffer), 0, 0);
-            damage_surface(surface, 0, 0, width, height);
-            surface.commit();
-            if let Some(old) = self.cursor_buffer.replace(InlineShmBuffer {
-                mapping,
-                pool,
-                buffer,
-                busy,
-                width: width_u32,
-                height: height_u32,
-                stride: width_u32 * 4,
-                format: wl_shm::Format::Argb8888,
-            }) {
-                old.destroy();
             }
         }
-        self.cursor_hotspot = (hot_x.clamp(0, width - 1), hot_y.clamp(0, height - 1));
-        self.cursor_visible = true;
-        self.apply_cursor();
-    }
-
-    pub(crate) fn apply_cursor(&self) {
-        let (Some(pointer), Some(serial)) = (self.pointer.as_ref(), self.pointer_enter_serial)
-        else {
+        let Some(buffer) = cursor.buffer.as_mut() else {
             return;
         };
-        if self.cursor_visible && self.cursor_buffer.is_some() {
-            pointer.set_cursor(
-                serial,
-                self.cursor_surface.as_ref(),
-                self.cursor_hotspot.0,
-                self.cursor_hotspot.1,
-            );
+        premultiply_cursor(data, buffer.mapping.as_mut_slice());
+        let surface = cursor
+            .surface
+            .get_or_insert_with(|| compositor.create_surface(queue, u32::MAX));
+        surface.attach(Some(&buffer.buffer), 0, 0);
+        damage_surface(surface, 0, 0, width, height);
+        surface.commit();
+        cursor.hotspot = (hot_x.clamp(0, width - 1), hot_y.clamp(0, height - 1));
+        cursor.visible = true;
+    }
+
+    /// Shows the cursor of `console` where the pointer is on it.
+    fn apply_cursor_of(&self, console: u32) {
+        if console == self.pointer_console {
+            self.apply_cursor();
+        }
+    }
+
+    /// Shows the cursor of the console the pointer is on.
+    pub(crate) fn apply_cursor(&self) {
+        let (Some(pointer), Some(serial), Some(slot)) = (
+            self.pointer.as_ref(),
+            self.pointer_enter_serial,
+            console_slot(self.pointer_console),
+        ) else {
+            return;
+        };
+        let cursor = &self.cursors[slot];
+        if cursor.visible && cursor.buffer.is_some() {
+            let (x, y) = cursor.hotspot;
+            pointer.set_cursor(serial, cursor.surface.as_ref(), x, y);
         } else {
             pointer.set_cursor(serial, None, 0, 0);
         }
@@ -1184,7 +1186,7 @@ impl Drop for WaylandState {
         for pool in self.scanout_pools.iter_mut().flat_map(Option::take) {
             pool.destroy();
         }
-        if let Some(buffer) = self.cursor_buffer.take() {
+        for buffer in self.cursors.iter_mut().flat_map(|c| c.buffer.take()) {
             buffer.destroy();
         }
         if let Some(black) = self.black_buffer.take() {
@@ -2126,7 +2128,7 @@ mod tests {
     #[test]
     fn dmabuf_format_filter_respects_advertised_modifiers_and_allows_v4_feedback_only() {
         let (sender, _receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(1, sender, None);
+        let mut state = WaylandState::new(1, sender, false);
         const XRGB8888: u32 = 0x3432_5258;
         const ARGB8888: u32 = 0x3432_5241;
         const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
@@ -2151,7 +2153,7 @@ mod tests {
     #[test]
     fn update_dmabuf_is_suppressed_while_pending_or_after_rejection() {
         let (sender, _receiver) = mpsc::channel(4);
-        let mut state = WaylandState::new(2, sender, None);
+        let mut state = WaylandState::new(2, sender, false);
         assert!(!state.dmabuf_update_blocked(0));
         let scanout = DmabufScanout {
             fds: Vec::new(),

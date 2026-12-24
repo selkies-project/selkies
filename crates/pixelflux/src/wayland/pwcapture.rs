@@ -682,8 +682,36 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     *shared.params.lock().unwrap() = pods;
 }
 
+/// The type of the first block of `buf` that is neither a memfd nor a dmabuf, the two kinds
+/// of memory the stream asks for and can read; `None` when every block is one of them.
+///
+/// PipeWire can hand the stream buffers whose blocks hold no memory (type `SPA_ID_INVALID`,
+/// no fd) and log `invalid memory type`; every frame in them is unreadable, and no
+/// renegotiation follows. Seen after a PipeWire restart on Ubuntu 24.04 (PipeWire 1.0.5,
+/// Mutter 46).
+///
+/// # Safety
+/// `buf.datas` must point at `buf.n_datas` readable blocks.
+unsafe fn unusable_memory(buf: &SpaBuffer) -> Option<u32> {
+    (0..buf.n_datas as usize)
+        .map(|i| unsafe { (*buf.datas.add(i)).type_ })
+        .find(|&t| t != SPA_DATA_MEMFD && t != SPA_DATA_DMABUF)
+}
+
+/// Keep a buffer the stream was given. A buffer of memory the stream cannot read fails the
+/// stream (see `unusable_memory`), so that the session is reopened rather than left without
+/// frames.
 unsafe extern "C" fn on_add_buffer(data: *mut c_void, b: *mut PwBuffer) {
     let shared = unsafe { &*(data as *const Shared) };
+    // SAFETY: PipeWire calls add_buffer with a buffer it has set up, its blocks included.
+    if let Some(ty) = unsafe { unusable_memory(&*(*b).buffer) }
+        && !shared.errored.swap(true, Ordering::AcqRel)
+    {
+        eprintln!(
+            "[HostCapture] output {}: PipeWire handed the stream a buffer with no memory it can read (data type {ty:#x})",
+            shared.sink.index
+        );
+    }
     let mut buffers = shared.buffers.lock().unwrap();
     let idx = buffers
         .iter()
@@ -1413,6 +1441,38 @@ mod tests {
             PW_STREAM_STATE_UNCONNECTED,
             true
         ));
+    }
+
+    /// A buffer is readable only when every block of it is a memfd or a dmabuf; a block of no
+    /// memory (`SPA_ID_INVALID`) makes it unusable.
+    #[test]
+    fn a_buffer_of_no_readable_memory_is_unusable() {
+        let block = |type_| SpaData {
+            type_,
+            flags: 0,
+            fd: -1,
+            mapoffset: 0,
+            maxsize: 0,
+            data: ptr::null_mut(),
+            chunk: ptr::null_mut(),
+        };
+        let buffer = |datas: &mut [SpaData]| SpaBuffer {
+            n_metas: 0,
+            n_datas: datas.len() as u32,
+            metas: ptr::null_mut(),
+            datas: datas.as_mut_ptr(),
+        };
+        let mut memfd = [block(SPA_DATA_MEMFD)];
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut memfd)) }, None);
+        let mut planes = [block(SPA_DATA_DMABUF), block(SPA_DATA_DMABUF)];
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut planes)) }, None);
+        let mut none = [block(u32::MAX)];
+        assert_eq!(
+            unsafe { unusable_memory(&buffer(&mut none)) },
+            Some(u32::MAX)
+        );
+        let mut second = [block(SPA_DATA_DMABUF), block(1)];
+        assert_eq!(unsafe { unusable_memory(&buffer(&mut second)) }, Some(1));
     }
 
     /// A cursor meta lands at the display's union-layout origin plus its stream position

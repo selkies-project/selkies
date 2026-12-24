@@ -13,11 +13,11 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use selkies_qemu::config::{Action, AudioMode, Config, Transport};
 use selkies_qemu::dbus::audio::{AudioOut, MICROPHONE_CAPACITY, Microphone};
-use selkies_qemu::dbus::chardev::{CHARDEV_INTERFACE, CHARDEV_PATH_PREFIX, DISPLAY_ROOT_PATH};
+use selkies_qemu::dbus::chardev::{self, CHARDEV_INTERFACE};
 use selkies_qemu::dbus::clipboard::{CLIPBOARD_INTERFACE, CLIPBOARD_PATH};
 use selkies_qemu::dbus::display::LISTENER_PATH;
 use selkies_qemu::dbus::{
@@ -89,22 +89,17 @@ struct MockState {
     listeners: Mutex<HashMap<String, Connection>>,
     observed_tx: mpsc::UnboundedSender<Observed>,
     observed_rx: Mutex<mpsc::UnboundedReceiver<Observed>>,
-    chardev_tx: mpsc::UnboundedSender<(String, tokio::net::UnixStream)>,
-    chardev_rx: Mutex<mpsc::UnboundedReceiver<(String, tokio::net::UnixStream)>>,
     guest_clipboard: Mutex<String>,
 }
 
 impl MockState {
     fn new() -> Arc<Self> {
         let (observed_tx, observed_rx) = mpsc::unbounded_channel();
-        let (chardev_tx, chardev_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
             control: OnceCell::new(),
             listeners: Mutex::new(HashMap::new()),
             observed_tx,
             observed_rx: Mutex::new(observed_rx),
-            chardev_tx,
-            chardev_rx: Mutex::new(chardev_rx),
             guest_clipboard: Mutex::new(String::new()),
         })
     }
@@ -239,9 +234,11 @@ impl Console {
 struct Keyboard {
     state: Arc<MockState>,
     console: u32,
+    leds: u32,
 }
 
-#[zbus::interface(name = "org.qemu.Display1.Keyboard")]
+// In order, as QEMU takes them.
+#[zbus::interface(name = "org.qemu.Display1.Keyboard", spawn = false)]
 impl Keyboard {
     fn press(&self, keycode: u32) {
         let _ = self.state.observed_tx.send(Observed::Key {
@@ -261,7 +258,7 @@ impl Keyboard {
 
     #[zbus(property, name = "Modifiers")]
     fn modifiers(&self) -> u32 {
-        0
+        self.leds
     }
 }
 
@@ -403,79 +400,41 @@ impl MockClipboard {
     }
 }
 
-struct MockObjectManager {
-    chardevs: Vec<(String, String)>,
-}
+/// QEMU's object manager, as far as it tells of character devices.
+struct MockObjectManager;
 
 #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
 impl MockObjectManager {
-    #[zbus(name = "GetManagedObjects")]
     fn get_managed_objects(&self) -> zbus::fdo::ManagedObjects {
-        let mut objects = zbus::fdo::ManagedObjects::new();
-        for (id, name) in &self.chardevs {
-            let path =
-                zbus::OwnedObjectPath::try_from(format!("{CHARDEV_PATH_PREFIX}{id}")).unwrap();
-            let iface = zbus::names::OwnedInterfaceName::try_from(CHARDEV_INTERFACE).unwrap();
-            let mut props = HashMap::new();
-            props.insert(
-                "Name".to_owned(),
-                zbus::OwnedVariant::try_from(zbus::Variant::from(name.as_str())).unwrap(),
-            );
-            props.insert("FEOpened".to_owned(), zbus::OwnedVariant::from(true));
-            props.insert("Echo".to_owned(), zbus::OwnedVariant::from(false));
-            props.insert(
-                "Owner".to_owned(),
-                zbus::OwnedVariant::try_from(zbus::Variant::from("")).unwrap(),
-            );
-            let mut ifaces = HashMap::new();
-            ifaces.insert(iface, props);
-            objects.insert(path, ifaces);
-        }
-        objects
+        [
+            ("serial", "org.qemu.console.serial.0"),
+            ("cam", chardev::WEBCAM_NAME),
+            ("stick", "org.qemu.usbredir"),
+        ]
+        .into_iter()
+        .map(|(id, name)| {
+            let path = format!("{}/Chardev_{id}", chardev::ROOT_PATH);
+            let name = zbus::OwnedVariant::try_from(zbus::Variant::from(name)).unwrap();
+            let interface = zbus::names::OwnedInterfaceName::try_from(CHARDEV_INTERFACE).unwrap();
+            let properties = HashMap::from([("Name".to_owned(), name)]);
+            (
+                zbus::OwnedObjectPath::try_from(path).unwrap(),
+                HashMap::from([(interface, properties)]),
+            )
+        })
+        .collect()
     }
 }
 
-struct MockChardev {
-    state: Arc<MockState>,
-    id: String,
-    name: String,
-}
+/// A character device that greets whoever opens it.
+struct MockChardev;
 
 #[zbus::interface(name = "org.qemu.Display1.Chardev")]
 impl MockChardev {
-    #[zbus(name = "Register")]
-    async fn register(&self, stream: zbus::OwnedFd) -> zbus::fdo::Result<()> {
-        let std_stream = UnixStream::from(OwnedFd::from(stream));
-        std_stream
-            .set_nonblocking(true)
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
-        let tokio_stream = tokio::net::UnixStream::from_std(std_stream)
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
-        self.state
-            .chardev_tx
-            .send((self.id.clone(), tokio_stream))
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
-        Ok(())
-    }
-
-    #[zbus(property, name = "Name")]
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    #[zbus(property, name = "FEOpened")]
-    fn fe_opened(&self) -> bool {
-        true
-    }
-
-    #[zbus(property, name = "Echo")]
-    fn echo(&self) -> bool {
-        false
-    }
-
-    #[zbus(property, name = "Owner")]
-    fn owner(&self) -> &str {
-        ""
+    fn register(&self, stream: zbus::OwnedFd) {
+        use std::io::Write;
+        let mut stream = UnixStream::from(OwnedFd::from(stream));
+        stream.write_all(b"hello").unwrap();
     }
 }
 
@@ -483,7 +442,10 @@ struct PeerOptions {
     consoles: Vec<(u32, &'static str, bool)>,
     with_audio: bool,
     with_clipboard: bool,
-    usbredir_chardevs: Vec<(&'static str, &'static str)>,
+    /// What `Keyboard.Modifiers` says.
+    leds: u32,
+    /// Whether there is a character device for the webcam, beside one for something else.
+    with_webcam: bool,
 }
 
 struct MockPeer {
@@ -504,7 +466,8 @@ impl MockPeer {
             consoles: specs,
             with_audio: true,
             with_clipboard: true,
-            usbredir_chardevs: Vec::new(),
+            leds: 0,
+            with_webcam: false,
         })
     }
 
@@ -541,25 +504,10 @@ impl MockPeer {
                     },
                 );
             }
-            if !options.usbredir_chardevs.is_empty() {
-                let managed: Vec<(String, String)> = options
-                    .usbredir_chardevs
-                    .iter()
-                    .map(|(id, name)| ((*id).to_owned(), (*name).to_owned()))
-                    .collect();
-                builder =
-                    builder.serve_at(DISPLAY_ROOT_PATH, MockObjectManager { chardevs: managed });
-                for (id, name) in options.usbredir_chardevs {
-                    let path = format!("{CHARDEV_PATH_PREFIX}{id}");
-                    builder = builder.serve_at(
-                        path,
-                        MockChardev {
-                            state: Arc::clone(&server_state),
-                            id: id.to_owned(),
-                            name: name.to_owned(),
-                        },
-                    );
-                }
+            if options.with_webcam {
+                builder = builder
+                    .serve_at(chardev::ROOT_PATH, MockObjectManager)
+                    .serve_at(format!("{}/Chardev_cam", chardev::ROOT_PATH), MockChardev);
             }
             for (console, kind, absolute) in options.consoles {
                 let path = console_path(console);
@@ -577,6 +525,7 @@ impl MockPeer {
                         Keyboard {
                             state: Arc::clone(&server_state),
                             console,
+                            leds: options.leds,
                         },
                     )
                     .serve_at(
@@ -612,16 +561,6 @@ impl MockPeer {
 
     async fn listener(&self, console: u32) -> Connection {
         self.state.listener(&format!("display:{console}")).await
-    }
-
-    async fn next_chardev(&self) -> (String, tokio::net::UnixStream) {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            self.state.chardev_rx.lock().await.recv(),
-        )
-        .await
-        .expect("chardev registration timed out")
-        .expect("chardev channel closed")
     }
 
     async fn next_input(&self) -> Observed {
@@ -886,6 +825,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
         assert!(matches!(
             display_event(&mut display_receiver).await,
             DisplayEvent::CursorDefine {
+                console: 0,
                 width: 2,
                 height: 2,
                 hot_x: 1,
@@ -905,9 +845,8 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
             .unwrap();
         assert!(matches!(
             display_event(&mut display_receiver).await,
-            DisplayEvent::CursorPosition {
-                x: 7,
-                y: 9,
+            DisplayEvent::CursorVisible {
+                console: 0,
                 visible: true,
             }
         ));
@@ -930,11 +869,7 @@ async fn display_scanouts_cursor_and_input_round_trip_without_qemu() {
         let (shutdown_sender, shutdown_receiver) = watch::channel(false);
         let input_task = tokio::spawn({
             let client = Arc::clone(&client);
-            async move {
-                client
-                    .run_input(input_receiver, None, shutdown_receiver)
-                    .await
-            }
+            async move { client.run_input(input_receiver, shutdown_receiver).await }
         });
         input_sender
             .send(InputEvent::Key {
@@ -1271,11 +1206,7 @@ async fn keyboard_focus_routes_to_secondary_and_shutdown_releases_owner() {
         let (shutdown_sender, shutdown_receiver) = watch::channel(false);
         let input_task = tokio::spawn({
             let client = Arc::clone(&client);
-            async move {
-                client
-                    .run_input(input_receiver, None, shutdown_receiver)
-                    .await
-            }
+            async move { client.run_input(input_receiver, shutdown_receiver).await }
         });
 
         input_sender
@@ -1343,6 +1274,114 @@ async fn keyboard_focus_routes_to_secondary_and_shutdown_releases_owner() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caps_lock_left_on_in_the_guest_is_taken_back() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start_with(PeerOptions {
+            consoles: vec![(0, "Graphic", true)],
+            with_audio: false,
+            with_clipboard: false,
+            leds: 1 << 2,
+            with_webcam: false,
+        });
+        let (display_sender, _display_receiver) = display_channel();
+        let (_stop, stopped) = watch::channel(false);
+        let client = QemuClient::connect(
+            &config(&peer, 1, AudioMode::Off, false),
+            display_sender,
+            AudioOut::new(),
+            Microphone::new(MICROPHONE_CAPACITY),
+            None,
+            stopped.clone(),
+        )
+        .await
+        .unwrap();
+        let state = client.console_state();
+        let (input, receiver) = mpsc::channel(32);
+        tokio::spawn(async move { client.run_input(receiver, stopped).await });
+        let tap = async |code| {
+            for pressed in [true, false] {
+                let key = InputEvent::Key {
+                    console: 0,
+                    evdev_code: code,
+                    pressed,
+                };
+                input.send(key).await.unwrap();
+            }
+        };
+        let light = async |leds: u32| {
+            let control = peer.state.control.get().unwrap();
+            let keyboard = control
+                .object_server()
+                .interface::<_, Keyboard>(console_path(0))
+                .await
+                .unwrap();
+            keyboard.get_mut().await.leds = leds;
+            let emitter = keyboard.signal_emitter();
+            keyboard
+                .get()
+                .await
+                .modifiers_changed(emitter)
+                .await
+                .unwrap();
+            while state.caps_lock(0) != (leds & 4 != 0) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let expect = async |keys: &[u32]| {
+            for &key in keys {
+                for pressed in [true, false] {
+                    let seen = peer.next_input().await;
+                    let wanted = Observed::Key {
+                        console: 0,
+                        key,
+                        pressed,
+                    };
+                    assert_eq!(seen, wanted);
+                }
+            }
+        };
+        // On since before the session: one Caps Lock ahead of the first letter, none after it,
+        // whether or not the guest has reported yet.
+        tap(30).await;
+        tap(31).await;
+        expect(&[58, 30, 31]).await;
+        light(0).await;
+        // A Caps Lock that was passed on stays.
+        tap(58).await;
+        expect(&[58]).await;
+        light(1 << 2).await;
+        tap(30).await;
+        expect(&[30]).await;
+    })
+    .await
+    .expect("caps lock test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qemu_leaving_a_bus_that_stays_ends_the_session() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let peer = MockPeer::start(&[0]);
+        let (display_sender, _display_receiver) = display_channel();
+        let (_stop, stopped) = watch::channel(false);
+        let client = QemuClient::connect(
+            &config(&peer, 1, AudioMode::Off, false),
+            display_sender,
+            AudioOut::new(),
+            Microphone::new(MICROPHONE_CAPACITY),
+            None,
+            stopped,
+        )
+        .await
+        .unwrap();
+        // The control connection, a bus daemon's in this case, is still up.
+        peer.listener(0).await.close().await.unwrap();
+        client.closed().await;
+    })
+    .await
+    .expect("the end of QEMU went unnoticed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let peer = MockPeer::start_with(PeerOptions {
@@ -1353,7 +1392,8 @@ async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
             ],
             with_audio: false,
             with_clipboard: false,
-            usbredir_chardevs: Vec::new(),
+            leds: 0,
+            with_webcam: false,
         });
         let (display_sender, _display_receiver) = display_channel();
         let (_stop_tx, stop_rx) = watch::channel(false);
@@ -1380,12 +1420,52 @@ async fn text_consoles_and_missing_audio_are_skipped_gracefully() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_webcams_character_device_is_found_by_name_and_opened() {
+    use tokio::io::AsyncReadExt;
+    for with_webcam in [false, true] {
+        let peer = MockPeer::start_with(PeerOptions {
+            consoles: vec![(0, "Graphic", true)],
+            with_audio: false,
+            with_clipboard: false,
+            leds: 0,
+            with_webcam,
+        });
+        let transport = Transport::P2p {
+            addr: peer.address.clone(),
+        };
+        let (_stop, stopped) = watch::channel(false);
+        let probed = probe(&transport, false, 1, stopped).await.unwrap();
+        assert_eq!(probed.has_webcam, with_webcam);
+    }
+    let peer = MockPeer::start_with(PeerOptions {
+        consoles: vec![(0, "Graphic", true)],
+        with_audio: false,
+        with_clipboard: false,
+        leds: 0,
+        with_webcam: true,
+    });
+    let client = Builder::address(peer.address.as_str())
+        .p2p()
+        .build()
+        .await
+        .unwrap();
+    let path = chardev::find(&client, None, chardev::WEBCAM_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(path, "/org/qemu/Display1/Chardev_cam");
+    let mut stream = chardev::open(&client, None, &path).await.unwrap();
+    let mut greeting = [0; 5];
+    stream.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"hello");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let peer = MockPeer::start(&[0]);
         let (display_sender, _display_receiver) = display_channel();
         let (clip_to_wayland_tx, mut clip_to_wayland_rx) = mpsc::channel(8);
-        let (clip_to_qemu_tx, clip_to_qemu_rx) = mpsc::channel(8);
         let (_stop_tx, stop_rx) = watch::channel(false);
         let client = Arc::new(
             QemuClient::connect(
@@ -1401,25 +1481,28 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
         );
         assert!(client.has_clipboard());
 
-        let (_input_tx, input_rx) = mpsc::channel(8);
+        let (input_tx, input_rx) = mpsc::channel(8);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let input_task = tokio::spawn({
             let client = Arc::clone(&client);
-            async move {
-                client
-                    .run_input(input_rx, Some(clip_to_qemu_rx), shutdown_rx)
-                    .await
-            }
+            async move { client.run_input(input_rx, shutdown_rx).await }
         });
 
-        // Wayland -> QEMU grab + guest Request callback
-        clip_to_qemu_tx
-            .send(ClipboardEvent::SetText {
+        // Wayland -> QEMU grab, ahead of the key pressed after it, + guest Request callback
+        let copied = Instant::now();
+        for event in [
+            InputEvent::Clipboard(ClipboardEvent::SetText {
                 selection: CLIPBOARD_SELECTION_CLIPBOARD,
                 text: "from-browser".to_owned(),
-            })
-            .await
-            .unwrap();
+            }),
+            InputEvent::Key {
+                console: 0,
+                evdev_code: 47,
+                pressed: true,
+            },
+        ] {
+            input_tx.send(event).await.unwrap();
+        }
         assert_eq!(
             peer.next_input().await,
             Observed::ClipboardGrab {
@@ -1427,6 +1510,14 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
                 serial: 0,
                 mimes: vec![CLIPBOARD_MIME_UTF8.to_owned()],
             }
+        );
+        assert!(matches!(
+            peer.next_input().await,
+            Observed::Key { pressed: true, .. }
+        ));
+        assert!(
+            copied.elapsed() >= Duration::from_millis(20),
+            "the guest's agent had no time to take the copy"
         );
         let control = peer.state.control.get().unwrap();
         let reply = control
@@ -1444,7 +1535,7 @@ async fn clipboard_round_trips_bidirectionally_between_wayland_and_qemu() {
         assert_eq!(data, b"from-browser");
 
         // QEMU -> Wayland grab triggers client Request and delivers SetText
-        *peer.state.guest_clipboard.lock().await = "from-guest".to_owned();
+        *peer.state.guest_clipboard.lock().await = "from-guest\0".to_owned();
         control
             .call_method(
                 None::<()>,
@@ -1655,11 +1746,10 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
         let (input_sender, input_receiver) = mpsc::channel(32);
         let input_client = Arc::clone(&client);
         let input_shutdown = stop_rx.clone();
-        let input_task = tokio::spawn(async move {
-            input_client
-                .run_input(input_receiver, None, input_shutdown)
-                .await
-        });
+        let input_task =
+            tokio::spawn(
+                async move { input_client.run_input(input_receiver, input_shutdown).await },
+            );
 
         // Hold both a key and a mouse button, then drop pointer capability: only the button
         // is released; the held key remains pressed until shutdown.
@@ -1784,209 +1874,4 @@ async fn pointer_button_cap_loss_and_primary_resize_propagate_cleanly() {
     })
     .await
     .expect("pointer button cap loss and resize test timed out");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn usbredir_chardev_discovery_hid_delivery_and_dbus_fallback() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    async fn read_usbredir_pkt(
-        stream: &mut tokio::net::UnixStream,
-        ids64: bool,
-    ) -> (u32, u64, Vec<u8>) {
-        let hl = if ids64 { 16 } else { 12 };
-        let mut hdr = vec![0u8; hl];
-        stream.read_exact(&mut hdr).await.unwrap();
-        let ptype = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-        let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-        let id = if ids64 {
-            u64::from_le_bytes(hdr[8..16].try_into().unwrap())
-        } else {
-            u64::from(u32::from_le_bytes(hdr[8..12].try_into().unwrap()))
-        };
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).await.unwrap();
-        (ptype, id, body)
-    }
-
-    fn build_hello_pkt(caps: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + 68);
-        out.extend_from_slice(&0u32.to_le_bytes()); // PKT_HELLO
-        out.extend_from_slice(&68u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        let mut payload = [0u8; 68];
-        payload[..14].copy_from_slice(b"mock-qemu-usb\0");
-        payload[64..68].copy_from_slice(&caps.to_le_bytes());
-        out.extend_from_slice(&payload);
-        out
-    }
-
-    tokio::time::timeout(TEST_TIMEOUT, async {
-        let chardevs = vec![
-            ("usbr_hid", "org.qemu.usbredir.hid"),
-            ("usbr_cam", "org.qemu.usbredir.webcam"),
-        ];
-
-        // 1. Live capability probe discovers both HID and webcam usbredir chardevs.
-        let probe_peer = MockPeer::start_with(PeerOptions {
-            consoles: vec![(0, "Graphic", true)],
-            with_audio: false,
-            with_clipboard: false,
-            usbredir_chardevs: chardevs.clone(),
-        });
-        let (_probe_stop_tx, probe_stop_rx) = watch::channel(false);
-        let probed = probe(
-            &Transport::P2p {
-                addr: probe_peer.address.clone(),
-            },
-            false,
-            1,
-            probe_stop_rx,
-        )
-        .await
-        .unwrap();
-        assert!(probed.has_usbredir_hid);
-        assert!(probed.has_usbredir_webcam);
-        drop(probe_peer);
-
-        // 2. Full QemuClient session discovers, registers, and drives usbredir over D-Bus chardevs.
-        let peer = MockPeer::start_with(PeerOptions {
-            consoles: vec![(0, "Graphic", true)],
-            with_audio: false,
-            with_clipboard: false,
-            usbredir_chardevs: chardevs,
-        });
-        let (display_sender, _display_receiver) = display_channel();
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let client = Arc::new(
-            QemuClient::connect(
-                &config(&peer, 1, AudioMode::Off, false),
-                display_sender,
-                AudioOut::new(),
-                Microphone::new(MICROPHONE_CAPACITY),
-                None,
-                stop_rx.clone(),
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(client.has_usbredir_hid());
-        assert!(client.has_usbredir_webcam());
-
-        let usbredir_tasks = client.spawn_usbredir(stop_rx.clone());
-        assert_eq!(usbredir_tasks.len(), 2);
-
-        let (input_tx, input_rx) = mpsc::channel(32);
-        let input_task = tokio::spawn({
-            let client = Arc::clone(&client);
-            let stop_rx = stop_rx.clone();
-            async move { client.run_input(input_rx, None, stop_rx).await }
-        });
-
-        let mut streams = HashMap::new();
-        for _ in 0..2 {
-            let (id, stream) = peer.next_chardev().await;
-            streams.insert(id, stream);
-        }
-        let mut hid_stream = streams.remove("usbr_hid").expect("hid chardev registered");
-        let mut cam_stream = streams.remove("usbr_cam").expect("cam chardev registered");
-
-        let caps = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
-
-        // Handshake webcam chardev and confirm generic UVC VID:PID (0x1d6b:0x0102).
-        let (ptype, _, _) = read_usbredir_pkt(&mut cam_stream, false).await;
-        assert_eq!(ptype, 0);
-        cam_stream.write_all(&build_hello_pkt(caps)).await.unwrap();
-        let _ = read_usbredir_pkt(&mut cam_stream, true).await; // interface_info
-        let _ = read_usbredir_pkt(&mut cam_stream, true).await; // ep_info
-        let (ptype, _, conn) = read_usbredir_pkt(&mut cam_stream, true).await;
-        assert_eq!(ptype, 1); // device_connect
-        assert_eq!(u16::from_le_bytes([conn[4], conn[5]]), 0x1d6b);
-        assert_eq!(u16::from_le_bytes([conn[6], conn[7]]), 0x0102);
-
-        // Handshake HID composite chardev and confirm generic HID VID:PID (0x1d6b:0x0104).
-        let (ptype, _, _) = read_usbredir_pkt(&mut hid_stream, false).await;
-        assert_eq!(ptype, 0);
-        hid_stream.write_all(&build_hello_pkt(caps)).await.unwrap();
-        let _ = read_usbredir_pkt(&mut hid_stream, true).await;
-        let _ = read_usbredir_pkt(&mut hid_stream, true).await;
-        let (ptype, _, conn) = read_usbredir_pkt(&mut hid_stream, true).await;
-        assert_eq!(ptype, 1);
-        assert_eq!(u16::from_le_bytes([conn[4], conn[5]]), 0x1d6b);
-        assert_eq!(u16::from_le_bytes([conn[6], conn[7]]), 0x0104);
-
-        // Configure device & start interrupt polling on keyboard EP 0x81.
-        let mut cmd = Vec::new();
-        cmd.extend_from_slice(&6u32.to_le_bytes()); // PKT_SET_CONFIGURATION
-        cmd.extend_from_slice(&1u32.to_le_bytes());
-        cmd.extend_from_slice(&1u64.to_le_bytes());
-        cmd.push(1);
-        cmd.extend_from_slice(&15u32.to_le_bytes()); // PKT_START_INTERRUPT_RECEIVING
-        cmd.extend_from_slice(&1u32.to_le_bytes());
-        cmd.extend_from_slice(&2u64.to_le_bytes());
-        cmd.push(0x81);
-        hid_stream.write_all(&cmd).await.unwrap();
-        let (p1, _, _) = read_usbredir_pkt(&mut hid_stream, true).await;
-        let (p2, _, _) = read_usbredir_pkt(&mut hid_stream, true).await;
-        assert_eq!((p1, p2), (8, 17));
-
-        let usb_input = client.usbredir_input().unwrap();
-        assert!(usb_input.is_keyboard_ready());
-
-        // 3. Key press routes over usbredir HID (NOT D-Bus Keyboard.Press).
-        input_tx
-            .send(InputEvent::Key {
-                console: 0,
-                evdev_code: 30, // KEY_A
-                pressed: true,
-            })
-            .await
-            .unwrap();
-        let (pkt, _, body) = read_usbredir_pkt(&mut hid_stream, true).await;
-        assert_eq!(pkt, 103); // PKT_INTERRUPT_PACKET
-        assert_eq!(body[0], 0x81);
-        assert_eq!(&body[4..], &[0x00, 0x00, 0x04, 0, 0, 0, 0, 0]);
-
-        // 4. Close the HID usbredir stream -> readiness drops -> transparent D-Bus fallback.
-        drop(hid_stream);
-        for _ in 0..50 {
-            if !usb_input.is_keyboard_ready() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(!usb_input.is_keyboard_ready());
-
-        input_tx
-            .send(InputEvent::Key {
-                console: 0,
-                evdev_code: 48, // KEY_B
-                pressed: true,
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            peer.next_input().await,
-            Observed::Key {
-                console: 0,
-                key: 48,
-                pressed: true,
-            }
-        );
-
-        let _ = stop_tx.send(true);
-        drop(cam_stream);
-        drop(input_tx);
-        input_task.await.unwrap().unwrap();
-        for mut task in usbredir_tasks {
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-            }
-        }
-    })
-    .await
-    .expect("usbredir chardev integration test timed out");
 }

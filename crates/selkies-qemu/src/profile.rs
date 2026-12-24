@@ -64,7 +64,6 @@ pub struct ProfileRequest {
     pub microphone: bool,
     pub pulse_server: Option<String>,
     pub clipboard: bool,
-    pub usbredir: bool,
     pub fixed_resolution: Option<(u32, u32)>,
     pub format: EnvFormat,
 }
@@ -147,18 +146,15 @@ pub async fn resolve_capabilities(
         }
     };
 
-    let webcam = request.usbredir && probe.has_usbredir_webcam;
-
     info!(
         target: "qemu",
-        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}, usbredir_hid={}, usbredir_webcam={}",
+        "probed VM {:?}: graphic_consoles={}, audio_out={}, audio_in={}, clipboard={}, webcam={}",
         probe.vm.name,
         probe.graphic_consoles,
         audio_out,
         audio_in,
         clipboard,
-        request.usbredir && probe.has_usbredir_hid,
-        webcam
+        probe.has_webcam
     );
 
     Ok(DetectedCapabilities {
@@ -166,7 +162,7 @@ pub async fn resolve_capabilities(
         audio_out,
         audio_in,
         clipboard,
-        webcam,
+        webcam: probe.has_webcam,
         fixed_resolution: request.fixed_resolution,
     })
 }
@@ -208,6 +204,10 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
         ("SELKIES_SCALING_DPI", "96".to_owned()),
         ("SELKIES_USE_CSS_SCALING", "false|locked".to_owned()),
         ("SELKIES_COLOR_SCHEME", "off".to_owned()),
+        // The guest gets keys, not characters.
+        ("SELKIES_PHYSICAL_KEYS", "true".to_owned()),
+        // The virtual machine is the session: a desktop of the same user is not part of it.
+        ("SELKIES_APP_WAYLAND_DISPLAY", "none".to_owned()),
         // Multi-monitor toggle matches attached QEMU graphic heads.
         (
             "SELKIES_SECOND_SCREEN",
@@ -245,14 +245,14 @@ pub fn selkies_env_pairs(caps: &DetectedCapabilities) -> Vec<(&'static str, Stri
     // `selkies-qemu` currently bridges UTF-8 text selections only.
     pairs.push(("SELKIES_ENABLE_BINARY_CLIPBOARD", "false|locked".to_owned()));
 
+    // The camera takes JPEG pictures alone, and every size is fitted to the one it has.
     if caps.webcam {
         pairs.push(("SELKIES_WEBCAM_ENABLED", "true".to_owned()));
         pairs.push(("SELKIES_WEBCAM_PIXEL_FORMAT", "MJPEG".to_owned()));
-        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "true".to_owned()));
     } else {
         pairs.push(("SELKIES_WEBCAM_ENABLED", "false|locked".to_owned()));
-        pairs.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", "false".to_owned()));
     }
+    pairs.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM", caps.webcam.to_string()));
 
     if let Some((width, height)) = caps.fixed_resolution {
         pairs.push(("SELKIES_MANUAL_RESOLUTION", "true|locked".to_owned()));
@@ -306,6 +306,8 @@ mod tests {
             "SELKIES_SCALING_DPI=96",
             "SELKIES_USE_CSS_SCALING=false|locked",
             "SELKIES_COLOR_SCHEME=off",
+            "SELKIES_PHYSICAL_KEYS=true",
+            "SELKIES_APP_WAYLAND_DISPLAY=none",
             "SELKIES_SECOND_SCREEN=false|locked",
             "SELKIES_AUDIO_ENABLED=false|locked",
             "SELKIES_UI_SIDEBAR_SHOW_AUDIO_SETTINGS=false",
