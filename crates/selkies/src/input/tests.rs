@@ -3385,10 +3385,10 @@ async fn midi_inputs_follow_their_connection() {
         *rec.sent.lock().unwrap(),
         [(A, "midi_unavailable".to_string())]
     );
-    calls.take();
+    assert_eq!(calls.take(), ["open Nowhere", "gone Nowhere"]);
 
     h.release_conn(B.unwrap());
     assert!(calls.take().is_empty(), "another connection's end");
     h.release_conn(A.unwrap());
-    assert_eq!(calls.take(), ["release Keys", "release Nowhere"]);
+    assert_eq!(calls.take(), ["release Keys"]);
 }
