@@ -1076,6 +1076,21 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 	}
 
 	/**
+	 * Pauses this peer's video feed for a hidden tab, whose show resumes it. A
+	 * feed the user stopped from the dashboard is left alone, so that no show
+	 * resurrects it. Also run for a session that starts while the tab is hidden
+	 * (a reload or a reconnect in a background tab), which no visibilitychange
+	 * reaches.
+	 */
+	const pauseVideoForHiddenTab = (): void => {
+		if (!webrtc || !isVideoPipelineActive) return;
+		videoPausedForHiddenTab = true;
+		resumedFrame.paused();
+		try { webrtc.sendDataChannelMessage('STOP_VIDEO'); } catch (_) {}
+		console.log("Tab hidden: sent STOP_VIDEO to pause this peer's feed.");
+	};
+
+	/**
 	 * Pauses this peer's video feed while the tab is hidden and resumes it on
 	 * show, re-acquiring the wake lock the browser dropped.
 	 *
@@ -1095,13 +1110,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			if (hiddenVideoPauseTimer === null) {
 				hiddenVideoPauseTimer = setTimeout((): void => {
 					hiddenVideoPauseTimer = null;
-					if (!document.hidden || videoPausedForHiddenTab || !webrtc) return;
-					// A feed the user stopped from the dashboard must not be resurrected on show.
-					if (!isVideoPipelineActive) return;
-					videoPausedForHiddenTab = true;
-					resumedFrame.paused();
-					try { webrtc.sendDataChannelMessage('STOP_VIDEO'); } catch (_) {}
-					console.log("Tab hidden: sent STOP_VIDEO to pause this peer's feed.");
+					if (document.hidden && !videoPausedForHiddenTab) pauseVideoForHiddenTab();
 				}, 250);
 			}
 			return;
@@ -4124,6 +4133,8 @@ perms = parsed;
 					startPolicyApplied = true;
 					applyStartPolicy(obj.settings);
 					sendToggledPipelines(obj.settings);
+					// Once the start policy has said whether video runs at all.
+					if (document.hidden) pauseVideoForHiddenTab();
 				}
 				const er = obj.settings && obj.settings.enable_resize;
 				if (er && typeof er.value === 'boolean') window.enable_resize = er.value;

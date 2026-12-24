@@ -21,7 +21,8 @@
 // microphone and the webcam that were on go out over a session started in place,
 // and the video and sound the user switched off stay off over it. A cut told
 // with a TCP reset, which reaches the page as an error and a close, is answered
-// with one new signaling socket.
+// with one new signaling socket. A session that starts in a hidden tab sends it
+// no video until it is shown.
 import { spawn } from 'node:child_process';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -377,6 +378,33 @@ test('toggles', () => devices('toggles', async (res, page, relay, host) => {
         res.check('and come back when switched on', back.audio > 20 && back.video > 20 && !back.muted, back);
     } finally {
         pulseUnload(tone);
+        await churn.release();
+    }
+}));
+
+test('hidden', () => devices('hidden', async (res, page, relay, host) => {
+    const churn = await host.churn(600, 400, process.env.E2E_DISPLAY ?? '');
+    const hide = (hidden: boolean): Promise<void> => within(page.evaluate((h) => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => h });
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (h ? 'hidden' : 'visible') });
+        document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden));
+    try {
+        await hide(true);
+        await sleep(1500);
+        const paused = await taken(page);
+        res.check('the hidden tab takes no video', paused.video === 0, paused);
+        const { count } = await uplinks(page);
+        const again = await startAgain(page, relay);
+        res.check('the page starts a new session', again.count > count && again.state === 'connected', again);
+        await sleep(2000);
+        const still = await taken(page);
+        res.check('nor does it over that one', still.video === 0, still);
+        await hide(false);
+        await sleep(1500);
+        const back = await taken(page);
+        res.check('shown, it does', back.video > 20, back);
+    } finally {
         await churn.release();
     }
 }));
