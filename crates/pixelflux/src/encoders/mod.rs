@@ -92,6 +92,7 @@ use nvenc::NvencEncoder;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 
 use crate::CaptureSettings;
+use crate::capturer::Payload;
 
 #[cfg(not(any(feature = "gpl", feature = "openh264")))]
 compile_error!(
@@ -1363,6 +1364,32 @@ impl FrameEncoder {
         }
     }
 
+    /// Encode one picture from wherever its capture has it, at quantizer `qp`, as a key frame when
+    /// `force_idr`.
+    ///
+    /// # Errors
+    /// The encode's, and a payload the session does not read.
+    pub fn encode(
+        &mut self,
+        payload: Payload<'_>,
+        frame_number: u64,
+        qp: u32,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
+        match payload {
+            Payload::Rows { data, stride, rgba } => {
+                self.encode_host(data, stride, rgba, frame_number, qp, force_idr)
+            }
+            #[cfg(target_os = "linux")]
+            Payload::Dmabuf(dmabuf) => self.encode_dmabuf(dmabuf, frame_number, qp, force_idr),
+            #[cfg(windows)]
+            Payload::Texture(_) => Err(format!(
+                "the {} session codes no textures",
+                self.backend_name()
+            )),
+        }
+    }
+
     /// Whether the device reads the packed frames [`Self::encode_host`] is given by DMA from
     /// where they lie: NVENC, which page-locks them; every other session reads them on the CPU.
     pub fn reads_by_dma(&self) -> bool {
@@ -2224,6 +2251,7 @@ fn select_for_codec(
     if !software_forced {
         let node = settings.encode_node_index.max(0);
         let driver = crate::render_node::get_gpu_driver(node);
+        let place = crate::render_node::place(node);
         crate::log::debug!("[{tag}] Encode node {node}, driver {driver}.");
         // What the node's probe settled holds for every capture start: a backend it could not
         // bring up, or a device with no engine for the codec, is not opened again.
@@ -2238,13 +2266,10 @@ fn select_for_codec(
                     c == codec && matches!(backend, "nvenc" | "vaapi")
                 }) =>
             {
-                Some(format!(
-                    "render node {node} has no {} engine",
-                    codec.display()
-                ))
+                Some(format!("{place} has no {} engine", codec.display()))
             }
             Ok(served) if hardware_lacks_ten_bit(&served, settings) => Some(format!(
-                "render node {node} encodes no 10-bit {}, which the software encoder does",
+                "{place} encodes no 10-bit {}, which the software encoder does",
                 codec.display()
             )),
             _ => None,
@@ -2279,7 +2304,7 @@ fn select_for_codec(
             match NvencEncoder::new(settings, egl_display) {
                 Ok(enc) => {
                     println!(
-                        "[{tag}] Encoder: NVENC {} {} {}-bit at {}x{} on {} (render node {node}, {} driver), {}.",
+                        "[{tag}] Encoder: NVENC {} {} {}-bit at {}x{} on {} ({place}, {} driver), {}.",
                         codec.display(),
                         chroma_name(enc.is_fullcolor()),
                         enc.bit_depth(),

@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 
 use gbm::{BufferObjectFlags, Format as GbmFormat};
 
+use crate::capturer::adapters::parse_auto_gpu;
 use crate::encoders::Codec;
 use crate::error::Error;
-use crate::render_node::{auto_render_node, auto_select_render_node, parse_auto_gpu};
+use crate::render_node::{auto_render_node, auto_select_render_node};
 use crate::wayland::thread::{
     WaylandThreadConfig, gl_renderer_name, gpu_exposed, gpu_render_init, run_wayland_thread,
 };

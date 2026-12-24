@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 
 use super::geometry::{self, Geometry, Size};
 use crate::CaptureSettings;
+use crate::encoders::FrameSource;
 #[cfg(test)]
 use crate::encoders::codec::Codec;
 use crate::encoders::software::EncodedStripe;
@@ -86,7 +87,7 @@ impl SoftwareEncoder {
         // walks its own ladder where this build carries none.
         settings.width = geometry.output.width as i32;
         settings.height = geometry.output.height as i32;
-        let pipeline = X11Pipeline::tagged(settings, "Windows");
+        let pipeline = X11Pipeline::reading(settings, FrameSource::Host { rgba: false }, "Windows");
         let context = unsafe { device.GetImmediateContext() }
             .map_err(|e| format!("GetImmediateContext for CPU readback: {e}"))?;
         let desc = D3D11_TEXTURE2D_DESC {

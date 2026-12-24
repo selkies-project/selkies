@@ -1171,40 +1171,7 @@ fn encode_loop<F>(
                 drop(pipeline.take());
                 pipeline = Some(X11Pipeline::new(psettings.clone()));
                 if let Some(pl) = &pipeline {
-                    let mut log_msg = format!(
-                        "[X11] Stream settings active -> Res: {}x{} | FPS: {:.1} | Encoder: {}",
-                        psettings.width,
-                        psettings.height,
-                        psettings.target_fps,
-                        pl.encoder_name()
-                    );
-                    let fixed = pl.fixed_rate_control();
-                    let paint_over =
-                        crate::encoders::paint_over_desc(&psettings, fixed, pl.holds_quantizer());
-                    if !pl.codec().is_video() {
-                        log_msg.push_str(&format!(
-                            " | Mode: JPEG | Quality: {}",
-                            psettings.jpeg_quality
-                        ));
-                        if let Some(paint_over) = paint_over {
-                            log_msg.push_str(&format!(" | {paint_over}"));
-                        }
-                    } else {
-                        log_msg.push_str(&format!(
-                            " | Mode: {} | {}",
-                            pl.codec().display(),
-                            crate::encoders::rate_desc(&psettings, fixed, pl.capped())
-                        ));
-                        if let Some(paint_over) = paint_over {
-                            log_msg.push_str(&format!(" | {paint_over}"));
-                        }
-                        log_msg.push_str(&format!(" | Colorspace: {}", pl.colorspace_desc()));
-                    }
-                    log_msg.push_str(&format!(
-                        " | Damage Thresh: {}f | Damage Dur: {}f",
-                        psettings.damage_block_threshold, psettings.damage_block_duration
-                    ));
-                    println!("{}", log_msg);
+                    println!("{}", pl.settings_line(&psettings));
                 }
             }
             pw = fw;

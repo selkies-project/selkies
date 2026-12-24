@@ -1071,7 +1071,7 @@ pub(crate) fn probe_codecs(encode_node_index: i32) -> Result<Vec<(Codec, super::
             ));
         }
         let mut cu_device: CUdevice = 0;
-        let bound = NvencEncoder::get_pci_bus_id(encode_node_index.max(0))
+        let bound = crate::render_node::pci_bus_id(encode_node_index.max(0))
             .and_then(|id| CString::new(id).ok())
             .is_some_and(|id| {
                 (cuda.cuDeviceGetByPCIBusId)(&mut cu_device, id.as_ptr()) == CUresult::CUDA_SUCCESS
@@ -2219,22 +2219,6 @@ impl NvencEncoder {
             .into_owned()
     }
 
-    /// The PCI bus ID of the GPU behind `/dev/dri/renderD<128+index>`, read from the sysfs
-    /// device symlink, so CUDA can bind to the same physical GPU the capture render node lives on.
-    fn get_pci_bus_id(render_index: i32) -> Option<String> {
-        let path = format!(
-            "/sys/class/drm/{}/device",
-            crate::render_node_name(render_index)
-        );
-        if let Ok(target) = std::fs::read_link(&path)
-            && let Some(name) = target.file_name()
-            && let Some(name_str) = name.to_str()
-        {
-            return Some(name_str.to_string());
-        }
-        None
-    }
-
     /// Build a live NVENC session for the settings' codec: bind CUDA to the target GPU, open and
     /// configure the encoder, and allocate its input and output buffers.
     ///
@@ -2340,7 +2324,9 @@ impl NvencEncoder {
             let mut cu_device: CUdevice = 0;
             let mut device_found = false;
 
-            if let Some(pci_bus_id) = Self::get_pci_bus_id(settings.encode_node_index.max(0)) {
+            if let Some(pci_bus_id) =
+                crate::render_node::pci_bus_id(settings.encode_node_index.max(0))
+            {
                 let c_pci_bus_id = CString::new(pci_bus_id.clone()).unwrap();
                 if (cuda.cuDeviceGetByPCIBusId)(&mut cu_device, c_pci_bus_id.as_ptr())
                     == CUresult::CUDA_SUCCESS

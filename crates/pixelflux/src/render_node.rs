@@ -7,6 +7,7 @@
 //! Which GPU renders and encodes: the render nodes the process has, the one a setting names or
 //! picks, and the hardware encoders on it.
 
+use crate::capturer::adapters::{VENDOR_PCI_IDS, parse_auto_gpu};
 use crate::encoders;
 
 /// Read the kernel driver bound to a render node for encoder routing.
@@ -114,25 +115,6 @@ fn read_card_identity(device: &std::path::Path) -> CardIdentity {
     id
 }
 
-/// Human vendor name -> PCI vendor IDs. The kernel has no such table (the
-/// grouping is conventional), and pci.ids/hwdata is often absent in containers,
-/// so this is the one mapping that must be embedded — kept to the names only.
-const VENDOR_PCI_IDS: &[(&str, &[u32])] = &[
-    ("nvidia", &[0x10de, 0x12d2]),
-    ("amd", &[0x1002, 0x1022]),
-    ("ati", &[0x1002]),
-    ("intel", &[0x8086, 0x8087]),
-    ("arm", &[0x13b5]),
-    ("qualcomm", &[0x5143, 0x17cb]),
-    ("broadcom", &[0x14e4]),
-    ("apple", &[0x106b]),
-    ("mediatek", &[0x14c3]),
-    ("samsung", &[0x144d]),
-    ("vmware", &[0x15ad]),
-    ("microsoft", &[0x1414]),
-    ("virtio", &[0x1af4]),
-];
-
 /// Human name -> devicetree vendor prefix, only where they differ (a token
 /// equal to the prefix itself, e.g. "qcom" or "rockchip", matches directly).
 const OF_PREFIX_ALIASES: &[(&str, &str)] = &[
@@ -178,20 +160,6 @@ fn card_matches_token(token: &str, id: &CardIdentity) -> bool {
     false
 }
 
-/// Parse an auto-GPU request (the CaptureSettings `auto_gpu` field, which selkies
-/// fills from --auto-gpu / SELKIES_AUTO_GPU). `None` = disabled; `Some(None)` =
-/// pick the first GPU overall ("true"); `Some(Some(token))` = pick the first GPU
-/// whose kernel identity matches the case-insensitive token (vendor name, kernel
-/// driver name, devicetree vendor prefix, or raw PCI vendor id).
-pub(crate) fn parse_auto_gpu(value: &str) -> Option<Option<String>> {
-    let value = value.to_lowercase();
-    match value.as_str() {
-        "" | "false" | "0" | "off" | "no" => None,
-        "true" | "1" | "on" | "yes" => Some(None),
-        token => Some(Some(token.to_string())),
-    }
-}
-
 /// The render node an `auto_gpu` request picks: None where the request is off or matches
 /// no node.
 pub(crate) fn auto_render_node(auto_gpu: &str) -> Option<String> {
@@ -203,6 +171,19 @@ pub(crate) fn auto_render_node(auto_gpu: &str) -> Option<String> {
 /// missing.
 pub fn render_node_name(index: i32) -> String {
     format!("renderD{}", 128 + i64::from(index))
+}
+
+/// What a log line calls encode node `index`.
+pub(crate) fn place(index: i32) -> String {
+    format!("render node {index}")
+}
+
+/// The PCI bus ID of the GPU behind render node `index`, read from the sysfs device symlink, so
+/// CUDA can bind to the same physical GPU the capture render node lives on.
+pub(crate) fn pci_bus_id(index: i32) -> Option<String> {
+    let path = format!("/sys/class/drm/{}/device", render_node_name(index));
+    let target = std::fs::read_link(path).ok()?;
+    Some(target.file_name()?.to_str()?.to_string())
 }
 
 /// The device path of render node `index` (`render_node_name`).

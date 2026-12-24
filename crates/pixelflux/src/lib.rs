@@ -71,6 +71,8 @@ mod app_surface;
 /// The handle a consumer captures a screen with, on either backend.
 #[cfg(target_os = "linux")]
 mod capture;
+/// The contract between a system's screen capture and the encoders.
+pub mod capturer;
 /// The clock frames are stamped with.
 mod clock;
 /// Encoder backends and the codec identities, wire framing, and rate-control policy they share.

@@ -11,6 +11,7 @@
 //! identically either way. Keeping the decision logic here, source-agnostic, is what guarantees it.
 
 use crate::CaptureSettings;
+use crate::capturer::{Changed, Payload};
 use crate::encoders::session::{HostPlanes, PlaneLayout};
 use crate::encoders::software::{
     EncodedStripe, StripeState, acknowledge_reference, encode_cpu_from, held_input,
@@ -2222,8 +2223,25 @@ pub struct X11Pipeline {
     /// was decided on, and the ones it was coded with.
     #[cfg(test)]
     hold: [(Option<u32>, bool); 2],
+    /// Where the frames come from, which a fallback changes to the host.
+    source: FrameSource,
     /// The backend the log lines name.
     tag: &'static str,
+}
+
+/// The full-frame encoder of `settings` for frames from `source`, or, where nothing reads that
+/// source, for host frames, which `source` then says.
+fn select_reading(
+    settings: &mut CaptureSettings,
+    source: &mut FrameSource,
+    tag: &str,
+) -> Option<FrameEncoder> {
+    let selected = encoders::select_frame_encoder(settings, *source, None, tag);
+    if selected.is_some() || matches!(source, FrameSource::Host { .. }) {
+        return selected;
+    }
+    *source = FrameSource::Host { rgba: false };
+    encoders::select_frame_encoder(settings, *source, None, tag)
 }
 
 impl X11Pipeline {
@@ -2233,17 +2251,18 @@ impl X11Pipeline {
     /// H.264. A codec no backend serves falls through to the video codecs the host does serve,
     /// JPEG last.
     pub fn new(settings: CaptureSettings) -> Self {
-        Self::tagged(settings, "X11")
+        Self::reading(settings, FrameSource::Host { rgba: false }, "X11")
     }
 
-    /// [`Self::new`] for another backend's host BGRA frames, whose log lines name it (`tag`).
-    pub fn tagged(mut settings: CaptureSettings, tag: &'static str) -> Self {
-        let hw = encoders::select_frame_encoder(
-            &mut settings,
-            FrameSource::Host { rgba: false },
-            None,
-            tag,
-        );
+    /// [`Self::new`] for another capture, whose frames come from `source` and whose log lines name
+    /// it (`tag`). Where no session reads that source, the pipeline takes host BGRA frames
+    /// ([`Self::source`]).
+    pub fn reading(
+        mut settings: CaptureSettings,
+        mut source: FrameSource,
+        tag: &'static str,
+    ) -> Self {
+        let hw = select_reading(&mut settings, &mut source, tag);
         let pipeline = Self {
             settings,
             stripes: Vec::new(),
@@ -2259,6 +2278,7 @@ impl X11Pipeline {
             hw_rebuilt: false,
             #[cfg(test)]
             hold: [(None, false); 2],
+            source,
             tag,
         };
         pipeline.record_stream();
@@ -2304,12 +2324,8 @@ impl X11Pipeline {
             // the replacement fail too.
             self.hw = None;
             self.settings.use_cpu = true;
-            self.hw = encoders::select_frame_encoder(
-                &mut self.settings,
-                FrameSource::Host { rgba: false },
-                None,
-                self.tag,
-            );
+            self.source = FrameSource::Host { rgba: false };
+            self.hw = select_reading(&mut self.settings, &mut self.source, self.tag);
             crate::report::encoder_reason(
                 "the hardware encoder failed repeatedly and was given up",
             );
@@ -2319,12 +2335,7 @@ impl X11Pipeline {
                 self.tag
             );
             self.hw = None;
-            self.hw = encoders::select_frame_encoder(
-                &mut self.settings,
-                FrameSource::Host { rgba: false },
-                None,
-                self.tag,
-            );
+            self.hw = select_reading(&mut self.settings, &mut self.source, self.tag);
             self.hw_rebuilt = true;
         }
         self.record_stream();
@@ -2382,6 +2393,12 @@ impl X11Pipeline {
         }
     }
 
+    /// Where the pipeline reads its frames from now: host frames once no session reads what it was
+    /// made for.
+    pub fn source(&self) -> FrameSource {
+        self.source
+    }
+
     /// Whether the session streams video with its chroma subsampled, which a still screen's
     /// exact pixels (`still`) are laid over.
     pub fn subsamples(&self) -> bool {
@@ -2430,6 +2447,52 @@ impl X11Pipeline {
             fullcolor,
             encoders::session_full_range(self.hw.as_ref(), &self.settings),
         )
+    }
+
+    /// The `Stream settings active` line of the log for this pipeline, made for `settings`.
+    pub fn settings_line(&self, settings: &CaptureSettings) -> String {
+        let mut line = format!(
+            "[{}] Stream settings active -> Res: {}x{} | FPS: {:.1} | Encoder: {}",
+            self.tag,
+            settings.width,
+            settings.height,
+            settings.target_fps,
+            self.encoder_name()
+        );
+        let fixed = self.fixed_rate_control();
+        let paint_over = encoders::paint_over_desc(settings, fixed, self.holds_quantizer());
+        if self.codec().is_video() {
+            line.push_str(&format!(
+                " | Mode: {} | {}",
+                self.codec().display(),
+                encoders::rate_desc(settings, fixed, self.capped())
+            ));
+        } else {
+            line.push_str(&format!(
+                " | Mode: JPEG | Quality: {}",
+                settings.jpeg_quality
+            ));
+        }
+        if let Some(paint_over) = paint_over {
+            line.push_str(&format!(" | {paint_over}"));
+        }
+        if self.codec().is_video() {
+            line.push_str(&format!(" | Colorspace: {}", self.colorspace_desc()));
+        }
+        line.push_str(&format!(
+            " | Damage Thresh: {}f | Damage Dur: {}f",
+            settings.damage_block_threshold, settings.damage_block_duration
+        ));
+        line
+    }
+
+    /// Stop reading any memory or texture of the capture's, ahead of its end: a session keeps
+    /// what it registered with its device until told.
+    pub fn leave_source(&mut self) {
+        self.release_input();
+        if let Some(FrameEncoder::Nvenc(enc)) = &mut self.hw {
+            enc.release_pinned_hosts();
+        }
     }
 
     /// Adapt the live pipeline to recreated capture surfaces without rebuilding it.
@@ -2562,7 +2625,12 @@ impl X11Pipeline {
         stride: usize,
         changed: &[Rectangle<i32, Physical>],
     ) -> Vec<EncodedStripe> {
-        self.process_frame(argb, stride, None, changed, false)
+        self.process_frame(
+            Payload::bgra(argb, stride),
+            None,
+            Changed::At(changed),
+            false,
+        )
     }
 
     /// [`Self::process`] for a frame whose source reports every change it made (`changed`):
@@ -2575,7 +2643,12 @@ impl X11Pipeline {
         stride: usize,
         changed: &[Rectangle<i32, Physical>],
     ) -> Vec<EncodedStripe> {
-        self.process_frame(argb, stride, None, changed, true)
+        self.process_frame(
+            Payload::bgra(argb, stride),
+            None,
+            Changed::At(changed),
+            true,
+        )
     }
 
     /// [`Self::process_reported`] for a frame its capture already converted to the picture the
@@ -2589,7 +2662,28 @@ impl X11Pipeline {
         planes: &HostPlanes,
         changed: &[Rectangle<i32, Physical>],
     ) -> Vec<EncodedStripe> {
-        self.process_frame(argb, stride, Some(planes), changed, true)
+        self.process_frame(
+            Payload::bgra(argb, stride),
+            Some(planes),
+            Changed::At(changed),
+            true,
+        )
+    }
+
+    /// Encode one picture of a capture (`capturer`) from where it lies. Its capture reports every
+    /// change, so what it says is where the picture changed; one it cannot place is found by the
+    /// content hash in rows, and taken as a change of unknown extent in a texture.
+    pub fn process_picture(
+        &mut self,
+        payload: Payload<'_>,
+        changed: Changed<'_>,
+    ) -> Vec<EncodedStripe> {
+        let hashed =
+            matches!(changed, Changed::Somewhere) && matches!(payload, Payload::Rows { .. });
+        if hashed {
+            self.report_whole = false;
+        }
+        self.process_frame(payload, None, changed, !hashed)
     }
 
     /// The picture the session still reads after the last frame's encode returned, by its
@@ -2625,23 +2719,30 @@ impl X11Pipeline {
         }
     }
 
-    /// [`Self::process_damaged`], or [`Self::process_reported`] where `reported`, from `planes`
-    /// where the capture converted the frame itself.
+    /// Every entry point above: a frame whose changes its source reports where `reported`, else
+    /// found by the content hash, from `planes` where the capture converted the frame itself.
     fn process_frame(
         &mut self,
-        argb: &[u8],
-        stride: usize,
+        payload: Payload<'_>,
         planes: Option<&HostPlanes>,
-        changed: &[Rectangle<i32, Physical>],
+        changed: Changed<'_>,
         reported: bool,
     ) -> Vec<EncodedStripe> {
+        let (argb, stride) = payload.rows();
         let width = self.settings.width;
         let height = self.settings.height;
         let whole = [Rectangle::new((0, 0).into(), (width, height).into())];
         let changed = if reported && std::mem::take(&mut self.report_whole) {
-            &whole[..]
+            Changed::At(&whole)
         } else {
             changed
+        };
+        // Where the frame changed: a change of unknown place counts as none where the content hash
+        // finds it, and is told apart where nothing does.
+        let (changed, placed) = match changed {
+            Changed::At(rects) => (rects, true),
+            Changed::Nothing => (&[][..], true),
+            Changed::Somewhere => (&[][..], !reported),
         };
         let requested = self.pending_force_idr;
         let threshold = self.settings.damage_block_threshold;
@@ -2649,7 +2750,9 @@ impl X11Pipeline {
 
         let out = if self.hw.is_some() {
             let turbo = self.settings.video_streaming_mode;
-            let damage = if reported {
+            let damage = if !placed {
+                Damage::Unknown
+            } else if reported {
                 Damage::of_rects(changed, width, height)
             } else if turbo {
                 band_damage(&self.turbo_dirty)
@@ -2752,7 +2855,7 @@ impl X11Pipeline {
                     &self.settings,
                     &mut d,
                     damage,
-                    Some(changed),
+                    placed.then_some(changed),
                     enc.refines(),
                     enc.last_quality(),
                     bound,
@@ -2776,7 +2879,7 @@ impl X11Pipeline {
                     } else if let Some(planes) = planes.and_then(HostPlanes::i420) {
                         enc.encode_planes(planes, fc, d.target_qp, force_idr)
                     } else {
-                        enc.encode_host(argb, stride, false, fc, d.target_qp, force_idr)
+                        enc.encode(payload, fc, d.target_qp, force_idr)
                     }
                 };
                 let res = if on_device {
