@@ -9,6 +9,185 @@
      #[cfg(feature = "source")]
      source_build::compile();
  }
+--- a/upstream/codec/common/inc/WelsThreadPool.h
++++ b/upstream/codec/common/inc/WelsThreadPool.h
+@@ -59,6 +59,9 @@
+   static WELS_THREAD_ERROR_CODE SetThreadNum (int32_t iMaxThreadNum);
+ 
+   static CWelsThreadPool* AddReference();
++  // After RemoveInstance() returns, the pool will not call into any sink or
++  // touch any task that was queued by the caller. Sinks must therefore not
++  // call AddReference()/RemoveInstance()/IsReferenced() from within callbacks.
+   void RemoveInstance();
+ 
+   static bool IsReferenced();
+@@ -84,7 +87,6 @@
+   void           DestroyThread (CWelsTaskThread* pThread);
+   WELS_THREAD_ERROR_CODE AddThreadToIdleQueue (CWelsTaskThread* pThread);
+   WELS_THREAD_ERROR_CODE AddThreadToBusyList (CWelsTaskThread* pThread);
+-  WELS_THREAD_ERROR_CODE RemoveThreadFromBusyList (CWelsTaskThread* pThread);
+   bool           AddTaskToWaitedList (IWelsTask* pTask);
+   CWelsTaskThread*   GetIdleThread();
+   IWelsTask*         GetWaitedTask();
+@@ -110,7 +112,7 @@
+   CWelsLock   m_cLockPool;
+   CWelsLock   m_cLockWaitedTasks;
+   CWelsLock   m_cLockIdleTasks;
+-  CWelsLock   m_cLockBusyTasks;
++  CWelsLock   m_cLockBusyTasks; // guards m_cBusyThreads and serializes sink callbacks
+ 
+   DISALLOW_COPY_AND_ASSIGN (CWelsThreadPool);
+ };
+--- a/upstream/codec/common/src/WelsThread.cpp
++++ b/upstream/codec/common/src/WelsThread.cpp
+@@ -66,7 +66,9 @@
+       break;
+     }
+ 
++    WelsMutexLock (&m_hMutex);
+     m_iConVar = 1;
++    WelsMutexUnlock (&m_hMutex);
+     ExecuteTask();//in ExecuteTask there will be OnTaskStop which opens the potential new Signaling of next run, so the setting of m_iConVar = 1 should be before ExecuteTask()
+   }
+ 
+--- a/upstream/codec/common/src/WelsThreadLib.cpp
++++ b/upstream/codec/common/src/WelsThreadLib.cpp
+@@ -131,9 +131,14 @@
+ }
+ 
+ WELS_THREAD_ERROR_CODE    WelsEventSignal (WELS_EVENT* event, WELS_MUTEX *pMutex, int* iCondition) {
+-  (*iCondition) --;
+-  if ((*iCondition) <= 0) {
+-    if (SetEvent (*event)) {
++  WelsMutexLock (pMutex);
++  const bool bSignal = (-- (*iCondition) <= 0);
++  // Unlock pMutex before signaling hEvent, as the woken thread may immediately
++  // destroy the object that owns pMutex, event, and iCondition.
++  WELS_EVENT hEvent = *event;
++  WelsMutexUnlock (pMutex);
++  if (bSignal && hEvent != NULL) {
++    if (SetEvent (hEvent)) {
+       return WELS_THREAD_ERROR_OK;
+     }
+   }
+@@ -312,26 +317,29 @@
+ WELS_THREAD_ERROR_CODE   WelsEventSignal (WELS_EVENT* event, WELS_MUTEX *pMutex, int* iCondition) {
+   WELS_THREAD_ERROR_CODE err = 0;
+   //fprintf( stderr, "before signal it, event=%x iCondition= %d..\n", event, *iCondition );
+-#ifdef __APPLE__
+   WelsMutexLock (pMutex);
+-  (*iCondition) --;
+-  WelsMutexUnlock (pMutex);
+-  if ((*iCondition) <= 0) {
+-  err = pthread_cond_signal (event);
+-  //fprintf( stderr, "signal it, event=%x iCondition= %d..\n",event, *iCondition );
+-
++  const bool bSignal = (-- (*iCondition) <= 0);
++#ifdef __APPLE__
++  // On macOS, WELS_EVENT is a pthread_cond_t and WelsEventWait re-acquires pMutex
++  // before returning, so keep pMutex locked across the condition update and signal.
++  if (bSignal) {
++    err = pthread_cond_signal (event);
++    //fprintf( stderr, "signal it, event=%x iCondition= %d..\n",event, *iCondition );
+   }
++  WelsMutexUnlock (pMutex);
+ #else
+-    (*iCondition) --;
+-    if ((*iCondition) <= 0) {
++  // Unlock pMutex before sem_post, as the woken thread waiting in sem_wait
++  // does not acquire pMutex and may immediately destroy the owner of pMutex.
++  WELS_EVENT hEvent = *event;
++  WelsMutexUnlock (pMutex);
++  if (bSignal && hEvent != NULL) {
+ //  int32_t val = 0;
+ //  sem_getvalue(event, &val);
+ //  fprintf( stderr, "before signal it, val= %d..\n",val );
+-  if (event != NULL)
+-    err = sem_post (*event);
++    err = sem_post (hEvent);
+ //  sem_getvalue(event, &val);
+     //fprintf( stderr, "signal it, event=%x iCondition= %d..\n",event, *iCondition );
+-    }
++  }
+ #endif
+   //fprintf( stderr, "after signal it, event=%x  iCondition= %d..\n",event, *iCondition );
+   return err;
+--- a/upstream/codec/common/src/WelsThreadPool.cpp
++++ b/upstream/codec/common/src/WelsThreadPool.cpp
+@@ -121,6 +121,12 @@
+       m_pThreadPoolSelf = NULL;
+     }
+     //fprintf(stdout, "m_iRefCount=%d, IdleThreadNum=%d, BusyThreadNum=%d, WaitedTask=%d\n", m_iRefCount, GetIdleThreadNum(), GetBusyThreadNum(), GetWaitedTaskNum());
++  } else {
++    // Synchronize with OnTaskStop(): if a worker thread just signaled the last task
++    // of the caller being torn down, it still holds m_cLockBusyTasks until
++    // OnTaskExecuted() returns. Acquiring the lock here ensures the worker has
++    // exited OnTaskExecuted() before the caller destroys the task sink and tasks.
++    CWelsAutoLock cBusyLock (m_cLockBusyTasks);
+   }
+ }
+ 
+@@ -140,13 +146,23 @@
+ WELS_THREAD_ERROR_CODE CWelsThreadPool::OnTaskStop (CWelsTaskThread* pThread, IWelsTask* pTask) {
+   //fprintf(stdout, "CWelsThreadPool::OnTaskStop 0: Task %x at Thread %x Finished\n", pTask, pThread);
+ 
+-  RemoveThreadFromBusyList (pThread);
++  // Return pThread to the idle queue before removing it from m_cBusyThreads so
++  // StopAllRunning() sees it in m_cIdleThreads as soon as GetBusyThreadNum() == 0.
++  // The pool thread cannot re-dispatch pThread until CWelsTaskThread::ExecuteTask()
++  // releases m_cLockTask after OnTaskStop() returns.
+   AddThreadToIdleQueue (pThread);
+ 
+-  if (pTask && pTask->GetSink()) {
+-    //fprintf(stdout, "CWelsThreadPool::OnTaskStop 1: Task %x at Thread %x Finished, m_pSink=%x\n", pTask, pThread, pTask->GetSink());
+-    pTask->GetSink()->OnTaskExecuted();
+-    ////fprintf(stdout, "CWelsThreadPool::OnTaskStop 1: Task %x at Thread %x Finished, m_pSink=%x\n", pTask, pThread, pTask->GetSink());
++  {
++    // Hold the pool-owned m_cLockBusyTasks across OnTaskExecuted() and busy-list
++    // removal so that RemoveInstance() / StopAllRunning() will wait until the
++    // worker is completely done using pTask and its sink.
++    CWelsAutoLock cLock (m_cLockBusyTasks);
++    if (pTask && pTask->GetSink()) {
++      //fprintf(stdout, "CWelsThreadPool::OnTaskStop 1: Task %x at Thread %x Finished, m_pSink=%x\n", pTask, pThread, pTask->GetSink());
++      pTask->GetSink()->OnTaskExecuted();
++      ////fprintf(stdout, "CWelsThreadPool::OnTaskStop 1: Task %x at Thread %x Finished, m_pSink=%x\n", pTask, pThread, pTask->GetSink());
++    }
++    m_cBusyThreads->erase (pThread);
+   }
+   //if (m_pSink) {
+   //  m_pSink->OnTaskExecuted (pTask);
+@@ -306,15 +322,6 @@
+   return WELS_THREAD_ERROR_OK;
+ }
+ 
+-WELS_THREAD_ERROR_CODE CWelsThreadPool::RemoveThreadFromBusyList (CWelsTaskThread* pThread) {
+-  CWelsAutoLock cLock (m_cLockBusyTasks);
+-  if (m_cBusyThreads->erase (pThread)) {
+-    return WELS_THREAD_ERROR_OK;
+-  } else {
+-    return WELS_THREAD_ERROR_GENERAL;
+-  }
+-}
+-
+ bool  CWelsThreadPool::AddTaskToWaitedList (IWelsTask* pTask) {
+   CWelsAutoLock  cLock (m_cLockWaitedTasks);
+ 
+@@ -336,6 +343,7 @@
+ }
+ 
+ int32_t  CWelsThreadPool::GetBusyThreadNum() {
++  CWelsAutoLock cLock (m_cLockBusyTasks);
+   return (m_cBusyThreads?m_cBusyThreads->size():0);
+ }
+ 
+@@ -370,6 +378,7 @@
+   while (0 != m_cWaitedTasks->size()) {
+     pTask = m_cWaitedTasks->begin();
+     if (pTask->GetSink()) {
++      CWelsAutoLock cBusyLock (m_cLockBusyTasks);
+       pTask->GetSink()->OnTaskCancelled();
+     }
+     m_cWaitedTasks->pop_front();
 --- a/upstream/codec/decoder/plus/src/welsDecoderExt.cpp
 +++ b/upstream/codec/decoder/plus/src/welsDecoderExt.cpp
 @@ -1065,10 +1065,10 @@
@@ -33,3 +212,40 @@
    int32_t firstValidIdx = -1;
    uint32_t uiDecodingTimeStamp = 0;
    for (int32_t i = 0; i <= m_sReoderingStatus.iLargestBufferedPicIndex; ++i) {
+--- a/upstream/codec/encoder/core/inc/wels_task_management.h
++++ b/upstream/codec/encoder/core/inc/wels_task_management.h
+@@ -106,7 +106,6 @@
+   int32_t          m_iWaitTaskNum;
+   WELS_EVENT       m_hTaskEvent;
+   WELS_MUTEX       m_hEventMutex;
+-  WelsCommon::CWelsLock  m_cWaitTaskNumLock;
+ 
+  private:
+   DISALLOW_COPY_AND_ASSIGN (CWelsTaskManageBase);
+--- a/upstream/codec/encoder/core/src/wels_task_management.cpp
++++ b/upstream/codec/encoder/core/src/wels_task_management.cpp
+@@ -124,10 +124,14 @@
+ }
+ 
+ void   CWelsTaskManageBase::Uninit() {
+-  DestroyTasks();
+   //fprintf(stdout, "m_pThreadPool = m_pThreadPool->RemoveInstance\n");
+-  if (m_pThreadPool)
++  if (m_pThreadPool) {
++    // Release the thread pool reference first to ensure no worker thread is
++    // still inside OnTaskExecuted() before destroying tasks, events, and mutexes.
+     m_pThreadPool->RemoveInstance();
++    m_pThreadPool = NULL;
++  }
++  DestroyTasks();
+   //WELS_DELETE_OP (m_pThreadPool);
+ 
+   //fprintf(stdout, "m_pThreadPool = m_pThreadPool->RemoveInstance2\n");
+@@ -200,7 +204,6 @@
+ 
+ void  CWelsTaskManageBase::OnTaskMinusOne() {
+   //fprintf(stdout, "OnTaskMinusOne event %x m_iWaitTaskNum=%d\n", &m_hEventMutex, m_iWaitTaskNum);
+-  WelsCommon::CWelsAutoLock cAutoLock (m_cWaitTaskNumLock);
+   WelsEventSignal (&m_hTaskEvent, &m_hEventMutex, &m_iWaitTaskNum);
+   /*WelsMutexLock(&m_hEventMutex);
+   m_iWaitTaskNum --;
