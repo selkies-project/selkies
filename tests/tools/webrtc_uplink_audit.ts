@@ -11,8 +11,10 @@
  * offers reserve both uplinks, so it is pinned that the devices that were on
  * go out over the next connection without being asked for again, the camera in
  * the codec picked for it; that a track that ended meanwhile, and a device
- * turned off before the next offer, do not; and that one turned on in between
- * goes out with that offer.
+ * turned off before the next offer, do not; that one turned on in between
+ * goes out with that offer; that turning the devices off stops them within the
+ * call, as a dialog may hold the page right after it; and that a camera turned
+ * on again at once stays the one sent.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -147,6 +149,20 @@ const sends = (peer: FakePeer): unknown => ({ mic: peer.mic.track?.readyState ??
   const peer = await offer(client);
   check('a device turned on before the next offer goes out with it',
     String(on) === 'true,true' && peer.mic.track?.readyState === 'live' && peer.cam.track?.readyState === 'live', { on, sends: sends(peer) });
+}
+{
+  const client = await connected();
+  await client.setMicrophone(true);
+  await client.setWebcam(true);
+  const [mic, cam] = [client._micStream?.getTracks()[0], client.webcamTrack];
+  const off = [client.setMicrophone(false), client.setWebcam(false)];
+  const held = { mic: mic?.readyState, cam: cam?.readyState, streams: Boolean(client._micStream ?? client._webcamStream) };
+  check('turned off, both devices are let go before anything is waited for', held.mic === 'ended' && held.cam === 'ended' && !held.streams, held);
+  const on = await Promise.all([client.setMicrophone(true), client.setWebcam(true)]);
+  await Promise.all(off);
+  const peer = peers.at(-1);
+  check('turned on again at once, both go out', peer?.mic.track?.readyState === 'live' && peer.cam.track?.readyState === 'live'
+    && peer.cam.encodings[0]?.active === true, { on, sends: peer && sends(peer), active: peer?.cam.encodings[0]?.active });
 }
 {
   const client = await connected();

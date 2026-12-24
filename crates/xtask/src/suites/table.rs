@@ -730,7 +730,7 @@ pub static SUITES: &[Suite] = &[
         path: "e2e/microphone.spec.ts",
         tier: "e2e",
         timeout: 600,
-        selectors: &["websockets", "webrtc", "output device"],
+        selectors: &["websockets", "webrtc", "output device", "taken over"],
         name: None,
     },
     Suite {

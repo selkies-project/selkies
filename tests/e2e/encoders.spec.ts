@@ -271,15 +271,17 @@ async function pickEncoder(page: Page, encoder: string): Promise<void> {
 
 async function blockReturn(host: Host, res: Checks): Promise<void> {
     // No paint-over: a still screen is sent once, and nothing follows to push it out.
-    const { url } = await host.start({ label: 'return', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg', SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
+    const { url } = await host.start({ label: 'return', mode: 'websockets', env: { SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
     const moving = new Picture(host, false, true);
     const painted: Held[] = [];
     await moving.paint();
     const [owner, page] = await openPage(url, 'websockets', 'chromium', SLOW_JPEG_JS);
     try {
         res.check('return: stream up', Boolean(await waitVideo(page, 'websockets')), '');
+        await pickEncoder(page, 'jpeg');
         const divert = await waitDivert(page, true, 15, true);
         res.check('return: jpeg decodes in the video worker', divert.on && divert.rows > 0, divert);
+        await sleep(2000);
         await pickEncoder(page, 'h264enc');
         const full = await waitStripes(page, false);
         res.check('return: leaves jpeg', Object.keys(full).length === 1, full);
@@ -318,7 +320,8 @@ const TAB_JS = `(() => {
 })();`;
 
 async function blockRestart(host: Host, res: Checks): Promise<void> {
-    const { url } = await host.start({ label: 'restart', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg' } });
+    // No paint-over: a still screen is sent once.
+    const { url } = await host.start({ label: 'restart', mode: 'websockets', env: { SELKIES_ENCODER: 'jpeg', SELKIES_USE_PAINT_OVER_QUALITY: 'false' } });
     const picture = new Picture(host, false, true);
     await picture.paint();
     const [owner, page] = await openPage(url, 'websockets', 'chromium', TAB_JS);
@@ -334,10 +337,10 @@ async function blockRestart(host: Host, res: Checks): Promise<void> {
         await picture.clear();
         await sleep(500);
         await hide(false);
-        // Black where the first block was: the root is all there is.
+        // Black where the picture kept changing, whose rows are the last stream's newest.
         let left: number[] | null = null;
         for (const until = Date.now() + 5000; Date.now() < until;) {
-            left = (await sampleAt(page, [250, 200, 900, 600, 650, 200]))?.inside ?? null;
+            left = (await sampleAt(page, [1060, 440, 900, 600, 650, 200]))?.inside ?? null;
             if (near(left, [0, 0, 0])) break;
             await sleep(250);
         }

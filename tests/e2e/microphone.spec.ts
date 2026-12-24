@@ -12,8 +12,11 @@
 // no `pactl` process is forked on either transport. Chromium's fake audio
 // device stands in for a microphone. The dashboard's audio settings ask the
 // browser for a microphone to name the devices, and for none where the session
-// can never hear it. Playback follows the output device picked there and goes
-// back to the default one.
+// can never hear it. A page another one takes the place of lets go of the
+// microphone, the webcam and the screen's wake lock, on either transport.
+// Playback follows the output device picked in the audio settings and goes back
+// to the default one.
+import type { Page } from '@playwright/test';
 import { test } from '@playwright/test';
 
 import { Checks } from '../lib/checks.ts';
@@ -143,6 +146,75 @@ async function audioSettingsBlock(host: Host, res: Checks, mode: string): Promis
 }
 
 /**
+ * Notes every device track the page opens, and counts the screen wake locks it
+ * holds. What it holds as a dialog opens is what it holds for as long as the
+ * dialog stays: nothing of the page runs until it is answered.
+ */
+const HELD_JS = `(() => {
+  window.__tracks = [];
+  const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = async (want) => {
+    const stream = await ask(want);
+    window.__tracks.push(...stream.getTracks());
+    return stream;
+  };
+  window.__awake = 0;
+  Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request: async () => {
+    window.__awake++;
+    const lock = new EventTarget();
+    lock.release = async () => { window.__awake--; lock.dispatchEvent(new Event('release')); };
+    return lock;
+  } } });
+  const dialog = window.alert.bind(window);
+  window.alert = (text) => {
+    window.__heldInDialog = { tracks: window.__tracks.map((t) => t.kind + ' ' + t.readyState), awake: window.__awake };
+    dialog(text);
+  };
+})();`;
+
+interface Held { tracks: string[]; awake: number }
+
+/** What the page holds: its device tracks by state, and its wake locks. */
+const holding = (page: Page): Promise<Held> => within(page.evaluate<Held>(
+    "({ tracks: window.__tracks.map((t) => t.kind + ' ' + t.readyState), awake: window.__awake })"));
+
+/** Whether a page that opened its devices holds none of them any more, and no wake lock. */
+const letGo = (held: Held | null): boolean => held !== null && held.tracks.length > 0 && held.tracks.every((t) => t.endsWith('ended')) && held.awake === 0;
+
+/** A page whose tab is opened again elsewhere (a duplicated tab names the same one) holds no device from then on. */
+async function takenOverBlock(host: Host, res: Checks, mode: string): Promise<void> {
+    const { url } = await host.start({ label: `${mode}-taken-over`, mode });
+    const [browser, page] = await launch(url, mode);
+    const streams = async (on: Page): Promise<boolean> => Boolean(await (mode === 'websockets' ? waitWsVideo(on) : waitWrVideo(on)));
+    try {
+        await page.context().grantPermissions(['microphone', 'camera']);
+        await page.addInitScript({ content: HELD_JS });
+        await page.reload({ waitUntil: 'load' });
+        res.check(`${mode}: stream up`, await streams(page));
+        await page.mouse.click(640, 360);
+        await toggle(page, true);
+        await within(page.evaluate(() => { window.postMessage({ type: 'pipelineControl', pipeline: 'webcam', enabled: true }, window.location.origin); }));
+        await waitFor(async () => (await holding(page)).tracks.length === 2, 10);
+        const before = await holding(page);
+        res.check(`${mode}: the page holds a microphone, a camera and the wake lock`, before.tracks.filter((t) => t.endsWith('live')).length === 2 && before.awake === 1, before);
+        const tab = await within(page.evaluate(() => window.sessionStorage.getItem('selkies_tab_id')));
+        const other = await page.context().newPage();
+        await other.addInitScript((id) => { if (id) window.sessionStorage.setItem('selkies_tab_id', id); }, tab);
+        await other.goto(url, { waitUntil: 'load' });
+        res.check(`${mode}: the page opened again streams`, await streams(other));
+        res.check(`${mode}: the page it took over lets go of all three`, await waitFor(async () => letGo(await holding(page)), 5), await holding(page));
+        if (mode === 'webrtc') {
+            const held = await within(page.evaluate<Held | null>('window.__heldInDialog ?? null'));
+            res.check(`${mode}: while the dialog that says so is still open`, letGo(held), held);
+        }
+        res.check(`${mode}: and reports the microphone off`, await waitStatus(page, false, 2), await statuses(page));
+    } finally {
+        await browser.close();
+        await host.stop();
+    }
+}
+
+/**
  * Playback over WebSockets plays on the device the dashboard picks, and on the
  * default one again when that is picked: read off the context the core routes.
  */
@@ -187,6 +259,17 @@ for (const mode of ['websockets', 'webrtc']) {
         res.finish();
     });
 }
+
+test('taken over', async () => {
+    const res = new Checks('microphone-taken-over');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        for (const mode of ['websockets', 'webrtc']) await takenOverBlock(host, res, mode);
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
 
 test('output device', async () => {
     const res = new Checks('microphone-output-device');

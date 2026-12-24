@@ -812,9 +812,10 @@ export class WebRTCClient {
 	/**
 	 * Enables or disables the microphone: attaches a getUserMedia track to the
 	 * reserved sendonly transceiver (the browser encodes Opus over RTP), or
-	 * detaches and stops it. Enabled while a reconnect waits for its offer, the
-	 * track goes out with that offer's answer (`_resumeUplinks`), as the camera's
-	 * does.
+	 * stops it, before anything is waited for, since a dialog may hold the page
+	 * right after the call, and detaches it. Enabled while a reconnect waits for
+	 * its offer, the track goes out with that offer's answer (`_resumeUplinks`),
+	 * as the camera's does.
 	 * @param enabled
 	 * @param deviceId Capture device, the default one when null.
 	 * @returns False when getUserMedia is unavailable;
@@ -860,12 +861,10 @@ export class WebRTCClient {
 			return true;
 		}
 		if (this._micPending) this._micPending.withdrawn = true;
+		this._micStream?.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
+		this._micStream = null;
 		if (this._micTransceiver && this._micTransceiver.sender) {
 			try { await this._micTransceiver.sender.replaceTrack(null); } catch (e) {}
-		}
-		if (this._micStream) {
-			this._micStream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
-			this._micStream = null;
 		}
 		return true;
 	}
@@ -873,11 +872,11 @@ export class WebRTCClient {
 	/**
 	 * Enables or disables the webcam: attaches a getUserMedia video track to
 	 * the reserved sendonly transceiver (the browser encodes H.264, VP8, VP9, H.265, or AV1 over
-	 * RTP and the server's virtual camera decodes it), or detaches and stops
-	 * it. Disabling also deactivates the sender's encodings, because a null or
-	 * ended track alone does not silence every engine (Firefox keeps the
-	 * encoder running on it); enabling re-activates them, all without
-	 * renegotiation.
+	 * RTP and the server's virtual camera decodes it), or stops it, at once as
+	 * the microphone, and detaches it. Disabling also deactivates the sender's
+	 * encodings, because a null or ended track alone does not silence every
+	 * engine (Firefox keeps the encoder running on it); enabling re-activates
+	 * them, all without renegotiation.
 	 * @param enabled
 	 * @param deviceId Camera, the default one when null.
 	 * @param hints Capture hints.
@@ -926,13 +925,14 @@ export class WebRTCClient {
 			return true;
 		}
 		if (this._webcamPending) this._webcamPending.withdrawn = true;
-		if (this._webcamTransceiver && this._webcamTransceiver.sender) {
-			await this._setSenderActive(this._webcamTransceiver.sender, false);
-			try { await this._webcamTransceiver.sender.replaceTrack(null); } catch (e) {}
-		}
-		if (this._webcamStream) {
-			this._webcamStream.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
-			this._webcamStream = null;
+		this._webcamStream?.getTracks().forEach((t: MediaStreamTrack): void => t.stop());
+		this._webcamStream = null;
+		const sender = this._webcamTransceiver && this._webcamTransceiver.sender;
+		if (sender) {
+			const sent = sender.track;
+			await this._setSenderActive(sender, false);
+			// A camera turned on again meanwhile is the one to go on sending.
+			if (sender.track === sent) try { await sender.replaceTrack(null); } catch (e) {}
 		}
 		return true;
 	}

@@ -967,7 +967,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 
 	/** Keeps the screen awake while streaming; a no-op when held or where the API is absent. */
 	const requestWakeLock = async (): Promise<void> => {
-		if (wakeLockSentinel !== null) return;
+		if (wakeLockSentinel !== null || fatalConnectionHalt) return;
 		if ('wakeLock' in navigator) {
 			try {
 				wakeLockSentinel = await navigator.wakeLock.request('screen');
@@ -3609,10 +3609,15 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void} 
 			 * down. The peer connection goes `failed` shortly after, and the
 			 * recovery timer must not reload into an eviction ping-pong. A
 			 * server going away, a mode switch included, is no verdict: it
-			 * closes as 1001 and takes the reconnect path.
+			 * closes as 1001 and takes the reconnect path. The microphone, the
+			 * webcam, and the wake lock are let go before the alert, which holds
+			 * the page until it is answered.
 			 */
 			signaling.onshowalert = (msg: string): void => {
 				fatalConnectionHalt = true;
+				setMicrophone(false);
+				stopWebcamCapture();
+				void releaseWakeLock();
 				alert("Disconnected: " + msg + " Please try again.");
 			}
 

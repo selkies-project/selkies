@@ -5486,9 +5486,12 @@ const handleDrop = fileUploader.handleDrop;
 /** The session's file dialogs answered from this page (lib/file-dialogs.ts). */
 const fileDialogs = createFileDialogs({ uploader: fileUploader });
 
+/** Whether the server ended this page's session for good (`endForGood`). */
+let sessionOver = false;
+
 /** Requests a screen wake lock so the device does not sleep mid-session. */
 const requestWakeLock = async (): Promise<void> => {
-  if (wakeLockSentinel !== null) return;
+  if (wakeLockSentinel !== null || sessionOver) return;
   if ('wakeLock' in navigator) {
     try {
       wakeLockSentinel = await navigator.wakeLock.request('screen');
@@ -5522,6 +5525,19 @@ const releaseWakeLock = async (): Promise<void> => {
     wakeLockSentinel = null;
   }
 };
+
+/**
+ * Ends what a page whose session is over for good would leave on until it is
+ * closed: the reconnects, the microphone, the webcam, and the screen's wake
+ * lock, which nothing takes again. The page stays, with why it ended.
+ */
+function endForGood(): void {
+  sessionOver = true;
+  stopReconnecting();
+  stopMicrophoneCapture();
+  stopWebcamCapture();
+  void releaseWakeLock();
+}
 
 /**
  * Trailing-edge debounce.
@@ -9616,7 +9632,7 @@ class WorkerWebSocket {
       if (event.data.startsWith('KILL ')) {
         const reason = event.data.substring(5);
         console.error(`Received KILL message from server: ${reason}`);
-        stopReconnecting();
+        endForGood();
         if (websocket) {
             websocket.onclose = (): void => {};
             websocket.close();
@@ -9889,7 +9905,7 @@ class WorkerWebSocket {
                       websocket.close();
                       pagePings.closed();
                   }
-                  stopReconnecting();
+                  endForGood();
                   return;
               }
               const changes = sanitizeAndStoreSettings(obj.settings);
@@ -10503,7 +10519,7 @@ class WorkerWebSocket {
     if (window.__selkiesAuthProbe) window.__selkiesAuthProbe();
     if (event.code === 4001) {
         console.error("Server rejected connection: Invalid token. Disabling reconnect.");
-        stopReconnecting();
+        endForGood();
         loadingText = 'Connection Failed: Invalid Token';
         updateStatusDisplay();
         return;
@@ -10515,7 +10531,7 @@ class WorkerWebSocket {
     const superseded = /superseded/i.test(event.reason || '');
     if (superseded) {
         console.warn("Session superseded by a new connection. Auto-reconnect disabled.");
-        stopReconnecting();
+        endForGood();
     }
     status = 'disconnected';
     modeSinceOpen = false;
