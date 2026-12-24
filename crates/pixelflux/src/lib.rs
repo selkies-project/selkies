@@ -582,6 +582,8 @@ pub struct CaptureSettings {
     /// still frame back once, and the X11 shared framebuffer's; XDamage misses directly rendered
     /// GL, which would leave a tile standing over a change.
     pub still_lossless: bool,
+    /// Maximum combined PNG size of one lossless refresh in MiB, clamped to 1 through 8.
+    pub still_max_mib: u8,
     /// Seconds between scheduled recovery keyframes; `<= 0` keeps the GOP infinite
     /// (IDRs only on demand: client join / reset, recorder connect).
     pub keyframe_interval_s: f64,
@@ -702,6 +704,7 @@ impl Default for CaptureSettings {
             video_vbv_multiplier: 0.0,
             video_link_kbps: 0,
             still_lossless: false,
+            still_max_mib: crate::still::DEFAULT_MAX_MIB,
             keyframe_interval_s: 0.0,
             video_min_qp: 0,
             video_max_qp: 0,
@@ -1892,7 +1895,7 @@ fn wayland_encode_loop<B: WlPayload>(
     let height = settings.height;
     let mut stripes: Vec<StripeState> = Vec::with_capacity(MAX_STRIPE_CAPACITY);
     let mut hw_state = StripeState::default();
-    let mut still = crate::still::StillRefresh::default();
+    let mut still = crate::still::StillRefresh::with_max_mib(settings.still_max_mib);
     // Mid-stream recovery state for the hardware session.
     let mut hw_error_streak: u32 = 0;
     let mut hw_rebuilt = false;

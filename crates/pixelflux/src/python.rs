@@ -212,6 +212,7 @@ pub(crate) fn extract_settings(settings: &Bound<'_, PyAny>) -> PyResult<CaptureS
         video_link_kbps: 0,
         // The Python callback takes encoded frames alone.
         still_lossless: false,
+        still_max_mib: crate::still::DEFAULT_MAX_MIB,
         keyframe_interval_s: settings
             .getattr("keyframe_interval_s")
             .ok()

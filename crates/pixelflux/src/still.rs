@@ -16,7 +16,7 @@
 //! capture hands over before the frame's stripes. Once no damage came for `STILL_AFTER`, at most
 //! every `REFRESH_EVERY`, the dirty blocks' bounding rectangle is read from the frame and encoded
 //! on a thread of its own, in tiles of at most `TILE_PIXELS` that hold a dirty block: the
-//! first time the whole frame, then only what changed. A refresh compressing past `MAX_BYTES` is
+//! first time the whole frame, then only what changed. A refresh compressing past its byte limit is
 //! skipped and its region left to the video until it changes again. Where the GPU holds the
 //! frames, the rectangle is read back in bands, one a render tick that changed nothing
 //! ([`StillRead`]): the renderer draws the next frame only once the band before it crossed, so a
@@ -63,8 +63,8 @@ const REFRESH_EVERY: Duration = Duration::from_millis(500);
 /// most 192 kB of RGB, within the 256 kB message a browser's data channel takes.
 const TILE_PIXELS: i32 = 64 * 1024;
 
-/// The most bytes one refresh may compress to.
-const MAX_BYTES: usize = 4 << 20;
+/// The default limit on the combined PNG payload of one refresh, in MiB.
+pub const DEFAULT_MAX_MIB: u8 = 4;
 
 /// How long the bands of a refresh read off the GPU are spread over, one a render tick.
 const READ_OVER: Duration = Duration::from_millis(67);
@@ -218,6 +218,7 @@ struct InFlight {
 
 /// One capture's lossless picture of its still screen (the module docblock).
 pub struct StillRefresh {
+    max_bytes: usize,
     width: i32,
     height: i32,
     cols: usize,
@@ -236,7 +237,15 @@ pub struct StillRefresh {
 
 impl Default for StillRefresh {
     fn default() -> Self {
+        Self::with_max_mib(DEFAULT_MAX_MIB)
+    }
+}
+
+impl StillRefresh {
+    /// Limit each refresh to `mib` MiB of PNG data, clamped to 1 through 8.
+    pub fn with_max_mib(mib: u8) -> Self {
         Self {
+            max_bytes: usize::from(mib.clamp(1, 8)) << 20,
             width: 0,
             height: 0,
             cols: 0,
@@ -251,9 +260,7 @@ impl Default for StillRefresh {
             worker: None,
         }
     }
-}
 
-impl StillRefresh {
     /// One captured `width` x `height` frame at `now`: the rectangles it changed (`None` for all
     /// of it), its pixels where the host holds them, and whether a key frame, or every tile again,
     /// was asked for. The updates go to the consumer ahead of the frame's stripes.
@@ -550,7 +557,9 @@ impl StillRefresh {
             tiles: job.tiles.clone(),
             cancel: job.cancel.clone(),
         };
-        let (tx, _) = self.worker.get_or_insert_with(spawn_worker);
+        let (tx, _) = self
+            .worker
+            .get_or_insert_with(|| spawn_worker(self.max_bytes));
         if tx.send((job, bands)).is_ok() {
             self.in_flight = Some(in_flight);
             self.last_refresh = Some(now);
@@ -596,7 +605,7 @@ fn wire(v: i32) -> u16 {
 }
 
 /// The thread refreshes are encoded on, their tiles in parallel; it ends with its capture.
-fn spawn_worker() -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>) {
+fn spawn_worker(max_bytes: usize) -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>) {
     let (job_tx, job_rx) = mpsc::channel::<Asked>();
     let (done_tx, done_rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -605,7 +614,7 @@ fn spawn_worker() -> (mpsc::Sender<Asked>, mpsc::Receiver<Done>) {
             while let Ok((mut job, bands)) = job_rx.recv() {
                 let read = bands.is_none_or(|bands| gather(&mut job, &bands));
                 let start = Instant::now();
-                let tiles = read.then(|| encode(&job)).flatten();
+                let tiles = read.then(|| encode(&job, max_bytes)).flatten();
                 let r = job.rect;
                 match &tiles {
                     Some(t) => crate::log::debug!(
@@ -664,9 +673,8 @@ fn gather(job: &mut Job, bands: &mpsc::Receiver<GpuReadback>) -> bool {
     true
 }
 
-/// A job's tiles as PNGs of their RGB, or none where it was canceled or came out past
-/// `MAX_BYTES`.
-fn encode(job: &Job) -> Option<Encoded> {
+/// A job's RGB tiles as PNGs, or none if canceled or the combined payload exceeds `max_bytes`.
+fn encode(job: &Job, max_bytes: usize) -> Option<Encoded> {
     let tiles: Option<Vec<_>> = job
         .tiles
         .par_iter()
@@ -700,7 +708,7 @@ fn encode(job: &Job) -> Option<Encoded> {
         .collect();
     tiles.filter(|t| {
         !job.cancel.load(Ordering::Relaxed)
-            && t.iter().map(|(_, p)| p.len()).sum::<usize>() <= MAX_BYTES
+            && t.iter().map(|(_, p)| p.len()).sum::<usize>() <= max_bytes
     })
 }
 
@@ -977,6 +985,27 @@ mod tests {
         // Nor is it read again before the picture changes.
         still.frame(w, h, Some(&[]), px, false, t + STILL_AFTER + REFRESH_EVERY);
         assert!(still.in_flight.is_none());
+
+        let mut larger = StillRefresh::with_max_mib(8);
+        larger.frame(w, h, None, px, false, t);
+        larger.frame(w, h, Some(&[]), px, false, t + STILL_AFTER);
+        larger.settle();
+        let updates = larger.frame(w, h, Some(&[]), px, false, t + STILL_AFTER);
+        for pixel in noise.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        assert_eq!(area(&tiles_of(&updates, &noise, w)), (w * h) as u32);
+        assert!(matches!(
+            updates.last(),
+            Some(StillUpdate::Tile { more: false, .. })
+        ));
+    }
+
+    #[test]
+    fn the_still_limit_is_bounded_for_direct_callers() {
+        assert_eq!(StillRefresh::default().max_bytes, 4 << 20);
+        assert_eq!(StillRefresh::with_max_mib(0).max_bytes, 1 << 20);
+        assert_eq!(StillRefresh::with_max_mib(255).max_bytes, 8 << 20);
     }
 
     /// The tiles a refresh is cut into, the last alone saying it ends the refresh.
