@@ -222,10 +222,23 @@ jobs:
         # GPU, render-node, encoder-device, and sound-server tests remain
         # explicitly ignored on runners without those devices.
         run: |
+          sudo sysctl -q -w kernel.core_pattern="${RUNNER_TEMP}/core.%p.%E"
+          ulimit -c unlimited
           cargo test --locked -p pixelflux --lib
           cargo test --locked -p pixelflux --lib --features python
           cargo test --locked -p pcmflux --lib
           cargo test --locked -p pcmflux --lib --features python
+      - name: Every thread's stack where a test crashed
+        # Memory damaged by one test aborts whichever allocates next, whose name says nothing
+        if: failure()
+        run: |
+          set -- "${RUNNER_TEMP}"/core.*
+          [ -e "$1" ] || exit 0
+          sudo apt-get install -y --no-install-recommends gdb
+          for core; do
+            program="$(basename "${core}" | cut -d. -f3- | tr '!' /)"
+            gdb -batch -ex 'thread apply all backtrace' "${program}" "${core}"
+          done
       - name: Screenshots of the in-process Wayland compositor
         # A test binary of its own, the compositor being one per process; ignored where
         # cargo runs every test at once
