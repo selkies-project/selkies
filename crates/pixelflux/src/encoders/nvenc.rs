@@ -1609,9 +1609,9 @@ struct BandHash {
 }
 
 /// The threads of a `band_hash` block, as the kernel sizes its reduction, and the blocks a band
-/// is split into across its columns, so a frame's few bands fill the GPU: in bands of 32 rows a
-/// P100 hashed 1080p in 0.08 ms this way and in 0.12 with a block a band, 34 bands leaving 22 of
-/// the 56 multiprocessors idle.
+/// is split into across its columns, for a GPU with more multiprocessors than a frame has bands:
+/// a P100, which has 56, hashed 1080p in 34 bands in 0.08 ms this way and in 0.12 with a block a
+/// band. The 135 bands of 8 rows it has now fill an RTX 3070's 46 either way (0.041 and 0.039).
 const HASH_THREADS: u32 = 256;
 const HASH_SEGMENTS: u32 = 4;
 
@@ -9372,14 +9372,12 @@ pub(crate) mod gpu_tests {
     #[ignore]
     fn gpu_an_uploaded_frame_is_hashed_beside_its_encode() {
         let (w, h, rows) = (1920usize, 1080usize, crate::pipeline::DAMAGE_BAND_ROWS);
+        let band = u32::try_from(rows).expect("a band's rows");
         let mut enc = host_session(&settings(w as i32, h as i32, 60.0)).expect("NVENC init");
         let mut picture = frame(w, h, 3);
         let encode = |enc: &mut NvencEncoder, picture: &[u8], n: u64, hash: bool| {
             if hash {
-                assert!(
-                    enc.hash_next_upload(rows as u32),
-                    "the driver takes the band hash"
-                );
+                assert!(enc.hash_next_upload(band), "the driver takes the band hash");
             }
             let out = enc.encode_cpu_packed(picture, w * 4, false, n, 23, n == 0);
             assert!(out.is_ok_and(|o| !o.is_empty()), "frame {n} encodes");
