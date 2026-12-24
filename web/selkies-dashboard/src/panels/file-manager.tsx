@@ -165,7 +165,7 @@ export function FileManager({
   /** Opens a directory's listing the first time it is asked for. */
   const ensureLoaded = React.useCallback(
     (dir: string) => {
-      if (dir in listings) return
+      if (Object.hasOwn(listings, dir)) return
       setFailure(null)
       load(dir).catch((e: Error) => setFailure({ dir, message: e?.message || String(e) }))
     },
@@ -248,8 +248,8 @@ export function FileManager({
   )
 
   const pathParts = getPathParts(cwd)
-  const listed = cwd in listings
-  const entries = visible(listings[cwd])
+  const listed = Object.hasOwn(listings, cwd)
+  const entries = visible(listed ? listings[cwd] : [])
   const error = failure?.dir === cwd ? failure.message : ""
 
   return (

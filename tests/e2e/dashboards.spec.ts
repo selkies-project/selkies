@@ -2648,7 +2648,7 @@ async function failedFolderBlock(host: Host): Promise<Checks> {
     return res;
 }
 
-/** A folder still on its way reads as loading, not as empty. */
+/** A folder still on its way reads as loading, not as empty, and a folder named like a member of every object lists as any other. */
 async function folderLoadingBlock(host: Host): Promise<Checks> {
     const res = new Checks('folder-loading');
     await tappedSidebar(host, 'folder-loading', async (page) => {
@@ -2658,6 +2658,10 @@ async function folderLoadingBlock(host: Host): Promise<Checks> {
         await sleep(500);
         res.check('a folder on its way shows as loading', (await manager.getByText('Loading...').count()) === 1 && (await manager.getByText('This folder is empty.').count()) === 0);
         await manager.getByText('inside.txt').waitFor({ timeout: 5000 });
+        await manager.getByRole('button', { name: 'Go back' }).click();
+        await manager.getByRole('button', { name: 'constructor' }).first().click();
+        await sleep(800);
+        res.check('a folder named constructor lists', (await manager.getByText('inside.txt').count()) === 1, await page.locator('#dashboard-root > *').count());
     });
     return res;
 }
