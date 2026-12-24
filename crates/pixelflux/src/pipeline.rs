@@ -310,6 +310,21 @@ impl StripeState {
         }
     }
 
+    /// The region's frames come at `fps`. A cleanup through the rate control runs for seconds and
+    /// counts them in frames, so what it has left grows with a capture rate over the one it was
+    /// counted at. Congestion control sheds the capture rate on a short link and climbs back by a
+    /// quarter a second: a cleanup begun at 6 frames a second was over in 6 s of that climb, before
+    /// the target had come back. A capture rate that falls leaves the count, and the cleanup its
+    /// longer time at a rate that is short.
+    pub fn capture_rate_rose(&mut self, fps: f64) {
+        if self.h264_burst_frames_remaining > 0 && self.cleanup_fps > 0.0 && fps > self.cleanup_fps
+        {
+            let left = f64::from(self.h264_burst_frames_remaining) * fps / self.cleanup_fps;
+            self.h264_burst_frames_remaining = left.round() as i32;
+            self.cleanup_fps = fps;
+        }
+    }
+
     /// A frame of this region's stream was withheld (`ReferenceReport::Withheld`). A cleanup
     /// running through the rate control codes past it, its next frames predicting from what the
     /// consumers hold; one that ended or sweeps is due again as after a loss. Started over at each
@@ -1234,6 +1249,9 @@ fn decide_constant_rate(
     // A session that holds its refresh and a band of a frame (libvpx's VP8) sweeps the refresh
     // a band a frame, as a converging one's fallback does, rather than holding it whole.
     let sweeps = holds && encoder.band.is_some();
+    if converges {
+        st.capture_rate_rose(settings.target_fps);
+    }
     let cleanup = cleanup_due(
         st,
         settings.paint_over_trigger(),
@@ -1385,6 +1403,7 @@ fn decide_constant_rate(
         if converges && (cleanup != Cleanup::None || rerun || (burst > 0 && recovery_idr)) {
             if (st.h264_burst_frames_remaining <= 0 && !st.settled) || recovery_idr || rerun {
                 st.h264_burst_frames_remaining = cleanup_frames(settings, encoder);
+                st.cleanup_fps = settings.target_fps;
                 st.cleanup_kbps = settings.video_bitrate_kbps;
                 st.idle_frames = 0;
                 st.over_frames = 0;
@@ -3783,6 +3802,43 @@ mod tests {
             let again = run(8000, still, false, 100);
             assert!(again > 30, "{what}: {again} frames at the rate back");
         }
+    }
+
+    /// A cleanup runs for its seconds (`CONVERGE_S`) while the capture rate, which congestion
+    /// control sheds on a short link, climbs back; and one whose capture rate is shed and climbs
+    /// back has the frames it began with.
+    #[test]
+    fn a_cleanup_keeps_its_seconds_as_the_capture_rate_climbs_back() {
+        let run = |rate: &dyn Fn(f64) -> f64| {
+            let mut s = CaptureSettings {
+                video_bitrate_kbps: 1000,
+                target_fps: rate(0.0),
+                ..hw_settings()
+            };
+            let mut st = StripeState::default();
+            let first = refining(&s, 0);
+            decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, first);
+            let (mut t, mut last, mut sent) = (0.0, 0.0, 0);
+            for n in 1..3000u16 {
+                s.target_fps = rate(t);
+                let encoder = refining(&s, n.into());
+                let d = decide_hw_fullframe(&mut st, &s, n, Damage::None, false, false, encoder);
+                t += 1.0 / s.target_fps;
+                if d.send {
+                    (last, sent) = (t, sent + 1);
+                }
+            }
+            (last, sent)
+        };
+        for from in [6.0, 15.0, 60.0] {
+            let (seconds, _) = run(&|t| (from * 1.25f64.powf(t.floor())).min(60.0));
+            assert!(
+                (seconds - CONVERGE_S).abs() < 0.5,
+                "{seconds:.1} s of a cleanup begun at {from} frames a second"
+            );
+        }
+        let (_, sent) = run(&|t| if (1.0..3.0).contains(&t) { 6.0 } else { 60.0 });
+        assert!((sent - 600i32).abs() < 3, "{sent} frames of one shed to 6");
     }
 
     #[test]

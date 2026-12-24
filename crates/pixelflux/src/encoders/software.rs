@@ -1449,6 +1449,9 @@ pub struct StripeState {
     /// rate that rose well past that (`StripeState::rate_rose`).
     pub cleanup_kbps: i32,
     pub rate_rerun: bool,
+    /// The capture rate the frames that cleanup has left are counted at
+    /// (`StripeState::capture_rate_rose`).
+    pub cleanup_fps: f64,
     #[cfg(feature = "gpl")]
     pub h264_encoder: Option<H264EncoderWrapper>,
     #[cfg(not(feature = "gpl"))]
@@ -2225,6 +2228,9 @@ pub fn encode_cpu_from(
             observed,
         );
         let armed = paint_over_armed(stripe_state);
+        if converges {
+            stripe_state.capture_rate_rose(target_fps);
+        }
         let cleanup = crate::pipeline::cleanup_due(
             stripe_state,
             trigger_frames,
@@ -2354,6 +2360,7 @@ pub fn encode_cpu_from(
             // gains, x264 at 0.5 Mbit/s at 8 fps 1.7 dB a second still at 10 s, and OpenH264 at
             // 1080p first waits out seconds of frame skip after the frame that changed the page.
             stripe_state.h264_burst_frames_remaining = crate::pipeline::refine_frames(settings);
+            stripe_state.cleanup_fps = target_fps;
             stripe_state.cleanup_kbps = video_bitrate;
             stripe_state.burst_held = false;
             stripe_state.idle_frames = 0;
