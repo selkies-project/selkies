@@ -1,5 +1,5 @@
 diff --git a/src/association/association_test.rs b/src/association/association_test.rs
-index f25a0fa..0d8cabb 100644
+index f25a0fa..3f3d661 100644
 --- a/src/association/association_test.rs
 +++ b/src/association/association_test.rs
 @@ -18,6 +18,19 @@ fn create_association(config: TransportConfig) -> Association {
@@ -46,7 +46,17 @@ index f25a0fa..0d8cabb 100644
              a.poll_timeout(),
              "duplicate SACK must not restart T3"
          );
-@@ -1818,6 +1833,9 @@ mod stream_scheduler_test;
+@@ -1656,6 +1671,9 @@ mod timer_deadline_test;
+ #[path = "retransmission_review_test.rs"]
+ mod retransmission_review_test;
+ 
++#[path = "forward_tsn_receive_test.rs"]
++mod forward_tsn_receive_test;
++
+ #[test]
+ fn test_reconfig_backoff_must_double_once() -> Result<()> {
+     let mut a = timed_test_association();
+@@ -1818,6 +1836,9 @@ mod stream_scheduler_test;
  #[path = "transmit_reset_test.rs"]
  mod transmit_reset_test;
  
@@ -56,7 +66,7 @@ index f25a0fa..0d8cabb 100644
  /// DATA that is `ahead` of what was received in sequence.
  fn data_ahead(a: &Association, ahead: u32, stream_identifier: StreamId) -> ChunkPayloadData {
      ChunkPayloadData {
-@@ -1926,7 +1944,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+@@ -1926,7 +1947,7 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
      for initial in [0, 1000, u32::MAX - 10, u32::MAX] {
          let mut a = create_association(TransportConfig::default());
          a.peer_last_tsn = initial;
@@ -65,7 +75,7 @@ index f25a0fa..0d8cabb 100644
              let d = data_ahead(&a, ahead, 1);
              a.handle_data(&d)?;
              assert!(a.payload_queue.is_empty(), "{initial} + {ahead}");
-@@ -1936,6 +1954,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
+@@ -1936,6 +1957,17 @@ fn test_data_too_far_ahead_is_discarded() -> Result<()> {
          assert!(a.payload_queue.pop_duplicates().is_empty());
          assert!(a.immediate_ack_triggered);
  
@@ -83,6 +93,114 @@ index f25a0fa..0d8cabb 100644
          for ahead in [MAX_TSN_AHEAD, MAX_TSN_AHEAD - 1, 2] {
              let d = data_ahead(&a, ahead, 1);
              a.handle_data(&d)?;
+diff --git a/src/association/forward_tsn_receive_test.rs b/src/association/forward_tsn_receive_test.rs
+new file mode 100644
+index 0000000..4bfa04d
+--- /dev/null
++++ b/src/association/forward_tsn_receive_test.rs
+@@ -0,0 +1,102 @@
++use super::*;
++
++fn data(
++    tsn: u32,
++    ssn: u16,
++    unordered: bool,
++    begin: bool,
++    end: bool,
++    payload: &'static [u8],
++) -> ChunkPayloadData {
++    ChunkPayloadData {
++        tsn,
++        stream_identifier: 1,
++        stream_sequence_number: ssn,
++        unordered,
++        beginning_fragment: begin,
++        ending_fragment: end,
++        payload_type: PayloadProtocolIdentifier::Binary,
++        user_data: Bytes::from_static(payload),
++        ..Default::default()
++    }
++}
++
++fn read(a: &mut Association) -> Result<Option<Vec<u8>>> {
++    let Some(message) = a.stream(1)?.read_sctp()? else {
++        return Ok(None);
++    };
++    let mut buf = vec![0; 64];
++    let n = message.read(&mut buf)?;
++    buf.truncate(n);
++    Ok(Some(buf))
++}
++
++// The order of DATA is chosen by the peer per message. How this side sends
++// on the stream must not decide which abandoned DATA is skipped.
++
++#[test]
++fn test_forward_tsn_skips_ordered_messages_whatever_this_side_sends() -> Result<()> {
++    for local_unordered in [false, true] {
++        let mut a = timed_test_association();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?
++            .set_reliability_params(local_unordered, ReliabilityType::Reliable, 0)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        // SSN 0 was abandoned by the peer; SSN 1 waits behind it.
++        a.handle_data(&data(
++            first.wrapping_add(1),
++            1,
++            false,
++            true,
++            true,
++            b"second",
++        ))?;
++        assert_eq!(None, read(&mut a)?, "local_unordered={local_unordered}");
++        a.handle_forward_tsn(&ChunkForwardTsn {
++            new_cumulative_tsn: first,
++            streams: vec![ChunkForwardTsnStream {
++                identifier: 1,
++                sequence: 0,
++            }],
++        })?;
++        assert_eq!(
++            Some(b"second".to_vec()),
++            read(&mut a)?,
++            "local_unordered={local_unordered}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn test_forward_tsn_drops_unordered_fragments_whatever_this_side_sends() -> Result<()> {
++    for local_unordered in [false, true] {
++        let mut a = timed_test_association();
++        a.open_stream(1, PayloadProtocolIdentifier::Binary)?
++            .set_reliability_params(local_unordered, ReliabilityType::Reliable, 0)?;
++        let first = a.peer_last_tsn.wrapping_add(1);
++        let full = a.get_my_receiver_window_credit();
++        // The first fragment of an unordered message was abandoned.
++        a.handle_data(&data(
++            first.wrapping_add(1),
++            0,
++            true,
++            false,
++            true,
++            b"orphaned tail",
++        ))?;
++        assert!(a.get_my_receiver_window_credit() < full);
++        a.handle_forward_tsn(&ChunkForwardTsn {
++            new_cumulative_tsn: first.wrapping_add(1),
++            streams: vec![],
++        })?;
++        assert_eq!(
++            full,
++            a.get_my_receiver_window_credit(),
++            "local_unordered={local_unordered}"
++        );
++        a.handle_data(&data(first.wrapping_add(2), 0, true, true, true, b"next"))?;
++        assert_eq!(Some(b"next".to_vec()), read(&mut a)?);
++        assert_eq!(None, read(&mut a)?);
++    }
++    Ok(())
++}
 diff --git a/src/association/message_selection_test.rs b/src/association/message_selection_test.rs
 index a585e30..7b1cf7a 100644
 --- a/src/association/message_selection_test.rs
@@ -782,7 +900,7 @@ index 0000000..40e76b4
 +    Ok(())
 +}
 diff --git a/src/association/stream.rs b/src/association/stream.rs
-index 3b03adc..694446d 100644
+index 3b03adc..22beecd 100644
 --- a/src/association/stream.rs
 +++ b/src/association/stream.rs
 @@ -281,7 +281,9 @@ impl Stream<'_> {
@@ -824,7 +942,7 @@ index 3b03adc..694446d 100644
  
          Ok(())
      }
-@@ -507,6 +510,14 @@ impl StreamState {
+@@ -507,25 +510,29 @@ impl StreamState {
          }
      }
  
@@ -839,6 +957,29 @@ index 3b03adc..694446d 100644
      pub(crate) fn handle_data(&mut self, pd: &ChunkPayloadData) -> bool {
          self.reassembly_queue.push(pd.clone())
      }
+ 
+-    pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
+-        if self.unordered {
+-            return; // unordered chunks are handled by handleForwardUnordered method
+-        }
++    // The peer chooses ordered or unordered delivery per message (RFC 9260
++    // section 6.6), so `self.unordered`, which only sets how this side sends,
++    // must not select what FORWARD TSN skips (RFC 3758 section 3.6).
+ 
++    pub(crate) fn handle_forward_tsn_for_ordered(&mut self, ssn: u16) {
+         // Remove all chunks older than or equal to the new TSN from
+         // the reassembly_queue.
+         self.reassembly_queue.forward_tsn_for_ordered(ssn);
+     }
+ 
+     pub(crate) fn handle_forward_tsn_for_unordered(&mut self, new_cumulative_tsn: u32) {
+-        if !self.unordered {
+-            return; // ordered chunks are handled by handleForwardTSNOrdered method
+-        }
+-
+         // Remove all chunks older than or equal to the new TSN from
+         // the reassembly_queue.
+         self.reassembly_queue
 diff --git a/src/association/timer.rs b/src/association/timer.rs
 index 1d36678..1f5fa8d 100644
 --- a/src/association/timer.rs
