@@ -55,6 +55,9 @@ use crate::sdp::offer::random_id;
 pub const SESSION_HOLD: Duration = Duration::from_secs(3);
 /// Lines addressed to a held client, kept for its resume.
 pub const HELD_LINES_MAX: usize = 256;
+/// How long a socket has to say its hello. A page asks its decoders what they play between the
+/// two, up to five questions of `DECODER_PROBE_TIMEOUT_MS` (10 s) each where they do not answer.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
 /// The window the takeover-storm breaker counts takeovers in.
 pub const EVICTION_STORM_WINDOW: Duration = Duration::from_secs(5);
 /// The takeovers inside the window that make a storm.
@@ -94,6 +97,8 @@ impl SessionAuthority for OpenAuthority {
 pub struct SignalingOptions {
     /// How long a socket stays quiet before a keepalive ping.
     pub keepalive_timeout: Duration,
+    /// How long a socket has to say its hello.
+    pub hello_timeout: Duration,
     pub enable_sharing: bool,
     pub enable_shared: bool,
     pub enable_player2: bool,
@@ -109,6 +114,7 @@ impl Default for SignalingOptions {
     fn default() -> SignalingOptions {
         SignalingOptions {
             keepalive_timeout: Duration::from_secs(30),
+            hello_timeout: HELLO_TIMEOUT,
             enable_sharing: false,
             enable_shared: true,
             enable_player2: false,
@@ -388,8 +394,14 @@ impl PeerRegistry {
         host: Option<&str>,
         ceiling: Option<ClientType>,
     ) {
+        let deadline = tokio::time::Instant::now() + self.options.hello_timeout;
         let text = loop {
-            match inbound.recv().await {
+            let Ok(frame) = tokio::time::timeout_at(deadline, inbound.recv()).await else {
+                info!(target: "signaling", "Closing {raddr}: no hello in {:?}", self.options.hello_timeout);
+                socket.close(1002, "no hello");
+                return;
+            };
+            match frame {
                 Some(Inbound::Ping(data)) => {
                     socket.pong(data);
                     if socket.is_closed() {

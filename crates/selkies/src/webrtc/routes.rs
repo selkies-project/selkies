@@ -186,11 +186,9 @@ mod tests {
 
     use super::*;
 
-    /// A page that has the server queue pongs and reads none of them is let go of, its socket
-    /// with it, before it said who it is.
-    #[tokio::test]
-    async fn a_page_that_reads_no_pong_loses_its_socket() {
-        let registry = PeerRegistry::new(SignalingOptions::default());
+    /// A WebSocket the server of a registry with `options` took, over TCP.
+    async fn page(options: SignalingOptions) -> tokio::net::TcpStream {
+        let registry = PeerRegistry::new(options);
         let app = axum::Router::new().route(
             "/",
             axum::routing::get(move |upgrade: WebSocketUpgrade| async move {
@@ -211,6 +209,43 @@ mod tests {
         let mut head = [0; 12];
         page.read_exact(&mut head).await.unwrap();
         assert_eq!(&head, b"HTTP/1.1 101");
+        page
+    }
+
+    /// A socket that never says who it is is closed at the deadline, whatever else it sends.
+    #[tokio::test]
+    async fn a_socket_that_says_no_hello_is_closed() {
+        let mut page = page(SignalingOptions {
+            hello_timeout: Duration::from_millis(500),
+            ..SignalingOptions::default()
+        })
+        .await;
+        let (mut read, mut write) = page.split();
+        let mut seen = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                end = read.read_to_end(&mut seen) => end.is_ok(),
+                () = async {
+                    loop {
+                        let _ = write.write_all(&[0x89, 0x80, 0, 0, 0, 0]).await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                } => false,
+            }
+        })
+        .await;
+        assert_eq!(ended, Ok(true), "still open after 5 s");
+        assert!(
+            seen.windows(4).any(|w| w == [0x88, 10, 0x03, 0xEA]),
+            "1002 and a reason: {seen:x?}"
+        );
+    }
+
+    /// A page that has the server queue pongs and reads none of them is let go of, its socket
+    /// with it, before it said who it is.
+    #[tokio::test]
+    async fn a_page_that_reads_no_pong_loses_its_socket() {
+        let mut page = page(SignalingOptions::default()).await;
         let mut ping = vec![0x89, 0x80 | 125, 0, 0, 0, 0];
         ping.resize(6 + 125, 0);
         let pings = ping.repeat(1000);
