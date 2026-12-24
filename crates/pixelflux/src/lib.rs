@@ -6034,6 +6034,8 @@ fn render_node_tick(
                     // frame it last took.
                     damage_rects = changed.unwrap_or_else(|| vec![full]);
                     let _ = node.damage_tracker.damage_output(1, &elements);
+                    // No render frees what the renderer imported of buffers the client dropped.
+                    let _ = renderer.cleanup_texture_cache();
                     render_success = true;
                     source_dmabuf = Some(client);
                     scanout_hold = Some(hold);
