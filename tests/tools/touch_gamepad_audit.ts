@@ -119,6 +119,11 @@ class PageElement {
         (this.listeners[type] ??= []).push(listener);
     }
 
+    /** Whether the element is in the page. */
+    get isConnected(): boolean {
+        return this === body || Object.values(hosts).includes(this) || (this.parentElement?.isConnected ?? false);
+    }
+
     getBoundingClientRect(): Box {
         return this.rect;
     }
@@ -179,6 +184,7 @@ const body = new PageElement('body');
 const hosts: Record<string, PageElement> = { [HOST]: new PageElement('div') };
 const stored: Record<string, string> = {};
 const windowListeners: Record<string, Listener[]> = {};
+const documentListeners: Record<string, Listener[]> = {};
 /** Every event the module dispatched on `window`, by type, in order. */
 const dispatched: string[] = [];
 const errors: string[] = [];
@@ -211,6 +217,8 @@ Object.assign(globalThis, {
         documentElement: { style: { setProperty: () => {} } },
         createElement: (tag: string) => new PageElement(tag),
         getElementById: (id: string) => hosts[id] ?? null,
+        visibilityState: 'visible',
+        addEventListener: (type: string, listener: Listener) => { (documentListeners[type] ??= []).push(listener); },
     },
 });
 Object.defineProperty(globalThis, 'localStorage', {
@@ -499,6 +507,81 @@ const manager = new GamepadManager(null,
     l2.fire('touchend', touchEvent('touchend', [], [finger(1, 60, 400)]));
     check('lifting releases it', trigger()?.value === 0 && trigger()?.pressed === false &&
           l2.children[0].style.height === '0%', trigger()?.value);
+    await settle();
+}
+
+// --- touches whose end goes elsewhere ----------------------------------------
+{
+    const [stick] = controls('touch-joystick-base');
+    const [l2] = controls('touch-analog-trigger');
+    const face = cluster('faceCluster_mod');
+    const state = () => `${touchPad()?.axes.slice(0, 2).join()} ${(touchPad()?.buttons ?? []).flatMap((b, i) => (b.pressed ? [i] : [])).join()}`;
+    /** Holds the left stick right, A, and the left trigger, with fingers 1, 2, and 3. */
+    const hold = () => {
+        stick.fire('touchstart', touchEvent('touchstart', [finger(1, 190, 445)]));
+        face.fire('touchstart', touchEvent('touchstart', [finger(1, 190, 445), finger(2, 120, 220)], [finger(2, 120, 220)]));
+        l2.fire('touchstart', touchEvent('touchstart', [finger(1, 190, 445), finger(2, 120, 220), finger(3, 60, 125)], [finger(3, 60, 125)]));
+    };
+    hold();
+    check('a stick, a button, and a trigger are held at once', state() === '1,0 0,6', state());
+
+    // None of the three ends reaches the page; each control is then pressed and let go again.
+    stick.fire('touchstart', touchEvent('touchstart', [finger(4, 100, 445)]));
+    check('a new finger takes the stick from one no longer on the surface', state().startsWith('-1,0 '), state());
+    advance(300);
+    stick.fire('touchend', touchEvent('touchend', [], [finger(4, 100, 445)]));
+    face.fire('touchstart', touchEvent('touchstart', [finger(5, 180, 170)]));
+    check('one on a neighboring button lets go of the button the lost finger held', state() === '0,0 1,6', state());
+    face.fire('touchend', touchEvent('touchend', [], [finger(5, 180, 170)]));
+    l2.fire('touchstart', touchEvent('touchstart', [finger(6, 60, 125)]));
+    l2.fire('touchend', touchEvent('touchend', [], [finger(6, 60, 125)]));
+    check('and each control is at rest once the new finger lifts', state() === '0,0 ', state());
+
+    for (const [name, leave] of [
+        ['blurred', () => { for (const l of windowListeners.blur ?? []) l({ type: 'blur' }); }],
+        ['hidden', () => {
+            Object.assign(document, { visibilityState: 'hidden' });
+            for (const l of documentListeners.visibilitychange ?? []) l({ type: 'visibilitychange' });
+            Object.assign(document, { visibilityState: 'visible' });
+        }],
+    ] satisfies Array<[string, () => void]>) {
+        hold();
+        leave();
+        check(`a page ${name} lets go of every control`, state() === '0,0 ' && controls('pressed').length === 0 &&
+              l2.children[0].style.height === '0%', state());
+        face.fire('touchend', touchEvent('touchend', [], [finger(2, 120, 220)]));
+    }
+
+    // A window can be blurred beside another one, with the fingers still on its page.
+    const blur = () => { for (const l of windowListeners.blur ?? []) l({ type: 'blur' }); };
+    const moveOn = (stickX: number) => {
+        const touches = [finger(1, stickX, 445), finger(2, 121, 220), finger(3, 60, 125)];
+        stick.fire('touchmove', touchEvent('touchmove', touches, [touches[0]]));
+        l2.fire('touchmove', touchEvent('touchmove', touches, [touches[2]]));
+        face.fire('touchmove', touchEvent('touchmove', touches, [touches[1]]));
+    };
+    hold();
+    blur();
+    moveOn(100);
+    check('a finger still down after a blur has its control again once it moves',
+          state() === '-1,0 0,6' && controls('pressed').length === 3, state());
+    stick.fire('touchend', touchEvent('touchend', [], [finger(1, 100, 445)]));
+    l2.fire('touchend', touchEvent('touchend', [], [finger(3, 60, 125)]));
+    face.fire('touchend', touchEvent('touchend', [], [finger(2, 121, 220)]));
+    check('and lets go of it as it lifts, clicking nothing', state() === '0,0 ' && controls('pressed').length === 0, state());
+
+    stick.fire('touchstart', touchEvent('touchstart', [finger(1, 190, 445)]));
+    stick.fire('touchstart', touchEvent('touchstart', [finger(1, 190, 445), finger(7, 100, 445)], [finger(7, 100, 445)]));
+    blur();
+    stick.fire('touchmove', touchEvent('touchmove', [finger(1, 190, 445), finger(7, 102, 445)], [finger(7, 102, 445)]));
+    check('a second finger on the stick does not take it', state() === '0,0 ', state());
+    stick.fire('touchend', touchEvent('touchend', [], [finger(1, 190, 445), finger(7, 102, 445)]));
+
+    hold();
+    openPicker().modern.fire('click', {});
+    check('and so does a layout picked while they are held', state() === '0,0 ', state());
+    moveOn(100);
+    check('whose fingers hold nothing on the layout that is gone', state() === '0,0 ', state());
     await settle();
 }
 
