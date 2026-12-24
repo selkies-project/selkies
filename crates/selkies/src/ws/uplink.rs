@@ -120,6 +120,14 @@ impl Uplink {
         counter.to_be_bytes().to_vec()
     }
 
+    /// The payload of a ping this clock does not count, in the same order as those it does: its
+    /// pong is no round trip here, and it is never outstanding.
+    pub fn ping_apart(&mut self) -> Vec<u8> {
+        let counter = self.next_ping;
+        self.next_ping += 1;
+        counter.to_be_bytes().to_vec()
+    }
+
     /// Resolve one received pong against the clock; whether it matched a ping of ours.
     pub fn note_pong(&mut self, payload: &[u8], now: f64) -> bool {
         let Ok(bytes) = <[u8; 8]>::try_from(payload) else {

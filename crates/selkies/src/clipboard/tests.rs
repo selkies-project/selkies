@@ -64,7 +64,7 @@ impl Log for Recorder {
 static RECORDER: Recorder = Recorder {
     lines: Mutex::new(Vec::new()),
 };
-/// Tests that read the log, or run a monitor loop, take turns.
+/// Tests that read the log, write a line one of them counts, or run a monitor loop, take turns.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn record_logs() {
@@ -831,6 +831,7 @@ async fn dispatch_writes_a_flavor_set_as_the_markup_with_every_flavor_offered() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn multipart_transfers_are_bounded_and_one_at_a_time() {
+    let _serial = SERIAL.lock().await;
     let comp = FakeCompositor::new();
     let h = wayland_handler(controller(), comp.clone(), true);
     h.on_message(
@@ -2398,6 +2399,75 @@ async fn a_writes_edge_is_spent_even_when_its_read_came_back_empty() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_transfers_chunks_are_said_once_at_most() {
+    let _serial = SERIAL.lock().await;
+    record_logs();
+    let h = wayland_handler(controller(), FakeCompositor::new(), true);
+    for (start, said) in [
+        (
+            format!("cws,big,{}", super::verbs::MULTIPART_MAX_BYTES + 1),
+            0,
+        ),
+        ("cws,other,4".to_string(), 1),
+    ] {
+        clear_logs();
+        h.on_message(1, &start).await;
+        for _ in 0..50 {
+            h.on_message(1, &format!("cwd,big,{}", BASE64.encode(b"abc")))
+                .await;
+        }
+        h.on_message(1, "cwe,big").await;
+        assert_eq!(lines_with("Ignoring mismatched").len(), said, "{start}");
+    }
+    let off = Clipboard::new(
+        controller(),
+        FakeSession::wayland(false, "wayland-1"),
+        Some(FakeCompositor::new()),
+        policy("out", true),
+    );
+    clear_logs();
+    off.on_message(1, "cws,big,4").await;
+    off.on_message(1, "cwd,big,YWJj").await;
+    off.on_message(1, "cwe,big").await;
+    assert!(lines_with("Ignoring mismatched").is_empty());
+    assert_eq!(lines_with("Rejecting multi-part").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_with_nothing_in_it_is_no_copy() {
+    let _serial = SERIAL.lock().await;
+    record_logs();
+    let host = controller();
+    let comp = FakeCompositor::new();
+    let h = nested_handler(host.clone(), comp.clone(), true);
+    let task = tokio::spawn(h.clone().run_monitor());
+    let watch = watch_armed(&comp, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    comp.with_app(&[("text/plain", b"")]);
+    watch.mimes(vec!["text/plain".into()]);
+    eventually("the empty text is read", || {
+        !comp.app_reads.lock().is_empty()
+    })
+    .await;
+    let svg: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
+    comp.with_app(&[("image/svg+xml", svg)]);
+    eventually("the copy is sent", || !host.payloads(1).is_empty()).await;
+    assert_eq!(
+        host.payloads(1),
+        vec![Payload::binary("image/svg+xml", svg)],
+        "an owner not settled yet is read again, and empties no client's clipboard"
+    );
+    let reads = comp.app_reads.lock().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        comp.app_reads.lock().len(),
+        reads,
+        "a read that found the copy is the last"
+    );
+    stop_monitor(&h, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn typing_with_nothing_to_restore_leaves_no_cached_text() {
     let (h, comp) = typing_handler(None, false);
     let keys = FakeKeys::new(&[], None);
@@ -2471,6 +2541,7 @@ async fn a_watch_is_armed_again_when_its_compositor_returns_on_the_same_socket()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reset_abandons_the_transfer_in_progress() {
+    let _serial = SERIAL.lock().await;
     let comp = FakeCompositor::new();
     let h = wayland_handler(controller(), comp.clone(), true);
     h.on_message(1, "cws,t1,2").await;
@@ -2483,6 +2554,7 @@ async fn a_reset_abandons_the_transfer_in_progress() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_in_one_message_ends_the_transfer_in_progress() {
+    let _serial = SERIAL.lock().await;
     let comp = FakeCompositor::new();
     let h = wayland_handler(controller(), comp.clone(), true);
     h.on_message(1, "cws,t1,5").await;

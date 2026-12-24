@@ -231,6 +231,9 @@ pub struct FilesState {
     pub(crate) chunked: Mutex<HashMap<PathBuf, ChunkState>>,
     /// Folder packs run at most two at a time: each stages a full copy of the folder on disk.
     pub(crate) archive_pool: Arc<tokio::sync::Semaphore>,
+    /// The audio capture of the recording in progress. A start and a stop each hold the lock
+    /// from the recorder's state they read to the end of their work, so a stop never ends the
+    /// audio of a recording that is starting.
     pub(crate) recording_audio: tokio::sync::Mutex<Option<pcmflux::AudioCapture>>,
     pub(crate) hooks: Mutex<Hooks>,
     pub(crate) print_watching: AtomicBool,

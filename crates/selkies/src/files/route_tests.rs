@@ -806,6 +806,49 @@ async fn recording_status_reports_none_before_any_recording() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A stop the recorder refuses, as it does one of a recording that took no frame, still ends the
+/// audio capture that ran for that recording.
+#[tokio::test]
+async fn a_refused_stop_ends_the_recording_audio() {
+    let root = scratch("selkies-recording-audio");
+    let server = state(&root, Arc::new(Recorder::default()));
+    *server.recording_audio.lock().await = Some(pcmflux::AudioCapture::new());
+    let (status, _, _) = call(
+        &server,
+        Who::Controller,
+        Method::DELETE,
+        "/recording",
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(server.recording_audio.lock().await.is_none());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A stop that arrives while a recording starts waits for the start, so it never takes the audio
+/// of a recording the recorder does not know yet.
+#[tokio::test]
+async fn a_stop_waits_for_the_start_in_progress() {
+    let root = scratch("selkies-recording-race");
+    let server = state(&root, Arc::new(Recorder::default()));
+    let starting = server.recording_audio.lock().await;
+    let mut stop = Box::pin(call(
+        &server,
+        Who::Controller,
+        Method::DELETE,
+        "/recording",
+        &[],
+        Body::empty(),
+    ));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut stop).await;
+    assert!(early.is_err(), "the stop answered during the start");
+    drop(starting);
+    assert_eq!(stop.await.0, StatusCode::CONFLICT);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A recording a request names is an MP4: a name without the extension, with another, or that
 /// a link in the tree resolves to another's is refused before anything is made. An MP4's name
 /// in any case of the letters goes on to pixelflux, which the test below sees.

@@ -14,12 +14,15 @@ use bytes::Bytes;
 use serde_json::{Value as Json, json};
 
 use crate::core::PRIMARY_DISPLAY;
+use crate::ws::client::Frame;
 use crate::ws::client::testing::FakeSocket;
 use crate::ws::clock_tests::{advance, reset_clock};
 use crate::ws::host::{CaptureHandle, KeyFrameCause, TokenEntry};
 use crate::ws::protocol::{gzip_frame, still_message};
 use crate::ws::relay::RelayHost;
+use crate::ws::steer::CongestionSteer;
 use crate::ws::testkit::*;
+use crate::ws::trains::{PathTrains, TrainTick};
 
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -504,6 +507,87 @@ async fn padding_is_pinged_only_with_no_frame_awaiting_its_ack() {
         "nothing awaits an ack any more"
     );
     relay.set_padding(0.0, 0.0);
+}
+
+/// A train goes out between two pings, whose pongs tell the link how far the path spread it, and
+/// the run's next follows them.
+#[tokio::test]
+async fn a_train_is_read_by_the_pongs_around_it() {
+    let rig = Rig::new();
+    let mut owner = rig.owner("a").await;
+    settle().await;
+    rig.primary_capture().deliver(1, 1, true);
+    settle().await;
+    owner.say("CLIENT_FRAME_ACK 1 0").await;
+    let link = rig.service.link(PRIMARY_DISPLAY).unwrap();
+    let relay = {
+        let reg = rig.service.reg.lock();
+        reg.relays
+            .get(PRIMARY_DISPLAY)
+            .and_then(|group| group.get(&owner.id()).cloned())
+            .expect("the owner's relay")
+    };
+    let mut steer = CongestionSteer::default();
+    let tick = TrainTick {
+        target_kbps: 800.0,
+        ceiling_kbps: 8000.0,
+        content_bps: Some(0.0),
+        queue_s: 0.0,
+        padded: false,
+        back_s: 0.0,
+        least: 1200,
+        most: 11_584,
+        now: 1.0,
+    };
+    let run = PathTrains::default().tick(&mut steer, tick).0;
+    link.lock().link_trains.run = run;
+    let counted = |link: &crate::ws::link::DisplayLink| (link.sent_bytes, link.pad_bytes);
+    let before = counted(&link.lock());
+    let had = owner.page.sent.lock().len();
+    relay.send_train(run.unwrap().bytes);
+    settle().await;
+    let sent: Vec<_> = owner.page.sent.lock()[had..].to_vec();
+    let [
+        Frame::Ping(ahead),
+        Frame::Binary(train),
+        Frame::Ping(behind),
+    ] = &sent[..]
+    else {
+        panic!("a ping, the train, a ping: {sent:?}");
+    };
+    assert!(train.len() == 2000 && train[0] == 0x07);
+    let counter = u64::from_be_bytes(ahead[..].try_into().unwrap());
+    assert!(
+        !owner.client().uplink.lock().ping_outstanding(counter),
+        "its pings are no lag of the frames'"
+    );
+    owner.client().note_pong(ahead);
+    owner.client().note_pong(behind);
+    settle().await;
+    let sent: Vec<_> = owner.page.sent.lock()[had + 3..].to_vec();
+    let [
+        Frame::Ping(ahead),
+        Frame::Binary(train),
+        Frame::Ping(behind),
+    ] = &sent[..]
+    else {
+        panic!("the next train between two pings: {sent:?}");
+    };
+    assert_eq!(train.len(), 4000);
+    owner.client().note_pong(ahead);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    owner.client().note_pong(behind);
+    settle().await;
+    assert!(
+        link.lock().link_trains.ended.is_some(),
+        "spread, the run ends"
+    );
+    assert_eq!(
+        counted(&link.lock()),
+        before,
+        "the next frame's ack claims none of it"
+    );
+    assert_eq!(owner.page.sent.lock().len(), had + 6);
 }
 
 #[tokio::test]

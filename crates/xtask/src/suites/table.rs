@@ -311,6 +311,7 @@ pub static SUITES: &[Suite] = &[
             "striped",
             "sink",
             "gesture",
+            "pause",
             "wasm",
             "output",
         ],

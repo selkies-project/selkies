@@ -31,13 +31,16 @@ export const BROWSER_ARGS: readonly string[] = [
 ];
 
 /**
- * GStreamer's hardware VP8 decoders, ranked out of the suites' WebKit so it
- * decodes VP8 as CI's GPU-less runners do: ranked above vp8dec, they would
- * paint WebRTC VP8 with GStreamer's default matrix for its size whatever its
- * RTP color space declares, a WebKit fault that fails the color checks on a
- * host with NVDEC or VA-API.
+ * GStreamer's hardware VP8 and H.264 decoders, ranked out of the suites'
+ * WebKit so it decodes both as CI's GPU-less runners do. Ranked above vp8dec,
+ * the VP8 ones would paint WebRTC VP8 with GStreamer's default matrix for its
+ * size whatever its RTP color space declares, a WebKit fault that fails the
+ * color checks on a host with NVDEC or VA-API. The H.264 ones stand in a
+ * plugin registry cached while the GPU could be seen: hidden since
+ * (`CUDA_VISIBLE_DEVICES=`), they cannot open, and WebKit tells the page it
+ * decodes no H.264 at all.
  */
-const WEBKIT_SOFTWARE_VP8 = 'nvvp8dec:0,vavp8dec:0,v4l2slvp8dec:0';
+const WEBKIT_SOFTWARE_DECODERS = ['vp8', 'h264'].flatMap((c) => [`nv${c}dec:0`, `va${c}dec:0`, `v4l2sl${c}dec:0`]).join(',');
 
 /**
  * A headless Chromium: Playwright's own, or the system Chrome `E2E_CHROME`
@@ -101,7 +104,7 @@ export function launchBrowser(engine: Engine = 'chromium', firefoxPrefs: Record<
             throw new Error('GStreamer has no opengl plugin, so WebKit would paint through its software fallback sink; '
                 + 'install gstreamer1.0-gl (playwright install --with-deps webkit)');
         }
-        const ranks = [process.env.GST_PLUGIN_FEATURE_RANK ?? '', WEBKIT_SOFTWARE_VP8].filter(Boolean).join(',');
+        const ranks = [process.env.GST_PLUGIN_FEATURE_RANK ?? '', WEBKIT_SOFTWARE_DECODERS].filter(Boolean).join(',');
         return webkit.launch({ headless: true, env: { ...process.env, GST_PLUGIN_FEATURE_RANK: ranks } });
     }
     return launchChromium();

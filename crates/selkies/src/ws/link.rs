@@ -62,6 +62,7 @@ use crate::ws::steer::{
     CongestionSteer, LinkAllowance, LinkProbeTick, PathProbe, RateHold, SteerTick,
     peak_ceiling_kbps,
 };
+use crate::ws::trains::{PathTrains, TrainTick};
 use crate::ws::uplink::FloorHistory;
 
 /// How much stream may stand queued past the path's own round trip before the gate stops a
@@ -99,6 +100,9 @@ pub const LINK_UNANSWERED_MIN_S: f64 = 1.0;
 pub const LINK_SILENT_BOUNDS: f64 = 2.0;
 /// Bytes a frame carries for its crossing time to tell what the path carries.
 pub const LINK_MEASURE_BYTES: u64 = 4096;
+/// The longest train of padding a socket is written: eight segments, within the window TCP opens
+/// again with after an idle moment, past which the rest leaves a round trip later.
+pub const TRAIN_MOST: usize = 8 * 1448;
 /// How long the largest frame a link has sent is kept for a peak's ceiling, at least
 /// (`DisplayLink::largest_frame`).
 pub const FRAME_WINDOW_S: f64 = 60.0;
@@ -250,6 +254,8 @@ pub struct DisplayLink {
     pub link_probe: Option<PathProbe>,
     /// The padding the probe last asked of the owner's relay, in bits per second.
     pub link_padding: f64,
+    /// The trains that ask a cut path whether it widened.
+    pub link_trains: PathTrains,
     /// The sounding of the path the probe's padding carries (`ws::sounding`).
     pub sounding: Sounding,
     /// What the gate did, as its log lines say it.
@@ -576,6 +582,7 @@ impl DisplayLink {
         self.link_path_stand = None;
         self.link_shared_from_ms = None;
         self.link_probe = None;
+        self.link_trains = PathTrains::default();
         self.sounding = Sounding::default();
     }
 
@@ -821,6 +828,8 @@ pub struct SteerOutcome {
     /// The padding the owner's relay writes until the tick after next, in bits per second;
     /// `None` where the probe was not asked (the page never sent `_pad,1`).
     pub pad_bps: Option<f64>,
+    /// The bytes of the train of padding the owner's relay writes now (`ws::trains`).
+    pub train: Option<usize>,
 }
 
 /// Whether a display's owner may be padded: it sent `_pad,1`, and it streams (its video is
@@ -829,6 +838,8 @@ pub struct SteerOutcome {
 pub struct PadPermit {
     pub announced: bool,
     pub streaming: bool,
+    /// How long its way back holds what it sends, in s (`Client::held_back`).
+    pub back_s: f64,
 }
 
 impl DisplayLink {
@@ -962,7 +973,8 @@ impl DisplayLink {
                     queue_s: Some(0.0),
                     offered_bps: offered,
                 };
-                outcome.pad_bps = self.probe_path(display_id, now, last_tick, tick, pad);
+                (outcome.pad_bps, outcome.train) =
+                    self.probe_path(display_id, now, last_tick, tick, pad);
             }
             return outcome;
         }
@@ -1282,12 +1294,13 @@ impl DisplayLink {
             queue_s: Some(queue_s),
             offered_bps,
         };
-        let pad_bps = self.probe_path(display_id, now, last_tick, tick, pad);
+        let (pad_bps, train) = self.probe_path(display_id, now, last_tick, tick, pad);
         let cc_rate = self.keep_rate(rate, now);
         let mut outcome = SteerOutcome {
             cc_rate,
             applied_kbps: None,
             pad_bps,
+            train,
         };
         if rate != current.round() {
             let why = if restored {
@@ -1344,7 +1357,8 @@ impl DisplayLink {
     }
 
     /// The padding a display's owner is to be written through the next tick, where its
-    /// `PathProbe` asks for it; `None` where the page never sent `_pad,1`. A capped CRF
+    /// `PathProbe` asks for it, and the train that asks a path it does not pad whether it
+    /// widened; `None` where the page never sent `_pad,1`. A capped CRF
     /// display whose peak a queue has shown its path (a landing, a cut) is padded again only
     /// once content has filled that peak: over most paths its ceiling stands past what they
     /// carry, and a probe on a timer, as a constant rate's target under its ceiling takes,
@@ -1359,7 +1373,7 @@ impl DisplayLink {
         last_tick: f64,
         tick: ProbeTick,
         pad: PadPermit,
-    ) -> Option<f64> {
+    ) -> (Option<f64>, Option<usize>) {
         let ProbeTick {
             ceiling,
             rate,
@@ -1378,10 +1392,11 @@ impl DisplayLink {
             .filter(|_| span > 0.0)
             .map(|offered| (offered - (pad_sent - pad_then) as f64 * 8.0 / span).max(0.0));
         if !pad.announced {
-            return None;
+            return (None, None);
         }
         let held = self.link_steer.as_ref().is_some_and(|s| now < s.hold_until);
-        let mut bps = if self.capped && self.peak_settled {
+        let settled = self.capped && self.peak_settled;
+        let mut bps = if settled {
             if let Some(probe) = self.link_probe.as_mut() {
                 probe.padding = false;
             }
@@ -1410,7 +1425,37 @@ impl DisplayLink {
             self.sounding.armed_until = now + sounding::ARMED_S;
         }
         self.link_padding = bps;
-        Some(bps)
+        let mut train = None;
+        if let Some(steer) = self
+            .link_steer
+            .as_mut()
+            .filter(|_| pad.streaming && !settled)
+        {
+            let (run, widened) = self.link_trains.tick(
+                steer,
+                TrainTick {
+                    target_kbps: rate,
+                    ceiling_kbps: ceiling,
+                    content_bps,
+                    queue_s: queue_s.unwrap_or(0.0),
+                    padded: bps > 0.0,
+                    back_s: pad.back_s,
+                    least: crate::ws::relay::PAD_CHUNK_MIN,
+                    most: TRAIN_MOST,
+                    now,
+                },
+            );
+            if run.is_some() {
+                self.link_trains.run = run;
+                train = run.map(|run| run.bytes);
+            }
+            if widened {
+                self.link_probe
+                    .get_or_insert_with(PathProbe::default)
+                    .carried(now);
+            }
+        }
+        (Some(bps), train)
     }
 }
 
@@ -2837,6 +2882,7 @@ mod tests {
                 pad: PadPermit {
                     announced,
                     streaming: true,
+                    back_s: 0.0,
                 },
                 acked_bytes: 0.0,
                 pad_bps: 0.0,
@@ -4116,6 +4162,7 @@ mod tests {
         let pad = PadPermit {
             announced: true,
             streaming: true,
+            back_s: 0.0,
         };
         let (mut acked, mut pad_bps) = (0.0, 0.0);
         let most = std::cell::Cell::new(0.0f64);

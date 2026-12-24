@@ -139,11 +139,11 @@ pub fn verb_of(msg: &str) -> Option<&'static Verb> {
     VERBS.iter().find(|v| v.name == name)
 }
 
-/// A person at work through a page: a key pressed, the pointer moved or pressed, a gamepad's
-/// button, an IME's text. Key releases, a blur's resets, a gamepad's axes, which a drifting
-/// stick or trigger moves on its own, and what a page sends by itself (acks, stats, sizes) are
-/// none of it.
-pub const PAGE_USE_PREFIXES: &[&str] = &["kd,", "m,", "m2,", "js,b,", "co,"];
+/// A person at work through a page: a key pressed, the pointer or a pen moved or pressed, a
+/// gamepad's button, an IME's text. Key releases, a blur's resets, a gamepad's axes, which a
+/// drifting stick or trigger moves on its own, and what a page sends by itself (acks, stats,
+/// sizes) are none of it.
+pub const PAGE_USE_PREFIXES: &[&str] = &["kd,", "m,", "m2,", "pn,", "js,b,", "co,"];
 
 /// Whether `msg` starts with any of `prefixes`.
 pub fn starts_with_any(msg: &str, prefixes: &[&str]) -> bool {
@@ -383,6 +383,13 @@ mod tests {
         );
         assert_eq!(admit("kd,97", &shared, false, true), Admission::Allowed);
         assert!(page_put_to_use("kd,97") && !page_put_to_use("ku,97"));
+    }
+
+    /// A pen's moves go out as `pn` where a mouse's go out as `m`, so a page drawn on with one is
+    /// as much in use as a page a mouse moves over.
+    #[test]
+    fn a_pen_puts_its_page_to_use() {
+        assert!(page_put_to_use("pn,100,50,0.5,30,-20,370,1,0"));
     }
 
     fn names(filter: impl Fn(&Verb) -> bool) -> Vec<&'static str> {

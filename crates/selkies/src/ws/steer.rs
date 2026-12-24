@@ -150,6 +150,9 @@ pub struct CongestionSteer {
     pub capacity_kbps: Option<f64>,
     /// When the capacity was read: a cut's delivery or a landing's.
     capacity_at: f64,
+    /// Whether trains of padding read the capacity (`widen`), which the climb goes to at
+    /// `START_STEP`.
+    widened: bool,
     /// Whether the still screen's probe after a landing's reading is still to be skipped.
     probe_owed: bool,
     cruise_kbps: Option<f64>,
@@ -488,7 +491,12 @@ impl CongestionSteer {
         }
         let mut raised = match self.capacity_kbps {
             Some(capacity) if current < capacity * Self::NEAR => {
-                (current * Self::STEP.powf(dt)).min(capacity)
+                let step = if self.widened {
+                    Self::START_STEP
+                } else {
+                    Self::STEP
+                };
+                (current * step.powf(dt)).min(capacity)
             }
             Some(_) => current * Self::STEP_NEAR.powf(dt),
             None if !self.congested => current * Self::START_STEP.powf(dt),
@@ -575,6 +583,7 @@ impl CongestionSteer {
         self.capacity_kbps = Some(kbps);
         self.capacity_at = now;
         self.probe_owed = true;
+        self.widened = false;
         self.cruise_kbps = None;
         self.restore_kbps = None;
         self.hold_until = now;
@@ -736,6 +745,32 @@ impl CongestionSteer {
         self.drain_until = self.drain_until.min(now);
         self.strikes = 0;
         self.congested = false;
+    }
+
+    /// Whether trains read the path as widened since its last queue (`widen`).
+    pub fn widened(&self) -> bool {
+        self.widened
+    }
+
+    /// Take `kbps`, which trains of padding crossed the path at (`ws::trains`), for its capacity:
+    /// the climb to it, and a still screen's padding, ask the path to sustain it.
+    pub fn widen(&mut self, kbps: f64, now: f64) {
+        self.forget_wall();
+        self.landed_until = 0.0;
+        self.landed_cap = None;
+        self.cap_probing = false;
+        self.cap_fill_since = None;
+        self.probe_owed = false;
+        self.capacity_kbps = Some(kbps);
+        self.capacity_at = now;
+        self.widened = true;
+    }
+
+    /// Have a still screen's padding ask past the capacity as once it is old (`FRESH_S`): the path
+    /// may have widened, by trains that do not tell its rate (`ws::trains`).
+    pub fn doubt_capacity(&mut self) {
+        self.probe_owed = false;
+        self.capacity_at = f64::NEG_INFINITY;
     }
 
     /// Learn from a queue backoff the stream forced at `current` kbps while the path delivered
@@ -907,6 +942,7 @@ impl CongestionSteer {
 
     fn queue_backoff(&mut self, current: f64, delivered_kbps: f64, queue_s: f64, now: f64) -> f64 {
         self.congested = true;
+        self.widened = false;
         if self.wall_kbps.is_none() {
             self.landed_until = 0.0;
         }
@@ -1497,6 +1533,44 @@ pub(crate) mod tests {
             ceiling(&mut steer, 11.0, start, 0.0, 4_000_000.0),
             2.0 * START_KBPS,
             "climbs as at the start, past the old path's capacity, hold and drain"
+        );
+    }
+
+    /// Once widened, a target climbs to what the trains read as to a capacity, and a still
+    /// screen's padding goes.
+    #[test]
+    fn a_widened_path_ends_the_wait_on_the_capacity_a_cut_read() {
+        let mut steer = CongestionSteer::default();
+        let cut = tick(
+            &mut steer,
+            8000.0,
+            1_000_000.0,
+            0.0,
+            10.0,
+            Some(0.1),
+            Some(8e6),
+        );
+        assert!(cut < 1000.0 && steer.holds_padding(950.0, 20.0));
+        assert!(!steer.holding(20.0));
+        assert_eq!(
+            tick(&mut steer, cut, 0.6e6, 0.0, 19.0, Some(0.0), Some(0.6e6)),
+            850.0,
+            "the drain is over"
+        );
+        steer.widen(6000.0, 20.0);
+        assert!(!steer.holds_padding(950.0, 20.0));
+        let climbed = tick(
+            &mut steer,
+            950.0,
+            700_000.0,
+            0.0,
+            21.0,
+            Some(0.0),
+            Some(0.7e6),
+        );
+        assert!(
+            (climbed - 950.0 * CongestionSteer::START_STEP.powi(2)).abs() < 1.0,
+            "at START_STEP, not STEP_NEAR: {climbed}"
         );
     }
 

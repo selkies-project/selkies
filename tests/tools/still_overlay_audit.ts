@@ -17,11 +17,10 @@
  * starts the canvas over. The canvas is sized, put in the page and given a
  * context only by the first tile; it sits at the shown sink's box above it,
  * takes no pointer, and shows only while it holds a tile and a sink is shown. Over a `<video>` sink
- * that has presented no frame of its stream, tiles are drawn only once it presents one, and a
- * reset before that frame drops them. A tile decodes as an `ImageBitmap`, or as an `<img>` whose URL
+ * that has presented no frame of its stream, tiles and their refresh ends wait until it presents
+ * one, and a reset before that frame drops both. A tile decodes as an `ImageBitmap`, or as an `<img>` whose URL
  * is let go once decoded, or as a bitmap where the page refuses `blob:` images. The canvas, its context,
- * the decoder, and the observers are stand-ins: the context keeps which tile
- * covers each pixel.
+ * the decoder, and the observers are stand-ins. The context keeps which tile covers each pixel.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -183,9 +182,12 @@ overlay.receive(parts(tile(13, 0, 0, 16, 16, 'cut'), 9)[0]);
 for (const p of parts(tile(13, 16, 0, 16, 16, 'p1', true), 9)) overlay.receive(p);
 await land();
 check('a tile in parts waits for the rest of its refresh, and a first part drops an unfinished message', decoded === asked0 + 1 && at(16, 0) === 'old', [decoded - asked0, at(16, 0)]);
-const end = new DataView(new ArrayBuffer(6));
-end.setUint8(0, 8); end.setUint8(1, 5); end.setUint32(2, 13);
-overlay.receive(end.buffer);
+const end = (stamp: number): ArrayBuffer => {
+    const out = new DataView(new ArrayBuffer(6));
+    out.setUint8(0, 8); out.setUint8(1, 5); out.setUint32(2, stamp);
+    return out.buffer;
+};
+overlay.receive(end(13));
 await land();
 check('and is drawn once the server ends the refresh without its last tile', at(16, 0) === 'p1', at(16, 0));
 
@@ -241,6 +243,36 @@ presentedFrames++;
 for (const presented of frames.splice(0)) presented();
 await land();
 check('a reset before that first frame drops the tiles waiting for it', at(32, 0) === null, at(32, 0));
+
+presentedFrames = 0;
+overVideo.receive(message(2, 8, FRAME, []));
+const beforeFrame = decoded;
+overVideo.receive(tile(9, 0, 0, 32, 16, 'pending', true));
+overVideo.receive(clear(10, [16, 0, 16, 16]));
+overVideo.receive(end(9));
+await land();
+check('a server end before the first frame keeps the refresh waiting', decoded === beforeFrame && at(0, 0) === null, decoded - beforeFrame);
+presentedFrames++;
+for (const presented of frames.splice(0)) presented();
+await land();
+check('the first frame releases the ended refresh with the cleared blocks still clear',
+    at(0, 0) === 'pending' && at(16, 0) === null, [at(0, 0), at(16, 0)]);
+
+presentedFrames = 0;
+overVideo.receive(message(2, 11, FRAME, []));
+overVideo.receive(tile(12, 0, 0, 16, 16, 'discard', true));
+overVideo.receive(end(12));
+overVideo.receive(message(2, 13, FRAME, []));
+overVideo.receive(tile(14, 16, 0, 16, 16, 'next', true));
+overVideo.receive(end(12));
+presentedFrames++;
+for (const presented of frames.splice(0)) presented();
+await land();
+check('a reset drops a waiting refresh and a late end cannot flush another one',
+    at(0, 0) === null && at(16, 0) === null, [at(0, 0), at(16, 0)]);
+overVideo.receive(end(14));
+await land();
+check('only the matching end releases the new refresh', at(16, 0) === 'next', at(16, 0));
 
 /** The blobs behind the object URLs given out, until revoked. */
 const urls = new Map<string, Blob>();

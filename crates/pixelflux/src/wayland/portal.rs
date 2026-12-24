@@ -35,7 +35,8 @@
 //! through the user's own PipeWire socket. Mutter calls these interfaces private and keeps their
 //! `Version` while methods come and go, so the methods themselves are read by introspection. The
 //! virtual monitor is recorded as a platform monitor (`is-platform`), as the shell needs to treat
-//! it as its screen. Mutter takes the pointer's absolute position in the stream's pixels.
+//! it as its screen. Its scale travels with its size, as a tag on the stream
+//! (`pwcapture::scale_tag`). Mutter takes the pointer's absolute position in the stream's pixels.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -104,15 +105,20 @@ const MUTTER_METHODS: &[(&str, &[&str])] = &[
     (MUTTER_SC_SESSION, &["RecordVirtual", "Start", "Stop"]),
 ];
 
+/// A method Mutter's remote-desktop session has had since the release (50) whose virtual monitors
+/// take their scale from the stream (`pwcapture::scale_tag`), which no interface names.
+const MUTTER_SCALES: &[(&str, &[&str])] = &[(MUTTER_RD_SESSION, &["SetKeymap"])];
+
 /// Whether Mutter's own services on the session bus offer every method a direct session calls;
-/// the error names what is missing, or the step that refused.
+/// the error names what is missing, or the step that refused. The answer says whether that Mutter
+/// takes a virtual monitor's scale from its stream.
 ///
 /// The session interfaces exist only on a session, so a remote-desktop session and a
 /// screen-cast session linked to it are created to be read, on a connection of their own:
 /// neither adds a device or a monitor before `Start`, and Mutter, which refuses `Stop` to a
 /// session not started, removes both when that connection closes. Mutter refuses `CreateSession` while the shell inhibits
 /// remote access, as an ordinary desktop does, and that refusal is this answer.
-pub fn mutter_session_offered() -> Result<(), String> {
+pub fn mutter_session_offered() -> Result<bool, String> {
     zbus::block_on(async {
         let conn = Connection::session()
             .await
@@ -155,7 +161,9 @@ pub fn mutter_session_offered() -> Result<(), String> {
             )
         }
         .await;
-        lacking(&sessions?, &MUTTER_METHODS[2..])
+        let sessions = sessions?;
+        lacking(&sessions, &MUTTER_METHODS[2..])?;
+        Ok(lacking(&sessions, MUTTER_SCALES).is_ok())
     })
 }
 
@@ -1235,6 +1243,13 @@ mod tests {
             lacking(xml, &[(MUTTER_SC, &["CreateSession"])]),
             Err("Mutter lacks org.gnome.Mutter.ScreenCast.CreateSession".into())
         );
+        let session = |method| {
+            format!(
+                r#"<interface name="{MUTTER_RD_SESSION}"><method name="{method}"/></interface>"#
+            )
+        };
+        assert!(lacking(&session("SetKeymap"), MUTTER_SCALES).is_ok());
+        assert!(lacking(&session("NotifyKeyboardKeycode"), MUTTER_SCALES).is_err());
     }
 
     /// Mutter numbers its cursor modes where the portal sets bits, so each bit maps to its value.

@@ -997,9 +997,11 @@ impl Pacer {
         n as f64 <= self.credit
     }
 
-    /// Spend the credit of a padding packet of `n` bytes `padding_room` admitted.
+    /// Spend the credit of a padding packet of `n` bytes, what there is of it: a train
+    /// (`RtpSender::send_train`) sends more than `padding_room` admitted, and what it owed would
+    /// hold the audio and the frames behind it.
     pub fn take_padding(&mut self, n: usize) {
-        self.credit -= n as f64;
+        self.credit = (self.credit - n as f64).max(self.credit.min(0.0));
         self.stats.padding_bytes += n as u64;
     }
 
@@ -1485,6 +1487,14 @@ mod tests {
         );
         p.set_credit(0.0, now);
         assert!(!p.padding_room(1200, now), "without credit it admits none");
+        p.set_credit(1200.0, now);
+        for _ in 0..30 {
+            p.take_padding(1200);
+        }
+        assert_eq!(
+            p.credit, 0.0,
+            "a train owes nothing for what it sends past its credit"
+        );
         p.send(packet(), Class::Video, Some(1), now);
         p.set_credit(credit, now);
         assert!(
