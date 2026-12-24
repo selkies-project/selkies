@@ -30,7 +30,8 @@
 // and takes it again, and sound an embedder muted stays muted through it. The AudioContexts of the
 // sessions and the microphone captures before are let go of. A microphone the
 // user chose in the browser's own prompt is the one the reconnect opens, and a
-// gamepad's button held through a cut stays down.
+// gamepad's button held through a cut stays down. A microphone on by the
+// session's demand stays on over one only while it is still read.
 //
 // firefox runs the typing cut and the paused, hidden and late ones alone:
 // Gecko routes the worker socket through the page's thread.
@@ -45,6 +46,7 @@ import { CutRelay, cutState, HEIGHT, HOOKS, keycodes, longestSilence, longestSta
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin, type InputWatch } from '../lib/host.ts';
+import { demandOverReconnects, MIC_JS } from '../lib/microphone.ts';
 import { closeBrowser, waitWsVideo, within } from '../lib/stream.ts';
 import { BTN_A, decode, EV_KEY, padInitScript, shimEnv } from '../lib/uinput.ts';
 
@@ -564,6 +566,13 @@ test('microphone kept', () => relayed('microphone-kept', '', PROMPT_JS, async (r
     await turn(true);
     res.check('the control asks for none', (await opened(5)).at(4)?.asked === null, (await mics()).at(4));
 }));
+
+test('demand', () => relayed('demand', '', MIC_JS, (res, page, relay) => demandOverReconnects(res, page, async () => {
+    await sleep(500);
+    const from = await chunks(page);
+    relay.cut({ refuseS: 1 });
+    return until(async () => (await chunks(page)) > from + 20, 20);
+}), { SELKIES_MICROPHONE_ON_START: 'demand' }));
 
 test('pad held', () => {
     const shim = shimEnv('ws-cut-pad');

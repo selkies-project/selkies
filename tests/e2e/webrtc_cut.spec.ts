@@ -19,6 +19,7 @@
 // peer connection reads `disconnected` and then runs on takes keys again once
 // the connection is back, whether it healed in place or was replaced. The
 // microphone and the webcam that were on go out over a session started in place,
+// one on by the session's demand only while it is still read,
 // and the video and sound the user switched off stay off over it. A cut told
 // with a TCP reset, which reaches WebKit's page as an error and a close, is
 // answered with one new signaling socket. A session that starts in a hidden tab sends it
@@ -34,7 +35,7 @@ import { CutRelay, cutState, HEIGHT, HOOKS, keycodes, longestStall, pageNow, pos
 import { pulseSine, pulseUnload } from '../lib/desktop.ts';
 import { DASHBOARD_DIST, sleep, suiteOf } from '../lib/env.ts';
 import { Host, suitesBin, type InputWatch } from '../lib/host.ts';
-import { launchMic } from '../lib/microphone.ts';
+import { demandOverReconnects, launchMic } from '../lib/microphone.ts';
 import { PC_TAP_JS } from '../lib/page.ts';
 import { closeBrowser, waitWrVideo, within } from '../lib/stream.ts';
 
@@ -300,12 +301,12 @@ async function startAgain(page: Page, relay: CutRelay): Promise<Uplinks> {
 }
 
 /** A page of Chromium's with its fake microphone and camera, its signaling through a relay. */
-async function devices(label: string, run: (res: Checks, page: Page, relay: CutRelay, host: Host) => Promise<void>): Promise<void> {
+async function devices(label: string, run: (res: Checks, page: Page, relay: CutRelay, host: Host) => Promise<void>, env: Record<string, string> = {}): Promise<void> {
     const res = new Checks(`webrtc-cut-${label}`);
     const host = new Host(suiteOf(import.meta.filename));
     let relay: CutRelay | null = null;
     try {
-        const { port } = await host.start({ label, mode: 'webrtc', env: { SELKIES_STUN_HOST: '', SELKIES_TURN_REST_URI: '' } });
+        const { port } = await host.start({ label, mode: 'webrtc', env: { SELKIES_STUN_HOST: '', SELKIES_TURN_REST_URI: '', ...env } });
         relay = await CutRelay.start(RELAY_PORT, port);
         const [browser, page, errors] = await launchMic(`http://127.0.0.1:${RELAY_PORT}`, 'webrtc');
         try {
@@ -337,6 +338,12 @@ test('uplinks', () => devices('uplinks', async (res, page, relay) => {
     const after = await uplinks(page);
     res.check('both go out over it too', after.audio > 20 && after.video > 20, after);
 }));
+
+test('demand', () => devices('demand', (res, page, relay) => demandOverReconnects(res, page, async () => {
+    const { count } = await uplinks(page);
+    const again = await startAgain(page, relay);
+    return again.count > count && again.state === 'connected';
+}), { SELKIES_MICROPHONE_ON_START: 'demand' }));
 
 /** The media packets the page's last peer connection takes in two seconds, and whether its element is muted. */
 function taken(page: Page): Promise<{ audio: number; video: number; muted: boolean }> {

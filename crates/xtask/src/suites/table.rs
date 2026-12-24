@@ -449,6 +449,7 @@ pub static SUITES: &[Suite] = &[
             "contexts let go",
             "microphone kept",
             "pad held",
+            "demand",
         ],
         name: None,
     },
@@ -457,7 +458,7 @@ pub static SUITES: &[Suite] = &[
         tier: "e2e",
         timeout: 900,
         selectors: &[
-            "chromium", "firefox", "uplinks", "toggles", "reset", "hidden",
+            "chromium", "firefox", "uplinks", "demand", "toggles", "reset", "hidden",
         ],
         name: None,
     },

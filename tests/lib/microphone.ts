@@ -7,12 +7,13 @@
 // The microphone suites' browser and sound server: a Chromium page whose fake
 // audio device stands in for a microphone, the dashboard's pipeline control,
 // and the server's SelkiesVirtualMic read back through pactl.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 import type { Browser, BrowserContext, Page } from '@playwright/test';
 import { chromium } from '@playwright/test';
 
 import { BROWSER_ARGS } from './browsers.ts';
+import type { Checks } from './checks.ts';
 import { onPath } from './desktop.ts';
 import { sleep } from './env.ts';
 import { within } from './stream.ts';
@@ -75,6 +76,29 @@ export const statuses = async (page: Page): Promise<unknown[]> => {
     return Array.isArray(got) ? got.map((v): unknown => v) : [];
 };
 export const waitStatus = (page: Page, value: boolean, timeoutS = 20): Promise<boolean> => waitFor(async () => (await statuses(page)).at(-1) === value, timeoutS, 0.25);
+
+/**
+ * A microphone on by the session's demand, over two reconnects `startAgain`
+ * makes: it stays on where the application goes on recording, and goes off
+ * where that ended meanwhile, though no session tells the page so.
+ */
+export async function demandOverReconnects(res: Checks, page: Page, startAgain: () => Promise<boolean>): Promise<void> {
+    const recorder = spawn('parec', [`--device=${VIRTUAL_MIC}`, '--raw'], { stdio: 'ignore' });
+    try {
+        res.check('an application recording turns the microphone on', await waitStatus(page, true), await statuses(page));
+        res.check('the page connects again', await startAgain());
+        // Past the ten seconds a session has to ask again.
+        await sleep(12_000);
+        res.check('a microphone still recorded stays on', (await statuses(page)).at(-1) === true, await statuses(page));
+        const again = startAgain();
+        await sleep(500);
+        recorder.kill();
+        res.check('and again', await again);
+        res.check('one nothing records any more goes off', await waitStatus(page, false, 14), await statuses(page));
+    } finally {
+        recorder.kill();
+    }
+}
 
 /**
  * The full Chromium build (new headless mode) or the system Chrome E2E_CHROME
