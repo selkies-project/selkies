@@ -727,6 +727,36 @@ struct De265Backend {
     planes: Vec<u8>,
 }
 
+/// libde265's own picture buffers, refused where the conformance window has a negative offset.
+/// Before commit 956cd8c0 libde265 takes a pair of offsets whose sum wraps, and hands out
+/// planes that start and end past the picture's own.
+unsafe extern "C" fn de265_get_buffer(
+    ctx: *mut codec_sys::de265::de265_decoder_context,
+    spec: *mut codec_sys::de265::de265_image_spec,
+    image: *mut codec_sys::de265::de265_image,
+    userdata: *mut c_void,
+) -> c_int {
+    // SAFETY: libde265 passes the picture's description, and its default functions are static.
+    unsafe {
+        let crop = &*spec;
+        if [
+            crop.crop_left,
+            crop.crop_right,
+            crop.crop_top,
+            crop.crop_bottom,
+        ]
+        .iter()
+        .any(|&offset| offset < 0)
+        {
+            return 0;
+        }
+        let default = &*codec_sys::de265::de265_get_default_image_allocation_functions();
+        default
+            .get_buffer
+            .map_or(0, |get| get(ctx, spec, image, userdata))
+    }
+}
+
 impl Drop for De265Backend {
     fn drop(&mut self) {
         unsafe { codec_sys::de265::de265_free_decoder(self.ctx) };
@@ -742,6 +772,9 @@ impl De265Backend {
         }
         unsafe {
             de265_set_parameter_bool(ctx, DE265_DECODER_PARAM_BOOL_SEI_CHECK_HASH, 0);
+            let mut buffers = *de265_get_default_image_allocation_functions();
+            buffers.get_buffer = Some(de265_get_buffer);
+            de265_set_image_allocation_functions(ctx, &mut buffers, ptr::null_mut());
             de265_start_worker_threads(ctx, 2);
         }
         Ok(Self {
@@ -1202,6 +1235,100 @@ mod tests {
                 matches!(&err, DecodeError::Corrupt(why) if why.contains(refusal)),
                 "{}: {err:?}",
                 codec.name()
+            );
+        }
+    }
+
+    /// The bits of an H.265 parameter set: fixed-width fields and Exp-Golomb codes.
+    #[derive(Default)]
+    struct Bits(Vec<bool>);
+
+    impl Bits {
+        fn u(mut self, width: u32, value: u64) -> Self {
+            self.0
+                .extend((0..width).rev().map(|bit| value >> bit & 1 == 1));
+            self
+        }
+
+        fn ue(self, value: u64) -> Self {
+            let width = (value + 1).ilog2();
+            self.u(width, 0).u(width + 1, value + 1)
+        }
+
+        /// The NAL unit of these bits and `tail`, start code first.
+        fn nal(self, kind: u8, tail: &[u8]) -> Vec<u8> {
+            let mut bits = self.u(1, 1).0;
+            bits.resize(bits.len().next_multiple_of(8), false);
+            let payload = bits
+                .chunks(8)
+                .map(|byte| {
+                    byte.iter()
+                        .fold(0, |value, &bit| value << 1 | u8::from(bit))
+                })
+                .chain(tail.iter().copied());
+            let mut unit = vec![0, 0, 0, 1, kind << 1, 1];
+            let mut zeros = 0;
+            for byte in payload {
+                if zeros >= 2 && byte <= 3 {
+                    unit.push(3);
+                    zeros = 0;
+                }
+                unit.push(byte);
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+            }
+            unit
+        }
+    }
+
+    /// An H.265 key frame of 64x64 whose conformance window has these offsets: left, right, top,
+    /// and bottom, in chroma samples.
+    fn h265_key_frame(window: [u64; 4]) -> Vec<u8> {
+        let profile = |bits: Bits| bits.u(8, 1).u(32, 0x6000_0000).u(4, 9).u(44, 0).u(8, 120);
+        let vps = profile(
+            Bits::default()
+                .u(4, 0)
+                .u(2, 3)
+                .u(9, 0)
+                .u(1, 1)
+                .u(16, 0xffff),
+        );
+        let vps = vps.u(1, 1).ue(0).ue(0).ue(0).u(6, 0).ue(0).u(2, 0);
+        let sps = profile(Bits::default().u(7, 0).u(1, 1));
+        let sps = window
+            .iter()
+            .fold(sps.ue(0).ue(1).ue(64).ue(64).u(1, 1), |sps, &v| sps.ue(v));
+        let sps = sps.ue(0).ue(0).ue(4).u(1, 1).ue(0).ue(0).ue(0);
+        let sps = sps.ue(0).ue(1).ue(0).ue(1).ue(0).ue(0);
+        let sps = sps.u(4, 0).ue(0).u(5, 0);
+        let pps = Bits::default().ue(0).ue(0).u(7, 0).ue(0).ue(0).ue(0);
+        let pps = pps.u(3, 0).ue(0).ue(0).u(10, 0).ue(0).u(2, 0);
+        let slice = Bits::default().u(2, 0b10).ue(0).ue(2).ue(0);
+        [
+            vps.nal(32, &[]),
+            sps.nal(33, &[]),
+            pps.nal(34, &[]),
+            slice.nal(19, &[0x55; 64]),
+        ]
+        .concat()
+    }
+
+    /// An H.265 conformance window whose offsets wrap around 32 bits is refused: libde265 1.1.3
+    /// hands its planes out 20 samples to the right or 62 rows below where they start, and the
+    /// copy reads as far past their end.
+    #[test]
+    fn an_h265_window_past_the_picture_is_refused() {
+        let decode = |window| {
+            let mut decoder = VideoDecoder::new(Codec::H265).unwrap();
+            let decoded = decoder.decode(&h265_key_frame(window));
+            decoded.map(|got| got.then(|| decoder.frame().map(|f| (f.width, f.height))))
+        };
+        assert_eq!(decode([0; 4]).unwrap(), Some(Some((64, 64))));
+        assert_eq!(decode([1, 2, 3, 4]).unwrap(), Some(Some((58, 50))));
+        for window in [[10, (1 << 32) - 10, 0, 0], [0, 0, 31, (1 << 32) - 31]] {
+            let refused = decode(window);
+            assert!(
+                matches!(refused, Err(DecodeError::Corrupt(_))),
+                "{window:?}: {refused:?}"
             );
         }
     }
