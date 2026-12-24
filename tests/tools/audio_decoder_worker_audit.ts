@@ -13,7 +13,9 @@
  * in flight), and the silent frame that ends the sound reach the worklet's
  * port in that order, the last one marked quiet; and that the socket's word that
  * the server paces a path starving the audio reaches the worklet once each time
- * it changes, in order with the PCM; and that every decoder, a stereo
+ * it changes, in order with the PCM; that a new socket's audio is decoded where
+ * the server's count started over, with nothing decoded twice where it runs on;
+ * and that every decoder, a stereo
  * stream's and each elementary stream's of a surround one, is configured with
  * the OpusHead of its mono or stereo stream, without which WebKit's GStreamer
  * decoder fails every packet.
@@ -128,6 +130,30 @@ const told = toWorklet.map((m) => (m.path !== undefined ? `path:${m.path}` : m.a
 check('the path reaches the worklet once as it changes, in order with the PCM',
   JSON.stringify(told) === JSON.stringify(['path:starved', 'audio', 'audio', 'path:wide', 'audio']),
   `[${told.map((s) => `'${s}'`).join(', ')}]`);
+
+// A server started again counts from zero, and a page can miss the packet without
+// redundancy its capture opens with. A capture that ran on through the cut counts on.
+/** A packet whose one redundant frame is the 10 ms before `pts`. */
+const red = (pts: number): number[] => {
+  const field = (480 << 10) | 2;
+  return [0x01, 1, pts >>> 24, (pts >>> 16) & 255, (pts >>> 8) & 255, pts & 255, 0, field >> 16, (field >> 8) & 255, field & 255, 0, 0xfc, 1, 0xfc, 1, 2];
+};
+/** The PCM the worker puts out for packets at `ptss` on a new socket. */
+async function decodedOn(ptss: number[]): Promise<number> {
+  message({ type: 'audioIn', port: audioIn });
+  toWorklet.length = 0;
+  ptss.forEach((pts) => { send(red(pts)); });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  return toWorklet.filter((m) => m.audioData).length;
+}
+const HOUR = 48000 * 3600;
+await decodedOn([HOUR, HOUR + 480]);
+const onward = await decodedOn([HOUR + 960, HOUR + 1440]);
+const recovered = await decodedOn([HOUR + 2400]);
+const restarted = await decodedOn([48000, 48480, 48960]);
+check('a new socket of the same capture decodes what is new, a lost frame off the redundancy with it',
+  onward === 2 && recovered === 2, `${onward} and ${recovered}`);
+check('a new socket of a restarted server decodes from its first packet', restarted === 3, String(restarted));
 
 /** A description read as an OpusHead: its channels where it is a family-0 head at 48 kHz with no pre-skip, else what it is. */
 const head = (description: ArrayBuffer | undefined): string => {

@@ -233,6 +233,8 @@ const keyboardLayoutProbe = detectKeyboardLayout().then((layout: string | null):
 
 /** Timestamp of the newest Opus frame handed to the decoder; `null` before RED starts. */
 let lastAudioTs: number | null = null;
+/** Whether the next RED packet is a new socket's first: one that is not newer than `lastAudioTs` starts a count of its own. */
+let audioSocketNew = false;
 /**
  * Bit of an audio message's second byte that marks where the server's stream
  * pauses. Alone, `[0x01, AUDIO_QUIET]` carries no Opus and is sent where a
@@ -267,7 +269,8 @@ function audioTsNewer(a: number, b: number): boolean {
  * timestamp is `pts - tsOffset`. Every frame is decoded at most once, in
  * order: any block newer than the last one already played is taken, so a
  * redundant copy fills the gap left by a dropped primary. The first RED packet
- * anchors on its primary without replaying its redundancy.
+ * anchors on its primary without replaying its redundancy, and so does a new
+ * socket's where a server started again counts from zero.
  * @param arrayBuffer The whole binary message, type byte included.
  * @returns Opus frames in decode order; empty for a malformed packet.
  */
@@ -300,6 +303,8 @@ function extractOpusFrames(arrayBuffer: ArrayBuffer): ArrayBuffer[] {
     pos += lens[i];
   }
   blocks.push({ ts: pts, buf: arrayBuffer.slice(pos) });
+  if (audioSocketNew && lastAudioTs !== null && !audioTsNewer(pts, lastAudioTs)) lastAudioTs = null;
+  audioSocketNew = false;
   if (lastAudioTs === null) {
     lastAudioTs = pts;
     return [blocks[blocks.length - 1].buf];
@@ -10644,6 +10649,7 @@ class WorkerWebSocket {
    */
   const bindSessionSocket = (): void => {
     gzipTextSends(websocket!);
+    audioSocketNew = true;
     websocket!.onopen = (): void => { void onSocketOpen(); };
     websocket!.onmessage = onSocketMessage;
     websocket!.onerror = onSocketError;
@@ -10898,6 +10904,8 @@ ${opusModuleSource.replace(/^export /gm, '')}
   let pcmPort = null;
   let audioIn = null;
   let lastAudioTs = null;
+  // Set with each socket's port, for the first RED packet off it.
+  let audioSocketNew = false;
   // What the socket reads of the audio's path (AUDIO_PATH_HOLD_MS): told to
   // the worklet as it changes, ahead of the PCM decoded after it.
   let path = 'wide';
@@ -10967,6 +10975,8 @@ ${opusModuleSource.replace(/^export /gm, '')}
       pos += lens[i];
     }
     blocks.push({ ts: pts, buf: arrayBuffer.slice(pos) });
+    if (audioSocketNew && lastAudioTs !== null && !audioTsNewer(pts, lastAudioTs)) lastAudioTs = null;
+    audioSocketNew = false;
     if (lastAudioTs === null) {
       lastAudioTs = pts;
       return [blocks[blocks.length - 1].buf];
@@ -11286,6 +11296,7 @@ ${opusModuleSource.replace(/^export /gm, '')}
       case 'pcmPort': pcmPort = event.data.port; break;
       case 'audioIn':
         audioIn = event.data.port;
+        audioSocketNew = true;
         audioIn.onmessage = (m) => {
           if (m.data.path !== undefined) notePath(m.data.path);
           if (!decoderAudio || decoderAudio.state !== 'configured') return;
