@@ -26,9 +26,12 @@
 //! take, or record into ([`Pinned`], [`FileRoot::pin_parent`]). An in-tree link a request names was
 //! followed by the check, so they act on its target.
 //!
+//! What the routes do in a directory they hold is [`dir`].
+//!
 //! The rules are written once, here; how a name is opened relative to a directory and how a
 //! descriptor tells where it is are each system's (`linux.rs`, `windows.rs`).
 
+pub mod dir;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod os;
@@ -185,6 +188,18 @@ impl Pinned {
     #[cfg(target_os = "linux")]
     pub fn proc_path(&self) -> PathBuf {
         os::proc_path(&self.fd)
+    }
+
+    /// The same entry held once more.
+    #[cfg(windows)]
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Pinned {
+            path: self.path.clone(),
+            fd: self.fd.try_clone()?,
+            dir: self.dir.as_ref().map(Handle::try_clone).transpose()?,
+            file: self.file,
+            size: self.size,
+        })
     }
 
     /// Remove the entry, a file: on Linux its name in the directory it was opened in, on Windows the
@@ -811,5 +826,55 @@ mod everywhere {
         assert!(!top.is_file() && top.as_path() == base);
         assert!(top.remove_file().is_err());
         assert!(root.resolve_file_path("docs/../../x").is_none());
+    }
+
+    #[test]
+    fn a_held_directory_makes_lists_replaces_and_removes_its_entries() {
+        use dir::Kind;
+        use std::io::Write;
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let root = FileRoot::new(base.clone());
+        let held = root.open_dir_fd(&[], false).unwrap();
+
+        dir::make_directory(&held, "sub").unwrap();
+        let taken = |done: io::Result<()>| done.unwrap_err().kind() == io::ErrorKind::AlreadyExists;
+        assert!(taken(dir::make_directory(&held, "sub")));
+        dir::create_file(&held, "a")
+            .unwrap()
+            .write_all(b"one")
+            .unwrap();
+        assert!(taken(dir::create_file(&held, "a").map(drop)));
+        dir::append_file(&held, "a")
+            .unwrap()
+            .write_all(b"two")
+            .unwrap();
+        assert_eq!(dir::size(&held, "a").unwrap(), 6);
+
+        std::fs::write(base.join("b"), b"older").unwrap();
+        dir::replace_file(&held, "a", "b").unwrap();
+        let (file, status) = dir::open_file(&held, OsStr::new("b")).unwrap();
+        assert_eq!(io::read_to_string(file).unwrap(), "onetwo");
+        assert_eq!((status.kind, status.size), (Kind::File, 6));
+        assert!(dir::open_file(&held, OsStr::new("sub")).is_err());
+
+        let sorted = |mut names: Vec<_>| {
+            names.sort();
+            names
+        };
+        let own = dir::entries(&held)
+            .unwrap()
+            .map(|(name, s)| (name, s.kind == Kind::Directory));
+        let all = sorted(vec![("b".into(), false), ("sub".into(), true)]);
+        assert_eq!(sorted(own.collect()), all);
+        let pinned = root.pin(&root.resolve_file_path("").unwrap()).unwrap();
+        let shown = root.pinned_listing(&pinned).unwrap();
+        let shown = shown.map(|(name, s)| (name, s.unwrap().kind == Kind::Directory));
+        assert_eq!(sorted(shown.collect()), all);
+        let sub = dir::open_directory(&held, OsStr::new("sub")).unwrap();
+        assert_eq!(dir::entries(&sub).unwrap().count(), 0);
+
+        dir::remove_file(&held, "b").unwrap();
+        assert!(!base.join("b").exists() && dir::size(&held, "b").is_err());
     }
 }

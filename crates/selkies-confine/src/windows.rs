@@ -22,33 +22,45 @@ use std::time::Duration;
 
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{
-    FILE_COMPLETE_IF_OPLOCKED, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FILE_COMPLETE_IF_OPLOCKED, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
+    FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, FileRenameInformationEx,
     NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
+    NtSetInformationFile,
 };
 use windows::Win32::Foundation::{
-    ERROR_CANT_RESOLVE_FILENAME, HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+    ERROR_CANT_RESOLVE_FILENAME, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
     STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
-    FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_GENERIC_READ, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileAttributeTagInfo, FileBasicInfo,
-    FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FileStandardInfo,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo,
     GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::core::{Error, PWSTR};
 
+use crate::FileRoot;
+use crate::dir::{Kind, Status};
+
 /// An open directory or entry.
 pub type Handle = OwnedHandle;
 
 /// What parts the components of a path a request names.
 pub(crate) const SEPARATORS: &[char] = &['/', '\\'];
+
+/// `FILE_RENAME_INFORMATION`'s flags: replace the file of that name, and take the name from it at once
+/// though it is open (ntifs.h, `FILE_RENAME_REPLACE_IF_EXISTS` and `FILE_RENAME_POSIX_SEMANTICS`).
+const RENAME_REPLACES: u32 = 1;
+const RENAME_AT_ONCE: u32 = 2;
 
 /// The bit of a reparse tag that says it stands for another name (`IsReparseTagNameSurrogate`).
 const NAME_SURROGATE: u32 = 0x2000_0000;
@@ -144,9 +156,7 @@ fn open_at(
                 0,
             );
             if status.is_err() {
-                return Err(io::Error::from_raw_os_error(
-                    RtlNtStatusToDosError(status) as i32
-                ));
+                return Err(refused(status));
             }
             let opened = OwnedHandle::from_raw_handle(handle.0);
             if status != STATUS_OPLOCK_BREAK_IN_PROGRESS {
@@ -162,6 +172,12 @@ fn open_at(
 fn failed(e: Error) -> io::Error {
     WIN32_ERROR::from_error(&e)
         .map_or_else(|| e.into(), |e| io::Error::from_raw_os_error(e.0 as i32))
+}
+
+/// The error a call of the native interface answered with.
+fn refused(status: NTSTATUS) -> io::Error {
+    // SAFETY: a pure translation of one code to another.
+    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
 }
 
 /// What Windows says of a link where none may be: the kind of Linux's `ELOOP`.
@@ -386,10 +402,298 @@ pub(crate) fn remove(_dir: &Handle, _name: &OsStr, entry: &Handle) -> io::Result
     .map_err(failed)
 }
 
+/// A time of the system's, in 100 ns from 1601, as seconds and nanoseconds from 1970.
+fn unix_time(filetime: i64) -> (i64, u32) {
+    const EPOCH: i64 = 116_444_736_000_000_000;
+    let since = filetime.saturating_sub(EPOCH);
+    let nanos = since.rem_euclid(10_000_000) * 100;
+    (
+        since.div_euclid(10_000_000),
+        u32::try_from(nanos).unwrap_or(0),
+    )
+}
+
+/// What a directory or a handle says of an entry, from its attributes, and its tag where it is a
+/// reparse point.
+fn status_from(attributes: u32, tag: u32, size: i64, written: i64) -> Status {
+    let link = attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && tag & NAME_SURROGATE != 0;
+    Status {
+        kind: if link {
+            Kind::Other
+        } else if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            Kind::Directory
+        } else {
+            Kind::File
+        },
+        size: u64::try_from(size).unwrap_or(0),
+        mtime: unix_time(written),
+        mode: 0o644,
+    }
+}
+
+/// What the object a handle holds is; a link is refused.
+fn status_of(handle: &Handle) -> io::Result<Status> {
+    let (_, size) = status(handle)?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the structure is the one the class names, of the size passed.
+    unsafe {
+        GetFileInformationByHandleEx(
+            raw(handle),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .map_err(failed)?;
+    let size = i64::try_from(size).unwrap_or(i64::MAX);
+    Ok(status_from(
+        info.FileAttributes,
+        0,
+        size,
+        info.LastWriteTime,
+    ))
+}
+
+/// The entries of one directory, read from a handle of its own a buffer at a time.
+struct Entries {
+    dir: Handle,
+    buffer: Vec<u64>,
+    /// Where in the buffer the next entry is; `None` asks the system for more.
+    next: Option<usize>,
+    restart: bool,
+}
+
+impl Entries {
+    /// The handle is the directory `dir` holds, opened anew with the right to list it.
+    fn of(dir: &Handle) -> io::Result<Self> {
+        Ok(Entries {
+            dir: open_at(
+                dir,
+                OsStr::new(""),
+                FILE_GENERIC_READ,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+            )?,
+            buffer: vec![0; 8192],
+            next: None,
+            restart: true,
+        })
+    }
+
+    fn fill(&mut self) -> bool {
+        let class = if std::mem::take(&mut self.restart) {
+            FileFullDirectoryRestartInfo
+        } else {
+            FileFullDirectoryInfo
+        };
+        // SAFETY: the buffer is aligned for the entries, and its length in bytes is passed.
+        let filled = unsafe {
+            GetFileInformationByHandleEx(
+                raw(&self.dir),
+                class,
+                self.buffer.as_mut_ptr().cast(),
+                (self.buffer.len() * size_of::<u64>()) as u32,
+            )
+        };
+        self.next = filled.is_ok().then_some(0);
+        filled.is_ok()
+    }
+}
+
+impl Iterator for Entries {
+    type Item = (OsString, Status);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.next.is_none() && !self.fill() {
+                return None;
+            }
+            let at = self.next?;
+            // SAFETY: the system wrote whole entries, each aligned and at the offset the one before
+            // it gives, with a name of the length it states behind it.
+            let (name, status) = unsafe {
+                let entry = self
+                    .buffer
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(at)
+                    .cast::<FILE_FULL_DIR_INFO>();
+                let next = (*entry).NextEntryOffset as usize;
+                self.next = (next != 0).then_some(at + next);
+                let name = std::slice::from_raw_parts(
+                    (&raw const (*entry).FileName).cast::<u16>(),
+                    (*entry).FileNameLength as usize / 2,
+                );
+                // The field that sizes extended attributes holds a reparse point's tag instead.
+                let status = status_from(
+                    (*entry).FileAttributes,
+                    (*entry).EaSize,
+                    (*entry).EndOfFile,
+                    (*entry).LastWriteTime,
+                );
+                (OsString::from_wide(name), status)
+            };
+            if name != "." && name != ".." {
+                return Some((name, status));
+            }
+        }
+    }
+}
+
+/// Every entry of `dir` with its status.
+pub(crate) fn entries(dir: &Handle) -> io::Result<impl Iterator<Item = (OsString, Status)>> {
+    Entries::of(dir)
+}
+
+/// Every entry of `dir`, a link followed where it stays under `root`.
+pub(crate) fn listing(
+    root: &FileRoot,
+    dir: &Handle,
+) -> io::Result<impl Iterator<Item = (OsString, io::Result<Status>)>> {
+    let entries = Entries::of(dir)?;
+    Ok(entries.map(move |(name, own)| {
+        if own.kind != Kind::Other {
+            return (name, Ok(own));
+        }
+        let options = NTCREATEFILE_CREATE_OPTIONS(0);
+        let followed = open_at(dir, &name, PIN, FILE_OPEN, options);
+        let status = match followed {
+            Ok(target) if landed(&target).is_ok_and(|at| root.within(&at)) => status_of(&target),
+            Ok(_) => Ok(own),
+            Err(e) => Err(e),
+        };
+        (name, status)
+    }))
+}
+
+/// The directory `name` in `dir`, no link followed.
+pub(crate) fn open_child_dir(dir: &Handle, name: &OsStr) -> io::Result<Handle> {
+    let options = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+    let opened = open_at(dir, name, FILE_GENERIC_READ, FILE_OPEN, options)?;
+    refuse_link(&opened)?;
+    Ok(opened)
+}
+
+/// The regular file `name` in `dir`, no link followed.
+pub(crate) fn open_file(dir: &Handle, name: &OsStr) -> io::Result<(File, Status)> {
+    let entry = pin_entry(dir, name)?;
+    let status = status_of(&entry)?;
+    if status.kind != Kind::File {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok((reopen(&entry)?, status))
+}
+
+/// `name` where it is one name component ([`is_name`]).
+fn checked(name: &str) -> io::Result<&OsStr> {
+    if is_name(name) {
+        Ok(OsStr::new(name))
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+}
+
+/// Make the directory `name` in `dir`.
+pub(crate) fn make_dir(dir: &Handle, name: &str) -> io::Result<()> {
+    let options = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+    open_at(dir, checked(name)?, PIN, FILE_CREATE, options)?;
+    Ok(())
+}
+
+/// Create the file `name` in `dir`.
+pub(crate) fn create_file(dir: &Handle, name: &str) -> io::Result<File> {
+    let options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+    let made = open_at(
+        dir,
+        checked(name)?,
+        FILE_GENERIC_WRITE,
+        FILE_CREATE,
+        options,
+    )?;
+    Ok(File::from(made))
+}
+
+/// Open the file `name` in `dir` to append to: the right to append alone puts every write at the
+/// end.
+pub(crate) fn append_file(dir: &Handle, name: &str) -> io::Result<File> {
+    let access = FILE_ACCESS_RIGHTS(FILE_APPEND_DATA.0 | PIN.0);
+    let options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+    let opened = open_at(dir, checked(name)?, access, FILE_OPEN_IF, options)?;
+    refuse_link(&opened)?;
+    Ok(File::from(opened))
+}
+
+/// The size of `name` in `dir`.
+pub(crate) fn size(dir: &Handle, name: &str) -> io::Result<u64> {
+    Ok(status(&pin_entry(dir, checked(name)?)?)?.1)
+}
+
+/// Rename `staged` onto `dest`, both in `dir`, through the handle of the file: the name goes at
+/// once from the file it replaces where the filesystem can do that, though another program has it
+/// open.
+pub(crate) fn replace_file(dir: &Handle, staged: &str, dest: &str) -> io::Result<()> {
+    let staged = open_at(
+        dir,
+        checked(staged)?,
+        FILE_ACCESS_RIGHTS(DELETE.0 | SYNCHRONIZE.0),
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+    )?;
+    let name: Vec<u16> = checked(dest)?.encode_wide().collect();
+    // The system asks for room for the structure and the whole name behind it.
+    let length = size_of::<FILE_RENAME_INFORMATION>() + name.len() * size_of::<u16>();
+    let mut buffer = vec![0u64; length.div_ceil(size_of::<u64>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let handle = raw(&staged);
+    let rename = move |class| {
+        let mut io_status = IO_STATUS_BLOCK::default();
+        // SAFETY: the buffer is as long as said, and the handle stays open through the call.
+        let status = unsafe {
+            NtSetInformationFile(
+                handle,
+                &raw mut io_status,
+                info.cast(),
+                length as u32,
+                class,
+            )
+        };
+        if status.is_err() {
+            Err(refused(status))
+        } else {
+            Ok(())
+        }
+    };
+    // SAFETY: the buffer is aligned for the structure and holds it and the name behind it.
+    unsafe {
+        (*info).RootDirectory = raw(dir);
+        (*info).FileNameLength = (name.len() * size_of::<u16>()) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast(),
+            name.len(),
+        );
+        (*info).Anonymous.Flags = RENAME_REPLACES | RENAME_AT_ONCE;
+    }
+    rename(FileRenameInformationEx).or_else(|_| {
+        // SAFETY: as above.
+        unsafe {
+            (*info).Anonymous.Flags = 0;
+            (*info).Anonymous.ReplaceIfExists = true;
+        }
+        rename(FileRenameInformation)
+    })
+}
+
+/// Remove the file `name` from `dir`.
+pub(crate) fn remove_child(dir: &Handle, name: &str) -> io::Result<()> {
+    let name = checked(name)?;
+    remove(dir, name, &pin_entry(dir, name)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FileRoot, WalkError};
+    use crate::WalkError;
 
     /// A junction, the link any account can make, by the names `mklink` takes.
     fn junction(link: &Path, target: &Path) {
