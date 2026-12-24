@@ -433,14 +433,36 @@ impl HostClipboard {
 /// The clipboard of the host the compositor captures, for the `clipboard_*_app` calls of other
 /// threads: the compositor thread, which owns the host session, fills it when the host connects
 /// and empties it when the host goes.
+///
+/// A host that comes back on the same socket, as a restarted GNOME Shell does, gets a new hub,
+/// and the watch of the one before goes over to it: the caller keeps its watch armed while the
+/// socket answers, so it would never arm one on the new hub itself.
 #[derive(Default)]
 pub(crate) struct HostSlot {
     host: Mutex<Option<HostClipboard>>,
+    /// The socket of the host that went last, and the watch its hub had.
+    departed: Mutex<Option<(String, Arc<dyn SelectionWatch>)>>,
 }
 
 impl HostSlot {
     pub(crate) fn set(&self, host: Option<HostClipboard>) {
-        *self.host.lock().unwrap_or_else(|e| e.into_inner()) = host;
+        let mut slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let mut departed = self.departed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = slot.take()
+            && let Some(watch) = old.hub.as_ref().and_then(|hub| hub.lock().watch.clone())
+        {
+            *departed = Some((old.socket, watch));
+        }
+        if let Some(new) = &host
+            && let Some((socket, watch)) = departed.take()
+            && let Some(hub) = new
+                .hub
+                .as_ref()
+                .filter(|_| same_socket(&socket, &new.socket))
+        {
+            hub.watch(watch);
+        }
+        *slot = host;
     }
 
     /// The hub that carries the clipboard of the app compositor on `socket`: None where that is
@@ -457,6 +479,7 @@ impl HostSlot {
 
     /// Stop the host hub's watch, as the process ends.
     pub(crate) fn unwatch(&self) {
+        *self.departed.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let slot = self.host.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hub) = slot.as_ref().and_then(|h| h.hub.as_ref()) {
             hub.unwatch();
