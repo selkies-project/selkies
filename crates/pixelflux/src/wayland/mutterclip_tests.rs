@@ -710,6 +710,7 @@ fn a_write_without_a_session_waits_for_the_next_one() {
     desk.copy(&[(UTF8, b"older")]);
     rig.hub.write(owned(&[(UTF8, b"old")])).unwrap();
     rig.hub.write(owned(COPY)).unwrap();
+    assert_eq!(rig.hub.types().unwrap(), [UTF8, "text/html"]);
     assert_eq!(rig.hub.read(UTF8).unwrap().unwrap(), b"ours");
     let _session = rig.session(&desk);
     rig.settle();

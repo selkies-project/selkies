@@ -162,9 +162,17 @@ struct ReadRequest {
     reply: mpsc::SyncSender<Result<Option<OwnedFd>, String>>,
 }
 
+/// Which selection a caller was told the types of: this side's own, by the number of the write
+/// that made it, or the desktop's, by [`State::shown`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Ours(u64),
+    Held(u64),
+}
+
 thread_local! {
-    /// The hub and the [`State::shown`] whose types this thread was last told.
-    static SHOWN: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
+    /// The hub, and the selection on it whose types this thread was last told.
+    static SHOWN: Cell<Option<(usize, Shown)>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -200,6 +208,13 @@ struct State {
 impl State {
     fn carried_by(&self, link: &Arc<Link>) -> bool {
         self.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, link))
+    }
+
+    /// The selection the clipboard offers now.
+    fn selection(&self) -> Shown {
+        self.ours
+            .as_ref()
+            .map_or(Shown::Held(self.shown), |o| Shown::Ours(o.no))
     }
 
     /// The desktop's selection is now one offering `mimes`, or none known.
@@ -295,28 +310,26 @@ impl Hub {
         if let Some(e) = &s.refused {
             return Err(e.clone());
         }
-        if let Some(ours) = &s.ours {
-            return Ok(ours.mimes());
-        }
-        SHOWN.set((self.addr(), s.shown));
-        Ok(s.held.clone())
+        SHOWN.set(Some((self.addr(), s.selection())));
+        Ok(s.ours.as_ref().map_or_else(|| s.held.clone(), Offer::mimes))
     }
 
-    /// The clipboard's content as `mime`, or None where it does not offer that type. The desktop's
-    /// selection is read only where it is still the one the calling thread was last told the types
-    /// of ([`Self::types`]), and reads as nothing where it changed before the bytes came.
+    /// The clipboard's content as `mime`, or None where it does not offer that type. A selection,
+    /// this side's or the desktop's, is read only where it is still the one the calling thread was
+    /// last told the types of ([`Self::types`]), and the desktop's reads as nothing where it
+    /// changed before the bytes came.
     pub(crate) fn read(&self, mime: &str) -> Result<Option<Vec<u8>>, String> {
         let _one = self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut s = self.want();
+            if SHOWN.get() != Some((self.addr(), s.selection())) {
+                return Ok(None);
+            }
             if let Some(ours) = &s.ours {
                 return Ok(ours.get(mime).map(<[u8]>::to_vec));
             }
-            if s.link.is_none()
-                || !s.held.iter().any(|m| m == mime)
-                || SHOWN.get() != (self.addr(), s.shown)
-            {
+            if s.link.is_none() || !s.held.iter().any(|m| m == mime) {
                 return Ok(None);
             }
             s.read = Some(ReadRequest {
