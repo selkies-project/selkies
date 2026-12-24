@@ -5596,19 +5596,42 @@ function hideStreamOverlay(keepNotice = false): void {
 }
 
 /**
+ * Whether an input message ends a press that is among the input held: the
+ * release of a key last held as pressed, a gamepad's button or axis back at
+ * rest that was last held away from it, or a pointer message with no button
+ * where the last one held has some.
+ * @param message
+ * @returns
+ */
+function endsHeldPress(message: string): boolean {
+  const [kind, value, slot, number, amount] = message.split(',');
+  const lastHeld = (same: (held: string[]) => boolean): string[] | undefined => heldInput.map((held) => held.message.split(',')).filter(same).pop();
+  if (kind === 'ku') return lastHeld((held) => (held[0] === 'kd' || held[0] === 'ku') && held[1] === value)?.[0] === 'kd';
+  if (kind === 'js') {
+    if ((value !== 'b' && value !== 'a') || amount !== '0') return false;
+    const control = lastHeld((held) => held[0] === 'js' && held[1] === value && held[2] === slot && held[3] === number);
+    return control !== undefined && control[4] !== '0';
+  }
+  if ((kind !== 'm' && kind !== 'm2') || number !== '0') return false;
+  const pointer = lastHeld((held) => held[0] === 'm' || held[0] === 'm2');
+  return pointer !== undefined && pointer[3] !== '0';
+}
+
+/**
  * Holds an input message for the next socket while a reconnect in place is
  * under way, until `flushHeldInput` sends what was held. Motion collapses
  * while its button mask stays the same and carries no scroll pulse (bits 3
  * to 7): a position replaces the held one and a delta adds to it. A
  * heartbeat (`kh`, `js,h`) is not kept, the next socket's own coming soon
- * enough.
+ * enough. INPUT_HOLD_MS after the drop only the end of a press held before is
+ * still taken (`endsHeldPress`), which would go out and stay down without it.
  * @param message
  * @returns Whether it was held.
  */
 function holdInput(message: string): boolean {
   if (!inputHeldSince || typeof message !== 'string') return false;
   const now = performance.now();
-  if (now - inputHeldSince > INPUT_HOLD_MS) return false;
+  if (now - inputHeldSince > INPUT_HOLD_MS && !endsHeldPress(message)) return false;
   if (message.startsWith('kh,') || message.startsWith('js,h')) return true;
   const last = heldInput[heldInput.length - 1];
   if (last && (message.startsWith('m,') || message.startsWith('m2,'))) {
