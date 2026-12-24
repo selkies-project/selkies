@@ -2831,6 +2831,58 @@ async function secondScreenKeysBlock(host: Host): Promise<Checks> {
     return res;
 }
 
+/** The stats floating over a page of the toolbar layout, whose stream moves: `stored` holds the settings of its last visit. */
+async function floatingStats(host: Host, label: string, stored: Record<string, string>, run: (page: Page, panel: Locator) => Promise<void>): Promise<void> {
+    const url = await dashboardServer(host, label, 'wish', 'websockets', { SELKIES_VIDEO_STREAMING_MODE: 'true' });
+    try {
+        const browser = await launchChromium();
+        try {
+            const ctx = await modeContext(browser, 'websockets', { hasTouch: true });
+            await ctx.addInitScript((items: Record<string, string>) => {
+                const prefix = (location.origin + location.pathname).replace(/[^a-zA-Z0-9._-]/g, '_');
+                for (const [key, value] of Object.entries(items)) localStorage.setItem(`${prefix}_${key}`, value);
+            }, { stats_strip: 'true', ...stored });
+            const page = await ctx.newPage();
+            await page.goto(url, { waitUntil: 'load' });
+            await waitWsVideo(page);
+            const panel = page.locator('.stats-overlay');
+            await panel.waitFor({ timeout: 5000 });
+            await run(page, panel);
+        } finally {
+            await browser.close();
+        }
+    } finally {
+        await host.stop();
+    }
+}
+
+/** A drag of the floating stats that the system cancels has ended: the panel does not go after the next pointer. */
+async function dragCanceledBlock(host: Host): Promise<Checks> {
+    const res = new Checks('drag-canceled');
+    await floatingStats(host, 'drag-canceled', {}, async (page, panel) => {
+        const box = async (): Promise<{ x: number; y: number }> => {
+            const at = await panel.boundingBox();
+            return { x: Math.round(at?.x ?? -1), y: Math.round(at?.y ?? -1) };
+        };
+        const start = await box();
+        const cdp = await page.context().newCDPSession(page);
+        const at = { x: start.x + 6, y: start.y + 6 };
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: at.x + 200, y: at.y + 200 }] });
+        await sleep(300);
+        const dragged = await box();
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+        await sleep(300);
+        await page.mouse.move(1000, 700);
+        await page.mouse.move(1010, 710);
+        await sleep(300);
+        res.check('the touch drags the panel', dragged.x > start.x + 100 && dragged.y > start.y + 100, [start, dragged]);
+        const after = await box();
+        res.check('once canceled it stays where it was left', after.x === dragged.x && after.y === dragged.y, after);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2877,6 +2929,7 @@ const RUNS: Record<string, Run> = {
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
     'handle-keys': async (h) => [await handleKeysBlock(h)],
     'second-screen-keys': async (h) => [await secondScreenKeysBlock(h)],
+    'drag-canceled': async (h) => [await dragCanceledBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));

@@ -409,6 +409,7 @@ pub static SUITES: &[Suite] = &[
             "refused-storage",
             "handle-keys",
             "second-screen-keys",
+            "drag-canceled",
         ],
         name: None,
     },

@@ -103,7 +103,8 @@ export function isFraction(value: unknown): value is Fraction {
  * captures the pointer (one that outruns the element lands on the stream,
  * where the core adopts the held button) and keeps its offset from
  * `position`; every move then places the element at the pointer less that
- * offset, and the release ends the drag, handing `onEnd` the last place.
+ * offset, and the release ends the drag, handing `onEnd` the last place, as
+ * does the system taking the touch for a gesture of its own (`pointercancel`).
  * @param setAnchor Takes each new place.
  * @param viewport The window's size.
  * @param size The element's size.
@@ -129,9 +130,11 @@ export function useAnchorDrag(setAnchor: (fraction: Fraction) => void, viewport:
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", up);
+    document.addEventListener("pointercancel", up);
     return () => {
       document.removeEventListener("pointermove", move);
       document.removeEventListener("pointerup", up);
+      document.removeEventListener("pointercancel", up);
     };
   }, [dragging, viewport, size, margin, setAnchor]);
   const begin = (event: React.PointerEvent, position: Point) => {
