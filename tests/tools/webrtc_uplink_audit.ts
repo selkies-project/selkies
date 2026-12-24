@@ -14,7 +14,8 @@
  * turned off before the next offer, do not; that one turned on in between
  * goes out with that offer; that turning the devices off stops them within the
  * call, as a dialog may hold the page right after it; and that a camera turned
- * on again at once stays the one sent.
+ * on again at once stays the one sent; and that a device a new offer has no
+ * m-line for is named, the other one going out.
  *
  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
  * @module
@@ -103,9 +104,9 @@ async function connected(): Promise<Client> {
 }
 
 /** The server's offer on the client's current connection, answered; what the answer logs is left out. */
-async function offer(client: Client): Promise<FakePeer> {
+async function offer(client: Client, sdp = OFFER): Promise<FakePeer> {
   console.log = () => {};
-  client._onSDP(standIn<RTCSessionDescription>({ type: 'offer', sdp: OFFER }));
+  client._onSDP(standIn<RTCSessionDescription>({ type: 'offer', sdp }));
   await new Promise((resolve) => { setTimeout(resolve, 5); });
   console.log = said;
   const peer = peers.at(-1);
@@ -163,6 +164,19 @@ const sends = (peer: FakePeer): unknown => ({ mic: peer.mic.track?.readyState ??
   const peer = peers.at(-1);
   check('turned on again at once, both go out', peer?.mic.track?.readyState === 'live' && peer.cam.track?.readyState === 'live'
     && peer.cam.encodings[0]?.active === true, { on, sends: peer && sends(peer), active: peer?.cam.encodings[0]?.active });
+}
+{
+  const client = await connected();
+  const withheld: string[] = [];
+  client.onuplinkwithheld = (device) => { withheld.push(device); };
+  await client.setMicrophone(true);
+  await client.setWebcam(true);
+  client.reset();
+  await offer(client);
+  check('an offer of both withholds none', withheld.length === 0, withheld);
+  client.reset();
+  const peer = await offer(client, OFFER.slice(0, OFFER.indexOf('m=video')));
+  check('a camera the next offer leaves out is named', withheld.join() === 'webcam' && peer.mic.track?.readyState === 'live', { withheld, sends: sends(peer) });
 }
 {
   const client = await connected();

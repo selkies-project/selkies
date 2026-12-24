@@ -413,7 +413,9 @@ function sendOn(channel: { send(data: string | ArrayBuffer): void }, message: st
  * page's connection, true while it is poor, `onpagevisibility` the
  * server's ask for this page's visibility (`page_visibility`),
  * `onmicrophoneended` nothing, when the microphone's track ends by itself
- * (the device unplugged, its permission taken back), and `onstill`
+ * (the device unplugged, its permission taken back), `onuplinkwithheld`
+ * `microphone` or `webcam`, when one that is on has no m-line in a new
+ * connection's offer, the server having locked it off, and `onstill`
  * each of the still screen's updates (lib/still-overlay.ts), which the page
  * asks for with `_still,1` as the channel opens where it is set, and
  * `onsentecho` the number of each `_sent,<n>` the server echoed
@@ -474,6 +476,7 @@ export class WebRTCClient {
     onmediaplayer!: ((message: Record<string, unknown>) => void) | null;
     onccrate!: ((...args: [number]) => void) | null;
     onmicrophoneended!: (() => void) | null;
+    onuplinkwithheld!: ((device: 'microphone' | 'webcam') => void) | null;
     streams!: [kind: string, streams: readonly MediaStream[]][];
 	/**
 	 * @param signaling Signaling connection; its `onsdp` and `onice` are taken over.
@@ -616,6 +619,7 @@ export class WebRTCClient {
 		
 		this.onccrate = null;
 		this.onmicrophoneended = null;
+		this.onuplinkwithheld = null;
 	}
 
 	/** Forwards a status message to `onstatus`. */
@@ -797,7 +801,8 @@ export class WebRTCClient {
 	 * Sends the microphone and the camera that are on over the connection just
 	 * negotiated, the camera as the codec it was sent as: a `reset` keeps the
 	 * devices open, so nothing prompts again, and the new senders start with no
-	 * track. A track that ended meanwhile is left out.
+	 * track. A track that ended meanwhile is left out, and one the offer has no
+	 * m-line for is told to `onuplinkwithheld`, as nothing would ever send it.
 	 */
 	async _resumeUplinks(): Promise<void> {
 		const resume = async (transceiver: RTCRtpTransceiver | null | undefined, track: MediaStreamTrack | null | undefined): Promise<void> => {
@@ -808,6 +813,10 @@ export class WebRTCClient {
 				this._setError(`Could not send the ${track.kind} device over the new connection: ${String(e)}`);
 			}
 		};
+		if (this.onuplinkwithheld !== null) {
+			if (this._micStream && !this._micTransceiver) this.onuplinkwithheld('microphone');
+			if (this._webcamStream && !this._webcamTransceiver) this.onuplinkwithheld('webcam');
+		}
 		await resume(this._micTransceiver, this._micStream && this._micStream.getAudioTracks()[0]);
 		await resume(this._webcamTransceiver, this.webcamTrack);
 		if (this._webcamStream) await this.setWebcamCodec(this._webcamCodec);
