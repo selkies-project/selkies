@@ -320,34 +320,43 @@ fn register_named(layout: &mut Layout, keysym: u32, code: u8) {
         .or_insert_with(|| vec![keysym, keysym]);
 }
 
+/// What the key `vk` types under a layout, with Shift where `shift` and without Caps Lock, which a
+/// keyboard reset turns off: `ToUnicodeEx`'s count and the first character. The call leaves the
+/// keyboard's state as it is, a dead key's too.
+fn typed(vk: u8, shift: bool, hkl: HKL) -> (i32, u16) {
+    const KEEP_STATE: u32 = 4;
+    let mut state = [0u8; 256];
+    if shift {
+        state[VK_SHIFT.0 as usize] = 0x80;
+    }
+    let mut text = [0u16; 4];
+    // SAFETY: the state and the text are arrays of the sizes the calls are told.
+    let count = unsafe {
+        let scan = MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, Some(hkl));
+        ToUnicodeEx(
+            u32::from(vk),
+            scan,
+            &state,
+            &mut text,
+            KEEP_STATE,
+            Some(hkl),
+        )
+    };
+    (count, text[0])
+}
+
 /// Read the current layout's keys without promising XKB behavior that Windows
 /// does not share. Only the unshifted and Shifted columns are advertised, so
-/// Ctrl+Alt combinations become Unicode input rather than accidental chords. The columns are the
-/// ones without Caps Lock, which a keyboard reset turns off; a dead key has no character of its
-/// own in its column.
+/// Ctrl+Alt combinations become Unicode input rather than accidental chords.
 fn read_layout(tag: usize) -> Layout {
     let hkl = HKL(tag as *mut std::ffi::c_void);
     let mut result = Layout {
         tag,
         ..Default::default()
     };
-    for vk in (8u8..=255).filter(|vk| !windows_keys::on_keypad(*vk)) {
-        let mut symbols = Vec::new();
-        for shift in [false, true] {
-            let mut state = [0u8; 256];
-            if shift {
-                state[VK_SHIFT.0 as usize] = 0x80;
-            }
-            let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, Some(hkl)) };
-            let mut text = [0u16; 4];
-            let count =
-                unsafe { ToUnicodeEx(u32::from(vk), scan, &state, &mut text, 4, Some(hkl)) };
-            symbols.push(if count == 1 { u32::from(text[0]) } else { 0 });
-        }
-        if symbols.iter().any(|symbol| *symbol != 0) {
-            result.syms.insert(vk, symbols);
-            result.native.insert(vk);
-        }
+    for (vk, characters) in windows_keys::read_characters(|vk, shift| typed(vk, shift, hkl)) {
+        result.syms.insert(vk, characters);
+        result.native.insert(vk);
     }
     for (keysym, code) in windows_keys::named() {
         register_named(&mut result, keysym, code);
@@ -1034,14 +1043,7 @@ impl XLink for X11Link {
         {
             return *keycode;
         }
-        (8u8..=255)
-            .filter_map(|kc| {
-                let column = layout.syms.get(&kc)?.iter().position(|s| *s == keysym)?;
-                Some((column, kc))
-            })
-            .min()
-            .map(|(_, kc)| kc)
-            .unwrap_or(0)
+        windows_keys::key_with(&layout.syms, keysym).unwrap_or(0)
     }
 
     fn keycode_to_keysym(&self, keycode: u8, level: usize) -> u32 {

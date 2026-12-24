@@ -13,6 +13,8 @@
 //! [`physical`] says which key a number presses. Nothing here calls Windows, so the table is
 //! tested on every platform.
 
+use std::collections::HashMap;
+
 /// The first of the numbers standing for the keypad's twins.
 const TWINS_FROM: u8 = 0x97;
 
@@ -211,6 +213,36 @@ pub fn on_keypad(vk: u8) -> bool {
     (0x60..=0x6f).contains(&vk)
 }
 
+/// The characters of a layout's keys, by virtual key: without and with Shift, and 0 where a key
+/// gives none by itself there. `typed` answers for a key, with Shift where true, what
+/// `ToUnicodeEx` does: how many characters, less than none for a dead key, and the first.
+///
+/// A dead key keeps its place, or the character beside it would be pressed without its Shift: the
+/// Swiss German `!` is Shift and a key that is dead by itself. The keypad's characters are left
+/// out ([`on_keypad`]).
+pub fn read_characters(
+    mut typed: impl FnMut(u8, bool) -> (i32, u16),
+) -> impl Iterator<Item = (u8, Vec<u32>)> {
+    (8u8..=255)
+        .filter(|vk| !on_keypad(*vk))
+        .filter_map(move |vk| {
+            let characters = [false, true].map(|shift| match typed(vk, shift) {
+                (1, character) => u32::from(character),
+                _ => 0,
+            });
+            (characters != [0, 0]).then(|| (vk, characters.to_vec()))
+        })
+}
+
+/// The key that has `keysym`, one that has it without Shift before one that needs it.
+pub fn key_with(symbols: &HashMap<u8, Vec<u32>>, keysym: u32) -> Option<u8> {
+    symbols
+        .iter()
+        .filter_map(|(code, row)| Some((row.iter().position(|s| *s == keysym)?, *code)))
+        .min()
+        .map(|(_, code)| code)
+}
+
 /// The key a shortcut with the character of `keysym` means on a layout that has no such character:
 /// a Latin letter or a digit is the key named for it on every layout, as Windows itself reads
 /// Ctrl+C under a Greek or a Russian one.
@@ -222,7 +254,9 @@ pub fn chord_key(keysym: u32) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{HashMap, HashSet};
+    use crate::input::x11_keyboard::XTestKeyboard;
+    use crate::input::x11_keyboard::testing::FakeLink;
+    use std::collections::HashSet;
 
     fn press(keysym: u32) -> Physical {
         let code = named().find(|(k, _)| *k == keysym).expect("a named key").1;
@@ -323,5 +357,212 @@ mod tests {
         assert_eq!(chord_key(u32::from(b'7')), Some(b'7'));
         assert_eq!(chord_key(u32::from(b'/')), None);
         assert_eq!(chord_key(0x06c3), None);
+    }
+
+    /// A dead key in a [`Table`].
+    const DEAD: char = '\0';
+
+    /// The keys of a layout that differ from country to country: virtual key, and the character
+    /// without and with Shift. A space is none.
+    type Table = &'static [(u8, char, char)];
+
+    const US: Table = &[
+        (0x30, '0', ')'),
+        (0x31, '1', '!'),
+        (0x32, '2', '@'),
+        (0x33, '3', '#'),
+        (0x34, '4', '$'),
+        (0x35, '5', '%'),
+        (0x36, '6', '^'),
+        (0x37, '7', '&'),
+        (0x38, '8', '*'),
+        (0x39, '9', '('),
+        (0x6e, '.', '.'),
+        (0xba, ';', ':'),
+        (0xbb, '=', '+'),
+        (0xbc, ',', '<'),
+        (0xbd, '-', '_'),
+        (0xbe, '.', '>'),
+        (0xbf, '/', '?'),
+        (0xc0, '`', '~'),
+        (0xdb, '[', '{'),
+        (0xdc, '\\', '|'),
+        (0xdd, ']', '}'),
+        (0xde, '\'', '"'),
+        (0xe2, '\\', '|'),
+    ];
+
+    const GERMAN: Table = &[
+        (0x30, '0', '='),
+        (0x31, '1', '!'),
+        (0x32, '2', '"'),
+        (0x33, '3', '§'),
+        (0x34, '4', '$'),
+        (0x35, '5', '%'),
+        (0x36, '6', '&'),
+        (0x37, '7', '/'),
+        (0x38, '8', '('),
+        (0x39, '9', ')'),
+        (0x6e, ',', ','),
+        (0xba, 'ü', 'Ü'),
+        (0xbb, '+', '*'),
+        (0xbc, ',', ';'),
+        (0xbd, '-', '_'),
+        (0xbe, '.', ':'),
+        (0xbf, '#', '\''),
+        (0xc0, 'ö', 'Ö'),
+        (0xdb, 'ß', '?'),
+        (0xdc, DEAD, '°'),
+        (0xdd, DEAD, DEAD),
+        (0xde, 'ä', 'Ä'),
+        (0xe2, '<', '>'),
+    ];
+
+    const SWISS_GERMAN: Table = &[
+        (0x30, '0', '='),
+        (0x31, '1', '+'),
+        (0x32, '2', '"'),
+        (0x33, '3', '*'),
+        (0x34, '4', 'ç'),
+        (0x35, '5', '%'),
+        (0x36, '6', '&'),
+        (0x37, '7', '/'),
+        (0x38, '8', '('),
+        (0x39, '9', ')'),
+        (0x6e, '.', '.'),
+        (0xba, 'ü', 'è'),
+        (0xbc, ',', ';'),
+        (0xbd, '-', '_'),
+        (0xbe, '.', ':'),
+        (0xbf, '§', '°'),
+        (0xc0, DEAD, '!'),
+        (0xdb, '\'', '?'),
+        (0xdc, 'ä', 'à'),
+        (0xdd, DEAD, DEAD),
+        (0xde, 'ö', 'é'),
+        (0xdf, '$', '£'),
+        (0xe2, '<', '>'),
+    ];
+
+    const FRENCH: Table = &[
+        (0x30, 'à', '0'),
+        (0x31, '&', '1'),
+        (0x32, 'é', '2'),
+        (0x33, '"', '3'),
+        (0x34, '\'', '4'),
+        (0x35, '(', '5'),
+        (0x36, '-', '6'),
+        (0x37, 'è', '7'),
+        (0x38, '_', '8'),
+        (0x39, 'ç', '9'),
+        (0x6e, '.', '.'),
+        (0xba, '$', '£'),
+        (0xbb, '=', '+'),
+        (0xbc, ',', '?'),
+        (0xbe, ';', '.'),
+        (0xbf, ':', '/'),
+        (0xc0, 'ù', '%'),
+        (0xdb, ')', '°'),
+        (0xdc, '*', 'µ'),
+        (0xdd, DEAD, DEAD),
+        (0xdf, '!', '§'),
+        (0xe2, '<', '>'),
+    ];
+
+    /// What `ToUnicodeEx` answers for a key of `table`, whose letters and keypad are every
+    /// layout's.
+    fn typed(table: Table, vk: u8, shift: bool) -> (i32, u16) {
+        let of = |plain: char, shifted: char| match if shift { shifted } else { plain } {
+            DEAD => (-1, 0),
+            character => (1, character as u16),
+        };
+        if let Some((_, plain, shifted)) = table.iter().find(|(key, ..)| *key == vk) {
+            return of(*plain, *shifted);
+        }
+        match vk {
+            0x20 => of(' ', ' '),
+            b'A'..=b'Z' => of(char::from(vk.to_ascii_lowercase()), char::from(vk)),
+            0x60..=0x69 if !shift => (1, u16::from(vk - 0x60 + b'0')),
+            0x6a | 0x6b | 0x6d | 0x6f => (1, u16::from(vk - 0x6a + b'*')),
+            _ => (0, 0),
+        }
+    }
+
+    /// The keyboard shim over `table`, as the link gives it the layout.
+    fn keyboard(table: Table) -> XTestKeyboard<FakeLink> {
+        let mut rows: HashMap<u8, Vec<u32>> =
+            read_characters(|vk, shift| typed(table, vk, shift)).collect();
+        for (keysym, code) in named() {
+            rows.entry(code).or_insert_with(|| vec![keysym, keysym]);
+        }
+        XTestKeyboard::new(FakeLink::new(rows, modifiers().collect()))
+    }
+
+    const LAYOUTS: [(&str, Table); 4] = [
+        ("US", US),
+        ("German", GERMAN),
+        ("Swiss German", SWISS_GERMAN),
+        ("French", FRENCH),
+    ];
+
+    /// Every character of the four layouts is typed by a key that has it, with Shift where the
+    /// layout wants Shift, and by none of the keypad's.
+    #[test]
+    fn a_character_is_pressed_as_its_layout_has_it() {
+        for (name, table) in LAYOUTS {
+            let mut keyboard = keyboard(table);
+            let letters = (b'a'..=b'z').map(|c| {
+                let upper = c.to_ascii_uppercase();
+                (upper, char::from(c), char::from(upper))
+            });
+            let signs = table.iter().copied().filter(|(vk, ..)| !on_keypad(*vk));
+            for (vk, plain, shifted) in letters.chain(signs) {
+                for (character, shift) in [(plain, false), (shifted, true)] {
+                    if character == DEAD {
+                        continue;
+                    }
+                    let (code, mods, _) = keyboard.resolve(u32::from(character)).unwrap();
+                    assert!(!on_keypad(code), "{name}: {character} on the keypad");
+                    let (count, unit) = typed(table, code, !mods.is_empty());
+                    assert_eq!(
+                        (count, u32::from(unit)),
+                        (1, u32::from(character)),
+                        "{name}: {character} of key {vk:#x}, Shift {shift}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sign_has_the_key_and_the_shift_a_person_presses() {
+        for (name, table, character, vk, shift) in [
+            ("US", US, '/', 0xbf, false),
+            ("US", US, '.', 0xbe, false),
+            ("US", US, '*', 0x38, true),
+            ("US", US, '\\', 0xdc, false),
+            ("German", GERMAN, '/', 0x37, true),
+            ("German", GERMAN, '+', 0xbb, false),
+            ("German", GERMAN, '°', 0xdc, true),
+            ("Swiss German", SWISS_GERMAN, '!', 0xc0, true),
+            ("Swiss German", SWISS_GERMAN, '+', 0x31, true),
+            ("French", FRENCH, '1', 0x31, true),
+            ("French", FRENCH, '/', 0xbf, true),
+            ("French", FRENCH, '-', 0x36, false),
+            ("French", FRENCH, '.', 0xbe, true),
+        ] {
+            let mut keyboard = keyboard(table);
+            let (code, mods, _) = keyboard.resolve(u32::from(character)).unwrap();
+            assert_eq!((code, !mods.is_empty()), (vk, shift), "{name}: {character}");
+        }
+    }
+
+    /// A dead key by itself is no character, so what it would add is typed as text.
+    #[test]
+    fn a_character_of_a_dead_key_is_no_key_of_the_layout() {
+        for (character, table) in [('^', GERMAN), ('´', GERMAN), ('¨', FRENCH), ('^', FRENCH)] {
+            let rows = read_characters(|vk, shift| typed(table, vk, shift)).collect();
+            assert_eq!(key_with(&rows, u32::from(character)), None, "{character}");
+        }
     }
 }
