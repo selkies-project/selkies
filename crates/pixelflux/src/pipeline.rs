@@ -2222,6 +2222,8 @@ pub struct X11Pipeline {
     /// was decided on, and the ones it was coded with.
     #[cfg(test)]
     hold: [(Option<u32>, bool); 2],
+    /// The backend the log lines name.
+    tag: &'static str,
 }
 
 impl X11Pipeline {
@@ -2230,12 +2232,17 @@ impl X11Pipeline {
     /// selects, then the codec's software encoder, or the CPU path for JPEG and
     /// H.264. A codec no backend serves falls through to the video codecs the host does serve,
     /// JPEG last.
-    pub fn new(mut settings: CaptureSettings) -> Self {
+    pub fn new(settings: CaptureSettings) -> Self {
+        Self::tagged(settings, "X11")
+    }
+
+    /// [`Self::new`] for another backend's host BGRA frames, whose log lines name it (`tag`).
+    pub fn tagged(mut settings: CaptureSettings, tag: &'static str) -> Self {
         let hw = encoders::select_frame_encoder(
             &mut settings,
             FrameSource::Host { rgba: false },
             None,
-            "X11",
+            tag,
         );
         let pipeline = Self {
             settings,
@@ -2252,6 +2259,7 @@ impl X11Pipeline {
             hw_rebuilt: false,
             #[cfg(test)]
             hold: [(None, false); 2],
+            tag,
         };
         pipeline.record_stream();
         pipeline
@@ -2287,7 +2295,8 @@ impl X11Pipeline {
         self.hw_error_streak = 0;
         if self.hw_rebuilt {
             eprintln!(
-                "[X11] HW encoder unrecoverable; demoting to software encoding ({}).",
+                "[{}] HW encoder unrecoverable; demoting to software encoding ({}).",
+                self.tag,
                 crate::encoders::software_library(self.settings.codec)
             );
             // The broken session is released before its replacement is built: these failures
@@ -2299,19 +2308,22 @@ impl X11Pipeline {
                 &mut self.settings,
                 FrameSource::Host { rgba: false },
                 None,
-                "X11",
+                self.tag,
             );
             crate::report::encoder_reason(
                 "the hardware encoder failed repeatedly and was given up",
             );
         } else {
-            eprintln!("[X11] rebuilding HW encoder after repeated encode errors.");
+            eprintln!(
+                "[{}] rebuilding HW encoder after repeated encode errors.",
+                self.tag
+            );
             self.hw = None;
             self.hw = encoders::select_frame_encoder(
                 &mut self.settings,
                 FrameSource::Host { rgba: false },
                 None,
-                "X11",
+                self.tag,
             );
             self.hw_rebuilt = true;
         }
@@ -2319,6 +2331,12 @@ impl X11Pipeline {
         self.hw_state = StripeState::default();
         self.stripes.clear();
         self.pending_force_idr = true;
+    }
+
+    /// Continue a stream another encoder began at its next frame number, so its clients see the
+    /// numbers run on.
+    pub fn renumber_from(&mut self, next_frame: u16) {
+        self.frame_counter = next_frame;
     }
 
     /// Request an on-demand keyframe on the next processed frame.
@@ -2442,7 +2460,10 @@ impl X11Pipeline {
         match &mut self.hw {
             Some(FrameEncoder::Nvenc(enc)) => {
                 if let Err(e) = enc.reconfigure_resolution(settings) {
-                    eprintln!("[X11] NVENC in-place resize unavailable ({e}); rebuilding");
+                    eprintln!(
+                        "[{}] NVENC in-place resize unavailable ({e}); rebuilding",
+                        self.tag
+                    );
                     return false;
                 }
             }
@@ -2491,7 +2512,7 @@ impl X11Pipeline {
         {
             // The failed re-open left the session without a codec context, so it goes
             // through the rebuild-or-demote ladder instead of being encoded into.
-            eprintln!("[X11] rate reconfigure failed: {e}");
+            eprintln!("[{}] rate reconfigure failed: {e}", self.tag);
             self.recover_hw();
         }
     }
@@ -2834,7 +2855,7 @@ impl X11Pipeline {
                             .hw_error_streak
                             .is_multiple_of(crate::HW_ERROR_RECOVERY_THRESHOLD)
                         {
-                            eprintln!("[X11] HW encode error: {e}");
+                            eprintln!("[{}] HW encode error: {e}", self.tag);
                         }
                         self.hw_error_streak = self.hw_error_streak.saturating_add(1);
                         if self.hw_error_streak >= crate::HW_ERROR_RECOVERY_THRESHOLD {

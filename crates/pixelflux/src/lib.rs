@@ -117,6 +117,10 @@ pub mod uinput;
 /// Headless Wayland compositor and cursor rendering.
 #[cfg(target_os = "linux")]
 pub mod wayland;
+/// Windows desktop capture: Windows.Graphics.Capture frames as D3D11 textures, which NVENC encodes
+/// in place.
+#[cfg(windows)]
+pub mod windows;
 /// The window policy interface a window manager implements for the compositor.
 pub mod wm;
 
@@ -159,6 +163,8 @@ pub use wayland::compositor::{
     probe_wayland_gpu, running_compositor, start_xwayland, wayland_display_name, window_request,
 };
 
+#[cfg(windows)]
+pub use crate::windows::{OutputDesc, ScreenCapture, StreamInfo, StreamStats, shutdown};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -206,7 +212,8 @@ fn get_shm_usage_bytes() -> u64 {
 /// Python `CaptureSettings` class carries the defaults selkies sessions start from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptureSettings {
-    /// Wayland display key this capture binds to (0 = primary output); ignored on X11.
+    /// Wayland display key this capture binds to (0 = primary output), or on Windows the monitor
+    /// `ScreenCapture::list_outputs` numbers so (0 = primary); ignored on X11.
     pub display_id: u32,
     /// Backend choice: `Some(true)` or `Some(false)` force Wayland or X11; `None` follows
     /// `WAYLAND_DISPLAY` (`wants_wayland`).
