@@ -983,9 +983,11 @@ impl PortalSession {
     }
 
     /// The session's `SetKeymap`: a direct session whose Mutter has it (50 and later), not a
-    /// portal session, whose backend hands no keymap on.
+    /// portal session, whose backend hands no keymap on. Only once the session is started, and
+    /// on the session's own proxy, so every call comes from the connection that created the
+    /// session, the peer Mutter may require to own it.
     pub(crate) fn keymap_setter(&self) -> Option<MutterKeymap> {
-        let d = self.direct.as_ref().filter(|d| d.set_keymap)?;
+        let d = self.direct.as_ref().filter(|d| d.started && d.set_keymap)?;
         d.remote.clone().map(MutterKeymap)
     }
 
@@ -1002,10 +1004,14 @@ impl PortalSession {
 
     /// The EIS socket for this session's seat. A backend that answers hands input over libei
     /// from here on and refuses the `Notify*` methods, so this is called once, at open, and
-    /// only when the injector is committed to.
+    /// only when the injector is committed to. A direct session asks only once started, from
+    /// the connection that created it, as for [`Self::keymap_setter`].
     pub fn connect_to_eis(&self) -> Result<OwnedFd, String> {
         let rd = self.remote.as_ref().ok_or("session drives no input")?;
-        if self.direct.is_some() {
+        if let Some(d) = &self.direct {
+            if !d.started {
+                return Err("Mutter session not started".into());
+            }
             let mut options = Options::new();
             opt_u32(&mut options, "device-types", self.devices);
             let fd: zbus::OwnedFd = zbus::block_on(rd.call("ConnectToEIS", &(options,)))
