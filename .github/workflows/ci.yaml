@@ -143,6 +143,31 @@ jobs:
           pre-commit run --all-files --show-diff-on-failure clippy-pcmflux-python
           pre-commit run --all-files --show-diff-on-failure clippy-fuzz
 
+  windows:
+    name: Windows crates
+    # The crates that build where there is no Unix, each named once it does
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      # aws-lc's assembly comes prebuilt, so the job installs no assembler
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the server's toolchain
+        # The pin the bundle is built with (scripts/ci/server-build-deps.sh)
+        run: |
+          pin="$(sed -n 's/^PIN="\(.*\)"$/\1/p' infra/packaging/rust.sh)"
+          rustup toolchain install "${pin}" --profile minimal --component clippy
+          rustup default "${pin}"
+      - name: Clippy
+        run: cargo clippy --locked -p selkies-rtc -p pcmflux -p selkies-confine --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked -p selkies-rtc -p pcmflux -p selkies-confine --lib
+
   native-tests:
     name: Native capture tests (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -520,7 +545,7 @@ jobs:
   # Cloud, which a fork's run skips, and what only a push builds stay out.
   gate:
     name: CI gate
-    needs: [lint, web-lint, rust-lint, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, wheel-smoke, pixelflux-pcmflux]
+    needs: [lint, web-lint, rust-lint, windows, native-tests, python-compat, tests, e2e-smoke, toolchain, wheel, wheel-smoke, pixelflux-pcmflux]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
