@@ -1444,9 +1444,9 @@ pub struct StripeState {
     pub sweep_held: bool,
     pub cleanup_debt: f64,
     pub cleanup_paced: bool,
-    /// The highest rate a cleanup through the rate control ran at since its region was last
-    /// due one, the key frame that may end it included, 0 for any other cleanup, and whether it
-    /// runs again for a rate that rose well past that (`StripeState::rate_rose`).
+    /// The highest rate the last cleanup through the rate control ran at, the key frame that may
+    /// end it included, 0 where none ran since the region moved, and whether it runs again for a
+    /// rate that rose well past that (`StripeState::rate_rose`).
     pub cleanup_kbps: i32,
     pub rate_rerun: bool,
     #[cfg(feature = "gpl")]

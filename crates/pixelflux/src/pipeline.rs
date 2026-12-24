@@ -222,8 +222,8 @@ pub fn cleanup_due(
         st.dirty_run = st.dirty_run.saturating_add(1);
         st.no_motion_frame_count = 0;
         st.paint_over_sent = false;
-        st.rate_rerun = false;
         if damage.is_motion() {
+            st.rate_rerun = false;
             st.cleanup_kbps = 0;
         }
         st.moved |= damage.is_motion();
@@ -262,7 +262,6 @@ pub fn cleanup_due(
     st.paint_over_sent = true;
     st.moved = false;
     st.unclean_frames = 0;
-    st.cleanup_kbps = 0;
     st.cleanup_keyed = due == Cleanup::Key;
     if due == Cleanup::Key {
         st.change_mass = 0.0;
@@ -1246,7 +1245,7 @@ fn decide_constant_rate(
     );
     let refresh_qp = held_refresh_quality(settings, encoder);
     // A cleanup through the rate control that ended at a lower rate runs again (`rate_rose`).
-    let rerun = std::mem::take(&mut st.rate_rerun) && converges && !damage.is_dirty();
+    let rerun = converges && !damage.is_dirty() && std::mem::take(&mut st.rate_rerun);
     // The bands of a sweep, each sized to a frame's budget, are coded at the paint-over quantizer:
     // the fallback of a cleanup through the rate control, and a held refresh swept outside Turbo
     // (libvpx's VP8 at 8 fps 0.5 Mbit/s 37.6 -> 42.8 dB). Under Turbo, whose frames between the
@@ -3720,6 +3719,70 @@ mod tests {
         let again = run(&mut st, &s, Damage::None, 200);
         assert!(!again.is_empty(), "the rate back arms the cleanup again");
         assert!(again.iter().all(|d| !d.force_idr), "no other key frame");
+    }
+
+    /// What a session says of frames its rate control still refines a still screen with, none of
+    /// the size of the one before: `n` counts them.
+    fn refining(s: &CaptureSettings, n: u32) -> EncoderQuality {
+        let budget = frame_budget(s.video_bitrate_kbps, s.target_fps) as usize;
+        EncoderQuality {
+            last: None,
+            bytes: Some(if n.is_multiple_of(2) {
+                budget
+            } else {
+                budget / 2
+            }),
+            holds: false,
+            reopens: false,
+            keys: true,
+            band: None,
+            coarse_pass: 0,
+            measures: false,
+            psnr: None,
+            refit: None,
+            follows_cap: true,
+            finer: 0,
+            ends_on_key: false,
+        }
+    }
+
+    /// A refresh falls due without the region having moved once a key frame was asked for or a
+    /// small change came, and finds the cleanup running or over. Either way the picture is the
+    /// one that cleanup's rate refined, so the rate that comes back past it still arms another.
+    #[test]
+    fn a_refresh_due_on_a_still_region_keeps_the_rate_its_cleanup_ran_at() {
+        let (still, caret) = (Damage::None, Damage::Area(0.001));
+        for (what, cleaned, between, asked, returning) in [
+            ("a key frame asked for as it runs", 30, still, true, still),
+            ("a small change as it runs", 30, caret, false, still),
+            ("a small change after it", 700, caret, false, still),
+            ("a change as the rate returns", 700, still, false, caret),
+        ] {
+            let mut st = StripeState::default();
+            let mut frame = 0u16;
+            let mut run = |kbps, damage, asked, frames: u32| {
+                let s = CaptureSettings {
+                    video_bitrate_kbps: kbps,
+                    ..hw_settings()
+                };
+                st.rate_rose(kbps);
+                (0..frames)
+                    .filter(|&n| {
+                        frame += 1;
+                        let encoder = refining(&s, n);
+                        decide_hw_fullframe(&mut st, &s, frame, damage, false, asked, encoder).send
+                    })
+                    .count()
+            };
+            run(1000, Damage::Area(1.0), false, 1);
+            assert!(run(1000, still, false, cleaned) >= 30, "{what}");
+            run(1000, between, asked, 1);
+            run(1000, still, false, 700);
+            assert_eq!(run(1000, still, false, 100), 0, "{what}: it ended");
+            run(8000, returning, false, 1);
+            let again = run(8000, still, false, 100);
+            assert!(again > 30, "{what}: {again} frames at the rate back");
+        }
     }
 
     #[test]
