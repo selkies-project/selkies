@@ -22,16 +22,18 @@ mod tests;
 use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 
 use log::info;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use wayland_client::Connection;
 use wayland_client::backend::WaylandError;
 
 use crate::config::Config;
-use crate::event::{ClipboardEvent, DisplayReceiver, InputEvent};
+use crate::event::{ClipboardEvent, ClipboardSyncGate, DisplayReceiver, InputEvent};
 use surface::WaylandState;
 
 /// Connects to the already-running session compositor and presents QEMU events until shutdown.
@@ -48,6 +50,27 @@ pub async fn run(
     clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    run_with_clipboard_sync(
+        config,
+        display,
+        input,
+        clipboard_to_qemu,
+        clipboard_from_qemu,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+pub(crate) async fn run_with_clipboard_sync(
+    config: &Config,
+    display: &mut DisplayReceiver,
+    input: mpsc::Sender<InputEvent>,
+    clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+    clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
+    clipboard_sync: Option<Arc<ClipboardSyncGate>>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
     let path = config.wayland_socket_path()?;
     let stream = UnixStream::connect(&path)
         .map_err(|error| format!("connect {}: {error}", path.display()))?;
@@ -60,6 +83,7 @@ pub async fn run(
         &input,
         clipboard_to_qemu,
         clipboard_from_qemu,
+        clipboard_sync,
         shutdown,
     )
     .await;
@@ -67,6 +91,7 @@ pub async fn run(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     connection: Connection,
     consoles: u32,
@@ -74,11 +99,17 @@ async fn run_session(
     input: &mpsc::Sender<InputEvent>,
     clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
     mut clipboard_from_qemu: Option<mpsc::Receiver<ClipboardEvent>>,
+    clipboard_sync: Option<Arc<ClipboardSyncGate>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut event_queue = connection.new_event_queue::<WaylandState>();
     let queue = event_queue.handle();
-    let mut state = WaylandState::new(consoles, input.clone(), clipboard_to_qemu);
+    let mut state = WaylandState::with_clipboard_sync(
+        consoles,
+        input.clone(),
+        clipboard_to_qemu,
+        clipboard_sync.clone(),
+    );
     connection.display().get_registry(&queue, ());
     event_queue
         .roundtrip(&mut state)
@@ -119,7 +150,16 @@ async fn run_session(
         connection
             .flush()
             .map_err(|error| format!("flush Wayland requests: {error}"))?;
+        state.clipboard.flush_pending_clear(Instant::now());
         state.flush_input();
+        let next_deadline = match (
+            state.paste_gate_deadline(),
+            state.clipboard.pending_clear_deadline(),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let paste_gated = state.is_paste_gate_active();
         let Some(read_guard) = connection.prepare_read() else {
             continue;
         };
@@ -156,11 +196,17 @@ async fn run_session(
                     }
                 }
             }
-            permit = input.reserve(), if !state.input_outbox.is_empty() => {
+            permit = input.reserve(), if !state.input_outbox.is_empty() && !paste_gated => {
                 drop(read_guard);
                 if let Ok(permit) = permit {
                     state.input_outbox.flush_with_permit(permit, input);
                 }
+            }
+            () = wait_clipboard_sync(clipboard_sync.as_deref()), if paste_gated => {
+                drop(read_guard);
+            }
+            () = wait_deadline(next_deadline), if next_deadline.is_some() => {
+                drop(read_guard);
             }
             changed = shutdown.changed() => {
                 drop(read_guard);
@@ -169,6 +215,25 @@ async fn run_session(
                 }
             }
         }
+    }
+}
+
+async fn wait_clipboard_sync(gate: Option<&ClipboardSyncGate>) {
+    match gate {
+        Some(gate) => {
+            let notified = gate.notified();
+            if gate.is_busy() {
+                notified.await;
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 

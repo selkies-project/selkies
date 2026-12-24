@@ -35,7 +35,7 @@ use zbus::message::{Flags, Message, Type as MessageType};
 use zbus::{Connection, DynamicType, MessageStream, OwnedVariant};
 
 use crate::config::{Config, Transport};
-use crate::event::{ClipboardEvent, DisplaySender, InputEvent, TouchKind};
+use crate::event::{ClipboardEvent, ClipboardSyncGate, DisplaySender, InputEvent, TouchKind};
 use crate::keymap::{
     QEMU_BUTTON_WHEEL_DOWN, QEMU_BUTTON_WHEEL_LEFT, QEMU_BUTTON_WHEEL_RIGHT, QEMU_BUTTON_WHEEL_UP,
     evdev_to_qemu, linux_button_to_qemu,
@@ -415,8 +415,19 @@ impl QemuClient {
     /// reordering discrete events, and no lock is held across a D-Bus call.
     pub async fn run_input(
         &self,
+        input: mpsc::Receiver<InputEvent>,
+        clipboard_from_wayland: Option<mpsc::Receiver<ClipboardEvent>>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        self.run_input_with_clipboard_sync(input, clipboard_from_wayland, None, shutdown)
+            .await
+    }
+
+    pub(crate) async fn run_input_with_clipboard_sync(
+        &self,
         mut input: mpsc::Receiver<InputEvent>,
         mut clipboard_from_wayland: Option<mpsc::Receiver<ClipboardEvent>>,
+        clipboard_sync: Option<Arc<ClipboardSyncGate>>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), String> {
         let mut driver = InputDriver::new(
@@ -439,10 +450,14 @@ impl QemuClient {
                 clip = recv_optional(&mut clipboard_from_wayland), if clipboard_from_wayland.is_some() => {
                     match clip {
                         Some(event) => {
+                            let is_set_text = matches!(event, ClipboardEvent::SetText { .. });
                             if let Some(bridge) = self.clipboard.as_ref()
                                 && let Err(error) = bridge.handle_wayland_event(event).await
                             {
                                 debug!(target: "clipboard", "clipboard send failed: {error}");
+                            }
+                            if is_set_text && let Some(gate) = clipboard_sync.as_ref() {
+                                gate.note_grab_flushed();
                             }
                         }
                         None => {

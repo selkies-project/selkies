@@ -14,6 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::time::Instant;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
@@ -23,15 +24,22 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v
     self, ZwpRelativePointerV1,
 };
 
-use crate::event::{InputEvent, TouchKind};
+use crate::event::{CLIPBOARD_PASTE_GATE_MAX, ClipboardSyncGate, InputEvent, TouchKind};
 use crate::wayland::surface::WaylandState;
 
 const INPUT_BACKLOG: usize = 512;
+const EVDEV_KEY_LEFTCTRL: u32 = 29;
+const EVDEV_KEY_V: u32 = 47;
+const EVDEV_KEY_RIGHTCTRL: u32 = 97;
+const EVDEV_KEY_LEFTMETA: u32 = 125;
+const EVDEV_KEY_RIGHTMETA: u32 = 126;
 
-/// Ordered, bounded staging for input produced while the D-Bus input channel is full.
+/// Ordered, bounded staging for input produced while the D-Bus input channel is full or while a
+/// `Ctrl+V` / `Cmd+V` press waits briefly for an in-flight host clipboard `Grab` to flush.
 #[derive(Debug, Default)]
 pub(crate) struct InputOutbox {
     events: VecDeque<InputEvent>,
+    paste_gate_deadline: Option<Instant>,
 }
 
 impl InputOutbox {
@@ -39,7 +47,36 @@ impl InputOutbox {
         self.events.is_empty()
     }
 
+    pub(crate) fn arm_paste_gate(&mut self, deadline: Instant) {
+        if self.paste_gate_deadline.is_none() {
+            self.paste_gate_deadline = Some(deadline);
+        }
+    }
+
+    pub(crate) fn paste_gate_deadline(&self) -> Option<Instant> {
+        self.paste_gate_deadline
+    }
+
+    pub(crate) fn paste_gate_active(
+        &mut self,
+        sync_gate: Option<&ClipboardSyncGate>,
+        now: Instant,
+    ) -> bool {
+        let Some(deadline) = self.paste_gate_deadline else {
+            return false;
+        };
+        if now >= deadline || !sync_gate.is_some_and(ClipboardSyncGate::is_busy) {
+            self.paste_gate_deadline = None;
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn emit(&mut self, sender: &mpsc::Sender<InputEvent>, event: InputEvent) {
+        if self.paste_gate_deadline.is_some() {
+            self.stage(event);
+            return;
+        }
         self.flush(sender);
         if self.events.is_empty() {
             match sender.try_send(event) {
@@ -55,6 +92,9 @@ impl InputOutbox {
     }
 
     pub(crate) fn flush(&mut self, sender: &mpsc::Sender<InputEvent>) -> usize {
+        if self.paste_gate_deadline.is_some() {
+            return 0;
+        }
         let mut sent = 0;
         while let Some(event) = self.events.pop_front() {
             match sender.try_send(event) {
@@ -77,6 +117,9 @@ impl InputOutbox {
         permit: mpsc::Permit<'_, InputEvent>,
         sender: &mpsc::Sender<InputEvent>,
     ) {
+        if self.paste_gate_deadline.is_some() {
+            return;
+        }
         if let Some(event) = self.events.pop_front() {
             permit.send(event);
         }
@@ -242,9 +285,33 @@ pub(crate) struct SeatInputState {
     frame_absolute: Option<PendingAbsoluteMotion>,
     frame_relative: Option<(f64, f64)>,
     touches: HashMap<i32, ActiveTouch>,
+    ctrl_left: bool,
+    ctrl_right: bool,
+    meta_left: bool,
+    meta_right: bool,
 }
 
 impl SeatInputState {
+    fn record_key(&mut self, evdev_code: u32, pressed: bool) {
+        match evdev_code {
+            EVDEV_KEY_LEFTCTRL => self.ctrl_left = pressed,
+            EVDEV_KEY_RIGHTCTRL => self.ctrl_right = pressed,
+            EVDEV_KEY_LEFTMETA => self.meta_left = pressed,
+            EVDEV_KEY_RIGHTMETA => self.meta_right = pressed,
+            _ => {}
+        }
+    }
+
+    fn clear_modifiers(&mut self) {
+        self.ctrl_left = false;
+        self.ctrl_right = false;
+        self.meta_left = false;
+        self.meta_right = false;
+    }
+
+    fn paste_modifier_held(&self) -> bool {
+        self.ctrl_left || self.ctrl_right || self.meta_left || self.meta_right
+    }
     fn note_pointer_enter(&mut self) {
         self.frame_had_absolute = true;
         self.frame_emitted_relative = false;
@@ -467,6 +534,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 state.keyboard = Some(seat.get_keyboard(queue, ()));
             } else if !keyboard && let Some(keyboard) = state.keyboard.take() {
                 keyboard.release();
+                state.seat_state.clear_modifiers();
                 state.emit_input(InputEvent::ReleaseAll);
             }
 
@@ -488,6 +556,7 @@ impl WaylandState {
     }
 
     fn keyboard_leave(&mut self) {
+        self.seat_state.clear_modifiers();
         self.emit_input(InputEvent::ReleaseAll);
     }
 
@@ -601,6 +670,19 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     wl_keyboard::KeyState::Released => false,
                     _ => return,
                 };
+                state.seat_state.record_key(key, pressed);
+                if key == EVDEV_KEY_V
+                    && pressed
+                    && state.seat_state.paste_modifier_held()
+                    && state
+                        .clipboard_sync
+                        .as_deref()
+                        .is_some_and(ClipboardSyncGate::is_busy)
+                {
+                    state
+                        .input_outbox
+                        .arm_paste_gate(Instant::now() + CLIPBOARD_PASTE_GATE_MAX);
+                }
                 state.emit_input(InputEvent::Key {
                     console: state.keyboard_console,
                     evdev_code: key,
@@ -1219,5 +1301,62 @@ mod tests {
             events.last(),
             Some(InputEvent::PointerAbsolute { x: 499.0, .. })
         ));
+    }
+
+    #[test]
+    fn paste_gate_defers_keys_in_fifo_order_until_grab_flushes_or_cap_expires() {
+        let (sender, mut receiver) = mpsc::channel(16);
+        let mut outbox = InputOutbox::default();
+        let mut seat = SeatInputState::default();
+        let gate = std::sync::Arc::new(ClipboardSyncGate::new());
+
+        // Modifier tracking enables paste gating for Ctrl and Meta only while held.
+        assert!(!seat.paste_modifier_held());
+        seat.record_key(EVDEV_KEY_LEFTCTRL, true);
+        assert!(seat.paste_modifier_held());
+        seat.clear_modifiers();
+        assert!(!seat.paste_modifier_held());
+        seat.record_key(EVDEV_KEY_LEFTMETA, true);
+        assert!(seat.paste_modifier_held());
+
+        // Arm the gate while a clipboard Grab is in flight: V press + release stage in FIFO order.
+        let now = Instant::now();
+        gate.note_grab_queued();
+        outbox.arm_paste_gate(now + CLIPBOARD_PASTE_GATE_MAX);
+        assert!(outbox.paste_gate_active(Some(&gate), now));
+
+        let v_down = InputEvent::Key {
+            console: 0,
+            evdev_code: EVDEV_KEY_V,
+            pressed: true,
+        };
+        let v_up = InputEvent::Key {
+            console: 0,
+            evdev_code: EVDEV_KEY_V,
+            pressed: false,
+        };
+        outbox.emit(&sender, v_down.clone());
+        outbox.emit(&sender, v_up.clone());
+        assert_eq!(outbox.flush(&sender), 0);
+        assert!(receiver.try_recv().is_err());
+
+        // Flushing the clipboard Grab immediately clears the gate and drains keys in FIFO order.
+        gate.note_grab_flushed();
+        assert!(!outbox.paste_gate_active(Some(&gate), now));
+        assert_eq!(outbox.flush(&sender), 2);
+        assert_eq!(receiver.try_recv().ok(), Some(v_down.clone()));
+        assert_eq!(receiver.try_recv().ok(), Some(v_up));
+
+        // Even if the Grab never finishes, the 80 ms hard cap releases queued keys.
+        gate.note_grab_queued();
+        let start = Instant::now();
+        outbox.arm_paste_gate(start + CLIPBOARD_PASTE_GATE_MAX);
+        outbox.emit(&sender, v_down.clone());
+        assert!(
+            outbox.paste_gate_active(Some(&gate), start + std::time::Duration::from_millis(40))
+        );
+        assert!(!outbox.paste_gate_active(Some(&gate), start + CLIPBOARD_PASTE_GATE_MAX));
+        assert_eq!(outbox.flush(&sender), 1);
+        assert_eq!(receiver.try_recv().ok(), Some(v_down));
     }
 }

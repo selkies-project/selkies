@@ -15,7 +15,9 @@
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 
@@ -40,6 +42,89 @@ pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 pub const CLIPBOARD_MIME_UTF8: &str = "text/plain;charset=utf-8";
 /// QEMU selection id for the regular clipboard (`QEMU_CLIPBOARD_SELECTION_CLIPBOARD`).
 pub const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
+/// Maximum time a `Ctrl+V` / `Cmd+V` key press waits for an in-flight host clipboard `Grab` to
+/// flush into QEMU before being released anyway.
+pub const CLIPBOARD_PASTE_GATE_MAX: Duration = Duration::from_millis(80);
+
+/// Tracks in-flight host-to-QEMU clipboard reads and queued `Grab` calls so a `Ctrl+V` / `Cmd+V`
+/// arriving immediately after WebSocket clipboard sync waits for `Grab` to reach QEMU instead of
+/// pasting stale content.
+#[derive(Debug, Default)]
+pub struct ClipboardSyncGate {
+    in_flight: AtomicUsize,
+    notify: Notify,
+}
+
+impl ClipboardSyncGate {
+    /// Creates an idle gate.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks a Wayland clipboard pipe read in flight until the returned guard is dropped.
+    pub fn begin_read(self: &Arc<Self>) -> ClipboardReadGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        ClipboardReadGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    /// Marks a host `SetText` event queued for QEMU `Grab` delivery. Call this before dropping
+    /// the [`ClipboardReadGuard`] so there is no gap between pipe completion and QEMU dispatch.
+    pub fn note_grab_queued(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Marks a queued host `SetText` event flushed to QEMU (or dropped on channel failure) and
+    /// wakes any waiting paste gate once no clipboard sync remains in flight.
+    pub fn note_grab_flushed(&self) {
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(1);
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if next == 0 {
+                        self.notify.notify_waiters();
+                    }
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Whether a host clipboard read or QEMU `Grab` flush is currently in flight.
+    pub fn is_busy(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns a future that resolves when the gate notifies waiters.
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+/// RAII guard for an active Wayland clipboard pipe read registered on [`ClipboardSyncGate`].
+pub struct ClipboardReadGuard {
+    gate: Arc<ClipboardSyncGate>,
+}
+
+impl ClipboardReadGuard {
+    pub(crate) fn gate(&self) -> &Arc<ClipboardSyncGate> {
+        &self.gate
+    }
+}
+
+impl Drop for ClipboardReadGuard {
+    fn drop(&mut self) {
+        self.gate.note_grab_flushed();
+    }
+}
 
 const DISPLAY_QUEUE_CAPACITY: usize = 64;
 

@@ -20,6 +20,7 @@ use std::sync::atomic::Ordering;
 
 use log::{debug, info, warn};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
@@ -51,7 +52,7 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
-use crate::event::{ClipboardEvent, Damage, DisplayEvent, InputEvent};
+use crate::event::{ClipboardEvent, ClipboardSyncGate, Damage, DisplayEvent, InputEvent};
 use crate::wayland::buffer::{
     BufferBusy, InlineShmBuffer, InlineShmPair, ScanoutBufferKey, ScanoutMapPool, ShmMapping,
     blit_rows, clamp_damage, inline_wl_format, native_wl_format, new_buffer_busy, pool_size,
@@ -117,6 +118,7 @@ pub(crate) struct WaylandState {
     black_buffer: Option<BackdropBuffer>,
     pub(crate) relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
     pub(crate) clipboard: WaylandClipboard,
+    pub(crate) clipboard_sync: Option<Arc<ClipboardSyncGate>>,
     pub(crate) surfaces: [Option<DisplaySurface>; 2],
     pending_buffers: [Option<ActiveBuffer>; 2],
     scanout_pools: [Option<ScanoutMapPool>; 2],
@@ -146,10 +148,20 @@ pub(crate) struct WaylandState {
 }
 
 impl WaylandState {
+    #[cfg(test)]
     pub(crate) fn new(
         console_count: u32,
         input_tx: mpsc::Sender<InputEvent>,
         clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+    ) -> Self {
+        Self::with_clipboard_sync(console_count, input_tx, clipboard_to_qemu, None)
+    }
+
+    pub(crate) fn with_clipboard_sync(
+        console_count: u32,
+        input_tx: mpsc::Sender<InputEvent>,
+        clipboard_to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+        clipboard_sync: Option<Arc<ClipboardSyncGate>>,
     ) -> Self {
         Self {
             compositor: None,
@@ -167,7 +179,8 @@ impl WaylandState {
             single_pixel: None,
             black_buffer: None,
             relative_pointer_manager: None,
-            clipboard: WaylandClipboard::new(clipboard_to_qemu),
+            clipboard: WaylandClipboard::new(clipboard_to_qemu, clipboard_sync.clone()),
+            clipboard_sync,
             surfaces: std::array::from_fn(|_| None),
             pending_buffers: std::array::from_fn(|_| None),
             scanout_pools: std::array::from_fn(|_| None),
@@ -432,11 +445,27 @@ impl WaylandState {
     }
 
     pub(crate) fn emit_input(&mut self, event: InputEvent) {
+        let _ = self
+            .input_outbox
+            .paste_gate_active(self.clipboard_sync.as_deref(), Instant::now());
         self.input_outbox.emit(&self.input_tx, event);
     }
 
     pub(crate) fn flush_input(&mut self) {
-        self.input_outbox.flush(&self.input_tx);
+        if !self
+            .input_outbox
+            .paste_gate_active(self.clipboard_sync.as_deref(), Instant::now())
+        {
+            self.input_outbox.flush(&self.input_tx);
+        }
+    }
+
+    pub(crate) fn is_paste_gate_active(&self) -> bool {
+        self.input_outbox.paste_gate_deadline().is_some()
+    }
+
+    pub(crate) fn paste_gate_deadline(&self) -> Option<Instant> {
+        self.input_outbox.paste_gate_deadline()
     }
 
     /// Applies one display event, deferring update commits until `flush_damage`.

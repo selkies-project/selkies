@@ -37,8 +37,8 @@ use wayland_server::{
 
 use super::run_session;
 use crate::event::{
-    CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, DisplaySender, InputEvent,
-    display_channel,
+    CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, ClipboardSyncGate, DisplayEvent, DisplaySender,
+    InputEvent, display_channel,
 };
 
 const XRGB8888: u32 = 0x3432_5258;
@@ -90,6 +90,14 @@ impl Stand {
         device.selection(Some(&offer));
     }
 
+    fn clear_on_host(&mut self) {
+        if let Some(old) = self.selection.take() {
+            old.cancelled();
+        }
+        let device = self.device.as_ref().expect("a data control device");
+        device.selection(None);
+    }
+
     fn answer_imports(&mut self, dh: &DisplayHandle) {
         let due = self
             .imports
@@ -115,6 +123,7 @@ struct Rig {
     display: DisplaySender,
     from_host: mpsc::Receiver<ClipboardEvent>,
     from_guest: mpsc::Sender<ClipboardEvent>,
+    clipboard_sync: Arc<ClipboardSyncGate>,
     _session: JoinHandle<Result<(), String>>,
     _stop: watch::Sender<bool>,
     _input: mpsc::Receiver<InputEvent>,
@@ -152,25 +161,31 @@ impl Rig {
         let (input, _input) = mpsc::channel(256);
         let (to_qemu, from_host) = mpsc::channel(16);
         let (from_guest, from_qemu) = mpsc::channel(16);
+        let clipboard_sync = Arc::new(ClipboardSyncGate::new());
         let (_stop, stopped) = watch::channel(false);
-        let _session = tokio::spawn(async move {
-            let connection = wayland_client::Connection::from_socket(ours).unwrap();
-            run_session(
-                connection,
-                consoles,
-                &mut receiver,
-                &input,
-                Some(to_qemu),
-                Some(from_qemu),
-                stopped,
-            )
-            .await
+        let _session = tokio::spawn({
+            let clipboard_sync = Arc::clone(&clipboard_sync);
+            async move {
+                let connection = wayland_client::Connection::from_socket(ours).unwrap();
+                run_session(
+                    connection,
+                    consoles,
+                    &mut receiver,
+                    &input,
+                    Some(to_qemu),
+                    Some(from_qemu),
+                    Some(clipboard_sync),
+                    stopped,
+                )
+                .await
+            }
         });
         Self {
             orders,
             display,
             from_host,
             from_guest,
+            clipboard_sync,
             _session,
             _stop,
             _input,
@@ -377,6 +392,59 @@ async fn a_slow_answer_does_not_replace_what_was_copied_after_it() {
     .await;
     let late = tokio::time::timeout(Duration::from_millis(200), rig.from_host.recv()).await;
     assert!(late.is_err(), "{late:?} came after it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_selection_none_is_debounced_during_swap_and_flushes_when_genuinely_cleared() {
+    let mut rig = Rig::start(1);
+    rig.until("a data control device", |s| s.device.is_some())
+        .await;
+
+    // A brief Selection(None) followed by a replacement Selection(Some) within 50 ms must not
+    // forward a spurious Clear to QEMU.
+    rig.on_host(|stand, _| stand.clear_on_host()).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    rig.on_host(|stand, dh| stand.copy_on_host(dh, "swapped"))
+        .await;
+    assert_eq!(rig.next_from_host().await, Some(copied("swapped")));
+    rig.clipboard_sync.note_grab_flushed();
+
+    // A genuine Selection(None) with no replacement flushes Clear once the 50 ms debounce elapses.
+    rig.on_host(|stand, _| stand.clear_on_host()).await;
+    assert_eq!(
+        rig.next_from_host().await,
+        Some(ClipboardEvent::Clear {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipboard_sync_gate_tracks_read_through_qemu_grab_flush() {
+    let mut rig = Rig::start(1);
+    rig.until("a data control device", |s| s.device.is_some())
+        .await;
+    assert!(!rig.clipboard_sync.is_busy());
+
+    rig.on_host(|stand, dh| {
+        stand.slow = true;
+        stand.copy_on_host(dh, "fresh");
+    })
+    .await;
+    rig.until("the reader", |s| s.slow_reader.is_some()).await;
+    assert!(rig.clipboard_sync.is_busy());
+
+    rig.on_host(|stand, _| {
+        use std::io::Write;
+        let _ = std::fs::File::from(stand.slow_reader.take().unwrap()).write_all(b"fresh");
+    })
+    .await;
+    assert_eq!(rig.next_from_host().await, Some(copied("fresh")));
+    // Still busy until QEMU Grab completes and notifies the gate.
+    assert!(rig.clipboard_sync.is_busy());
+
+    rig.clipboard_sync.note_grab_flushed();
+    assert!(!rig.clipboard_sync.is_busy());
 }
 
 #[test]

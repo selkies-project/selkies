@@ -19,7 +19,7 @@ use crate::dbus::QemuClient;
 use crate::dbus::audio::{
     AudioOut, AudioOutputThread, MICROPHONE_CAPACITY, Microphone, run_microphone,
 };
-use crate::event::{ClipboardEvent, InputEvent, display_channel};
+use crate::event::{ClipboardEvent, ClipboardSyncGate, InputEvent, display_channel};
 use crate::wayland;
 
 /// Runs a QEMU D-Bus ↔ Wayland bridge session until `shutdown` becomes `true`, QEMU closes its
@@ -79,6 +79,9 @@ pub async fn run(config: &Config, mut shutdown: watch::Receiver<bool>) -> Result
         .has_clipboard()
         .then_some(clip_to_wayland_rx)
         .flatten();
+    let clipboard_sync = active_clip_to_qemu_tx
+        .is_some()
+        .then(|| Arc::new(ClipboardSyncGate::new()));
     info!(
         target: "qemu",
         "QEMU session bridge active: consoles={:?}, callbacks={}, clipboard={}",
@@ -99,14 +102,16 @@ pub async fn run(config: &Config, mut shutdown: watch::Receiver<bool>) -> Result
     let wayland_task = tokio::spawn({
         let config = config.clone();
         let input = input_sender.clone();
+        let clipboard_sync = clipboard_sync.clone();
         let task_shutdown = task_shutdown_receiver.clone();
         async move {
-            wayland::run(
+            wayland::run_with_clipboard_sync(
                 &config,
                 &mut display_receiver,
                 input,
                 active_clip_to_qemu_tx,
                 active_clip_from_qemu_rx,
+                clipboard_sync,
                 task_shutdown,
             )
             .await
@@ -116,9 +121,10 @@ pub async fn run(config: &Config, mut shutdown: watch::Receiver<bool>) -> Result
         let client = Arc::clone(&client);
         async move {
             client
-                .run_input(
+                .run_input_with_clipboard_sync(
                     input_receiver,
                     active_clip_to_qemu_rx,
+                    clipboard_sync,
                     task_shutdown_receiver,
                 )
                 .await

@@ -14,12 +14,14 @@
 
 use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use log::debug;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
     self, ExtDataControlDeviceV1,
@@ -34,9 +36,14 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1
 
 use crate::dbus::clipboard::is_utf8_text_mime;
 use crate::event::{
-    CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, MAX_CLIPBOARD_BYTES,
+    CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, ClipboardReadGuard,
+    ClipboardSyncGate, MAX_CLIPBOARD_BYTES,
 };
 use crate::wayland::surface::WaylandState;
+
+/// Debounce window for `Selection(None)` before forwarding `Clear` to QEMU, avoiding a transient
+/// clipboard wipe when a Wayland peer clears and immediately replaces its selection.
+pub(crate) const CLIPBOARD_CLEAR_DEBOUNCE: Duration = Duration::from_millis(50);
 
 /// Per-offer MIME list accumulated before `ext_data_control_device_v1::selection`.
 #[derive(Default)]
@@ -71,10 +78,15 @@ pub(crate) struct WaylandClipboard {
     reading: Option<AbortHandle>,
     own_source: Option<(ExtDataControlSourceV1, Arc<str>)>,
     to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+    sync_gate: Option<Arc<ClipboardSyncGate>>,
+    pending_clear_deadline: Option<Instant>,
 }
 
 impl WaylandClipboard {
-    pub(crate) fn new(to_qemu: Option<mpsc::Sender<ClipboardEvent>>) -> Self {
+    pub(crate) fn new(
+        to_qemu: Option<mpsc::Sender<ClipboardEvent>>,
+        sync_gate: Option<Arc<ClipboardSyncGate>>,
+    ) -> Self {
         Self {
             manager: None,
             device: None,
@@ -82,11 +94,34 @@ impl WaylandClipboard {
             reading: None,
             own_source: None,
             to_qemu,
+            sync_gate,
+            pending_clear_deadline: None,
         }
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
         self.to_qemu.is_some()
+    }
+
+    pub(crate) fn pending_clear_deadline(&self) -> Option<Instant> {
+        self.pending_clear_deadline
+    }
+
+    pub(crate) fn flush_pending_clear(&mut self, now: Instant) {
+        let Some(deadline) = self.pending_clear_deadline else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        self.pending_clear_deadline = None;
+        if self.own_source.is_none()
+            && let Some(tx) = self.to_qemu.as_ref()
+        {
+            let _ = tx.try_send(ClipboardEvent::Clear {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            });
+        }
     }
 
     pub(crate) fn apply_from_qemu(
@@ -102,6 +137,7 @@ impl WaylandClipboard {
                 if selection != CLIPBOARD_SELECTION_CLIPBOARD || text.len() > MAX_CLIPBOARD_BYTES {
                     return;
                 }
+                self.pending_clear_deadline = None;
                 if let Some((old, _)) = self.own_source.take() {
                     old.destroy();
                 }
@@ -117,6 +153,7 @@ impl WaylandClipboard {
                 if selection != CLIPBOARD_SELECTION_CLIPBOARD {
                     return;
                 }
+                self.pending_clear_deadline = None;
                 if let Some((old, _)) = self.own_source.take() {
                     device.set_selection(None);
                     old.destroy();
@@ -126,6 +163,10 @@ impl WaylandClipboard {
     }
 
     pub(crate) fn destroy(&mut self) {
+        self.pending_clear_deadline = None;
+        if let Some(reading) = self.reading.take() {
+            reading.abort();
+        }
         if let Some(offer) = self.active_offer.take() {
             offer.destroy();
         }
@@ -236,15 +277,13 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                     reading.abort();
                 }
                 let Some(offer) = id else {
-                    if state.clipboard.own_source.is_none()
-                        && let Some(tx) = state.clipboard.to_qemu.as_ref()
-                    {
-                        let _ = tx.try_send(ClipboardEvent::Clear {
-                            selection: CLIPBOARD_SELECTION_CLIPBOARD,
-                        });
+                    if state.clipboard.own_source.is_none() && state.clipboard.to_qemu.is_some() {
+                        state.clipboard.pending_clear_deadline =
+                            Some(Instant::now() + CLIPBOARD_CLEAR_DEBOUNCE);
                     }
                     return;
                 };
+                state.clipboard.pending_clear_deadline = None;
                 // Ignore the selection echo created by our own `set_selection` call.
                 if state.clipboard.own_source.is_some() {
                     state.clipboard.active_offer = Some(offer);
@@ -276,7 +315,13 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 let Ok(receiver) = pipe::Receiver::from_owned_fd(read_end) else {
                     return;
                 };
+                let read_guard = state
+                    .clipboard
+                    .sync_gate
+                    .as_ref()
+                    .map(ClipboardSyncGate::begin_read);
                 let reading = tokio::spawn(async move {
+                    let read_guard = read_guard;
                     let mut bytes = Vec::new();
                     let limit = u64::try_from(MAX_CLIPBOARD_BYTES + 1).unwrap_or(u64::MAX);
                     if let Err(error) = receiver.take(limit).read_to_end(&mut bytes).await {
@@ -294,10 +339,19 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                         "forwarding {} bytes from Wayland clipboard to QEMU",
                         text.len()
                     );
-                    let _ = tx.try_send(ClipboardEvent::SetText {
-                        selection: CLIPBOARD_SELECTION_CLIPBOARD,
-                        text,
-                    });
+                    if let Some(gate) = read_guard.as_ref().map(ClipboardReadGuard::gate) {
+                        gate.note_grab_queued();
+                    }
+                    if tx
+                        .try_send(ClipboardEvent::SetText {
+                            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                            text,
+                        })
+                        .is_err()
+                        && let Some(gate) = read_guard.as_ref().map(ClipboardReadGuard::gate)
+                    {
+                        gate.note_grab_flushed();
+                    }
                 });
                 state.clipboard.reading = Some(reading.abort_handle());
             }
@@ -305,6 +359,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 offer.destroy();
             }
             ext_data_control_device_v1::Event::Finished => {
+                state.clipboard.pending_clear_deadline = None;
                 if let Some(device) = state.clipboard.device.take() {
                     device.destroy();
                 }

@@ -278,7 +278,7 @@ impl ClipboardBridge {
         if !is_utf8_text_mime(&reply_mime) || data.len() > MAX_CLIPBOARD_BYTES {
             return;
         }
-        let Ok(text) = String::from_utf8(data) else {
+        let Ok(text) = decode_utf8_clipboard(data) else {
             return;
         };
         {
@@ -401,6 +401,15 @@ pub fn is_utf8_text_mime(mime: &str) -> bool {
         || trimmed == "UTF8_STRING"
 }
 
+/// Decodes UTF-8 clipboard bytes from QEMU, stripping the single trailing NUL byte that
+/// Windows `vdagent-win` and older SPICE agents append to `VD_AGENT_CLIPBOARD_UTF8_TEXT`.
+fn decode_utf8_clipboard(mut data: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
+    if data.last() == Some(&0) {
+        data.pop();
+    }
+    String::from_utf8(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +421,13 @@ mod tests {
         assert!(is_utf8_text_mime("text/plain"));
         assert!(is_utf8_text_mime("UTF8_STRING"));
         assert!(!is_utf8_text_mime("image/png"));
+    }
+
+    #[test]
+    fn decode_utf8_clipboard_strips_single_trailing_nul() {
+        assert_eq!(decode_utf8_clipboard(b"hello\0".to_vec()).unwrap(), "hello");
+        assert_eq!(decode_utf8_clipboard(b"hello".to_vec()).unwrap(), "hello");
+        assert_eq!(decode_utf8_clipboard(b"\0".to_vec()).unwrap(), "");
     }
 
     /// The guest agent's side of the serials, as vd_agent's vdagentd.c keeps them.
