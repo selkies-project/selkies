@@ -185,6 +185,12 @@ export default function SidebarLayout() {
     drag.current = null;
     if (state && !state.moved) setOpen((value) => !value);
   };
+  // The keyboard's press. The pointer's leaves the focus where it is (`onMouseDown`), in the stream.
+  const onHandleKey = (event: React.KeyboardEvent) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    if (!event.repeat) setOpen((value) => !value);
+  };
 
   const toggleSection = (name: string) => setSections((state) => ({ ...state, [name]: !state[name] }));
   // What each panel of the catalog draws in its section: a settings panel its
@@ -215,8 +221,9 @@ export default function SidebarLayout() {
   return (
     <>
       {(!d.isViewer || viewerShare) && !d.isGamingMode && (
-        <div className="toggle-handle sidebar-skin fixed z-[2010]" style={{ top: handleTop }} role="button" aria-label={handleLabel} title={handleLabel}
-          onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={onHandleUp}>
+        <div className="toggle-handle sidebar-skin fixed z-[2010]" style={{ top: handleTop }} role="button" tabIndex={0} aria-expanded={shown} aria-label={handleLabel} title={handleLabel}
+          onKeyDown={onHandleKey} onMouseDown={(event) => event.preventDefault()}
+          onPointerDown={onHandleDown} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={() => { drag.current = null; }}>
           <div className="toggle-indicator" />
         </div>
       )}

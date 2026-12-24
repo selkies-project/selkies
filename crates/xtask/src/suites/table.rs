@@ -407,6 +407,7 @@ pub static SUITES: &[Suite] = &[
             "audio-devices",
             "full-storage",
             "refused-storage",
+            "handle-keys",
         ],
         name: None,
     },

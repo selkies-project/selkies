@@ -2757,6 +2757,33 @@ async function noStorageBlock(host: Host, layout: string, refused = false): Prom
     return res;
 }
 
+/** The sidebar's handle by keyboard: focusable, it opens and folds the drawer; pressed by the mouse, it leaves the stream its focus. */
+async function handleKeysBlock(host: Host): Promise<Checks> {
+    const res = new Checks('handle-keys');
+    await tappedSidebar(host, 'handle-keys', async (page) => {
+        const handle = page.locator('.toggle-handle').first();
+        const open = async (): Promise<boolean> => (await page.locator('.sidebar.is-open').count()) > 0;
+        await ev(page, "document.getElementById('overlayInput').focus()");
+        await sidebarOpen(page);
+        await sidebarClose(page);
+        const mark = (await sentKeys(page)).length;
+        await page.keyboard.press('a');
+        await sleep(500);
+        res.check('after a click on the handle the keys go to the session', (await sentKeys(page)).slice(mark).includes('kd,97'));
+        await handle.focus();
+        const typed = (await sentKeys(page)).length;
+        await page.keyboard.press('Enter');
+        await sleep(500);
+        res.check('Enter on the handle opens the drawer', await open() && await handle.getAttribute('aria-expanded') === 'true');
+        await page.keyboard.press('Space');
+        await sleep(500);
+        res.check('Space folds it', !(await open()) && await handle.getAttribute('aria-expanded') === 'false');
+        const sent = (await sentKeys(page)).slice(typed);
+        res.check('and neither key reaches the session', sent.length === 0, sent);
+    });
+    return res;
+}
+
 const LAYOUTS = ['default', 'wish', 'edge'] as const;
 const ENGINES: readonly Engine[] = ['chromium', 'firefox', 'webkit'];
 type Run = (host: Host) => Promise<Checks[]>;
@@ -2801,6 +2828,7 @@ const RUNS: Record<string, Run> = {
     'refused-storage': async (h) => [await noStorageBlock(h, 'default', true)],
     'failed-folder': async (h) => [await failedFolderBlock(h)],
     'folder-loading': async (h) => [await folderLoadingBlock(h)],
+    'handle-keys': async (h) => [await handleKeysBlock(h)],
     'app-name': async (h) => {
         const out: Checks[] = [];
         for (const mode of ['websockets', 'webrtc']) for (const appName of [APP_NAME, undefined, '']) out.push(await appNameBlock(h, mode, appName));
