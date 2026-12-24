@@ -300,7 +300,9 @@ mod tests {
         let base = layouts("us");
         let mut keymap = TextKeymap::new(base.clone()).expect("us compiles");
         assert!(keymap.capacity() >= 15, "{} spare keys", keymap.capacity());
-        let syms: Vec<u32> = (0..keymap.capacity() as u32).map(|i| 0x0100_4e00 + i).collect();
+        let syms: Vec<u32> = (0..keymap.capacity() as u32)
+            .map(|i| 0x0100_4e00 + i)
+            .collect();
         let codes = keymap.bind(&syms);
         assert_eq!(codes.len(), syms.len());
         let compiled = compile_keymap(&base).expect("us compiles");
@@ -345,7 +347,10 @@ mod tests {
         assert_eq!(compiled.num_levels_for_key(code, 0), 1);
         let before = compile_keymap(&base).expect("base compiles");
         for layout in 0..before.num_layouts() {
-            assert_eq!(compiled.layout_get_name(layout), before.layout_get_name(layout));
+            assert_eq!(
+                compiled.layout_get_name(layout),
+                before.layout_get_name(layout)
+            );
         }
     }
 
@@ -380,7 +385,10 @@ mod tests {
         let taken = keymap.bind(&more);
         assert_eq!(taken.len(), 3);
         for code in &taken {
-            assert!(old[3..].contains(code), "{code} is not among the oldest binds");
+            assert!(
+                old[3..].contains(code),
+                "{code} is not among the oldest binds"
+            );
         }
         let over: Vec<u32> = (0..n as u32 + 5).map(|i| 0x0100_6e00 + i).collect();
         assert_eq!(keymap.bind(&over).len(), n);

@@ -1126,10 +1126,9 @@ impl ScreenCapture {
     /// binding the characters the host's layout lacks to spare keys of its keymap. Blocking.
     /// [`Error::Unavailable`] where the host takes no text that way.
     pub fn type_text_host(&self, text: &str) -> Result<(), Error> {
-        running_compositor().map_or(
-            Err(Error::Unavailable("no compositor runs".into())),
-            |be| be.type_text_host(text),
-        )
+        running_compositor().map_or(Err(Error::Unavailable("no compositor runs".into())), |be| {
+            be.type_text_host(text)
+        })
     }
 
     /// The capture geometry actually live on the given display `(width, height, scale)`;

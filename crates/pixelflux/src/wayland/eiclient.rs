@@ -139,7 +139,10 @@ impl EiInjector {
     /// Bring up an injector over an EIS socket (from the portal's `ConnectToEIS`), returning it
     /// only once the handshake has bound a keyboard or a pointer. The worker thread owns the
     /// socket for the session's life.
-    pub(crate) fn spawn(fd: OwnedFd, setter: Option<Box<dyn KeymapSetter>>) -> Result<Self, String> {
+    pub(crate) fn spawn(
+        fd: OwnedFd,
+        setter: Option<Box<dyn KeymapSetter>>,
+    ) -> Result<Self, String> {
         Self::spawn_tuned(fd, setter, IDLE_RESET)
     }
 
@@ -260,9 +263,12 @@ impl EiInjector {
     /// Say that `count` characters go to another way of typing text, this Mutter having no
     /// `SetKeymap`: a warning the first time in the session, debug lines after.
     pub(crate) fn note_unbindable(&self, count: usize) {
-        warn_once(&self.warned, &format!(
-            "{count} characters of text go around the EIS keyboard: this Mutter cannot have its keymap set"
-        ));
+        warn_once(
+            &self.warned,
+            &format!(
+                "{count} characters of text go around the EIS keyboard: this Mutter cannot have its keymap set"
+            ),
+        );
     }
 
     pub(crate) fn key(&self, xkb_keycode: u32, keysym: Option<u32>, pressed: bool) {
@@ -350,7 +356,8 @@ impl KeymapLink {
     /// The oldest answer not taken yet.
     fn answer(&self) -> Option<Result<(), String>> {
         let mut buf = [0u8; 64];
-        while unsafe { libc::read(self.wake.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        while unsafe { libc::read(self.wake.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {
+        }
         self.replies.lock().unwrap().pop_front()
     }
 }
@@ -594,7 +601,9 @@ impl Worker {
         };
         next.map_or(-1, |at| {
             let left = at.saturating_duration_since(Instant::now());
-            i32::try_from(left.as_millis()).unwrap_or(i32::MAX).saturating_add(1)
+            i32::try_from(left.as_millis())
+                .unwrap_or(i32::MAX)
+                .saturating_add(1)
         })
     }
 
@@ -688,10 +697,7 @@ impl Worker {
             EiEvent::DeviceAdded(evt) => {
                 let device = evt.device;
                 let keyboard = device.interface::<ei::Keyboard>().is_some();
-                let keymap = device
-                    .keymap()
-                    .and_then(keymap_policy)
-                    .filter(|_| keyboard);
+                let keymap = device.keymap().and_then(keymap_policy).filter(|_| keyboard);
                 if keyboard && let Some(text) = device.keymap().and_then(keymap_text) {
                     self.keyboard_added(text);
                 }
@@ -956,7 +962,11 @@ impl Worker {
                 generation: 0,
                 stale: false,
             });
-            note_untyped(&self.warned, untyped, "no key of the desktop's keymap types them");
+            note_untyped(
+                &self.warned,
+                untyped,
+                "no key of the desktop's keymap types them",
+            );
             return Some(text[at..].to_string());
         }
         let why = if self.link.is_some() {
@@ -1242,12 +1252,12 @@ mod tests {
     use super::*;
     use crate::wayland::keymap::{compile_keymap, compile_rmlvo};
     use reis::eis;
-    use smithay::input::keyboard::xkb;
-    use std::os::fd::AsFd;
-    use std::sync::mpsc;
     use reis::handshake::EisHandshaker;
     use reis::request::{EisRequest, EisRequestConverter};
+    use smithay::input::keyboard::xkb;
+    use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -1515,7 +1525,9 @@ mod tests {
 
         /// Switch the keyboard to `keymap` on `layout`, as a user switching layouts does.
         fn switch(&self, keymap: &str, layout: u32) {
-            self.ctl.send(Ctl::Switch(keymap.to_string(), layout)).unwrap();
+            self.ctl
+                .send(Ctl::Switch(keymap.to_string(), layout))
+                .unwrap();
         }
 
         /// Wait up to two seconds for the last keymap change to be a reset.
@@ -1625,7 +1637,8 @@ mod tests {
                     }
                     EisRequest::KeyboardKey(k) => {
                         let mut out = seen.lock().unwrap();
-                        let Some((device, state)) = keyboard.as_mut().filter(|(d, _)| *d == k.device)
+                        let Some((device, state)) =
+                            keyboard.as_mut().filter(|(d, _)| *d == k.device)
                         else {
                             out.lost += 1;
                             continue;
@@ -1691,7 +1704,10 @@ mod tests {
         injector.type_text("aé🤷\u{200d}♂\u{fe0f}b");
         injector.key(29, None, true);
         injector.key(29, None, false);
-        assert_eq!(mutter.wait_typed("xaé🤷\u{200d}♂\u{fe0f}by"), "xaé🤷\u{200d}♂\u{fe0f}by");
+        assert_eq!(
+            mutter.wait_typed("xaé🤷\u{200d}♂\u{fe0f}by"),
+            "xaé🤷\u{200d}♂\u{fe0f}by"
+        );
         let sets = mutter.sets();
         assert_eq!(sets.len(), 1, "one keymap change for the text");
         assert_eq!(sets[0].1, 0);
@@ -1709,7 +1725,11 @@ mod tests {
             .collect();
         injector.type_text(&text);
         assert_eq!(mutter.wait_typed(&text), text);
-        assert!(mutter.sets().len() >= 3, "{} keymap changes", mutter.sets().len());
+        assert!(
+            mutter.sets().len() >= 3,
+            "{} keymap changes",
+            mutter.sets().len()
+        );
     }
 
     /// On the second of two layouts, text is typed with the keys of that layout, and the

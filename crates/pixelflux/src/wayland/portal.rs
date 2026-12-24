@@ -1216,7 +1216,10 @@ impl PortalSession {
 pub(crate) fn keymap_memfd(text: &str) -> Result<OwnedFd, String> {
     use std::io::{Seek, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
-    let fd = crate::memfd_create(c"pixelflux-keymap", libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+    let fd = crate::memfd_create(
+        c"pixelflux-keymap",
+        libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+    );
     if fd < 0 {
         return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
     }
@@ -1228,7 +1231,10 @@ pub(crate) fn keymap_memfd(text: &str) -> Result<OwnedFd, String> {
         .map_err(|e| format!("write keymap memfd: {e}"))?;
     let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
-        return Err(format!("seal keymap memfd: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "seal keymap memfd: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(file.into())
 }
