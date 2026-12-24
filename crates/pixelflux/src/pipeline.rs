@@ -296,7 +296,9 @@ impl StripeState {
     /// rate control as before and without a key frame: it ended on what the lower rate had made
     /// of the picture, and a region that holds still arms no other. x264's cleanup of dense text
     /// at 1080p under a target of 1 Mbit/s ended at 25 dB, and the page held that once the target
-    /// came back to 8.
+    /// came back to 8. The key frame a cleanup ends on where the rate control cannot refine
+    /// (`EncoderQuality::ends_on_key`) is no better: radeonsi's left a page of text at 720p at 25
+    /// to 34 dB under 1 Mbit/s.
     pub fn rate_rose(&mut self, kbps: i32) {
         if self.cleanup_kbps <= 0 {
             return;
@@ -1358,10 +1360,12 @@ fn decide_constant_rate(
         d.send = true;
         d.force_idr = recovery_idr || cleanup == Cleanup::Key;
         d.hold_qp = cleanup_qp;
-        // A key frame ends a cleanup through the rate control: it restores the picture whole.
+        // A key frame ends a cleanup through the rate control: it restores the picture whole, though
+        // no further than its rate lets it.
         if converges && cleanup == Cleanup::Key && !recovery_idr {
             st.h264_burst_frames_remaining = 0;
             st.settled = true;
+            st.cleanup_kbps = settings.video_bitrate_kbps;
             return d;
         }
         if recovery_idr {
@@ -3664,6 +3668,58 @@ mod tests {
             !still(&mut st, &s, 200).is_empty(),
             "and the next rise is judged against the rate it ran at"
         );
+    }
+
+    /// So is one that ended on a key frame (`EncoderQuality::ends_on_key`): at the rate it was
+    /// coded at that frame left the picture short of the paint-over quality, and the rate that
+    /// came back refines it.
+    #[test]
+    fn a_cleanup_ended_on_a_key_frame_runs_again_once_the_rate_comes_back() {
+        let mut s = CaptureSettings {
+            video_bitrate_kbps: 1000,
+            ..hw_settings()
+        };
+        let mut st = StripeState::default();
+        let mut frame = 0u16;
+        let mut run = |st: &mut StripeState, s: &CaptureSettings, damage: Damage, frames: u16| {
+            let budget = frame_budget(s.video_bitrate_kbps, s.target_fps) as usize;
+            let encoder = EncoderQuality {
+                last: None,
+                bytes: Some(budget / 2),
+                holds: false,
+                reopens: false,
+                keys: true,
+                band: None,
+                coarse_pass: 0,
+                measures: false,
+                psnr: None,
+                refit: None,
+                follows_cap: true,
+                finer: 0,
+                ends_on_key: s.video_bitrate_kbps < 4000,
+            };
+            (0..frames)
+                .map(|_| {
+                    frame += 1;
+                    decide_hw_fullframe(st, s, frame, damage, false, false, encoder)
+                })
+                .filter(|d| d.send)
+                .collect::<Vec<_>>()
+        };
+        run(&mut st, &s, Damage::Area(1.0), 1);
+        let ended = run(&mut st, &s, Damage::None, 400);
+        assert!(ended.last().is_some_and(|d| d.force_idr), "on a key frame");
+        s.video_bitrate_kbps = 1500;
+        st.rate_rose(s.video_bitrate_kbps);
+        assert!(
+            run(&mut st, &s, Damage::None, 200).is_empty(),
+            "a small rise arms nothing"
+        );
+        s.video_bitrate_kbps = 8000;
+        st.rate_rose(s.video_bitrate_kbps);
+        let again = run(&mut st, &s, Damage::None, 200);
+        assert!(!again.is_empty(), "the rate back arms the cleanup again");
+        assert!(again.iter().all(|d| !d.force_idr), "no other key frame");
     }
 
     #[test]
