@@ -60,6 +60,8 @@ pub struct FakeCapture {
     pub reselect_backend: Mutex<bool>,
     /// Delay the actual encoder report read.
     pub info_delay: Mutex<Duration>,
+    /// Desktop pixels per stream pixel, for a capture that scales.
+    pub native_scale: Mutex<Option<(f64, f64)>>,
 }
 
 impl Default for FakeCapture {
@@ -77,6 +79,7 @@ impl Default for FakeCapture {
             info: Mutex::new(None),
             reselect_backend: Mutex::new(false),
             info_delay: Mutex::new(Duration::ZERO),
+            native_scale: Mutex::new(None),
         }
     }
 }
@@ -149,6 +152,10 @@ impl StreamSource for FakeCapture {
 }
 
 impl CaptureHandle for FakeCapture {
+    fn video_to_native_scale(&self) -> Option<(f64, f64)> {
+        *self.native_scale.lock()
+    }
+
     fn start(&self, settings: CaptureSettings) -> Result<(), String> {
         if *self.fail_start.lock() {
             return Err("no encoder".into());

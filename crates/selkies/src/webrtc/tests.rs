@@ -29,6 +29,7 @@ use crate::clipboard::outbound::ClipboardHost;
 use crate::clipboard::{Clipboard, Payload, Policy as ClipboardPolicy, Session};
 use crate::display::{Layout, Layouts};
 use crate::http::testing::rerun_alone;
+use crate::input::InputHost;
 use crate::remote::display::RemoteDisplay;
 use crate::remote::{ONE_DISPLAY, tests as remote};
 use crate::stats::StreamWatch;
@@ -44,8 +45,8 @@ use crate::webrtc::wiring::{RtcClipboardHost, RtcInputHost};
 use crate::ws::host::{CaptureHandle, LayoutOutcome};
 use crate::ws::steer::{RateHold, START_KBPS, start_kbps};
 use crate::ws::testkit::{
-    FakeCapture, FakeClipboard, FakeInput, FakeStats, FakeSupervisor, FakeTokens, FakeWebcam,
-    settings_installed,
+    FakeCapture, FakeCaptures, FakeClipboard, FakeInput, FakeStats, FakeSupervisor, FakeTokens,
+    FakeWebcam, settings_installed,
 };
 use crate::ws::wiring::{Captures, DispatcherInput};
 
@@ -3502,6 +3503,26 @@ async fn what_waits_is_told_the_primary_displays_controllers_as_they_connect() {
         assert!(waiting.iter().all(|m| m["data"] == player));
     }
     rig.service.shutdown().await;
+}
+
+/// The point a page names is one of the picture it was sent, which a capture may have scaled.
+#[tokio::test]
+async fn a_scaled_captures_points_are_named_in_the_desktops_pixels() {
+    let captures = Arc::new(FakeCaptures::default());
+    let rig = Rig::with((3840, 2160), quick(), |deps| {
+        deps.pipelines = Arc::new(PixelPipelines {
+            captures: captures.clone(),
+        });
+    });
+    let host = RtcInputHost {
+        service: rig.service,
+        screens: remote::screens(),
+    };
+    assert_eq!(host.video_to_native_scale("primary"), None);
+    let capture = captures.of("primary").expect("the primary has a capture");
+    *capture.native_scale.lock() = Some((2.0, 1.5));
+    assert_eq!(host.video_to_native_scale("primary"), Some((2.0, 1.5)));
+    assert_eq!(host.video_to_native_scale("display2"), None);
 }
 
 // Another machine's screen.
