@@ -28,7 +28,8 @@
 //! request, whose USERNAME hands the stream to the connection it belongs to; from then on the
 //! stream is that connection's datagram path to the peer's address, and losing it while it
 //! carries the nominated pair ends the connection at once rather than after consent expires. A
-//! stream that sends anything else first, or nothing within the first-frame timeout, is closed.
+//! stream that sends anything else first, or nothing within the first-frame timeout, is closed,
+//! as is one past the `MAX_STREAMS` a connection holds.
 //! Writes are bounded: once a stream's send backlog passes `TCP_WRITE_HIGH_WATER`, packets are
 //! dropped the way a full UDP socket drops them, so a slow link costs frames rather than memory,
 //! and the media layers recover from loss as they do on UDP.
@@ -56,6 +57,10 @@ use super::{Inbound, Packet, Protocol};
 
 /// Seconds an accepted TCP stream has to send its STUN binding request.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// The streams one connection holds on a listener. A peer opens one for each address it checks
+/// from, and a stream is given to the connection its first request names before the request is
+/// authenticated.
+pub const MAX_STREAMS: usize = 64;
 /// Send backlog, per stream, past which packets are dropped instead of queued.
 pub const TCP_WRITE_HIGH_WATER: usize = 1 << 20;
 /// The most a peer's inbound channel holds before datagrams are dropped.
@@ -548,7 +553,9 @@ impl TcpPoint {
                         let Some(route) = self.claim(&frame, peer) else {
                             break 'read;
                         };
-                        self.add_stream(route.id, peer, sender.clone());
+                        if !self.add_stream(route.id, peer, sender.clone()) {
+                            break 'read;
+                        }
                         owner = Some(route.clone());
                         route
                     }
@@ -624,11 +631,20 @@ impl TcpPoint {
         owner
     }
 
-    fn add_stream(&self, id: u64, peer: SocketAddr, sender: StreamSender) {
-        let previous = self.streams.lock().unwrap().insert((id, peer), sender);
-        if let Some(previous) = previous {
+    /// Hold a connection's stream, in place of the one it had from `peer`; false past
+    /// `MAX_STREAMS`.
+    fn add_stream(&self, id: u64, peer: SocketAddr, sender: StreamSender) -> bool {
+        let mut streams = self.streams.lock().unwrap();
+        if !streams.contains_key(&(id, peer))
+            && streams.keys().filter(|(owner, _)| *owner == id).count() >= MAX_STREAMS
+        {
+            info!(target: "ice", "{} closing {peer}: its connection holds {MAX_STREAMS} streams", self.local);
+            return false;
+        }
+        if let Some(previous) = streams.insert((id, peer), sender) {
             previous.close();
         }
+        true
     }
 
     fn close_streams_of(&self, id: u64) {

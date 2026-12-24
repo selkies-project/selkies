@@ -18,7 +18,7 @@ use super::config::{IceConfig, IceMuxes, IceServer, IceTopology, open_muxes};
 use super::connection::{ConnectionEvent, IceConnection, IceParameters, MAX_AUTHENTICATED};
 use super::gather::{bind_udp, host_addresses};
 use super::lite::LiteTimings;
-use super::mux::{TcpMux, UdpMux, inbound_channel};
+use super::mux::{MAX_STREAMS, TcpMux, UdpMux, inbound_channel};
 use super::stun::{self, Class, Role};
 use super::{IceState, Inbound, Packet, Protocol};
 
@@ -1673,6 +1673,48 @@ async fn peer_data(
             _ = tokio::time::sleep_until(until) => return None,
         }
     }
+}
+
+/// Streams that name one connection without a word of its password are held up to a bound.
+#[tokio::test]
+async fn the_streams_of_one_connection_are_bounded() {
+    let port = free_tcp_port();
+    let mux = Arc::new(TcpMux::new(port));
+    mux.open(&[LOOPBACK]).await.unwrap();
+    let server = Harness::new(tcp_config(&mux, false, false)).await;
+    let request = stun::binding_request(
+        &server.conn.local_parameters().username_fragment,
+        "peerfragment",
+        1,
+        Role::Controlling(1),
+        false,
+        "wrongpassword",
+    )
+    .unwrap();
+    let mut frame = u16::try_from(request.raw.len())
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    frame.extend_from_slice(&request.raw);
+    let mut streams = Vec::new();
+    for _ in 0..2 * MAX_STREAMS {
+        let mut stream = TcpStream::connect((LOOPBACK, port)).await.unwrap();
+        stream.write_all(&frame).await.unwrap();
+        streams.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut held = 0;
+    for stream in &mut streams {
+        let mut byte = [0u8; 1];
+        held += usize::from(
+            tokio::time::timeout(Duration::from_millis(5), stream.read(&mut byte))
+                .await
+                .is_err(),
+        );
+    }
+    assert_eq!(held, MAX_STREAMS);
+    drop(server);
+    mux.close().await;
 }
 
 #[tokio::test]
