@@ -76,6 +76,21 @@ export function fractionOf(point: Point, viewport: Size, size: Size, margin = 0)
   };
 }
 
+/** An element's place in pixels from the window's bottom right corner. */
+export type Corner = { right: number; bottom: number };
+
+/**
+ * `corner` moved as little as keeps an element of `size` within `viewport`, for
+ * one kept in pixels: a window that shrank or turned leaves it in reach, and
+ * one that turns back finds it where it was.
+ */
+export function keepInWindow(corner: Corner, viewport: Size, size: Size): Corner {
+  return {
+    right: Math.max(0, Math.min(corner.right, viewport.width - size.width)),
+    bottom: Math.max(0, Math.min(corner.bottom, viewport.height - size.height)),
+  };
+}
+
 /** Whether `value` is a stored fraction, both axes within 0 to 1. */
 export function isFraction(value: unknown): value is Fraction {
   if (!hasFields(value, { x: 'number', y: 'number' })) return false;

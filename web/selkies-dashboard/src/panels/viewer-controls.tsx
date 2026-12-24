@@ -18,7 +18,8 @@
  * user moved.
  * @module
  */
-import { VirtualKeyboardButton, type Corner } from "@/panels/gamepads";
+import type { Corner } from "@/panels/anchor";
+import { VirtualKeyboardButton } from "@/panels/gamepads";
 import PlayerGamepadButton, { NoGamepadsNotice } from "@/panels/player-gamepad-button";
 import { useDashboard } from "@/state/dashboard";
 import { usePhysicalGamepad } from "@/state/physical-gamepad";

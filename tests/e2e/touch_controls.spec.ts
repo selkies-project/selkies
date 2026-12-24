@@ -641,6 +641,53 @@ async function waylandBlock(host: Host, res: Checks, mode: string, engine: Engin
     }
 }
 
+/** A page of the dashboard on a touch client in Chromium, streaming and touched once. */
+async function touchPage(host: Host, label: string, run: (client: Client) => Promise<void>): Promise<void> {
+    const { url } = await host.start({ label, mode: 'websockets', env: dashboardEnv('default') });
+    let client: Client | null = null;
+    try {
+        client = await openClient('chromium', url, 'websockets');
+        await waitWsVideo(client.page, 40);
+        await touchOnce(client, 'chromium');
+        await run(client);
+    } finally {
+        await client?.close();
+        await host.stop();
+    }
+}
+
+test('turned', async () => {
+    const res = new Checks('touch-controls-turned');
+    const host = new Host(suiteOf(import.meta.filename));
+    try {
+        await touchPage(host, 'turned', async ({ page }) => {
+            const button = page.locator('[data-virtual-keyboard-button]').first();
+            const place = async (): Promise<{ x: number; y: number }> => (await button.boundingBox()) ?? { x: NaN, y: NaN };
+            await page.setViewportSize({ width: 844, height: 390 });
+            await sleep(500);
+            const from = await place();
+            await page.mouse.move(from.x + 18, from.y + 18);
+            await page.mouse.down();
+            await page.mouse.move(60, 60, { steps: 5 });
+            await page.mouse.up();
+            await sleep(300);
+            const left = await place();
+            res.check('the keyboard button is dragged to the far side', left.x < 60 && left.y < 60, left);
+            await page.setViewportSize({ width: 390, height: 844 });
+            await sleep(500);
+            const turned = await place();
+            res.check('a screen turned upright keeps it in the window', turned.x >= 0 && turned.x <= 354 && turned.y >= 0 && turned.y <= 808, turned);
+            await page.setViewportSize({ width: 844, height: 390 });
+            await sleep(500);
+            const back = await place();
+            res.check('and one turned back finds it where it was', Math.abs(back.x - left.x) <= 1 && Math.abs(back.y - left.y) <= 1, [left, back]);
+        });
+    } finally {
+        await host.close();
+    }
+    res.finish();
+});
+
 for (const which of ['x11', 'wl']) {
     test(which, async () => {
         const res = new Checks(`touch-controls-${which}`);
