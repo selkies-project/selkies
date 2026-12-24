@@ -98,7 +98,6 @@ pub mod ledger;
 /// When a capture is due a frame, shared by the X11 and Wayland backends.
 pub mod pace;
 /// Built-in MP4 recorder: independent capture-to-file with API/env/REST control.
-#[cfg(target_os = "linux")]
 pub mod recorder;
 /// Unix-socket H.264 recording fan-out for external capture tools.
 #[cfg(target_os = "linux")]
@@ -167,7 +166,10 @@ pub use wayland::compositor::{
 };
 
 #[cfg(windows)]
-pub use crate::windows::{OutputDesc, ScreenCapture, StreamInfo, StreamStats, shutdown};
+pub use crate::windows::{
+    OutputDesc, ScreenCapture, StreamInfo, StreamStats, recording_status, shutdown,
+    start_recording, start_recording_screens, stop_recording,
+};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;

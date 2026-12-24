@@ -16,6 +16,7 @@
 //! | `stage`, `draw` | A texture on its way to the encoder: scaled, mapped to 8 bits, read back |
 //! | `adapters`, `monitors` | What the machine has |
 //! | `cursor` | The pointer's image as it changes |
+//! | `recording` | The recorder's commands (`recorder`) |
 //! | `wait` | Waits finer than the system's tick |
 
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -30,6 +31,7 @@ mod dda;
 mod draw;
 mod gdi;
 pub(crate) mod monitors;
+mod recording;
 mod run;
 mod source;
 mod stage;
@@ -39,6 +41,7 @@ mod wgc;
 pub(crate) use adapters::{open_texture_encoder, probe as probe_adapter};
 pub use capture::{ScreenCapture, StreamInfo, StreamStats, shutdown};
 pub use monitors::OutputDesc;
+pub use recording::{recording_status, start_recording, start_recording_screens, stop_recording};
 
 /// The text of a structure's fixed field, up to its first zero.
 fn text(field: &[u16]) -> String {

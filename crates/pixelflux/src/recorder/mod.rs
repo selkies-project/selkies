@@ -24,6 +24,8 @@
 //!   for a streaming client it taps that stream (and paces recovery keyframes through the
 //!   standard `RequestIdr` command); when the output is idle it starts its own capture with no
 //!   Python callback and taps the identical delivery point.
+//! * **Windows**: every recorded monitor gets a capture of its own, independent of any streaming
+//!   session's.
 //!
 //! Frames cross into the recorder through one bounded queue, mirroring the Unix-socket sink's
 //! isolation contract: the delivery thread only clones an `Arc` and `try_send`s, an overflowing
@@ -34,7 +36,7 @@
 //! Sound comes from an Ogg Opus stream on a Unix socket, the shape pcmflux serves, read by a
 //! thread of its own: the `OpusHead` declares the track, and each packet's decode time is
 //! its place under its page's granule position, laid onto the recording clock from the first
-//! packet's arrival.
+//! packet's arrival. On Windows the host hands its Opus packets over itself.
 //!
 //! An MP4 holds one picture size, so a recording is a set of files. Each recorded screen has a
 //! writer of its own, and a writer opens its next file when its screen's picture changes size
@@ -54,7 +56,8 @@
 pub mod mp4;
 pub mod ogg;
 /// What feeds a recording, and how its files are created.
-#[path = "linux.rs"]
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
 mod system;
 
 pub use system::*;
@@ -126,9 +129,12 @@ pub struct RecordOptions {
     pub capture: Option<CaptureSettings>,
     /// Unix socket serving an Ogg Opus stream to record as the audio track; empty for none.
     pub audio_socket: String,
-    /// On Wayland, also record every other screen that delivers frames while the recording
-    /// runs, each into files of its own; views are left out. X11 records the root, which
-    /// holds every screen already.
+    /// What the raw Opus packets are that the host hands over itself (`write_audio_frame`, on
+    /// Windows), which has no such socket; `None` for none.
+    pub audio: Option<ogg::OpusHead>,
+    /// Also record every other monitor on Windows, and on Wayland every other screen that
+    /// delivers frames while the recording runs, each into files of its own; views are left out.
+    /// X11 records the root, which holds every screen already.
     pub all_screens: bool,
     /// Where the files are created: by `path`, or in a directory the caller holds.
     pub dir: RecordDir,
@@ -181,6 +187,7 @@ impl RecordOptions {
             backend,
             capture: None,
             audio_socket: std::env::var("PIXELFLUX_RECORD_AUDIO").unwrap_or_default(),
+            audio: None,
             all_screens: false,
             dir: RecordDir::Path,
             existing: Existing::Replace,
@@ -346,7 +353,7 @@ struct ScreenOut {
 /// The `index`th file of a screen: the named path itself for the first screen's first, then
 /// `-<index>` and, for another screen, `-display<id>` before the extension.
 fn file_name(base: &str, display: Option<u32>, index: u32) -> String {
-    let dir_end = base.rfind('/').map_or(0, |i| i + 1);
+    let dir_end = base.rfind(std::path::is_separator).map_or(0, |i| i + 1);
     let (stem, ext) = match base[dir_end..].rfind('.') {
         Some(dot) if dot > 0 => base.split_at(dir_end + dot),
         _ => (base, ""),
@@ -663,13 +670,13 @@ fn writer_thread(
     if let Err(e) = files.close() {
         shared.set_error(e);
     }
-    if files.out.first.take().is_some() {
+    if let Some(empty) = files.out.first.take() {
         shared.set_error(
             "no recordable H.264 frames received (the session must produce a single \
              full-frame H.264 stream; JPEG and the other codecs cannot be recorded)"
                 .to_string(),
         );
-        files.out.dir.remove(&files.out.base);
+        files.out.dir.remove(&files.out.base, &empty);
     }
 }
 

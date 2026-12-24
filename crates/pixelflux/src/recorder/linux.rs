@@ -74,7 +74,7 @@ impl RecordDir {
     }
 
     /// Remove the file `path` names.
-    pub(super) fn remove(&self, path: &str) {
+    pub(super) fn remove(&self, path: &str, _file: &std::fs::File) {
         match self {
             RecordDir::Path => {
                 let _ = std::fs::remove_file(path);

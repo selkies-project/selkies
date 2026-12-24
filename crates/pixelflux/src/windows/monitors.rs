@@ -149,7 +149,7 @@ pub(super) fn on(device: &str) -> Option<Monitor> {
 
 /// Every monitor for a consumer, with whether a capture of this process has it. A monitor is
 /// captured in its own pixels, so its scale is one.
-pub(super) fn outputs() -> Vec<OutputDesc> {
+pub(crate) fn outputs() -> Vec<OutputDesc> {
     let monitors = list();
     let captured = captured().lock().unwrap();
     monitors
