@@ -2599,17 +2599,18 @@ async function longStatsBlock(host: Host): Promise<Checks> {
 }
 
 /**
- * Answers the file manager's listings in the server's place: a
- * folder that cannot be read, one that takes two seconds, and one named like a
- * member of every object.
+ * Answers the file manager's listings in the server's place: a folder that
+ * cannot be read, one that takes two seconds, one that takes as long to fail,
+ * and one named like a member of every object.
  */
 async function standInFolders(page: Page): Promise<void> {
     const entry = (path: string, dir: boolean) => ({ name: path.split('/').at(-1), path, is_dir: dir, size: dir ? null : 1, mtime: '2026-01-01T00:00:00Z' });
     await page.route('**/api/file-manager/browse**', async (route) => {
         const path = new URL(route.request().url()).searchParams.get('path') ?? '';
         if (path === 'locked') return route.fulfill({ status: 403, json: { status: 'error', message: 'Permission denied' } });
-        if (path === 'slow') await sleep(2000);
-        const entries = path ? [entry(`${path}/inside.txt`, false)] : ['locked', 'slow', 'constructor'].map((name) => entry(name, true));
+        if (path === 'slow' || path === 'late') await sleep(2000);
+        if (path === 'late') return route.fulfill({ status: 500, json: { status: 'error', message: 'Too late' } });
+        const entries = path ? [entry(`${path}/inside.txt`, false)] : ['locked', 'slow', 'late', 'constructor'].map((name) => entry(name, true));
         return route.fulfill({ json: { status: 'ok', entries } });
     });
 }
@@ -2635,6 +2636,11 @@ async function failedFolderBlock(host: Host): Promise<Checks> {
         await manager.getByRole('button', { name: 'Go back' }).click();
         await sleep(500);
         res.check("the file manager's error goes with the folder it is about", (await denied.count()) === 0 && (await manager.getByText('slow').count()) > 0);
+        await manager.getByRole('button', { name: 'late' }).first().click();
+        await manager.getByRole('button', { name: 'Go back' }).click();
+        await manager.getByRole('button', { name: 'locked' }).first().click();
+        await sleep(2500);
+        res.check('and stays while another folder fails after it', (await denied.count()) === 1 && (await manager.getByText('Loading...').count()) === 0);
         await page.keyboard.press('Escape');
         await manager.waitFor({ state: 'detached', timeout: 5000 });
         await post(page, { type: 'fileDialog', request: { id: 'e2e', mode: 'open', title: '', name: '', multiple: false, directory: false, accept: [], accept_label: '' } });
@@ -2643,7 +2649,7 @@ async function failedFolderBlock(host: Host): Promise<Checks> {
         await denied.waitFor({ timeout: 5000 });
         await page.getByRole('button', { name: 'Up', exact: true }).click();
         await sleep(500);
-        res.check('the prompt lists the folder above one that failed', (await denied.count()) === 0 && (await page.getByRole('option').count()) === 3);
+        res.check('the prompt lists the folder above one that failed', (await denied.count()) === 0 && (await page.getByRole('option').count()) === 4);
     });
     return res;
 }

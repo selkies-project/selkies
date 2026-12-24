@@ -42,11 +42,12 @@ import { type FileManagerItem, downloadSessionFile, listSessionFiles, request } 
 /** How the pane lays a directory out, chosen by the view switcher. */
 type FileManagerView = "details" | "list" | "cards"
 
-/** A listing that failed, shown over the directory it was asked for alone. */
-interface Failure {
-  dir: string
-  message: string
-}
+/** Why a listing failed, by directory path; shown over that directory alone. */
+type Failures = Record<string, string>
+
+/** The failures with one directory's dropped. */
+const without = (failures: Failures, dir: string): Failures =>
+  Object.fromEntries(Object.entries(failures).filter(([failed]) => failed !== dir))
 
 /** Listings by directory path, `""` being the file-manager root; one still on its way, or that failed, has none. */
 type Listings = Record<string, FileManagerItem[]>
@@ -130,17 +131,23 @@ export function FileManager({
   const [cwd, setCwd] = React.useState("")
   const [view, setView] = React.useState<FileManagerView>("details")
   const [showHidden, setShowHidden] = React.useState(false)
-  const [failure, setFailure] = React.useState<Failure | null>(null)
+  const [failures, setFailures] = React.useState<Failures>({})
 
   const [newFolderOpen, setNewFolderOpen] = React.useState(false)
   const [newFolderName, setNewFolderName] = React.useState("")
 
   const apiBase = React.useMemo(() => new URL("api/file-manager", window.location.href).href, [])
 
+  /** Lists a directory; one that fails says so in its own place, whichever is on screen by then. */
   const load = React.useCallback(
     async (dir: string) => {
-      const entries = await listSessionFiles(dir)
-      setListings((prev) => ({ ...prev, [dir]: entries }))
+      setFailures((prev) => without(prev, dir))
+      try {
+        const entries = await listSessionFiles(dir)
+        setListings((prev) => ({ ...prev, [dir]: entries }))
+      } catch (e) {
+        setFailures((prev) => ({ ...prev, [dir]: messageOf(e) || String(e) }))
+      }
     },
     []
   )
@@ -154,7 +161,7 @@ export function FileManager({
       },
       (e: Error) => {
         if (!live) return
-        setFailure({ dir: "", message: e?.message || String(e) })
+        setFailures((prev) => ({ ...prev, "": e?.message || String(e) }))
       }
     )
     return () => {
@@ -165,25 +172,22 @@ export function FileManager({
   /** Opens a directory's listing the first time it is asked for. */
   const ensureLoaded = React.useCallback(
     (dir: string) => {
-      if (Object.hasOwn(listings, dir)) return
-      setFailure(null)
-      load(dir).catch((e: Error) => setFailure({ dir, message: e?.message || String(e) }))
+      if (!Object.hasOwn(listings, dir)) void load(dir)
     },
     [listings, load]
   )
 
   /** Re-reads the root and the directory the pane is showing. */
   const refresh = React.useCallback(async () => {
-    setFailure(null)
     await Promise.all(["", cwd].map((dir) => load(dir)))
   }, [cwd, load])
 
   // An upload that ends shows in the listing without a manual refresh.
   React.useEffect(() => onCoreMessage((message) => {
     if (message.type === "fileUpload" && fields(message.payload).status === "end") {
-      refresh().catch((e: Error) => setFailure({ dir: cwd, message: e?.message || String(e) }))
+      void refresh()
     }
-  }), [cwd, refresh])
+  }), [refresh])
 
   /** Shows the directory at `path`, fetching its listing the first time. */
   const navigateTo = React.useCallback(
@@ -250,7 +254,7 @@ export function FileManager({
   const pathParts = getPathParts(cwd)
   const listed = Object.hasOwn(listings, cwd)
   const entries = visible(listed ? listings[cwd] : [])
-  const error = failure?.dir === cwd ? failure.message : ""
+  const error = Object.hasOwn(failures, cwd) ? failures[cwd] : ""
 
   return (
     <div className={cn("flex h-full flex-col overflow-hidden rounded-md border bg-card", className)}>
