@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::adapters::Gpu;
+use super::awake::Awake;
 use super::source::{Source, reads};
 use super::urgency::Urgency;
 use super::{Apartment, Physical, monitors};
@@ -455,6 +456,7 @@ pub(super) fn run(
     let _report = crate::report::enter(&controls.report);
     let _urgency = Urgency::enter();
     crate::boost_thread_priority(-15);
+    let _awake = Awake::display();
     let id = settings.display_id;
     let device = monitors::at(id)
         .ok_or_else(|| format!("there is no monitor {id}"))?

@@ -16,6 +16,7 @@
 //! | `wgc`, `dda`, `gdi` | The ways in, each a `capturer::Capturer` |
 //! | `stage`, `draw` | A texture on its way to the encoder: scaled, mapped to 8 bits, read back |
 //! | `adapters`, `monitors` | What the machine has |
+//! | `awake` | The machine kept up while it streams |
 //! | `cursor` | The pointer's image as it changes |
 //! | `recording` | The recorder's commands (`recorder`) |
 //! | `urgency` | What the process asks of the system's schedulers while it captures |
@@ -27,6 +28,7 @@ use windows::Win32::UI::HiDpi::{
 };
 
 pub(crate) mod adapters;
+pub(crate) mod awake;
 mod capture;
 mod cursor;
 mod dda;

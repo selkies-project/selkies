@@ -311,6 +311,8 @@ impl VncCapture {
                 .name("vnc-encode".into())
                 .spawn(move || {
                     crate::boost_thread_priority(-10);
+                    #[cfg(windows)]
+                    let _awake = crate::windows::awake::Awake::system();
                     // Blocks while the consumer is more than a frame behind, so nothing queues.
                     encode::run(&ended.0, settings, &|delivery| {
                         let _ = deliver_tx.send(delivery);
